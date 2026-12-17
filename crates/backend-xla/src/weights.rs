@@ -151,7 +151,7 @@ impl Weights {
     ) -> Result<Weights> {
         let streamed_params = streamed.as_ref().map(|s| s.params()).unwrap_or_default();
         let streams = |at: usize| streamed_params.contains(&at);
-        serves_this_deployment(path, trace.platform.backend())?;
+        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -563,18 +563,13 @@ fn pairings<'a>(
     Ok(out)
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
+/// Refuses an artifact an older import laid out for one backend: a load
+/// lays each plane out itself.
+pub(crate) fn refuse_an_older_layout(path: &Path) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let layout = match serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
+    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 /// The bytes landing every mxfp4 bank pre-scaled (e5m2, `Mxfp4Prescale`)

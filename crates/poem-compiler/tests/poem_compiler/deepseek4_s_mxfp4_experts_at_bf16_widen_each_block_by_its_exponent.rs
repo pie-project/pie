@@ -100,7 +100,12 @@ fn deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_any(&file, leg);
         seed_exponents(&file, scale);
     }
-    let sink = imported("deepseek_v4_flash_mini.poem", poem::Dtype::Bf16, 1, &dir.0);
+    let sink = imported(
+        "deepseek4(size=v4_flash_mini).poem",
+        poem::Dtype::Bf16,
+        1,
+        &dir.0,
+    );
     let got = plane(&sink, "layers.0.mlp.down");
     let mut i = 0;
     for (leg, scale) in &legs {

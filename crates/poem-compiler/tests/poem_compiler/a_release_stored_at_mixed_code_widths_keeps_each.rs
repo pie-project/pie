@@ -174,7 +174,9 @@ fn release(label: &str, config: &str, tensors: Vec<Held>) -> PathBuf {
     dir
 }
 
-/// The contract `entry` has for the release at `dir`, the one that reads it.
+/// The contract `entry` has for the release at `dir`, the one of every
+/// entry that reads it: a family's at the size that does
+/// (`lfm2_moe(size=24b_a2b)`).
 fn served(entry: &str, dir: &Path) -> ModelContract {
     let src = checkpoint::file::snapshot::open(dir).unwrap();
     let metadata = checkpoint::file::read::parse_metadata(dir).unwrap();
@@ -187,7 +189,7 @@ fn served(entry: &str, dir: &Path) -> ModelContract {
             program.unwrap_or_else(|e| panic!("`{stem}`: {e:#}")),
         )
     });
-    let found = identify_entry(programs, &src, &metadata, |_| false, Platform::Cuda);
+    let found = identify_entry(programs, &src, &metadata, |_| false);
     let served = found.unwrap_or_else(|why| panic!("{why}")).served;
     assert_eq!(served.name, entry);
     served.contract(&src, Platform::Cuda).unwrap()
@@ -206,9 +208,20 @@ const WEIGHTS: [&str; 4] = [
 ];
 
 #[test]
+fn a_release_of_a_family_s_other_size_is_identified_at_that_size() {
+    // LFM2 MoE opens at 8B-A1B; its 24B-A2B release is read at the size
+    // that fits, with no candidate named.
+    let contract = served(
+        "lfm2_moe(size=24b_a2b)",
+        &release("four-throughout", CONFIG, lfm2(4, 4)),
+    );
+    assert!(!contract.tensors.is_empty());
+}
+
+#[test]
 fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
     let contract = served(
-        "lfm2_moe_24b_a2b",
+        "lfm2_moe(size=24b_a2b)",
         &release("mixed-widths", CONFIG, lfm2(6, 4)),
     );
     assert_eq!(held(&contract, "embed"), "Raw(Bf16)");
@@ -221,7 +234,7 @@ fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
 #[test]
 fn a_release_of_six_bits_throughout_is_held_at_bf16() {
     let contract = served(
-        "lfm2_moe_24b_a2b",
+        "lfm2_moe(size=24b_a2b)",
         &release("six-throughout", CONFIG, lfm2(6, 6)),
     );
     for name in ["embed", "layers.2.mlp.gate_up"] {
@@ -236,7 +249,7 @@ fn a_release_of_six_bits_throughout_is_held_at_bf16() {
 fn a_bf16_table_beside_stacked_four_bit_experts_is_mlx_s_release() {
     let config = r#"{"quantization": {"group_size": 32, "bits": 4, "mode": "affine"}}"#;
     let contract = served(
-        "nemotron_h_ultra",
+        "nemotron_h(size=ultra)",
         &release("table-apart", config, nemotron()),
     );
     for name in ["embed", "head"] {

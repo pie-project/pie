@@ -1,19 +1,19 @@
-# The Qwen 2.5 family as a program: `qwen25(c)` is the model a size's entry
-# binds (`MODEL = qwen25(SIZE)`), `c` its dimensions. Dense and text-only:
-# full grouped-query attention in every layer with q, k and v biases and full
-# RoPE, a SwiGLU MLP, the embedding tied as the head where `c.tied`. Its
-# weights state no dtype: the deployment's precisions hold them. Its kv rows
-# are kept at the deployment's kv dtype. A deployment quantizes the
-# activations of the group `proj` (the attentions' and MLPs' projections) by
-# its `act` knob, and imports its weights to the dtype its `weights` knob
-# states, each group as `precisions(target)` lays it out. `yarn` (a factor)
-# stretches its native 32768-token context as vLLM's YaRN does.
+# The Qwen 2.5 family: `def model(size, layers, yarn)` is the program its
+# arguments name (`-a size=7b`), `qwen25(c)` the model of dimensions `c`.
+# Dense and text-only: full grouped-query attention in every layer with q, k
+# and v biases and full RoPE, a SwiGLU MLP, the embedding tied as the head
+# where `c.tied`. Its weights state no dtype: the deployment's precisions
+# hold them. Its kv rows are kept at the deployment's kv dtype. How a
+# release is read onto it is `importers/qwen25.star`. A deployment quantizes
+# the activations of the group `proj` (the attentions' and MLPs'
+# projections) by its `act` knob, and imports its weights to the dtype its
+# `weights` knob states, each group as `precisions(target)` lays it out.
+# `yarn` (a factor) stretches its native 32768-token context as vLLM's YaRN
+# does.
 
-load("./lib/checkpoints.poem", "plain_decoder", "read_weight")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./qwen3.poem", "turns_at")
 load("./lib/rope.poem", _yarn = "yarn")
 load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
@@ -116,39 +116,6 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-# How a Qwen 2.5 checkpoint is laid out: Hugging Face safetensors under
-# `model.`, recognized by its biased q/k/v projections without per-head q/k
-# norms or experts.
-
-def read_hf(b, s):
-    read_weight(b, s.embed, "model.embed_tokens.weight")
-    read_weight(b, s.final_norm.w, "model.norm.weight")
-    if s.head != None:
-        read_weight(b, s.head, "lm_head.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-        read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
-        for proj in ["q", "k", "v"]:
-            p = getattr(w.attn, proj)
-            read_weight(b, p.w, n("self_attn.{}_proj.weight".format(proj)))
-            read_weight(b, p.bias, n("self_attn.{}_proj.bias".format(proj)))
-        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
-        read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
-        read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
-        read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
-
-def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: plain_decoder(biased = True),
-            states = turns_at(c.theta),
-            extra = read_hf,
-        ),
-    ]
-
 def qwen25(c, layers = None, yarn = None):
     """The Qwen 2.5 model of dimensions `c`, `layers` deep (`c.layers` if
     none: a miniature reads its checkpoint's first layers), its context
@@ -181,11 +148,36 @@ def qwen25(c, layers = None, yarn = None):
             held["head"] = compute(target)
         return held
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
     )
+
+# The sizes, by name: each `Qwen/Qwen2.5-<size>-Instruct`'s, its embedding
+# tied as the head up to 3B, its own head from 7B.
+SIZES = {
+    "0p5b": struct(layers = 24, vocab = 151936, hidden = 896, q_heads = 14, kv_heads = 2, head_dim = 64, inter = 4864, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    "1p5b": struct(layers = 28, vocab = 151936, hidden = 1536, q_heads = 12, kv_heads = 2, head_dim = 128, inter = 8960, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    "3b": struct(layers = 36, vocab = 151936, hidden = 2048, q_heads = 16, kv_heads = 2, head_dim = 128, inter = 11008, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    "7b": struct(layers = 28, vocab = 152064, hidden = 3584, q_heads = 28, kv_heads = 4, head_dim = 128, inter = 18944, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+    "14b": struct(layers = 48, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 13824, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+    "32b": struct(layers = 64, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 27648, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+    "72b": struct(layers = 80, vocab = 152064, hidden = 8192, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 29568, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+    # At a miniature's widths: four layers over a 32768-row table.
+    "mini": struct(layers = 4, vocab = 32768, hidden = 1024, q_heads = 8, kv_heads = 2, head_dim = 128, inter = 2816, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    # At the simulator's widths: two layers of Qwen 3 sim's shapes with
+    # Qwen 2.5's q, k and v biases.
+    "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+}
+
+def model(size = "0p5b", layers = None, yarn = None):
+    """Qwen 2.5 of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its
+    context stretched `yarn` times where a factor is given."""
+    if size not in SIZES:
+        fail("Qwen 2.5 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return qwen25(SIZES[size], layers = layers, yarn = yarn)

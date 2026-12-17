@@ -77,7 +77,8 @@ fn resolve_artifact_and_deployment(
     let artifact = server::weights::resolve(&weights.to_string_lossy(), arch.as_ref())?
         .path()
         .to_path_buf();
-    let deployment = tune::served_as(&artifact, arch.as_ref()).map_err(|why| anyhow!("{why}"))?;
+    let deployment =
+        tune::served_as(&artifact, arch.as_ref(), "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 

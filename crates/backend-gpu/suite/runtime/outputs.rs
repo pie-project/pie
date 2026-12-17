@@ -103,7 +103,7 @@ pub(super) fn write(path: &Path, planes: &BTreeMap<String, (Vec<u64>, Vec<f32>)>
         .iter()
         .map(|(name, shape, raw)| Object::leaf(name, shape.clone(), ztensor::Leaf::BF16, raw))
         .collect();
-    let records = Records::of(backend::NAME);
+    let records = Records::canonical();
     emit::write(
         path,
         &records,

@@ -13,13 +13,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use checkpoint::executor::Progress;
-use checkpoint::file::meta::{SOURCE_KEY, VERSION_KEY};
-use checkpoint::file::read::{parse_metadata, read_meta};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve::{SOURCE_KEY, VERSION_KEY};
 use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
 use check::{Checked, Families, Verdict};
-use import::{ImportOptions, Observer, Outcome, PlatformChoice};
+use import::{ImportOptions, Observer, Outcome};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -74,10 +74,6 @@ pub struct ImportArgs {
     #[arg(long, short = 'o', value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Target backend platform (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`, `xla`, `cerebras`).
-    #[arg(long, short = 'p', value_name = "PLATFORM")]
-    pub platform: Option<String>,
-
     /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
@@ -88,11 +84,10 @@ pub struct ImportArgs {
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
 
-    /// One of the architecture's arguments (`-a size=4b`): a TOML scalar,
-    /// else the text as written. Repeatable. Until each family is one
-    /// parameterized `.poem`, `size` picks the per-size model, and
-    /// `precision` (`u4g64`), `parts` (`vision`, comma-separated),
-    /// `drafter` and `kv_dtype` the target imported to.
+    /// One of the arguments the architecture's `def model(...)` takes
+    /// (`-a size=4b`): a TOML scalar, else the text as written. Repeatable.
+    /// An import writes the canonical artifact, each weight as the program
+    /// declares it: it takes no deployment's precision, parts or kv.
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
@@ -235,7 +230,6 @@ struct ArtifactInfo {
     shards: usize,
     bytes: u64,
     tensors: usize,
-    backend: Option<String>,
     entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
@@ -249,9 +243,6 @@ impl ui::Report for ArtifactInfo {
         let mut row = |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
         if let Some(entry) = &self.entry {
             row("entry", entry.clone());
-        }
-        if let Some(backend) = &self.backend {
-            row("backend", backend.clone());
         }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
@@ -337,15 +328,13 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let backend = checkpoint::file::serve::layout_of(&root)?.map(|layout| layout.backend);
+    checkpoint::file::serve::refuse_a_layout(&root)?;
     let arch = checkpoint::file::serve::source_of(&root)?
         .map(|source| runtime::arch::Arch::recorded(&source));
-    let written_by = read_meta(&metadata, VERSION_KEY)?.and_then(|b| String::from_utf8(b).ok());
-    let source = read_meta(&metadata, SOURCE_KEY)?.and_then(|b| String::from_utf8(b).ok());
-    let trace_platform = backend
-        .as_deref()
-        .and_then(|b| import::parse_platform(b).ok())
-        .unwrap_or_else(import::default_host_platform);
+    let attributes = checkpoint::file::zt::read_attributes(&root)?;
+    let written_by = attributes.get(VERSION_KEY).cloned();
+    let source = attributes.get(SOURCE_KEY).cloned();
+    let trace_platform = import::default_host_platform();
     let served = facts::of_artifact(&root, arch.as_ref(), trace_platform);
     let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
 
@@ -355,7 +344,6 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         files,
         bytes,
         tensors,
-        backend,
         entry,
         written_by,
         source,
@@ -386,26 +374,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_platform_choice(
-    explicit: Option<&str>,
-    config: Option<&Path>,
-) -> Result<PlatformChoice> {
-    match explicit {
-        Some(word) => Ok(PlatformChoice::Explicit(import::parse_platform(word)?)),
-        None => match config {
-            Some(path) => Ok(PlatformChoice::ConfigFile {
-                path: path.to_path_buf(),
-            }),
-            None => Ok(PlatformChoice::Auto),
-        },
-    }
-}
-
-/// The target `--arch` and `-a` name.
-///
-/// SHIM(v2): the target's precision, parts, drafter and kv dtype are read
-/// from the arguments the parameterized families will take. Remove with
-/// them.
+/// The program `--arch` and `-a` name, whose canonical artifact the import
+/// writes: `-a` carries the arguments of its family's `def model(...)`
+/// alone, as an import takes no deployment's.
 fn spec_target(
     arch: Option<&str>,
     args: &[String],
@@ -414,20 +385,12 @@ fn spec_target(
     let Some(file) = arch else {
         return Ok(None);
     };
-    let arch = runtime::arch::Arch::new(
-        file,
-        runtime::arch::parse_args(args).map_err(|why| anyhow!(why))?,
-    );
     Ok(Some(import::SpecTarget {
-        weights: arch.word("precision"),
-        kv: arch.word("kv_dtype"),
-        parts: arch
-            .word("parts")
-            .map(|parts| parts.split(',').map(|p| p.trim().to_string()).collect())
-            .unwrap_or_default(),
-        drafter: arch.word("drafter"),
+        arch: runtime::arch::Arch::new(
+            file,
+            runtime::arch::parse_args(args).map_err(|why| anyhow!(why))?,
+        ),
         importer,
-        arch,
     }))
 }
 
@@ -447,8 +410,6 @@ fn execute(cli: Cli) -> Result<ExitCode> {
 
     let answer = match cli.command {
         Command::Import(args) => {
-            let platform =
-                resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
@@ -459,7 +420,6 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
-                platform,
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {
@@ -470,8 +430,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Info { path } => Answer::report(inspect_artifact(&path)?),
         Command::Families => Answer::report(FamiliesReport(check::families())),
         Command::Check(args) => {
-            let choice = resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
-            let platform = import::resolve_platform(&choice)?;
+            let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
                 let checked = check::check(source, platform)?;
@@ -510,34 +469,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_import_and_pack_alias_with_platform_and_out() {
+    fn cli_parses_import_and_pack_alias_with_out() {
         let parsed = Cli::parse_from([
             "ztensor",
             "pack",
             "/models/qwen",
             "-o",
-            "/tmp/qwen.wgpu.zt",
-            "--platform",
-            "wgpu",
+            "/tmp/qwen.zt",
             "--arch",
             "gemma4.poem",
             "-a",
             "size=e4b",
             "--arg",
-            "precision=u4g64",
+            "vision=false",
         ]);
         match parsed.command {
             Command::Import(args) => {
                 assert_eq!(args.source, "/models/qwen");
-                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.wgpu.zt")));
-                assert_eq!(args.platform.as_deref(), Some("wgpu"));
+                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.zt")));
                 assert_eq!(args.arch.as_deref(), Some("gemma4.poem"));
                 let target = spec_target(args.arch.as_deref(), &args.args, args.importer)
                     .unwrap()
                     .unwrap();
-                assert_eq!(target.arch.args.to_string(), "precision=u4g64 size=e4b");
-                assert_eq!(target.weights.as_deref(), Some("u4g64"));
-                assert_eq!(target.kv, None);
+                assert_eq!(target.arch.args.to_string(), "size=e4b vision=false");
             }
             other => panic!("unexpected command: {other:?}"),
         }

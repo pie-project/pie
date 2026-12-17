@@ -282,3 +282,27 @@ fn an_older_package_loads_as_it_did_and_refuses_an_entry() {
         .expect("an entry is no package file");
     assert!(format!("{why:#}").contains("binds `MODEL`"), "{why:#}");
 }
+
+#[test]
+fn an_entry_a_library_loads_is_opened_and_the_library_after_it() {
+    // `b.poem` is a family's file and an entry: `c.poem` loads it through
+    // `a.poem`, which the shelf holds once `d.poem` has loaded it.
+    let source = files(&[
+        ("b.poem", &entry("B = 2", "struct(b = B)")),
+        ("a.poem", "load(\"./b.poem\", \"B\")\nA = B + 1\n"),
+        (
+            "c.poem",
+            &entry("load(\"./a.poem\", \"A\")", "struct(a = A)"),
+        ),
+        (
+            "d.poem",
+            &entry("load(\"./a.poem\", \"A\")", "struct(d = A)"),
+        ),
+    ]);
+    let mut shelf = poem::star::Shelf::over(source);
+    for entry in ["d.poem", "b.poem", "c.poem"] {
+        shelf
+            .open(entry)
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    }
+}

@@ -21,7 +21,7 @@ use poem_ir::Trace;
 
 /// gpt-oss's miniature: MXFP4 routed banks, each with its expert bias,
 /// the rest bf16.
-const ROW: &str = "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16";
+const ROW: &str = "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16";
 const CEILING: u32 = 256;
 const CONTEXT: u32 = 1024;
 /// The widest prompt fired.
@@ -115,7 +115,7 @@ fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
 fn traced() -> Trace {
     let program = poem::star::Program::open(
         &poem::star::Source::dir(poem_compiler::catalog::models_dir()),
-        "gpt_oss_20b_mini.poem",
+        "gpt_oss(experts=16,layers=5,size=20b).poem",
     )
     .expect("the miniature's program opens");
     let mut knobs = poem::star::Knobs {
@@ -212,8 +212,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
@@ -245,8 +244,7 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
@@ -273,8 +271,7 @@ fn a_load_whose_banks_leave_no_rung_room_streams_them() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));

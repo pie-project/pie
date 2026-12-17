@@ -73,7 +73,7 @@ pub struct Overrides {
 /// The config.json an artifact carries, if any.
 fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
     let metadata = parse_metadata(artifact).ok()?;
-    checkpoint::file::read::read_meta(&metadata, checkpoint::file::meta::CONFIG_OBJECT)
+    checkpoint::file::read::read_object(&metadata, checkpoint::file::serve::CONFIG_OBJECT)
         .ok()
         .flatten()
 }
@@ -187,10 +187,15 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
 /// one serves by the architecture and arguments it was imported for, which
 /// the boot states.
 fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
-    if checkpoint::file::serve::layout_of(checkpoint)?.is_none() {
-        return Ok(());
-    }
+    let artifact = || {
+        checkpoint::file::snapshot::open(checkpoint)
+            .ok()
+            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
+            .flatten()
+            .is_some()
+    };
     Err(match checkpoint::file::serve::source_of(checkpoint)? {
+        None if !artifact() => return Ok(()),
         Some(source) => {
             let args: String = source
                 .args
@@ -451,25 +456,6 @@ fn convert_target() -> checkpoint::plan::StorageTarget {
     }
 }
 
-pub fn conversion_contract_named(
-    source: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-    name: &str,
-) -> Result<(String, ModelContract)> {
-    let deployment = deployment(name)?;
-    let contract = deployment
-        .contract(source, platform)
-        .map_err(|why| anyhow!("`{}` does not read this checkpoint: {why}", deployment.name))?;
-    checkpoint::plan::compile(metadata, &contract, convert_target()).map_err(|why| {
-        anyhow!(
-            "`{}` reads this checkpoint but does not land on it: {why}",
-            deployment.name
-        )
-    })?;
-    Ok((deployment.name, contract))
-}
-
 pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     if checkpoint.is_dir() {
         parse_metadata(checkpoint).map_err(|error| anyhow!("reading {checkpoint:?}: {error}"))
@@ -560,7 +546,7 @@ fn request_inner(
     frames_in_flight: u8,
     lower: bool,
 ) -> Result<LoadRequest> {
-    let trace = if let Some(served) = crate::catalog::served_program() {
+    let (trace, meta) = if let Some(served) = crate::catalog::served_program() {
         // A program serves its checkpoint as stored, on one rank but for a
         // canonical artifact's: of a config, its kv and ranks alone.
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
@@ -585,23 +571,25 @@ fn request_inner(
             ?checkpoint,
             "serving its program"
         );
-        if lower {
+        let trace = if lower {
             served.try_trace(platform)
         } else {
             served.recorded(platform)
         }
-        .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?
+        .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
+        (trace, served.meta())
     } else {
         let base = identify(checkpoint, platform)?;
         let name = compose(&base, overrides, platform)?;
         tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        if lower {
+        let dep = deployment(&name)?;
+        let trace = if lower {
             self::trace(&name, platform)?
         } else {
-            let dep = deployment(&name)?;
             dep.recorded(platform)
                 .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
-        }
+        };
+        (trace, dep.meta())
     };
     Ok(LoadRequest {
         trace,
@@ -612,14 +600,35 @@ fn request_inner(
         frames_in_flight,
         // The step builder's rules: the engine computes the set of step
         // compositions it will be sent from them before its arm walk.
-        steps: ::engine::StepRules::runtime(),
+        steps: ::engine::StepRules {
+            draft_depth: draft_depth_of(&meta),
+            ..::engine::StepRules::runtime()
+        },
         contract: None,
     })
+}
+
+/// The drafts a drafting lane carries past its token, as the program's
+/// `meta` (JSON) states them (`draft.depth`): zero where it drafts none.
+fn draft_depth_of(meta: &str) -> u32 {
+    serde_json::from_str::<serde_json::Value>(meta)
+        .ok()
+        .and_then(|meta| meta.pointer("/draft/depth")?.as_u64())
+        .and_then(|depth| u32::try_from(depth).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafting_lane_carries_the_depth_the_program_s_meta_states() {
+        assert_eq!(draft_depth_of(r#"{"draft": {"depth": 2}}"#), 2);
+        assert_eq!(draft_depth_of(r#"{"draft": {"block": {"rows": 16}}}"#), 0);
+        assert_eq!(draft_depth_of("{}"), 0);
+        assert_eq!(draft_depth_of("not json"), 0);
+    }
 
     fn a_checkpoint_no_row_reads(path: &Path) {
         let mut writer = ztensor::Writer::create(path).expect("create the checkpoint");
@@ -716,11 +725,8 @@ mod tests {
             let source = open_source(dir.path()).expect("open the snapshot");
             let metadata = checkpoint_metadata(dir.path()).expect("read the snapshot");
 
-            let served =
-                crate::catalog::identify_entry(dir.path(), &source, &metadata, Platform::Cuda)
-                    .unwrap_or_else(|why| {
-                        panic!("{layers} layers are read by no one entry: {why}")
-                    });
+            let served = crate::catalog::identify_entry(dir.path(), &source, &metadata)
+                .unwrap_or_else(|why| panic!("{layers} layers are read by no one entry: {why}"));
             assert_eq!(served.model.id, expected, "{layers} layers");
             let contract = served
                 .contract(&source, Platform::Cuda)
@@ -735,57 +741,8 @@ mod tests {
 
     #[test]
     fn load_every_case() {
-        an_unknown_row_name_is_refused_with_the_catalog();
-        a_row_that_does_not_read_the_checkpoint_refuses_by_name();
         the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads();
         the_rows_first_fits_wins_hides_are_reachable_by_name();
-    }
-
-    fn an_unknown_row_name_is_refused_with_the_catalog() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        let why = conversion_contract_named(&source, &metadata, Platform::Cuda, "gemma4-vision")
-            .expect_err("a name no row carries cannot resolve to a row")
-            .to_string();
-        assert!(
-            why.contains("gemma4-vision"),
-            "the refusal names what was asked for: {why}"
-        );
-        let cat = catalog();
-        let ships = cat
-            .deployments()
-            .next()
-            .expect("a catalog of at least one row");
-        assert!(
-            why.contains(ships.name.as_str()),
-            "and lists the rows this build ships: {why}"
-        );
-    }
-
-    fn a_row_that_does_not_read_the_checkpoint_refuses_by_name() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        let cat = catalog();
-        let row = cat.deployments().next().expect("a one-rank row");
-        let why = conversion_contract_named(&source, &metadata, Platform::Cuda, &row.name)
-            .expect_err("no row reads a checkpoint of one stranger")
-            .to_string();
-        assert!(
-            why.contains(row.name.as_str()),
-            "the refusal names the row that was asked for: {why}"
-        );
-        assert!(
-            why.contains("does not read this checkpoint") || why.contains("does not land on it"),
-            "and says which half of the reading failed: {why}"
-        );
     }
 
     fn the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads() {

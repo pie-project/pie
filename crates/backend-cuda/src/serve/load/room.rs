@@ -68,7 +68,7 @@ pub(super) fn host_copy(boot: &Boot<'_>, params: &[usize]) -> Result<HostCopy> {
                 .any(|laid| laid.codes == param || laid.scales == param)
     };
     let in_file = !params.iter().any(|&param| relaid(param))
-        && crate::checkpoint_serving::Serving::open(boot.checkpoint, &boot.trace)
+        && crate::checkpoint_serving::Serving::open(boot.checkpoint, &boot.trace, boot.contract)
             .is_some_and(|serving| serving.holds(params, &bytes));
     let pinned: u64 = params.iter().map(|&param| bytes[param]).sum();
     if boot.knobs.weights_held {
