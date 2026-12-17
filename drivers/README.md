@@ -230,7 +230,8 @@ template of its own.
 | `qwen35` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
 | `qwen36` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
 | `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
-| `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38 (size=max: qwen38_max)" }` |
+| `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
+| `qwen38(size=max)` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `qwen38_flash_next` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen3(size=0p6b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=14b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
