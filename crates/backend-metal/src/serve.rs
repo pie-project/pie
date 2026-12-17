@@ -1983,13 +1983,7 @@ impl PreparedLoad<'_> {
                 device.name(),
                 engine::load::line_of(&pick, pick.tokens, pick.span_bytes, live, chip.tuned())
             );
-            tracing::debug!(
-                ?rungs,
-                ?pick,
-                live,
-                ?counts,
-                "the rungs the top is chosen of"
-            );
+            tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
             picked = Some(pick);
             if pick.tokens < asked {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
