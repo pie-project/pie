@@ -662,7 +662,7 @@ mod absent_tokenizer_tests {
             "convnext_mini",
             "dino2_mini",
             "sam2_mini",
-            "chronos_mini",
+            "chronos(size=mini)",
         ] {
             let served = program(entry);
             let program = served.program().expect("a program");

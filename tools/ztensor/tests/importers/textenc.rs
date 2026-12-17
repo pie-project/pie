@@ -312,3 +312,46 @@ fn esm_c_reads_its_release_whole() {
     t.biased("sequence_head.3", vocab, h);
     reads_whole("esm_c.poem", &["size=mini"], &t.release());
 }
+
+/// `ChronosBoltModelForForecasting`, as `chronos(size=mini)`'s release
+/// names it: two layers each side at 256 wide, 16-step patches in and nine
+/// quantiles of 64 steps out.
+#[test]
+fn chronos_reads_its_release_whole() {
+    let (d, ff, heads) = (256, 512, 4);
+    let mut t = Tensors::new("");
+    t.put("shared.weight", &[2, d]);
+    for (stem, input, out) in [
+        ("input_patch_embedding", 32, d),
+        ("output_patch_embedding", d, 9 * 64),
+    ] {
+        t.biased(format!("{stem}.hidden_layer"), ff, input);
+        t.biased(format!("{stem}.output_layer"), out, ff);
+        t.biased(format!("{stem}.residual_layer"), out, input);
+    }
+    for side in ["encoder", "decoder"] {
+        t.put(
+            format!("{side}.block.0.layer.0.SelfAttention.relative_attention_bias.weight"),
+            &[32, heads],
+        );
+        for l in 0..2 {
+            let n = |leaf: &str| format!("{side}.block.{l}.layer.{leaf}");
+            let mut attns = vec![(0, "SelfAttention")];
+            if side == "decoder" {
+                attns.push((1, "EncDecAttention"));
+            }
+            for (sub, a) in &attns {
+                t.put(n(&format!("{sub}.layer_norm.weight")), &[d]);
+                for p in ["q", "k", "v", "o"] {
+                    t.linear(n(&format!("{sub}.{a}.{p}")), d, d);
+                }
+            }
+            let ffn = attns.len();
+            t.put(n(&format!("{ffn}.layer_norm.weight")), &[d]);
+            t.linear(n(&format!("{ffn}.DenseReluDense.wi")), ff, d);
+            t.linear(n(&format!("{ffn}.DenseReluDense.wo")), d, ff);
+        }
+        t.put(format!("{side}.final_layer_norm.weight"), &[d]);
+    }
+    reads_whole("chronos.poem", &["size=mini"], &t.release());
+}
