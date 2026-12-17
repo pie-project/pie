@@ -177,7 +177,7 @@ template of its own.
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hy4_mini` | `driver = "hunyuan"` | |
 | `hy4_preview` | `driver = "hunyuan"` | |
-| `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
+| `infix` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling2_mini` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
 | `inkling2_mini_l12_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
 | `inkling2_mini_l24_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |

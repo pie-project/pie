@@ -180,7 +180,6 @@ const NO_TEMPLATE: &[&str] = &[
     "ernie55_flash_mini",
     "gigachat4_mini",
     "glm5_a12b",
-    "infix_v1_mini",
     "kimi_k3_fixture",
     "kimi_k3_tiny",
 ];
