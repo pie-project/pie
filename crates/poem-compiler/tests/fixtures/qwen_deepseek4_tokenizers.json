@@ -285,7 +285,7 @@
   "file": "tokenizer.json",
   "sha256": "88145e3c3249adc2546ede277e9819d6e405e19072456e4b521cbc724bd60773",
   "sizes": {
-   "r1_distill_qwen_1p5b.poem": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+   "qwen25(size=r1_distill_1p5b).poem": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
   },
   "vocab": 151665,
   "split": [

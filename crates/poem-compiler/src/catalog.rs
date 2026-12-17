@@ -391,6 +391,11 @@ impl Deployment {
         if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
             return Err(said(&format!("no {:?} target: {why}", target.dtype)));
         }
+        // A weight the program declares at a quantized dtype is held at it:
+        // a target that would quantize it otherwise is no target of it.
+        if let Some(why) = program.contradicted(&knobs).map_err(|e| said(&e))? {
+            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
+        }
         let digest = program.digest().map_err(|e| said(&e))?;
         let served =
             Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;

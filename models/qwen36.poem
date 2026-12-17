@@ -184,7 +184,7 @@ SIZES = {
     ),
 }
 
-def model(size = "27b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
+def model(size = "27b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
     """Qwen 3.6 of the size `size` names (`SIZES`); the rest as Qwen 3.5's
     `sized_model` takes them."""
-    return sized_model("Qwen 3.6", SIZES, size, drafter, layers, experts, vision, kv_dtype)
+    return sized_model("Qwen 3.6", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype)
