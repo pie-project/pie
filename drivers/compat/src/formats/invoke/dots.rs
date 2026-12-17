@@ -1,8 +1,8 @@
 //! dots3's template: turns `<|{role}|>…<|endof{role}|>`, a system turn
 //! always, each call in a block of its own.
 
-use inferlet::pieces::Pieces;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::pieces::Pieces;
 
 use super::calls::{Shape, arguments, definition, spelled};
 

@@ -14,10 +14,10 @@ pub use compat::formats::inkling as template;
 
 use compat::turn::{Named, Opened};
 
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
 use inferlet::tokenizer::token_id;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Demux, Marks};
 use crate::frame::{Framing, Held, Kind, Need};
@@ -237,8 +237,8 @@ mod golden;
 mod tests {
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
-    use inferlet::demux::Event;
     use compat::{ChatStream, sse_content, sse_reasoning};
+    use inferlet::demux::Event;
     use serde_json::json;
 
     /// The request a reply over an answer answers: one that can call `f`.

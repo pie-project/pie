@@ -9,10 +9,10 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use compat::{ChatProtocol, Incoming, parse_chat_as};
 use grammar::grammar::Grammar;
 use grammar::matcher::GrammarMatcher;
 use inferlet::pieces::Mark;
-use compat::{ChatProtocol, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::{Tokenizer, TokenizerSpec};
 

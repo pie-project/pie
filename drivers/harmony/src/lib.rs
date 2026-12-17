@@ -12,8 +12,8 @@ pub use compat::formats::harmony as template;
 
 use compat::guide::Format;
 use compat::turn::{Named, Opened};
-use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use inferlet::guide::Guide;
 
 use crate::demux::{Demux, Marks};
 use crate::forced::{Forced, Tokens};
@@ -137,8 +137,8 @@ mod tests {
 
     #[test]
     fn a_turn_that_ends_on_a_call_makes_it() {
-        use compat::turn::{Event, Read};
         use compat::Finish;
+        use compat::turn::{Event, Read};
 
         let read = |finish| {
             let demux = Demux::new(demux::tests::bytes, demux::tests::MARKS, true, false);

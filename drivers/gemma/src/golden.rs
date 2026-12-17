@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use inferlet::stand_in::{CHARS, StandIns};
 use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
+use inferlet::stand_in::{CHARS, StandIns};
 use serde_json::{Value, json};
 use tokenizer::Tokenizer;
 

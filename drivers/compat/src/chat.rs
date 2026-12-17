@@ -8,11 +8,11 @@
 //! reply is [`emit_json`] over the choices' [`Finished`] outcomes. The
 //! frames and bodies are those the API's clients read, byte for byte.
 
-use crate::incoming::Incoming;
 use crate::error::ApiError;
-use crate::sse::SseEvent;
+use crate::incoming::Incoming;
 use crate::reply::{Finished, Host, Logprob, Token};
 use crate::request::{ChatRequest, Role, ToolCall};
+use crate::sse::SseEvent;
 use crate::{anthropic, gemini, openai};
 
 /// The wire a request came in on, and what its reply is shaped by.

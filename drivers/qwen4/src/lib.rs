@@ -6,15 +6,15 @@
 //! the prompt is written as the release's encoder writes it ([`template`],
 //! [`prompt`]), the answer read by its [`demux`].
 
+pub use compat::formats::qwen4 as template;
 pub use compat::formats::qwen4::demux;
 pub use compat::formats::qwen4::forced;
 pub use compat::formats::qwen4::prompt;
-pub use compat::formats::qwen4 as template;
 
 use compat::turn::{Opened, past_thinking};
 
-use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use inferlet::guide::Guide;
 use serde_json::Value;
 
 use crate::demux::{Demux, Text};

@@ -6,11 +6,11 @@
 pub mod ids;
 pub mod system;
 
+use crate::args::Args;
+use crate::{ChatRequest, Message, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use crate::args::Args;
-use crate::{ChatRequest, Message, Role, ToolCall, ToolChoice};
 use serde_json::{Value, json};
 
 use ids::Ids;

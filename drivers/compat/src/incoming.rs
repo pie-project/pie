@@ -197,7 +197,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn a_request_for_another_api_is_a_404() {
         let to = |path: &str| Incoming::parse(&json!({"path": path, "body": {}}).to_string());
@@ -293,5 +292,4 @@ mod tests {
         assert_eq!(plain.method, "POST");
         assert!(plain.headers.is_empty());
     }
-
 }

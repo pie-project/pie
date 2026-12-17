@@ -3,9 +3,9 @@
 //! chat's messages carry, and the encoding of the whole that a prefill can
 //! take. A family's template writes the rest ([`crate::formats`]).
 
+use crate::ChatRequest;
 use inferlet::media;
 use inferlet::pieces::{Encoded, Mark, Pieces};
-use crate::ChatRequest;
 
 /// A request rendered to tokens.
 pub struct Prompt<P = media::Image> {

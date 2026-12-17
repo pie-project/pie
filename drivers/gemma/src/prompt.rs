@@ -1,8 +1,8 @@
 //! A request rendered to tokens: a completion's prompt after the model's
 //! bos, or a chat by the template, each picture the span its handle spells.
 
-use inferlet::media;
 use compat::ChatRequest;
+use inferlet::media;
 
 use crate::template::Variant;
 

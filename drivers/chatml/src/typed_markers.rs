@@ -2,8 +2,8 @@
 //! gives the prompt a plain word there gives, in every format the driver
 //! writes.
 
-use inferlet::pieces::Mark;
 use compat::{ChatProtocol, ChatRequest, Incoming, Role, parse_chat_as};
+use inferlet::pieces::Mark;
 use serde_json::{Value, json};
 
 use crate::prompt;

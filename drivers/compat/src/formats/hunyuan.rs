@@ -4,9 +4,9 @@
 //! with a thinking block, a call as its name and then its arguments' keys
 //! and values, and a turn's results in one `tool` turn.
 
+use crate::{ChatRequest, Message, Role, Thinking, ToolCall};
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use crate::{ChatRequest, Message, Role, Thinking, ToolCall};
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (the release's

@@ -2,9 +2,9 @@
 //! ([`inferlet::demux`]), over Qwen 4's markers: `<think>` blocks and
 //! `<tool_call>`s. Each call made is named here, by the response's short id.
 
+use crate::{ToolCall, call_id};
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
-use crate::{ToolCall, call_id};
 
 use crate::formats::qwen4::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call};
 

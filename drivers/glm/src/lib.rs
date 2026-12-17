@@ -11,9 +11,9 @@ pub use compat::formats::glm as template;
 
 use compat::turn::{Held, Named, Opened, past_thinking};
 
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{self as form, STOPS, Variant};
 

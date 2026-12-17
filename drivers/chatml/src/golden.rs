@@ -9,8 +9,8 @@
 
 use std::sync::OnceLock;
 
-use inferlet::pieces::Mark;
 use compat::{ChatProtocol, Incoming, parse_chat_as};
+use inferlet::pieces::Mark;
 use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};

@@ -6,9 +6,9 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
 use inferlet::tokenizer::token_id;
-use crate::{ChatRequest, Message, Role, Thinking};
 use serde_json::json;
 
 use crate::prompt;
@@ -516,6 +516,7 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let driver = line.split("driver = \"").nth(1)?.split('"').next()?;
+                let driver = driver.trim_end_matches(".wasm");
                 let format = line.split("format = \"").nth(1)?.split('"').next()?;
                 Some(format!("{driver}/{format}"))
             })

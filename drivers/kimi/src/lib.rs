@@ -7,15 +7,15 @@
 
 pub use compat::formats::kimi::demux;
 pub mod prompt;
-pub use compat::formats::kimi::segments;
 pub use compat::formats::kimi as template;
+pub use compat::formats::kimi::segments;
 
-use compat::turn::{Opened};
+use compat::turn::Opened;
 
 use compat::guide::Format;
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Controls, Demux};
 use crate::segments::Vocabulary;

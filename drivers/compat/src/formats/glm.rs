@@ -4,9 +4,9 @@
 //! pairs, results in one `<|observation|>` turn. The releases differ in whole
 //! forms that do not vary apart ([`Format`], a model's `driver_args`).
 
-use inferlet::pieces::Pieces;
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
 /// What a user writes to turn thinking off, a token of its own.
@@ -630,9 +630,7 @@ mod tests {
             {"role": "tool", "tool_call_id": "b", "content": "second"},
             {"role": "tool", "tool_call_id": "a", "content": "first"}]}"#;
         let incoming = crate::Incoming::parse(&format!(r#"{{"body": {req}}}"#)).unwrap();
-        let mut req =
-            crate::parse_chat_as(&crate::ChatProtocol::OpenAiChat, &incoming)
-                .unwrap();
+        let mut req = crate::parse_chat_as(&crate::ChatProtocol::OpenAiChat, &incoming).unwrap();
         req.messages[2].push_image(vec![2]);
         req.messages[3].push_image(vec![1]);
         let sees = Variant {

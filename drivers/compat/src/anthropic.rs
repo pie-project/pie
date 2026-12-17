@@ -23,9 +23,9 @@ use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
+use crate::sse::SseEvent;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]

@@ -6,13 +6,13 @@
 //! the prompt is the ChatML template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub use compat::formats::chatml::demux;
 pub use compat::formats::chatml as template;
+pub use compat::formats::chatml::demux;
 pub use compat::formats::chatml::prompt;
 
 use compat::turn::{Opened, past_thinking};
-use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use inferlet::guide::Guide;
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};

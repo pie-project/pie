@@ -14,9 +14,9 @@ pub use compat::formats::turns as template;
 
 use compat::turn::{Event, Opened, Read};
 
+use compat::{ChatProtocol, ChatRequest, Finish, Host, emit_error};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
-use compat::{ChatProtocol, ChatRequest, Finish, Host, emit_error};
 
 use crate::template::Template;
 
@@ -26,7 +26,9 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    model.admit(&call.protocol, &call.req).map_err(compat::refusal)?;
+    model
+        .admit(&call.protocol, &call.req)
+        .map_err(compat::refusal)?;
     let prefix = model.prefix_tokens(&call.req);
     let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)

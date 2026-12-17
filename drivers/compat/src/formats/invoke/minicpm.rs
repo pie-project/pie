@@ -2,8 +2,8 @@
 //! with a thinking block, and calls as `<function>` elements whose tags are
 //! special tokens.
 
-use inferlet::pieces::Pieces;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::pieces::Pieces;
 
 use super::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
 

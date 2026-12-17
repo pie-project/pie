@@ -4,10 +4,10 @@
 //! (and holds a document its own way where its turns ask it); the rest is
 //! here.
 
+use crate::{ChatRequest, ResponseFormat, StructuralTag, ToolChoice};
 use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
 use inferlet::trigger::{self, Trigger};
-use crate::{ChatRequest, ResponseFormat, StructuralTag, ToolChoice};
 
 /// A call `tool_choice` forces.
 pub struct Forced {

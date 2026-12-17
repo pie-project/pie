@@ -5,14 +5,14 @@
 //! the prompt is the DeepSeek template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub use compat::formats::deepseek::demux;
 pub use compat::formats::deepseek as template;
+pub use compat::formats::deepseek::demux;
 pub use compat::formats::deepseek::prompt;
 
-use compat::turn::{Opened};
+use compat::turn::Opened;
+use compat::{ChatProtocol, ChatRequest, Host, ResponseFormat, emit_error};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
-use compat::{ChatProtocol, ChatRequest, Host, ResponseFormat, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, Variant, tool_call_grammar};

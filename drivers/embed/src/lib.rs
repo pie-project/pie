@@ -10,9 +10,9 @@
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
 //! its `driver_args`).
 
-use inferlet::eta::prelude::*;
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
 use compat::{ApiError, Incoming, emit_error};
+use inferlet::eta::prelude::*;
 use serde_json::Value;
 
 #[inferlet::driver]

@@ -10,9 +10,9 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
+use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::date::ymd;
 use inferlet::pieces::Mark;
-use crate::{ChatRequest, Message, Role, Thinking};
 use serde_json::{Map, Value, json};
 
 use super::{Bos, Format, NAMES, Tokenizer};

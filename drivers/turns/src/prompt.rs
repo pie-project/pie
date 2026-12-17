@@ -1,9 +1,9 @@
 //! A request rendered to tokens: a completion's prompt as it came, or a
 //! chat by the template.
 
+use compat::ChatRequest;
 use inferlet::media;
 use inferlet::pieces::{Mark, Pieces};
-use compat::ChatRequest;
 
 use crate::template::Template;
 
@@ -33,7 +33,8 @@ pub fn build_with<P>(
     see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
-    let text = |raw: &str| compat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
+    let text =
+        |raw: &str| compat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
     let pieces = match compat::prompt::completion(req, text) {
         Some(pieces) => pieces,
         None => match &t.chat {

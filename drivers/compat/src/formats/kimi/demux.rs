@@ -3,8 +3,8 @@
 //! `call` in `tools` a call. The tags themselves are never content. Each
 //! call made is named here, by the response's short id.
 
-use inferlet::tokenizer::TextDecoder;
 use crate::{ToolCall, call_id};
+use inferlet::tokenizer::TextDecoder;
 use serde_json::Value;
 
 use crate::formats::kimi::{CLOSE, OPEN, SEP};

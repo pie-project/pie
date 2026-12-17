@@ -6,9 +6,9 @@
 //! Where an output's thinking or tool calls would be read, there is
 //! nothing: these templates write neither.
 
-use inferlet::pieces::Pieces;
 use crate::args::{Args, TABLE, one_of};
 use crate::{ChatRequest, Message, Part, Role, ToolChoice};
+use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
 /// What a pattern writes before and after its message.

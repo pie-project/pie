@@ -5,9 +5,9 @@
 //! JSON between two control tokens, and each result a turn of its own in the
 //! order of the calls.
 
+use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use crate::{ChatRequest, Message, Role, Thinking};
 use serde_json::{Map, Value, json};
 
 /// The literals of the tokens that end the model's turn (the release's

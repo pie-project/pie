@@ -13,8 +13,8 @@
 
 use serde_json::{Value, json};
 
-use crate::incoming::Incoming;
 use crate::error::ApiError;
+use crate::incoming::Incoming;
 use crate::reply::{Finished, Logprob, Token};
 use crate::request::{
     ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, ResponseFormat, StructuralTag, Structure,

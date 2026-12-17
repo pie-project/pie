@@ -12,9 +12,9 @@ use compat::formats::inst as template;
 pub use compat::formats::inst::system;
 
 use compat::turn::{Named, Opened};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{BOS, Variant};
 

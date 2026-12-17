@@ -4,12 +4,11 @@
 //! holds a `think` element (with thinking on), a `response`, and the calls
 //! it makes in `tools`. K3 and K3.1 write the same.
 
-
 pub mod demux;
 pub mod segments;
 
-use inferlet::stand_in::{CHARS, literal};
 use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
+use inferlet::stand_in::{CHARS, literal};
 use serde_json::{Map, Value};
 
 use crate::formats::kimi::segments::Segments;

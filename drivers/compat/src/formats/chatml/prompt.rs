@@ -3,9 +3,9 @@
 //! user turn's pictures stand where the client put them among its texts, each
 //! as the span its handle spells.
 
+use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
 use inferlet::pieces::Pieces;
-use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use super::{Template, ToolSyntax};
 
