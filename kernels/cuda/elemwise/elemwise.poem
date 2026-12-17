@@ -2379,7 +2379,7 @@ def _l2_clip_bf16(call, dev):
     if scaled and call.dtype("scale") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.cu",
+        source = "composite.cu",
         entry = "pie_l2_clip_bf16",
         grid = [call.bucket_rows, w // hd, 1],
         block = [32, 1, 1],
@@ -2400,7 +2400,7 @@ def _message_mix(call, dev):
     if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.cu",
+        source = "composite.cu",
         entry = "pie_message_mix",
         grid = [call.bucket_rows, 1, 1],
         block = [_block_for(w), 1, 1],
