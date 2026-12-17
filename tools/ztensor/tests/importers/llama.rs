@@ -62,7 +62,7 @@ fn hybrid(c: &Hybrid) -> Tensors {
         let s = format!("{p}layers.{l}.");
         t.put(format!("{s}input_layernorm.weight"), &[h]);
         t.put(format!("{s}post_attention_layernorm.weight"), &[h]);
-        if (l + 1) % 4 == 0 {
+        if (l + 1).is_multiple_of(4) {
             t.linear(format!("{s}self_attn.q_proj"), 2 * c.q_heads * hd, h);
             t.linear(format!("{s}self_attn.k_proj"), c.kv_heads * hd, h);
             t.linear(format!("{s}self_attn.v_proj"), c.kv_heads * hd, h);
@@ -512,4 +512,74 @@ fn llama_reads_its_release_whole() {
         }
     }
     reads_whole("llama.poem", &["size=mixtral_mini"], &t.release());
+}
+
+#[test]
+fn llama3_reads_its_release_whole() {
+    // Llama 3.2 1B cut to two layers, its head the table.
+    let release = llama_trunk(2, 128_256, 2048, 32, 8, 64, 8192, false).release();
+    reads_whole("llama3.poem", &["size=1b", "layers=2"], &release);
+}
+
+#[test]
+fn llama4_reads_its_release_whole() {
+    // Llama 4's miniature as released: multimodal, every second layer routed
+    // over eight experts stacked (gate and up fused, `[experts, hidden, 2 *
+    // inter]`), beside a two-block ViT.
+    let (vocab, h, q, kv, hd, inter, moe_inter, shared, experts) =
+        (32768, 1024, 8, 2, 128, 2048, 1024, 1024, 8);
+    let (depth, th, ti, side, adapter) = (2, 512, 1024, 224, 512);
+    let p = "language_model.model.";
+    let mut t = Tensors::new("");
+    t.put(format!("{p}embed_tokens.weight"), &[vocab, h]);
+    t.put(format!("{p}norm.weight"), &[h]);
+    t.linear("language_model.lm_head", vocab, h);
+    for l in 0..4 {
+        let n = format!("{p}layers.{l}.");
+        t.put(format!("{n}input_layernorm.weight"), &[h]);
+        t.put(format!("{n}post_attention_layernorm.weight"), &[h]);
+        t.linear(format!("{n}self_attn.q_proj"), q * hd, h);
+        t.linear(format!("{n}self_attn.k_proj"), kv * hd, h);
+        t.linear(format!("{n}self_attn.v_proj"), kv * hd, h);
+        t.linear(format!("{n}self_attn.o_proj"), h, q * hd);
+        let f = format!("{n}feed_forward.");
+        if (l + 1) % 2 != 0 {
+            t.linear(format!("{f}gate_proj"), inter, h);
+            t.linear(format!("{f}up_proj"), inter, h);
+            t.linear(format!("{f}down_proj"), h, inter);
+            continue;
+        }
+        t.linear(format!("{f}router"), experts, h);
+        t.linear(format!("{f}shared_expert.gate_proj"), shared, h);
+        t.linear(format!("{f}shared_expert.up_proj"), shared, h);
+        t.linear(format!("{f}shared_expert.down_proj"), h, shared);
+        t.put(
+            format!("{f}experts.gate_up_proj"),
+            &[experts, h, 2 * moe_inter],
+        );
+        t.put(format!("{f}experts.down_proj"), &[experts, moe_inter, h]);
+    }
+    let v = "vision_model.";
+    t.linear(format!("{v}patch_embedding.linear"), th, 3 * 14 * 14);
+    let grid = side / 14;
+    t.put(
+        format!("{v}positional_embedding_vlm"),
+        &[grid * grid + 1, th],
+    );
+    t.norm(format!("{v}layernorm_pre"), th);
+    t.norm(format!("{v}layernorm_post"), th);
+    t.linear(format!("{v}vision_adapter.mlp.fc1"), adapter, 4 * th);
+    t.linear(format!("{v}vision_adapter.mlp.fc2"), adapter, adapter);
+    t.linear("multi_modal_projector.linear_1", h, adapter);
+    for l in 0..depth {
+        let n = format!("{v}model.layers.{l}.");
+        for leaf in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            t.biased(format!("{n}self_attn.{leaf}"), th, th);
+        }
+        t.biased(format!("{n}mlp.fc1"), ti, th);
+        t.biased(format!("{n}mlp.fc2"), th, ti);
+        t.norm(format!("{n}input_layernorm"), th);
+        t.norm(format!("{n}post_attention_layernorm"), th);
+    }
+    reads_whole("llama4.poem", &["size=mini"], &t.release());
 }

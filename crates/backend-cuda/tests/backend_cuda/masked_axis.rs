@@ -110,16 +110,17 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen36-",
         // The programs, by their entries.
         "glm4(",
-        "llama31_",
-        "llama33_",
+        "llama3(layers=4,size=70b)-",
+        "llama3(size=70b)-",
+        "llama3(size=8b)-",
         "minimax_m2(size=m25)",
         "minimax_m2(size=m27)-",
         "minimax_m3(",
-        "ornith15_",
-        "qwen3_next_",
-        "qwen35_",
-        "qwen36_",
-        "qwen38_",
+        "ornith15(",
+        "qwen3_next(",
+        "qwen35(",
+        "qwen36(",
+        "qwen38(",
     ];
     const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimik3-"];
 
