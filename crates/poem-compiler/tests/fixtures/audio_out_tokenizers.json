@@ -2,7 +2,7 @@
  {
   "source": "k2-fsa/OmniVoice tokenizer.json",
   "entries": [
-   "omnivoice_0p6b.poem"
+   "omnivoice(size=0p6b)"
   ],
   "vocab": 151676,
   "kind": {

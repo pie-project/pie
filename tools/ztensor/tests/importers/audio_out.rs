@@ -7,3 +7,4 @@ mod f5_tts;
 mod fish_drama3;
 mod kokoro;
 mod mimi;
+mod omnivoice;

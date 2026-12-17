@@ -84,8 +84,6 @@ const NO_TEXT: &[&str] = &[
     "moonshine_tiny",
     "nemotron35_asr_0p6b",
     "nemotron35_asr_mini",
-    "omnivoice_0p6b",
-    "omnivoice_mini",
     "owl2_mini",
     "owlv2_base_patch16_ensemble",
     "owlv2_large_patch14_ensemble",
