@@ -610,3 +610,38 @@ fn vggt() {
     t.biased(format!("{up}.flow_head"), c.track_flow_out, td);
     reads_whole("vggt.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn vjepa2() {
+    // `vjepa2(size=mini)` as Transformers' `VJEPA2Model`.
+    let (layers, h, inter) = (2, 256, 512);
+    let (pred_layers, ph, pred_inter, mask_tokens) = (2, 128, 256, 10);
+    let mut t = tensors();
+    let block = |t: &mut Tensors, stem: &str, h: usize, inter: usize| {
+        t.norm(format!("{stem}.norm1"), h);
+        for proj in ["query", "key", "value", "proj"] {
+            t.biased(format!("{stem}.attention.{proj}"), h, h);
+        }
+        t.norm(format!("{stem}.norm2"), h);
+        t.biased(format!("{stem}.mlp.fc1"), inter, h);
+        t.biased(format!("{stem}.mlp.fc2"), h, inter);
+    };
+    conv(
+        &mut t,
+        "encoder.embeddings.patch_embeddings.proj",
+        &[h, 3, 2, 16, 16],
+        true,
+    );
+    for l in 0..layers {
+        block(&mut t, &format!("encoder.layer.{l}"), h, inter);
+    }
+    t.norm("encoder.layernorm", h);
+    t.put("predictor.embeddings.mask_tokens", &[mask_tokens, 1, 1, ph]);
+    t.biased("predictor.embeddings.predictor_embeddings", ph, h);
+    for l in 0..pred_layers {
+        block(&mut t, &format!("predictor.layer.{l}"), ph, pred_inter);
+    }
+    t.norm("predictor.layernorm", ph);
+    t.biased("predictor.proj", h, ph);
+    reads_whole("vjepa2.poem", &["size=mini"], &t.release());
+}
