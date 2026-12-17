@@ -171,9 +171,10 @@ fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
         "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
     )
     .trace(Platform::Cuda);
-    let whole =
-        crate::testing::deployment("mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8")
-            .trace(Platform::Cuda);
+    let whole = crate::testing::deployment(
+        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+    )
+    .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
         let mut names: Vec<&str> = trace
             .nodes
