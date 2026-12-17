@@ -54,6 +54,9 @@ pub async fn reload(checkpoint: &Path, version: Option<u64>) -> Result<Reloaded>
     if !checkpoint.exists() {
         bail!("{}: no such checkpoint on the server", checkpoint.display());
     }
+    if !crate::engine::load::is_artifact(checkpoint) {
+        return Err(crate::engine::load::not_an_artifact(checkpoint));
+    }
     let _one = RELOADING.lock().await;
     let _launches = LAUNCHES.write().await;
     let stores = registry::all_for_model(0);

@@ -5,13 +5,11 @@
 use poem::star::{Deploy, Package};
 
 const TOY: &str = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]], parts = {"vision": [["<image>"]]})
 
 SPECS = [
     spec(
         "toy-1b",
-        template = TEMPLATE,
         tokenizer = TOKENIZER,
         parts = ["vision"],
         drafters = ["mtp"],
@@ -25,7 +23,6 @@ SPECS = [
     spec(
         "toy-1b-mini-l2",
         mini = True,
-        template = TEMPLATE,
         tokenizer = TOKENIZER,
         vocab = 16,
         hidden = 8,
@@ -111,17 +108,15 @@ fn a_manifest_refuses_a_deployment_its_model_cannot_serve() {
     };
     let why = refused(
         r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-SPECS = [spec("toy-1b", template = TEMPLATE, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")])]
+SPECS = [spec("toy-1b", tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp")])]
 "#,
     );
     assert!(why.contains("pairs with no mtp drafter"), "{why}");
     let why = refused(
         r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer()
-SPECS = [spec("toy-1b", template = TEMPLATE, tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"])])]
+SPECS = [spec("toy-1b", tokenizer = TOKENIZER, schema = [schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"])])]
 "#,
     );
     assert!(why.contains("vision"), "{why}");

@@ -6,11 +6,10 @@ use poem::star::{Deploy, Knobs, Package, Program, Source};
 use poem::{Dtype, Platform, Precision};
 
 const OLD: &str = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
 
 SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2,
+    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2,
          schema = [schema(weights = dtype.bf16, kv = dtype.bf16), schema(weights = dtype.bf16, kv = dtype.e4m3)]),
 ]
 

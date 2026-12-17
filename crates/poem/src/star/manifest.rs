@@ -24,34 +24,6 @@ use crate::star::run::Deploy;
 use crate::star::values::{DtypeValue, precision, precision_word, word};
 use crate::{Dtype, Precision};
 
-/// A template: a format the runtime ships, with the settings it reads.
-#[derive(Clone, Debug, Default, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct Template {
-    pub format: String,
-    pub thinking: bool,
-    pub preserve_thinking: bool,
-    pub reasoning_effort: bool,
-    pub tools: bool,
-    pub xml_tools: bool,
-    pub generation_suffix: String,
-    pub quiet_suffix: String,
-    pub identity: String,
-    pub stop: Vec<String>,
-    pub bos: Option<String>,
-    pub eos: Option<String>,
-}
-
-starlark_simple_value!(Template);
-
-impl fmt::Display for Template {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "template({:?})", self.format)
-    }
-}
-
-#[starlark_value(type = "template")]
-impl<'v> StarlarkValue<'v> for Template {}
-
 /// What a model asks of its tokenizer: markers the vocabulary holds, markers
 /// pinned at an id, and the markers each part adds when served.
 #[derive(Clone, Debug, Default, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
@@ -103,9 +75,6 @@ pub struct Model {
     /// Whether a deployment may tap it: end its forward at a named
     /// intermediate and read that out instead (`-tap.{key}`).
     pub taps: bool,
-    /// The template the host's chat, tools and reasoning interfaces speak
-    /// it by; none where a driver assembles its turns (a program's).
-    pub template: Option<Template>,
     pub tokenizer: Tokenizer,
     /// The architecture its media front-ends are chosen by.
     pub arch: String,
@@ -129,7 +98,6 @@ impl PartialEq for Model {
             && self.parts == other.parts
             && self.drafters == other.drafters
             && self.taps == other.taps
-            && self.template == other.template
             && self.tokenizer == other.tokenizer
             && self.arch == other.arch
             && self.layers == other.layers
@@ -523,47 +491,13 @@ pub fn precision_of(spelled: &str) -> Option<Precision> {
 
 #[starlark_module]
 pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
-    /// The template `format` with the settings it reads: ChatML `thinking`,
-    /// `preserve_thinking`, `reasoning_effort`, `tools`, `xml_tools`, `generation_suffix`, `quiet_suffix`, `stop`; `lines`
-    /// `stop`, `bos`, `eos`; `raw` `stop`; `minimax2` `identity`.
-    fn template(
-        #[starlark(require = pos)] format: String,
-        #[starlark(require = named, default = false)] thinking: bool,
-        #[starlark(require = named, default = false)] preserve_thinking: bool,
-        #[starlark(require = named, default = false)] reasoning_effort: bool,
-        #[starlark(require = named, default = false)] tools: bool,
-        #[starlark(require = named, default = false)] xml_tools: bool,
-        #[starlark(require = named, default = String::new())] generation_suffix: String,
-        #[starlark(require = named, default = String::new())] quiet_suffix: String,
-        #[starlark(require = named, default = String::new())] identity: String,
-        #[starlark(require = named, default = UnpackList::default())] stop: UnpackList<String>,
-        #[starlark(require = named, default = NoneOr::None)] bos: NoneOr<String>,
-        #[starlark(require = named, default = NoneOr::None)] eos: NoneOr<String>,
-    ) -> anyhow::Result<Template> {
-        Ok(Template {
-            format,
-            thinking,
-            preserve_thinking,
-            reasoning_effort,
-            tools,
-            xml_tools,
-            generation_suffix,
-            quiet_suffix,
-            identity,
-            stop: stop.items,
-            bos: bos.into_option(),
-            eos: eos.into_option(),
-        })
-    }
-
-    /// The model specification `id`: metadata (`template`, `tokenizer`, `mini`,
+    /// The model specification `id`: metadata (`tokenizer`, `mini`,
     /// `parts`, `drafters`, `taps`, `arch`, `layers`, `vocab`, `schema`) plus
     /// arbitrary architecture hyperparameters `**arch_cfg` preserved as the
     /// frozen `struct` `c` passed to `model(c, deploy)` and `media(c, deploy)`.
     #[allow(clippy::too_many_arguments)]
     fn spec<'v>(
         #[starlark(require = pos)] id: String,
-        #[starlark(require = named)] template: &Template,
         #[starlark(require = named)] tokenizer: &Tokenizer,
         #[starlark(require = named, default = false)] mini: bool,
         #[starlark(require = named, default = UnpackList::default())] parts: UnpackList<String>,
@@ -616,7 +550,6 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
             parts: parts.items,
             drafters: drafters.items,
             taps,
-            template: Some(template.clone()),
             tokenizer: tokenizer.clone(),
             arch,
             layers,

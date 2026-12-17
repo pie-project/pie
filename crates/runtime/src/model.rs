@@ -68,13 +68,7 @@ pub(crate) fn allows_absent_tokenizer(
 /// contract. Goes with the packages: a program states its tokenizers.
 fn package_allows_absent_tokenizer(deployment: &crate::catalog::Deployment) -> bool {
     deployment.model.vocab <= 2048
-        || (deployment.markers().is_empty()
-            && deployment.model.tokenizer.pinned.is_empty()
-            && deployment
-                .model
-                .template
-                .as_ref()
-                .is_none_or(|t| t.format == "raw" && t.stop.is_empty()))
+        || (deployment.markers().is_empty() && deployment.model.tokenizer.pinned.is_empty())
 }
 
 pub(crate) fn deployment_allows_absent_tokenizer(model_id: &str, tokenizer_path: &Path) -> bool {
