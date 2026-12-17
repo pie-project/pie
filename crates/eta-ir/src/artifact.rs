@@ -368,6 +368,15 @@ pub struct LaunchRegion {
     pub splits_rows: bool,
     #[cfg_attr(feature = "serde", serde(default = "one"))]
     pub phases: u32,
+    /// Values its kernels read in scratch past its inputs: the per-row and
+    /// single values the chains it reads where they lie are computed from,
+    /// held through its launch.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub holds: Vec<u32>,
+    /// The reductions its streams fold as they read their rows, keeping
+    /// only their second level's words ([`reduction_floats`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub folds: Vec<u32>,
 }
 
 #[cfg(feature = "serde")]
@@ -438,11 +447,19 @@ pub const fn reduction_chunks(width: u64) -> u64 {
     width.div_ceil(REDUCE_CHUNK)
 }
 
-/// The floats an f32 reduction of a `width`-wide row keeps in a block's
-/// temporary arena.
+/// The values the second level of a `width`-wide row's reduction leaves: a
+/// value a run of [`REDUCE_CHUNK`] first-level values.
+#[must_use]
+pub const fn reduction_runs(width: u64) -> u64 {
+    reduction_chunks(reduction_chunks(width))
+}
+
+/// The floats an f32 reduction a stream folds over a `width`-wide row keeps
+/// in a block's temporary arena: its second level, and room for the levels
+/// above it (or a split row's two banks of it).
 #[must_use]
 pub const fn reduction_floats(width: u64) -> u64 {
-    2 * reduction_chunks(width)
+    2 * reduction_runs(width)
 }
 
 /// The bytes a block of the generated region `region` keeps in its
@@ -453,11 +470,11 @@ pub fn generated_temporary_bytes(
     region: &LaunchRegion,
     widest: u64,
 ) -> u64 {
-    let (mut floats, mut integers) = (0u64, false);
-    for op in region
+    let (mut folded, mut floats, mut integers) = (0u64, 0u64, false);
+    for (&node, op) in region
         .nodes
         .iter()
-        .filter_map(|&node| plan.ops.get(node as usize))
+        .filter_map(|node| Some((node, plan.ops.get(*node as usize)?)))
     {
         if !matches!(
             op.tag,
@@ -470,15 +487,23 @@ pub fn generated_temporary_bytes(
             .first()
             .and_then(|&value| plan.value_types.get(value as usize))
             .is_some_and(|value| crate::types::is_float(value.dtype));
-        if float {
+        if float && region.folds.contains(&node) {
+            folded += 1;
+        } else if float {
             floats += 1;
         } else {
             integers = true;
         }
     }
+    // A reduction a stream folds keeps its second level; one the block
+    // reduces from a written row keeps its first (`ptir_canonical_reduce`).
     let streamed = 4u64
         .saturating_mul(reduction_floats(widest))
-        .saturating_mul(floats);
+        .saturating_mul(folded)
+        .saturating_add(
+            4u64.saturating_mul(2 * reduction_chunks(widest))
+                .saturating_mul(floats),
+        );
     let folded = if integers {
         widest.saturating_mul(4)
     } else {

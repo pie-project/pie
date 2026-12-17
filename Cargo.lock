@@ -482,6 +482,7 @@ dependencies = [
  "eta-compiler",
  "eta-exec",
  "naga",
+ "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",

@@ -1215,6 +1215,20 @@ impl Frame {
         offsets: &[u32],
         groups: [u32; 3],
     ) -> Result<()> {
+        self.dispatch_over(label, pipeline, group, offsets, None, groups)
+    }
+
+    /// Dispatches `pipeline` over `group`, read at its dynamic `offsets`,
+    /// and `second` as group 1 where it is given.
+    pub(crate) fn dispatch_over(
+        &self,
+        label: &'static str,
+        pipeline: &wgpu::ComputePipeline,
+        group: &wgpu::BindGroup,
+        offsets: &[u32],
+        second: Option<&wgpu::BindGroup>,
+        groups: [u32; 3],
+    ) -> Result<()> {
         let groups = backend_gpu::workgroups(
             label,
             groups,
@@ -1239,6 +1253,9 @@ impl Frame {
         let pass = pass.as_mut().expect("just opened");
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, offsets);
+        if let Some(second) = second {
+            pass.set_bind_group(1, second, &[]);
+        }
         pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
         Ok(())
     }

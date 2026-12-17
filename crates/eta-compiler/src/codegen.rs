@@ -19,3 +19,4 @@ pub mod temporary;
 pub mod wellformed;
 pub mod wgsl;
 pub mod wgsl_analysis;
+pub mod wgsl_rows;

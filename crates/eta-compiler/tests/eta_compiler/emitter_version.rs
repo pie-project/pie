@@ -8,14 +8,14 @@ use eta_compiler::plan::compile_bound;
 use eta_ir::{op::Op, types::Shape};
 
 const PINNED: &[(&str, u16, u64)] = &[
-    ("cuda", 91, 0x74b3_421c_412c_2832),
-    ("hip", 51, 0x8893_b738_f804_fae0),
+    ("cuda", 92, 0x03ce_c31b_cbf1_6996),
+    ("hip", 52, 0x4f2a_6541_85dd_03f9),
     ("metal", 84, 0x7c35_9d52_cbdf_e832),
 ];
 
 /// The stepwise WGSL emitter's version and the fingerprint of what it
 /// writes: every call's module, in the order a stage's steps index them.
-const WGSL_PINNED: (u16, u64) = (14, 0xaba9_2f99_26ce_5de6);
+const WGSL_PINNED: (u16, u64) = (17, 0x833a_286a_1916_a4ba);
 
 fn wgsl_fingerprint() -> u64 {
     let mut bytes = Vec::new();
