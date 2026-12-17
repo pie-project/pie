@@ -282,6 +282,16 @@ fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
 }
 
 #[test]
+fn granite_docling_reads_a_still_as_one_tile() {
+    // The release's processor with `crop_to_patches` off: one 512-pixel
+    // tile, whatever the page's aspect.
+    assert_eq!(
+        frame_of("granite_docling").size(280, 728).unwrap(),
+        (512, 512)
+    );
+}
+
+#[test]
 fn a_release_that_reads_no_stills_has_no_vision() {
     for args in [
         json!({ "format": "qwen3" }),

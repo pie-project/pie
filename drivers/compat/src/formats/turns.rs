@@ -110,6 +110,16 @@ const FORMATS: &[Named] = &[
             "pictures": "first",
         })
     }),
+    ("granite_docling", || {
+        json!({
+            "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",
+            "user": "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n",
+            "assistant": "<|start_of_role|>assistant<|end_of_role|>{}<|end_of_text|>\n",
+            "cue": "<|start_of_role|>assistant<|end_of_role|>",
+            "stop": "<|end_of_text|>",
+            "pictures": "first",
+        })
+    }),
 ];
 
 impl Template {
