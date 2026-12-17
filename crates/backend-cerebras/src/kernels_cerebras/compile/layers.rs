@@ -258,7 +258,7 @@ mod tests {
             "qwen35(size=d9b)-bf16-kv-bf16",
             "qwen35(size=d0p8b)-bf16-kv-bf16",
             "qwen3-8b-bf16-kv-bf16",
-            "llama31_8b-bf16-kv-bf16",
+            "llama3(size=8b)-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
             "gemma4-e4b-bf16-kv-bf16",
             "gemma4-12b-bf16-kv-bf16",

@@ -925,7 +925,7 @@ mod tests {
     /// Llama: one body, attention and MLP each crossing rows -> columns -> rows.
     #[test]
     fn a_dense_layer_is_the_unit_snake() {
-        let p = program("llama31_8b-bf16-kv-bf16").unwrap();
+        let p = program("llama3(size=8b)-bf16-kv-bf16").unwrap();
         assert_eq!(p.bodies.len(), 1);
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
@@ -968,7 +968,7 @@ mod tests {
             ("qwen35(size=d4b)-bf16-kv-bf16", 2),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
             ("qwen3(size=8b)-bf16-kv-bf16", 1),
-            ("llama31_8b-bf16-kv-bf16", 1),
+            ("llama3(size=8b)-bf16-kv-bf16", 1),
             ("gemma4_e2b-bf16-kv-bf16", 4),
             ("gemma4_e4b-bf16-kv-bf16", 4),
             ("gemma4_12b-bf16-kv-bf16", 2),

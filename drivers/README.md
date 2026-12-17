@@ -179,11 +179,7 @@ template of its own.
 | `llama(size=mistral_7b_v0p3_instruct)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
 | `llama(size=mixtral_8x22b)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
 | `llama(size=mixtral_8x7b_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
-| `llama31_8b` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
-| `llama32_1b` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
-| `llama32_3b` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
-| `llama33_70b` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
-| `llama33_70b_mini_l4` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
+| `llama3` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
 | `llama4_maverick_17b_128e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `llama4_mini` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `llama4_scout_17b_16e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
