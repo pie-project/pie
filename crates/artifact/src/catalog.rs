@@ -276,7 +276,10 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         });
     }
     let path = PathBuf::from(spec);
-    let root = path.parent().unwrap_or(Path::new("."));
+    let root = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let entry = path
         .file_name()
         .and_then(|f| f.to_str())
@@ -308,7 +311,7 @@ pub fn identify_entry(
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
 ) -> Result<Deployment, Unidentified> {
-    let mut shelf = Shelf::over(held_source());
+    let mut shelf = Shelf::over(held_source()).with_importers(importers());
     let mut stems = entries();
     for (path, text) in overlay_files() {
         if let Some(stem) = path.strip_suffix(".poem")
@@ -414,9 +417,26 @@ fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Progra
         return None;
     }
     Some(
-        poem::star::Program::open_with_args(&held_source(), &file, args)
+        poem::star::Program::open_with_importers(&held_source(), &file, args, &importers())
             .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
+}
+
+/// The directories of importers the held entries are read by, each the
+/// `importers/` beside a models directory: the overlay's, then the shipped
+/// one's. An entry is read by the first holding its importer.
+fn importers() -> Vec<PathBuf> {
+    let overlay = OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .and_then(|o| o.dir.clone());
+    overlay
+        .into_iter()
+        .chain(shipped().dir.clone())
+        .filter_map(|models| Some(models.parent()?.join("importers")))
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 /// Serves the architecture `arch` names under its arguments over the

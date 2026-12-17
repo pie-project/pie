@@ -1154,8 +1154,13 @@ pub fn open_spelled_with(
     let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
     let (stem, args) =
         spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
-    Program::open_with_importers(source, &format!("{stem}.poem"), &args, importers)
-        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+    Program::open_with_importers(
+        source,
+        &format!("{stem}.poem"),
+        &args,
+        &[importers.to_path_buf()],
+    )
+    .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
 }
 
 /// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).

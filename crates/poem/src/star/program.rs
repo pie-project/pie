@@ -830,6 +830,7 @@ pub enum Fit {
 /// evaluated once for all of them.
 pub struct Shelf {
     source: Source,
+    importers: Vec<std::path::PathBuf>,
     library: crate::star::package::Evaluated,
 }
 
@@ -838,8 +839,17 @@ impl Shelf {
     pub fn over(source: Source) -> Shelf {
         Shelf {
             source,
+            importers: Vec::new(),
             library: crate::star::package::Evaluated::default(),
         }
+    }
+
+    /// This shelf, each program's importer looked for in `importers`, the
+    /// first directory holding one ([`Program::open_with_importers`]).
+    #[must_use]
+    pub fn with_importers(mut self, importers: Vec<std::path::PathBuf>) -> Shelf {
+        self.importers = importers;
+        self
     }
 
     /// [`Program::open`].
@@ -849,7 +859,13 @@ impl Shelf {
 
     /// [`Program::open_with_args`].
     pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, args, None, &mut self.library)
+        Program::opened(
+            &self.source,
+            entry,
+            args,
+            Importers::In(&self.importers),
+            &mut self.library,
+        )
     }
 }
 
@@ -868,38 +884,56 @@ impl Program {
             source,
             entry,
             args,
-            None,
+            Importers::In(&[]),
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
-    /// [`Program::open_with_args`], a release read onto it by
-    /// `importers/<entry's stem>.star` under `importers`, where there is one,
+    /// [`Program::open_with_args`], a release read onto it by `<entry's
+    /// stem>.star` in the first of the directories `importers` holding one,
     /// whatever `source` holds: for an entry held in memory, which has no
     /// importer beside it.
     pub fn open_with_importers(
         source: &Source,
         entry: &str,
         args: &Args,
-        importers: &std::path::Path,
+        importers: &[std::path::PathBuf],
     ) -> anyhow::Result<Program> {
         Program::opened(
             source,
             entry,
             args,
-            Some(importers),
+            Importers::In(importers),
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open_with_args`], a release read onto it by the importer
+    /// at `importer` (its `checkpoints(b, s, m)`), whatever importer the
+    /// entry's directory holds.
+    pub fn open_with_importer(
+        source: &Source,
+        entry: &str,
+        args: &Args,
+        importer: &std::path::Path,
+    ) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            args,
+            Importers::File(importer),
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
     /// [`Program::open_with_args`], the library files `library` holds
     /// evaluated already not evaluated again, and those it lacks left in it;
-    /// its importer looked for under `importers` where that is given.
+    /// its importer looked for in `importers` where any is given.
     fn opened(
         source: &Source,
         entry: &str,
         args: &Args,
-        importers: Option<&std::path::Path>,
+        importers: Importers<'_>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
         let key = source.resolve(None, entry)?;
@@ -920,8 +954,9 @@ impl Program {
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
         let importer_file = match importers {
-            Some(dir) => importer_in(dir, &key),
-            None => importer_at(source, &key),
+            Importers::In([]) => importer_at(source, &key),
+            Importers::In(dirs) => dirs.iter().find_map(|dir| importer_in(dir, &key)),
+            Importers::File(file) => Some(file.to_path_buf()),
         };
         let importer = importer_file.as_deref().map(imported_by).transpose()?;
         let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
@@ -2564,10 +2599,7 @@ fn stated_of(
         });
     });
     let _probing = Probing;
-    let _held = Held::set(&Knobs {
-        kv: Some(frozen_kv(frozen).unwrap_or(Dtype::Bf16)),
-        ..Knobs::default()
-    });
+    let _held = Held::set(&Knobs::default());
     Module::with_temp_heap(|module| -> anyhow::Result<()> {
         let heap = module.heap();
         let model = heap.access_owned_frozen_value(model);
@@ -2735,11 +2767,6 @@ fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
         by_group.insert(group.to_string(), acted(value)?);
     }
     Ok(Acts::ByGroup(by_group))
-}
-
-/// The dtype `model` keeps its kv in, if it states one.
-fn frozen_kv(model: &FrozenModel) -> Option<Dtype> {
-    model.kv.downcast_ref::<DtypeValue>().map(|d| d.0)
 }
 
 /// The entries of `dict`, if it is one.
@@ -3038,7 +3065,6 @@ impl Drop for Facts {
 /// traced, and the ones before restored after.
 struct Held {
     compute: Option<Dtype>,
-    kv: Option<Dtype>,
     precisions: BTreeMap<String, crate::Precision>,
     act: BTreeMap<String, poem_ir::ActQuant>,
     target: Option<Dtype>,
@@ -3056,10 +3082,8 @@ impl Held {
     /// `policy`'s precision.
     fn with(knobs: &Knobs, policy: BTreeMap<String, crate::Precision>) -> Held {
         let compute = knobs.compute.unwrap_or(Dtype::Bf16);
-        let kv = knobs.kv.unwrap_or(Dtype::Bf16);
         Held {
             compute: crate::star::layout::COMPUTE.with(|c| c.replace(Some(compute))),
-            kv: crate::star::layout::KV.with(|c| c.replace(Some(kv))),
             precisions: crate::star::layout::PRECISIONS
                 .with(|p| p.replace(knobs.precisions.clone())),
             act: crate::star::layout::ACT
@@ -3075,7 +3099,6 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         crate::star::layout::COMPUTE.with(|c| c.set(self.compute));
-        crate::star::layout::KV.with(|c| c.set(self.kv));
         crate::star::layout::PRECISIONS
             .with(|p| *p.borrow_mut() = std::mem::take(&mut self.precisions));
         crate::star::layout::ACT.with(|a| *a.borrow_mut() = std::mem::take(&mut self.act));
@@ -3118,7 +3141,7 @@ fn evaluate(
         .cloned()
         .collect();
     library.modules.retain(|file, _| !over.contains(file));
-    let model = entry_model(&modules[key], key, args)?;
+    let model = entry_model(&modules[key], key, args, knobs.kv.unwrap_or(Dtype::Bf16))?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
             "`{key}`: `model(...)` returns {}, not `program(state, forward, ...)`",
@@ -3134,7 +3157,13 @@ const ENTRY: &str = "model";
 
 /// The model the entry `entry` (at `key`) makes of `args`: what its
 /// `def model(...)` returns, called with them as keyword arguments.
-fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<OwnedFrozenValue> {
+fn entry_model(
+    entry: &FrozenModule,
+    key: &str,
+    args: &Args,
+    kv: Dtype,
+) -> anyhow::Result<OwnedFrozenValue> {
+    let deployed = crate::star::state::DeployedKv(kv);
     let function = entry
         .get(ENTRY)
         .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
@@ -3156,6 +3185,7 @@ fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<O
                 .collect();
             let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
             let mut eval = Evaluator::new(&module);
+            eval.extra = Some(&deployed);
             let model = eval
                 .eval_function(function, &[], &named)
                 .map_err(|e| anyhow::anyhow!("`{key}`: `model({args})`: {e}"))?;
@@ -3204,7 +3234,16 @@ fn tokenizer_fields(model: &OwnedFrozenValue) -> Vec<(String, FrozenValue, Token
     fields
 }
 
-/// The `checkpoints` of `model`, a model value on a heap.
+/// Where a program's importer is found.
+#[derive(Clone, Copy)]
+enum Importers<'a> {
+    /// `<entry's stem>.star` in the first of these directories holding one;
+    /// none given, in the `importers/` beside a directory of entries.
+    In(&'a [std::path::PathBuf]),
+    /// This file.
+    File(&'a std::path::Path),
+}
+
 /// The importer of the entry `entry` of `source`: `importers/<its stem>.star`
 /// beside the directory of entries, where there is one.
 fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
