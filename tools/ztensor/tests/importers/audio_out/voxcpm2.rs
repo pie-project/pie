@@ -1,7 +1,7 @@
 //! VoxCPM2 fixtures: the release's state_dict at a size's dimensions, its
 //! values zero.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole};
+use crate::common::{Release, Tensors, reads_whole};
 
 /// A VoxCPM2 model's dimensions, as its spec and its entry state them.
 struct Voxcpm2 {

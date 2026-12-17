@@ -2,7 +2,7 @@
 //! (`model.model.`, `conditioner.`, `pretransform.`) at a size's dimensions,
 //! its values zero.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole};
+use crate::common::{Release, Tensors, reads_whole};
 
 /// A Stable Audio model's dimensions, as its spec and its entry state them.
 struct StableAudio {

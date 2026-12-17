@@ -32,10 +32,25 @@ struct Zonos3 {
 
 const ZONOS3_SIM: Zonos3 = Zonos3 {
     layers: 4,
+    vocab: 8197,
+    hidden: 1024,
+    attn_every: 4,
+    q_heads: 16,
+    kv_heads: 4,
+    head_dim: 32,
+    gdn_heads: 4,
+    gdn_dim: 128,
+    conv_kernel: 4,
+    dense_layers: 1,
+    dense_inter: 2048,
     experts: 16,
+    moe_latent: 256,
     moe_inter: 512,
     out_vocab: 8197,
-    ..ZONOS3_MINI
+    n_codebooks: 10,
+    audio_vocab: 4098,
+    speaker_dim: 192,
+    cond_buckets: &[11, 11, 31],
 };
 
 /// The release, its audio front end held if `audio`.

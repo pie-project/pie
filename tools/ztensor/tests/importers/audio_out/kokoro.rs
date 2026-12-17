@@ -2,7 +2,7 @@
 //! safetensors: `bert.`, `bert_encoder.`, `text_encoder.`, `predictor.`,
 //! `decoder.`) at a size's dimensions, its values zero.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole};
+use crate::common::{Release, Tensors, reads_whole};
 
 /// A Kokoro model's dimensions, as its spec and its entry state them.
 struct Kokoro {

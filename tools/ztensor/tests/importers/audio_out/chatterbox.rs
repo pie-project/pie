@@ -1,7 +1,7 @@
 //! Chatterbox fixtures: the release's `t3_cfg` and `s3gen` state_dicts merged
 //! into one checkpoint at a size's dimensions, its values zero.
 
-use crate::common::{Dtype, Release, Tensors, reads_whole};
+use crate::common::{Release, Tensors, reads_whole};
 
 /// A Chatterbox model's dimensions, as its spec and its entry state them.
 struct Chatterbox {
@@ -196,7 +196,7 @@ fn release(c: &Chatterbox) -> Release {
         let out = ch / 2;
         t.conv1d(format!("mel2wav.ups.{i}"), ch, out, k, true);
         // A transposed convolution's bias is its output's.
-        t.held.last_mut().expect("the bias").1 = &[out];
+        t.held.last_mut().expect("the bias").1 = vec![out];
         for &rk in c.hifi_res_kernels {
             let p = format!("mel2wav.resblocks.{rb}.");
             for j in 0..c.hifi_res_dilations {
