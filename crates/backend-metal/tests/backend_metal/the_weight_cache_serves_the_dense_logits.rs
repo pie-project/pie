@@ -463,7 +463,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_minimax() {
     let _device = crate::device_alone();
-    experts("minimax_m3_mini");
+    experts("minimax_m3(experts=8,layers=6,size=m3)");
 }
 
 #[test]

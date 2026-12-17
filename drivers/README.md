@@ -227,10 +227,10 @@ template of its own.
 | `minimax_m2(size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
 | `minimax_m2(experts=16,layers=4,size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
 | `minimax_m2(size=m27)` | `driver = "minimax"` | `driver_args = { format = "m27" }` |
-| `minimax_m31_flash` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `minimax_m31_flash_mini` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `minimax_m3_lm` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
-| `minimax_m3_mini` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
+| `minimax_m3(size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
+| `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
+| `minimax_m3(size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
+| `minimax_m3(experts=8,layers=6,size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `ministral_8b` | `driver = "inst"` | `driver_args = { format = "v3_tight" }` |
 | `mistral1_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mistral3_mini` | `driver = "inst"` | `driver_args = { format = "v7" }` |

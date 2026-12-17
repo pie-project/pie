@@ -225,7 +225,7 @@ const ROWS: [&str; 11] = [
     "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
     "gemma4-e4b-mini-l6-bf16-kv-bf16",
     "hy4_mini-bf16-kv-bf16",
-    "minimax_m3_mini-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
     "nemotron_h_nano_mini-bf16-kv-bf16",
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
     "qwen35(size=d0p8b)-bf16-kv-bf16",
@@ -346,5 +346,5 @@ fn check(name: &str) {
 /// difference routes apart from its legs'.
 const ROUTED: [&str; 2] = [
     "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
-    "minimax_m3_mini-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
 ];

@@ -79,7 +79,7 @@ const MODELS: &[&str] = &[
     // Dots3's normed k.
     "dots3_note_prev_mini",
     // Lightning attention beside full, routed experts.
-    "minimax_m3_mini",
+    "minimax_m3(experts=8,layers=6,size=m3)",
     // Windowed and full GQA, routed experts.
     "mimo26-flash-mini",
 ];

@@ -114,7 +114,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "llama33_",
         "minimax_m2(size=m25)",
         "minimax_m2(size=m27)-",
-        "minimax_m3_",
+        "minimax_m3(",
         "ornith15_",
         "qwen3_next_",
         "qwen35_",
