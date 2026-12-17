@@ -704,6 +704,79 @@ mod tests {
         );
     }
 
+    /// Every value of a scoring stage a bind checks against its heap lies
+    /// inside it: those read where they lie and the seated output stand for
+    /// planes of the vocabulary and lie in no heap
+    /// (`session::heap_values`), a heap that is smaller than such a plane
+    /// once no step keeps one.
+    #[test]
+    fn a_scoring_stages_heap_values_lie_in_its_heap() {
+        for (vocab, len) in [(151_936u32, 40u32), (248_320, 8), (262_144, 64)] {
+            let traced = shipped::score(vocab, len);
+            let package = shipped::package(&traced, vocab);
+            let plan = &package.plans[0];
+            let extents = Extents {
+                sampled_rows: len,
+                row_count: len,
+                token_count: len,
+                ..Extents::default()
+            };
+            let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
+            let count = u32::try_from(tables.descriptors.len()).expect("a value count");
+            let values = session::heap_values(plan, count);
+            assert!(!values.is_empty());
+            for value in values {
+                let at = value as usize;
+                let end = tables.offsets[at] + tables.descriptors[at].device_bytes();
+                assert!(
+                    end <= tables.scratch,
+                    "{len} rows of {vocab}: value {value} ends at byte {end} of a heap of {}",
+                    tables.scratch
+                );
+            }
+        }
+    }
+
+    /// A scoring epilogue's top-k of every row selects each row on its own
+    /// (`steps::Ladder::SelectRows`): its temporary area is each row's
+    /// select state, the same at every vocabulary, where a sort of its rows
+    /// kept 16 bytes an element of them (159 MB at 40 rows of 248,320).
+    #[test]
+    fn a_scoring_top_k_keeps_a_rows_state_and_no_sort_of_its_vocabulary() {
+        let len = 40u32;
+        let mut kept = Vec::new();
+        for vocab in [151_936u32, 248_320] {
+            let traced = shipped::score(vocab, len);
+            let package = shipped::package(&traced, vocab);
+            let plan = &package.plans[0];
+            let extents = Extents {
+                sampled_rows: len,
+                row_count: len,
+                token_count: len,
+                ..Extents::default()
+            };
+            let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
+            let stepping = session::Stepping::of(plan);
+            let launches = stepping.launches(&tables.descriptors);
+            let top = launches
+                .each
+                .iter()
+                .find(|launch| plan.ops[launch.nodes[0] as usize].tag == eta_ir::op::tags::TOP_K)
+                .expect("a top-k launch");
+            kept.push((vocab, top.keeps));
+        }
+        // The same area at every vocabulary, and less than a word an element
+        // of the narrower's rows.
+        assert_eq!(kept[0].1, kept[1].1, "{len} rows: {kept:?}");
+        let keeps = kept[0].1.expect("a temporary area");
+        assert_eq!(keeps.reserve, 0, "{keeps:?}");
+        assert!(
+            keeps.bytes < u64::from(len) * u64::from(kept[0].0) * 4,
+            "{len} rows of {}: {keeps:?}",
+            kept[0].0
+        );
+    }
+
     /// Laid over the shipped programs, no two values alive together share a
     /// byte, a reshape read as its source lies at its source's offset and
     /// keeps the source alive through its own readers, and no value alive

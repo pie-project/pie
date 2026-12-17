@@ -2299,6 +2299,329 @@ fn sel_top_k(p : u32) {
   if (sel_lt == 0u) { hst(sel_at(SEL_MODE), SEL_DECIDED); }
 }
 
+// A top-k of every row by radix select (steps::Ladder::SelectRows): no
+// sort behind it, so it answers every row itself, in the sort's order by
+// (sort_key, index). Each row's state lies in the node's temporary area,
+// SEL_WORDS a row (rows_at); a row's elements spread over `groups`
+// workgroups (rows_groups), and a step's workgroups walk its rows' groups,
+// every grid-th. Four 8-bit passes find each row's want-th smallest key,
+// the cut; a NaN is its key, past every number, as the sort orders it.
+// The keys below the cut are fewer than want and all kept; of the keys at
+// it, ties, the first by index are kept: unordered where the candidates
+// hold them all (the row's sort orders them), in index order where they do
+// not (rows_place). The candidates sorted, a row's first want indices are
+// written, then the values at them (rows_finish: a bf16 word may hold two
+// rows' values).
+
+fn rows_at(row : u32, k : u32) -> u32 { return tmp_base + row * SEL_WORDS + k; }
+fn rows_part(row : u32, g : u32, b : u32) -> u32 { return rows_at(row, 16u + g * 256u + b); }
+fn rows_count(row : u32, g : u32, which : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 256u + g * 2u + which); }
+fn rows_cand_key(row : u32, i : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 258u + i); }
+fn rows_cand_idx(row : u32, i : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 258u + SEL_CAP + i); }
+
+// `x` as the workgroup's first invocation holds it, uniform across it. The
+// barrier first: every invocation has read the cell's last value before
+// it is written again.
+fn rows_uniform(x : u32) -> u32 {
+  workgroupBarrier();
+  if (sel_lt == 0u) { sel_wg_skip = x; }
+  return workgroupUniformLoad(&sel_wg_skip);
+}
+
+// The workgroup and the grid's workgroups, uniform: read through
+// workgroupUniformLoad, as a private variable's load is not (WGSL's
+// uniformity analysis), and every rows_* loop that holds a barrier starts
+// and strides by them.
+fn rows_grid() -> vec2<u32> { return vec2<u32>(rows_uniform(sel_group), rows_uniform(sel_groups)); }
+
+// The workgroups a row spreads over: the grid's share a row, at least one
+// and at most SEL_GROUPS. Every step of the ladder runs on one grid
+// (wgsl::step_jobs), so each reckons it alike.
+fn rows_groups(rows : u32, grid : u32) -> u32 { return clamp(grid / max(rows, 1u), 1u, SEL_GROUPS); }
+
+// Whether `row` still runs: every row runs the first pass.
+fn rows_runs(row : u32, sweep : u32) -> bool {
+  let mode = select(hld(rows_at(row, SEL_MODE)), SEL_RUNS, sweep == 0u);
+  return rows_uniform(mode) == SEL_RUNS;
+}
+
+fn rows_span(len : u32, groups : u32, g : u32) -> vec2<u32> {
+  let chunk = (len + groups - 1u) / groups;
+  let lo = min(g * chunk, len);
+  return vec2<u32>(lo, min(lo + chunk, len));
+}
+
+fn rows_hist(p : u32, sweep : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  let shift = 24u - 8u * sweep;
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, sweep)) { continue; }
+    let span = rows_span(len, groups, g);
+    let prefix = hld(rows_at(row, SEL_PREFIX));
+    let at = row * len;
+    atomicStore(&sel_wg_hist[sel_lt], 0u);
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (sweep == 0u || (key >> (shift + 8u)) == (prefix >> (shift + 8u))) {
+        atomicAdd(&sel_wg_hist[(key >> shift) & 255u], 1u);
+      }
+    }
+    workgroupBarrier();
+    hst(rows_part(row, g, sel_lt), atomicLoad(&sel_wg_hist[sel_lt]));
+    workgroupBarrier();
+  }
+}
+
+fn rows_pick(p : u32, sweep : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var row : u32 = grid.x; row < rows; row = row + grid.y) {
+    if (!rows_runs(row, sweep)) { continue; }
+    var here : u32 = 0u;
+    for (var g : u32 = 0u; g < groups; g = g + 1u) { here = here + hld(rows_part(row, g, sel_lt)); }
+    sel_wg_key[sel_lt] = here;
+    workgroupBarrier();
+    if (sel_lt == 0u) {
+      var remaining : u32 = 0u;
+      var prefix : u32 = 0u;
+      var want : u32 = 0u;
+      if (sweep == 0u) {
+        want = min(p_imm(p), len);
+        hst(rows_at(row, SEL_WANT), want);
+        hst(rows_at(row, SEL_MODE), select(SEL_RUNS, SEL_DECIDED, want == 0u));
+        remaining = want;
+      } else {
+        want = hld(rows_at(row, SEL_WANT));
+        remaining = hld(rows_at(row, SEL_REMAINING));
+        prefix = hld(rows_at(row, SEL_PREFIX));
+      }
+      if (want != 0u) {
+        let shift = 24u - 8u * sweep;
+        var before : u32 = 0u;
+        var digit : u32 = 0u;
+        loop {
+          if (digit + 1u >= 256u) { break; }
+          let count = sel_wg_key[digit];
+          if (before + count >= remaining) { break; }
+          before = before + count;
+          digit = digit + 1u;
+        }
+        hst(rows_at(row, SEL_PREFIX), prefix | (digit << shift));
+        hst(rows_at(row, SEL_REMAINING), remaining - before);
+        if (sweep == 3u) {
+          hst(rows_at(row, SEL_TOTAL_LT), want - (remaining - before));
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+}
+
+// Counts each group's keys below the cut and at it.
+fn rows_tally(p : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, 1u)) { continue; }
+    let span = rows_span(len, groups, g);
+    let cut = hld(rows_at(row, SEL_PREFIX));
+    let at = row * len;
+    if (sel_lt < 2u) { atomicStore(&sel_wg_fill[sel_lt], 0u); }
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (key < cut) { atomicAdd(&sel_wg_fill[0], 1u); }
+      else if (key == cut) { atomicAdd(&sel_wg_fill[1], 1u); }
+    }
+    workgroupBarrier();
+    if (sel_lt < 2u) { hst(rows_count(row, g, sel_lt), atomicLoad(&sel_wg_fill[sel_lt])); }
+    workgroupBarrier();
+  }
+}
+
+// Writes each row's candidates: every key below the cut, then the ties
+// at it: all of them where the candidates hold them, else the first by
+// index the want leaves room for, each group's after the groups before it
+// (groups are runs of the row in order) and within a group in index order
+// by a scan of each run of the workgroup's width.
+fn rows_place(p : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, 1u)) { continue; }
+    let span = rows_span(len, groups, g);
+    let cut = hld(rows_at(row, SEL_PREFIX));
+    let below = hld(rows_at(row, SEL_TOTAL_LT));
+    let want = hld(rows_at(row, SEL_WANT));
+    var lt_at : u32 = 0u;
+    var eq_at : u32 = 0u;
+    var ties : u32 = 0u;
+    for (var h : u32 = 0u; h < groups; h = h + 1u) {
+      let eq = hld(rows_count(row, h, 1u));
+      if (h < g) {
+        lt_at = lt_at + hld(rows_count(row, h, 0u));
+        eq_at = eq_at + eq;
+      }
+      ties = ties + eq;
+    }
+    let ordered = rows_uniform(select(0u, 1u, below + ties > SEL_CAP)) != 0u;
+    // The ties this group keeps in index order: those of the first
+    // `want - below` past the groups before it.
+    let need = want - min(below, want);
+    let quota = rows_uniform(min(hld(rows_count(row, g, 1u)), need - min(eq_at, need)));
+    let at = row * len;
+    if (sel_lt < 2u) { atomicStore(&sel_wg_fill[sel_lt], 0u); }
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (key < cut) {
+        let slot = lt_at + atomicAdd(&sel_wg_fill[0], 1u);
+        if (slot >= SEL_CAP) { pie_fault(OUT_OF_BOUNDS, slot, SEL_CAP); continue; }
+        hst(rows_cand_key(row, slot), key);
+        hst(rows_cand_idx(row, slot), i);
+      } else if (key == cut && !ordered) {
+        let slot = below + eq_at + atomicAdd(&sel_wg_fill[1], 1u);
+        if (slot >= SEL_CAP) { pie_fault(OUT_OF_BOUNDS, slot, SEL_CAP); continue; }
+        hst(rows_cand_key(row, slot), key);
+        hst(rows_cand_idx(row, slot), i);
+      }
+    }
+    if (ordered && quota > 0u) {
+      var placed : u32 = 0u;
+      for (var b : u32 = span.x; b < span.y; b = b + PTIR_WG) {
+        if (placed >= quota) { break; }
+        let i = b + sel_lt;
+        var tie : u32 = 0u;
+        if (i < span.y && sort_key(ld_f(a, at + i)) == cut) { tie = 1u; }
+        sel_wg_key[sel_lt] = tie;
+        workgroupBarrier();
+        for (var off : u32 = 1u; off < PTIR_WG; off = off * 2u) {
+          var add : u32 = 0u;
+          if (sel_lt >= off) { add = sel_wg_key[sel_lt - off]; }
+          workgroupBarrier();
+          sel_wg_key[sel_lt] = sel_wg_key[sel_lt] + add;
+          workgroupBarrier();
+        }
+        let nth = placed + sel_wg_key[sel_lt] - 1u;
+        if (tie == 1u && nth < quota) {
+          hst(rows_cand_key(row, below + eq_at + nth), cut);
+          hst(rows_cand_idx(row, below + eq_at + nth), i);
+        }
+        placed = placed + rows_uniform(sel_wg_key[PTIR_WG - 1u]);
+      }
+    }
+    workgroupBarrier();
+  }
+}
+
+// Sorts each row's candidates by (key, index) and writes its first want
+// indices.
+fn rows_top(p : u32) {
+  let a = p_a0(p);
+  let o1 = p_o1(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var row : u32 = grid.x; row < rows; row = row + grid.y) {
+    if (!rows_runs(row, 1u)) { continue; }
+    var ties : u32 = 0u;
+    for (var g : u32 = 0u; g < groups; g = g + 1u) { ties = ties + hld(rows_count(row, g, 1u)); }
+    let below = hld(rows_at(row, SEL_TOTAL_LT));
+    let want = hld(rows_at(row, SEL_WANT));
+    // Every tie where the candidates hold them, else the want's.
+    let held = select(below + ties, want, below + ties > SEL_CAP);
+    for (var i : u32 = sel_lt; i < SEL_CAP; i = i + PTIR_WG) {
+      if (i < held) {
+        sel_wg_key[i] = hld(rows_cand_key(row, i));
+        sel_wg_idx[i] = hld(rows_cand_idx(row, i));
+      } else {
+        sel_wg_key[i] = 0xFFFFFFFFu;
+        sel_wg_idx[i] = 0xFFFFFFFFu;
+      }
+    }
+    workgroupBarrier();
+    for (var size : u32 = 2u; size <= SEL_CAP; size = size * 2u) {
+      for (var stride : u32 = size / 2u; stride > 0u; stride = stride / 2u) {
+        for (var t : u32 = sel_lt; t < SEL_CAP / 2u; t = t + PTIR_WG) {
+          let lo = 2u * stride * (t / stride) + (t % stride);
+          let hi = lo + stride;
+          let ascending = (lo & size) == 0u;
+          let klo = sel_wg_key[lo];
+          let khi = sel_wg_key[hi];
+          let ilo = sel_wg_idx[lo];
+          let ihi = sel_wg_idx[hi];
+          let lo_greater = klo > khi || (klo == khi && ilo > ihi);
+          if (lo_greater == ascending) {
+            sel_wg_key[lo] = khi;
+            sel_wg_key[hi] = klo;
+            sel_wg_idx[lo] = ihi;
+            sel_wg_idx[hi] = ilo;
+          }
+        }
+        workgroupBarrier();
+      }
+    }
+    for (var j : u32 = sel_lt; j < want; j = j + PTIR_WG) {
+      let idx = sel_wg_idx[j];
+      if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+      st_u(o1, row * want + j, idx);
+    }
+    workgroupBarrier();
+  }
+}
+
+// The values at each row's indices, across the grid.
+fn rows_finish(p : u32) {
+  let a = p_a0(p);
+  let o = p_o0(p);
+  let o1 = p_o1(p);
+  let rows = max(rows_of(a), 1u);
+  let len = d_len(a) / rows;
+  let want = min(p_imm(p), len);
+  let total = rows * want;
+  if (want == 0u) { return; }
+  if (d_dtype(o) == DT_BF16) {
+    for (var w : u32 = tid; w < h_words(total); w = w + lanes) {
+      var xs = array<f32, 2>(0.0, 0.0);
+      for (var k : u32 = 0u; k < 2u; k = k + 1u) {
+        let j = w * 2u + k;
+        if (j >= total) { continue; }
+        let idx = ld_u(o1, j);
+        if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+        xs[k] = ld_f(a, (j / want) * len + idx);
+      }
+      st_h_word(o, w, total, xs[0], xs[1]);
+    }
+    return;
+  }
+  for (var j : u32 = tid; j < total; j = j + lanes) {
+    let idx = ld_u(o1, j);
+    if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+    st_as_f(o, j, ld_f(a, (j / want) * len + idx));
+  }
+}
+
 fn op_matmul(p : u32) {
   let a = p_a0(p);
   let b = p_a1(p);

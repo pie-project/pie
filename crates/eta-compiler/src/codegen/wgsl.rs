@@ -61,8 +61,13 @@ fn runtime() -> alloc::borrow::Cow<'static, str> {
 pub const WORKGROUP: u32 = 256;
 
 /// Words the runtime's one-row select keeps just below the temporary area
-/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free.
+/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free;
+/// and a row's state in the temporary area of the select of every row
+/// ([`steps::Ladder::SelectRows`]).
 pub const SELECT_WORDS: u32 = 10320;
+
+/// The workgroups a row's select spreads over at most (`SEL_GROUPS`).
+pub const SELECT_GROUPS: u64 = 32;
 
 /// The bytes the runtime keeps in a lane's temporary area while it runs a
 /// node of `tag` whose first argument holds `len` elements in `rows` rows,
@@ -474,7 +479,7 @@ pub struct Stepwise {
 /// through, sees no other way out of a switch whose cases all return).
 /// 14: the stepwise modules as emitted since the distributed-serving merge
 /// (a01199c32), which changed their text without a bump.
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 15;
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 16;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
@@ -526,6 +531,12 @@ pub fn step_jobs(call: u32, rung: u32, len: u32, rows: u32) -> Option<u64> {
             Some(u64::from(rows) * u64::from(n_in.div_ceil(fan_at(rung))))
         }
         Call::ReduceFinish(_) => Some(u64::from(rows)),
+        // Every row's select across `SEL_GROUPS` workgroups a row, as many
+        // as the grid holds: each step of the ladder on one grid, so each
+        // reckons a row's groups alike (`rows_groups` in the runtime).
+        Call::RowsHist | Call::RowsPick | Call::RowsTally | Call::RowsPlace | Call::RowsTop => {
+            Some(u64::from(rows) * SELECT_GROUPS * u64::from(WORKGROUP))
+        }
         _ => None,
     }
 }
@@ -569,6 +580,12 @@ fn call_text(call: Call) -> String {
         Call::SelPlace => alloc::format!("sel_place({p})"),
         Call::SelWalk => alloc::format!("sel_walk({p})"),
         Call::SelTopK => alloc::format!("sel_top_k({p})"),
+        Call::RowsHist => alloc::format!("rows_hist({p}, {k})"),
+        Call::RowsPick => alloc::format!("rows_pick({p}, {k})"),
+        Call::RowsTally => alloc::format!("rows_tally({p})"),
+        Call::RowsPlace => alloc::format!("rows_place({p})"),
+        Call::RowsTop => alloc::format!("rows_top({p})"),
+        Call::RowsFinish => alloc::format!("rows_finish({p})"),
         _ if !named => alloc::format!("ptir_step({p})"),
         Call::Unary => alloc::format!("map_unary({p}, {j})"),
         Call::Arith => alloc::format!("bin_arith({p}, {j})"),
@@ -1164,11 +1181,41 @@ mod stepwise_tests {
         );
     }
 
+    /// The select of every row reads the workgroup and the grid only through
+    /// `rows_grid` (a `workgroupUniformLoad` of each): a private variable's
+    /// load is not uniform to WGSL's uniformity analysis, so a barrier under
+    /// a loop bounded by one is refused by a strict compiler (the browser's)
+    /// over the whole runtime, which every step module carries.
+    #[test]
+    fn the_select_of_every_row_bounds_its_barriers_uniformly() {
+        let mut functions = 0;
+        for function in RUNTIME.split("\nfn ").skip(1) {
+            let name = function.split('(').next().unwrap_or_default();
+            if !name.starts_with("rows_") || name == "rows_grid" {
+                continue;
+            }
+            functions += 1;
+            let body = function.split("\n}\n").next().unwrap_or_default();
+            for private in ["sel_group", "sel_groups"] {
+                let reads = body.match_indices(private).any(|(at, _)| {
+                    !body[at + private.len()..]
+                        .starts_with(|c: char| c == '_' || c.is_alphanumeric())
+                });
+                assert!(!reads, "{name} reads {private} outside rows_grid");
+            }
+        }
+        assert!(
+            functions >= 6,
+            "the rows_* functions this reads: {functions}"
+        );
+    }
+
     /// The runtime's temporaries are what [`super::temporary_bytes`] states
     /// of them: a sort's, top-k's or pivot's two buffers of two words an
     /// element of the value it runs over, a reduction's two buffers of two
-    /// words a 32-element group of a row, and a pivot's select state below
-    /// the area ([`super::selects`]).
+    /// words a 32-element group of a row, a pivot's select state below
+    /// the area ([`super::selects`]), and a select of every row's state, a
+    /// row's [`super::SELECT_WORDS`] in the area (eta-exec's `Stepping`).
     #[test]
     fn the_runtimes_temporaries_lie_within_what_each_node_states() {
         use super::{selects, temporary_bytes};
@@ -1207,6 +1254,7 @@ mod stepwise_tests {
             "fn pivot_val(n : u32, t : u32) -> u32 { return tmp_base + 2u * n + t; }",
             "fn pivot_pos(n : u32, i : u32) -> u32 { return tmp_base + 3u * n + i; }",
             "fn sel_at(k : u32) -> u32 { return tmp_base - SEL_WORDS + k; }",
+            "fn rows_at(row : u32, k : u32) -> u32 { return tmp_base + row * SEL_WORDS + k; }",
         ] {
             assert!(
                 RUNTIME.contains(cell),
@@ -1214,7 +1262,7 @@ mod stepwise_tests {
             );
         }
         let named = RUNTIME.matches("tmp_base +").count() + RUNTIME.matches("tmp_base -").count();
-        assert_eq!(named, 7, "a temporary cell this statement has not read");
+        assert_eq!(named, 8, "a temporary cell this statement has not read");
         assert!(RUNTIME.contains(&alloc::format!(
             "const SEL_WORDS : u32 = {}u;",
             super::SELECT_WORDS
