@@ -146,10 +146,6 @@ fn repeated_rows_share_metal_region_text() {
             })
             .collect();
         assert_eq!(total, rows * 5);
-        eprintln!(
-            "{rows} rows: {} distinct texts for {total} regions",
-            distinct.len()
-        );
         distinct
     };
     let eight = texts(8);
