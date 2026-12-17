@@ -174,6 +174,7 @@ impl ResidencyPlanner {
                 };
                 tracing::warn!(%pid, %error, "planner: a newcomer is refused at admission");
                 self.with_inner(|inner| inner.handed.insert(pid, error));
+                self.request_memory_read(None);
                 return Err(error);
             }
         }
@@ -265,7 +266,7 @@ impl ResidencyPlanner {
         if !snapshot && let Some(grant) = self.grant_now(pid, demand) {
             return Ok(Acquired::Granted(grant));
         }
-        let (_, kv_total) = self.port.device_stats();
+        let kv_total = self.device_pages_most();
         // What a process may grow to (its declared context, or its prompt
         // and output limit) refuses nothing here: only what it asks does,
         // past the device alone, below. An end past the device was refused
@@ -301,7 +302,7 @@ impl ResidencyPlanner {
         }
         if !demand.rs.is_zero() {
             let (rs_free, rs_total) = self.port.rs_stats();
-            if !rs_total.covers(demand.rs) {
+            if state_pages == 0 && !rs_total.covers(demand.rs) {
                 let (need, total) = if demand.rs.slots > rs_total.slots {
                     (demand.rs.slots, rs_total.slots)
                 } else {

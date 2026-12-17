@@ -6321,6 +6321,7 @@ mod tests {
         // Enable full OS-pressure yielding (as on unified memory) with pressure = 0.0.
         pool.update_budget(&mut eng, None, 1.0, &mut ev).unwrap();
         let full_budget = pool.budget_chunks;
+        let full_pages = pool.target_kv_capacity_pages();
         assert_eq!(full_budget, 8);
 
         // Allocate and unpin Droppable pages across the upper segments.
@@ -6354,13 +6355,18 @@ mod tests {
             "CapacityChanged must report live OS pressure"
         );
 
-        // Ease OS pressure back to 0.0 -> budget recovers to full ceiling.
-        ev.clear();
+        // Read again on the idle shard after OS pressure eases.
         std::fs::write(&pfile, "0.0").unwrap();
-        assert!(pool.tick_pressure_now(&mut eng, &mut ev).unwrap());
+        let core = crate::core::ShardCore::with_test_vm(eng, pool);
+        let mut shard = crate::Shard::local(Box::new(core));
+        let (send, receive) = std::sync::mpsc::channel();
+        shard.on_capacity(std::sync::Arc::new(move |update| {
+            send.send(update).unwrap()
+        }));
+        shard.drain_events();
         assert_eq!(
-            pool.budget_chunks, full_budget,
-            "budget must recover when pressure eases"
+            receive.try_recv().unwrap().target_capacity_pages,
+            full_pages
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -510,13 +510,19 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
 
     // Active-pin debt: pinned=6 > target=2 -> debt=4 pages -> must preempt pid_newer (4 pages)
     // and, its eviction run, enqueue UnpinPages { mode: Preserve } for all 4 of its KV pages.
-    tracker.on_capacity(::engine::CapacityUpdate {
+    let update = ::engine::CapacityUpdate {
         target_capacity_pages: 2,
         pinned_pages: 6,
         max_fire_tokens: 64,
         pressure: 0.95,
         host_room: None,
+    };
+    tracker.on_capacity(::engine::CapacityUpdate {
+        target_capacity_pages: 0,
+        ..update
     });
+    assert!(planner.is_resident(pid_older) && planner.is_resident(pid_newer));
+    tracker.on_capacity(update);
 
     assert_eq!(tracker.active_pin_debt(), 4);
     let picked = preempted.lock().unwrap().clone();

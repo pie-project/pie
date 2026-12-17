@@ -552,7 +552,8 @@ fn the_stale_ref_check_reads_window_ids_through_their_credits() {
     for (facts, apart) in [(windowed_facts(), 0), (hybrid_facts(), 1)] {
         let (_shared, stores) = stores_of(&facts);
         let mut rs = stores.rs.lock().unwrap();
-        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let tracker = Arc::new(crate::store::vm::VmTracker::new(16));
+        rs.attach_vm_tracker(Arc::clone(&tracker));
         let units = |n| RsUnits {
             slots: 0,
             pages: n,
@@ -572,5 +573,23 @@ fn the_stale_ref_check_reads_window_ids_through_their_credits() {
             |refs| crate::scheduler::lane::unassigned_ref_of(&stores, &one_lane_fire(WB, refs));
         assert_eq!(check(vec![live]), None);
         assert!(check(vec![gone]).is_some_and(|why| why.contains(&format!("slot ref {gone}"))));
+
+        let mut rs = stores.rs.lock().unwrap();
+        let ws = rs.create_working_set(geom());
+        let first = prepare(&mut rs, ws, 6).unwrap();
+        settle(&mut rs, first.txn);
+        let plan = one(vec![0], 6..16, GroupFold::None);
+        let buffered = prepare_many(&mut rs, &[ws], &plan, None).unwrap();
+        settle(&mut rs, buffered.txn);
+        for (target, cut, pages) in [(0, 12, 2), (1, 8, 1)] {
+            tracker.on_capacity(::engine::CapacityUpdate {
+                target_capacity_pages: target,
+                ..Default::default()
+            });
+            assert!(rs.holds_unfolded());
+            assert_eq!(rs.checkpoint_room(), apart == 0);
+            rs.truncate(ws, cut).unwrap();
+            assert_eq!(rs.buffer_size(ws), Ok(pages));
+        }
     }
 }

@@ -129,6 +129,14 @@ impl<D: DeviceDriver> ShardCore<D> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_vm(driver: D, vm_pool: crate::vm_pool::VmPool) -> Self {
+        Self {
+            vm_pool,
+            ..Self::new(driver)
+        }
+    }
+
     #[must_use]
     pub fn with_auth_token(mut self, token: String) -> Self {
         self.auth_token = Some(token);

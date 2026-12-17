@@ -698,10 +698,9 @@ impl<I: PoolId> ShapePool<I> {
         let Some((tracker, kind)) = self.vm.as_ref() else {
             return raw;
         };
-        let target_kv = tracker.target_capacity_pages();
-        if target_kv == 0 {
+        let Some(target_kv) = tracker.target_capacity_pages() else {
             return raw;
-        }
+        };
         match (kind, &self.slots) {
             (::engine::wire::PageKind::Kv, Backing::Own(_)) => {
                 raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize)
@@ -715,10 +714,7 @@ impl<I: PoolId> ShapePool<I> {
     /// beside KV/RS state, so both KV and RS pools must respect the reduced ceiling.
     fn vm_target_capacity(&self) -> Option<u32> {
         let (tracker, kind) = self.vm.as_ref()?;
-        let target_kv = tracker.target_capacity_pages();
-        if target_kv == 0 {
-            return None;
-        }
+        let target_kv = tracker.target_capacity_pages()?;
         match (kind, &self.slots) {
             (::engine::wire::PageKind::Kv, _) => Some(target_kv),
             (::engine::wire::PageKind::Record, Backing::Records(shared)) => {
@@ -771,7 +767,11 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(raw, |target| raw.min(target))
     }
 
-    fn raw_capacity(&self) -> u32 {
+    pub(super) fn has_shape(&self) -> bool {
+        self.is_shared() || self.capacity > 0
+    }
+
+    pub(crate) fn raw_capacity(&self) -> u32 {
         match &self.slots {
             Backing::Own(_) => self.capacity,
             Backing::Shape(shared, shape) => shared

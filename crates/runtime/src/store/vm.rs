@@ -235,7 +235,7 @@ pub struct VmTracker {
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
-    target_capacity_pages: AtomicU32,
+    target_capacity_pages: AtomicU64,
     pinned_pages: AtomicU32,
     unpin_preserve_ops: AtomicU64,
     budget_ops: AtomicU64,
@@ -249,10 +249,7 @@ pub struct VmTracker {
 impl std::fmt::Debug for VmTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmTracker")
-            .field(
-                "target_capacity_pages",
-                &self.target_capacity_pages.load(Ordering::Relaxed),
-            )
+            .field("target_capacity_pages", &self.target_capacity_pages())
             .field("pinned_pages", &self.pinned_pages.load(Ordering::Relaxed))
             .field(
                 "max_fire_tokens",
@@ -275,7 +272,7 @@ impl VmTracker {
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
-            target_capacity_pages: AtomicU32::new(0),
+            target_capacity_pages: AtomicU64::new(u64::MAX),
             pinned_pages: AtomicU32::new(0),
             unpin_preserve_ops: AtomicU64::new(0),
             budget_ops: AtomicU64::new(0),
@@ -313,16 +310,16 @@ impl VmTracker {
         self.state.lock().unwrap().capacity_listeners.push(listener);
     }
 
-    /// The kv pages the shard last stated it can hand out (`0`: none stated).
+    /// The kv pages the shard last stated it can hand out, if it has reported.
     #[must_use]
-    pub fn target_capacity_pages(&self) -> u32 {
-        self.target_capacity_pages.load(Ordering::Acquire)
+    pub fn target_capacity_pages(&self) -> Option<u32> {
+        u32::try_from(self.target_capacity_pages.load(Ordering::Acquire)).ok()
     }
 
     /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
     #[must_use]
     pub fn active_pin_debt(&self) -> u32 {
-        let target = self.target_capacity_pages.load(Ordering::Acquire);
+        let target = self.target_capacity_pages().unwrap_or(0);
         if target == 0 {
             return 0;
         }
@@ -595,13 +592,14 @@ impl VmTracker {
     pub fn on_capacity(&self, update: CapacityUpdate) {
         let before = self
             .target_capacity_pages
-            .swap(update.target_capacity_pages, Ordering::AcqRel);
+            .swap(u64::from(update.target_capacity_pages), Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {
             self.max_fire_tokens
                 .store(update.max_fire_tokens, Ordering::Release);
         }
+        // Zero blocks new room without preempting replies already running.
         let debt = if update.target_capacity_pages > 0 {
             update
                 .pinned_pages
@@ -617,7 +615,7 @@ impl VmTracker {
         }
         // The target moved: the room the pools bound by it leave moved
         // with it, and no take or give of theirs tells that.
-        if before != update.target_capacity_pages {
+        if before != u64::from(update.target_capacity_pages) {
             let listeners = self.state.lock().unwrap().capacity_listeners.clone();
             for listener in listeners {
                 listener(update);
@@ -842,7 +840,7 @@ impl VmTracker {
                     %planner,
                     shared = %shared_line(),
                     shard_pinned = self.pinned_pages.load(Ordering::Relaxed),
-                    shard_target = self.target_capacity_pages.load(Ordering::Relaxed),
+                    shard_target = ?self.target_capacity_pages(),
                     "vm flush refused"
                 );
             }

@@ -312,7 +312,7 @@ impl ResidencyPlanner {
     /// room at the narrowest rung, the lent span included
     /// ([`super::pool::PoolPort::state_chunks_most`]); the kv pool's pages
     /// where the kv pages are a pool of their own.
-    pub(super) fn device_pages_most(&self) -> u32 {
+    pub(crate) fn device_pages_most(&self) -> u32 {
         match self.port.state_chunks_most() {
             u32::MAX => self.port.device_stats().1,
             most => self.port.chunks_as_pages(most),
@@ -490,7 +490,7 @@ impl ResidencyPlanner {
     /// The drain task's beat while anyone waits, once a
     /// [`crate::policy::pressure::AGAIN`] for the whole planner, never one
     /// per waiter: a shortfall that stands is said again, fires stood unsettled past their window are noted (a fleet that
-    /// stalls so is planned for), a waiter whose need the pool shrank under
+    /// stalls so is planned for), a waiter whose need exceeds the whole pool
     /// is woken to be refused, and a stall that goes on is said again. It
     /// plans nothing on the clock: events plan.
     pub(super) fn tick(self: &Arc<Self>) {
@@ -516,8 +516,8 @@ impl ResidencyPlanner {
         self.say_held_in_flight();
         self.report_short();
         self.note_lapsed_fires();
-        // One read of the queue, as `never_fits` reads each need.
-        let (_, total) = self.port.device_stats();
+        // Use the same maximum as `never_fits` for the whole queue.
+        let total = self.device_pages_most();
         let past: Vec<Arc<Notify>> = self.with_inner(|inner| {
             inner
                 .queue
@@ -1927,10 +1927,10 @@ impl ResidencyPlanner {
     /// lanes its pools hold to their end at once (`None` until one has
     /// finished), and whether its pool has no host tier, so a lane run
     /// short restarts its process rather than parking below
-    /// (`pie/starts-spread`). Facts a policy paces starts by; the planner
-    /// gates nothing on them.
+    /// (`pie/starts-spread`). The KV bound uses the pool's maximum. A
+    /// policy paces starts by these facts.
     pub fn to_end_facts(&self) -> (Option<u64>, bool) {
-        let (_, kv_total) = self.port.device_stats();
+        let kv_total = self.device_pages_most();
         let (_, rs_total) = self.port.rs_stats();
         let (_, host_total) = self.port.host_stats();
         let (_, rs_host_total) = self.port.rs_host_stats();
@@ -2183,6 +2183,7 @@ impl ResidencyPlanner {
                 .filter(|&(&pid, proc)| {
                     proc.admitted
                         && proc.state == Residency::Resident
+                        && (!proc.holder || proc.idle)
                         && !inner.killing.contains(&pid)
                         && !inner.evicting.contains_key(&pid)
                         // An eviction of its found nothing to move, or no
@@ -2221,7 +2222,9 @@ impl ResidencyPlanner {
             let (mut wake, mut preempted) = (Vec::new(), Vec::new());
             for (pid, expected) in picks {
                 if !inner.procs.get(&pid).is_some_and(|proc| {
-                    proc.state == Residency::Resident && !inner.killing.contains(&pid)
+                    proc.state == Residency::Resident
+                        && (!proc.holder || proc.idle)
+                        && !inner.killing.contains(&pid)
                 }) {
                     continue;
                 }

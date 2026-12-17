@@ -219,6 +219,7 @@ impl ShardGroupSpec {
 pub struct ShardGroupCapacity {
     spec: ShardGroupSpec,
     per_shard: BTreeMap<u32, ShardCapacity>,
+    without_kv: HashSet<u32>,
 }
 
 impl ShardGroupCapacity {
@@ -227,6 +228,7 @@ impl ShardGroupCapacity {
         Self {
             spec,
             per_shard: BTreeMap::new(),
+            without_kv: HashSet::new(),
         }
     }
     #[must_use]
@@ -249,11 +251,15 @@ impl ShardGroupCapacity {
     }
     #[must_use]
     pub fn effective_capacity_pages(&self) -> u32 {
+        self.reported_kv_capacity().unwrap_or(0)
+    }
+
+    fn reported_kv_capacity(&self) -> Option<u32> {
         self.per_shard
             .values()
+            .filter(|c| !self.without_kv.contains(&c.shard_id))
             .map(|c| c.target_capacity_pages)
             .min()
-            .unwrap_or(0)
     }
     #[must_use]
     pub fn effective_max_fire_tokens(&self) -> u32 {
@@ -742,7 +748,7 @@ impl ShardGroup {
                                 max_fire_tokens: *max_fire_tokens, pressure: *pressure, host_room: *host_room,
                             });
                             let agg = CapacityUpdate {
-                                target_capacity_pages: g.capacity.effective_capacity_pages(),
+                                target_capacity_pages: g.capacity.reported_kv_capacity().unwrap_or(u32::MAX),
                                 pinned_pages: g.capacity.effective_pinned_pages(),
                                 max_fire_tokens: g.capacity.effective_max_fire_tokens(),
                                 pressure: g.capacity.max_pressure(),
@@ -876,6 +882,13 @@ impl ShardGroup {
         for (id, sh, lp) in open_pairs {
             facts.insert(id, sh.open(lp)?);
         }
+        events.lock().unwrap().capacity.without_kv = facts
+            .iter()
+            .filter_map(|(&id, facts)| {
+                (facts.supports_vm_memory && facts.loaded.caps.chunks.kv_list().is_none())
+                    .then_some(id)
+            })
+            .collect();
 
         verify_kernel_consensus_digest(&spec, &facts)?;
         agree_weight_loans(&spec, &shards)?;
@@ -2634,6 +2647,14 @@ mod tests {
             (1500, 2048, 1000)
         );
         assert!((cap.max_pressure() - 0.85).abs() < 1e-6);
+        cap.without_kv.insert(4);
+        let mut report = cap.per_shard[&4];
+        report.target_capacity_pages = 0;
+        cap.update(report).unwrap();
+        assert_eq!(cap.effective_capacity_pages(), 1600);
+        report.shard_id = 5;
+        cap.update(report).unwrap();
+        assert_eq!(cap.effective_capacity_pages(), 0);
     }
 
     #[test]

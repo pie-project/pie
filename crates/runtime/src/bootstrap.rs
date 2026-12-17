@@ -952,8 +952,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                         t_ev.on_evicted(kind, pages);
                     }));
                 let t_cap = std::sync::Arc::clone(&tracker);
+                let no_kv = d.engine_backend.spec().is_solo() && d.chunks.kv_list().is_none();
                 d.engine_backend
-                    .on_capacity(std::sync::Arc::new(move |update| {
+                    .on_capacity(std::sync::Arc::new(move |mut update| {
+                        if no_kv {
+                            update.target_capacity_pages = u32::MAX;
+                        }
                         t_cap.on_capacity(update);
                     }));
                 Some(tracker)

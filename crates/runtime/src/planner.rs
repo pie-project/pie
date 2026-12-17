@@ -45,6 +45,8 @@ pub use error::{
     TIERS_FULL, lead_code,
 };
 pub(crate) use global::reset;
+#[cfg(test)]
+pub(crate) use global::set_test_planner;
 pub use global::{
     assign, engine_of, init_planner, lane_state_pages, lead_result, place, planner, planner_for,
     planner_of, planners, rekey_holders, release, to_end_facts, wake,
