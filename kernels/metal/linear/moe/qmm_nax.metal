@@ -8,7 +8,7 @@ using namespace mpp::tensor_ops;
 
 // The routed prompt matmul on the tensor ops a simdgroup at a time: a threadgroup multiplies
 // a BM-row tile of one expert's sorted rows by a 128-column slice of that expert's bank. Each
-// 64-deep step of K the threadgroup decodes the slice's codes into threadgroup bfloat once
+// step of K (below) the threadgroup decodes the slice's codes into threadgroup bfloat once
 // for all its rows (an affine code times its group's scale plus its zero point, rounded once;
 // an E2M1 code times its block's power of two, exact; an NVFP4 E2M1 code times its e4m3
 // scale, exact, then its row's tensor scale, rounded once; an MXFP8 E4M3 code times its
@@ -23,6 +23,10 @@ using namespace mpp::tensor_ops;
 inline float nax_mxfp4_scale(uchar code) {
   return code == 0xff ? NAN : metal::ldexp(1.0f, int(code) - 127);
 }
+
+// A threadgroup's memory on the Apple GPUs (the Metal feature set tables' maximum, as
+// `plugins.rs` states it for a pipeline's `max_smem`).
+constant constexpr int PIE_THREADGROUP_BYTES = 32 * 1024;
 
 // The format of a bank's codes: `FMT`.
 constant constexpr int NAX_AFFINE = 0, NAX_MXFP4 = 1, NAX_NVFP4 = 2, NAX_MXFP8 = 3;
@@ -52,11 +56,19 @@ template <int BM, int FMT, bool BIAS>
                                uint3 position [[threadgroup_position_in_grid]],
                                ushort tid [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr int BN = 128, BK = 64, LD = BK + 8, THREADS = BM * 2;
-  // The step's 128 rows of two 32-code runs each, RUNS a thread: thread `tid` takes row
+  // A step is BK deep: a 32-code run, or the format's scale group where that is longer (an
+  // affine bank's 64), so a run reads its group's factors once. Where two stages of the slice
+  // (128 rows, padded 8 to spread the banks) fit the threadgroup's memory, the next step
+  // decodes into one while the tensor ops read the other: one barrier a step, and the decode
+  // runs under the other simdgroups' products. Otherwise one stage is decoded between two
+  // barriers.
+  constexpr int BN = 128, BK = FMT == NAX_AFFINE ? 64 : 32, LD = BK + 8, THREADS = BM * 2;
+  constexpr int STAGES = 2 * BN * LD * int(sizeof(bfloat)) <= PIE_THREADGROUP_BYTES ? 2 : 1;
+  // The step's 128 rows of BK/32 32-code runs each, RUNS a thread: thread `tid` takes row
   // `tid % 128`'s runs from `32 * (tid / 128)` on.
-  constexpr int RUNS = 2 * BN / THREADS;
-  static_assert(RUNS >= 1 && BM % 32 == 0, "a tile is whole 32-row simdgroup blocks");
+  constexpr int RUNS = BN * (BK / 32) / THREADS;
+  static_assert(RUNS >= 1 && THREADS % BN == 0 && BM % 32 == 0,
+                "a tile is whole 32-row simdgroup blocks, a thread to a slice row or more");
   const uint column_tile = position.x, row_tile = position.y;
   const int expert = tile_expert[row_tile];
   if (expert < 0)
@@ -92,13 +104,15 @@ template <int BM, int FMT, bool BIAS>
                                                piece_rows, ulong(columns) * sizeof(bfloat),
                                                sizeof(bfloat), uint(expert), uint(column));
 
-  threadgroup bfloat staged[BN * LD];
+  threadgroup bfloat staged[STAGES * BN * LD];
   const uint n = THREADS == BN ? uint(tid) : tid % BN;
   const uint first = THREADS == BN ? 0 : 32 * (tid / BN);
   // Past the bank's last column this thread decodes its slice's first row, which no kept
   // output reads.
   const ulong weight_row = column + (column + n < ulong(columns) ? n : 0);
   const device uchar *run_codes = codes + weight_row * code_row;
+  // An NVFP4 row's tensor scale, the same at every step.
+  const float gain = FMT == NAX_NVFP4 ? gains[weight_row] : 0.0f;
   auto load = [&](int k) {
     NaxRun<BYTES> run;
     run.scale2 = 0;
@@ -115,9 +129,13 @@ template <int BM, int FMT, bool BIAS>
       run.scale = fp_e8m0(scales[weight_row * scale_row + k / 32]);
       run.zero = 0;
     } else if constexpr (FMT == NAX_NVFP4) {
-      run.scale = fp_e4m3(scales[weight_row * scale_row + k / 16]);
-      run.scale2 = fp_e4m3(scales[weight_row * scale_row + k / 16 + 1]);
-      run.zero = gains[weight_row];
+      // A run's two 16-code blocks' scales, adjacent bytes at an even offset (a run starts
+      // at a multiple of 32 codes), read as one.
+      const ushort pair =
+          *reinterpret_cast<const device ushort *>(scales + weight_row * scale_row + k / 16);
+      run.scale = fp_e4m3(uchar(pair & 0xff));
+      run.scale2 = fp_e4m3(uchar(pair >> 8));
+      run.zero = gain;
     } else {
       const ulong factor = weight_row * (scale_row / sizeof(bfloat)) + k / 64;
       run.scale = float(reinterpret_cast<const device bfloat *>(scales)[factor]);
@@ -125,8 +143,9 @@ template <int BM, int FMT, bool BIAS>
     }
     return run;
   };
-  auto store = [&](const thread NaxRun<BYTES> &run, uint at) {
-    threadgroup bfloat4 *to = reinterpret_cast<threadgroup bfloat4 *>(staged + n * LD + at);
+  auto store = [&](const thread NaxRun<BYTES> &run, uint stage, uint at) {
+    threadgroup bfloat4 *to =
+        reinterpret_cast<threadgroup bfloat4 *>(staged + stage * (BN * LD) + n * LD + at);
     if constexpr (BYTES) {
       // Four E4M3 codes a word, each times its block's power of two.
 #pragma unroll
@@ -170,6 +189,8 @@ template <int BM, int FMT, bool BIAS>
   auto rows = tensor(const_cast<device bfloat *>(input) + ulong(row + tm) * width,
                      dextents<int, 2>{width, 32}, array<int, 2>{1, width});
   auto weights = tensor(staged + tn * LD, extents<int, BK, 64>{}, array<int, 2>{1, LD});
+  auto weights1 = tensor(staged + (STAGES - 1) * BN * LD + tn * LD, extents<int, BK, 64>{},
+                         array<int, 2>{1, LD});
   constexpr int SK = 32;
   constexpr auto descriptor = matmul2d_descriptor(
       16, 32, SK, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -192,31 +213,54 @@ template <int BM, int FMT, bool BIAS>
 #pragma unroll
   for (int j = 0; j < RUNS; ++j)
     next[j] = load(first + 32 * j);
-  for (int k0 = 0; k0 < width; k0 += BK) {
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (STAGES == 2) {
 #pragma unroll
     for (int j = 0; j < RUNS; ++j)
-      store(next[j], first + 32 * j);
-    if (k0 + BK < width) {
+      store(next[j], 0, first + 32 * j);
+    if (BK < width) {
 #pragma unroll
       for (int j = 0; j < RUNS; ++j)
-        next[j] = load(k0 + BK + first + 32 * j);
+        next[j] = load(BK + first + 32 * j);
     }
+  }
+  uint stage = 0;
+  for (int k0 = 0; k0 < width; k0 += BK, stage ^= STAGES - 1) {
+    // Every simdgroup is done reading the stage this step writes.
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ahead = STAGES == 2 ? k0 + BK : k0;
+    if (ahead < width) {
+#pragma unroll
+      for (int j = 0; j < RUNS; ++j)
+        store(next[j], STAGES == 2 ? stage ^ 1 : 0, first + 32 * j);
+      if (ahead + BK < width) {
+#pragma unroll
+        for (int j = 0; j < RUNS; ++j)
+          next[j] = load(ahead + BK + first + 32 * j);
+      }
+    }
+    // A single stage lands before the tensor ops read it.
+    if constexpr (STAGES == 1)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!live0)
       continue;
 #pragma unroll
     for (int kk = 0; kk < BK; kk += SK) {
-      auto w0 = weights.template slice<SK, 32>(kk, 0);
-      auto w1 = weights.template slice<SK, 32>(kk, 32);
-      auto x0 = rows.template slice<SK, 16>(k0 + kk, 0);
-      op.run(x0, w0, s00);
-      op.run(x0, w1, s01);
-      if (live1) {
-        auto x1 = rows.template slice<SK, 16>(k0 + kk, 16);
-        op.run(x1, w0, s10);
-        op.run(x1, w1, s11);
-      }
+      auto step = [&](auto staged_weights) __attribute__((always_inline)) {
+        auto w0 = staged_weights.template slice<SK, 32>(kk, 0);
+        auto w1 = staged_weights.template slice<SK, 32>(kk, 32);
+        auto x0 = rows.template slice<SK, 16>(k0 + kk, 0);
+        op.run(x0, w0, s00);
+        op.run(x0, w1, s01);
+        if (live1) {
+          auto x1 = rows.template slice<SK, 16>(k0 + kk, 16);
+          op.run(x1, w0, s10);
+          op.run(x1, w1, s11);
+        }
+      };
+      if (stage == 0)
+        step(weights);
+      else
+        step(weights1);
     }
   }
   if (!live0)

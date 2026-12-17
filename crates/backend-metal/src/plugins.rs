@@ -475,7 +475,7 @@ type Constants = Vec<(u32, crate::kernels_metal::encode::FunctionConst)>;
 type Interned = &'static [(u32, crate::kernels_metal::encode::FunctionConst)];
 
 /// Interns a Metal `[[function_constant(n)]]` list into a deduplicated `'static` slice.
-fn intern_constants(
+pub(crate) fn intern_constants(
     constants: &[(u32, poem_ir::ConstantValue)],
 ) -> &'static [(u32, crate::kernels_metal::encode::FunctionConst)] {
     use crate::kernels_metal::encode::FunctionConst;
@@ -1687,7 +1687,8 @@ mod tests {
         c.attrs.insert("extent".into(), BoundAttr::U32(64));
         let pass = first_pass(&eval("linear.rel_bias", &c));
         assert_eq!(pass.entry, "rel_bias_bfloat16");
-        assert_eq!(pass.args.len(), 6);
+        assert_eq!(pass.args.len(), 5);
+        assert_eq!(pass.constants, vec![(13, poem_ir::ConstantValue::U32(32))]);
 
         // 18. linear.moe_combine
         let mut c = CallSnapshot {

@@ -346,14 +346,25 @@ impl Run<'_> {
                 limit: None,
                 act: poem_ir::GluAct::Situ { beta, up_cap, .. },
                 ..
-            } => linear::mlp::situ(
-                self.ctx(),
-                self.tensor(*packed)?,
-                *intermediate,
-                *beta,
-                *up_cap,
-                self.tensor(*y)?,
-            ),
+            } => match self.chain_swiglu(*packed, *y)? {
+                Some((sorted_packed, sorted_h, perm)) => linear::mlp::situ_sorted(
+                    self.ctx(),
+                    sorted_packed,
+                    *intermediate,
+                    *beta,
+                    *up_cap,
+                    perm,
+                    sorted_h,
+                ),
+                None => linear::mlp::situ(
+                    self.ctx(),
+                    self.tensor(*packed)?,
+                    *intermediate,
+                    *beta,
+                    *up_cap,
+                    self.tensor(*y)?,
+                ),
+            },
             poem_ir::GluMatch { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: "linear.glu" })
             }

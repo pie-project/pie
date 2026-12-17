@@ -237,14 +237,11 @@ instantiate_packed_geglu_tanh(bfloat16, bfloat)
   }
 }
 
+// `situ_beta(gate) · up` of one packed row's element, `up` capped at `up_cap` where
+// stated (`up_cap > 0`).
 template <typename T>
-[[kernel]] void packed_situ(
-    const device T* packed [[buffer(0)]],
-    device T* out          [[buffer(1)]],
-    const constant uint& intermediate [[buffer(2)]],
-    const constant float& beta        [[buffer(3)]],
-    const constant float& up_cap      [[buffer(4)]],
-    uint2 gid [[thread_position_in_grid]]) {
+inline void situ_at(const device T* packed, device T* out, uint intermediate, float beta,
+                    float up_cap, uint2 gid) {
   const uint i = gid.x;
   const size_t row = size_t(gid.y) * size_t(intermediate);
   const size_t packed_row = row * 2;
@@ -255,6 +252,31 @@ template <typename T>
     u = up_cap * precise::tanh(u / up_cap);
   }
   out[row + i] = static_cast<T>(s * u);
+}
+
+template <typename T>
+[[kernel]] void packed_situ(
+    const device T* packed [[buffer(0)]],
+    device T* out          [[buffer(1)]],
+    const constant uint& intermediate [[buffer(2)]],
+    const constant float& beta        [[buffer(3)]],
+    const constant float& up_cap      [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  situ_at(packed, out, intermediate, beta, up_cap, gid);
+}
+
+// packed_situ over a sorted routed stack: a padding row (perm < 0) is skipped, as no
+// route reads it.
+[[kernel]] void packed_situ_sorted(
+    const device bfloat* packed [[buffer(0)]],
+    device bfloat* out          [[buffer(1)]],
+    const constant uint& intermediate [[buffer(2)]],
+    const constant float& beta        [[buffer(3)]],
+    const constant float& up_cap      [[buffer(4)]],
+    const device int* perm      [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (perm[gid.y] < 0) return;
+  situ_at(packed, out, intermediate, beta, up_cap, gid);
 }
 
 #define instantiate_packed_situ(name, itype)                       \

@@ -1136,6 +1136,15 @@ impl<'c> Run<'c> {
                         limit: Some(_),
                         act: poem_ir::GluAct::SwigluAlpha { .. },
                         ..
+                    }
+                    | poem_ir::GluMatch {
+                        packed: Some(packed),
+                        y: hidden,
+                        gate: None,
+                        weights: None,
+                        limit: None,
+                        act: poem_ir::GluAct::Situ { .. },
+                        ..
                     },
                 )) => (packed, hidden),
                 _ => return Ok(Sorted::default()),

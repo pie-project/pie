@@ -200,13 +200,18 @@ def _metal_rel_bias(call, dev):
         return None
     if call.cols("x") != heads * d_rel or call.cols("y") != heads * extent or call.rows("y") != rows:
         return None
+    # The kernel holds a head's `d_rel` features' bank column in registers, at
+    # most `REL_D_MAX` (rel_bias.metal).
+    if d_rel > 32:
+        return None
     tg = min(256, extent)
     return launch(
         source = "rel_bias.metal",
         entry = "rel_bias_bfloat16",
-        grid = [(extent + tg - 1) // tg, heads, rows],
+        grid = [(extent + tg - 1) // tg, rows, 1],
         block = [tg, 1, 1],
-        args = [IN("x"), IN("w"), OUT("y"), heads, d_rel, extent],
+        args = [IN("x"), IN("w"), OUT("y"), heads, extent],
+        constants = {13: d_rel},
     )
 
 kernel(
