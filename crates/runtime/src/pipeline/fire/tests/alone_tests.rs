@@ -181,10 +181,13 @@ async fn a_save_inside_a_fire_never_holds_up_the_reply() {
         let (on, id, fail) = ((model, 0), ctx.id, PipelineFailure::default());
         let (sets, ids) = ([(&lane, Written::Span(59..64))], [state]);
         let plan = || {
-            let mut plan = fold_one_plan(&ids);
-            let rs::RsPlan::Groups(groups) = &mut plan;
-            (groups[0].fold, groups[0].snapshots) = (rs::GroupFold::Host(80), vec![64]);
-            Ok(plan)
+            Ok(rs::RsPlan::Groups(vec![rs::GroupPlan {
+                lanes: vec![0],
+                writes: None,
+                fold: rs::GroupFold::Host(80),
+                snapshots: vec![64],
+                beams: false,
+            }]))
         };
         let ask = reserve(&mut ctx, on, &stores, id, &fail, &sets, &[], &ids, 0, plan);
         let reserved = ask.now_or_never().expect("never waits").expect("goes on");
