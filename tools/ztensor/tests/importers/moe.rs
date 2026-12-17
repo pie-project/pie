@@ -3,8 +3,7 @@
 
 use crate::common::{Dtype, Release, Tensors, reads_whole};
 
-/// A tensor as the older equivalence builders held one: name, shape and
-/// safetensors dtype.
+/// A tensor as a release holds one: name, shape and safetensors dtype.
 type Held = (String, Vec<u64>, &'static str);
 
 /// `held` as a release.
@@ -159,8 +158,8 @@ mod deepseek4 {
 mod kimi_k3 {
     use super::*;
 
-    /// The tensors `kimi_k3_tiny.txt` lists (frozen from the older package's
-    /// trace, spelled as the family's release spells them): a line is a
+    /// The tensors `kimi_k3_tiny.txt` lists (frozen from a trace, spelled as
+    /// the family's release spells them): a line is a
     /// dtype, a shape (`512x256`) and a name.
     fn tiny() -> Vec<Held> {
         let text = include_str!(
@@ -755,7 +754,7 @@ mod minimax_h3 {
     const REFINE: u64 = 1;
 
     /// A bf16 release of MiniMax H3's miniature: a bare transformer (no
-    /// `dit.`, no text encoder), as its older package's trace spelled it.
+    /// `dit.`, no text encoder), as a trace of it spells it.
     fn minimax_h3() -> Vec<Held> {
         let mut tensors: Vec<Held> = Vec::new();
         let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));

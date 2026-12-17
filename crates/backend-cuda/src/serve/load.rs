@@ -447,9 +447,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let mut pack_specs = specs.clone();
     // Always keep built-in Tier-1 primitive `.poem` specs (non-`fused.*`)
     // loaded in `LoadedPacks` — even under `--no-kernels`, `fuse_chains=off`,
-    // or stripped chip profiles — so direct primitive dispatch runs without
-    // legacy CUDA Rust fallback launchers while `specs` / `Binding::Pack`
-    // covers remain governed strictly by `catalog`.
+    // or stripped chip profiles — so direct primitive dispatch always finds
+    // them, while `specs` / `Binding::Pack` covers remain governed strictly
+    // by `catalog`.
     for builtin in crate::specs() {
         if !builtin.symbol.starts_with("fused.")
             && matches!(builtin.impl_, poem_ir::KernelImpl::PoemConfigure(_))

@@ -17,7 +17,7 @@ use checkpoint::types::{DType, Encoding, TensorDecl, TensorId, Visibility};
 use tokenizer::Tokenizer;
 use tokenizer::canonical::CanonicalTokenizer;
 // The object the checkpoint's own `config.json` is carried under, from the
-// party that reads it back — see the note beside `pie model import`'s copy of
+// party that reads it back — see the note beside `ztensor import`'s copy of
 // this import.
 
 /// Pulls every tokenizer object out of an artifact and rebuilds

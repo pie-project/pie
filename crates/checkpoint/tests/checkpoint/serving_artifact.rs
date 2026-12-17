@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use checkpoint::error::Error;
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::file::serve::{self, Artifact};
 use checkpoint::layout::Records;
-use ztensor::format::cbor::{self, Value};
 use ztensor::{Leaf, Term};
 
 const BLOCK: u64 = checkpoint::stream::BLOCK_BYTES;
@@ -139,7 +137,6 @@ fn flip(path: &Path, object: &str, at: u64) {
 fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
     a_tied_plane_is_one_span_under_two_names();
-    an_artifact_an_older_import_laid_out_is_imported_again();
     an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     an_entry_subset_verify_reaches_only_its_own_blocks();
@@ -305,31 +302,6 @@ fn a_tied_plane_is_one_span_under_two_names() {
     artifact.verify(&["embed", "head"]).unwrap();
 }
 
-fn an_artifact_an_older_import_laid_out_is_imported_again() {
-    let fixture = Fixture::write("older", 4096);
-    for key in ["pie.layout/1", "pie.serving/1"] {
-        let older = fixture.dir.join("older.zt");
-        restate(&fixture.path, &older, |attributes| stamp(attributes, key));
-        let why = Artifact::open(&older).unwrap_err();
-        assert!(matches!(why, Error::Unsupported(_)), "{why}");
-        let why = format!("{why}");
-        assert!(
-            why.contains(key) && why.contains("Import it again"),
-            "{why}"
-        );
-        assert!(why.contains("nothing here deletes it"), "{why}");
-        assert!(
-            why.contains(&format!(
-                "ztensor import --force {}",
-                older.to_string_lossy()
-            )),
-            "{why}",
-        );
-        assert!(serve::read_head(&older).is_err());
-        assert!(older.exists(), "a refusal deleted the artifact");
-    }
-}
-
 fn an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot() {
     let fixture = Fixture::write("split", 4096);
     flip(&fixture.path, "layer.0.norm", 3);
@@ -458,51 +430,5 @@ fn every_weight_carries_a_layout_ztensor_itself_defines() {
             layout.is_none_or(|it| it.starts_with("zt.") || it.starts_with("gguf.")),
             "{name} carries the unregistered layout {layout:?}",
         );
-    }
-}
-
-fn restate(from: &Path, to: &Path, edit: impl FnOnce(&mut Value)) {
-    const FOOTER: usize = 40;
-    let raw = std::fs::read(from).unwrap();
-    let footer = &raw[raw.len() - FOOTER..];
-    let at = u64::from_le_bytes(footer[0..8].try_into().unwrap()) as usize;
-    let len = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
-
-    let mut manifest = cbor::decode(&raw[at..at + len]).unwrap();
-    let Value::Map(entries) = &mut manifest else {
-        panic!("a manifest that is not a map");
-    };
-    let mut edit = Some(edit);
-    for (key, value) in entries.iter_mut() {
-        if matches!(key, Value::Text(key) if key == "attributes")
-            && let Some(edit) = edit.take()
-        {
-            edit(value);
-        }
-    }
-
-    let encoded = cbor::encode(&manifest).unwrap();
-    let mut out = raw[..at].to_vec();
-    out.extend_from_slice(&encoded);
-    let digest = xxhash_rust::xxh3::xxh3_64(&encoded);
-    let mut footer = [0u8; FOOTER];
-    footer[0..8].copy_from_slice(&(at as u64).to_le_bytes());
-    footer[8..16].copy_from_slice(&(encoded.len() as u64).to_le_bytes());
-    footer[16..24].copy_from_slice(&digest.to_le_bytes());
-    footer[24..28].copy_from_slice(&3u32.to_le_bytes());
-    footer[32..40].copy_from_slice(&[0x89, b'Z', b'T', b'2', 0x0d, 0x0a, 0x1a, 0x0a]);
-    out.extend_from_slice(&footer);
-    std::fs::write(to, out).unwrap();
-}
-
-fn stamp(attributes: &mut Value, key: &str) {
-    if let Value::Map(entries) = attributes {
-        entries.push((
-            Value::Text(key.to_string()),
-            Value::Map(vec![(
-                Value::Text("backend".to_string()),
-                Value::Text("cuda".to_string()),
-            )]),
-        ));
     }
 }

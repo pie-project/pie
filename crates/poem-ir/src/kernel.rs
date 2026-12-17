@@ -511,9 +511,6 @@ pub struct PoemConfigureSpec {
     pub base_dir: String,
     /// Ordered `(when, configure)` variants tried at `load()` time.
     pub variants: Vec<ConfigureVariant>,
-    /// Transitional flag allowing fallback to engine built-in during Phases K1–K2 (removed in K3).
-    #[serde(default)]
-    pub builtin_fallback: bool,
 }
 
 /// The backend directories directly under `kernels/`.
@@ -597,7 +594,8 @@ pub struct BucketArm {
 /// Backend realization payload attached to a [`KernelSpec`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum KernelImpl {
-    /// Engine built-in kernel dispatched by symbol (transitional; removed in Phase K3).
+    /// Engine built-in kernel the backend dispatches by its symbol (XLA's lowering, a
+    /// Tier-2 `.so` pack's registry).
     #[default]
     Builtin,
     /// Tier-1 `.poem` `load()`-time functional launch specification (`configure(call, dev)`).
@@ -873,7 +871,6 @@ mod source_key_tests {
             manifest_source: String::new(),
             base_dir: base_dir.into(),
             variants: Vec::new(),
-            builtin_fallback: false,
         }
     }
 

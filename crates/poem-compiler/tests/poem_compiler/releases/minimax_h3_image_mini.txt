@@ -1,5 +1,5 @@
-# FROZEN from the older package's trace, not read from a release: `minimax-h3-image-mini`
-# was never released. The weights that package traced for it, spelled as its
+# FROZEN from a trace, not read from a release: `minimax-h3-image-mini`
+# was never released. The weights a trace of it reads, spelled as its
 # family's release spells them.
 # A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
 BF16 1536 blocks.{0-1}.adaln_proj.linear.bias

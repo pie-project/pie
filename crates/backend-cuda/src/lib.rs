@@ -444,8 +444,7 @@ mod tests {
                         else {
                             return None;
                         };
-                        let takes = cfg.builtin_fallback
-                            || cfg.variants.is_empty()
+                        let takes = cfg.variants.is_empty()
                             || cfg.variants.iter().any(|variant| {
                                 variant.when.iter().all(|(key, want)| {
                                     match (key.strip_suffix(".dtype"), want) {

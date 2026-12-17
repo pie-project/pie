@@ -77,11 +77,8 @@ pub struct Weights {
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
-    /// Unused legacy param slot (`None` for all `Def::Bank` adapter banks).
-    /// backed by `Trace::banks` (`Def::Bank(bank_idx)`).
-    param: Option<usize>,
-    /// Index in `Trace::banks` (`Def::Bank(idx)`), when declared via `adapter_weight`.
-    bank_idx: Option<usize>,
+    /// Index in `Trace::banks` (`Def::Bank(idx)`), declared via `adapter_weight`.
+    bank_idx: usize,
     /// Where its address table lies in the tables region: one GPU address
     /// an adapter id ([`ADAPTER_IDS`]), what the correction reads through.
     table_at: u64,
@@ -113,8 +110,7 @@ fn banks(trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
             (
                 bank.name.clone(),
                 Bank {
-                    param: None,
-                    bank_idx: Some(idx),
+                    bank_idx: idx,
                     table_at: 0,
                     adapters: ADAPTER_IDS,
                     slot,
@@ -138,8 +134,6 @@ impl Weights {
         plan: &Plan,
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
-
-        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -342,9 +336,7 @@ impl Weights {
         }
         let unlaid = Buffer::zeroed(device, 0)?;
         for bank in self.banks.values() {
-            let Some(idx) = bank.bank_idx else {
-                continue;
-            };
+            let idx = bank.bank_idx;
             if self.table.2.len() <= idx {
                 self.table.2.resize(idx + 1, None);
             }
@@ -379,28 +371,13 @@ impl Weights {
         let mut table_at = crate::arena::room(self.widest_bank_plane());
         let mut entries: Vec<(u64, u64)> = Vec::new();
         for bank in self.banks.values_mut() {
-            if let Some(idx) = bank.bank_idx {
-                let Some(Some(minted)) = self.table.2.get(idx).copied() else {
-                    return Err(Fault::Unbound {
-                        what: format!("bank {idx}'s handle, which the load did not mint"),
-                    });
-                };
-                handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
-            } else if let Some(param) = bank.param {
-                let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(param).copied() else {
-                    return Err(Fault::Unbound {
-                        what: format!("registered bank param {param}'s plane"),
-                    });
-                };
-                // The bank's tensor is its address table: an id a row.
-                handles.rebind_at(plane.buf, region.view(), region.at(table_at))?;
-                self.table.0[param] = Some(WeightRow::Dense(Tensor::new(
-                    plane.buf,
-                    ADAPTER_IDS,
-                    1,
-                    Dtype::I64,
-                )));
-            }
+            let idx = bank.bank_idx;
+            let Some(Some(minted)) = self.table.2.get(idx).copied() else {
+                return Err(Fault::Unbound {
+                    what: format!("bank {idx}'s handle, which the load did not mint"),
+                });
+            };
+            handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
             bank.table_at = table_at;
             for id in 0..u64::from(ADAPTER_IDS) {
                 entries.push((table_at + id * 8, zero));
@@ -482,7 +459,6 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        refuse_an_older_layout(path)?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1178,15 +1154,6 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
                   text stated the order outright, in which case it is the text that has to ask",
         }),
     }
-}
-
-/// Refuses an artifact an older import laid out for one backend: a load
-/// lays each plane out itself.
-pub(crate) fn refuse_an_older_layout(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 #[derive(Debug, Clone, Copy)]

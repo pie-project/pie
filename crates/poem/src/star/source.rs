@@ -3,14 +3,14 @@
 //! A source is a directory on disk or an in-memory map of files, each keyed
 //! by its path under the source's root. Either way a `load` is resolved by
 //! one normalizer: `./x.poem` and `../lib/x.poem` against the directory of
-//! the file that loads them, a bare `x.poem` likewise; `//lib/x`, the older
-//! virtual prefix, as an alias of `lib/x`. No path leaves the root: an absolute path, or a `..`
+//! the file that loads them, a bare `x.poem` likewise; `//lib/x`, the
+//! library prefix kernel manifests load by, as an alias of `lib/x`. No path leaves the root: an absolute path, or a `..`
 //! past it, is refused.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The older prefix of the catalog's libraries, now an alias of `lib/`.
+/// The prefix of the catalog's libraries, an alias of `lib/`.
 const LIB_ALIAS: &str = "//lib/";
 
 /// The root-relative path `id` names, loaded from the file at the
@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn the_older_prefix_is_an_alias_of_lib() {
+    fn the_library_prefix_is_an_alias_of_lib() {
         assert_eq!(
             normalize(Some("fam/m.poem"), "//lib/nn.poem").unwrap(),
             "lib/nn.poem"

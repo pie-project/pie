@@ -110,7 +110,7 @@ pub fn context() -> Vec<f32> {
 
 /// The miniature's schedule over `steps` steps, run as its `schedule` reading, with the
 /// sigmas the diffusers goldens (`flux_2_mini_*latent*.f32`) were made with in its place.
-/// The goldens took the older package's sigmas: BFL's empirical shift frozen at 4096 tokens
+/// The goldens took BFL's empirical shift frozen at 4096 tokens
 /// and 4 steps, resampled to 2 (`[1, 0.7672, 0]`). The program instead shifts by the latent's
 /// own tokens and the step count, as diffusers' `compute_empirical_mu` does, so the diffusers
 /// comparisons give the denoiser and the loop the goldens' sigmas. backend-cpu checks the

@@ -112,19 +112,15 @@ impl Evaluated {
                 .or_default()
                 .extend(load.symbols.keys().map(|local| (*local).to_string()));
             let relative = load.module_id.starts_with("./") || load.module_id.starts_with("../");
-            // The shared helpers under `lib/` load each other as the older
-            // packages do (`//lib/…`), so that their texts, and
-            // the older packages' digests with them, stay as they are while
-            // both styles are served. A program's own files load relatively.
-            // TODO: once no package of the older style is left, spell
-            // `lib/`'s loads relatively and drop this allowance.
+            // The shared helpers under `lib/` load each other as `//lib/…`:
+            // the kernel manifests evaluate them under that prefix. A
+            // program's own files load relatively.
             let shared = is_library(file) && load.module_id.starts_with("//lib/");
             if strict && !relative && !shared {
                 anyhow::bail!(
                     "`{label}/{file}` loads `{}`: a program's file loads by a path relative \
-                     to itself, starting `./` or `../` (`//lib/…` is for the \
-                     shared helpers under `lib/` and the older packages; bare names for the \
-                     older packages only)",
+                     to itself, starting `./` or `../` (`//lib/…` is for the shared helpers \
+                     under `lib/`)",
                     load.module_id
                 );
             }
@@ -269,8 +265,7 @@ pub(crate) fn top_level_bindings(ast: &AstModule) -> BTreeSet<String> {
 
 /// The parameters of the `def model(...)` at the top of `ast`, where it
 /// defines one an entry's arguments call: each parameter has a default (or
-/// is `*args` or `**kwargs`), the call passing keywords alone. The older
-/// packages' `def model(c, deploy)` is none.
+/// is `*args` or `**kwargs`), the call passing keywords alone.
 pub(crate) fn entry_parameters(ast: &AstModule) -> Option<Vec<String>> {
     use starlark::syntax::ast::{ParameterP, StmtP};
     fn find(

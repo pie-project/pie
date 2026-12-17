@@ -1,9 +1,10 @@
 # Models
 
 Each `.poem` file here is a model family, written in Starlark against
-[`crates/poem`](../crates/poem). Shared helpers live in [`lib/`](lib) and are
-loaded as `./lib/<name>.poem`. How a release's checkpoint is read onto a
-family's program is [`importers/<family>.star`](../importers)'s.
+[`crates/poem`](../crates/poem). Shared helpers live in [`lib/`](lib); they load
+each other as `//lib/…`, and a family loads them by a path relative to itself
+(`./lib/nn.poem`). How a release's checkpoint is read onto a family's program
+is [`importers/<family>.star`](../importers)'s.
 
 | Name | Purpose |
 |---|---|
@@ -15,6 +16,14 @@ family's program is [`importers/<family>.star`](../importers)'s.
 
 No Rust code names a model family, and a model states no chat format: the
 driver serving it writes its turns (see [`drivers/README.md`](../drivers/README.md)).
+
+- `tokenizer.byte_bpe(...)`, `tokenizer.char_bpe(...)`, `tokenizer.unigram(...)`,
+  `tokenizer.wordpiece(...)` and `tokenizer.sentencepiece_bpe(...)` build a
+  tokenizer a field of the model's state holds (its vocabulary size, special
+  tokens and roles), and the family's importer states where its vocabulary is read from
+  (`b.read_tokenizer(s.tok, [paths])`).
+- `media.image(...)` declares how the host resizes and cuts images into RGB
+  patch rows before the forward pass normalizes and positions them.
 
 ## Runtime catalog
 

@@ -235,11 +235,9 @@ pub enum CacheRow {
         window: Option<u32>,
         /// The attention head_dim this cache stores. It is the packing block of
         /// the `KvU4` codec (a head packs to `head_dim/2 + 2` bytes), so the
-        /// pre-facts demand estimate needs it to size a packed cache exactly at
-        /// any head_dim rather than falling back to the codec's 256 anchor.
-        /// `#[serde(default)]` keeps traces serialized before this field
-        /// readable (they deserialize to 0, which reproduces the old anchor).
-        #[serde(default)]
+        /// demand estimate made from the trace alone sizes a packed cache
+        /// exactly at any head_dim; 0 states none, and the estimate takes the
+        /// codec's 256 anchor.
         head_dim: u32,
         /// Where heads are zero-padded to `head_dim`: the widths a key head
         /// and a value head carry, the rest zeros an engine may skip.

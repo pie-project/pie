@@ -2840,9 +2840,6 @@ MODEL = model(
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            // Its records: the entry it was imported for with the
-            // program's digest then, and no backend layout.
-            checkpoint::file::serve::refuse_a_layout(&artifact).expect("no backend layout");
             // Its configuration is the object the config profile names.
             let written = checkpoint::file::read::parse_metadata(&artifact).expect("metadata");
             let config = written

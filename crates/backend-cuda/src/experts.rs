@@ -168,7 +168,7 @@ impl Ranking {
 }
 
 /// The order an import lays a deployment's planes in its serving file
-/// (`pie model import`): the dense planes a fire reads, in the order the
+/// (`ztensor import`): the dense planes a fire reads, in the order the
 /// model's schedule reads them first, then each packed routed bank's planes
 /// as a group, then the dense routed banks. Registered planes (adapter
 /// banks, written at load) are not in the file's order.

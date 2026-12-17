@@ -10,7 +10,6 @@ use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
@@ -151,7 +150,6 @@ impl Weights {
     ) -> Result<Weights> {
         let streamed_params = streamed.as_ref().map(|s| s.params()).unwrap_or_default();
         let streams = |at: usize| streamed_params.contains(&at);
-        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -561,15 +559,6 @@ fn pairings<'a>(
         );
     }
     Ok(out)
-}
-
-/// Refuses an artifact an older import laid out for one backend: a load
-/// lays each plane out itself.
-pub(crate) fn refuse_an_older_layout(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 /// The bytes landing every mxfp4 bank pre-scaled (e5m2, `Mxfp4Prescale`)

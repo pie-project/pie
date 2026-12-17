@@ -1,5 +1,5 @@
-# FROZEN from the older package's trace, not read from a release: `kimik3-mini`
-# was never released. The weights that package traced for it, spelled as its
+# FROZEN from a trace, not read from a release: `kimik3-mini`
+# was never released. The weights a trace of it reads, spelled as its
 # family's release spells them.
 # A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
 BF16 163840x7168 language_model.lm_head.weight

@@ -404,18 +404,18 @@ fn the_pre_estimate_sizes_packed_kv_exactly_at_any_head_dim() {
     };
 
     // (i) A head_dim-128 packed cache whose kv_heads*128 is NOT a multiple of
-    //     256 USED TO REFUSE: the pre-facts path fell back to the codec's
-    //     256-block anchor, and `row_bytes(128)` is not a whole 256-block. With
-    //     the head_dim on the row the estimate sizes per head and succeeds.
+    //     256: with the head_dim on the row the estimate sizes per head and
+    //     succeeds.
     let odd = kv_trace(Dtype::KvU4, 1, 128); // width 128 — not a 256 multiple
-    // The same row with head_dim unknown (0) is the OLD anchor path — it refuses.
+    // The same row with head_dim unknown (0) takes the codec's 256-block
+    // anchor, and `row_bytes(128)` is not a whole 256-block: it refuses.
     let mut stale = odd.clone();
     if let CacheRow::Kv { head_dim, .. } = &mut stale.caches[0] {
         *head_dim = 0;
     }
     assert!(
         pool_demand(&stale, paging).is_err(),
-        "the pre-schema 256 anchor refuses a 128-wide packed row — the case the fix cures"
+        "the 256 anchor refuses a 128-wide packed row"
     );
 
     // (ii) With a Metal device, the estimate EQUALS reserve's real allocation at

@@ -142,7 +142,7 @@ fn bytes_at(metadata: &checkpoint::file::Metadata, name: &str) -> Vec<u8> {
     out
 }
 
-/// The `pie model import` pass-through: normalise the GGUF into a `.zt` artifact.
+/// The `ztensor import` pass-through: normalise the GGUF into a `.zt` artifact.
 /// A self-contained block (PTQ1_0) is carried across as its raw bytes.
 fn convert(source_dir: &Path, metadata: &checkpoint::file::Metadata, out: &Path) {
     let materialization = materialize_contract(metadata).unwrap();

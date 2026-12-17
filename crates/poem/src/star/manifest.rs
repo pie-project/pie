@@ -1,18 +1,14 @@
 //! What a program's deployment states of its model (its parts, drafters,
-//! tokenizer contract, depth and vocabulary), its deployment's name, and the
-//! older `tokenizer(...)` builtin.
+//! tokenizer contract, depth and vocabulary) and its deployment's name.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::GlobalsBuilder;
 use starlark::starlark_simple_value;
-use starlark::values::dict::UnpackDictEntries;
-use starlark::values::list::UnpackList;
 use starlark::values::{NoSerialize, StarlarkValue};
-use starlark_derive::{starlark_module, starlark_value};
+use starlark_derive::starlark_value;
 
 use crate::star::run::Deploy;
 use crate::star::values::{precision_word, word};
@@ -290,35 +286,4 @@ pub fn precision_of(spelled: &str) -> Option<Precision> {
             .into_iter()
             .find(|p| precision_word(*p) == spelled)
     })
-}
-
-/// The older `tokenizer(markers = ..., pinned = ..., parts = ...)`, which the
-/// `tokenizer` global still answers when called.
-#[starlark_module]
-pub(crate) fn legacy_tokenizer(builder: &mut GlobalsBuilder) {
-    /// `markers` the vocabulary must hold, `pinned` at the id given, the
-    /// marker groups each of `parts` adds when served, and the `roles` the
-    /// model gives single tokens (an open set: `{"pad": "<|endoftext|>"}`).
-    fn tokenizer<'v>(
-        #[starlark(require = named, default = UnpackList::default())] markers: UnpackList<
-            UnpackList<String>,
-        >,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        pinned: UnpackDictEntries<String, u32>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        parts: UnpackDictEntries<String, UnpackList<UnpackList<String>>>,
-        #[starlark(require = named, default = UnpackDictEntries::default())]
-        roles: UnpackDictEntries<String, String>,
-    ) -> anyhow::Result<Tokenizer> {
-        Ok(Tokenizer {
-            markers: markers.items.into_iter().map(|g| g.items).collect(),
-            pinned: pinned.entries,
-            roles: roles.entries,
-            parts: parts
-                .entries
-                .into_iter()
-                .map(|(part, groups)| (part, groups.items.into_iter().map(|g| g.items).collect()))
-                .collect(),
-        })
-    }
 }

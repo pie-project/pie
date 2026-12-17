@@ -264,18 +264,6 @@ fn a_gguf_checkpoint_names_its_own_metadata_as_a_candidate() {
     assert_eq!(paths, &["tokenizer.json", tokenizer::GGUF_METADATA]);
 }
 
-#[test]
-fn the_older_constructor_is_still_called_by_its_name() {
-    let source = Source::files([(
-        "m.poem",
-        format!(
-            "{FORWARD}\nOLD = tokenizer(markers = [[\"<|im_end|>\"]], pinned = {{\"<x>\": 3}})\nMODEL = model(struct(), forward)\n"
-        ),
-    )])
-    .unwrap();
-    Program::open(&source, "m.poem").unwrap_or_else(|e| panic!("{e:#}"));
-}
-
 const KIMI: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN4: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";

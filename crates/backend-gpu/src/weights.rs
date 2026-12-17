@@ -6,7 +6,6 @@ use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
@@ -204,8 +203,6 @@ impl<B: GpuApi> Weights<B> {
         streamed: &[usize],
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
-
-        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -877,15 +874,6 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
                   text stated the order outright, in which case it is the text that has to ask",
         }),
     }
-}
-
-/// Refuses an artifact an older import laid out for one backend: a load
-/// lays each plane out itself.
-pub fn refuse_an_older_layout(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1854,9 +1854,7 @@ impl Program {
         if leaves.is_empty() {
             anyhow::bail!(
                 "`{}`: no format the model lists reads this checkpoint, so it tells no weight's \
-                 dtype; a compiled artifact is served by its older deployment, and a pure `.zt` \
-                 (its tensors as the release names them) is read as safetensors are from Phase \
-                 2b",
+                 dtype",
                 self.entry
             );
         }
@@ -2435,12 +2433,9 @@ impl Program {
     }
 }
 
-/// The tokenizers of the model `model` binds (the entry at `entry`): the
-/// fields of its state that hold one, and where its `checkpoints(b, s)` reads
 /// Whether each weight `contract` reads whole from one tensor of `src`, as
 /// it is stored, is declared at that tensor's extents: what a program checks
-/// a checkpoint's dimensions by, where an older package checked the
-/// configuration it states. A dimension stated otherwise (a hidden size, a vocabulary) fails
+/// a checkpoint's dimensions by. A dimension stated otherwise (a hidden size, a vocabulary) fails
 /// here, naming the tensor, the shape declared and the shape stored; a read
 /// that slices, joins or unpacks is checked when its contract is planned.
 fn extents_agree(contract: &ModelContract, src: &ztensor::Source) -> Result<(), String> {
@@ -3328,8 +3323,8 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
         .to_value()
 }
 
-/// Whether `new` (a program's trace) serves every lane `old` (the older
-/// deployment's) does: for each pick of a value for every switch they
+/// Whether `new` (a program's trace) serves every lane `old` (another
+/// trace of it) does: for each pick of a value for every switch they
 /// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
 /// A switch whose arms one step reads together (a decoder's cross-attention
 /// reading the memory stream beside its own tokens) is no lane's: pinned to
@@ -3356,7 +3351,7 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     let declared = switches(old);
     if declared != switches(new) {
         return Err(format!(
-            "the older deployment declares the switches {declared:?}, the program {:?}",
+            "`old` declares the switches {declared:?}, the program {:?}",
             switches(new)
         ));
     }
@@ -3376,7 +3371,7 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     let together = joint(old);
     if together != joint(new) {
         return Err(format!(
-            "the older deployment reads the arms of {together:?} together, the program of {:?}",
+            "`old` reads the arms of {together:?} together, the program of {:?}",
             joint(new)
         ));
     }
