@@ -967,7 +967,7 @@ impl RsStore {
     /// none (a pool with no rs list: Inkling's short conv state, which no
     /// buffered plane carries) folds every row a fire writes.
     pub fn holds_unfolded(&self) -> bool {
-        self.pages.capacity() > 0
+        self.pages.has_shape()
     }
 
     /// What is held and wanted of the device's state slots and buffer
@@ -1570,7 +1570,7 @@ impl RsStore {
     /// never leaves running work short of a record: under that pressure the
     /// state is written in place and nothing is kept.
     pub fn checkpoint_room(&self) -> bool {
-        if self.slots.capacity() == 0 {
+        if !self.slots.has_shape() {
             return true;
         }
         let owed = self

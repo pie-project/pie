@@ -90,10 +90,15 @@ impl Lease {
         };
         let kv = &first.parts().kv;
         let stores = store_registry::get(kv.model, kv.engine);
+        let capacity = stores
+            .shared
+            .as_ref()
+            .and_then(|_| crate::planner::planner_for(kv.model, kv.engine))
+            .map(|planner| planner.device_pages_most());
         store_registry::with_kv_lock(&stores.kv, "handle-fits", |store| {
             // One count over all of them: forks share pages.
             let need = store.held_page_count(&sets).unwrap_or(0);
-            let capacity = store.capacity_pages() as usize;
+            let capacity = capacity.unwrap_or_else(|| store.page_pool().raw_capacity()) as usize;
             if need > capacity {
                 return Err(HandleError::quota(format!(
                     "these handles map {need} pages and the device holds {capacity}"
@@ -411,6 +416,80 @@ mod tests {
     use super::*;
     use crate::handle::snapshot;
     use crate::pipeline::fire::fold_tests::ending;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_saved_chat_can_be_claimed_at_zero_room_and_restored_when_room_returns() {
+        use std::sync::Arc;
+
+        use crate::planner::{RegistryPool, ResidencyPlanner};
+        use crate::scheduler::worker::test_lane::TestLane;
+        use crate::store::vm::VmTracker;
+
+        let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+        let model = store_registry::register_model(16, &[8], &[0]);
+        let stores = store_registry::get(model, 0);
+        let tracker = Arc::new(VmTracker::new(64));
+        let set = store_registry::with_kv_lock(&stores.kv, "test-saved-chat", |kv| {
+            kv.attach_vm_tracker(Arc::clone(&tracker));
+            let set = kv.create_working_set();
+            kv.reserve(set, 1).unwrap();
+            let mut pages = kv.reserve_device_pages(1).unwrap();
+            kv.ensure_backed_reserved(set, 1, &mut pages).unwrap();
+            assert_eq!(kv.vm_suspend(&HashSet::from([set])), 1);
+            set
+        });
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, true,
+        ))));
+        crate::planner::set_test_planner(model, 0, Some(Arc::clone(&planner)));
+        let held = Held::park(
+            ProcessId::new_v4(),
+            KvWorkingSet::new(model, 0, set, 16),
+            None,
+            Default::default(),
+        );
+        let mut lease = Lease {
+            session: 0,
+            bound: vec![Bound {
+                slot: "chat".to_owned(),
+                name: 1,
+                handle: Slot::Parked(Box::new(held)),
+            }],
+            ids: HashMap::new(),
+            returns: Handles::default(),
+        };
+        tracker.on_capacity(::engine::CapacityUpdate::default());
+        lease.claim().await.unwrap();
+        let Slot::Parked(held) = lease.bound.pop().unwrap().handle else {
+            panic!("the chat was lost while claiming it");
+        };
+        let Parts { kv, .. } = held.into_parts();
+        let pid = ProcessId::new_v4();
+        let residency = Arc::new(Mutex::new(ProcessResidency::default()));
+        crate::inferlet::process::residency::register_residency(pid, Arc::downgrade(&residency));
+        planner.register(pid);
+        planner.register_kv_working_set(pid, &residency, &kv);
+        let mut lane = TestLane::install(0);
+        tracker.on_capacity(::engine::CapacityUpdate {
+            target_capacity_pages: 8,
+            ..Default::default()
+        });
+        planner.owe(
+            pid,
+            Demand {
+                kv_pages: 1,
+                rs: Default::default(),
+            },
+        );
+        for _ in 0..8 {
+            lane.take(&mut |_| Ok(()));
+            tokio::task::yield_now().await;
+        }
+        assert!(planner.is_resident(pid));
+        assert_eq!(stores.kv.lock().vm_suspended_total(), 0);
+        crate::planner::set_test_planner(model, 0, None);
+        crate::inferlet::process::residency::unregister_residency(pid);
+    }
 
     /// What the session heard of `name`: a set parked.
     fn parked(settled: Vec<(HandleName, Landing)>, name: HandleName) -> Box<Held> {

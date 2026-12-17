@@ -301,7 +301,7 @@ async fn an_ask_that_fits_meets_the_same_answer_idle_and_loaded_whatever_the_con
     let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
     let pool = shared::tests::pool();
     let list = pool.list().unwrap();
-    let total = pool.room().list_slots;
+    let total = pool.pool().total_chunks() * list.slots_per_chunk;
     let shared = Arc::new(std::sync::Mutex::new(pool));
     let engines = [registry::EngineStores {
         shared: Some(shared.clone()),

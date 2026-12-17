@@ -26,6 +26,8 @@ use super::grant::Demand;
 use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
 
+mod paused_restore;
+mod regressions;
 #[path = "stall_limit_tests.rs"]
 mod stall_limit_tests;
 
@@ -365,7 +367,7 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
     assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
     assert_eq!(
         tracker.target_capacity_pages(),
-        40 * LIST,
+        Some(40 * LIST),
         "the budget never moved"
     );
 }
@@ -520,7 +522,24 @@ async fn a_budget_shrunk_under_a_fire_in_flight_waits_on_it_and_recovers() {
         "{}",
         said(&served)
     );
+    drop(served);
     drop(fire);
+    planner.unregister(head);
+    tracker.on_capacity(stated(1));
+    let mut mixed = one_record();
+    mixed.kv_pages = LIST;
+    let mut premature = Vec::new();
+    for demand in [pages(2 * LIST), mixed, pages(LIST)] {
+        let mut waiting: Ask<'_> = Box::pin(planner.acquire(firing, firing, demand));
+        if let Some(result) = beat(&planner, &mut waiting, PASSES).await {
+            premature.push((demand, result.err().map(|e| e.lead(e.to_string()))));
+            continue;
+        }
+        tracker.on_capacity(stated(8));
+        assert_eq!(said(&waiting.now_or_never().unwrap()), "granted");
+        tracker.on_capacity(stated(1));
+    }
+    assert!(premature.is_empty(), "{premature:#?}");
 }
 
 /// The stopped request: its process ends (the client's stop terminates it:
@@ -668,7 +687,7 @@ async fn a_head_short_under_a_fixed_budget_is_served_by_emptying_chunks_it_cover
     assert!(matches!(acquired, Acquired::Granted(_)));
     assert_eq!(
         tracker.target_capacity_pages(),
-        5 * LIST,
+        Some(5 * LIST),
         "the budget never moved"
     );
 }
@@ -842,7 +861,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
         if !waiting.is_empty() && !fires && quiet {
             panic!(
                 "seed {seed} step {step}: lanes {waiting:?} wait with nothing in flight and no \
-                 end; plan: {}; runnable {}; free chunks {}; budget {} pages; fleet: {}; log:\n{}",
+                 end; plan: {}; runnable {}; free chunks {}; budget {:?} pages; fleet: {}; log:\n{}",
                 head_end(&planner),
                 planner.with_inner(|inner| inner.runnable()),
                 port.free_chunks(),

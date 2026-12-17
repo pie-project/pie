@@ -217,7 +217,7 @@ const STORES: Cache = Cache {
             store_registry::with_kv_lock(&stores.kv, "plex-rooms", |kv| {
                 let capacity = u64::from(kv.capacity_pages());
                 rooms[0].0 += capacity;
-                rooms[0].1 += capacity - u64::from(kv.pages_out());
+                rooms[0].1 += capacity.saturating_sub(u64::from(kv.pages_out()));
                 rooms[1].0 += u64::from(kv.host_swap_capacity());
                 rooms[1].1 += kv.host_swap_available() as u64;
                 rooms[2].0 += u64::from(kv.disk_swap_capacity());

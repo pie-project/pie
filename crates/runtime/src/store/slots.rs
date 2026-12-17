@@ -740,8 +740,7 @@ impl StateBudget {
     /// The chunks the budget covers now; `None` while none is stated.
     #[must_use]
     pub fn chunks(&self) -> Option<u32> {
-        let pages = self.tracker.target_capacity_pages();
-        (pages > 0).then(|| pages / self.per_chunk.max(1))
+        Some(self.tracker.target_capacity_pages()? / self.per_chunk.max(1))
     }
 }
 

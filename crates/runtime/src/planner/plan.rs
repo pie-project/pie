@@ -760,10 +760,11 @@ impl ResidencyPlanner {
         let held_by = self.held_by_state();
         let store = self.store_holders();
         let (map, census) = (map.explain(run), self.port.chunk_census(run));
-        // Every head queued fits the pool alone (one past it is refused at
-        // its ask): unserved with nothing in flight, the planner found no
-        // step for room that is there, which is its bug, never a wait.
-        if say {
+        let rs = self.with_counts(|inner| inner.queue.get(&key).map(Waiter::rs_need));
+        let fits_now = free >= kv_missing
+            && rs.is_some_and(|rs| self.port.rs_fits(self.port.rs_stats().0, rs))
+            && need_moves.is_none_or(|moves| moves == Some(0));
+        if say && fits_now {
             tracing::error!(
                 ?key,
                 %pid,
@@ -797,15 +798,15 @@ impl ResidencyPlanner {
                 queue = %self.debug_queue(),
                 %map,
                 pool = %census,
-                "planner: the queue's head fits the pool alone and is unserved with nothing in \
+                "planner: the queue's head fits the room now and is unserved with nothing in \
                  flight (a planner bug: no step found)"
             );
         }
         // A debug build stops on this by name. The simulation's progress
         // invariant fails a run on it instead.
-        if cfg!(all(debug_assertions, not(test))) {
+        if fits_now && cfg!(all(debug_assertions, not(test))) {
             panic!(
-                "planner bug: the queue's head {pid} ({kind}) fits the pool alone and is \
+                "planner bug: the queue's head {pid} ({kind}) fits the room now and is \
                  unserved with nothing in flight, no step found: {plan}"
             );
         }
@@ -881,32 +882,43 @@ impl ResidencyPlanner {
         let holds = super::holdings::held_page_count(pid, model, engine) > 0
             || !super::holdings::held_rs_units(pid, model, engine).is_zero()
             || self.port.holds_device_room(pid);
-        if !expired && (!holds || !self.alone_on_device(pid)) {
-            return;
-        }
-        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
+        if (expired || (holds && self.alone_on_device(pid)))
+            && self.reclaim_idle_once(short) != IdleOutcome::Nothing
+        {
             self.poke();
             return;
         }
-        if !expired {
-            return;
+        let expired_head = expired.then_some((key, pid, room_changes));
+        if !self.request_memory_read(expired_head) && expired {
+            self.finish_stall(key, pid, room_changes);
         }
-        if let Ok(lane) = crate::scheduler::scheduler_handle(self.locus().1) {
-            if crate::rt::has_runtime() && !self.returns.memory_read.swap(true, Ordering::AcqRel) {
-                let planner = Arc::clone(self);
-                crate::rt::spawn(async move {
-                    let (send, receive) = tokio::sync::oneshot::channel();
-                    let read = lane.pool(crate::scheduler::worker::PoolOp::ReadMemory(send));
-                    let busy = read.await.is_ok() && matches!(receive.await, Ok(true));
-                    if !busy && !lane.registration_busy(STALL_LIMIT) {
-                        planner.finish_stall(key, pid, room_changes);
-                    }
-                    planner.returns.memory_read.store(false, Ordering::Release);
-                });
-            }
-            return;
+    }
+
+    /// Samples memory after an admission refusal or a settled stall. Ending
+    /// the head needs a read requested after its deadline.
+    pub(super) fn request_memory_read(
+        self: &Arc<Self>,
+        expired_head: Option<(EntryKey, ProcessId, u64)>,
+    ) -> bool {
+        let Ok(lane) = crate::scheduler::scheduler_handle(self.locus().1) else {
+            return false;
+        };
+        if crate::rt::has_runtime() && !self.returns.memory_read.swap(true, Ordering::AcqRel) {
+            let planner = Arc::clone(self);
+            crate::rt::spawn(async move {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                let read = lane.pool(crate::scheduler::worker::PoolOp::ReadMemory(send));
+                let busy = read.await.is_ok() && matches!(receive.await, Ok(true));
+                if let Some((key, pid, room_changes)) = expired_head
+                    && !busy
+                    && !lane.registration_busy(STALL_LIMIT)
+                {
+                    planner.finish_stall(key, pid, room_changes);
+                }
+                planner.returns.memory_read.store(false, Ordering::Release);
+            });
         }
-        self.finish_stall(key, pid, room_changes);
+        true
     }
 
     fn finish_stall(self: &Arc<Self>, key: EntryKey, pid: ProcessId, room_changes: u64) {
