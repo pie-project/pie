@@ -953,7 +953,7 @@ mod tests {
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
-        let g = program("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
+        let g = program("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
         assert_eq!(
             form(g.body(0)),
             "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
@@ -972,7 +972,7 @@ mod tests {
             ("gemma4_e2b-bf16-kv-bf16", 4),
             ("gemma4_e4b-bf16-kv-bf16", 4),
             ("gemma4_12b-bf16-kv-bf16", 2),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
+            ("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
             ("qwen3_30b_a3b_mini-bf16-kv-bf16", 1),
         ] {
             let p = program(name).unwrap_or_else(|e| panic!("{e}"));

@@ -2016,7 +2016,10 @@ mod tests {
                 "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
-            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4", 5u32),
+            (
+                "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                5u32,
+            ),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)

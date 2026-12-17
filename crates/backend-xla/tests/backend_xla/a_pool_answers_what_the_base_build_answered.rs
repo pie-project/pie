@@ -99,7 +99,7 @@ fn a_windowed_model_answers_bit_for_bit_past_its_window() {
 fn a_windowed_sink_model_answers_bit_for_bit_past_its_window() {
     // gpt-oss: a window of 128 rows beside full attention, learned sinks
     run(
-        "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         None,
         1024,
         Some(300),

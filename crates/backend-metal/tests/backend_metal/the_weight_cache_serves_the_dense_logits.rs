@@ -526,7 +526,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
     let _device = crate::device_alone();
     quantized(
-        "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         WeightKind::Expert,
     );
 }
@@ -947,7 +947,7 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
         return;
     }
     let (fixture, want, mut ringed) =
-        ring_filled("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4");
+        ring_filled("gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4");
     assert!(
         ringed
             .pool_chunk_facts()

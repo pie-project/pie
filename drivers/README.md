@@ -170,10 +170,7 @@ template of its own.
 | `gpt_neox_pythia_410m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox_pythia_6p9b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox_pythia_70m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_oss_120b` | `driver = "harmony"` | |
-| `gpt_oss_120b_mini_e64` | `driver = "harmony"` | |
-| `gpt_oss_20b` | `driver = "harmony"` | |
-| `gpt_oss_20b_mini` | `driver = "harmony"` | |
+| `gpt_oss` | `driver = "harmony"` | |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hy4_mini` | `driver = "hunyuan"` | |
 | `hy4_preview` | `driver = "hunyuan"` | |
