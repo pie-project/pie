@@ -672,9 +672,14 @@ impl Shell {
         device: Device,
         sized: bool,
     ) -> Result<Shell> {
-        // No kernel here runs relative-position attention: refused by name before anything loads.
+        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         let pass = std::time::Instant::now();
         let staging = if sized {

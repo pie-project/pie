@@ -6,11 +6,25 @@
 load("./lib/codec.star", "flattened", "read_expr", "read_tensor", "read_weight")
 
 def pick(m, f):
-    return getattr(m, f) if m != None else None
+    """`m`'s field `f` (its item, `f` an index), None where `m` is."""
+    if m == None:
+        return None
+    return m[f] if type(f) == "int" else getattr(m, f)
+
+def stage_sides(side):
+    """The side of each DaViT stage's plane of a `side x side` still: a
+    stride of 4, then three of 2 (`models/florence2.poem`'s `STEMS`)."""
+    out = []
+    for stride in [4, 2, 2, 2]:
+        side = side // stride
+        out.append(side)
+    return out
 
 def read_tower(b, t, c):
     """The tower `t` (None where the part is cut): the DaViT stages under
-    `vision_tower.`, its position tables and projection beside."""
+    `vision_tower.`, its position and time tables and its projection
+    beside."""
+    v = c.vision
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     weight = lambda w, name: read_weight(b, w, name, part = "vision")
 
@@ -22,33 +36,48 @@ def read_tower(b, t, c):
         weight(pick(m, "w"), stem + ".weight")
         tensor(pick(m, "bias"), stem + ".bias")
 
-    def subblock(sb, stem, attn_name):
-        ln(sb.attn_norm, stem + "." + attn_name + ".norm")
-        biased(sb.qkv, stem + "." + attn_name + ".fn.qkv")
-        biased(sb.proj, stem + "." + attn_name + ".fn.proj")
-        ln(sb.ffn_norm, stem + ".ffn.norm")
-        biased(sb.fc1, stem + ".ffn.fn.net.fc1")
-        biased(sb.fc2, stem + ".ffn.fn.net.fc2")
+    def convolution(m, stem):
+        w, key = pick(m, "w"), stem + ".weight"
+        read_expr(b, w, key, lambda: flattened(key, w.shape), part = "vision")
+        tensor(pick(m, "bias"), stem + ".bias")
 
-    for si, stage in enumerate(t.stages if t != None else [None for _ in c.vision.dims]):
-        ln(pick(stage, "norm"), "vision_tower.convs.{}.norm".format(si))
-        wkey = "vision_tower.convs.{}.proj.weight".format(si)
-        pw = pick(pick(stage, "proj"), "w")
-        if si == 0:
-            read_expr(b, pw, wkey, lambda: flattened(wkey, pw.shape), part = "vision")
-        else:
-            read_expr(b, pw, wkey, lambda: src(wkey).slice(2, 1, 1).slice(3, 1, 1).transmute(pw.shape, stored(wkey)), part = "vision")
-        tensor(pick(pick(stage, "proj"), "bias"), "vision_tower.convs.{}.proj.bias".format(si))
-        for bi, blk in enumerate(stage.blocks if stage != None else []):
-            bn = "vision_tower.blocks.{}.{}".format(si, bi)
-            subblock(blk.spatial, bn + ".spatial_block", "window_attn")
-            subblock(blk.channel, bn + ".channel_block", "channel_attn")
-    columns = ["image_pos_embed.column_embeddings.weight", "image_pos_embed.row_embeddings.weight"]
-    pos = pick(t, "pos_embed")
-    read_weight(b, pos, columns, part = "vision")
-    proj = pick(t, "image_proj")
-    last_dim = c.vision.dims[-1]
-    read_expr(b, proj, "image_projection", lambda: src("image_projection").permute([last_dim, c.d_model], [1, 0], stored("image_projection")), part = "vision")
+    for i in range(len(v.dims)):
+        stage = pick(pick(t, "stages"), i) if t != None else None
+        convolution(pick(stage, "proj"), "vision_tower.convs.{}.proj".format(i))
+        ln(pick(stage, "norm"), "vision_tower.convs.{}.norm".format(i))
+        for j in range(2 * v.depths[i]):
+            block = stage.blocks[j] if stage != None else None
+            kind, attn = [("spatial_block", "window_attn"), ("channel_block", "channel_attn")][j % 2]
+            at = "vision_tower.blocks.{}.{}.{}.".format(i, j // 2, kind)
+            attention = pick(block, "attn")
+            convolution(pick(pick(block, "conv1"), "dw"), at + "conv1.fn.dw")
+            ln(pick(attention, "norm"), at + attn + ".norm")
+            biased(pick(attention, "qkv"), at + attn + ".fn.qkv")
+            biased(pick(attention, "proj"), at + attn + ".fn.proj")
+            convolution(pick(pick(block, "conv2"), "dw"), at + "conv2.fn.dw")
+            ln(pick(block, "ffn_norm"), at + "ffn.norm")
+            biased(pick(block, "fc1"), at + "ffn.fn.net.fc1")
+            biased(pick(block, "fc2"), at + "ffn.fn.net.fc2")
+
+    side, last = stage_sides(v.image_size)[-1], v.dims[-1]
+    half = last // 2
+    columns, rows = ["image_pos_embed.{}_embeddings.weight".format(n) for n in ["column", "row"]]
+
+    def placed():
+        """[last, side, side] flat: a cell's column's embedding, then its
+        row's (the release concatenates them channel-wise)."""
+        # [half, side]: each channel along the axis
+        along = lambda name: src(name).slice(0, 0, side).permute([side, half], [1, 0], stored(name))
+        # the columns' repeated down the plane, the rows' across it
+        across = concat(1, [along(columns).transmute([half, 1, side], stored(columns))] * side)
+        down = concat(2, [along(rows).transmute([half, side, 1], stored(rows))] * side)
+        return concat(0, [across, down]).transmute([1, last * side * side], stored(columns))
+
+    read_expr(b, pick(t, "pos_embed"), [columns, rows], placed, part = "vision")
+    times = "visual_temporal_embed.pos_idx_to_embed"
+    read_expr(b, pick(t, "time_embed"), times, lambda: src(times).slice(0, 0, 1).transmute([last], stored(times)), part = "vision")
+    proj = "image_projection"
+    read_expr(b, pick(t, "image_proj"), proj, lambda: src(proj).permute(shape(proj), [1, 0], stored(proj)), part = "vision")
     ln(pick(t, "image_proj_norm"), "image_proj_norm")
 
 def read_hf(b, s, c):

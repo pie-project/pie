@@ -42,7 +42,6 @@ const NO_TEXT: &[&str] = &[
     "t5(size=flan_t5_xl)",
     "t5(size=flan_t5_xxl)",
     "xlm_roberta(size=bge_reranker_v2_m3)",
-    "florence2",
     "flux3",
     "gemma4_diffusion",
     "hunyuan3_image",

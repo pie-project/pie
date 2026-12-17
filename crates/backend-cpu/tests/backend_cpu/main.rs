@@ -4,6 +4,7 @@
 mod norm_plane;
 
 mod a_cast_to_ints_lands_ints;
+mod a_channel_attends_its_group_within_its_clip;
 mod a_head_mix_answers_what_numpy_answers;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_peft_adapted_group_answers_what_one_rank_answers;

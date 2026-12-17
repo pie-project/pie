@@ -994,10 +994,15 @@ impl Shell {
     /// collectives.
     pub fn stage(boot: Boot<'_>) -> Result<Staged> {
         let mut boot = boot;
-        // ROCm ships no relative-position attention: refused by name before anything loads.
+        // ROCm ships no relative-position or channel attention: refused by name before anything loads.
         #[cfg(feature = "rocm")]
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         let rules = boot.steps.clone();
         let expert_ranks = boot.expert.size;
