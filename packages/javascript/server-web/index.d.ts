@@ -61,8 +61,8 @@ export interface StartOptions extends LoadOptions {
   config?: Record<string, unknown> | string;
   /**
    * Poem files over the ones this package ships, as `[runtime] models_dir`
-   * does for `pie serve`: a path under that directory (`qwen_3.poem`,
-   * `mimo_v2/model.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
+   * does for `pie serve`: a path under that directory (`qwen3.poem`,
+   * `mimo2.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
    * from. The boot is refused if one does not load.
    */
   packages?: Record<string, string | URL>;

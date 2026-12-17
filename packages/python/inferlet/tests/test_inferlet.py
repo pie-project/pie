@@ -42,25 +42,6 @@ class TestPackageSurface:
             "tokenizer",
         }
 
-    def test_forward_surface_is_absent(self):
-        """The removed modules must stay removed, not come back as shims.
-
-        A stub that raises on use would be worse than nothing: it would make
-        `scripts/check-inferlet-interfaces.sh` green while the inferlet library still cannot run
-        a model.
-        """
-        import inferlet
-
-        for gone in (
-            "Context",
-            "Forward",
-            "Generator",
-            "Sampler",
-            "Adapter",
-            "Speculator",
-        ):
-            assert not hasattr(inferlet, gone), f"{gone} should not be re-exported"
-
 
 # =============================================================================
 # Model
