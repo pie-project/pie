@@ -1235,19 +1235,7 @@ impl Shell {
                 })
             })
         });
-        let patch_fold = boot
-            .trace
-            .nodes
-            .iter()
-            .filter_map(|node| match node.op {
-                poem_ir::Operation::Gather(
-                    poem_ir::Gather::PoolRows { side, .. }
-                    | poem_ir::Gather::MergeRows { side, .. },
-                ) => Some(side.saturating_mul(side)),
-                _ => None,
-            })
-            .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-            .max(1);
+        let patch_fold = boot.trace.patch_fold();
         let drops_patch_rows = boot.trace.nodes.iter().any(|node| {
             matches!(
                 node.op,
