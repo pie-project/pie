@@ -751,7 +751,7 @@ pub(crate) fn create_engine_backend(
     };
     let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("blobs"));
     if let Some(snap) = shard_snapshot_dir {
-        core = core.with_snapshot_dir(snap.to_path_buf());
+        core = core.with_snapshot_dir(snap.to_path_buf())?;
     }
     let mut backend: runtime::engine::EngineBox = Box::new(shard::group::ShardGroup::solo(
         shard::Shard::local(Box::new(core)),
@@ -1409,7 +1409,7 @@ fn open_gpu_endpoints(
             let mut core =
                 shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("blobs"));
             if let Some(snap) = ctx.shard_snapshot_dir {
-                core = core.with_snapshot_dir(snap.to_path_buf());
+                core = core.with_snapshot_dir(snap.to_path_buf())?;
             }
             if let Some(tok) = auth_token {
                 core = core.with_auth_token(tok.clone());
