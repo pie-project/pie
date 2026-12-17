@@ -15,6 +15,7 @@ mod an_nvfp4_encode_lands_the_codec_planes;
 mod groups;
 mod memory_mount;
 mod quant_terms;
+mod release;
 mod serving_artifact;
 mod storage_compiler;
 mod ztensor_convert;

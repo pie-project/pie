@@ -8,7 +8,7 @@ pub mod snapshot;
 pub mod write;
 pub mod zt;
 
-pub use zt::{encoding_of, plane_in};
+pub use zt::{encoding_of, plane_in, typed_factors};
 
 use crate::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
 
@@ -159,6 +159,10 @@ pub struct RawTensor {
     /// What the object stands for that is no tensor of the model's
     /// (`ztensor::vocab::Profile`): its tokenizer, its configuration.
     pub profile: Option<String>,
+    /// The plane holding its block factors, where its object's type states
+    /// one (a `.zt` group's gain beside block-FP8 codes): what a cast from
+    /// it reads them through.
+    pub factors: Option<String>,
 }
 
 impl Metadata {
@@ -217,9 +221,21 @@ impl<'a> Sources<'a> {
         self.metadata.tensors.get(*self.by_name.get(name)? as usize)
     }
 
-    /// The block factors the FP8 plane `raw` is read under, as
-    /// [`fp8_block_factors`] names them.
+    /// The block factors the FP8 plane `raw` is read under: those its
+    /// object's type states, for a `.zt`'s; a release's as
+    /// [`fp8_block_factors`] names them beside it.
     pub fn fp8_block_scale(&self, raw: &RawTensor) -> Option<&'a RawTensor> {
+        if let Some(factors) = &raw.factors {
+            return self.by_name(factors);
+        }
+        let typed = self
+            .metadata
+            .files
+            .iter()
+            .any(|file| file.id == raw.file_id && file.format == CheckpointFormat::Zt);
+        if typed {
+            return None;
+        }
         let name = fp8_block_factors(&raw.name, &raw.encoding, &raw.shape, |n| {
             self.by_name(n)
                 .map(|t| (t.encoding.clone(), t.shape.clone()))

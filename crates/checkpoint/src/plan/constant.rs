@@ -71,6 +71,7 @@ fn mount(expr: Expr, metadata: &mut Metadata) -> Result<Expr> {
             shape: ty.shape.clone(),
             encoding: ty.encoding.clone(),
             profile: None,
+            factors: None,
         });
     }
     Ok(Expr::Src(name))

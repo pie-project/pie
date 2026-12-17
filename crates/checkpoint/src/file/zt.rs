@@ -238,6 +238,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 shape: plane.shape,
                 encoding: plane.encoding,
                 profile: profile.clone(),
+                factors: plane.factors,
             });
         }
     }
@@ -250,6 +251,8 @@ struct PlaneRead {
     len: u64,
     shape: Vec<i64>,
     encoding: Encoding,
+    /// The plane holding its block factors, as its object's type states.
+    factors: Option<String>,
 }
 
 fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
@@ -296,6 +299,7 @@ fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
                 len: tensor.nbytes(),
                 shape: signed(tensor.shape())?,
                 encoding: Encoding::Quant(spec),
+                factors: None,
             }])
         }
         (None, None) => Err(Error::Checkpoint(format!("{name}: no type and no layout"))),
@@ -309,6 +313,12 @@ fn canonical(
     signed: impl Fn(&[u64]) -> Result<Vec<i64>, Error>,
 ) -> Result<Vec<PlaneRead>, Error> {
     let mut out = Vec::with_capacity(planes.len());
+    // Codes no quantization decodes are scaled by the gain plane beside
+    // them, as the type states: block FP8's factors or exponents.
+    let gain = planes
+        .iter()
+        .any(|plane| plane.path == "gain")
+        .then(|| plane_name(name, "gain"));
     for plane in planes {
         // A format no quantization decodes (block FP8: plain e4m3 codes,
         // their scales beside them) is read plane by plane, each its own
@@ -334,12 +344,17 @@ fn canonical(
                 ))
             })?),
         };
+        let factors = match (&encoding, plane.path.as_str()) {
+            (Encoding::Raw(_), "code") => gain.clone(),
+            _ => None,
+        };
         out.push(PlaneRead {
             name: plane_name(name, &plane.path),
             offset: plane.offset,
             len: plane.len,
             shape: signed(&plane.shape)?,
             encoding,
+            factors,
         });
     }
     Ok(out)
@@ -371,6 +386,30 @@ pub fn plane_in(src: &ztensor::Source, name: &str) -> Option<Result<(Encoding, V
                 .map(|plane| Ok((plane.encoding, plane.shape))),
             Err(why) => Some(Err(why)),
         }
+    };
+    std::iter::once(name.to_string())
+        .chain(
+            crate::term::plane_of(name)
+                .into_iter()
+                .map(|(object, _)| object),
+        )
+        .find_map(|object| read(&object))
+}
+
+/// The block factors of the plane `name` of `src`, where a `.zt` holds the
+/// object it is a plane of: the plane that object's type states scales it
+/// (a block-FP8 group's gain), else none. `None` where no `.zt` object
+/// holds `name`: a release's tensor, whose factors are named beside it.
+pub fn typed_factors(src: &ztensor::Source, name: &str) -> Option<Option<String>> {
+    let read = |object: &str| {
+        let tensor = src.get(object)?;
+        let at = tensor.locate().ok()?;
+        if src.stores().get(at.store.0 as usize)?.format() != "zt" {
+            return None;
+        }
+        let planes = planes_of(&tensor).ok()?;
+        let plane = planes.into_iter().find(|plane| plane.name == name)?;
+        Some(plane.factors)
     };
     std::iter::once(name.to_string())
         .chain(

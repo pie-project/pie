@@ -121,6 +121,7 @@ fn metal_qwen35_schema_emits_canonical_affine_u4_arena() {
                 shape,
                 encoding: Encoding::Raw(dtype),
                 profile: None,
+                factors: None,
             };
             offset += span_bytes;
             tensor
@@ -273,6 +274,7 @@ fn direct_copy_lowers_to_identity_extent_write() {
             shape: vec![2, 2],
             encoding: Encoding::Raw(DType::Bf16),
             profile: None,
+            factors: None,
         }],
     };
 
@@ -543,6 +545,7 @@ fn packed_quant_source_requires_exact_affine_size() {
         shape: vec![4, 8],
         encoding: Encoding::Quant(quant(QuantScheme::GgufQ4_0, DType::Bf16)),
         profile: None,
+        factors: None,
     });
 
     let contract = ModelContract {
@@ -1448,6 +1451,7 @@ fn nemotron_h_expert_metadata() -> Metadata {
             shape,
             encoding: Encoding::Raw(DType::Bf16),
             profile: None,
+            factors: None,
         });
         offset += bytes;
     }
@@ -1480,6 +1484,7 @@ fn quant_metadata() -> Metadata {
                 shape: vec![4, 8],
                 encoding: Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
                 profile: None,
+                factors: None,
             },
             RawTensor {
                 id: TensorId(3),
@@ -1490,6 +1495,7 @@ fn quant_metadata() -> Metadata {
                 shape: vec![4],
                 encoding: Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
                 profile: None,
+                factors: None,
             },
             RawTensor {
                 id: TensorId(4),
@@ -1500,6 +1506,7 @@ fn quant_metadata() -> Metadata {
                 shape: vec![4, 7],
                 encoding: Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
                 profile: None,
+                factors: None,
             },
         ],
     }
@@ -1565,6 +1572,7 @@ fn gpt_oss_mxfp4_metadata_with_intermediate(intermediate: i64) -> Metadata {
             shape,
             encoding: Encoding::Raw(dtype),
             profile: None,
+            factors: None,
         });
         offset += bytes;
     }
@@ -1589,6 +1597,7 @@ fn raw(id: u32, name: &str, offset: u64, shape: &[i64], dtype: DType) -> RawTens
         shape: shape.to_vec(),
         encoding: Encoding::Raw(dtype),
         profile: None,
+        factors: None,
     }
 }
 
@@ -1673,6 +1682,7 @@ fn mla_q_kv_a_fusion_produces_joined_tensor() {
             shape: shape.clone(),
             encoding: Encoding::Raw(DType::Bf16),
             profile: None,
+            factors: None,
         });
         offset += bytes;
     }
@@ -1836,6 +1846,7 @@ fn a_padded_head_dim_zeroes_the_buffer_before_it_writes_the_rows() {
             shape: vec![4, 4],
             encoding: Encoding::Raw(DType::Bf16),
             profile: None,
+            factors: None,
         }],
     };
 
@@ -1917,6 +1928,7 @@ fn a_padded_head_dim_materializes_zeros_where_no_source_covers() {
             shape: vec![4, 4],
             encoding: Encoding::Raw(DType::Bf16),
             profile: None,
+            factors: None,
         }],
     };
     let contract = ModelContract {
@@ -2376,6 +2388,7 @@ fn re_encoding_one_quantized_scheme_as_another_is_refused() {
             shape: vec![64, 64],
             encoding: Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
             profile: None,
+            factors: None,
         }],
     };
     let contract = ModelContract {
@@ -2456,6 +2469,7 @@ fn negative_plane(dir: &std::path::Path, values: &[f32]) -> Metadata {
             shape: vec![values.len() as i64],
             encoding: Encoding::Raw(DType::F32),
             profile: None,
+            factors: None,
         }],
     }
 }
@@ -2595,6 +2609,7 @@ fn tiled_codes(dir: &std::path::Path, rows: usize, k: usize) -> Metadata {
             shape: vec![rows as i64, k as i64],
             encoding: tiled_u4(),
             profile: None,
+            factors: None,
         }],
     }
 }

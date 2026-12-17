@@ -2973,6 +2973,23 @@ def model():
             let contract = runtime::engine::load::contract_for(&trace, &artifact)
                 .unwrap_or_else(|why| panic!("{format:?}: {why}"));
             let metadata = parse_metadata(&artifact).expect("metadata");
+            // Block FP8's codes are scaled by the plane their object's type
+            // states, read from it as the import recorded it: no name beside
+            // them is looked for.
+            let codes = metadata.tensor_by_name("proj").expect("proj");
+            let factors = (format != Dtype::Nvfp4).then(|| "proj.scales".to_string());
+            assert_eq!(codes.factors, factors, "{format:?}");
+            assert_eq!(
+                checkpoint::file::typed_factors(&src, "proj"),
+                Some(factors.clone()),
+                "{format:?}"
+            );
+            let sources = checkpoint::file::Sources::new(&metadata);
+            assert_eq!(
+                sources.fp8_block_scale(codes).map(|t| t.name.clone()),
+                factors,
+                "{format:?}"
+            );
             checkpoint::plan::compile(&metadata, &contract, decode_target())
                 .unwrap_or_else(|why| panic!("{format:?}: {why}"));
             runtime::catalog::clear_program();

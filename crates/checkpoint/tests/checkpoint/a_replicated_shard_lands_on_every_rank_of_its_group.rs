@@ -24,6 +24,7 @@ fn metadata() -> Metadata {
             shape: vec![HEADS, DIM],
             encoding: Encoding::Raw(DType::F32),
             profile: None,
+            factors: None,
         }],
     }
 }

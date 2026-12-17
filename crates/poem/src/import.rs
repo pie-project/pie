@@ -1371,10 +1371,15 @@ fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     ))
 }
 
-/// The block factors (or exponents) beside the e4m3 codes `name` a cast
-/// straight from it reads them through, as [`checkpoint::file::fp8_block_factors`]
-/// names them; none for any other tensor.
+/// The block factors (or exponents) of the e4m3 codes `name` a cast
+/// straight from it reads them through: those its object's type states,
+/// for a typed object's (a `.zt` group's); a release's as
+/// [`checkpoint::file::fp8_block_factors`] names them beside it; none for
+/// any other tensor.
 fn fp8_factors(src: &ztensor::Source, name: &str) -> Result<Option<String>, Error> {
+    if let Some(stated) = checkpoint::file::typed_factors(src, name) {
+        return Ok(stated);
+    }
     let stored = stored_encoding(src, name)?;
     let shape = stored_shape(src, name).unwrap_or_default();
     Ok(checkpoint::file::fp8_block_factors(
@@ -4496,23 +4501,42 @@ mod tests {
     }
 
     /// A container of zeroed planes, each at its leaf.
+    /// A release's safetensors file of `planes` (name, shape, element,
+    /// bytes an element), each zeros, under `dir`.
     fn planes_of(
         dir: &std::path::Path,
         planes: &[(&str, &[u64], ztensor::Leaf, u64)],
     ) -> ztensor::Source {
-        let path = dir.join("model.zt");
-        let mut planes = planes.to_vec();
-        // A container is written in its names' order.
-        planes.sort_by(|a, b| a.0.cmp(b.0));
-        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        use ztensor::Leaf;
+        let path = dir.join("model.safetensors");
+        let mut at = 0;
+        let mut entries = Vec::new();
         for (name, shape, leaf, width) in planes {
-            let bytes = vec![0u8; (shape.iter().product::<u64>() * width) as usize];
-            writer
-                .add(name, shape.to_vec(), leaf, &bytes)
-                .expect("a plane lands");
+            let dtype = match *leaf {
+                Leaf::BF16 => "BF16",
+                Leaf::F32 => "F32",
+                Leaf::E4M3 => "F8_E4M3",
+                Leaf::E8M0 => "F8_E8M0",
+                Leaf::I8 => "I8",
+                Leaf::U8 => "U8",
+                Leaf::U32 => "U32",
+                other => panic!("{name}: no safetensors dtype holds {other:?}"),
+            };
+            let end = at + shape.iter().product::<u64>() * width;
+            entries.push(format!(
+                r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{at},{end}]}}"#
+            ));
+            at = end;
         }
-        writer.finish().expect("the container closes");
-        ztensor::Source::open(&path).expect("it reads back")
+        let mut header = format!("{{{}}}", entries.join(",")).into_bytes();
+        while header.len() % 8 != 0 {
+            header.push(b' ');
+        }
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&header);
+        file.resize(file.len() + usize::try_from(at).expect("a size"), 0);
+        std::fs::write(&path, file).expect("the release is written");
+        checkpoint::file::snapshot::open(dir).expect("it reads back")
     }
 
     /// e4m3 codes beside `{stem}.weight_scale` are told by what it holds: one

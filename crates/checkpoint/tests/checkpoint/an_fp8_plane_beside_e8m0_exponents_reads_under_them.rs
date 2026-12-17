@@ -45,7 +45,8 @@ impl Plane {
 }
 
 fn write(dir: &std::path::Path, plane: &Plane, bf16_twin: bool) {
-    let mut writer = ztensor::Writer::create(dir.join("model.zt")).expect("the container opens");
+    let mut writer =
+        crate::release::Release::create(dir.join("model.safetensors")).expect("the release opens");
     let [scale_rows, scale_cols] = plane.scale_shape();
     if bf16_twin {
         let values: Vec<u8> = (0..plane.rows)
@@ -67,7 +68,6 @@ fn write(dir: &std::path::Path, plane: &Plane, bf16_twin: bool) {
         let exponents: Vec<u8> = (0..scale_rows)
             .flat_map(|r| (0..scale_cols).map(move |c| exponent(r, c)))
             .collect();
-        // the container takes its names in order: `.scale` before `.weight`
         writer
             .add(
                 "w.scale",
@@ -85,7 +85,7 @@ fn write(dir: &std::path::Path, plane: &Plane, bf16_twin: bool) {
             )
             .expect("the codes land");
     }
-    writer.finish().expect("the container closes");
+    writer.finish().expect("the release is written");
 }
 
 fn contract(plane: &Plane, encoding: Encoding) -> ModelContract {
@@ -202,7 +202,8 @@ fn fused_value(plane: &Plane, leg: usize, row: usize, col: usize) -> f32 {
 
 fn write_fused(dir: &std::path::Path, plane: &Plane, bf16_twin: bool) {
     let [scale_rows, scale_cols] = plane.scale_shape();
-    let mut writer = ztensor::Writer::create(dir.join("model.zt")).expect("the container opens");
+    let mut writer =
+        crate::release::Release::create(dir.join("model.safetensors")).expect("the release opens");
     for (at, (leg, raise)) in LEGS.into_iter().enumerate() {
         let shape = vec![plane.rows as u64, plane.cols as u64];
         if bf16_twin {
@@ -235,7 +236,7 @@ fn write_fused(dir: &std::path::Path, plane: &Plane, bf16_twin: bool) {
             .add(format!("{leg}.weight"), shape, ztensor::Leaf::E4M3, &codes)
             .expect("the codes land");
     }
-    writer.finish().expect("the container closes");
+    writer.finish().expect("the release is written");
 }
 
 fn fused_contract(plane: &Plane, encoding: Encoding) -> ModelContract {
