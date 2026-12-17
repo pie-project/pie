@@ -38,16 +38,8 @@ pub fn contract(import: &Import) -> Result<ModelContract> {
         .ok_or_else(|| anyhow!("the architecture {:?} has no name", import.arch))?;
     let program = Program::open_with_args(&Source::dir(dir), entry, &args_of(import.args)?)
         .with_context(|| format!("open {}", import.arch.display()))?;
-    // A platform that places no dtype (`Platform::placement`): the weights
-    // land as the program declares them.
     program
-        .import_lowered_by(
-            import.source,
-            poem_ir::Platform::Metal,
-            &Knobs::default(),
-            &poem::Lowering::default(),
-            Some(import.importer),
-        )
+        .import_canonical(import.source, &Knobs::default(), Some(import.importer))
         .map_err(|why| anyhow!("{}: {why}", import.importer.display()))
 }
 

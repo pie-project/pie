@@ -1358,7 +1358,31 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
     ) -> Result<ModelContract, crate::import::Error> {
-        self.import_reading(src, platform, knobs, lowering, self.importer.clone())
+        self.import_reading(src, Some(platform), knobs, lowering, self.importer.clone())
+    }
+
+    /// The release `src` read onto the program under `knobs`, each weight by
+    /// its canonical name (the path of its field in the state) at the dtype
+    /// the program declares it: placed for no platform, joined, cut and tiled
+    /// nowhere, what a platform's lowering then lays out. Read by the
+    /// importer at `importer`, else by the entry's own ([`Program::importer`]),
+    /// else by the model's own `checkpoints(b, s)`.
+    pub fn import_canonical(
+        &self,
+        src: &ztensor::Source,
+        knobs: &Knobs,
+        importer: Option<&std::path::Path>,
+    ) -> Result<ModelContract, crate::import::Error> {
+        let importer = match importer {
+            Some(file) => Some(
+                imported_by(file).map_err(|e| crate::import::Error::Illegible {
+                    name: self.entry.clone(),
+                    detail: format!("{e:#}"),
+                })?,
+            ),
+            None => self.importer.clone(),
+        };
+        self.import_reading(src, None, knobs, &crate::Lowering::default(), importer)
     }
 
     /// The importer that reads a release onto this program, where there is
@@ -1386,13 +1410,13 @@ impl Program {
                     name: self.entry.clone(),
                     detail: format!("{e:#}"),
                 })?;
-        self.import_reading(src, platform, knobs, lowering, importer)
+        self.import_reading(src, Some(platform), knobs, lowering, importer)
     }
 
     fn import_reading(
         &self,
         src: &ztensor::Source,
-        platform: Platform,
+        platform: Option<Platform>,
         knobs: &Knobs,
         lowering: &crate::Lowering,
         importer: Option<OwnedFrozenValue>,
@@ -1494,7 +1518,11 @@ impl Program {
                 .state;
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
-                let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
+                let mut built = match platform {
+                    Some(platform) => crate::import::Builder::new(src, 1, platform),
+                    None => crate::import::Builder::canonical(src),
+                }
+                .tiling(&tiled);
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }

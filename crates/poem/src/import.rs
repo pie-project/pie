@@ -80,7 +80,10 @@ fn recorded(what: impl FnOnce() -> String) -> bool {
 pub struct Builder<'a> {
     src: &'a ztensor::Source,
     tp: u32,
-    platform: Platform,
+    /// The platform whose storage it lays each weight out for; none for a
+    /// canonical import, which stores each weight as the program declares
+    /// it.
+    platform: Option<Platform>,
     tensors: Vec<TensorContract>,
     /// The weights the compiler lays out tiled (an affine projection a
     /// package states row-major).
@@ -93,24 +96,44 @@ impl<'a> Builder<'a> {
         Builder {
             src,
             tp,
-            platform,
+            platform: Some(platform),
             tensors: Vec::new(),
             tiled: std::collections::BTreeSet::new(),
         }
     }
 
-    /// The builder storing the weights `tiled` names in the tiled order.
+    /// The builder of a canonical import: one rank, each weight stored as
+    /// the program declares it, placed for no platform and tiled nowhere.
+    #[must_use]
+    pub fn canonical(src: &'a ztensor::Source) -> Builder<'a> {
+        Builder {
+            src,
+            tp: 1,
+            platform: None,
+            tensors: Vec::new(),
+            tiled: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// The builder storing the weights `tiled` names in the tiled order; a
+    /// canonical builder tiles none.
     #[must_use]
     pub fn tiling(mut self, tiled: &[String]) -> Builder<'a> {
-        self.tiled = tiled.iter().cloned().collect();
+        if self.platform.is_some() {
+            self.tiled = tiled.iter().cloned().collect();
+        }
         self
     }
 
-    /// `w` as this platform stores it, tiled where the compiler lays it so.
+    /// `w` as this platform stores it, tiled where the compiler lays it so;
+    /// as declared, for a canonical import.
     fn laid(&self, w: &Weight) -> Weight {
-        let mut w = w.placed(self.platform);
+        let Some(platform) = self.platform else {
+            return w.clone();
+        };
+        let mut w = w.placed(platform);
         if w.dtype == Dtype::U4g64 && self.tiled.contains(&w.name) {
-            w.dtype = self.platform.placement(Dtype::U4g64tiled);
+            w.dtype = platform.placement(Dtype::U4g64tiled);
         }
         w
     }
