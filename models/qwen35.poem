@@ -829,12 +829,14 @@ def drafters_of(c, layers):
     heads = [d for d in getattr(c, "drafters", []) if d in ["mtp", "eagle"]]
     return heads + [v.name for v in dflash_variants(c)] + (["self"] if ends_in_attn else [])
 
-def qwen35(c, layers = None, drafters = None):
+def qwen35(c, layers = None, drafters = None, reads = True):
     """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if
     none: a miniature reads its checkpoint's first layers); with a vision
     tower where `c.vision` states one; with the drafters `drafters` names, of
     those it may serve (`drafters_of`): all of them, one served at most,
-    where it names none."""
+    where it names none. It states how a release is read onto it where
+    `reads`, for a family over it that has no importer of its own; Qwen
+    3.5's own is `importers/qwen35.star`."""
     layers = layers or c.layers
     available = drafters_of(c, layers)
     # The drafters named are declared as such, one of them alone too; all
@@ -974,7 +976,7 @@ def qwen35(c, layers = None, drafters = None):
     return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c, variants),
+        checkpoints = (lambda b, s: checkpoints(b, s, c, variants)) if reads else None,
         dims = c,
         parts = parts,
         media = media,
@@ -1236,4 +1238,4 @@ def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision 
         c = amended(c, vision = None)
     if kv_dtype != None:
         c = amended(c, kv = getattr(dtype, kv_dtype))
-    return qwen35(c, drafters = [drafter] if drafter != None else [])
+    return qwen35(c, drafters = [drafter] if drafter != None else [], reads = False)
