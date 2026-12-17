@@ -425,9 +425,7 @@ fn a_sharded_row_reduces_once_per_cut_projection() {
 
 /// The whole number `meta` (a model's meta) states at `name`, a dotted path.
 fn int(meta: &serde_json::Value, name: &str) -> i64 {
-    let v = meta
-        .pointer(&format!("/{}", name.replace('.', "/")))
+    meta.pointer(&format!("/{}", name.replace('.', "/")))
         .and_then(serde_json::Value::as_i64)
-        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
-    v
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"))
 }

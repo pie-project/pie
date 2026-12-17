@@ -425,11 +425,9 @@ fn every_rope_turns_the_rows_three_axis_split_of_the_whole_head_interleaved() {
 
 /// The whole number `meta` (a model's meta) states at `name`, a dotted path.
 fn fact(meta: &serde_json::Value, name: &str) -> i64 {
-    let v = meta
-        .pointer(&format!("/{}", name.replace('.', "/")))
+    meta.pointer(&format!("/{}", name.replace('.', "/")))
         .and_then(serde_json::Value::as_i64)
-        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
-    v
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"))
 }
 
 fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
