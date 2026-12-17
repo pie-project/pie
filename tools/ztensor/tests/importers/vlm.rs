@@ -228,6 +228,9 @@ fn florence2_reads_microsoft_s_release_whole() {
                 ("channel_block", "channel_attn"),
             ] {
                 let b = |leaf: &str| format!("vision_tower.blocks.{si}.{bi}.{block}.{leaf}");
+                for conv in ["conv1", "conv2"] {
+                    biased(&mut put, b(&format!("{conv}.fn.dw")), vec![out, 1, 3, 3]);
+                }
                 biased(&mut put, b(&format!("{attn}.norm")), vec![out]);
                 biased(&mut put, b(&format!("{attn}.fn.qkv")), vec![3 * out, out]);
                 biased(&mut put, b(&format!("{attn}.fn.proj")), vec![out, out]);
@@ -244,6 +247,10 @@ fn florence2_reads_microsoft_s_release_whole() {
             vec![pos_max, last / 2],
         );
     }
+    put(
+        "visual_temporal_embed.pos_idx_to_embed".into(),
+        vec![100, last],
+    );
     put("image_projection".into(), vec![last, d]);
     biased(&mut put, "image_proj_norm".into(), vec![d]);
     reads_whole("florence2.poem", &["size=mini"], &written(held));

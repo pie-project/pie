@@ -145,17 +145,7 @@ pub(crate) fn load_model_engines(
     let arch = m.arch()?;
     let resolved_model = weights::resolve(&m.weights, Some(&arch))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
-    let platform = [
-        poem_ir::Platform::Cuda,
-        poem_ir::Platform::Metal,
-        poem_ir::Platform::Wgpu,
-        poem_ir::Platform::Vulkan,
-        poem_ir::Platform::Xla,
-        poem_ir::Platform::Cerebras,
-    ]
-    .into_iter()
-    .find(|p| p.backend() == backend);
-    served_program(m, &arch, resolved_model.path(), platform)?;
+    served_program(m, &arch, resolved_model.path(), platform_of(backend))?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -457,7 +447,15 @@ fn load_without_engine(
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = served_program(m, &arch, &artifact, None)?;
+    // Laid out for the platform `[engine] type` names, as a boot with that
+    // engine lays it out, though no forward pass reads its planes.
+    let kind = user_cfg.engine.kind;
+    let backend = if kind == config::EngineKind::Cpu {
+        "cuda"
+    } else {
+        kind.as_str()
+    };
+    let deployment = served_program(m, &arch, &artifact, platform_of(backend))?;
     let config = translate::build_without_engine(
         user_cfg,
         builtins,
@@ -509,6 +507,20 @@ fn served_program(
         "the architecture serves the artifact as stored"
     );
     Ok(served.name)
+}
+
+/// The platform whose planes the backend `backend` reads.
+fn platform_of(backend: &str) -> Option<poem_ir::Platform> {
+    [
+        poem_ir::Platform::Cuda,
+        poem_ir::Platform::Metal,
+        poem_ir::Platform::Wgpu,
+        poem_ir::Platform::Vulkan,
+        poem_ir::Platform::Xla,
+        poem_ir::Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|p| p.backend() == backend)
 }
 
 fn artifact_name(path: &Path) -> String {

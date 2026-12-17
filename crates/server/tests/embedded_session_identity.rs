@@ -43,7 +43,7 @@ def model():
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
     let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
-    for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
         let decl = TensorDecl {
             id: TensorId(u32::try_from(id)?),
             name: name.to_string(),
