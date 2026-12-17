@@ -148,8 +148,7 @@ fn text_want(rows: u32, group_rows: u32, peer: [u32; 3]) -> Vec<f32> {
 
 #[test]
 fn a_cell_table_reads_each_rows_patch_and_group() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid(crate::common_two_axis::NAME, &Cells, Platform::Cuda);

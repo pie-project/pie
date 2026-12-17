@@ -138,7 +138,7 @@ fn mma_attention_matches_fp64() {
                 plan.mask,
                 &pool,
                 window,
-                true,
+                attn::Front::Causal,
                 d as u32,
                 scale,
                 tensor(&y, m, qh * d, Dtype::Bf16),

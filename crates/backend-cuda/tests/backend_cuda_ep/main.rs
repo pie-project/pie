@@ -45,6 +45,8 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
 
 mod an_expert_parallel_pair_answers_what_one_rank_answers;
 mod an_expert_parallel_wire_carries_tokens_out_and_back;
+#[path = "../backend_cuda/common/require_device.rs"]
+mod common;
 mod micro;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;

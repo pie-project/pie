@@ -217,8 +217,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = peft_trace();

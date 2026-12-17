@@ -351,8 +351,7 @@ fn worst(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
 /// lanes that state them is refused.
 #[test]
 fn a_decode_envelope_packs_its_device_mask_into_each_lane() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("envelope-micro", &Micro, Platform::Cuda);
@@ -442,8 +441,7 @@ fn a_decode_envelope_embeds_each_lanes_token_its_epilogue_has_yet_to_put() {
     use backend_cuda::serve::StepView;
     use engine::frame::Shell as FrameShell;
 
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("envelope-micro", &Micro, Platform::Cuda);

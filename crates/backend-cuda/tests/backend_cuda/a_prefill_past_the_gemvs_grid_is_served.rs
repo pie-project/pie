@@ -224,8 +224,7 @@ fn a_prefill_past_the_gemvs_grid_is_served_every_case() {
 
 fn a_prefill_past_the_gemvs_grid_is_served() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(MICRO);
@@ -257,8 +256,7 @@ fn a_prefill_past_the_gemvs_grid_is_served() {
 
 fn the_two_legs_answer_the_same_model() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(MICRO);
@@ -327,8 +325,7 @@ fn agree(leg: Leg, grouped: &[Vec<f32>], grouped_ms: f64, gemv: &[Vec<f32>], gem
 
 fn a_bank_past_the_cache_is_where_grouping_pays() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(UNCACHED);

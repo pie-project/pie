@@ -283,6 +283,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2o-eviction"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,22 +672,6 @@ dependencies = [
 
 [[package]]
 name = "tova-attention"
-version = "0.1.0"
-dependencies = [
- "inferlet",
- "serde",
-]
-
-[[package]]
-name = "trackb-h2o"
-version = "0.1.0"
-dependencies = [
- "inferlet",
- "serde",
-]
-
-[[package]]
-name = "trackb-snapkv"
 version = "0.1.0"
 dependencies = [
  "inferlet",

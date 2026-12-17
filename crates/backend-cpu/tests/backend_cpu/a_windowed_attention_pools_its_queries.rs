@@ -6,6 +6,7 @@
 //! grid (`conv.unwindows`), its padding cropped. Two clips of different
 //! boxes, one padded and one not, answer the direct computation.
 
+use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::ops::{attn, conv};
@@ -48,11 +49,6 @@ impl ForwardHybrid for Windowed {
             Some(&pg),
         );
     }
-}
-
-fn bf16(x: f32) -> f32 {
-    let bits = x.to_bits();
-    f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
 }
 
 /// A clip's `[h, w]` voxels of `C` values each, drawn exact in bf16.

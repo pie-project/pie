@@ -225,8 +225,7 @@ fn check(name: &str) {
 
 #[test]
 fn a_fused_router_answers_what_its_product_and_pick_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let failed: Vec<String> = ROWS

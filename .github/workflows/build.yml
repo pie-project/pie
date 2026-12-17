@@ -194,7 +194,7 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\warm.wasm")) { throw "missing warm.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35.poem")) { throw "missing qwen35.poem" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\nn.poem")) { throw "missing lib\nn.poem" }
-          if ((Test-Path importers) -and -not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.star -ErrorAction SilentlyContinue)) { throw "missing importers" }
+          if (-not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.star -ErrorAction SilentlyContinue)) { throw "missing importers" }
 
   notes:
     name: "release: notes"

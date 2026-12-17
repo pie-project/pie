@@ -83,8 +83,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 /// slot 20. Admitting the sibling, it reads it.
 #[test]
 fn a_beam_reads_up_to_its_slot_what_its_mask_admits() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("beam-micro", &Micro, Platform::Cuda);

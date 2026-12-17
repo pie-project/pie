@@ -71,7 +71,7 @@ const char *pie_version(void);
    prefix, as `pie serve`'s `[routes]`:
    {"/": {"driver": "chatml.wasm", "args": {"format": "qwen35"}}}. A driver
    is a file of `<share_dir>/drivers` or a path; `args`, an object, is
-   handed to it with each request. With no route, only `/_pie/*` answers.
+   handed to it with each request. With no route, only the `/_pie/` routes answer.
 
    One server at a time per process: the next, of any model, starts once this
    one is shut down. */

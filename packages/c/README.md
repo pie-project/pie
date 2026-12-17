@@ -5,9 +5,13 @@ In-process C ABI (`include/pie.h`) wrapping `worker::Server`.
 ```c
 #include "pie.h"
 
+/* As the model was imported: ztensor import --arch qwen35.poem -a size=d0p8b -a dtype=u4g64 */
+const char *config =
+    "{\"arch\": \"qwen35.poem\", \"args\": {\"size\": \"d0p8b\", \"dtype\": \"u4g64\"},"
+    " \"routes\": {\"/\": {\"driver\": \"chatml.wasm\", \"args\": {\"format\": \"qwen35\"}}}}";
 pie_server *server = NULL;
 char *error = NULL;
-if (pie_server_start("qwen.zt", NULL, &server, &error) != PIE_OK) {
+if (pie_server_start("qwen35-0.8b-u4.zt", config, &server, &error) != PIE_OK) {
     fprintf(stderr, "%s\n", error);
     pie_string_free(error);
     return 1;

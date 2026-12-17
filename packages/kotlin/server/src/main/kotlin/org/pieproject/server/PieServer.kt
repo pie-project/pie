@@ -54,8 +54,8 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * lets a chain of dependent passes run while the host readies the next.
          */
         @SerialName("frame_dispatch_depth") public var frameDispatchDepth: Int? = null
-        /** Optional derived-cache directory override (such as `File(context.cacheDir, "pie").path` on Android). */
-        @SerialName("cache_dir") public var cacheDir: String? = null
+        /** The derived-cache directory: [start]'s `cacheDir`. */
+        @SerialName("cache_dir") internal var cacheDir: String? = null
         /**
          * The architecture serving the artifact (`qwen35.poem`), as it was
          * imported with `ztensor import --arch`.
@@ -66,7 +66,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /**
          * The drivers that answer the HTTP API, each at a path prefix
          * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie serve`'s
-         * `[routes]`. null mounts none: only `/_pie/*` answers.
+         * `[routes]`. null mounts none: only the `/_pie/` routes answer.
          */
         @SerialName("routes") public var routes: Map<String, Route>? = null
         /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */
@@ -104,23 +104,21 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
 
         /**
          * Boots [model] (a `.zt` from `ztensor import`) with [languages]
-         * installed; [cacheDir] (such as `File(context.cacheDir, "pie")` on Android)
-         * optionally overrides the OS derived-cache directory, and is where the
-         * runtime's own files are unpacked. One server per process.
+         * installed. [cacheDir] (such as `File(context.cacheDir, "pie")` on
+         * Android) holds the derived caches and the runtime's own files,
+         * unpacked there once. One server per process.
          */
         public suspend fun start(
             model: File,
-            cacheDir: File? = null,
+            cacheDir: File,
             languages: List<Language> = emptyList(),
             configure: Configuration.() -> Unit = {},
         ): PieServer = withContext(Dispatchers.IO) {
+            cacheDir.mkdirs()
             val cfg = Configuration().apply {
-                if (cacheDir != null) {
-                    cacheDir.mkdirs()
-                    this.cacheDir = cacheDir.path
-                }
                 configure()
-                shareDir = unpackShare(File(this.cacheDir ?: System.getProperty("java.io.tmpdir")))?.path
+                this.cacheDir = cacheDir.path
+                shareDir = unpackShare(cacheDir)?.path
             }
             val config = json.encodeToString(Configuration.serializer(), cfg)
             val server = PieServer(NativeCore.start(model.path, config))
@@ -168,19 +166,21 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
 /**
  * Writes the files this package ships (`share/pie`, which `share.index`
  * lists) under [into], since the runtime reads files and a package holds
- * resources; returns their `share/pie`. null in a build that
- * `build-native.sh` put none in.
+ * resources; a file already there with the same bytes is left as it is.
+ * Returns their `share/pie`; null in a build that `build-native.sh` put none in.
  */
 internal fun unpackShare(into: File): File? {
     fun resource(path: String) = PieServer::class.java.getResourceAsStream("/org/pieproject/server/$path")
     val files = resource("share.index")?.use { it.reader().readLines() } ?: return null
     for (path in files) {
         val file = File(into, path)
+        val packaged = (resource(path) ?: throw PieException.Server("$path is in share.index and not in the package"))
+            .use { it.readBytes() }
+        if (file.isFile && file.length() == packaged.size.toLong() && file.readBytes().contentEquals(packaged)) continue
         val folder = file.parentFile!!
         folder.mkdirs()
         val written = File.createTempFile(file.name, null, folder)
-        val packaged = resource(path) ?: throw PieException.Server("$path is in share.index and not in the package")
-        packaged.use { from -> written.outputStream().use { from.copyTo(it) } }
+        written.writeBytes(packaged)
         if (!written.renameTo(file)) throw PieException.Server("cannot write $file")
     }
     return File(into, "share/pie")

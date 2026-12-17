@@ -8,8 +8,7 @@ use backend_cuda::device::{Buffer, Context};
 
 #[test]
 fn a_buffer_frees_after_another_context_closes() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let first = Context::bind(0, None).expect("a device context");

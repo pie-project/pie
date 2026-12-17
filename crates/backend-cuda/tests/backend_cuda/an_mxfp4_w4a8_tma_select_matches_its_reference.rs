@@ -405,8 +405,7 @@ fn verify_gran(gran: u32) -> Vec<f32> {
 
 #[test]
 fn an_mxfp4_w4a8_tma_select_matches_its_reference() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let ctx = backend_cuda::device::Context::bind(0, None).expect("CUDA context opens");

@@ -104,8 +104,7 @@ fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
 
 #[test]
 fn a_declined_unaliased_cover_writes_its_residual_output() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

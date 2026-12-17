@@ -300,8 +300,7 @@ fn agree(micro: Micro, lanes: &[&[u32]]) {
 // width FA2 serves and at one the split kernel does.
 #[test]
 fn a_two_sided_window_reads_as_far_ahead_as_behind() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for head_dim in [64, 32] {
@@ -333,8 +332,7 @@ fn a_two_sided_window_reads_as_far_ahead_as_behind() {
 // A causal window ends at its row, whatever a two-sided one does.
 #[test]
 fn a_causal_window_reads_no_key_ahead() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for head_dim in [64, 32] {
@@ -356,8 +354,7 @@ fn a_causal_window_reads_no_key_ahead() {
 // holds past the row.
 #[test]
 fn a_window_with_no_bound_ahead_reads_every_key_ahead() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for head_dim in [64, 32] {
@@ -379,8 +376,7 @@ fn a_window_with_no_bound_ahead_reads_every_key_ahead() {
 // block: every key ahead is in some block's share.
 #[test]
 fn a_window_with_no_bound_ahead_loses_no_key_of_a_long_lane() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let micro = Micro {
@@ -411,8 +407,7 @@ fn a_window_with_no_bound_ahead_loses_no_key_of_a_long_lane() {
 // with gaps reads the window less its gaps.
 #[test]
 fn a_mask_shows_a_causal_window_no_key_ahead() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let rows = 300u32;

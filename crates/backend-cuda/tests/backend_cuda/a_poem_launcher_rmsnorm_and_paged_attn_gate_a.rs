@@ -119,8 +119,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) -> std::collections::HashMap<Str
 
 #[test]
 fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -452,8 +451,7 @@ fn cpu_paged_attn_ref(
 
 #[test]
 fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -984,8 +982,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
 #[test]
 fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping L40S P2 test: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let device = Context::bind(0, None).expect("bind GPU 0");
@@ -1439,8 +1436,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
 
 #[test]
 fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let hf_dir = std::env::var_os("PIE_TEST_QWEN3_06B_DIR")

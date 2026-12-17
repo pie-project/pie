@@ -867,13 +867,13 @@ mod tests {
     }
 
     /// The Qwen 3.5 program's tokenizer, read through boot's resolution from
-    /// each directory `PIE_QWEN35_TOKENIZERS` names (`:`-separated), each
+    /// each directory `PIE_TOKENIZER_DIRS` names (`:`-separated), each
     /// holding a released tokenizer.json: the official one spells the spec's
     /// 248070 ids, a repack may append added tokens past them.
     #[test]
-    #[ignore = "reads released tokenizer.json files named by PIE_QWEN35_TOKENIZERS"]
+    #[ignore = "reads released tokenizer.json files named by PIE_TOKENIZER_DIRS"]
     fn qwen35_reads_its_released_tokenizers_and_their_repacks() {
-        let dirs = std::env::var("PIE_QWEN35_TOKENIZERS").expect("set the variable");
+        let dirs = std::env::var("PIE_TOKENIZER_DIRS").expect("set the variable");
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
         let program = poem_compiler::catalog::open_spelled(
             &poem::star::Source::dir(models),

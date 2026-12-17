@@ -62,8 +62,7 @@ fn program() -> TraceContainer {
 
 #[test]
 fn a_cell_no_op_reads_is_taken_and_not_copied() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let bound = crate::bound::logits(program(), 16).expect("the program binds");

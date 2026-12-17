@@ -156,8 +156,7 @@ MODEL = model(struct(
 
 #[test]
 fn an_mla_absorb_answers_its_formula() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     answers_its_formula("mla_absorb_q", NOPE, RANK, false);

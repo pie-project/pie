@@ -135,7 +135,13 @@ fn ernie5_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_any(&file, leg);
         seed_exponents(&file, &format!("{leg}_scale_inv"));
     }
-    let sink = imported("ernie5(size=mini).poem", poem::Dtype::Bf16, 2, &dir.0);
+    let sink = imported(
+        "ernie5(size=mini).poem",
+        poem::Dtype::Bf16,
+        2,
+        &dir.0,
+        &["layers.1.mlp.down"],
+    );
     let got = plane(&sink, "layers.1.mlp.down");
     let mut i = 0;
     for leg in &legs {
