@@ -136,7 +136,6 @@ pub(crate) fn load_model_engines(
 
     let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
     apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
-    let base_overrides = m.overrides()?;
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
     let arch = m.arch()?;
     let resolved_model = weights::resolve(&m.weights, Some(&arch))
@@ -159,7 +158,7 @@ pub(crate) fn load_model_engines(
 
     #[cfg(feature = "net")]
     let model_overrides = {
-        let mut ov = base_overrides;
+        let mut ov = m.overrides()?;
         if prepared_mesh.ep_wire.ep_size > 1 {
             ov.ep = Some(prepared_mesh.ep_wire.ep_size);
             ov.rank = Some(prepared_mesh.ep_wire.ep_rank);
