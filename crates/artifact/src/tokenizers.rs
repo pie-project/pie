@@ -951,7 +951,7 @@ mod tests {
     fn clip_g_spells_its_padding_where_a_prompt_says_it() {
         let dir = std::env::var("SDXL_DIR").expect("SDXL_DIR names the release");
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        for entry in ["sdxl_base_1p0.poem", "sd35_medium.poem"] {
+        for entry in ["sdxl_base_1p0.poem", "sd35(size=medium)"] {
             let source = poem::star::Source::dir(&models);
             let program = poem_compiler::catalog::open_spelled(&source, entry)
                 .unwrap_or_else(|e| panic!("{e:#}"));

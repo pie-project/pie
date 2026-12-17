@@ -8,7 +8,7 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
-use poem::star::{Knobs, Program, Source};
+use poem::star::{Knobs, Source};
 use poem::{Dtype, Platform};
 use poem_ir::{Request, Trace};
 
@@ -23,7 +23,7 @@ fn bf16(x: f32) -> f32 {
 /// sd35-mini's trace, its weights and activations the deployments' bf16.
 fn trace() -> Trace {
     let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let program = Program::open(&Source::dir(&models), "sd35_mini.poem")
+    let program = poem_compiler::catalog::open_spelled(&Source::dir(&models), "sd35(size=mini)")
         .expect("the SD 3.5 miniature's entry opens");
     let knobs = Knobs {
         kv: Some(Dtype::Bf16),

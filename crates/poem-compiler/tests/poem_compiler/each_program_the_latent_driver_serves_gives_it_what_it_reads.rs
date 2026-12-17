@@ -91,7 +91,7 @@ const APART: [&str; 20] = [
     "ltx25.poem",
     "ltx25_mini.poem",
     "sd15(size=base)",
-    "sd35_large.poem",
+    "sd35(size=large)",
     "sdxl_base_1p0.poem",
     "wan21_t2v_1p3b.poem",
     "wan22_mini_d128.poem",
@@ -247,8 +247,7 @@ fn each_program_stating_conditions_names_what_it_has() {
         stating,
         [
             "flux.poem",
-            "sd35_large.poem",
-            "sd35_medium.poem"
+            "sd35.poem"
         ]
     );
 }
