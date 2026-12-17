@@ -1,10 +1,10 @@
 //! The catalog: programs' deployments, each under the name it is served
-//! by, and the repository's `models/` the tests read through [`repository`].
+//! by, over the repository's `models/` ([`models_dir`]) the tests read.
 //! Nothing here names a model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use checkpoint::contract::ModelContract;
 pub use checkpoint::file::formats::artifact_formats;
@@ -736,313 +736,51 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     }
 }
 
-/// The rank counts [`Catalog::splits`] tries.
+/// The rank counts a split is tried at.
 pub const RANKS: [u32; 3] = [2, 4, 8];
 
-pub struct Catalog {
-    deployments: Vec<Deployment>,
-    splits: OnceLock<Vec<Split>>,
-}
-
-/// A listed deployment at one count of [`RANKS`], and whether it builds
-/// there: asked of one split when it is named, of all when they are walked.
-struct Split {
-    deployment: Deployment,
-    builds: OnceLock<bool>,
-}
-
-impl Split {
-    fn builds(&self) -> bool {
-        *self
-            .builds
-            .get_or_init(|| self.deployment.check(Platform::Cuda).is_ok())
+/// The contract `trace`'s params land from `checkpoint`, a raw checkpoint,
+/// by: the import contract of the program target `trace` names.
+pub fn contract_for(trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
+    let said = |error: &dyn std::fmt::Display| format!("{error:#}");
+    let source = checkpoint::file::snapshot::open(checkpoint)
+        .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
+    if checkpoint::file::serve::source_of(checkpoint)
+        .map_err(|e| said(&e))?
+        .is_some()
+    {
+        return Err(format!(
+            "{checkpoint:?} is an artifact `ztensor import` wrote, which serves by the \
+             program entry it was imported for, not by this build's catalog"
+        ));
     }
-}
-
-impl Catalog {
-    fn empty() -> Catalog {
-        Catalog {
-            deployments: Vec::new(),
-            splits: OnceLock::new(),
-        }
+    let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
+    let deployment = parse(base_name).ok_or_else(|| {
+        format!(
+            "{:?} names no deployment of a model this build ships, so a checkpoint's \
+             tensors cannot be mapped onto its params",
+            trace.name
+        )
+    })?;
+    let ranks = stage_tp
+        .unwrap_or(deployment.deploy.tp)
+        .max(deployment.deploy.ep);
+    if ranks > 1 {
+        return Err(format!(
+            "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
+             checkpoint: the ranks band their shares out of a stamped artifact, so convert \
+             it first (`ztensor import`) and serve the artifact",
+            trace.name
+        ));
     }
-
-    /// The catalog of `tree`: empty, as a models directory holds programs
-    /// (entries, their families and `lib/`), and no package of the older
-    /// style any more. Kept so a caller listing rows finds none.
-    pub fn of_tree(_tree: &Tree) -> (Catalog, Vec<Refused>) {
-        (Catalog::empty(), Vec::new())
-    }
-
-    pub fn from_tree(tree: &Tree) -> Result<Catalog, Refused> {
-        let (catalog, refused) = Catalog::of_tree(tree);
-        match refused.into_iter().next() {
-            None => Ok(catalog),
-            Some(why) => Err(why),
-        }
-    }
-
-    pub fn from_dir(root: &Path) -> Result<Catalog, Refused> {
-        Catalog::from_tree(&Tree::read(root)?)
-    }
-
-    /// The listed deployments, each on one rank.
-    pub fn deployments(&self) -> impl Iterator<Item = &Deployment> {
-        self.deployments.iter()
-    }
-
-    /// A few of [`Catalog::deployments`], in listed order: the first of each
-    /// model's, and each that brings a setting no row before it did (a
-    /// weight precision, the KV dtype, a rank count, a part, a drafter, a
-    /// YaRN stretch, a tap, a cut). What a test checks of the deployments
-    /// short of every one: each forward, and each setting on some forward;
-    /// a model at each of its settings is what the whole catalog adds.
-    pub fn deployment_sample(&self) -> impl Iterator<Item = &Deployment> {
-        let mut models: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        self.deployments.iter().filter(move |row| {
-            let deploy = &row.deploy;
-            let mut settings: Vec<String> = deploy
-                .weights
-                .iter()
-                .map(|precision| format!("weights={precision:?}"))
-                .collect();
-            settings.push(format!("kv={:?}", deploy.kv));
-            settings.push(format!("tp={}", deploy.tp));
-            settings.push(format!("ep={}", deploy.ep));
-            settings.extend(deploy.parts.iter().map(|part| format!("part={part}")));
-            settings.push(format!("drafter={}", deploy.drafter.is_some()));
-            settings.push(format!("yarn={}", deploy.yarn.is_some()));
-            settings.push(format!("tap={}", deploy.tap.is_some()));
-            settings.push(format!(
-                "cut={}",
-                deploy.layers.is_some() || deploy.experts.is_some()
-            ));
-            let mut brings = models.insert(row.model.id.as_str());
-            for setting in settings {
-                brings |= seen.insert(setting);
-            }
-            brings
-        })
-    }
-
-    /// The listed deployments at every count of [`RANKS`] they shard across.
-    pub fn splits(&self) -> impl Iterator<Item = &Deployment> {
-        let splits = self.split_rows();
-        if splits.iter().any(|split| split.builds.get().is_none()) {
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            on_threads(splits.len(), || {
-                while let Some(split) =
-                    splits.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-                {
-                    split.builds();
-                }
-            });
-        }
-        splits
-            .iter()
-            .filter(|split| split.builds())
-            .map(|split| &split.deployment)
-    }
-
-    /// Every split candidate, none of them built yet.
-    /// A few of [`Catalog::splits`] a model: the first of its deployments
-    /// split across the fewest of [`RANKS`] that builds, and the first
-    /// split across the most. What a test checks of a split, short of every
-    /// split: a model's splits are one forward banded at a count, so the
-    /// shapes they take repeat across its schemas and the counts between.
-    pub fn split_sample(&self) -> impl Iterator<Item = &Deployment> {
-        let splits = self.split_rows();
-        let (few, most) = (RANKS[0], RANKS[RANKS.len() - 1]);
-        let mut groups: Vec<((&str, u32), Vec<usize>)> = Vec::new();
-        for (at, split) in splits.iter().enumerate() {
-            let tp = split.deployment.deploy.tp;
-            if tp != few && tp != most {
-                continue;
-            }
-            let key = (split.deployment.model.id.as_str(), tp);
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, ats)) => ats.push(at),
-                None => groups.push((key, vec![at])),
-            }
-        }
-        let picked: Vec<std::sync::Mutex<Option<usize>>> =
-            groups.iter().map(|_| std::sync::Mutex::new(None)).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        on_threads(groups.len(), || {
-            loop {
-                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((_, ats)) = groups.get(idx) else {
-                    break;
-                };
-                let first = ats.iter().copied().find(|&at| splits[at].builds());
-                *picked[idx].lock().expect("sample slot") = first;
-            }
-        });
-        let mut ats: Vec<usize> = picked
-            .into_iter()
-            .filter_map(|m| m.into_inner().expect("sample slot"))
-            .collect();
-        ats.sort_unstable();
-        ats.into_iter().map(move |at| &splits[at].deployment)
-    }
-
-    fn split_rows(&self) -> &[Split] {
-        self.splits.get_or_init(|| {
-            self.split_candidates()
-                .map(|deployment| Split {
-                    deployment,
-                    builds: OnceLock::new(),
-                })
-                .collect()
-        })
-    }
-
-    /// `f` over every listed deployment and each split the model admits,
-    /// with its trace on `platform`, where that builds (and shards): a
-    /// sweep that traces the whole catalog, tracing each once, on up to 32
-    /// threads (a trace of a large model is most of a second, and the
-    /// catalog lists hundreds, each at every count of [`RANKS`]). The
-    /// results come back in the order the deployments list.
-    pub fn sweep<T: Send>(
-        &self,
-        platform: Platform,
-        f: impl Fn(&Deployment, Trace) -> T + Sync,
-    ) -> Vec<T> {
-        let items: Vec<Deployment> = self
-            .deployments
-            .iter()
-            .cloned()
-            .chain(
-                self.split_candidates()
-                    .filter(|split| split.model.admits(&split.deploy).is_ok()),
-            )
-            .collect();
-        sweep_over(items.iter(), platform, f)
-    }
-
-    /// Each listed deployment at every count of [`RANKS`], whether or not
-    /// it shards across them.
-    fn split_candidates(&self) -> impl Iterator<Item = Deployment> + '_ {
-        self.deployments.iter().flat_map(|whole| {
-            RANKS.into_iter().map(|tp| {
-                let deploy = Deploy {
-                    tp,
-                    ..whole.deploy.clone()
-                };
-                whole.with(deploy)
-            })
-        })
-    }
-
-    /// A listed deployment or one of its splits, by name.
-    #[must_use]
-    pub fn deployment(&self, name: &str) -> Option<&Deployment> {
-        self.deployments().find(|d| d.name == name).or_else(|| {
-            self.split_rows()
-                .iter()
-                .find(|split| split.deployment.name == name)
-                .filter(|split| split.builds())
-                .map(|split| &split.deployment)
-        })
-    }
-
-    /// The deployment `name` names.
-    #[must_use]
-    pub fn parse(&self, name: &str) -> Option<Deployment> {
-        self.deployment(name).cloned()
-    }
-
-    /// The contract `trace`'s params land from `checkpoint`, a raw checkpoint,
-    /// by: the import contract of the deployment `trace` names.
-    pub fn contract_for(&self, trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-        let said = |error: &dyn std::fmt::Display| format!("{error:#}");
-        let source = checkpoint::file::snapshot::open(checkpoint)
-            .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        if checkpoint::file::serve::source_of(checkpoint)
-            .map_err(|e| said(&e))?
-            .is_some()
-        {
-            return Err(format!(
-                "{checkpoint:?} is an artifact `ztensor import` wrote, which serves by the \
-                 program entry it was imported for, not by this build's catalog"
-            ));
-        }
-        let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
-        let deployment = self.parse(base_name).ok_or_else(|| {
+    deployment
+        .contract(&source, trace.platform)
+        .map_err(|error| {
             format!(
-                "{:?} names no deployment of a model this build ships, so a checkpoint's \
-                 tensors cannot be mapped onto its params",
+                "the import contract for {:?} does not fit {checkpoint:?}: {error}",
                 trace.name
             )
-        })?;
-        let ranks = stage_tp
-            .unwrap_or(deployment.deploy.tp)
-            .max(deployment.deploy.ep);
-        if ranks > 1 {
-            return Err(format!(
-                "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
-                 checkpoint: the ranks band their shares out of a stamped artifact, so convert \
-                 it first (`ztensor import`) and serve the artifact",
-                trace.name
-            ));
-        }
-        deployment
-            .contract(&source, trace.platform)
-            .map_err(|error| {
-                format!(
-                    "the import contract for {:?} does not fit {checkpoint:?}: {error}",
-                    trace.name
-                )
-            })
-    }
-
-    /// The listed deployments, the most likely to read a checkpoint first: whole
-    /// models before miniatures (which read a prefix of the whole's planes), then
-    /// the most parts and drafter, then package order.
-    #[must_use]
-    pub fn candidates(&self) -> Vec<&Deployment> {
-        let mut candidates: Vec<&Deployment> = self.deployments().collect();
-        candidates.sort_by_key(|d| {
-            (
-                d.model.mini,
-                std::cmp::Reverse(d.deploy.parts.len() + usize::from(d.deploy.drafter.is_some())),
-            )
-        });
-        candidates
-    }
-
-    pub fn fits<'a>(
-        &'a self,
-        src: &'a ztensor::Source,
-        platform: Platform,
-    ) -> impl Iterator<Item = (Deployment, Result<ModelContract, poem::import::Error>)> + 'a {
-        self.candidates()
-            .into_iter()
-            .map(move |d| (d.clone(), d.contract(src, platform)))
-    }
-
-    /// The listed deployment that reads `src` as stored.
-    pub fn identify(&self, src: &ztensor::Source, platform: Platform) -> Result<&str, Unmatched> {
-        let mut misses: Vec<(String, String)> = Vec::new();
-        for deployment in self.candidates() {
-            match deployment.contract(src, platform) {
-                Ok(contract) => match requantizes(&contract) {
-                    None => return Ok(&deployment.name),
-                    Some(plane) => misses.push((
-                        deployment.name.clone(),
-                        format!(
-                            "reads this checkpoint only by re-quantizing `{plane}` from the form \
-                             it is stored in; a second quantization is taken by `--deployment`, \
-                             not by identification"
-                        ),
-                    )),
-                },
-                Err(why) => misses.push((deployment.name.clone(), why.to_string())),
-            }
-        }
-        Err(Unmatched { misses })
-    }
+        })
 }
 
 /// The deployment a pipeline stage's trace (`{name}-pp{stage}of{stages}`,
@@ -1293,23 +1031,10 @@ pub fn models_dir() -> &'static Path {
 /// The tests' own packages, in a checkout.
 const FIXTURES: &str = "crates/poem-compiler/tests/fixtures";
 
-static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let dir = models_dir();
-    Catalog::from_dir(dir).unwrap_or_else(|why| panic!("the packages under {dir:?}: {why}"))
-});
-
-/// The repository's `models/`, read from disk: what the tests serve.
-pub fn repository() -> &'static Catalog {
-    &REPOSITORY_CATALOG
-}
-
-/// The deployment `name` names: a program's target, else a row of
-/// [`repository`].
+/// The deployment `name` names: a program's target.
 #[must_use]
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
-    target_spelled(name)
-        .or_else(|| repository().deployment(name))
-        .or_else(|| spelled(name))
+    target_spelled(name).or_else(|| spelled(name))
 }
 
 /// The target `name` spells, where its stem is an entry ([`entries`]) whose
@@ -1579,32 +1304,6 @@ pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deploymen
     })
 }
 
-pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
-    repository().deployments()
-}
-
-pub fn splits() -> impl Iterator<Item = &'static Deployment> {
-    repository().splits()
-}
-
-/// [`Catalog::deployment_sample`] of the repository's catalog.
-pub fn deployment_sample() -> impl Iterator<Item = &'static Deployment> {
-    repository().deployment_sample()
-}
-
-/// What a catalog sweep checks on every run: [`deployment_sample`] and
-/// [`split_sample`]. Its `#[ignore]`d twin sweeps [`deployments`] and
-/// [`splits`] whole, nightly.
-pub fn sample() -> impl Iterator<Item = &'static Deployment> {
-    deployment_sample().chain(split_sample())
-}
-
-/// Every row a catalog sweep's nightly twin checks: [`deployments`] and
-/// [`splits`].
-pub fn every() -> impl Iterator<Item = &'static Deployment> {
-    deployments().chain(splits())
-}
-
 /// `work` on as many threads as `items` and the machine allow, up to 32, each
 /// taking items until none are left. On wasm32, which spawns no thread, the
 /// caller's thread takes them all.
@@ -1657,24 +1356,11 @@ pub fn sweep_over<'a, T: Send>(
         .collect()
 }
 
-/// [`Catalog::split_sample`] of the repository's catalog.
-pub fn split_sample() -> impl Iterator<Item = &'static Deployment> {
-    repository().split_sample()
-}
-
-/// [`Catalog::sweep`] over the repository's catalog.
-pub fn sweep<T: Send>(platform: Platform, f: impl Fn(&Deployment, Trace) -> T + Sync) -> Vec<T> {
-    repository().sweep(platform, f)
-}
-
-/// The deployment `name` spells: the test spelling of a program's target,
-/// else a listed one ([`deployment`]).
+/// The deployment `name` spells: the test spelling of a program's target
+/// ([`deployment`]).
 #[must_use]
 pub fn parse(name: &str) -> Option<Deployment> {
-    target_spelled(name)
-        .cloned()
-        .or_else(|| repository().parse(name))
-        .or_else(|| spelled(name).cloned())
+    deployment(name).cloned()
 }
 
 /// `model` deployed as `deploy`, traced as recorded under `name`: the
@@ -1700,10 +1386,6 @@ pub fn traced(
 pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
     traced(id, &one_rank(w, kv), id, platform)
         .unwrap_or_else(|why| panic!("`{id}` does not trace: {}", why.0))
-}
-
-pub fn identify(src: &ztensor::Source, platform: Platform) -> Result<&'static str, Unmatched> {
-    repository().identify(src, platform)
 }
 
 /// The package `path` is by itself: a `.poem` file beside the packages,

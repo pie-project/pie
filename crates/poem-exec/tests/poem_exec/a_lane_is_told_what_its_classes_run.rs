@@ -34,7 +34,7 @@ fn lane(
 
 fn classes_of(name: &str) -> (Trace, LaneClasses) {
     let trace = (poem_compiler::catalog::deployment(name).cloned())
-        .or_else(|| poem_compiler::catalog::repository().parse(name))
+        .or_else(|| poem_compiler::catalog::parse(name))
         .unwrap_or_else(|| panic!("no program serves `{name}`"))
         .trace(poem_ir::Platform::Cuda);
     let voxels = trace.values.iter().any(|decl| {

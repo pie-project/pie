@@ -412,6 +412,23 @@ impl<'a> Builder<'a> {
             }
             return Ok(());
         }
+        if placed_road_covers(w) {
+            // The artifact holds the weight as its canonical dtype stores it,
+            // row-major and unpadded: the load lands it in the placed order,
+            // its rows padded to whole bands.
+            let read = placed_from_encode(w, |canon| {
+                let stored = Claim {
+                    name: w.name.clone(),
+                    ..claim(canon, self.tp)
+                };
+                Ok(resolve(self.src, stored)?
+                    .into_iter()
+                    .map(|t| renamed(t, &w.name, &canon.name))
+                    .collect())
+            })?;
+            self.tensors.extend(read);
+            return Ok(());
+        }
         let read = resolve(self.src, claim(w, self.tp))?;
         self.tensors.extend(read);
         Ok(())
@@ -1625,6 +1642,17 @@ fn placed_from_encode(
             .offsetting(w.name.clone()),
     );
     Ok(out)
+}
+
+/// `t`, read under `from` and its planes beside it, named as `to`'s.
+fn renamed(mut t: TensorContract, from: &str, to: &str) -> TensorContract {
+    fn rename(name: &str, from: &str, to: &str) -> String {
+        name.strip_prefix(from)
+            .map_or_else(|| name.to_string(), |rest| format!("{to}{rest}"))
+    }
+    t.name = rename(&t.name, from, to);
+    t.zero_points = t.zero_points.map(|of| rename(&of, from, to));
+    t
 }
 
 fn placed_road_covers(w: &Weight) -> bool {

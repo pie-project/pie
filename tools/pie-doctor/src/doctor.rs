@@ -437,20 +437,17 @@ fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Check
         )),
         Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
     }
-    for why in runtime::catalog::shipped_faults() {
-        out.push(("shipped".to_string(), why.to_string(), Status::Fail));
-    }
     if let Some(dir) = overlay_dir {
         let short = crate::ui::short_path(dir);
         match runtime::catalog::overlay_dir(dir) {
-            Ok(()) => {
-                let overlaid_deps = runtime::catalog::deployments().len();
-                out.push((
-                    "models overlay".to_string(),
-                    format!("{short} overlaid cleanly ({overlaid_deps} total deployments)"),
-                    Status::Pass,
-                ));
-            }
+            Ok(()) => out.push((
+                "models overlay".to_string(),
+                format!(
+                    "{short} overlaid cleanly ({} model entries)",
+                    runtime::catalog::entries().len()
+                ),
+                Status::Pass,
+            )),
             Err(why) => {
                 out.push((
                     "models overlay".to_string(),

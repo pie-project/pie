@@ -10,7 +10,7 @@ use crate::model_logits::{CONTEXT, fixture, load_served, word};
 /// placed, it fires.
 #[test]
 fn a_served_load_fires_nothing_before_its_programs_are_placed() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load_served(&fixture, CONTEXT) else {
         return;
     };

@@ -47,8 +47,7 @@ fn run() -> Result<(), String> {
         }
         None => {
             let (model, checkpoint) = (need("model")?, PathBuf::from(need("checkpoint")?));
-            let d = poem_compiler::catalog::repository()
-                .parse(&model)
+            let d = poem_compiler::catalog::parse(&model)
                 .ok_or_else(|| format!("--model {model}: no such deployment"))?;
             let trace = d
                 .try_trace(poem_ir::Platform::Cerebras)
@@ -61,8 +60,7 @@ fn run() -> Result<(), String> {
                     .transpose()?,
             };
             let plan = target::plan(&trace, &ask)?.plan;
-            let contract =
-                poem_compiler::catalog::repository().contract_for(&trace, &checkpoint)?;
+            let contract = poem_compiler::catalog::contract_for(&trace, &checkpoint)?;
             (plan, land(&trace, &contract, &checkpoint)?)
         }
     };

@@ -287,12 +287,19 @@ fn conformer_encoders_answer_transformers() {
     assert!(golden.is_empty());
 }
 
-/// The entry `f` in memory, `from` in it written `to`.
+/// The family file `f` spells, in memory, `from` in it written `to`: opened
+/// with its arguments by [`traced`].
 fn source(f: &Family, from: &str, to: &str) -> Source {
     let root = models();
     let read = |p: &std::path::Path| std::fs::read_to_string(p).expect("a model file is read");
-    let entry = read(&root.join(f.entry)).replace(from, to);
-    let mut files = vec![(f.entry.to_string(), entry)];
-    files.extend(poem::star::shared_files(&root).expect("the shared files are read"));
+    // `parakeet(size=mini)` is the file `parakeet.poem` called with its size.
+    let file = format!(
+        "{}.poem",
+        f.entry.split_once('(').map_or(f.entry, |(stem, _)| stem)
+    );
+    let entry = read(&root.join(&file)).replace(from, to);
+    let mut files = poem::star::shared_files(&root).expect("the shared files are read");
+    files.retain(|(name, _)| *name != file);
+    files.push((file, entry));
     Source::files(files).expect("the files are held")
 }

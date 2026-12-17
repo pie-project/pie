@@ -36,7 +36,7 @@ use super::slots::Slots;
 use crate::backend;
 use crate::model_logits::fixture;
 
-const MODEL: &str = "qwen3-micro-text";
+const MODEL: &str = "qwen3(size=sim)";
 const PAGE: u32 = 16;
 /// The prompt every beam shares, folded: one page.
 const PROMPT: u32 = PAGE;

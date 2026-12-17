@@ -18,18 +18,13 @@ pub struct ModelMetadata {
     pub config: Vec<u8>,
 }
 
-/// The deployment `model_id` names: the program served, where it is that;
-/// else of this build's catalog, for a raw checkpoint.
+/// The deployment `model_id` names: the program served.
 pub fn deployment_of(model_id: &str, artifact: &Path) -> Result<crate::catalog::Deployment> {
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == model_id) {
-        return Ok(served);
-    }
-    crate::catalog::catalog().parse(model_id).ok_or_else(|| {
-        anyhow!(
-            "the engine loaded {model_id:?} from {artifact:?}, which names no deployment this \
-             build serves"
-        )
-    })
+    crate::catalog::served_program()
+        .filter(|d| d.name == model_id)
+        .ok_or_else(|| {
+            anyhow!("the engine loaded {model_id:?} from {artifact:?}, which no program serves")
+        })
 }
 
 fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {

@@ -68,23 +68,10 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
     let mut names = std::collections::BTreeSet::new();
     the_masked_axis_over(
-        poem_compiler::catalog::sample()
-            .chain(poem_compiler::catalog::targets(TARGETS))
+        poem_compiler::catalog::targets(TARGETS)
             .chain(poem_compiler::catalog::rows(ROWS))
             .chain(rig)
             .filter(|row| names.insert(row.name.clone())),
-    );
-}
-
-/// [`the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot`]
-/// over every row and split the catalog builds, not a sample of them.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn the_masked_axis_every_row() {
-    the_masked_axis_over(
-        poem_compiler::catalog::every()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

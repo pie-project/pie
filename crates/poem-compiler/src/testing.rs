@@ -27,7 +27,7 @@ use crate::catalog::{self, Deployment};
 pub fn deployment(name: &str) -> Deployment {
     mixed(name)
         .or_else(|| catalog::deployment(name).cloned())
-        .or_else(|| catalog::repository().parse(name))
+        .or_else(|| catalog::parse(name))
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
 }
 

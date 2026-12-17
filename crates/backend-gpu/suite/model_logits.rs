@@ -572,7 +572,7 @@ fn seats(model: &str, layers: Option<u32>) {
 
 #[test]
 fn a_dense_miniature_serves_two_lanes() {
-    seats("qwen3-micro-text", None);
+    seats("qwen3(size=sim)", None);
 }
 
 #[test]
@@ -582,7 +582,7 @@ fn a_hybrid_miniature_serves_two_lanes() {
 
 #[test]
 fn a_windowed_miniature_serves_two_lanes() {
-    seats("gemma4-e4b-mini-l1", None);
+    seats("gemma4_e4b_mini_l1", None);
 }
 
 /// Every fire is served from what the load built: on each family, at every
@@ -594,11 +594,7 @@ fn a_windowed_miniature_serves_two_lanes() {
 fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
-    for model in [
-        "qwen3-micro-text",
-        "qwen35(size=tiny)",
-        "gemma4-e4b-mini-l1",
-    ] {
+    for model in ["qwen3(size=sim)", "qwen35(size=tiny)", "gemma4_e4b_mini_l1"] {
         let fixture = fixture(model, None);
         let Some(mut shell) = load(&fixture, CONTEXT) else {
             return;
@@ -696,7 +692,7 @@ fn every_fire_is_served_from_what_the_load_built() {
 /// block holds its image already reads that image).
 #[test]
 fn a_decodes_bodies_replay_their_logits_across_buckets_and_a_yield() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -740,7 +736,7 @@ fn a_served_miniature_is_in_the_ledger_whole() {
     // The driver reports what it holds the process, every device summed:
     // no other test holds one while this one reads it.
     crate::gpu::sole();
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let _alone = loading();
     let Some(mut shell) = load_alone(
         &fixture,
@@ -779,7 +775,7 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -875,7 +871,7 @@ fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
     const LANES: u32 = PLAIN + 1;
     const PROMPT: u32 = 40;
     const STEPS: u32 = 6;
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     // Each lane's slot pair: batched in slot `l`, alone in slot `LANES + l`.
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, 2 * LANES, 256) else {
         return;
@@ -1194,7 +1190,7 @@ fn scattered_at(model: &str, chunk: Option<u64>) -> Vec<Vec<f32>> {
 
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
-    scattered("qwen3-micro-text");
+    scattered("qwen3(size=sim)");
 }
 
 #[test]
@@ -1204,7 +1200,7 @@ fn a_scattered_hybrid_pool_serves_the_same_logits() {
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
-    scattered("gemma4-e4b-mini-l1");
+    scattered("gemma4_e4b_mini_l1");
 }
 
 /// A record cut over several slots (a chunk smaller than it, as
@@ -1603,7 +1599,7 @@ fn ring_prefill(shell: &mut Shell, trace: &Trace, record: &[u32], prompt: &[u32]
 /// rows reached no ring place (ring places of rows its window still reads).
 #[test]
 fn a_stop_truncate_leaves_the_ring_untouched() {
-    const MODEL: &str = "gemma4-e4b-mini-l1";
+    const MODEL: &str = "gemma4_e4b_mini_l1";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
@@ -1937,7 +1933,7 @@ fn poisoned_case(
 /// fed its rows alone.
 #[test]
 fn a_device_counted_fold_folds_what_its_count_says() {
-    const MODEL: &str = "gemma4-e4b-mini-l1";
+    const MODEL: &str = "gemma4_e4b_mini_l1";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
@@ -2020,7 +2016,7 @@ pub fn load_capped_with(
 fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -2148,7 +2144,7 @@ fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
 /// is refused for that extent.
 #[test]
 fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -2235,7 +2231,7 @@ fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
 /// slots answers the same, bit for bit.
 #[test]
 fn a_stated_position_rotates_and_bounds_no_key() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
