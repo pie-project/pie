@@ -57,6 +57,7 @@ impl TestLane {
                 shutdown_wait: Condvar::new(),
                 shutdown_gate: Mutex::new(()),
                 program_ids: Mutex::new(HashMap::new()),
+                program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::new(SchedulerStats::default()),
                 device_domain: ::engine::MemoryDomain::Device {

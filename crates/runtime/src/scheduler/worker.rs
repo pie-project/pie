@@ -1161,6 +1161,7 @@ struct SchedulerControl {
     /// its launch package (a hash collision is refused by name): one
     /// registration a program, however many binds ask for it at once.
     program_ids: Mutex<HashMap<u64, (Known, ::eta_compiler::codegen::launch::LaunchPackage)>>,
+    program_finished: parking_lot::Mutex<Option<crate::rt::Instant>>,
     accepting: AtomicBool,
     stats: Arc<SchedulerStats>,
     device_domain: ::engine::MemoryDomain,
@@ -1193,6 +1194,7 @@ impl Unanswered {
     fn answer(mut self, answer: Answer) {
         {
             let mut ids = self.handle.inner.program_ids.lock().unwrap();
+            *self.handle.inner.program_finished.lock() = Some(crate::rt::Instant::now());
             match answer {
                 Ok(id) => {
                     if let Some(entry) = ids.get_mut(&self.hash) {
@@ -1213,6 +1215,7 @@ impl Unanswered {
 impl Drop for Unanswered {
     fn drop(&mut self) {
         if let Some(sender) = self.answer.take() {
+            *self.handle.inner.program_finished.lock() = Some(crate::rt::Instant::now());
             self.handle
                 .inner
                 .program_ids
@@ -1266,6 +1269,7 @@ impl BatchScheduler {
                 shutdown_wait: Condvar::new(),
                 shutdown_gate: Mutex::new(()),
                 program_ids: Mutex::new(HashMap::new()),
+                program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::clone(&stats),
                 device_domain: crate::scheduler::device_domain(engine_idx),

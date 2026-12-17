@@ -152,11 +152,14 @@ async fn a_lowered_vm_budget_waits_until_the_deadline_or_a_rise() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_deadline_waits_for_the_lane_and_for_submitted_work() {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    for (seconds, memory_read, inline_work) in [
-        (35, Some(true), false),
-        (60, Some(false), true),
-        (20, Some(false), false),
-        (20, None, false),
+    let failed = Err(anyhow::anyhow!("build failed"));
+    for (seconds, memory_read, inline_work, build) in [
+        (35, Some(true), false, None),
+        (60, Some(false), true, None),
+        (20, Some(false), false, None),
+        (20, None, false, None),
+        (35, Some(false), false, Some(Ok(::engine::ProgramId(3)))),
+        (35, Some(false), false, Some(failed)),
     ] {
         let mut lane = TestLane::install(0);
         lane.memory_read = memory_read;
@@ -170,7 +173,17 @@ async fn the_deadline_waits_for_the_lane_and_for_submitted_work() {
         let (pid, _request) = process(&planner);
         planner.arm_drain_task();
         test_clock::start();
-        let fire = planner.fire_in_flight(neighbour);
+        let (finish, built) = tokio::sync::oneshot::channel();
+        let handle = crate::scheduler::scheduler_handle(0).unwrap();
+        let mut registration = Box::pin(handle.program_id_with(
+            neighbour,
+            Default::default(),
+            |_, _| async { built.await? },
+        ));
+        if build.is_some() {
+            assert!(futures::poll!(&mut registration).is_pending());
+        }
+        let fire = build.is_none().then(|| planner.fire_in_flight(neighbour));
         let mut waiting = ask(&planner, pid, one_record());
         assert!(
             tokio::time::timeout(WAKE_LIMIT, waiting.as_mut())
@@ -191,8 +204,25 @@ async fn the_deadline_waits_for_the_lane_and_for_submitted_work() {
                 "the drain task asked without an outside event"
             );
         }
-        let first_answer = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
-        if memory_read == Some(true) || inline_work {
+        let mut first_answer = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+        let mut built_program = false;
+        if let Some(outcome) = build {
+            assert!(first_answer.is_err(), "build still running");
+            built_program = outcome.is_ok();
+            finish.send(outcome).unwrap();
+            assert_eq!(registration.await.is_ok(), built_program);
+            advance(19);
+            assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
+            lane.take(&mut |_| Ok(()));
+            assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
+            if !built_program {
+                advance(1);
+                assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
+                lane.take(&mut |_| Ok(()));
+                first_answer = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+            }
+        }
+        if memory_read == Some(true) || inline_work || built_program {
             assert!(
                 first_answer.is_err(),
                 "the lane or its device is still busy"

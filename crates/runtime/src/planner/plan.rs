@@ -898,7 +898,7 @@ impl ResidencyPlanner {
                     let (send, receive) = tokio::sync::oneshot::channel();
                     let read = lane.pool(crate::scheduler::worker::PoolOp::ReadMemory(send));
                     let busy = read.await.is_ok() && matches!(receive.await, Ok(true));
-                    if !busy {
+                    if !busy && !lane.registration_busy(STALL_LIMIT) {
                         planner.finish_stall(key, pid, room_changes);
                     }
                     planner.returns.memory_read.store(false, Ordering::Release);
