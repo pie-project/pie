@@ -54,7 +54,7 @@
  {
   "source": "fishaudio/drama-3 tokenizer.json",
   "entries": [
-   "fish_drama3_35b_a3b.poem"
+   "fish_drama3(size=35b_a3b)"
   ],
   "vocab": 252216,
   "kind": {
