@@ -5,7 +5,7 @@
 // around.
 
 import * as _model from 'pie:inferlet/model@0.3.0';
-import type { Fact, FactValue, LaneDecl, SwitchDecl } from 'pie:inferlet/model@0.3.0';
+import type { LaneDecl, SwitchDecl } from 'pie:inferlet/model@0.3.0';
 
 // The tokenizer surface lives in the sibling `tokenizer` module and is
 // re-exported here, so `model.encode`/`model.decode` read off `model` the way
@@ -17,9 +17,33 @@ export function name(): string {
   return _model.name();
 }
 
-/** Model architecture identifier (e.g. "gemma4", "qwen3_6"). */
-export function architecture(): string {
-  return _model.architecture();
+/** A value of a model's meta: plain JSON. */
+export type Meta = { [key: string]: unknown };
+
+/** What the bound model publishes of itself to its guests: its program's
+ *  `model(..., meta = ...)`, parsed; `{}` where it states none. */
+export function meta(): Meta {
+  try {
+    const stated: unknown = JSON.parse(_model.meta());
+    return stated !== null && typeof stated === 'object' && !Array.isArray(stated) ? (stated as Meta) : {};
+  } catch {
+    return {};
+  }
+}
+
+function at(stated: unknown, ...path: string[]): unknown {
+  return path.reduce<unknown>(
+    (v, key) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Meta)[key] : undefined),
+    stated,
+  );
+}
+
+function int(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) ? v : undefined;
+}
+
+function float(v: unknown): number | undefined {
+  return typeof v === 'number' ? v : undefined;
 }
 
 /** What a guest needs to seed a block drafter's draft pass. */
@@ -29,19 +53,23 @@ export interface BlockDrafter {
   proposalsFrom: number;
 }
 
-/** The bound model's block drafter (its `draft.*` facts), if it carries one. */
+/** The bound model's block drafter (its meta's `draft.block`), where it
+ *  states one and its deployment serves it (its `reading` switch reads a
+ *  `draft`). */
 export function draftBlock(): BlockDrafter | undefined {
-  const stated = facts();
-  const rows = int(stated, 'draft.rows');
-  const maskToken = int(stated, 'draft.mask_token');
-  const proposalsFrom = int(stated, 'draft.proposals_from');
+  if (!switchDecl('reading')?.values.includes('draft')) return undefined;
+  const block = at(meta(), 'draft', 'block');
+  const rows = int(at(block, 'rows'));
+  const maskToken = int(at(block, 'mask_token'));
+  const proposalsFrom = int(at(block, 'proposals_from'));
   if (!rows || maskToken === undefined || proposalsFrom === undefined) return undefined;
   return { rows, maskToken, proposalsFrom };
 }
 
-/** Tokens the model's draft head chains in one pass; 0 with no head. */
+/** Tokens the model's draft head chains in one pass (its meta's
+ *  `draft.depth`); 0 with no head. */
 export function draftDepth(): number {
-  return _model.draftDepth();
+  return int(at(meta(), 'draft', 'depth')) ?? 0;
 }
 
 /** Fires one lane may have submitted and not yet taken. */
@@ -77,7 +105,7 @@ export function rsStateSize(): number {
   return Number(_model.rsStateSize());
 }
 
-// -- generative facts ---------------------------------------------------------
+// -- lanes and what a model publishes -----------------------------------------
 
 /** Every switch the bound model declares; each value list's first is its default. */
 export function switches(): SwitchDecl[] {
@@ -92,33 +120,6 @@ export function switchDecl(name: string): SwitchDecl | undefined {
 /** The lane of these `[name, value]` switches; unset ones take their defaults. */
 export function lane(switches: Array<[string, string]>): LaneDecl {
   return _model.lane(switches);
-}
-
-/** Every fact the bound model states by name, in name order: what its
- *  program states (`model(..., facts = ...)`) and the block drafter the
- *  engine seeds (`draft.*`). */
-export function facts(): Fact[] {
-  return _model.facts();
-}
-
-/** The value of the fact `name` the bound model states, if it states one. */
-export function fact(name: string): FactValue | undefined {
-  return find(facts(), name);
-}
-
-function find(stated: Fact[], name: string): FactValue | undefined {
-  return stated.find((f) => f.name === name)?.value;
-}
-
-function int(stated: Fact[], name: string): number | undefined {
-  const v = find(stated, name);
-  return v?.tag === 'int' ? Number(v.val) : undefined;
-}
-
-function float(stated: Fact[], name: string): number | undefined {
-  const v = find(stated, name);
-  if (v?.tag === 'float') return v.val;
-  return v?.tag === 'int' ? Number(v.val) : undefined;
 }
 
 /** The VAE's `[t, h, w, channels]` latent; latent frame 0 covers
@@ -149,39 +150,38 @@ export interface ScheduleFact {
   streamShifts: StreamShift[];
 }
 
-/** The latent space a denoiser works in (its `latent.*` facts); `undefined` without one. */
+/** The latent space a denoiser works in (its meta's `latent`); `undefined` without one. */
 export function latent(): LatentSpace | undefined {
-  const stated = facts();
-  const channels = int(stated, 'latent.channels');
-  const spatialCompression = int(stated, 'latent.spatial_compression');
-  const temporalCompression = int(stated, 'latent.temporal_compression');
-  const firstFrames = int(stated, 'latent.first_frames');
+  const stated = at(meta(), 'latent');
+  const channels = int(at(stated, 'channels'));
+  const spatialCompression = int(at(stated, 'spatial_compression'));
+  const temporalCompression = int(at(stated, 'temporal_compression'));
+  const firstFrames = int(at(stated, 'first_frames'));
   if (channels === undefined || spatialCompression === undefined
     || temporalCompression === undefined || firstFrames === undefined) return undefined;
   return { channels, spatialCompression, temporalCompression, firstFrames };
 }
 
-const STREAM = 'schedule.stream_shift.';
-
-/** The schedule the denoiser was trained under (its `schedule.*` facts);
+/** The schedule the denoiser was trained under (its meta's `schedule`);
  *  `undefined` when nothing states one. */
 export function schedule(): ScheduleFact | undefined {
-  const stated = facts();
-  const word = find(stated, 'schedule.kind');
-  const kind = word?.tag === 'text' && ['flow', 'epsilon', 'v'].includes(word.val)
-    ? (word.val as ScheduleKind)
+  const stated = at(meta(), 'schedule');
+  const word = at(stated, 'kind');
+  const kind = typeof word === 'string' && ['flow', 'epsilon', 'v'].includes(word)
+    ? (word as ScheduleKind)
     : undefined;
-  const shift = float(stated, 'schedule.shift');
-  const trainSteps = int(stated, 'schedule.train_steps');
+  const shift = float(at(stated, 'shift'));
+  const trainSteps = int(at(stated, 'train_steps'));
   if (kind === undefined || shift === undefined || trainSteps === undefined) return undefined;
-  const pinned = find(stated, 'schedule.pinned_sigmas');
-  const pinnedSigmas = pinned?.tag === 'floats'
-    ? Float32Array.from(pinned.val)
-    : pinned?.tag === 'ints' ? Float32Array.from(pinned.val, Number) : new Float32Array();
-  const streamShifts = stated
-    .filter((f) => f.name.startsWith(STREAM))
-    .map((f) => ({ lane: f.name.slice(STREAM.length), shift: float(stated, f.name) ?? 0 }));
-  return { kind, shift, trainSteps, boundary: float(stated, 'schedule.boundary'), pinnedSigmas, streamShifts };
+  const pinned = at(stated, 'pinned_sigmas');
+  const pinnedSigmas = Array.isArray(pinned)
+    ? Float32Array.from(pinned.filter((x): x is number => typeof x === 'number'))
+    : new Float32Array();
+  const shifts = at(stated, 'stream_shifts');
+  const streamShifts = shifts !== null && typeof shifts === 'object' && !Array.isArray(shifts)
+    ? Object.entries(shifts as Meta).map(([lane, shift]) => ({ lane, shift: float(shift) ?? 0 }))
+    : [];
+  return { kind, shift, trainSteps, boundary: float(at(stated, 'boundary')), pinnedSigmas, streamShifts };
 }
 
 /** The most rows one pass may bind, across all its lanes. */
@@ -190,8 +190,6 @@ export function maxPassRows(): number {
 }
 
 export type {
-  Fact,
-  FactValue,
   InputAxis,
   InputDecl,
   LaneDecl,

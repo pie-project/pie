@@ -117,6 +117,27 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+    /// Attention over channels: `q`, `k` and `v` are `[voxels, G·d]`, each
+    /// clip's rows as `grid` (i32) lays them out, and within a clip and one
+    /// of its `G` groups of `d = head_dim` channels, channel `i` attends the
+    /// group's channels `j`. Its score is their planes' product over the
+    /// clip's `n` rows, `s(i, j) = Σ_r q[r, i] · k[r, j] / sqrt(n)`, and
+    /// `o[r, i] = Σ_j softmax_j(s(i, ·)) · v[r, j]`: no row of another clip
+    /// is read. The scores and their softmax are f32 whatever the planes'
+    /// dtype.
+    Channel {
+        #[input]
+        q: ValueId,
+        #[input]
+        k: ValueId,
+        #[input]
+        v: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        head_dim: u32,
+        #[output]
+        o: ValueId,
+    },
     /// Transformer-XL relative-position attention within each clip of
     /// `grid` (i32), all heads in one: `q`, `k` and `v` are `[voxels, H·d]`,
     /// `bias_u` and `bias_v` `[H, d]` f32 and `rel_k` `[H·d, H·d]` (out, in).

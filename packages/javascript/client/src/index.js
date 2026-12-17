@@ -254,7 +254,7 @@ export class Process {
 /**
  * An asynchronous client for interacting with the Pie WebSocket server.
  */
-/** `serverUri` with the gateway's `/v1/ws` path when it names none. */
+/** `serverUri` with the gateway's `/_pie/ws` path when it names none. */
 export function withUpgradePath(serverUri) {
     let url;
     try {
@@ -263,7 +263,7 @@ export function withUpgradePath(serverUri) {
         return serverUri;
     }
     if (url.pathname.replace(/\/+$/, '') === '') {
-        url.pathname = '/v1/ws';
+        url.pathname = '/_pie/ws';
     }
     return url.toString();
 }
@@ -391,7 +391,7 @@ export class Pcm extends Media {
 export class PieClient {
     /**
      * @param {string} serverUri e.g. `ws://127.0.0.1:8080`; a URI with no path
-     *   gets the gateway's `/v1/ws` upgrade path appended, as the Python
+     *   gets the gateway's `/_pie/ws` upgrade path appended, as the Python
      *   client does.
      * @param {{WebSocket?: typeof WebSocket, identity?: string}} [options]
      *   `identity` is the value of the `x-pie-identity` trust-edge header

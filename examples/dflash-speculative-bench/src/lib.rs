@@ -15,7 +15,7 @@
 //! different order than a one-row one). `baseline` runs that decode over the
 //! same prompt, so the speedup is measured rather than argued.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::{monotonic_now_ns, session};
 use serde::{Deserialize, Serialize};

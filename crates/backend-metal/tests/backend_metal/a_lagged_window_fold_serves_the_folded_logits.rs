@@ -35,8 +35,8 @@ fn a_lagged_window_fold_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "gemma4-e4b-mini-l1",
-        &fixture_of("gemma4-e4b-mini-l1", None),
+        "gemma4(layers=1,size=e4b,vision=false)",
+        &fixture_of("gemma4(layers=1,size=e4b,vision=false)", None),
         1024,
         40,
     );
@@ -51,8 +51,8 @@ fn a_lagged_window_fold_of_small_slots_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "muse-glimmer-30b-mini-l8",
-        &fixture_of("muse-glimmer-30b-mini-l8", Some(4)),
+        "muse_glimmer(layers=8,size=30b)",
+        &fixture_of("muse_glimmer(layers=8,size=30b)", Some(4)),
         2560,
         2200,
     );
@@ -67,14 +67,14 @@ fn a_lagged_window_fold_beside_a_compressed_kv_list_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "deepseek_v4_flash_mini",
-        &fixture_of("deepseek_v4_flash_mini", None),
+        "deepseek4(size=v4_flash_mini)",
+        &fixture_of("deepseek4(size=v4_flash_mini)", None),
         1024,
         700,
     );
 }
 
-/// Two windows (a synthetic miniature, muse-glimmer-30b-mini-l8 with every
+/// Two windows (a synthetic miniature, muse_glimmer(layers=8,size=30b) with every
 /// other windowed layer's window halved, 1024 beside 2048, its catalog
 /// copied and patched for this test alone): one ring at the widest, each
 /// layer's reads bound by its own window.
@@ -88,7 +88,7 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "muse-glimmer-30b-mini-l8";
+    let model = "muse_glimmer(layers=8,size=30b)";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let copy = std::env::temp_dir().join(format!("pie-bm-pool-{}-models", std::process::id()));
     let _ = std::fs::remove_dir_all(&copy);
@@ -109,24 +109,27 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
         }
     }
     let poem = copy.join("muse_glimmer.poem");
-    let text = std::fs::read_to_string(&poem).expect("the package reads");
+    let text = std::fs::read_to_string(&poem).expect("the entry reads");
     let patched = text.replace(
         "for blk in s.layers:\n            y = blk(y, inputs, positions, windows)",
         "for l, blk in enumerate(s.layers):\n            \
          y = blk(y, inputs, positions, [c.window // 2, None] if l % 2 == 1 else windows)",
     );
     assert_ne!(patched, text, "the patch applies");
-    std::fs::write(&poem, patched).expect("the package writes");
-    let catalog = poem_compiler::catalog::Catalog::from_dir(&copy).expect("the copy reads");
-    let package = catalog.package_of(model).expect("the model is listed");
-    let trace = package
-        .trace(
-            model,
-            &poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
-            model,
-            Platform::Metal,
-        )
-        .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
+    std::fs::write(&poem, patched).expect("the entry writes");
+    let args = poem::Args::parse(["layers=8", "size=30b"]).expect("the arguments parse");
+    let knobs = poem::star::Knobs {
+        weights: Some(Dtype::Bf16),
+        kv: Some(Dtype::Bf16),
+        ..poem::star::Knobs::default()
+    };
+    let trace = poem::star::Program::open_with_args(
+        &poem::star::Source::dir(&copy),
+        "muse_glimmer.poem",
+        &args,
+    )
+    .and_then(|program| program.trace(model, Platform::Metal, &knobs))
+    .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
     std::fs::remove_dir_all(&copy).expect("the copy goes");
     let fixture = fixture_from(trace, &format!("{model}-two-windows"));
     lagged(model, &fixture, 2560, 2200);

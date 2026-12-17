@@ -8,17 +8,23 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct LogitsArgs {
-    /// Path to a `.zt` serving artifact or a directory containing `.zt` file(s).
+    /// The `.zt` artifact served, as `[model] weights`.
     #[arg(long)]
-    pub model: PathBuf,
+    pub weights: PathBuf,
 
     /// Comma-separated token IDs to teacher-force (e.g. `151644,872,198,9707`).
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     pub tokens: Vec<u32>,
 
-    /// Explicit catalog deployment name; inferred from the `.zt` serving stamp when omitted.
-    #[arg(long)]
-    pub deployment: Option<String>,
+    /// The architecture serving the artifact (`qwen35.poem`), as `[model]
+    /// arch`; else the one the artifact records it was imported for.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=d0p8b`), as `[model]
+    /// args`. Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
+    pub args: Vec<String>,
 
     /// Number of leading tokens to run as one prefill step before single-token
     /// teacher-forced decode (default: 1, teacher-forcing every position).
@@ -50,36 +56,29 @@ pub struct LogitsArgs {
     pub dump_logits: Option<PathBuf>,
 }
 
+/// The artifact `weights` names, and the deployment `arch` (else the one
+/// it records) serves it as.
 fn resolve_artifact_and_deployment(
-    model: &Path,
-    explicit_deployment: Option<&str>,
+    weights: &Path,
+    arch: Option<&str>,
+    args: &[String],
 ) -> Result<(PathBuf, String)> {
-    let artifact = if model.is_file() {
-        model.to_path_buf()
-    } else if model.is_dir() {
-        checkpoint::file::read::discover_zt_files(model)
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("no `.zt` artifact found under `{}`", model.display()))?
-    } else {
-        bail!(
-            "model path `{}` does not exist (pack a checkpoint first with `ztensor import <dir> -o model.zt`)",
-            model.display()
-        );
-    };
-
-    let deployment = match explicit_deployment {
-        Some(dep) => dep.to_owned(),
-        None => checkpoint::file::serve::stamp_of(&artifact)
-            .with_context(|| format!("reading serving stamp from `{}`", artifact.display()))?
-            .map(|s| s.deployment)
-            .ok_or_else(|| {
-                anyhow!(
-                    "`{}` carries no serving stamp; pass `--deployment <name>` explicitly",
-                    artifact.display()
-                )
-            })?,
-    };
+    let arch = arch
+        .map(|file| {
+            runtime::arch::parse_args(args)
+                .map(|args| runtime::arch::Arch::new(file, args))
+                .map_err(|why| anyhow!(why))
+        })
+        .transpose()?;
+    anyhow::ensure!(
+        arch.is_some() || args.is_empty(),
+        "`-a` states arguments of no `--arch`"
+    );
+    let artifact = server::weights::resolve(&weights.to_string_lossy(), arch.as_ref())?
+        .path()
+        .to_path_buf();
+    let deployment =
+        tune::served_as(&artifact, arch.as_ref(), "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 
@@ -127,7 +126,7 @@ pub fn run(
     }
 
     let (artifact, deployment) =
-        resolve_artifact_and_deployment(&args.model, args.deployment.as_deref())?;
+        resolve_artifact_and_deployment(&args.weights, args.arch.as_deref(), &args.args)?;
 
     let cfg_profile = cfg_doc
         .as_ref()

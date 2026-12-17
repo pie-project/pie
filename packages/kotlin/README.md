@@ -10,7 +10,7 @@ import org.pieproject.server.PieServer
 @Serializable data class Prompt(val prompt: String)
 
 val server = PieServer.start(
-    model = File(context.filesDir, "qwen.vulkan.zt"),
+    model = File(context.filesDir, "qwen.zt"),
     home = File(context.cacheDir, "pie"),
     languages = listOf(PieServer.Language.python),
 )
@@ -28,7 +28,7 @@ client.launch(name, Prompt("Hi!")).events.collect { event ->
 server.shutdown()
 ```
 
-Pass `listen = "127.0.0.1:8080"` to expose `/v1/ws` and the OpenAI-compatible HTTP routes, or use `PieClient.connect("ws://host:port")` against a remote `pie serve`.
+Pass `listen = "127.0.0.1:8080"` to expose `/_pie/ws` and the OpenAI-compatible HTTP routes, or use `PieClient.connect("ws://host:port")` against a remote `pie serve`.
 
 ## Handles
 

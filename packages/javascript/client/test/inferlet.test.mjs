@@ -35,10 +35,10 @@ test('a method shorthand is refused, an arrow and a function are taken', () => {
   assert.equal(inferlet(function echo(input) { return input; }).name, 'echo');
 });
 
-test('a server URI with no path gets /v1/ws, one with a path keeps it', () => {
-  assert.equal(withUpgradePath('ws://127.0.0.1:8080'), 'ws://127.0.0.1:8080/v1/ws');
-  assert.equal(withUpgradePath('ws://127.0.0.1:8080/'), 'ws://127.0.0.1:8080/v1/ws');
-  assert.equal(withUpgradePath('ws://127.0.0.1:8080/v1/ws'), 'ws://127.0.0.1:8080/v1/ws');
+test('a server URI with no path gets /_pie/ws, one with a path keeps it', () => {
+  assert.equal(withUpgradePath('ws://127.0.0.1:8080'), 'ws://127.0.0.1:8080/_pie/ws');
+  assert.equal(withUpgradePath('ws://127.0.0.1:8080/'), 'ws://127.0.0.1:8080/_pie/ws');
+  assert.equal(withUpgradePath('ws://127.0.0.1:8080/_pie/ws'), 'ws://127.0.0.1:8080/_pie/ws');
   assert.equal(withUpgradePath('wss://pie.example/edge'), 'wss://pie.example/edge');
   assert.equal(withUpgradePath('not a url'), 'not a url');
 });

@@ -592,7 +592,7 @@ mod tests {
         let pats = all_builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 75, "expected 75 unique symbols");
+        assert_eq!(unique_syms.len(), 76, "expected 76 unique symbols");
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
             assert!(
                 !builtin_patterns(target).is_empty(),
@@ -673,13 +673,13 @@ mod tests {
     /// A split, a part and each kind of drafter, each on a small program that
     /// has it.
     const ROWS: &[&str] = &[
-        "qwen35_d9b-u4g64-kv-bf16-tp2",
-        "qwen35_d9b-vision-u4g64-kv-bf16",
-        "qwen35_d9b-mtp-u4g64-kv-bf16",
-        "qwen35_d9b-dflash-u4g64-kv-bf16",
-        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
-        "qwen38_27b-dspark-u4g64-kv-bf16",
+        "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
     ];
 
     #[test]
@@ -687,10 +687,7 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments()
-            .chain(crate::catalog::targets(TARGETS))
-            .chain(crate::catalog::rows(ROWS))
-        {
+        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
@@ -755,10 +752,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::deployments()
-            .chain(crate::catalog::targets(TARGETS))
-            .chain(crate::catalog::rows(ROWS))
-        {
+        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
@@ -993,6 +987,11 @@ mod tests {
                         set_slot(&mut call, "picks", Dtype::I32, 16, 1);
                         call.attrs.insert("first".into(), BoundAttr::U32(1));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(4));
+                    }
+                    "attn.channel" => {
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(2));
                     }
                     "conv.upsample" => {
                         set_slot(&mut call, "grid", Dtype::I32, 2, 4);
@@ -3656,12 +3655,12 @@ kernel(
         use std::collections::HashMap;
 
         let deployments = [
-            "qwen3-0.6b-bf16-kv-bf16",
-            "qwen35_d0p8b-vision-mtp-bf16-kv-bf16",
-            "gemma4-e2b-bf16-kv-bf16",
-            "gpt_oss_20b-u4g64-mxfp4-kv-bf16",
-            "gpt_oss_20b-bf16-kv-bf16",
-            "dots3_note_prev_mini-bf16-kv-bf16",
+            "qwen3(size=0p6b)-bf16-kv-bf16",
+            "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
+            "gemma4(size=e2b)-bf16-kv-bf16",
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            "gpt_oss(size=20b)-bf16-kv-bf16",
+            "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         ];
         let targets = [
             (
@@ -4043,6 +4042,13 @@ kernel(
             "elemwise.rope",
             &mrope_b,
             "::pie::elemwise::rope_mrope_blocked<::pie::bf16>",
+        );
+        let mut mrope_s = rope_base("mrope_sections", true);
+        set_slot(&mut mrope_s, "positions", Dtype::I32, 16, 3);
+        assert_entry(
+            "elemwise.rope",
+            &mrope_s,
+            "::pie::elemwise::rope_mrope_sections<::pie::bf16>",
         );
         assert_entry(
             "elemwise.rope",

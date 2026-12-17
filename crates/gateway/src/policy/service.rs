@@ -732,6 +732,7 @@ mod tests {
                         draining: false,
                     },
                     ep_group: None,
+                    routes: Vec::new(),
                 },
                 RoutableWorker {
                     id: WorkerId(2),
@@ -750,6 +751,7 @@ mod tests {
                         draining: false,
                     },
                     ep_group: None,
+                    routes: Vec::new(),
                 },
             ],
         }
@@ -831,12 +833,7 @@ mod tests {
     fn programs(names: &[&str]) -> Vec<(String, Vec<u8>)> {
         names
             .iter()
-            .map(|name| {
-                (
-                    name.to_string(),
-                    builtins::policy(name).unwrap().component.to_vec(),
-                )
-            })
+            .map(|name| (name.to_string(), ::policy::testing::component(name)))
             .collect()
     }
 
@@ -1176,7 +1173,7 @@ mod tests {
         broken.push(("garbled".to_string(), vec![0, 1, 2, 3]));
         assert!(rig.host.reload(broken).await.is_err());
         // Two policies may not write one column.
-        let route = builtins::policy("test-route").unwrap().component.to_vec();
+        let route = ::policy::testing::component("test-route");
         assert!(
             rig.host
                 .reload(vec![("a".into(), route.clone()), ("b".into(), route)])

@@ -1,117 +1,31 @@
-# Falcon 1/2 (`tiiuae/falcon-7b`, `tiiuae/falcon-11B`, `tiiuae/falcon-40b`): bias-free parallel
-# attention + exact GELU MLP decoder with full RoPE (`theta = 10000.0`) and
-# tied embeddings (`65024`). Falcon-7B uses multi-query attention (`71` Q / `1`
-# KV head) with a single shared `input_layernorm` (`new_decoder_architecture =
-# False`); Falcon-40B uses GQA (`128` Q / `8` KV heads) with separate `ln_attn`
-# and `ln_mlp` norms (`new_decoder_architecture = True`) and per-KV-head
-# grouped QKV weights unpacked at import time.
+# The Falcon 1/2 family as a program: `model(size)` is Falcon of a size
+# (`SIZES`), `falcon(c)` the model of dimensions `c`. Bias-free parallel
+# attention and exact-GELU MLP blocks over full RoPE: one shared
+# `input_layernorm` a block where `c.single_ln`, else `ln_attn` and `ln_mlp`;
+# its head the embedding table where `c.tied`. Read from Hugging Face
+# safetensors by `importers/falcon.star`. Its weights state no dtype: the
+# deployment's precisions hold them, the table at the compute dtype of the
+# target a deployment imports to (`precisions(target)`).
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "layernorm")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("raw", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+# Falcon's byte-level BPE: 65024 ids, `<|endoftext|>` among its first.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 65024,
+    specials = {"<|endoftext|>": 11},
+)
 
-SPECS = [
-    spec(
-        "falcon-7b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "falcon1",
-        layers = 32,
-        vocab = 65024,
-        hidden = 4544,
-        q_heads = 71,
-        kv_heads = 1,
-        head_dim = 64,
-        inter = 18176,
-        new_decoder_architecture = False,
-        single_ln = True,
-        tied = True,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "falcon-40b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "falcon1",
-        layers = 60,
-        vocab = 65024,
-        hidden = 8192,
-        q_heads = 128,
-        kv_heads = 8,
-        head_dim = 64,
-        inter = 32768,
-        new_decoder_architecture = True,
-        single_ln = False,
-        tied = True,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "falcon-11b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "falcon1",
-        layers = 60,
-        vocab = 65024,
-        hidden = 4096,
-        q_heads = 32,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 16384,
-        new_decoder_architecture = True,
-        single_ln = True,
-        tied = False,
-        theta = 500042.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "falcon1-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "falcon1",
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 1,
-        head_dim = 64,
-        inter = 1024,
-        new_decoder_architecture = False,
-        single_ln = True,
-        tied = True,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-]
-
-# Submodules: Falcon MQA/GQA attention with full RoPE, bias-free exact-GELU
-# MLP, and single-norm (7B) or dual-norm (40B) parallel decoder block.
-
-def falcon_attention(c, proj, kv):
+def falcon_attention(c, kv):
     hd = c.head_dim
     q_w = c.q_heads * hd
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qkv = linear(c.hidden, q_w + 2 * kv_w, proj),
-        dense = linear(q_w, c.hidden, proj),
+        qkv = linear(c.hidden, q_w + 2 * kv_w),
+        dense = linear(q_w, c.hidden),
         kv = kv,
     )
 
@@ -124,10 +38,10 @@ def falcon_attention(c, proj, kv):
 
     return module(s, forward)
 
-def falcon_mlp(c, proj):
+def falcon_mlp(c):
     s = struct(
-        dense_h_to_4h = linear(c.hidden, c.inter, proj),
-        dense_4h_to_h = linear(c.inter, c.hidden, proj),
+        dense_h_to_4h = linear(c.hidden, c.inter),
+        dense_4h_to_h = linear(c.inter, c.hidden),
     )
 
     def forward(s, x):
@@ -135,16 +49,16 @@ def falcon_mlp(c, proj):
 
     return module(s, forward)
 
-def decoder_layer(c, proj, dense_dt, kv):
+def decoder_layer(c):
     fields = dict(
-        attn = falcon_attention(c, proj, kv),
-        mlp = falcon_mlp(c, proj),
+        attn = falcon_attention(c, state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))),
+        mlp = falcon_mlp(c),
     )
     if not c.single_ln:
-        fields["ln_attn"] = layernorm(c.hidden, dense_dt, eps = c.eps)
-        fields["ln_mlp"] = layernorm(c.hidden, dense_dt, eps = c.eps)
+        fields["ln_attn"] = layernorm(c.hidden, eps = c.eps)
+        fields["ln_mlp"] = layernorm(c.hidden, eps = c.eps)
     else:
-        fields["input_layernorm"] = layernorm(c.hidden, dense_dt, eps = c.eps)
+        fields["input_layernorm"] = layernorm(c.hidden, eps = c.eps)
     s = struct(**fields)
 
     def forward(s, y, inputs, positions):
@@ -159,19 +73,15 @@ def decoder_layer(c, proj, dense_dt, kv):
 
     return module(s, forward)
 
-# Root model: Falcon 1 causal language model with tied embeddings.
-
-def model(c, deploy):
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
-    n_layers = deploy.layers or c.layers
-
+def falcon(c, layers = None):
+    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden),
-        head = None if c.tied else linear(c.hidden, c.vocab, proj),
-        layers = [decoder_layer(c, proj, dense_dt, kv()) for _ in range(n_layers)],
-        ln_f = layernorm(c.hidden, dense_dt, eps = c.eps),
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        layers = [decoder_layer(c) for _ in range(layers)],
+        ln_f = layernorm(c.hidden, eps = c.eps),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -182,73 +92,92 @@ def model(c, deploy):
         x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
-    return module(s, forward)
+    # Imported to `target`: the table at the target's compute dtype.
+    def precisions(target):
+        return {"table": compute(target)}
 
-# Checkpoints: Hugging Face Falcon safetensors under `transformer.*`. Falcon-7B
-# stores contiguous `[Q | K | V]` MQA weights; Falcon-40B stores per-KV-head
-# grouped `[kv_heads, q_per_kv + 2, head_dim, hidden]` weights reordered into
-# `[Q | K | V]`.
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+    )
 
-def checkpoints(m):
-    c = m.spec
+# The sizes: Falcon 7B (`tiiuae/falcon-7b`), 71 query heads over one kv head,
+# one norm a block, its head the embedding table; Falcon 7B Instruct
+# (`tiiuae/falcon-7b-instruct`), the base release's dimensions and tokenizer,
+# and a chat template; Falcon 2 11B (`tiiuae/falcon-11B`), 32 query heads
+# over 8 kv heads, their QKV stored grouped, one norm a block, an untied head
+# (a base release: completions alone, though its tokenizer's config carries a
+# chat template); Falcon 40B (`tiiuae/falcon-40b`), 128 query heads over 8 kv
+# heads, their QKV stored grouped, two norms a block, its head the embedding
+# table (its Instruct release ships no chat template, so it is served here,
+# completions alone); and `mini`, a Falcon 7B miniature, two layers at a test
+# fixture's widths.
+D7B = struct(
+    layers = 32,
+    vocab = 65024,
+    hidden = 4544,
+    q_heads = 71,
+    kv_heads = 1,
+    head_dim = 64,
+    inter = 18176,
+    new_decoder_architecture = False,
+    single_ln = True,
+    tied = True,
+    theta = 10000.0,
+    eps = 1e-5,
+)
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+SIZES = {
+    "7b": D7B,
+    "7b_instruct": D7B,
+    "11b": struct(
+        layers = 60,
+        vocab = 65024,
+        hidden = 4096,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        new_decoder_architecture = True,
+        single_ln = True,
+        tied = False,
+        theta = 500042.0,
+        eps = 1e-5,
+    ),
+    "40b": struct(
+        layers = 60,
+        vocab = 65024,
+        hidden = 8192,
+        q_heads = 128,
+        kv_heads = 8,
+        head_dim = 64,
+        inter = 32768,
+        new_decoder_architecture = True,
+        single_ln = False,
+        tied = True,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = 1,
+        head_dim = 64,
+        inter = 1024,
+        new_decoder_architecture = False,
+        single_ln = True,
+        tied = True,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
 
-    def read_grouped_qkv(reads, qkv_w, name):
-        hd = c.head_dim
-        q_per_kv = c.q_heads // c.kv_heads
-        grp = (q_per_kv + 2) * hd
-        q_slices = [src(name).slice(0, g * grp, q_per_kv * hd) for g in range(c.kv_heads)]
-        k_slices = [src(name).slice(0, g * grp + q_per_kv * hd, hd) for g in range(c.kv_heads)]
-        v_slices = [src(name).slice(0, g * grp + (q_per_kv + 1) * hd, hd) for g in range(c.kv_heads)]
-        reads.read_expr(qkv_w, concat(0, q_slices + k_slices + v_slices))
-
-    def read(reads, m):
-        reads.read(m.embed, "transformer.word_embeddings.weight")
-        read_ln(reads, m.ln_f, "transformer.ln_f")
-        if m.head != None:
-            reads.read(m.head, "lm_head.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "transformer.h.{}.{}".format(l, leaf)
-            if c.single_ln:
-                read_ln(reads, w.input_layernorm, n("input_layernorm"))
-            else:
-                read_ln(reads, w.ln_attn, n("ln_attn"))
-                read_ln(reads, w.ln_mlp, n("ln_mlp"))
-            if c.new_decoder_architecture:
-                read_grouped_qkv(reads, w.attn.qkv, n("self_attention.query_key_value.weight"))
-            else:
-                reads.read(w.attn.qkv, n("self_attention.query_key_value.weight"))
-            reads.read(w.attn.dense, n("self_attention.dense.weight"))
-            reads.read(w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h.weight"))
-            reads.read(w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h.weight"))
-
-    states = {
-        "hidden_size": c.hidden,
-        "vocab_size": c.vocab,
-        "num_attention_heads": c.q_heads,
-        "num_hidden_layers": len(m.layers),
-        "layer_norm_epsilon": c.eps,
-    }
-    if c.new_decoder_architecture:
-        states["num_kv_heads"] = c.kv_heads
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: (
-                has("transformer.word_embeddings.weight")
-                and has("transformer.h.0.self_attention.query_key_value.weight")
-                and (
-                    has("transformer.h.0.input_layernorm.weight")
-                    if c.single_ln
-                    else has("transformer.h.0.ln_attn.weight")
-                )
-                and (has("lm_head.weight") if not c.tied else True)
-            ),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "7b", layers = None, kv_dtype = None):
+    """Falcon of the size `size` names (`SIZES`), `layers` deep where given
+    (a miniature reading its checkpoint's first layers), its kv rows at the
+    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return falcon(sized("Falcon", SIZES, size, layers = layers, kv_dtype = kv_dtype))

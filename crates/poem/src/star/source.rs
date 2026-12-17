@@ -3,22 +3,19 @@
 //! A source is a directory on disk or an in-memory map of files, each keyed
 //! by its path under the source's root. Either way a `load` is resolved by
 //! one normalizer: `./x.poem` and `../lib/x.poem` against the directory of
-//! the file that loads them, a bare `x.poem` likewise; `//lib/x` and
-//! `//pie/codec.poem`, the older virtual prefixes, as aliases of `lib/x` and
-//! `lib/codec.poem`. No path leaves the root: an absolute path, or a `..`
+//! the file that loads them, a bare `x.poem` likewise; `//lib/x`, the
+//! library prefix kernel manifests load by, as an alias of `lib/x`. No path leaves the root: an absolute path, or a `..`
 //! past it, is refused.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The older prefix of the catalog's libraries, now an alias of `lib/`.
+/// The prefix of the catalog's libraries, an alias of `lib/`.
 const LIB_ALIAS: &str = "//lib/";
-/// The older prefix of the importer's own files, now an alias of `lib/`.
-const PIE_ALIAS: &str = "//pie/";
 
 /// The root-relative path `id` names, loaded from the file at the
-/// root-relative path `importer` (none for an entry). `//lib/x` and `//pie/x`
-/// are aliases of `lib/x`.
+/// root-relative path `importer` (none for an entry). `//lib/x` is an alias
+/// of `lib/x`.
 pub fn normalize(importer: Option<&str>, id: &str) -> anyhow::Result<String> {
     let from = || match importer {
         Some(file) => format!(" (loaded from `{file}`)"),
@@ -31,8 +28,6 @@ pub fn normalize(importer: Option<&str>, id: &str) -> anyhow::Result<String> {
         anyhow::bail!("`{id}` separates its path with `\\`; use `/`{}", from());
     }
     let (base, rest) = if let Some(rest) = id.strip_prefix(LIB_ALIAS) {
-        ("lib", rest)
-    } else if let Some(rest) = id.strip_prefix(PIE_ALIAS) {
         ("lib", rest)
     } else if id.starts_with('/') {
         anyhow::bail!(
@@ -193,14 +188,10 @@ mod tests {
     }
 
     #[test]
-    fn the_older_prefixes_are_aliases_of_lib() {
+    fn the_library_prefix_is_an_alias_of_lib() {
         assert_eq!(
             normalize(Some("fam/m.poem"), "//lib/nn.poem").unwrap(),
             "lib/nn.poem"
-        );
-        assert_eq!(
-            normalize(None, "//pie/codec.poem").unwrap(),
-            "lib/codec.poem"
         );
     }
 

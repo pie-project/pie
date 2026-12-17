@@ -19,7 +19,7 @@ fn a_recurrent_load_walks_on_the_segments_its_load_backs() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen35_tiny", None);
+    let fixture = fixture_of("qwen35(size=tiny)", None);
     // Chunks of a segment each: the bottom the load backs ends at the
     // tables run's end, where the walk's refs begin.
     let chunk = backend_metal::store::pool::SEGMENT_BYTES;

@@ -1,8 +1,7 @@
-pub mod compat;
 pub mod http;
 pub mod identity;
-mod multipart;
 pub mod plex;
+pub mod serve;
 pub mod ws;
 
 use axum::{
@@ -14,25 +13,26 @@ use axum::{
 use crate::GatewayState;
 use crate::worker::MAX_CLIENT_FRAME_BYTES;
 
+/// The gateway's own paths are under `/_pie/`; every other path, of any
+/// method, is relayed to the driver its route mounts ([`serve::relay`]).
 pub fn router(state: GatewayState) -> Router {
     Router::new()
-        .route("/v1/generate", post(http::generate)) // REST + SSE, one-shot
-        .route("/v1/ws", get(ws::ws)) // WebSocket, multi-turn
-        .route("/v1/models", get(compat::models))
-        .route("/v1/models/{*id}", get(compat::model))
+        .route("/_pie/run", post(http::generate)) // REST + SSE, one-shot
+        .route("/_pie/ws", get(ws::ws)) // WebSocket, multi-turn
+        .route("/_pie/health", get(serve::health))
         .route(
-            "/v1/policy/sessions/{session}/hints",
+            "/_pie/policy/sessions/{session}/hints",
             post(plex::session_props),
         )
         .route(
-            "/v1/policy/sessions/{session}/close",
+            "/_pie/policy/sessions/{session}/close",
             post(plex::session_close),
         )
-        .route("/v1/policy/memory-budget", post(plex::memory_budget))
-        // Every other path, of any method: the request relayed to the driver
-        // of the model it names, which answers the paths it serves.
-        .route("/v1/{*path}", any(compat::relay_request))
-        .route("/v1beta/{*path}", any(compat::relay_request))
+        .route("/_pie/policy/memory-budget", post(plex::memory_budget))
+        // The gateway's own namespace: a path in it no route above names is
+        // the gateway's 404, never a driver's.
+        .route("/_pie/{*rest}", any(serve::unknown))
+        .fallback(serve::relay)
         // A request is as large here as over the socket.
         .layer(DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES))
         .with_state(state)

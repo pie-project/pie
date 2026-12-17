@@ -150,6 +150,10 @@ pub struct Knobs {
     /// ([`WeightPin`]).
     #[cfg(feature = "test-pins")]
     pub weights: WeightPin,
+    /// A test's pinned bytes for the masks one fire's lanes state, in place
+    /// of [`crate::inputs::MASK_ALLOWANCE`].
+    #[cfg(feature = "test-pins")]
+    pub mask_allowance: Option<u64>,
 }
 
 /// A test build's weight residency (feature `test-pins`): what the weight

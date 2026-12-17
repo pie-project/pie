@@ -120,17 +120,7 @@ fn declared_width(trace: &Trace, want: RuntimeInput) -> u64 {
 }
 
 fn patch_fold(trace: &Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            Operation::Gather(Gather::PoolRows { side, .. } | Gather::MergeRows { side, .. }) => {
-                Some(side.saturating_mul(side))
-            }
-            _ => None,
-        })
-        .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) -> Option<u32> {
@@ -408,11 +398,6 @@ pub struct Shell {
     /// windowed lane's rows past what its ring keeps for its queries, read
     /// as pages of the window slot each fire from these chunks.
     own_top: (u32, u32),
-    /// The frames in flight the own-row region is split between, and the
-    /// part the next fire takes: a fire's own pages stay untouched until its
-    /// fold, after its forward, has read them, while the next fire stages.
-    own_arms: u32,
-    own_arm: u32,
     landed: BTreeMap<u64, Vec<LaneRows>>,
     /// Steps let go before they landed ([`Shell::forget`]): their rows are
     /// dropped as they land rather than held.
@@ -719,9 +704,14 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
-        // No kernel here runs relative-position attention: refused by name before anything loads.
+        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
@@ -1104,15 +1094,21 @@ fn rs_rooms(
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
 /// runs from each chunk's start. As many as the widest rung's rows take, two
-/// boundary pages per lane that takes any, an arm each; and a chunk past
-/// them for the scratch page a fold-less lane names. On a load that can
-/// snapshot, even a fire of short lanes can stage pages for every lane.
-/// None on a load without a ring.
+/// boundary pages per lane that takes any; and a chunk past them for the
+/// scratch page a fold-less lane names. On a load that can snapshot, even a
+/// fire of short lanes can stage pages for every lane. None on a load
+/// without a ring.
+///
+/// One fire's worth, however many frames are in flight: only the GPU
+/// touches an own page (the fire's boundary fills, its kv writes and reads,
+/// its fold), each in its fire's frame, and the frames run in queue order
+/// over the pool they share, so a fire's fills land after the fold of the
+/// fire before it has read the pages, as a ring's fold lands before the
+/// next fire reads the ring. Staging the next fire writes none of them.
 fn own_row_chunks(
     rows: &crate::store::Rows,
     rungs: &[(u32, poem_compiler::ArenaMap)],
     max_lanes: u32,
-    arms: u64,
     snapshots: bool,
 ) -> u32 {
     match (&rows.ring, rows.windows.first()) {
@@ -1127,7 +1123,7 @@ fn own_row_chunks(
                 u64::from(ring.saturating_sub(window.rows)) + 2
             };
             let lanes = (widest / past).min(u64::from(max_lanes));
-            let pages = (widest.div_ceil(u64::from(page)) + 2 * lanes) * arms;
+            let pages = widest.div_ceil(u64::from(page)) + 2 * lanes;
             u32::try_from(pages.div_ceil(per_chunk) + 1).unwrap_or(u32::MAX)
         }
         _ => 0,
@@ -1776,7 +1772,6 @@ impl PreparedLoad<'_> {
             &rows,
             &rungs,
             boot.budget.max_lanes,
-            arms as u64,
             crate::rs::snapshots(&boot.trace) > 0,
         );
         if crate::diag::on().tier_trace && own_chunks > 0 {
@@ -2525,8 +2520,6 @@ impl PreparedLoad<'_> {
             own_used: 0,
             ring_shared: std::collections::HashSet::new(),
             own_top,
-            own_arms: u32::try_from(arms).unwrap_or(1).max(1),
-            own_arm: 0,
             landed: BTreeMap::new(),
             forgotten: std::collections::BTreeSet::new(),
             host_rows: crate::diag::on().host_rows,
@@ -4149,9 +4142,6 @@ impl engine::frame::Shell for Shell {
         #[cfg(target_vendor = "apple")]
         if !folds.is_empty() {
             frame.next_pass()?;
-        }
-        if self.own_used > 0 {
-            self.own_arm = (self.own_arm + 1) % self.own_arms;
         }
         let post_sends = self.encode_host_comm_post(&mut frame, &prepared)?;
         #[cfg(target_vendor = "apple")]

@@ -152,6 +152,7 @@ async fn run_child_worker_process() {
                 addr: format!("127.0.0.1:{}", std::process::id()),
                 prior: None,
                 ep_group,
+                routes: Vec::new(),
             };
             async move { c.register_worker(ctx, info).await }
         })
@@ -231,7 +232,7 @@ async fn post_generate(addr: SocketAddr, want_model: Option<&str>) -> (u16, Stri
         None => String::new(),
     };
     let req = format!(
-        "POST /v1/generate HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nx-pie-identity: default/gate\r\n{model_hdr}Connection: close\r\nContent-Length: {}\r\n\r\n{payload}",
+        "POST /_pie/run HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nx-pie-identity: default/gate\r\n{model_hdr}Connection: close\r\nContent-Length: {}\r\n\r\n{payload}",
         payload.len()
     );
     let mut stream = TcpStream::connect(addr)

@@ -1,0 +1,221 @@
+# Ternary-Bonsai: `def model(size, layers, yarn)` is the program its
+# arguments name (`-a size=27b_2p5`), `qwen36_bonsai(c)` the model of
+# dimensions `c`. Qwen 3.6 27B's hybrid trunk (gated
+# attention every `attn_every` layers, gated-delta recurrences between,
+# each followed by a SwiGLU MLP) with its weights rotated by a block
+# Hadamard transform, each rotation's sign diagonal one of three width-keyed
+# banks (`bonsai.hidden`, `bonsai.ssm`, `bonsai.ffn_down`) the checkpoint
+# states. It drafts by itself (the part `self`) where it ends in an
+# attention. How a release is read onto it (Prism's GGUF, the signs decoded
+# from its `prism.hadamard.*` metadata, or the MLX pack of its loaded
+# weights) is `importers/qwen36_bonsai.star`.
+# Its weights state no dtype: the deployment's precisions hold them, the
+# table and the recurrences' beta and alpha at the compute dtype, as
+# `precisions(target)` lays them out. `yarn` (a factor) stretches its
+# native 262144-token context.
+
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/peft.poem", "residual_lora")
+load("./qwen35.poem", "TOKENIZER")
+load("./lib/rope.poem", _yarn = "yarn")
+load("./lib/ssm.poem", "gdn_gates")
+
+NATIVE = 262144
+
+def gated_attn(c, kv, bonsai, scaling):
+    """Gated GQA with plus-one per-head q/k norms and Bonsai input rotations."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, turn = hidden_turn, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, turn = hidden_turn, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, turn = hidden_turn, group = "proj"),
+        o_proj = linear(c.q_heads * hd, c.hidden, turn = ssm_turn, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs):
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(
+            q,
+            inputs.positions(),
+            hd,
+            c.theta,
+            rotary.partial(c.rotary_dim),
+            k = k,
+            scaling = rope_scaling(scaling),
+        )
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def gdn(c, conv_state, delta_state, bonsai):
+    """Gated-delta recurrence with rotated qkv/z/out projections and unrotated beta/alpha."""
+    k_w = c.k_heads * c.k_dim
+    v_w = c.v_heads * c.v_dim
+    qkv = 2 * k_w + v_w
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    s = struct(
+        in_qkv = linear(c.hidden, qkv, turn = hidden_turn, group = "proj"),
+        in_z = linear(c.hidden, v_w, turn = hidden_turn, group = "proj"),
+        in_b = linear(c.hidden, c.v_heads, group = "ba"),
+        in_a = linear(c.hidden, c.v_heads, group = "ba"),
+        conv = causal_conv(qkv, c.conv_kernel),
+        dt_bias = weight([c.v_heads]),
+        a_log = weight([c.v_heads], dtype.f32),
+        norm = weight([c.v_dim], dtype.f32),
+        out_proj = linear(v_w, c.hidden, turn = ssm_turn, group = "proj"),
+        conv_state = conv_state,
+        delta_state = delta_state,
+    )
+
+    def forward(s, x, inputs):
+        conv_state = inputs.state(s.conv_state)
+        delta_state = inputs.state(s.delta_state)
+        qkv = s.in_qkv(x)
+        z = s.in_z(x)
+        ba = ops.gather.concat_cols([s.in_b(x), s.in_a(x)])
+        qkv = s.conv(qkv, conv_state)
+        gates = gdn_gates(ba, s.dt_bias, s.a_log)
+        core = ops.ssm.gated_delta(qkv, z, gates, delta_state, c.k_heads, c.v_heads, c.k_dim, c.v_dim)
+        o = rmsnorm_gated(core, z, s.norm, c.v_dim, c.norm_eps, "silu")
+        return s.out_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, bonsai, scaling):
+    """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + rotated SwiGLU."""
+    is_attn = l % c.attn_every == c.attn_every - 1
+    qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
+    s = struct(
+        attn = gated_attn(c, state([tokens, 2, c.kv_heads, c.head_dim]), bonsai, scaling) if is_attn else None,
+        gdn = None if is_attn else gdn(
+            c,
+            state([c.conv_kernel, qkv], dtype.bf16),
+            state([c.v_heads, c.k_dim, c.v_dim], dtype.bf16),
+            bonsai,
+        ),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = swiglu(
+            c.hidden,
+            c.inter,
+            turn_in = (bonsai.hidden, c.bonsai_block),
+            turn_out = (bonsai.ffn_down, c.bonsai_block),
+            group = "proj",
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs):
+        x = s.mixer_norm(y)
+        o = s.attn(x, inputs) if s.attn != None else s.gdn(x, inputs)
+        o = s.lora(x, o)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def qwen36_bonsai(c, layers = None, yarn = None):
+    """The Ternary-Bonsai model of dimensions `c`, `layers` deep (`c.layers`
+    if none: a miniature reads its checkpoint's first layers), its context
+    stretched `yarn` times where a factor is given."""
+    layers = layers or c.layers
+    scaling = _yarn(struct(yarn = yarn), NATIVE)
+
+    # Three width-keyed sign banks at the compute dtype (`[1, W]`).
+    bonsai = struct(
+        hidden = weight([1, c.hidden]),
+        ssm = weight([1, c.v_heads * c.v_dim]),
+        ffn_down = weight([1, c.inter]),
+    )
+    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
+
+    # Its token embedding is gathered whole, so it is served decoded; the
+    # recurrences' beta and alpha stay unrotated.
+    s = struct(
+        embed = embed(c.vocab, c.hidden, turn = hidden_turn, group = "table"),
+        head = linear(c.hidden, c.vocab, turn = hidden_turn, group = "head"),
+        layers = [decoder_layer(l, c, bonsai, scaling) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        draft_kv = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None,
+        bonsai = bonsai,
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        if s.draft_kv != None:
+            proposal = logits.on(fact.drafts)
+            output("mtp.logits", proposal)
+            output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+        output("logits", logits)
+
+    # Imported to `target`: the table and the recurrences' beta and alpha at
+    # the compute dtype, the head at it under FP8, the rest at `target`.
+    def precisions(target):
+        fp8 = target in [dtype.e4m3tile128, dtype.e4m3tile128a8]
+        held = {"table": compute(target), "ba": compute(target)}
+        if fp8:
+            held["head"] = compute(target)
+        return held
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"self": "draft_kv"} if ends_in_attn else {},
+        precisions = precisions,
+        meta = {"draft": {"depth": 1}} if ends_in_attn else {},
+    )
+
+# The sizes, by name.
+SIZES = {
+    # Ternary-Bonsai 27B 2.5 (Prism's PTQ1_0 GGUF, or its MLX pack): Qwen 3.6
+    # 27B's hybrid trunk, its weights Hadamard-rotated. Its miniature is its
+    # first four layers (`layers=4`), the last an attention.
+    "27b_2p5": struct(
+        layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        inter = 17408,
+        norm_eps = 1e-6,
+        bonsai_block = 1024,
+    ),
+}
+
+def model(size = "27b_2p5", layers = None, yarn = None):
+    """Ternary-Bonsai of the size `size` names (`SIZES`), `layers` deep where
+    it is given (a miniature reading its checkpoint's first layers); its
+    context stretched `yarn` times where a factor is given."""
+    if size not in SIZES:
+        fail("Ternary-Bonsai is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return qwen36_bonsai(SIZES[size], layers = layers, yarn = yarn)

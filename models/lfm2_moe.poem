@@ -1,0 +1,198 @@
+# The LiquidAI LFM2 MoE family: `def model(size, layers, experts, kv_dtype)`
+# is the program its arguments name (`-a size=24b_a2b`), `lfm2_moe(c)` the
+# model of dimensions `c`. A hybrid
+# of gated short convolutions (in_proj -> B, C, x; `C * conv(B * x)`, a
+# depthwise causal conv with no activation) and full GQA attention (its q
+# and k RMS-normed per head, rotated in full), each layer pre-normed; leading
+# dense SwiGLU layers, then sigmoid-routed SwiGLU MoE (the pick biased, the
+# picked scores renormalized), no shared expert; the head tied to the table.
+# Its weights state no dtype but the conv taps (bf16, as stored): the
+# deployment's precisions hold them, or its `weights` knob. The routed
+# experts are the group `experts`, the router `router`, the convolutions'
+# projections and the dense MLPs `proj`, the table `table`. Its kv rows are
+# kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
+# release is read onto it by importers/lfm2_moe.star.
+
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+
+# LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
+# and its added tokens after them, the last at 125016.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 125017,
+    prefer_whole_token = True,
+    specials = {
+        "<|pad|>": 124893,
+        "<|startoftext|>": 124894,
+        "<|endoftext|>": 124895,
+        "<|im_start|>": 124899,
+        "<|im_end|>": 124900,
+        "<think>": 124901,
+        "</think>": 124902,
+    },
+)
+
+# LFM2's: byte-level BPE over 64400 ids, its specials first, a text begun
+# with `<|startoftext|>` (LFM2.5's file adds nothing). Two of its added
+# tokens are words, which a request's text spells as any other.
+LFM2_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 64400,
+    specials = {
+        "<|pad|>": 0,
+        "<|startoftext|>": 1,
+        "<|endoftext|>": 2,
+        "<|im_start|>": 6,
+        "<|im_end|>": 7,
+    },
+    roles = {"bos": "<|startoftext|>"},
+    text = ["Mathias", "python"],
+)
+
+# The gated short convolution: one projection to B, C and x, the conv over
+# `B * x` (its window of `conv_width` rows the request's state), gated by C.
+# Every engine's `ssm.short_conv` lands `conv(u) + u`, and LFM2's conv adds no
+# input back: the conv reads `u = B * x / 1024` through taps read 1024 times
+# the checkpoint's (both exact in bf16), so it lands `conv(B * x) + u`, and
+# `u` is taken back off in f32.
+
+def short_conv(c):
+    h = c.hidden
+    s = struct(
+        in_proj = linear(h, 3 * h, group = "proj"),
+        # A few taps a channel: read as stored, whatever the projections are.
+        w = weight([h, c.conv_width], dtype.bf16),
+        out_proj = linear(h, h, group = "proj"),
+        state = state([c.conv_width, h], dtype.bf16),
+    )
+
+    def forward(s, x, inputs, _positions = None):
+        b, g, v = ops.gather.split_cols(s.in_proj(x), [h, h, h])
+        u = (b.cast(dtype.f32) * v.cast(dtype.f32)).cast(x.dtype).cast(dtype.f32) * (1.0 / 1024.0)
+        u = u.cast(x.dtype)
+        landed = ops.ssm.short_conv(u, s.w, inputs.state(s.state), c.conv_width)
+        conv = (landed.cast(dtype.f32) + u.cast(dtype.f32) * -1.0).cast(x.dtype)
+        return s.out_proj((g.cast(dtype.f32) * conv.cast(dtype.f32)).cast(x.dtype))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k):
+    is_attn = l in c.attn_layers
+    s = struct(
+        op_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = (
+            attention(
+                c.hidden, c.q_heads, c.kv_heads, c.head_dim, None,
+                state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
+                c.theta,
+                eps = c.eps,
+                qk_norm = "head",
+                adapted = True,
+            )
+            if is_attn
+            else None
+        ),
+        conv = None if is_attn else short_conv(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "proj")
+            if l < c.dense_layers
+            else moe(
+                c.hidden, c.moe_inter, n_experts, top_k, None,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.op_norm(y)
+        o = s.attn(x, inputs, positions) if s.attn != None else s.conv(x, inputs)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def lfm2_moe(c, layers = None, experts = None):
+    """The LFM2 MoE model of dimensions `c`, `layers` deep and `experts` wide
+    (`c.layers` and `c.experts` if none: a miniature reads its checkpoint's
+    first layers)."""
+    layers = layers or c.layers
+    experts = experts or c.experts
+    top_k = min(c.top_k, experts)
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [decoder_layer(l, c, experts, top_k) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed))
+
+    return program(s, forward, dims = c)
+
+# The sizes of the releases, each its dimensions.
+SIZES = {
+    # LiquidAI/LFM2-8B-A1B.
+    "8b_a1b": struct(
+        layers = 24,
+        vocab = 65536,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 64,
+        attn_layers = [2, 6, 10, 14, 18, 21],
+        conv_width = 3,
+        dense_layers = 2,
+        dense_inter = 7168,
+        experts = 32,
+        top_k = 4,
+        moe_inter = 1792,
+        scaling = 1.0,
+        theta = 1000000.0,
+        eps = 1e-5,
+        tokenizer = LFM2_TOKENIZER,
+    ),
+    # LiquidAI/LFM2.5-24B-A2B.
+    "24b_a2b": struct(
+        layers = 40,
+        vocab = 128000,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 64,
+        # Every fourth layer from layer 2 attends.
+        attn_layers = [l for l in range(40) if l % 4 == 2],
+        conv_width = 3,
+        dense_layers = 2,
+        dense_inter = 11776,
+        experts = 64,
+        top_k = 4,
+        moe_inter = 1536,
+        scaling = 1.0,
+        theta = 10000000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "8b_a1b", layers = None, experts = None, kv_dtype = None):
+    """LFM2 MoE of the size `size` names (`SIZES`), `layers` deep and
+    `experts` wide where they are given (a miniature reading its
+    checkpoint's first layers and experts: `size = "24b_a2b", layers = 5` is
+    two dense layers and three routed); its kv rows at the dtype `kv_dtype`
+    names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("LFM2 MoE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        fields = {k: getattr(c, k) for k in dir(c)}
+        fields["kv"] = getattr(dtype, kv_dtype)
+        c = struct(**fields)
+    return lfm2_moe(c, layers = layers, experts = experts)

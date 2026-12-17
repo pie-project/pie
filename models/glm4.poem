@@ -1,0 +1,259 @@
+# GLM-4.5, 4.6 and 4.7 (zai-org/GLM-4.5, -4.5-Air, -4.6, -4.7) as a program:
+# `glm4(c)` is the model of dimensions `c`, each size's in `SIZES`. Grouped-query attention with biased q, k and v, half its head
+# rotated, its q and k RMS-normed per head where `c.qk_norm`; dense first
+# layers, then routed experts picked by a biased sigmoid beside a shared
+# expert. Its weights state no dtype: the deployment's precisions hold them,
+# each declared in a group: `proj` (the attentions' projections), `experts`
+# (the routed banks), `mlp` (the dense MLPs and the shared expert), `router`,
+# `table` and `head`. A deployment quantizes the activations of a group by
+# its `act` knob, and imports its weights to the dtype its `weights` knob
+# states, each group as `precisions(target)` lays it out.
+#
+# `def model(size, ...)` is the program its arguments name (`-a size=v45_air`);
+# a release is read onto it by importers/glm4.star.
+
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+
+# GLM-4.5's byte-level BPE split: GPT-4's but for its case-sensitive
+# contractions and letters.
+GLM4_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The GLM tokenizers' added tokens, in their order: GLM-4.5's from 151329,
+# GLM-5's from 154820, each after its merges' vocabulary.
+GLM_ADDED = [
+    "<|endoftext|>",
+    "[MASK]",
+    "[gMASK]",
+    "[sMASK]",
+    "<sop>",
+    "<eop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|begin_of_image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+    "<|begin_of_transcription|>",
+    "<|end_of_transcription|>",
+    "<|code_prefix|>",
+    "<|code_middle|>",
+    "<|code_suffix|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "/nothink",
+    "<|begin_of_box|>",
+    "<|end_of_box|>",
+    "<|image|>",
+    "<|video|>",
+]
+
+def glm_tokenizer(at):
+    """A GLM tokenizer, its added tokens `GLM_ADDED` from the id `at`."""
+    return tokenizer.byte_bpe(
+        vocab = at + len(GLM_ADDED),
+        split = GLM4_SPLIT_REGEX,
+        prefer_whole_token = True,
+        specials = {name: at + i for i, name in enumerate(GLM_ADDED)},
+    )
+
+# The GLM-4.5 / 4.6 / 4.7 tokenizer (one file in all four releases).
+TOKENIZER = glm_tokenizer(151329)
+
+def decoder_layer(l, c, experts):
+    """Pre-norm GQA (its output LoRA-adapted), then a dense SwiGLU MLP on the
+    first `c.dense_layers` layers, the shared expert beside the routed ones
+    on the rest."""
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            None,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
+            c.theta,
+            eps = c.norm_eps,
+            rotary_dim = c.rotary_dim,
+            qk_norm = "head" if c.qk_norm else None,
+            biased = True,
+            adapted = True,
+            group = "proj",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "mlp")
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.inter,
+                experts,
+                min(c.top_k, experts),
+                None,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                shared = swiglu(c.hidden, c.shared_inter, group = "mlp"),
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        return residual_add(s.mlp(x), y)
+
+    return module(s, forward)
+
+def glm4(c, layers = None, experts = None):
+    """The GLM-4.5 model of dimensions `c`, `layers` deep and `experts`
+    routed experts wide (`c`'s if none: a miniature reads its checkpoint's
+    first layers and experts)."""
+    layers = layers or c.layers
+    experts = experts or c.experts
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, experts) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`: the router at the compute dtype; under a release's
+    # own encoding (FP8, NVFP4) the table and the head too.
+    def precisions(target):
+        released = [dtype.e4m3tile128, dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
+        table = compute(target) if target in released else target
+        return {"table": table, "head": table, "router": compute(target)}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+        # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
+        # routed experts, NVFP4 ones, as its config states.
+        acts = {
+            "proj": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
+            "mlp": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
+            "experts": [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4a4],
+        },
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # GLM-4.5 (zai-org/GLM-4.5): 92 layers, three dense, then 160 routed experts.
+    "v45": struct(
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 160,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+    ),
+    # GLM-4.5-Air (zai-org/GLM-4.5-Air): 46 layers, one dense, then 128 routed
+    # experts; no q/k norms.
+    "v45_air": struct(
+        layers = 46,
+        vocab = 151552,
+        hidden = 4096,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = False,
+        experts = 128,
+        top_k = 8,
+        inter = 1408,
+        shared_inter = 1408,
+        dense_layers = 1,
+        dense_inter = 10944,
+        scaling = 1.0,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+    ),
+    # GLM-4.6 (zai-org/GLM-4.6): GLM-4.7's configuration, spoken through 4.5's
+    # template.
+    "v46": struct(
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 160,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+    ),
+    # GLM-4.7 (zai-org/GLM-4.7): 92 layers, three dense, then 160 routed experts.
+    "v47": struct(
+        layers = 92,
+        vocab = 151552,
+        hidden = 5120,
+        q_heads = 96,
+        kv_heads = 8,
+        head_dim = 128,
+        rotary_dim = 64,
+        qk_norm = True,
+        experts = 160,
+        top_k = 8,
+        inter = 1536,
+        shared_inter = 1536,
+        dense_layers = 3,
+        dense_inter = 12288,
+        scaling = 2.5,
+        theta = 1000000.0,
+        norm_eps = 1e-5,
+    ),
+}
+
+def model(size = "v45", layers = None, experts = None):
+    """GLM-4.5 of the size `size` names (`SIZES`), `layers` deep and `experts`
+    routed experts wide where they are given (a miniature reading its
+    checkpoint's first layers and experts)."""
+    if size not in SIZES:
+        fail("GLM-4.5 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return glm4(SIZES[size], layers = layers, experts = experts)

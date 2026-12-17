@@ -9,8 +9,11 @@ use crate::types::{BackendKind, BufferId, DType, Encoding, QuantScheme};
 pub const CUDA_CAST_FP32_TO_BF16: &str = "cast::cast_fp32_to";
 pub const CUDA_SCALE_ROWS_BF16: &str = "cast::scale_rows";
 
+/// CUDA lands a canonical artifact in its kernels' tiled order: the repack
+/// runs on the host at load, its result kept in the blob cache.
 pub const CUDA_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_REBLOCK
+    | TILE_MAP_REPACK
     | TILE_MAP_SCALE
     | TILE_MAP_DECODE
     | TILE_MAP_BIAS
@@ -215,11 +218,11 @@ fn tile_map_facts(
             .iter()
             .chain(outputs)
             .chain(dest.as_ref().map(|dest| &dest.buffer))
-            .all(|buffer| in_arena(plan, *buffer)),
+            .all(|buffer| in_arena(plan, index, *buffer)),
     })
 }
 
-fn in_arena(plan: &LoadPlan, id: BufferId) -> bool {
+fn in_arena(plan: &LoadPlan, index: &PlanIndex, id: BufferId) -> bool {
     let mut id = id;
     for _ in 0..MAX_VIEW_HOPS {
         let Ok(decl) = plan.buffer(id) else {
@@ -228,11 +231,7 @@ fn in_arena(plan: &LoadPlan, id: BufferId) -> bool {
         if decl.arena_offset().is_some() {
             return true;
         }
-        let base = plan.instrs.iter().find_map(|instr| match instr {
-            StorageInstr::CreateView { input, output, .. } if *output == id => Some(*input),
-            _ => None,
-        });
-        match base {
+        match index.view_base(id) {
             Some(base) => id = base,
             None => return false,
         }

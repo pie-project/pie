@@ -9,10 +9,10 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use backend_cerebras::reading::{Denoise, Reading};
+use backend_cerebras::reading::Reading;
 use backend_cpu::Forward;
 use common::guest::Ran;
-use common::{MINI, grid, rows, trace};
+use common::{grid, rows, trace};
 use engine::Engine;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem_ir::{Request, Trace};
@@ -255,6 +255,7 @@ fn run_loop(
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .expect("flux2-mini loads on the cerebras engine");
     common::guest::loop_on(&mut engine, &loaded.caps, steps, &common::context())
@@ -267,7 +268,7 @@ fn host_loop(steps: u32) -> Vec<Vec<f32>> {
         common::plane(&trace, n, c)
     })
     .expect("flux2-mini loads");
-    let d = Denoise::of(MINI, steps, Some(grid()[1] * grid()[2] / 4)).expect("a flow schedule");
+    let d = common::denoise(&trace, steps);
     let mut inputs = common::inputs();
     let mut out = Vec::new();
     let (_, vs) = d

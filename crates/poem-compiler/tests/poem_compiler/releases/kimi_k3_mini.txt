@@ -1,0 +1,52 @@
+# FROZEN from a trace, not read from a release: `kimik3-mini`
+# was never released. The weights a trace of it reads, spelled as its
+# family's release spells them.
+# A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
+BF16 163840x7168 language_model.lm_head.weight
+BF16 163840x7168 language_model.model.embed_tokens.weight
+BF16 7168x33792 language_model.model.layers.0.mlp.down_proj.weight
+BF16 33792x7168 language_model.model.layers.0.mlp.gate_proj.weight
+BF16 33792x7168 language_model.model.layers.0.mlp.up_proj.weight
+F32 96 language_model.model.layers.{0-2,4-6}.self_attn.A_log
+BF16 96x7168 language_model.model.layers.{0-2,4-6}.self_attn.b_proj.weight
+F32 12288 language_model.model.layers.{0-2,4-6}.self_attn.dt_bias
+BF16 128x7168 language_model.model.layers.{0-2,4-6}.self_attn.f_a_proj.weight
+BF16 12288x128 language_model.model.layers.{0-2,4-6}.self_attn.f_b_proj.weight
+BF16 12288x1x4 language_model.model.layers.{0-2,4-6}.self_attn.k_conv1d.weight
+BF16 12288x7168 language_model.model.layers.{0-2,4-6}.self_attn.k_proj.weight
+F32 128 language_model.model.layers.{0-2,4-6}.self_attn.o_norm.weight
+BF16 12288x1x4 language_model.model.layers.{0-2,4-6}.self_attn.q_conv1d.weight
+BF16 12288x7168 language_model.model.layers.{0-2,4-6}.self_attn.q_proj.weight
+BF16 12288x1x4 language_model.model.layers.{0-2,4-6}.self_attn.v_conv1d.weight
+BF16 12288x7168 language_model.model.layers.{0-2,4-6}.self_attn.v_proj.weight
+BF16 7168 language_model.model.layers.{0-7}.input_layernorm.weight
+BF16 7168 language_model.model.layers.{0-7}.mlp_res_norm.weight
+BF16 1x7168 language_model.model.layers.{0-7}.mlp_res_proj.weight
+BF16 7168 language_model.model.layers.{0-7}.post_attention_layernorm.weight
+BF16 12288x7168 language_model.model.layers.{0-7}.self_attn.g_proj.weight
+BF16 7168x12288 language_model.model.layers.{0-7}.self_attn.o_proj.weight
+U8 3072x1792 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w1.weight_packed
+U8 3072x112 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w1.weight_scale
+U8 3584x1536 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w2.weight_packed
+U8 3584x96 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w2.weight_scale
+U8 3072x1792 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w3.weight_packed
+U8 3072x112 language_model.model.layers.{1-7}.block_sparse_moe.experts.{0-31}.w3.weight_scale
+F32 32 language_model.model.layers.{1-7}.block_sparse_moe.gate.e_score_correction_bias
+BF16 32x7168 language_model.model.layers.{1-7}.block_sparse_moe.gate.weight
+BF16 3584x7168 language_model.model.layers.{1-7}.block_sparse_moe.routed_expert_down_proj.weight
+BF16 3584 language_model.model.layers.{1-7}.block_sparse_moe.routed_expert_norm.weight
+BF16 7168x3584 language_model.model.layers.{1-7}.block_sparse_moe.routed_expert_up_proj.weight
+BF16 7168x6144 language_model.model.layers.{1-7}.block_sparse_moe.shared_experts.down_proj.weight
+BF16 6144x7168 language_model.model.layers.{1-7}.block_sparse_moe.shared_experts.gate_proj.weight
+BF16 6144x7168 language_model.model.layers.{1-7}.block_sparse_moe.shared_experts.up_proj.weight
+BF16 7168 language_model.model.layers.{1-7}.self_attention_res_norm.weight
+BF16 1x7168 language_model.model.layers.{1-7}.self_attention_res_proj.weight
+BF16 512 language_model.model.layers.{3,7}.self_attn.kv_a_layernorm.weight
+BF16 576x7168 language_model.model.layers.{3,7}.self_attn.kv_a_proj_with_mqa.weight
+BF16 24576x512 language_model.model.layers.{3,7}.self_attn.kv_b_proj.weight
+BF16 1536 language_model.model.layers.{3,7}.self_attn.q_a_layernorm.weight
+BF16 1536x7168 language_model.model.layers.{3,7}.self_attn.q_a_proj.weight
+BF16 18432x1536 language_model.model.layers.{3,7}.self_attn.q_b_proj.weight
+BF16 7168 language_model.model.norm.weight
+BF16 7168 language_model.model.output_attn_res_norm.weight
+BF16 1x7168 language_model.model.output_attn_res_proj.weight

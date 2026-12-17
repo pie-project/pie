@@ -3,7 +3,7 @@
 //! The host grammar matcher advances after every accepted token and supplies
 //! the next allowed-token mask to an ETA `mask_apply` + argmax epilogue.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::bit_allowed;

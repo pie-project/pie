@@ -8,11 +8,13 @@ use half::bf16;
 
 use std::collections::HashSet;
 
+#[cfg(feature = "import")]
 use super::iq_grid;
 use super::{Progress, Residency};
 use crate::codec::cast::{Elements, cast_elements, decode_values, encode_values};
 use crate::codec::e8m0::exp2_e8m0;
 use crate::codec::fp8::f32_to_fp8_e4m3;
+#[cfg(feature = "import")]
 use crate::codec::mlx::mlx_affine_group_params_bits;
 use crate::codec::mxfp4::encode_mxfp4_group;
 use crate::codec::rows::{EncodeOperand, encode_rows, fp8_block_grid};
@@ -695,11 +697,13 @@ fn mxfp4_scale(e: u8) -> f32 {
     }
 }
 
+#[cfg(feature = "import")]
 fn iq_sign_byte(index: u8) -> u8 {
     let index = index & 0x7f;
     index | (((index.count_ones() & 1) as u8) << 7)
 }
 
+#[cfg(feature = "import")]
 fn iq_signed(value: f32, signs: u8, bit: usize) -> f32 {
     if (signs >> bit) & 1 == 1 {
         -value
@@ -708,6 +712,7 @@ fn iq_signed(value: f32, signs: u8, bit: usize) -> f32 {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_xxs_block_into(block: &[u8; 66], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     for group in 0..8 {
@@ -727,6 +732,7 @@ fn decode_gguf_iq2_xxs_block_into(block: &[u8; 66], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_xs_block_into(block: &[u8; 74], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let scales = &block[66..74];
@@ -744,6 +750,7 @@ fn decode_gguf_iq2_xs_block_into(block: &[u8; 74], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_s_block_into(block: &[u8; 82], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..34];
@@ -763,6 +770,7 @@ fn decode_gguf_iq2_s_block_into(block: &[u8; 82], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq3_xxs_block_into(block: &[u8; 98], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..66];
@@ -782,6 +790,7 @@ fn decode_gguf_iq3_xxs_block_into(block: &[u8; 98], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq3_s_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..66];
@@ -880,30 +889,35 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2Xxs => {
             decode_gguf_iq2_xxs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2Xs => {
             decode_gguf_iq2_xs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2S => {
             decode_gguf_iq2_s_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq3Xxs => {
             decode_gguf_iq3_xxs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq3S => {
             decode_gguf_iq3_s_block_into(
                 block.try_into().expect(bad),
@@ -912,6 +926,14 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
         }
         QuantScheme::Ptq1_0 => {
             values.copy_from_slice(&crate::codec::ptq1_0::decode_block(block));
+        }
+        #[cfg(not(feature = "import"))]
+        scheme @ (QuantScheme::GgufIq2Xxs
+        | QuantScheme::GgufIq2Xs
+        | QuantScheme::GgufIq2S
+        | QuantScheme::GgufIq3Xxs
+        | QuantScheme::GgufIq3S) => {
+            unreachable!("{scheme:?} is a GGUF code `ztensor import` reads; no `.zt` stores it")
         }
         other => unreachable!("{other:?} reports no GGUF block layout"),
     }
@@ -1327,6 +1349,15 @@ impl Walk<'_, '_> {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?
                 }
+                #[cfg(not(feature = "import"))]
+                TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
+                    return Err(Error::Unsupported(
+                        "quantizing to affine 4-bit codes is `ztensor import`'s; a `.zt` \
+                         stores the codes"
+                            .into(),
+                    ));
+                }
+                #[cfg(feature = "import")]
                 TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
                     let written =
                         self.encode_mlx_affine_u4(&input, source, inputs, outputs, &transform)?;
@@ -1814,11 +1845,13 @@ impl Walk<'_, '_> {
                         n if n == total * 4 => 4,
                         n if n == total * 8 => 8,
                         n if n == total * 6 => 6,
+                        n if n == total * 5 => 5,
+                        n if n == total * 3 => 3,
                         n if n == total * 2 => 2,
                         _ => {
                             return Err(invalid(format!(
                                 "{} bytes of MLX affine codes fill {total} elements at \
-                                 neither two, four, six nor eight bits",
+                                 neither two, three, four, five, six nor eight bits",
                                 bytes.len()
                             )));
                         }
@@ -1917,6 +1950,7 @@ impl Walk<'_, '_> {
         })
     }
 
+    #[cfg(feature = "import")]
     fn encode_mlx_affine_u4(
         &self,
         bytes: &[u8],

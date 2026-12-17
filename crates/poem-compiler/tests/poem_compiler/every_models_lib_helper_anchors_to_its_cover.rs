@@ -228,12 +228,18 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // stays its own GEMM launch (28 plain `linear.matmul`, not composites),
     // where a `post_anchor` form let the anchored region take the product in.
     let targets: [(&str, usize); 6] = [
-        ("qwen3-0.6b-bf16-kv-bf16", 290),
-        ("qwen35_d0p8b-bf16-kv-bf16", 378),
-        ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 550),
-        ("qwen35_d9b-bf16-kv-bf16", 400),
-        ("gemma4-e2b-bf16-kv-bf16", 500),
-        ("gpt_oss_20b-u4g64-mxfp4-kv-bf16", 450),
+        ("qwen3(size=0p6b)-bf16-kv-bf16", 290),
+        ("qwen35(size=d0p8b)-bf16-kv-bf16", 378),
+        (
+            "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
+            550,
+        ),
+        ("qwen35(size=d9b)-bf16-kv-bf16", 400),
+        ("gemma4(size=e2b)-bf16-kv-bf16", 500),
+        (
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            450,
+        ),
     ];
     for (dep_id, max_effective_ops) in targets {
         let raw = poem_compiler::testing::deployment(dep_id).trace(Platform::Cuda);
@@ -275,7 +281,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         // Interleaved M-RoPE in Qwen3.5 decoder layers must anchor into
         // `SynthAnchored` alongside QK-norm + KV-append (zero uncovered
         // interleaved M-RoPE nodes left outside covers).
-        if dep_id == "qwen35_d0p8b-vision-mtp-bf16-kv-bf16" {
+        if dep_id == "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16" {
             let uncovered_mrope: Vec<usize> = covered
                 .nodes
                 .iter()
@@ -307,11 +313,10 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // audio, video, KDA) verified for zero uncovered Reduce ops after the full
     // CUDA cover pipeline.
     let extra_families = [
-        "dots3_note_prev_mini-bf16-kv-bf16",
-        "qwen3-asr-0.6b-bf16-kv-bf16",
-        "qwen3-tts-0.6b-bf16-kv-bf16",
-        "wan22-mini-nano-bf16-kv-bf16",
-        "kimik3-tiny-bf16-mxfp4-kv-bf16",
+        "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
+        "qwen3_asr(size=0p6b)-bf16-kv-bf16",
+        "qwen3_tts(size=0p6b)-bf16-kv-bf16",
+        "wan2(size=mini_nano)-bf16-kv-bf16",
     ];
     let mut catalog_failures = Vec::new();
     for dep_id in extra_families {

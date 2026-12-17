@@ -9,7 +9,7 @@ pub(super) struct StartupBanner {
 impl StartupBanner {
     pub(super) fn from_config(cfg: &config::Config) -> Self {
         let m = &cfg.model;
-        let model = format!("{} ({})", m.name, m.source);
+        let model = format!("{} ({})", m.name, m.weights);
         let backend = cfg.engine.kind.as_str().to_string();
         let device = {
             let device = cfg.engine.device.join(", ");

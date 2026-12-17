@@ -3,20 +3,19 @@
 //! on.
 //!
 //! ```text
-//! let img = Image::from_bytes(&bytes)?;   // host decodes + preprocesses
-//! toks.extend(img.tokens());              // the span IS its token run
+//! let (span, img) = vision.picture(&bytes)?; // laid out, cut, spelled
+//! pieces.span(span);                         // the run, where it lands
 //! fwd.embed(&toks)?;
-//! fwd.media(0, &[Span::Image(&img)])?;    // the payload, order-matched
+//! fwd.media(0, &[At { token_offset, span: Span::Image(&img) }])?;
 //! ```
 //!
-//! **ONE LEDGER.** The image enters the sequence as the token run its handle
-//! answers — the bound model's own delimiter + placeholder ids — and as
-//! nothing else. No anchor list, no offset, no length, no second bookkeeping
-//! structure. The handle crosses a second time beside the tokens carrying only
-//! the payload, and the HOST scans the submitted tokens for the reserved pad
-//! and matches the runs to the spans in order. Nothing in this file names a
-//! model, a patch, a grid or a special token: pixels are made here and are
-//! never seen again, and every model-specific act happens above the WIT.
+//! **ONE LEDGER.** The image enters the sequence as the run its family's
+//! vision spells — the model's own delimiter + placeholder ids — and its
+//! handle crosses a second time beside the tokens, at the offset the run
+//! landed on. The host decodes, resizes and cuts; the chat driver's vision
+//! says what size, and which tokens. Nothing in this file names a model, a
+//! patch, a grid or a special token: pixels are made here and are never seen
+//! again.
 //!
 //! **THE IMAGE IS SYNTHESIZED, AND THAT IS THE GATE'S OWN ARGUMENT** (see
 //! `png`). Determinism is what a caption gate rests on, and a solid square is
@@ -34,11 +33,11 @@
 
 mod png;
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
+use compat::{ChatRequest, Message, Role};
 use inferlet::eta::prelude::*;
 use inferlet::media;
 use inferlet::tokenizer::TextDecoder;
-use inferlet_wire::{ChatRequest, Message, Role};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -93,8 +92,8 @@ struct Output {
     /// The colour the square was filled with, echoed so a report is readable
     /// on its own.
     color: String,
-    /// How many token rows the span occupied — the length of the placeholder
-    /// run the host scanned for.
+    /// How many token rows the span occupied — the length of its placeholder
+    /// run.
     soft_tokens: u32,
     /// The merged grid those rows sit in, `[t, h, w]`.
     grid: [u32; 3],
@@ -151,7 +150,8 @@ async fn main(input: Input) -> Result<Output> {
     }
     let max_tokens = input.max_tokens.max(1);
 
-    // ── THE PICTURES. Bytes in, and the host decides everything about them.
+    // ── THE PICTURES. Bytes in; the format's vision lays them out and the
+    //    host cuts them.
     let pictures: Vec<Vec<u8>> = match &input.image_b64 {
         Some(b64) => b64
             .split(';')
@@ -161,29 +161,33 @@ async fn main(input: Input) -> Result<Output> {
         None if input.color == "textured" => vec![png::textured(input.side)],
         None => vec![png::solid(input.side, rgb)],
     };
-    let images: Vec<media::Image> = pictures
+    let vision = template
+        .vision()
+        .ok_or_else(|| format!("`{}` reads no pictures", template.name()))?;
+    let (spans, images): (Vec<_>, Vec<media::Image>) = pictures
         .iter()
-        .map(|bytes| media::Image::from_bytes(bytes))
-        .collect::<Result<_>>()?;
+        .map(|bytes| vision.picture(bytes))
+        .collect::<std::result::Result<Vec<_>, String>>()?
+        .into_iter()
+        .unzip();
     let img = images.first().ok_or("no picture")?;
 
     // ── THE LEDGER (media-door §0/§1). The user's turn holds the pictures,
     //    then the question; the format's template writes the turns, and each
-    //    picture stands as its own spelling. `tokens()` answered the bound
-    //    checkpoint's delimiter and pad ids, so nothing here counts a run or
-    //    names a special.
+    //    picture stands as its family's spelling, its run's offset kept.
     let mut user = Message::new(Role::User);
     for bytes in &pictures {
         user.push_image(bytes.clone());
     }
     user.push_text(input.question.clone());
     let req = ChatRequest::new(vec![Message::text(Role::System, &input.system), user]);
-    let mut spans = images.iter().map(media::Image::tokens);
-    let prompt_tokens = template.render(&req, |_| {
+    let mut spans = spans.into_iter();
+    let rendered = template.render(&req, |_| {
         spans
             .next()
             .ok_or_else(|| "a picture past those read".to_string())
     })?;
+    let prompt_tokens = rendered.tokens;
     let n = prompt_tokens.len() as u32;
 
     let soft_tokens: u32 = images.iter().map(media::Image::token_count).sum();
@@ -208,8 +212,13 @@ async fn main(input: Input) -> Result<Output> {
 
     let fwd_p = ForwardPass::new();
     fwd_p.embed(&toks_p, &embed_indptr_p)?;
-    // One span per token run, matched by order; the host checks it.
-    let spans: Vec<media::Span> = images.iter().map(media::Span::Image).collect();
+    // Each picture at its run's offset; the host checks it lies in the lane.
+    let spans: Vec<media::At> = (images.iter().zip(&rendered.media))
+        .map(|(image, &token_offset)| media::At {
+            token_offset,
+            span: media::Span::Image(image),
+        })
+        .collect();
     fwd_p.media(0, &spans)?;
     fwd_p.state(&[&ws], StateGeometry::folding())?;
     fwd_p.epilogue(move || {
@@ -229,9 +238,7 @@ async fn main(input: Input) -> Result<Output> {
     //
     // Carries no span and never will: the image is in the KV now, and a decode
     // fire that re-attached it would be a second submission of one picture.
-    // Its tokens are sampled ids, so the run scan finds nothing in them —
-    // which is exactly the right answer for a fire that attached nothing. It
-    // rotates where the working set says: behind its slot, past a span.
+    // It rotates where the working set says: behind its slot, past a span.
     let budget = if done {
         0
     } else {

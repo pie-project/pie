@@ -1,0 +1,382 @@
+# Qwen-Image 2.1 as a program: `def model(size, kv_dtype)` is the program its
+# arguments name (`-a size=2p1`), `qwen_image(c)` the model of dimensions `c`.
+# A single-stream flow-matching image DiT (`Qwen/Qwen-Image-2.1`) with 3-axis
+# RoPE, shared 4x AdaNorm modulation and SwiGLU MLPs, a Qwen3-VL text encoder
+# and the AutoencoderKLQwenImage21 VAE. Its readings: `text`, `denoise`,
+# `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
+# under (a static shift of 3). Its DiT's and text encoder's projections and
+# table are the group `proj`, held at the deployment's precision; the VAE
+# states its own dtypes. Read from a diffusers pipeline (`dit.`, `te.`,
+# `vae.`) or a bare transformer.
+
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/schedules.poem", "resolution_shifted_flow_sigmas", "shifted_flow_sigmas")
+load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+
+def embedder(dim):
+    s = struct(
+        linear_1 = linear(256, dim, group = "proj"),
+        linear_2 = linear(dim, dim, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.linear_2(ops.elemwise.silu(s.linear_1(x)))
+
+    return module(s, forward)
+
+def dit_block(c):
+    dim = c.dim
+    hd = c.head_dim
+    thetas = [c.rope_theta] * 4
+    s = struct(
+        q = linear(dim, dim, group = "proj"),
+        k = linear(dim, dim, group = "proj"),
+        v = linear(dim, dim, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        out = linear(dim, dim, group = "proj"),
+        mlp_gate = linear(dim, c.inter, group = "proj"),
+        mlp_up = linear(dim, c.inter, group = "proj"),
+        mlp_out = linear(c.inter, dim, group = "proj"),
+    )
+
+    def forward(s, x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention):
+        h = modulate(layernorm_no_scale(x, c.eps), a_scale, lanes, "scale")
+        q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
+        k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
+        o = attention(q, k, s.v(h))
+        x = gated_residual_add(x, a_gate, s.out(o), lanes)
+        mh = modulate(layernorm_no_scale(x, c.eps), m_scale, lanes, "scale")
+        ff = s.mlp_out(glu(s.mlp_gate(mh), gating.swiglu(), up = s.mlp_up(mh)))
+        return gated_residual_add(x, m_gate, ff, lanes)
+
+    return module(s, forward)
+
+def denoiser(c):
+    dim = c.dim
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    patch = [1, 1, 1]
+    s = struct(
+        img_in = linear(c.in_ch, dim, group = "proj"),
+        txt_norm = rmsnorm(c.context_in, eps = c.eps),
+        txt_in_1 = linear(c.context_in, dim, group = "proj"),
+        txt_in_2 = linear(dim, dim, group = "proj"),
+        t_embed = embedder(dim),
+        modulation = linear(dim, 4 * dim, group = "proj"),
+        blocks = [dit_block(c) for _ in range(c.dit_layers)],
+        norm_out = linear(dim, dim, group = "proj"),
+        proj_out = linear(dim, c.in_ch, group = "proj"),
+    )
+
+    def forward(s, arm):
+        text = fact.switch("stream", "context")
+        txt_in, img_in = arm.on(text), arm.on(~text)
+        lanes = arm.request_of_token()
+        given = fact.switch("positions", "given")
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
+
+        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+
+        def attention(q, k, v):
+            o = ops.attn.ragged(
+                ops.gather.pack_rows(q, joint.perm),
+                ops.gather.pack_rows(k, joint.perm),
+                ops.gather.pack_rows(v, joint.perm),
+                joint.csr,
+                joint.csr,
+                hd,
+                sm_scale,
+                group_block_diagonal(),
+            )
+            return ops.gather.unpack_rows(o, joint.perm)
+
+        t = arm.input("timestep", dtype.f32, "lane", 1)
+        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0)))
+        mods = s.modulation(stemb)
+        a_scale, rem = ops.gather.split_cols(mods, dim)
+        a_gate, rem = ops.gather.split_cols(rem, dim)
+        m_scale, m_gate = ops.gather.split_cols(rem, dim)
+        out_scale = s.norm_out(stemb).on(~text)
+
+        txt = s.txt_in_2(ops.elemwise.silu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in)))))
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
+        img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
+
+        x = merge([txt, img])
+        for b in s.blocks:
+            x = b(x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention)
+
+        target = x.on(~text)
+        h = modulate(layernorm_no_scale(target, c.eps), out_scale, lanes.on(~text), "scale")
+        velocity = ops.conv.unpatchify(s.proj_out(h), img_in.token_grid(patch), patch, img_in.grid())
+        output("velocity", velocity)
+        return velocity
+
+    return module(s, forward)
+
+def te_layer(c, kv):
+    hidden = c.te_hidden
+    hd = c.te_head_dim
+    q_w = c.te_q_heads * hd
+    kv_w = c.te_kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = c.te_eps),
+        q = linear(hidden, q_w, group = "proj"),
+        k = linear(hidden, kv_w, group = "proj"),
+        v = linear(hidden, kv_w, group = "proj"),
+        o = linear(q_w, hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.te_eps),
+        k_norm = rmsnorm_head(hd, eps = c.te_eps),
+        mlp_norm = rmsnorm(hidden, eps = c.te_eps),
+        mlp = swiglu(hidden, c.te_inter, group = "proj"),
+        kv = state([tokens, 2, c.te_kv_heads, hd], kv),
+    )
+
+    def forward(s, y, arm, plan, positions):
+        pages = arm.kv(s.kv)
+        x = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.q_norm(s.q(x)), positions, hd, c.te_theta, rotary.full(), k = s.k_norm(s.k(x)))
+        ops.attn.kv_append(k, s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def text_encoder(c, kv):
+    s = struct(
+        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        layers = [te_layer(c, kv) for _ in range(c.te_layers)],
+    )
+
+    def forward(s, arm):
+        plan = ops.attn.plan(arm, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None)
+        positions = arm.positions()
+        y = s.embed(arm.tokens())
+        for layer in s.layers:
+            y = layer(y, arm, plan, positions)
+        # Before the encoder's final norm: the rows the denoiser was trained on
+        # (diffusers' `QwenImage21Pipeline` takes its norm out for the call).
+        output("hidden", y)
+        return y
+
+    return module(s, forward)
+
+def vae_resnet(c_in, c_out, eps):
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    s = struct(
+        norm1 = rmsnorm(c_in, dtype.f32, eps = eps),
+        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
+        norm2 = rmsnorm(c_out, dtype.f32, eps = eps),
+        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(ops.elemwise.silu(s.norm1(x)), grid, shape3)[0]
+        h = s.conv2(ops.elemwise.silu(s.norm2(h)), grid, shape3)[0]
+        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def vae_mid(ch, eps):
+    sm_scale = f32(1.0 / f32(sqrt(ch)))
+    s = struct(
+        res0 = vae_resnet(ch, ch, eps),
+        norm = rmsnorm(ch, dtype.f32, eps = eps),
+        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
+        proj = linear(ch, ch, dtype.bf16, bias = True),
+        res1 = vae_resnet(ch, ch, eps),
+    )
+
+    def forward(s, x, grid):
+        h = s.res0(x, grid)
+        q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(h)), ch, ch)
+        h = ops.elemwise.add(h, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
+        return s.res1(h, grid)
+
+    return module(s, forward)
+
+def vae(c):
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    dec_top = c.vae_dec_blocks[0]
+    enc_top = c.vae_enc_blocks[-1]
+    up_res, up_conv = [], []
+    c_prev = dec_top
+    for i, ch in enumerate(c.vae_dec_blocks):
+        stage = []
+        for _ in range(c.vae_dec_resnets):
+            stage.append(vae_resnet(c_prev, ch, c.eps))
+            c_prev = ch
+        up_res.append(stage)
+        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_dec_blocks) else None)
+    dn_res, dn_conv = [], []
+    c_prev = c.vae_enc_blocks[0]
+    for i, ch in enumerate(c.vae_enc_blocks):
+        stage = []
+        for _ in range(c.vae_enc_resnets):
+            stage.append(vae_resnet(c_prev, ch, c.eps))
+            c_prev = ch
+        dn_res.append(stage)
+        dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_enc_blocks) else None)
+    s = struct(
+        dec_in = conv3d(c.in_ch, dec_top, 9, dtype.bf16, bias = dtype.f32),
+        dec_mid = vae_mid(dec_top, c.eps),
+        dec_up_res = up_res,
+        dec_up_conv = up_conv,
+        dec_norm = rmsnorm(c.vae_dec_blocks[-1], dtype.f32, eps = c.eps),
+        dec_out = conv3d(c.vae_dec_blocks[-1], c.vae_img_ch, 9, dtype.bf16, bias = dtype.f32),
+        enc_in = conv3d(c.vae_img_ch, c.vae_enc_blocks[0], 9, dtype.bf16, bias = dtype.f32),
+        enc_dn_res = dn_res,
+        enc_dn_conv = dn_conv,
+        enc_mid = vae_mid(enc_top, c.eps),
+        enc_norm = rmsnorm(enc_top, dtype.f32, eps = c.eps),
+        enc_out = conv3d(enc_top, 2 * c.in_ch, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, decode_arm, encode_arm):
+        dgrid = decode_arm.grid()
+        z = decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch)
+        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
+        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
+            for res in stage:
+                h = res(h, dgrid)
+            if upc != None:
+                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
+                h = upc(h, dgrid, shape3)[0]
+        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
+
+        egrid = encode_arm.grid()
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
+        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
+            for res in stage:
+                eh = res(eh, egrid)
+            if dnc != None:
+                eh, egrid = dnc(eh, egrid, shape_down)
+        eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
+        mean, _ = ops.gather.split_cols(eh, c.in_ch)
+        output("pixels", mean, grid = egrid)
+
+    return module(s, forward)
+
+def qwen_image(c, kv = dtype.bf16):
+    """The Qwen-Image model of dimensions `c`."""
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
+    s = struct(
+        tokenizer = QWEN3_TEXT_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(c, kv),
+        vae = vae(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        if getattr(c, "shift_seq", None) != None:
+            # The release's resolution-dependent shift, a token a latent cell.
+            resolution_shifted_flow_sigmas(reading("schedule"), 64, 1, c.shift_seq, c.shift_range, 1000, terminal = c.shift_terminal)
+        else:
+            shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
+        s.te(reading("text"))
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        meta = {
+            "latent": {
+                "channels": 64,
+                "spatial_compression": 16,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
+        },
+    )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
+    # encoder and the AutoencoderKLQwenImage21 VAE.
+    "2p1": struct(
+        layers = 36,
+        vocab = 151936,
+        dim = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 12288,
+        in_ch = 64,
+        context_in = 4096,
+        dit_layers = 32,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        te_hidden = 4096,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 12288,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 36,
+        vae_dec_blocks = [1152, 1152, 576, 288, 144],
+        vae_enc_blocks = [96, 192, 384, 768, 768],
+        vae_dec_resnets = 3,
+        vae_enc_resnets = 2,
+        vae_img_ch = 4,
+        shift_seq = [256, 8192],
+        shift_range = [0.5, 0.9],
+        shift_terminal = 0.02,
+    ),
+    # Qwen-Image 2.1's miniature: its DiT, text encoder and VAE narrow and two
+    # layers deep.
+    "2p1_mini": struct(
+        layers = 4,
+        vocab = 0,
+        dim = 256,
+        heads = 2,
+        head_dim = 128,
+        inter = 768,
+        in_ch = 64,
+        context_in = 256,
+        dit_layers = 2,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        te_hidden = 256,
+        te_vocab = 151936,
+        te_q_heads = 2,
+        te_kv_heads = 2,
+        te_head_dim = 128,
+        te_inter = 512,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 2,
+        vae_dec_blocks = [32, 32],
+        vae_enc_blocks = [32, 32],
+        vae_dec_resnets = 1,
+        vae_enc_resnets = 1,
+        vae_img_ch = 4,
+    ),
+}
+
+def model(size = "2p1", kv_dtype = None):
+    """Qwen-Image of the size `size` names (`SIZES`), its text encoders' kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
+    if size not in SIZES:
+        fail("Qwen-Image is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return qwen_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

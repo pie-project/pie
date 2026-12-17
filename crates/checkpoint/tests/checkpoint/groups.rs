@@ -25,6 +25,7 @@ fn tensor(id: u32, name: &str, offset: u64, shape: &[i64]) -> RawTensor {
         span_bytes: span,
         shape: shape.to_vec(),
         encoding: Encoding::Raw(DType::Bf16),
+        profile: None,
     }
 }
 

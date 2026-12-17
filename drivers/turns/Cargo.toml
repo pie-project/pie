@@ -2,15 +2,14 @@
 name = "turns"
 version = "0.1.0"
 edition = "2024"
-description = "The turns driver: chat whose template is a pattern a role (phi-4, Falcon-Instruct), each stated in driver_args, and plain completions for a base model that states none, over OpenAI, Anthropic and Gemini."
+description = "The turns driver: chat whose template is a pattern a role (phi-4, Falcon-Instruct), each stated in args, and plain completions for a base model that states none, over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-chat = { path = "../chat" }
+compat = { path = "../compat" }
 inferlet = { path = "../../crates/inferlet" }
-inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]

@@ -84,7 +84,7 @@ pub async fn memory_budget(
 }
 
 use crate::GatewayState;
-use crate::ingress::compat::tenant;
+use crate::ingress::serve::tenant;
 
 pub async fn session_props(
     State(state): State<GatewayState>,

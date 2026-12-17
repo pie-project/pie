@@ -800,7 +800,7 @@ mod tests {
         assert!(refused.contains("`gemm_tflops_by_rows`"), "{refused}");
     }
 
-    /// A user's file one entry of which does not read (an older form, a key
+    /// A user's file one entry of which does not read (another form, a key
     /// stated twice, a landing of the wrong length) skips that entry alone,
     /// by name, and reads the rest; a checked-in file is refused.
     #[test]

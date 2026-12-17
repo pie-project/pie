@@ -1,7 +1,7 @@
 //! A request rendered to tokens: a completion's prompt as it is, for the
 //! releases put no token ahead of one, or a chat by the template.
 
-use inferlet_wire::ChatRequest;
+use compat::ChatRequest;
 
 use crate::segments::Vocabulary;
 use crate::template;

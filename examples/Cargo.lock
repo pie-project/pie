@@ -12,7 +12,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "asap-grammar-aligned-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -22,7 +22,7 @@ dependencies = [
 name = "attention-sink"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -31,7 +31,7 @@ dependencies = [
 name = "beam-search"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -47,18 +47,9 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 name = "cacheback-speculative-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "chat"
-version = "0.1.0"
-dependencies = [
- "inferlet",
- "inferlet-wire",
  "serde_json",
 ]
 
@@ -66,7 +57,7 @@ dependencies = [
 name = "chat-completion"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -75,16 +66,25 @@ dependencies = [
 name = "classifier-free-guidance"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
+]
+
+[[package]]
+name = "compat"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "consensus-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "strsim",
@@ -94,7 +94,7 @@ dependencies = [
 name = "constrained-speculative-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -104,7 +104,7 @@ dependencies = [
 name = "context-aware-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -113,7 +113,7 @@ dependencies = [
 name = "contrastive-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -122,7 +122,7 @@ dependencies = [
 name = "dflash-speculative-bench"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -131,7 +131,7 @@ dependencies = [
 name = "diffusion-baseline"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -141,7 +141,7 @@ dependencies = [
 name = "dry-repetition-penalty"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -150,7 +150,7 @@ dependencies = [
 name = "entropy-adaptive-temperature"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -165,7 +165,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 name = "eta-epsilon-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -268,7 +268,7 @@ dependencies = [
 name = "greenlist-watermarking"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -277,7 +277,7 @@ dependencies = [
 name = "gumbel-watermark"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -307,9 +307,8 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 name = "image-captioning"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde",
 ]
 
@@ -345,14 +344,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferlet-wire"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -362,7 +353,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "json-schema-constrained-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -378,7 +369,7 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 name = "locally-typical-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -410,7 +401,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "mirostat-v2-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -419,7 +410,7 @@ dependencies = [
 name = "mtp-speculative-decoding"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -469,7 +460,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "prefix-tree-kv-cache"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -522,7 +513,7 @@ dependencies = [
 name = "repetition-penalty"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -612,7 +603,7 @@ dependencies = [
 name = "synthid-tournament-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -621,7 +612,7 @@ dependencies = [
 name = "tail-free-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -638,7 +629,7 @@ dependencies = [
 name = "text-completion-bench"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "futures",
  "inferlet",
  "serde",
@@ -648,7 +639,7 @@ dependencies = [
 name = "text-to-media"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
  "serde_json",
@@ -666,7 +657,7 @@ dependencies = [
 name = "top-a-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]
@@ -839,7 +830,7 @@ dependencies = [
 name = "xtc-sampling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
  "serde",
 ]

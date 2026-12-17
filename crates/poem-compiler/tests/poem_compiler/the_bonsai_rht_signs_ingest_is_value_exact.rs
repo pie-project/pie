@@ -68,7 +68,7 @@ fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
 
 /// The deployment the signs are read by: Bonsai 2.5's program over its
 /// release's own ternary blocks.
-const DEPLOYMENT: &str = "qwen36_27b_bonsai_2p5-ptq1_0-kv-bf16";
+const DEPLOYMENT: &str = "qwen36_bonsai(size=27b_2p5)-ptq1_0-kv-bf16";
 
 /// What [`DEPLOYMENT`] reads of a GGUF stating `kvs`.
 fn reads(scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {

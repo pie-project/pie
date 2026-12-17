@@ -8,7 +8,6 @@ description = "The latent driver: OpenAI image generation over a model's latent 
 crate-type = ["cdylib"]
 
 [dependencies]
-chat = { path = "../chat" }
+compat = { path = "../compat" }
 inferlet = { path = "../../crates/inferlet" }
-inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

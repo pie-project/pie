@@ -8,7 +8,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem_ir::{Operands, Platform, Request, Trace};
 
-const MINI: &str = "flux2-mini-bf16-kv-bf16";
+const MINI: &str = "flux2(size=mini)-bf16-kv-bf16";
 const GOLDEN: &[u8] = include_bytes!("flux_2_mini_velocity.f32");
 const TEXT: usize = 64;
 const H: u32 = 16;
@@ -42,8 +42,7 @@ fn bf16(x: f32) -> f32 {
 }
 
 fn trace() -> Trace {
-    poem_compiler::catalog::repository()
-        .parse(MINI)
+    poem_compiler::catalog::parse(MINI)
         .expect("the catalog holds flux2-mini")
         .trace(Platform::Cerebras)
 }

@@ -60,7 +60,7 @@ fn serve(
 #[test]
 fn armed_bodies_replay_across_segment_churn() {
     const STEPS: usize = 8;
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };

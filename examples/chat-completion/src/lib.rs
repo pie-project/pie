@@ -7,7 +7,7 @@
 //! The host reads each sampled token for streaming detokenization and stop-token
 //! handling; the sampled token itself remains device-carried into the next pass.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::tokenizer::TextDecoder;
 use serde::Deserialize;

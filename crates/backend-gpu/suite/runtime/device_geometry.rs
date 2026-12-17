@@ -36,7 +36,7 @@ use super::slots::Slots;
 use crate::backend;
 use crate::model_logits::fixture;
 
-const MODEL: &str = "qwen3-micro-text";
+const MODEL: &str = "qwen3(size=sim)";
 const PAGE: u32 = 16;
 /// The prompt every beam shares, folded: one page.
 const PROMPT: u32 = PAGE;
@@ -311,6 +311,7 @@ fn answers_the_host_path(frames: u8) {
             ordinal: 0,
             frames_in_flight: frames,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     assert_eq!(loaded.caps.geometry, GeometryClass::DeviceGeometry);

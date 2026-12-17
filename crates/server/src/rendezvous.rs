@@ -67,6 +67,10 @@ pub struct EpWelcome {
     pub role: Role,
     pub gateways: Vec<String>,
     pub sub_followers: u32,
+    /// The leader's `[routes]`: each EP runtime answers the same paths with
+    /// the same drivers, so a follower mounts these.
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, crate::config::RouteConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,7 +299,9 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             if let Some(tok) = &cfg.auth_token {
                 cpu = cpu.with_auth_token(tok.clone());
             }
-            Ok(Box::new(cpu))
+            Ok(Box::new(
+                cpu.with_contract(runtime::engine::load::contract_for),
+            ))
         }
         #[cfg(feature = "backend-cuda")]
         "cuda" => {
@@ -810,6 +816,7 @@ impl RendezvousListener {
                 role: cfg.cluster.role,
                 gateways: cfg.cluster.gateways.clone(),
                 sub_followers,
+                routes: cfg.routes.clone(),
             };
 
             tokio::time::timeout(
@@ -1233,6 +1240,36 @@ impl Default for FollowerBackendConfig {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The leader's routes reach an EP follower as they are configured: a
+    /// driver alone, and one with its args, through the welcome's encoding.
+    #[test]
+    fn an_ep_welcome_carries_the_leader_s_routes() {
+        use crate::config::{RouteConfig, RouteWith};
+        let mut args = toml::Table::new();
+        args.insert("format".into(), toml::Value::String("qwen3".into()));
+        args.insert(
+            "depth".into(),
+            toml::Value::Array(vec![1.into(), 2.5.into()]),
+        );
+        let routes = std::collections::BTreeMap::from([
+            (
+                "/".to_string(),
+                RouteConfig::With(RouteWith {
+                    driver: "chatml.wasm".into(),
+                    args: Some(args),
+                }),
+            ),
+            (
+                "/v1/embeddings".to_string(),
+                RouteConfig::Driver("embed.wasm".into()),
+            ),
+        ]);
+        let bytes = rmp_serde::to_vec_named(&routes).expect("encoded");
+        let read: std::collections::BTreeMap<String, RouteConfig> =
+            rmp_serde::from_slice(&bytes).expect("decoded");
+        assert_eq!(read, routes);
+    }
 
     #[tokio::test]
     async fn pull_rendezvous_retries_startup_race_and_connects_cpu_shard() {

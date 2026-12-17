@@ -169,9 +169,10 @@ impl Measured {
                         .split(',')
                         .map(|t| t.parse().ok())
                         .collect(),
-                    spread: f.get(6).and_then(|v| v.parse().ok()).ok_or(format!(
-                        "`{line}` states no spread (measured by an older pie); measure again"
-                    ))?,
+                    spread: f
+                        .get(6)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or(format!("`{line}` states no spread; measure again"))?,
                 });
             }
         }

@@ -51,7 +51,7 @@
 //! silently corrupt the constraint instead of failing, so it is checked here
 //! rather than assumed.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::bit_allowed;

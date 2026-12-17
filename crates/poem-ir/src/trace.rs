@@ -235,11 +235,9 @@ pub enum CacheRow {
         window: Option<u32>,
         /// The attention head_dim this cache stores. It is the packing block of
         /// the `KvU4` codec (a head packs to `head_dim/2 + 2` bytes), so the
-        /// pre-facts demand estimate needs it to size a packed cache exactly at
-        /// any head_dim rather than falling back to the codec's 256 anchor.
-        /// `#[serde(default)]` keeps traces serialized before this field
-        /// readable (they deserialize to 0, which reproduces the old anchor).
-        #[serde(default)]
+        /// demand estimate made from the trace alone sizes a packed cache
+        /// exactly at any head_dim; 0 states none, and the estimate takes the
+        /// codec's 256 anchor.
         head_dim: u32,
         /// Where heads are zero-padded to `head_dim`: the widths a key head
         /// and a value head carry, the rest zeros an engine may skip.
@@ -367,6 +365,45 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// How many patch rows fold into one row a tower hands the trunk: the
+    /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
+    /// after another on a path, each `side * side`. Merges side by side
+    /// (DeepStack's mergers beside the last) fold the rows once, not again.
+    #[must_use]
+    pub fn patch_fold(&self) -> u32 {
+        use crate::operands::Operands;
+        use crate::ops::Gather;
+        let mut folded: std::collections::HashMap<ValueId, u32> = std::collections::HashMap::new();
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let mut most = 1u32;
+        for node in &self.nodes {
+            reads.clear();
+            writes.clear();
+            node.op.inputs(&mut reads);
+            let read = reads
+                .iter()
+                .filter_map(|v| folded.get(v))
+                .copied()
+                .max()
+                .unwrap_or(1);
+            let own = match &node.op {
+                Operation::Gather(
+                    Gather::MergeRows { side, .. } | Gather::PoolRows { side, .. },
+                ) => side.saturating_mul(*side).max(1),
+                _ => 1,
+            };
+            let fold = read.saturating_mul(own);
+            if fold > 1 {
+                node.op.outputs(&mut writes);
+                for value in &writes {
+                    folded.insert(*value, fold);
+                }
+                most = most.max(fold);
+            }
+        }
+        most
+    }
+
     /// Approximate decoder depth: the number of distinct sequence-mixer
     /// blocks (attention / SSM recurrences, deduplicating mutually-exclusive
     /// regime arms that read the same primary input) in `self`.

@@ -1,6 +1,6 @@
 //! Text completion for benchmarking: exact token counts, no per-token streaming.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::{sampler, session};
 use serde::{Deserialize, Serialize};

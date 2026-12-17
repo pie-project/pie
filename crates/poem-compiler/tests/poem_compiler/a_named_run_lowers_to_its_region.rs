@@ -8,8 +8,7 @@ use poem_loop::Shape;
 use poem_loop::interp::{Arg, eval};
 
 fn flux2_mini() -> Trace {
-    poem_compiler::catalog::repository()
-        .parse("flux2-mini-bf16-kv-bf16")
+    poem_compiler::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
         .expect("the catalog holds flux2-mini")
         .trace(Platform::Cerebras)
 }

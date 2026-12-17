@@ -1,0 +1,36 @@
+# FROZEN from a trace, not read from a release: `minimax-h3-image-mini`
+# was never released. The weights a trace of it reads, spelled as its
+# family's release spells them.
+# A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
+BF16 1536 blocks.{0-1}.adaln_proj.linear.bias
+BF16 1536x64 blocks.{0-1}.adaln_proj.linear.weight
+BF16 64 blocks.{0-1}.attn.k_norm.weight
+BF16 128x128 blocks.{0-1}.attn.out_proj.weight
+BF16 64 blocks.{0-1}.attn.q_norm.weight
+BF16 384x128 blocks.{0-1}.attn.qkv_proj.weight
+BF16 512x128 blocks.{0-1}.mlp.fc1.weight
+BF16 128x256 blocks.{0-1}.mlp.fc2.weight
+BF16 128 blocks.{0-1}.norm1.weight
+BF16 128 blocks.{0-1}.norm2.weight
+BF16 128 condition_proj.bias
+BF16 128x64 condition_proj.weight
+BF16 256 final_layer.adaln_proj.linear.bias
+BF16 256x64 final_layer.adaln_proj.linear.weight
+BF16 128 final_layer.norm.weight
+BF16 96 final_layer.video_out.bias
+BF16 96x128 final_layer.video_out.weight
+BF16 128 time_embedder.proj_in.bias
+BF16 128x32 time_embedder.proj_in.weight
+BF16 64 time_embedder.proj_out.bias
+BF16 64x128 time_embedder.proj_out.weight
+BF16 64 token_refiner.blocks.0.attn.k_norm.weight
+BF16 128x128 token_refiner.blocks.0.attn.out_proj.weight
+BF16 64 token_refiner.blocks.0.attn.q_norm.weight
+BF16 384x128 token_refiner.blocks.0.attn.qkv_proj.weight
+BF16 512x128 token_refiner.blocks.0.mlp.fc1.weight
+BF16 128x256 token_refiner.blocks.0.mlp.fc2.weight
+BF16 128 token_refiner.blocks.0.norm1.weight
+BF16 128 token_refiner.blocks.0.norm2.weight
+BF16 128 token_refiner.final_norm.weight
+BF16 128 video_patch_proj.bias
+BF16 128x96 video_patch_proj.weight

@@ -47,23 +47,23 @@ fn ws_url(addr: &str) -> String {
         return if rest.contains('/') {
             trimmed.to_string()
         } else {
-            format!("ws://{rest}/v1/ws")
+            format!("ws://{rest}/_pie/ws")
         };
     }
     if let Some(rest) = trimmed.strip_prefix("wss://") {
         return if rest.contains('/') {
             trimmed.to_string()
         } else {
-            format!("wss://{rest}/v1/ws")
+            format!("wss://{rest}/_pie/ws")
         };
     }
     if let Some(rest) = trimmed.strip_prefix("http://") {
-        return format!("ws://{rest}/v1/ws");
+        return format!("ws://{rest}/_pie/ws");
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        return format!("wss://{rest}/v1/ws");
+        return format!("wss://{rest}/_pie/ws");
     }
-    format!("ws://{trimmed}/v1/ws")
+    format!("ws://{trimmed}/_pie/ws")
 }
 
 async fn run_one(addr: &str, program: &str, input: &str) -> Result<Vec<i64>, String> {

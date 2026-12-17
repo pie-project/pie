@@ -16,7 +16,7 @@ mkdir -p "$work/cache"
 port=${PIE_LAVAPIPE_PORT:-28419}
 ctrl_port=$((port + 1))
 worker_port=$((port + 2))
-ws="ws://127.0.0.1:$port/v1/ws"
+ws="ws://127.0.0.1:$port/_pie/ws"
 http="http://127.0.0.1:$port"
 
 echo "== a random-weight snapshot"
@@ -28,6 +28,7 @@ echo "== pie daemons + thin client + ztensor ($engine engine)"
 cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build --release -p pie-worker --features "$engine"
 bash scripts/build-policies.sh  # the worker and controller load them from policies/target/components
+bash scripts/build-drivers.sh   # the route below serves chatml from drivers/target/wasm32-wasip3/release
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
 worker=./target/release/pie-worker
@@ -38,7 +39,7 @@ echo "== inferlets (wasm32-wasip3)"
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
-"$ztensor" import "$work/snapshot" --platform "$engine" --spec qwen35_tiny --weights u4g64 --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=tiny -a dtype=u4g64 "$work/snapshot" --out "$artifact"
 
 lang_toml=""
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
@@ -64,8 +65,9 @@ cat > "$work/config.toml" <<TOML
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "$artifact"
-spec = "qwen35_tiny"
+arch = "qwen35.poem"
+args = { size = "tiny", dtype = "u4g64" }
+weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
 $lang_toml
@@ -78,6 +80,8 @@ budget_device = "1GiB"
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+[routes]
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
 TOML
 
 echo "== serve on lavapipe"
@@ -97,14 +101,14 @@ for _ in $(seq 1 300); do
 done
 grep -q "Cluster runtime ready" "$work/serve.log" || { echo "the server did not come up"; tail -20 "$work/serve.log"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 for _ in $(seq 1 30); do
-  curl -fsS "$http/v1/models" 2>/dev/null | grep -q '"id"' && break
+  curl -fsS "$http/_pie/health" 2>/dev/null | grep -q ok && break
   sleep 0.5
 done
-curl -fsS "$http/v1/models" | grep -q '"id"' || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
+curl -fsS "$http/_pie/health" | grep -q ok || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 
 echo "== corners"
 PIE_CORNERS_FIXTURE=1 node tests/browser/tools/native.mjs "$ws" | grep -v "^RESULT" | cut -c1-160
-echo "== compat API: one chat completion through the built-in inferlet"
+echo "== compat API: one chat completion through the route's driver"
 curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"chat_template_kwargs":{"enable_thinking":false}}' \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["role"]=="assistant", r; print("chat completion:", json.dumps(r["choices"][0]["message"])[:120])'

@@ -1651,7 +1651,12 @@ impl LoadedPacks {
             } else {
                 first_out_rows.unwrap_or(1).max(1)
             };
-            let bucket_rows = if meta.kv_cache.is_some() {
+            // Unstaged and eager, nothing stops the grid at the window's rows.
+            let eager_unstaged =
+                stage_ptr == 0 && !crate::device::alloc::is_capturing(run.ctx().stream());
+            let bucket_rows = if meta.kv_cache.is_some() && eager_unstaged {
+                live_rows
+            } else if meta.kv_cache.is_some() {
                 run.window_bucket_rows(live_rows)
             } else if unwindowed {
                 live_rows
@@ -2953,7 +2958,14 @@ impl LoadedPacks {
             } else {
                 rows.max(1)
             };
-            let bucket_rows = if kv_info.is_some() {
+            // An eager launch with no device window has nothing to stop its
+            // grid at the window's rows: a grid at the standing ceiling would
+            // write the rows past them, into the planes' and the pages' next.
+            let eager_unstaged =
+                stage_ptr == 0 && !crate::device::alloc::is_capturing(run.ctx().stream());
+            let bucket_rows = if kv_info.is_some() && eager_unstaged {
+                live_rows
+            } else if kv_info.is_some() {
                 run.window_bucket_rows(live_rows)
             } else if unwindowed {
                 live_rows
@@ -7081,7 +7093,7 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_prefill_mfma<128, false, true, false>"
         );
 
-        // 3. deepseek_v4_flash_mini wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
+        // 3. deepseek4(size=v4_flash_mini) wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
         //    prefill routes to `pie_paged_prefill_wide_mfma<512, false, true, false>`
         //    and never selects uncompilable `paged_decode<512, 64, 1>`.
         let mut dsv4_call = decode_call.clone();
@@ -8006,6 +8018,7 @@ mod rocm_primitive_manifest_tests {
             "mrope_interleaved",
             "mrope_blocked",
             "mrope_split",
+            "mrope_sections",
             "last",
             "yarn",
         ] {
@@ -10107,10 +10120,10 @@ mod sm_tma_safeguards {
         let mut checked = HashMap::<String, usize>::new();
 
         for name in [
-            "deepseek_v4_flash_mini-bf16-kv-bf16",
-            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
-            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
-            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
+            "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
+            "deepseek4(size=v4_flash_mini)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
+            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {
             let tr = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
             let tr =

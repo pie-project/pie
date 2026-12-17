@@ -5,44 +5,41 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::star::Package;
+use poem::star::{Knobs, Program, Source};
 use poem_ir::{Def, Dim, Dtype, Gather, Operation, Platform, Pooling, RuntimeInput, Ty};
 
 const WIDTH: usize = 4;
 
 const PROGRAM: &str = r#"
-load("lib/pool.poem", "pooled_embedding")
+load("./lib/pool.poem", "pooled_embedding")
 
-SPECS = [
-    spec("pool-cls", template = template("raw"), tokenizer = tokenizer(), pooling = "cls"),
-    spec("pool-last", template = template("raw"), tokenizer = tokenizer(), pooling = "last"),
-    spec("pool-mean", template = template("raw"), tokenizer = tokenizer(), pooling = "mean"),
-]
-
-def model(c, deploy):
+def model(pooling = "cls"):
     def forward(s, inputs):
         y = inputs.input("x", dtype.f32, "row", 4)
-        output("embeddings", pooled_embedding(y, inputs, c.pooling))
+        output("embeddings", pooled_embedding(y, inputs, pooling))
 
-    return module(struct(), forward)
+    return program(struct(), forward)
 "#;
 
-fn package() -> Package {
-    Package::new(
-        "pool",
-        &[
-            ("pool.poem", PROGRAM),
-            (
-                "lib/pool.poem",
-                include_str!("../../../../models/lib/pool.poem"),
-            ),
-            (
-                "lib/norm.poem",
-                include_str!("../../../../models/lib/norm.poem"),
-            ),
-        ],
-    )
-    .expect("the pooling package loads")
+/// The pooling program, pooling as `pooling` says, traced.
+fn traced(pooling: &str, name: &str) -> poem_ir::Trace {
+    let source = Source::files([
+        ("pool.poem", PROGRAM),
+        (
+            "lib/pool.poem",
+            include_str!("../../../../models/lib/pool.poem"),
+        ),
+        (
+            "lib/norm.poem",
+            include_str!("../../../../models/lib/norm.poem"),
+        ),
+    ])
+    .unwrap();
+    let args = poem::Args::parse([format!("pooling={pooling}").as_str()])
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    Program::open_with_args(&source, "pool.poem", &args)
+        .and_then(|p| p.trace(name, Platform::Cuda, &Knobs::default()))
+        .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
 /// Row `r` of the fire: distinct, signed values, so a wrong row or a wrong order shows.
@@ -84,8 +81,6 @@ fn reference(pooling: &str, lanes: &[usize]) -> Vec<f32> {
 
 #[test]
 fn an_embedding_pools_each_lane_as_its_spec_says() {
-    let pkg = package();
-    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
     let lanes = [3usize, 1, 5];
     let fire: Vec<f32> = (0..lanes.iter().sum()).flat_map(row).collect();
     for (pooling, name) in [
@@ -93,9 +88,7 @@ fn an_embedding_pools_each_lane_as_its_spec_says() {
         ("last", "pool-last"),
         ("mean", "pool-mean"),
     ] {
-        let trace = pkg
-            .trace(name, &deploy, name, Platform::Cuda)
-            .expect("the pooling program traces");
+        let trace = traced(pooling, name);
         let mut fwd = Forward::new(trace.clone(), None, &|_: &str, _: usize| Vec::new())
             .expect("the host forward builds");
         let outs = fwd
@@ -139,13 +132,21 @@ fn an_embedding_pools_each_lane_as_its_spec_says() {
 /// Each shipped embedding model (and sequence-scoring reranker), as its release's
 /// sentence-transformers pooling (or its scoring head) reads it.
 const SHIPPED: &[(&str, &str, Pooling)] = &[
-    ("bert_embed_mini", "embeddings", Pooling::First),
-    ("qwen3_embed_mini", "embeddings", Pooling::Last),
-    ("nomic_embed_mini", "embeddings", Pooling::Mean),
-    ("xlm_roberta_embed_mini", "embeddings", Pooling::First),
-    ("modernbert_mini", "embeddings", Pooling::Mean),
-    ("bge_reranker_v2_m3", "logits", Pooling::First),
-    ("qwen3_reranker_0p6b", "logits", Pooling::Last),
+    ("bert(size=mini)", "embeddings", Pooling::First),
+    ("qwen3_embed(size=mini)", "embeddings", Pooling::Last),
+    ("nomic_embed(size=mini)", "embeddings", Pooling::Mean),
+    ("xlm_roberta(size=mini)", "embeddings", Pooling::First),
+    ("modernbert(size=mini)", "embeddings", Pooling::Mean),
+    (
+        "xlm_roberta(size=bge_reranker_v2_m3)",
+        "logits",
+        Pooling::First,
+    ),
+    (
+        "qwen3_embed(size=qwen3_reranker_0p6b)",
+        "logits",
+        Pooling::Last,
+    ),
 ];
 
 #[test]

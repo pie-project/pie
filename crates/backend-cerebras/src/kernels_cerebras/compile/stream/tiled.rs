@@ -1859,7 +1859,7 @@ mod tests {
     #[test]
     fn flux_2_minis_vae_decode_lowers_into_tiled_ops() {
         let p = lower(
-            &trace("flux2-mini-bf16-kv-bf16"),
+            &trace("flux2(size=mini)-bf16-kv-bf16"),
             "vae.decode",
             [1, 8, 8],
             true,
@@ -1881,7 +1881,7 @@ mod tests {
     /// array 256 x 512 (a 2 x 2 top tile), each PE's data within its budget.
     #[test]
     fn kleins_vae_decode_places_at_1024() {
-        let t = trace("flux2-klein-4b-bf16-kv-bf16");
+        let t = trace("flux2(size=klein_4b)-bf16-kv-bf16");
         let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
         let p = program(
             &t,

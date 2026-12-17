@@ -1,227 +1,70 @@
-# Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`):
-# 24-layer streaming FastConformer encoder (8x depthwise-separable 2D subsampling,
-# causal k=9 depthwise conv, sliding-window attention) + 2-layer LSTM RNNT
-# prediction network + additive ReLU joint head.
+# The Nemotron-3.5 ASR Streaming family
+# (`nvidia/nemotron-3.5-asr-streaming-0.6b`): `def model(size, ...)` is the
+# program its arguments name (`-a size=0p6b`), `nemotron_asr(c)` the model of
+# dimensions `c`, read onto by `importers/nemotron_asr.star`. A streaming
+# FastConformer encoder (8x depthwise-separable 2D subsampling,
+# relative-position attention by chunks of rows over a window of chunks
+# before, a causal k=9 depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
+# network and an additive ReLU joint head. Between the conformer layers and
+# the encoder's projection, the language prompt: Transformers' prompt
+# projector over each row joined with the one-hot of the prompt
+# (`linear_2(relu(linear_1([h, onehot(p)])))`), read here at the release's
+# default prompt (`c.prompt`, its auto-detection) as `linear_1` over `h`
+# plus that prompt's column of `linear_1` beside its bias. Three readings:
+# `audio.conv` over a clip's log-mel, `audio.encode` and `decode`.
+#
+# The conformer projections are the group `proj`; the subsampler's and the
+# encoder's own projections and the prediction network `dense`, which an
+# import to a quantized target keeps at the compute dtype.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
+load(
+    "./lib/conformer.poem",
+    "conformer_encoder",
+    "subsampler",
+    "transducer_decoder",
+)
 
-TEMPLATE = template("raw", stop = ["<unk>"])
-TOKENIZER = tokenizer(markers = [["<unk>"]])
+load("./lib/elemwise.poem", "relu")
 
-SPECS = [
-    spec(
-        "nemotron35-asr-0.6b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "nemotron3_5_asr",
-        layers = 24,
-        vocab = 13088,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        enc_dim = 1024,
-        enc_heads = 8,
-        enc_ffn = 4096,
-        enc_layers = 24,
-        conv_kernel = 9,
-        conv_ch = 256,
-        sub_bands = 17,
-        dec_dim = 640,
-        dec_layers = 2,
-        eps = 1e-5,
-    ),
-    spec(
-        "nemotron35-asr-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "nemotron3_5_asr",
-        layers = 2,
-        vocab = 4096,
-        enc_dim = 256,
-        enc_heads = 4,
-        enc_ffn = 512,
-        enc_layers = 2,
-        conv_kernel = 9,
-        conv_ch = 64,
-        sub_bands = 16,
-        dec_dim = 256,
-        dec_layers = 2,
-        eps = 1e-5,
-    ),
-]
+NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
 
-# Submodules: 8x depthwise-separable conv subsampler, causal FastConformer
-# layer, 2-layer LSTM cell, and RNNT additive ReLU joint head.
+# The release's SentencePiece BPE (no byte pieces: what it does not spell is
+# `<unk>`), its control tokens and the transducer's blank.
+SPECIALS = {
+    "<unk>": 0,
+    "<pad>": 13087,
+    "<blank>": 13088,
+}
 
-def subsampler(c):
-    ch = c.conv_ch
-    s_strided = conv([3, 3], [2, 2], [1, 1])
-    s_dw = conv([3, 3], [2, 2], [1, 1], depthwise = True)
-    s_pw = conv([1, 1], [1, 1], [0, 0])
+def prompt_projector(c):
+    """The prompt's projection of each encoder row at the prompt `c.prompt`
+    of `c.prompts`: the row's columns of `linear_1`, its bias and the
+    prompt's column added in f32, a ReLU, `linear_2`."""
+    if c.prompt < 0 or c.prompt >= c.prompts:
+        fail("the prompt {} is none of the {} prompts".format(c.prompt, c.prompts))
     s = struct(
-        conv_in = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
-        dw0 = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
-        pw0 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
-        dw1 = conv3d(1, ch, 9, dtype.bf16, bias = dtype.f32),
-        pw1 = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
-        out = linear(ch * c.sub_bands, c.enc_dim, dtype.bf16, bias = True),
+        linear_1 = linear(c.enc_dim, c.prompt_ffn, group = "dense"),
+        bias_1 = weight([c.prompt_ffn], dtype.f32),
+        prompt_1 = weight([c.prompt_ffn], dtype.f32),
+        linear_2 = linear(c.prompt_ffn, c.enc_dim, bias = True, group = "dense"),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        x = arm.input("mel", dtype.bf16, "voxel", 1)
-        x, grid = s.conv_in(x, grid, s_strided)
-        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
-        x, grid = s.dw0(x, grid, s_dw)
-        x, grid = s.pw0(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
-        x, grid = s.dw1(x, grid, s_dw)
-        x, grid = s.pw1(x, grid, s_pw)
-        x = x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
-        x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
-        y = s.out(x)
-        output("features", y, grid = grid)
-        return y
+    def forward(s, y):
+        h = s.linear_1(y)
+        h = (h.cast(dtype.f32) + s.bias_1 + s.prompt_1).cast(h.dtype)
+        return s.linear_2(relu(h))
 
     return module(s, forward)
 
-def conformer_ffn(dim, ffn, dt, eps):
+def nemotron_asr(c):
+    """The Nemotron ASR model of dimensions `c`; its tokenizer where
+    `c.tokenizer_vocab` states the release's id count."""
+    spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        norm = layernorm(dim, dtype.bf16, eps = eps),
-        linear1 = linear(dim, ffn, dt),
-        linear2 = linear(ffn, dim, dt),
-    )
-
-    def forward(s, x):
-        return s.linear2(ops.elemwise.silu(s.linear1(s.norm(x))))
-
-    return module(s, forward)
-
-def conformer_conv(dim, kernel, dt, eps):
-    shape_dw = conv([1, kernel], [1, 1], [0, 0], causal = "zero", depthwise = True)
-    s = struct(
-        norm = layernorm(dim, dtype.bf16, eps = eps),
-        pw1 = linear(dim, 2 * dim, dt),
-        dw = conv3d(1, dim, kernel, dtype.bf16),
-        conv_norm = layernorm(dim, dtype.bf16, eps = eps),
-        pw2 = linear(dim, dim, dt),
-    )
-
-    def forward(s, x, grid):
-        a, b = ops.gather.split_cols(s.pw1(s.norm(x)), dim)
-        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype)
-        h = s.dw(g, grid, shape_dw)[0]
-        return s.pw2(ops.elemwise.silu(s.conv_norm(h)))
-
-    return module(s, forward)
-
-def conformer_layer(c, dt):
-    dim = c.enc_dim
-    n_heads = c.enc_heads
-    hd = dim // n_heads
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        ff1 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
-        norm_attn = layernorm(dim, dtype.bf16, eps = c.eps),
-        q = linear(dim, dim, dt),
-        k = linear(dim, dim, dt),
-        v = linear(dim, dim, dt),
-        out = linear(dim, dim, dt),
-        conv = conformer_conv(dim, c.conv_kernel, dt, c.eps),
-        ff2 = conformer_ffn(dim, c.enc_ffn, dt, c.eps),
-        norm_out = layernorm(dim, dtype.bf16, eps = c.eps),
-    )
-
-    def split_heads(x):
-        out = []
-        for _ in range(n_heads - 1):
-            head, x = ops.gather.split_cols(x, hd)
-            out.append(head)
-        out.append(x)
-        return out
-
-    def forward(s, y, grid):
-        y = residual_add(ops.elemwise.scale(0.5, s.ff1(y)), y)
-        n = s.norm_attn(y)
-        q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
-        outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
-        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
-        y = residual_add(s.conv(y, grid), y)
-        y = residual_add(ops.elemwise.scale(0.5, s.ff2(y)), y)
-        return s.norm_out(y)
-
-    return module(s, forward)
-
-def encoder(c, dt):
-    s = struct(
-        layers = [conformer_layer(c, dt) for _ in range(c.enc_layers)],
-        proj = linear(c.enc_dim, c.dec_dim, dtype.bf16, bias = True),
-    )
-
-    def forward(s, arm):
-        grid = arm.grid()
-        y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim)
-        for layer in s.layers:
-            y = layer(y, grid)
-        h = s.proj(y)
-        output("hidden", h, grid = grid)
-        return h
-
-    return module(s, forward)
-
-def lstm_cell(dim):
-    s = struct(
-        ih = linear(dim, 4 * dim, dtype.bf16, bias = True),
-        hh = linear(dim, 4 * dim, dtype.bf16, bias = True),
-    )
-
-    def forward(s, x, h_prev, c_prev):
-        gates = residual_add(s.ih(x), s.hh(h_prev))
-        i_raw, rem = ops.gather.split_cols(gates, dim)
-        f_raw, rem = ops.gather.split_cols(rem, dim)
-        g_raw, o_raw = ops.gather.split_cols(rem, dim)
-        c_new = (f_raw.cast(dtype.f32).sigmoid() * c_prev.cast(dtype.f32) + i_raw.cast(dtype.f32).sigmoid() * g_raw.cast(dtype.f32).tanh())
-        h_new = (o_raw.cast(dtype.f32).sigmoid() * c_new.tanh()).cast(x.dtype)
-        return (h_new, c_new.cast(x.dtype))
-
-    return module(s, forward)
-
-def rnnt_decoder(c):
-    dim = c.dec_dim
-    s = struct(
-        embed = embed(c.vocab, dim, dtype.bf16),
-        cells = [lstm_cell(dim) for _ in range(c.dec_layers)],
-        dec_proj = linear(dim, dim, dtype.bf16, bias = True),
-        joint_head = linear(dim, c.vocab, dtype.bf16, bias = True),
-    )
-
-    def forward(s, arm):
-        x = s.embed(arm.tokens())
-        enc = arm.input("enc_frame", dtype.bf16, "row", dim)
-        for i, cell in enumerate(s.cells):
-            hp = arm.input("h{}".format(i), dtype.bf16, "row", dim)
-            cp = arm.input("c{}".format(i), dtype.bf16, "row", dim)
-            x, cn = cell(x, hp, cp)
-            output("h{}".format(i), x)
-            output("c{}".format(i), cn)
-        joint = residual_add(enc, s.dec_proj(x))
-        joint = joint.cast(dtype.f32).max(fill_like(joint, 0.0)).cast(joint.dtype)
-        joint = ops.gather.rows(joint, arm.readout_rows())
-        output("logits", s.joint_head(joint))
-
-    return module(s, forward)
-
-# Root model: Nemotron-3.5 ASR Streaming.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
-    s = struct(
-        conv = subsampler(c),
-        encoder = encoder(c, dt),
-        decoder = rnnt_decoder(c),
+        conv = subsampler(c, names = NAMES, causal = True),
+        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c))),
+        decoder = transducer_decoder(c, c.vocab),
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
 
     def forward(s, inputs):
@@ -231,67 +74,67 @@ def model(c, deploy):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    return module(s, forward)
+    def precisions(target):
+        return {"dense": compute(target)}
 
-def checkpoints(m):
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+    return program(s, forward, precisions = precisions, dims = c)
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
 
-    def read_conv(reads, cv, stem, biased = True):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        if biased:
-            reads.read(cv.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`); its language prompt at `default_prompt_id`, the release's auto-detection.
+    "0p6b": struct(
+        vocab = 13088,
+        enc_dim = 1024,
+        enc_heads = 8,
+        enc_ffn = 4096,
+        enc_layers = 24,
+        conv_kernel = 9,
+        chunk = 4,
+        left_chunks = 14,
+        conv_ch = 256,
+        sub_bands = 17,
+        dec_dim = 640,
+        dec_layers = 2,
+        eps = 1e-5,
+        prompts = 128,
+        prompt_ffn = 2048,
+        prompt = 101,
+        tokenizer_vocab = 13089,
+    ),
+    # A miniature: no release, narrow and two layers, no tokenizer.
+    "mini": struct(
+        vocab = 4096,
+        enc_dim = 256,
+        enc_heads = 4,
+        enc_ffn = 512,
+        enc_layers = 2,
+        conv_kernel = 9,
+        chunk = 4,
+        left_chunks = 14,
+        conv_ch = 64,
+        sub_bands = 17,
+        dec_dim = 256,
+        dec_layers = 2,
+        eps = 1e-5,
+        prompts = 16,
+        prompt_ffn = 128,
+        prompt = 5,
+    ),
+}
 
-    def read_pw(reads, w, stem):
-        name = stem + ".weight"
-        reads.read_expr(w, src(name).transmute(w.shape, stored(name)))
-
-    def read(reads, m):
-        read_conv(reads, m.conv.conv_in, "encoder.subsampling.conv_in")
-        read_conv(reads, m.conv.dw0, "encoder.subsampling.layers.0.depthwise_conv")
-        read_conv(reads, m.conv.pw0, "encoder.subsampling.layers.0.pointwise_conv")
-        read_conv(reads, m.conv.dw1, "encoder.subsampling.layers.1.depthwise_conv")
-        read_conv(reads, m.conv.pw1, "encoder.subsampling.layers.1.pointwise_conv")
-        read_b(reads, m.conv.out, "encoder.subsampling.linear")
-        for l, layer in enumerate(m.encoder.layers):
-            p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-            read_ln(reads, layer.ff1.norm, p("norm_feed_forward1"))
-            reads.read(layer.ff1.linear1, p("feed_forward1.linear1.weight"))
-            reads.read(layer.ff1.linear2, p("feed_forward1.linear2.weight"))
-            read_ln(reads, layer.norm_attn, p("norm_self_att"))
-            reads.read(layer.q, p("self_attn.q_proj.weight"))
-            reads.read(layer.k, p("self_attn.k_proj.weight"))
-            reads.read(layer.v, p("self_attn.v_proj.weight"))
-            reads.read(layer.out, p("self_attn.o_proj.weight"))
-            read_ln(reads, layer.conv.norm, p("norm_conv"))
-            read_pw(reads, layer.conv.pw1, p("conv.pointwise_conv1"))
-            read_conv(reads, layer.conv.dw, p("conv.depthwise_conv"), biased = False)
-            read_ln(reads, layer.conv.conv_norm, p("conv.norm"))
-            read_pw(reads, layer.conv.pw2, p("conv.pointwise_conv2"))
-            read_ln(reads, layer.ff2.norm, p("norm_feed_forward2"))
-            reads.read(layer.ff2.linear1, p("feed_forward2.linear1.weight"))
-            reads.read(layer.ff2.linear2, p("feed_forward2.linear2.weight"))
-            read_ln(reads, layer.norm_out, p("norm_out"))
-        read_b(reads, m.encoder.proj, "encoder_projector")
-        reads.read(m.decoder.embed, "decoder.embedding.weight")
-        for i, cell in enumerate(m.decoder.cells):
-            reads.read(cell.ih.w, "decoder.lstm.weight_ih_l{}".format(i))
-            reads.read(cell.ih.bias, "decoder.lstm.bias_ih_l{}".format(i))
-            reads.read(cell.hh.w, "decoder.lstm.weight_hh_l{}".format(i))
-            reads.read(cell.hh.bias, "decoder.lstm.bias_hh_l{}".format(i))
-        read_b(reads, m.decoder.dec_proj, "decoder.decoder_projector")
-        read_b(reads, m.decoder.joint_head, "joint.head")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("encoder_projector.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
-            extra = read,
-        ),
-    ]
+def model(size = "0p6b", prompt = None):
+    """Nemotron-3.5 ASR Streaming of the size `size` names (`SIZES`), its
+    language prompt the id `prompt` where it is given (the release's
+    auto-detection where not)."""
+    if size not in SIZES:
+        fail("Nemotron ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if prompt != None:
+        c = amended(c, prompt = prompt)
+    return nemotron_asr(c)

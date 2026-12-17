@@ -1,9 +1,9 @@
 //! The latent driver: OpenAI's `/v1/images/generations` over a model that
 //! states a latent space and its schedule: its `schedule` reading, or the
-//! fact where it has none. Its text encoder reads a prompt as the model's
-//! `driver_args` write it ([`template`]).
+//! fact where it has none. Its text encoder reads a prompt as the route's
+//! `args` write it ([`template`]).
 //!
-//! `main` reads the request ([`inferlet_wire::images`]) and runs one flat
+//! `main` reads the request ([`compat::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text
 //! pass for every picture's prompt rows, rectified-flow Euler over each
 //! picture's latent (picture `i` seeded `seed + i`), the VAE's decode, and
@@ -12,11 +12,11 @@
 
 use std::collections::BTreeMap;
 
+use compat::{ApiError, Incoming, emit_error, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
 
-use chat::formats::latent as template;
+use compat::formats::latent as template;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
@@ -112,29 +112,20 @@ fn encode(
     Ok(out)
 }
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|args| template::of_args(args).map(drop)) {
-        return Ok(answer);
-    }
-    envelope
-        .asks_for("/v1/images/generations")
-        .map_err(emit_error)?;
-    let req = images::parse(&envelope.body).map_err(emit_error)?;
-    let template = template::of_args(&envelope.driver_args)
-        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let (pngs, trace) = generate(&req, &template).await.map_err(|e| {
-        if is_emitted(&e) {
-            return e;
-        }
-        emit_error(ApiError::openai_server(e))
-    })?;
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let incoming = Incoming::of(&req)?;
+    incoming.asks_for("/v1/images/generations")?;
+    let req = images::parse(&incoming.body)?;
+    let template = template::of_args(&args).map_err(ApiError::openai_server)?;
+    let (pngs, trace) = generate(&req, &template).await.map_err(compat::refusal)?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
-    Ok(images::body(envelope.time, &pngs, trace))
+    Ok(compat::reply(&images::body(incoming.time, &pngs, trace)))
 }
 
 async fn generate(
@@ -355,7 +346,8 @@ async fn generate(
             trace.passes.push("vae.decode".into());
         }
         let picture = pixels.take_frames(width, height, 1, 24.0)?;
-        pngs.push(picture.encode(ImageFormat::Png)?);
+        // The reply carries each PNG as base64 JSON, so it reads the bytes.
+        pngs.push(picture.encode(ImageFormat::Png)?.bytes());
     }
     pipe.close();
     Ok((pngs, trace))

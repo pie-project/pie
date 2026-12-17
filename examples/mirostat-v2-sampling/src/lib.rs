@@ -12,7 +12,7 @@
 //!     (`pivot_threshold(logits, rank_le(k_min))`).
 //!   - `k_min=0` (no floor override): the plain, degenerate control.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

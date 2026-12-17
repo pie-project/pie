@@ -1,207 +1,80 @@
-# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`): 32-layer RMSNorm +
-# biased SwiGLU ViT with 2D RoPE and spatial 2x2 patch merger feeding an M-RoPE
-# Qwen2.5 trunk with biased Q/K/V projections.
+# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`) as a family:
+# `def model(size, ...)` is the program its arguments name (`-a size=3b`),
+# `qwen25_vl(c)` the model of dimensions `c`. A 32-layer RMSNorm + biased
+# SwiGLU ViT with 2D RoPE and a spatial 2x2 patch merger (the part `vision`)
+# feeds an M-RoPE Qwen2.5 trunk with biased Q/K/V projections. Its weights
+# state no dtype: the deployment's precisions hold them; imported to a
+# target, the table, the head and the tower stay at the compute dtype. Its
+# kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/qwen25_vl.star`.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
-load("//lib/reads.poem", "flattened")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "residual_lora")
+load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-TEMPLATE = template("chatml", tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(
-    markers = [["<|im_end|>", "<|endoftext|>"]],
-    parts = {"vision": [["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]]},
+# The Qwen2.5 tokenizer: byte-level BPE, its 151643 merges' vocabulary then
+# 22 added tokens, each pinned where the release spells it.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151665,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|object_ref_start|>": 151646,
+        "<|object_ref_end|>": 151647,
+        "<|box_start|>": 151648,
+        "<|box_end|>": 151649,
+        "<|quad_start|>": 151650,
+        "<|quad_end|>": 151651,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|vision_pad|>": 151654,
+        "<|image_pad|>": 151655,
+        "<|video_pad|>": 151656,
+        "<tool_call>": 151657,
+        "</tool_call>": 151658,
+        "<|fim_prefix|>": 151659,
+        "<|fim_middle|>": 151660,
+        "<|fim_suffix|>": 151661,
+        "<|fim_pad|>": 151662,
+        "<|repo_name|>": 151663,
+        "<|file_sep|>": 151664,
+    },
 )
 
-SPECS = [
-    spec(
-        "qwen25-vl-3b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen2_5_vl",
-        parts = ["vision"],
-        layers = 36,
-        vocab = 151936,
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 11008,
-        tied = True,
-        theta = 1000000.0,
-        eps = 1e-6,
-        mrope_sections = [16, 24, 24],
-        vision = struct(
-            depth = 32,
-            hidden = 1280,
-            heads = 16,
-            inter = 3420,
-            patch = 14,
-            temporal = 2,
-            merge = 2,
-            eps = 1e-6,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-    ),
-    spec(
-        "qwen25-vl-7b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen2_5_vl",
-        parts = ["vision"],
-        layers = 28,
-        vocab = 152064,
-        hidden = 3584,
-        q_heads = 28,
-        kv_heads = 4,
-        head_dim = 128,
-        inter = 18944,
-        tied = False,
-        theta = 1000000.0,
-        eps = 1e-6,
-        mrope_sections = [16, 24, 24],
-        vision = struct(
-            depth = 32,
-            hidden = 1280,
-            heads = 16,
-            inter = 3420,
-            patch = 14,
-            temporal = 2,
-            merge = 2,
-            eps = 1e-6,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-    ),
-    spec(
-        "qwen25-vl-72b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen2_5_vl",
-        parts = ["vision"],
-        layers = 80,
-        vocab = 152064,
-        hidden = 8192,
-        q_heads = 64,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 29568,
-        tied = False,
-        theta = 1000000.0,
-        eps = 1e-6,
-        mrope_sections = [16, 24, 24],
-        vision = struct(
-            depth = 32,
-            hidden = 1280,
-            heads = 16,
-            inter = 3456,
-            patch = 14,
-            temporal = 2,
-            merge = 2,
-            eps = 1e-6,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-    ),
-    spec(
-        "qwen25-vl-32b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen2_5_vl",
-        parts = ["vision"],
-        layers = 64,
-        vocab = 152064,
-        hidden = 5120,
-        q_heads = 40,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 27648,
-        tied = False,
-        theta = 1000000.0,
-        eps = 1e-6,
-        mrope_sections = [16, 24, 24],
-        vision = struct(
-            depth = 32,
-            hidden = 1280,
-            heads = 16,
-            inter = 3456,
-            patch = 14,
-            temporal = 2,
-            merge = 2,
-            eps = 1e-6,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-    ),
-    spec(
-        "qwen25-vl-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen2_5_vl",
-        parts = ["vision"],
-        layers = 4,
-        vocab = 32768,
-        hidden = 1024,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 2048,
-        tied = True,
-        theta = 1000000.0,
-        eps = 1e-6,
-        mrope_sections = [16, 24, 24],
-        vision = struct(
-            depth = 4,
-            hidden = 512,
-            heads = 8,
-            inter = 1024,
-            patch = 14,
-            temporal = 2,
-            merge = 2,
-            eps = 1e-6,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-]
+# The tower's frames: 14-pixel patches, two frames deep, merged 2x2.
+PATCH = 14
+TEMPORAL = 2
+MERGE = 2
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
 
-# Submodules: RMSNorm + SwiGLU 2D-RoPE ViT block, patch merger, biased-QKV
-# M-RoPE GQA attention, and Qwen2.5 decoder layer.
+# How a still is cut: into 14x14 patches in 2x2 merge blocks, its tokens
+# placed by M-RoPE.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = True,
+    mean = MEAN,
+    std = STD,
+)
 
-def vision_block(th, ti, heads, eps, dt):
+def vision_block(th, ti, heads, eps):
     head_dim = th // heads
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
-        norm1 = rmsnorm(th, dt, eps = eps),
-        qkv = linear(th, 3 * th, dt, bias = dt),
-        proj = linear(th, th, dt, bias = dt),
-        norm2 = rmsnorm(th, dt, eps = eps),
-        mlp = swiglu(th, ti, dt, bias = dt),
+        norm1 = rmsnorm(th, eps = eps),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = rmsnorm(th, eps = eps),
+        mlp = swiglu(th, ti, bias = True, group = "tower"),
     )
 
-    def forward(s, y, grid, segments):
+    def forward(s, y, grid, segments, windows):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
         q, k = ops.elemwise.rope(
             q,
@@ -211,65 +84,108 @@ def vision_block(th, ti, heads, eps, dt):
             rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
             k = k,
         )
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        if windows == None:
+            o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        else:
+            w = windows
+            qx = ops.gather.concat_cols([ops.elemwise.scale(sm_scale, q), w.q_extra]).gather_cols(w.q_at)
+            kx = ops.gather.concat_cols([k, w.k_extra]).gather_cols(w.q_at)
+            vx = ops.gather.concat_cols([v, w.v_extra]).gather_cols(w.v_at)
+            o = ops.attn.dense(qx, kx, vx, segments, w.width, 1.0).gather_cols(w.o_at)
         y = residual_add(s.proj(o), y)
         return residual_add(s.mlp(s.norm2(y)), y)
 
     return module(s, forward)
 
-def vision_merger(th, out, merge, eps, dt):
-    merged = merge * merge * th
+# A windowed block's window: 112 pixels, 8 x 8 patches, laid from the
+# still's top left.
+WINDOW = 112 // PATCH
+
+def window_geometry(grid, th, heads):
+    """How a windowed block's heads read only their window's rows: each head
+    of `hd` widens by six columns, the query's `[2 L wh, -L, -L, 2 L ww, -L,
+    -L]` and the key's `[wh, hi(wh^2), lo(wh^2), ww, hi(ww^2), lo(ww^2)]`
+    (`wh`, `ww` its window's row and column, a square split so each part is
+    exact in bf16), so the product adds `-L ((wh - wh')^2 + (ww - ww')^2)`
+    up to the query's constant and a key of another window weighs nothing.
+    The query is scaled ahead of the widening, the attention at 1."""
+    hd = th // heads
+    width = hd + 6
+    big = 32.0
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    wh, ww = (ph / float(WINDOW)).floor(), (pw / float(WINDOW)).floor()
+
+    def square(x):
+        sq = x * x
+        hi = (sq / 16.0).floor() * 16.0
+        return [hi, sq - hi]
+
+    neg = fill_like(ph, -big)
+    q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
+    k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
+    c = iota_like(ph, heads * width)
+    h = (c / float(width)).floor()
+    d = c - h * float(width)
+    oc = iota_like(ph, th)
+    oh = (oc / float(hd)).floor()
+    return struct(
+        width = width,
+        q_extra = q_extra.cast(dtype.bf16),
+        k_extra = k_extra.cast(dtype.bf16),
+        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
+        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(th - hd)),
+        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(th))),
+        o_at = oh * float(width) + (oc - oh * float(hd)),
+    )
+
+def vision_merger(th, out, eps):
+    merged = MERGE * MERGE * th
     s = struct(
-        ln_q = rmsnorm(th, dt, eps = eps),
-        fc1 = linear(merged, merged, dt, bias = dt),
-        fc2 = linear(merged, out, dt, bias = dt),
+        ln_q = rmsnorm(th, eps = eps),
+        fc1 = linear(merged, merged, bias = True, group = "tower"),
+        fc2 = linear(merged, out, bias = True, group = "tower"),
     )
 
     def forward(s, y):
-        folded = ops.gather.merge_rows(s.ln_q(y), merge)
+        folded = ops.gather.merge_rows(s.ln_q(y), MERGE)
         return s.fc2(ops.elemwise.gelu(s.fc1(folded), False))
 
     return module(s, forward)
 
-def vision_tower(v, out, dt):
+def vision_tower(v, out):
     th = v.hidden
-    patch_width = 3 * v.temporal * v.patch * v.patch
+    patch_width = 3 * TEMPORAL * PATCH * PATCH
     s = struct(
-        patch_embed = linear(patch_width, th, dt),
-        blocks = [vision_block(th, v.inter, v.heads, v.eps, dt) for _ in range(v.depth)],
-        merger = vision_merger(th, out, v.merge, v.eps, dt),
+        patch_embed = linear(patch_width, th, group = "tower"),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        merger = vision_merger(th, out, v.eps),
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(
-            inputs.pixels(3 * v.patch * v.patch),
-            [0.48145466, 0.4578275, 0.40821073],
-            [0.26862954, 0.26130258, 0.27577711],
-            "chw",
-            v.temporal,
-        )
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
-        for b in s.blocks:
-            y = b(y, grid, segments)
+        windows = window_geometry(grid, th, v.heads)
+        for i, b in enumerate(s.blocks):
+            y = b(y, grid, segments, None if i in v.full else windows)
         return s.merger(y)
 
     return module(s, forward)
 
-def qwen25_attention(c, proj_dt, dense_dt, kv_dt, vision):
+def qwen25_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    mode = rotary.mrope(c.mrope_sections, "blocked", hd) if vision else rotary.full()
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, proj_dt, bias = dense_dt),
-        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt, bias = dense_dt),
-        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt, bias = dense_dt),
-        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        q_proj = linear(c.hidden, c.q_heads * hd, bias = True),
+        k_proj = linear(c.hidden, c.kv_heads * hd, bias = True),
+        v_proj = linear(c.hidden, c.kv_heads * hd, bias = True),
+        o_proj = linear(c.q_heads * hd, c.hidden),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
-    def forward(s, x, inputs, positions):
+    def forward(s, x, inputs, positions, vision):
+        mode = rotary.mrope(c.mrope_sections, "sections", hd) if vision else rotary.full()
         pages = inputs.kv(s.kv)
         q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, mode, k = s.k_proj(x))
         ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
@@ -278,143 +194,152 @@ def qwen25_attention(c, proj_dt, dense_dt, kv_dt, vision):
 
     return module(s, forward)
 
-def decoder_layer(c, proj_dt, dense_dt, kv_dt, vision):
+def decoder_layer(c):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = qwen25_attention(c, proj_dt, dense_dt, kv_dt, vision),
+        attn = qwen25_attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, proj_dt),
+        mlp = swiglu(c.hidden, c.inter),
         lora = residual_lora(c.hidden),
     )
 
-    def forward(s, y, inputs, positions):
+    def forward(s, y, inputs, positions, vision):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.lora(x, s.attn(x, inputs, positions, vision))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
-# Root model: Qwen2.5-VL.
-
-def model(c, deploy):
-    r = roles(deploy, "proj", exact = True)
-    proj_dt = r.proj
-    dense_dt = compute(proj_dt)
-    n_layers = deploy.layers or c.layers
-    build_tower = ("vision" in deploy.parts) and c.vision != None
-
+def qwen25_vl(c, layers = None):
+    """The Qwen2.5-VL model of dimensions `c`, `layers` deep (`c.layers` if
+    none), its vision tower the part `vision`."""
+    layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        head = None if c.tied else linear(c.hidden, c.vocab, dense_dt),
-        layers = [decoder_layer(c, proj_dt, dense_dt, deploy.kv, build_tower) for _ in range(n_layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(c) for _ in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tower = vision_tower(c.vision, c.hidden, dense_dt) if build_tower else None,
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
-        towered = s.tower(inputs) if s.tower != None else None
+        vision = s.tower != None
+        towered = s.tower(inputs) if vision else None
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
-        positions = inputs.mrope_positions() if s.tower != None else inputs.positions()
+        positions = inputs.mrope_positions() if vision else inputs.positions()
         for layer in s.layers:
-            y = layer(y, inputs, positions)
+            y = layer(y, inputs, positions, vision)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
-    return module(s, forward)
+    # Imported to `target`: the projections at the target, the rest at the
+    # compute dtype.
+    def precisions(target):
+        held = {"table": compute(target), "tower": compute(target)}
+        if not c.tied:
+            held["head"] = compute(target)
+        return held
 
-# Domain metadata: vision framing and resize bounds.
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"vision": "tower"},
+        media = {"vision": IMAGE},
+        precisions = precisions,
+    )
 
-def media(c, deploy):
-    if "vision" not in deploy.parts or c.vision == None:
-        return None
-    patch, merge = c.vision.patch, c.vision.merge
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Qwen2.5-VL 3B (`Qwen/Qwen2.5-VL-3B-Instruct`), its vision tower a part a deployment may serve without.
+    "3b": struct(
+        vocab = 151936,
+        hidden = 2048,
+        layers = 36,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 11008,
+        tied = True,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6, full = [7, 15, 23, 31]),
+    ),
+    # Qwen2.5-VL 7B (`Qwen/Qwen2.5-VL-7B-Instruct`), its vision tower a part a deployment may serve without.
+    "7b": struct(
+        vocab = 152064,
+        hidden = 3584,
+        layers = 28,
+        q_heads = 28,
+        kv_heads = 4,
+        head_dim = 128,
+        inter = 18944,
+        tied = False,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6, full = [7, 15, 23, 31]),
+    ),
+    # Qwen2.5-VL 32B (`Qwen/Qwen2.5-VL-32B-Instruct`), its vision tower a part a deployment may serve without.
+    "32b": struct(
+        vocab = 152064,
+        hidden = 5120,
+        layers = 64,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 27648,
+        tied = False,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6, full = [7, 15, 23, 31]),
+    ),
+    # Qwen2.5-VL 72B (`Qwen/Qwen2.5-VL-72B-Instruct`), its vision tower a part a deployment may serve without.
+    "72b": struct(
+        vocab = 152064,
+        hidden = 8192,
+        layers = 80,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 29568,
+        tied = False,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6, full = [7, 15, 23, 31]),
+    ),
+    # Qwen2.5-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
+    "mini": struct(
+        vocab = 32768,
+        hidden = 1024,
+        layers = 4,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 2048,
+        tied = True,
+        theta = 1000000.0,
+        eps = 1e-6,
+        mrope_sections = [16, 24, 24],
+        vision = struct(depth = 4, hidden = 512, heads = 8, inter = 1024, eps = 1e-6, full = [1, 3]),
+    ),
+}
 
-    def smart_resize(h, w, factor, min_pixels, max_pixels):
-        long, short = max(h, w), min(h, w)
-        if short <= 0 or long > 200 * short:
-            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
-        round_f = lambda x: int(x / factor + 0.5) * factor
-        floor_f = lambda x: int(x / factor) * factor
-        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
-        h_bar, w_bar = round_f(h), round_f(w)
-        if h_bar * w_bar > max_pixels:
-            beta = sqrt(h * w / max_pixels)
-            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
-        elif h_bar * w_bar < min_pixels:
-            beta = sqrt(min_pixels / (h * w))
-            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
-        return (h_bar, w_bar)
-
-    return struct(image = struct(
-        patch = patch,
-        block = merge,
-        mrope = True,
-        prefix = "<|vision_start|>",
-        placeholder = "<|image_pad|>",
-        suffix = "<|vision_end|>",
-        frame = lambda h, w, budget: smart_resize(h, w, patch * merge, 3136, 12845056),
-    ))
-
-# How a Qwen2.5-VL checkpoint is laid out (Hugging Face safetensors).
-
-def checkpoints(m):
-    c = m.spec
-    states = {
-        "hidden_size": c.hidden,
-        "vocab_size": c.vocab,
-        "num_hidden_layers": len(m.layers),
-        "num_attention_heads": c.q_heads,
-        "num_key_value_heads": c.kv_heads,
-        "intermediate_size": c.inter,
-        "rms_norm_eps": c.eps,
-        "rope_theta": c.theta,
-    }
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        reads.read(m.embed, "model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.norm.weight")
-        if m.head != None:
-            reads.read(m.head, "lm_head.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            read_b(reads, w.attn.q_proj, n("self_attn.q_proj"))
-            read_b(reads, w.attn.k_proj, n("self_attn.k_proj"))
-            read_b(reads, w.attn.v_proj, n("self_attn.v_proj"))
-            reads.read(w.attn.o_proj, n("self_attn.o_proj.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-        if m.tower != None:
-            t = m.tower
-            reads.read_expr(t.patch_embed, flattened("visual.patch_embed.proj.weight", t.patch_embed.shape))
-            for i, b in enumerate(t.blocks):
-                bn = lambda leaf: "visual.blocks.{}.{}".format(i, leaf)
-                reads.read(b.norm1.w, bn("norm1.weight"))
-                read_b(reads, b.qkv, bn("attn.qkv"))
-                read_b(reads, b.proj, bn("attn.proj"))
-                reads.read(b.norm2.w, bn("norm2.weight"))
-                read_b(reads, b.mlp.gate, bn("mlp.gate_proj"))
-                read_b(reads, b.mlp.up, bn("mlp.up_proj"))
-                read_b(reads, b.mlp.down, bn("mlp.down_proj"))
-            reads.read(t.merger.ln_q.w, "visual.merger.ln_q.weight")
-            read_b(reads, t.merger.fc1, "visual.merger.mlp.0")
-            read_b(reads, t.merger.fc2, "visual.merger.mlp.2")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.embed_tokens.weight") and has("visual.merger.ln_q.weight"),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "3b", layers = None, kv_dtype = None):
+    """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first ones), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Qwen2.5-VL is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
+    return qwen25_vl(c, layers = layers)

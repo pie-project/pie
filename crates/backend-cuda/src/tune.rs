@@ -119,7 +119,7 @@ pub fn load_traced(
     shape: impl FnOnce(&poem_ir::Trace) -> Shape,
 ) -> Result<(crate::Shell, poem_ir::Trace), String> {
     use poem::Platform;
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, tp, Platform::Cuda)
         .map_err(|e| e.to_string())?;
     drop(source);

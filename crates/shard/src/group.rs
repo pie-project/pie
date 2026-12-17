@@ -916,20 +916,6 @@ impl ShardGroup {
             loaded.caps.limits.dispatch_depth =
                 loaded.caps.limits.dispatch_depth.max(self.spec.wave_depth);
         }
-        // A block drafter lies on the stage its head does (a pipeline's
-        // last): the group drafts as that stage states, whichever shard owns
-        // the plan.
-        if loaded.caps.draft_block == 0
-            && let Some(drafter) = self
-                .facts
-                .values()
-                .map(|f| &f.loaded.caps)
-                .find(|caps| caps.draft_block > 0)
-        {
-            loaded.caps.draft_block = drafter.draft_block;
-            loaded.caps.draft_mask_token = drafter.draft_mask_token;
-            loaded.caps.draft_proposals_from = drafter.draft_proposals_from;
-        }
         if self.facts.len() > 1 {
             let (orig_tok, orig_lanes) =
                 (loaded.caps.limits.max_tokens, loaded.caps.limits.max_lanes);
@@ -955,6 +941,10 @@ impl ShardGroup {
                     min_bound(loaded.caps.limits.max_clips, lim.max_clips);
                 loaded.caps.limits.max_voxel_rows =
                     min_bound(loaded.caps.limits.max_voxel_rows, lim.max_voxel_rows);
+                loaded.caps.limits.mask_bits = match (loaded.caps.limits.mask_bits, lim.mask_bits) {
+                    (0, x) | (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
                 if let Some(c) = f.fire_ceiling {
                     loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(c.lanes);
                     loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(c.tokens);
@@ -2824,6 +2814,7 @@ mod tests {
                 ordinal: 0,
                 frames_in_flight: 2,
                 steps: engine::StepRules::default(),
+                contract: None,
             },
             comm: comm::CommConfig::default(),
             global_analysis: None,
@@ -3197,6 +3188,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: engine::StepRules::default(),
+            contract: None,
         };
         let get_folds = |snap: &BTreeMap<u32, ShardLiveSnapshot>, sid: u32| -> u64 {
             snap[&sid]
@@ -3550,6 +3542,7 @@ mod tests {
                 ordinal: 0,
                 frames_in_flight: 1,
                 steps: engine::StepRules::default(),
+                contract: None,
             },
             comm: comm::CommConfig::default(),
             global_analysis: None,
@@ -3669,6 +3662,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: engine::StepRules::default(),
+            contract: None,
         };
         let make_plan = |tp_rank: u32| ShardLoadPlan {
             handshake: engine::wire::ShardHandshake::default(),

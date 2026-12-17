@@ -1,11 +1,14 @@
 //! The deployments tests name, in every crate that compiles a model: those
 //! [`crate::catalog::deployment`] spells, and a program held at a mix of
 //! precisions, which no one target is. A server reads a mix from the
-//! checkpoint that stores it; a test without one names it, and the mixes
-//! are stated for tests alone in `tests/mixes.json`, not here.
+//! checkpoint that stores it; a test without one names the precision of each
+//! group itself, after an `@`:
+//! `{deployment}@{group}={precision},...`, e.g.
+//! `gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4`. A group is a group of the
+//! program's weights, or every weight whose name ends so (`.gate_up.gate`),
+//! the later over the earlier; a group not named is bf16.
 
-use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use poem::Precision;
 use poem::star::{Deploy, Knobs, Program, Source, precision_of};
@@ -13,33 +16,8 @@ use poem_ir::Dtype;
 
 use crate::catalog::{self, Deployment};
 
-/// A mix (`tests/mixes.json`, which says what one is): the entries it is
-/// held in, by how their names start; its precisions as a name spells them;
-/// and the precision each group of weights is held at, or each weight whose
-/// name ends so, the later over the earlier.
-#[derive(serde::Deserialize)]
-struct Mix {
-    entry: String,
-    precisions: String,
-    groups: Vec<(String, String)>,
-}
-
-/// The mixes tests name, read from the checkout the tests run in.
-static MIXES: LazyLock<Vec<Mix>> = LazyLock::new(|| {
-    #[derive(serde::Deserialize)]
-    struct Mixes {
-        mixes: Vec<Mix>,
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mixes.json");
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|why| panic!("{} is not read: {why}", path.display()));
-    let mixes: Mixes = serde_json::from_str(&text)
-        .unwrap_or_else(|why| panic!("{} does not parse: {why}", path.display()));
-    mixes.mixes
-});
-
-/// The deployment `name` spells: one [`catalog::deployment`] knows, else
-/// [`mixed`].
+/// The deployment `name` spells: a mix ([`mixed`]), else one
+/// [`catalog::deployment`] knows.
 ///
 /// # Panics
 ///
@@ -49,38 +27,55 @@ static MIXES: LazyLock<Vec<Mix>> = LazyLock::new(|| {
 pub fn deployment(name: &str) -> Deployment {
     mixed(name)
         .or_else(|| catalog::deployment(name).cloned())
-        .or_else(|| catalog::repository().parse(name))
+        .or_else(|| catalog::parse(name))
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
 }
 
-/// The deployment `name` spells by one of the mixes (`tests/mixes.json`):
-/// `{entry}-{parts}-{precisions}-kv-{kv}`.
+/// `name` with deploy `words` (`-tp2`, `-l1`) after its own, before the
+/// groups a mix states.
+#[must_use]
+pub fn with(name: &str, words: &str) -> String {
+    match name.split_once('@') {
+        Some((named, groups)) => format!("{named}{words}@{groups}"),
+        None => format!("{name}{words}"),
+    }
+}
+
+/// The mix `name` spells (`{deployment}@{group}={precision},...`), named
+/// as the deployment before the `@`; `None` where it states no groups.
 ///
 /// # Panics
 ///
-/// Where its program does not serve it.
+/// Where the deployment before the `@` is spelled by no program, a group is
+/// not `group=precision`, or its program does not serve it.
 #[must_use]
 pub fn mixed(name: &str) -> Option<Deployment> {
-    let (entry, deploy, groups) = name.split_once('-').and_then(|(entry, rest)| {
-        let held = |mix: &&Mix| {
-            let words = format!("-{}-kv-", mix.precisions);
-            entry.starts_with(&mix.entry) && format!("-{rest}").contains(&words)
-        };
-        let mix = MIXES.iter().find(held)?;
-        Some((entry, catalog::spelled_deploy(entry, rest)?, &mix.groups))
-    })?;
-    let groups: Vec<(&str, &str)> = (groups.iter())
-        .map(|(group, word)| (group.as_str(), word.as_str()))
+    let (name, groups) = name.split_once('@')?;
+    let groups: Vec<(&str, &str)> = groups
+        .split(',')
+        .map(|group| {
+            group
+                .split_once('=')
+                .unwrap_or_else(|| panic!("`{group}` of `{name}` is no `group=precision`"))
+        })
         .collect();
+    let (entry, rest) = name
+        .split_once('-')
+        .unwrap_or_else(|| panic!("`{name}` spells no deployment"));
+    let deploy = catalog::spelled_deploy(entry, rest)
+        .unwrap_or_else(|| panic!("`{name}` spells no deployment of `{entry}`"));
     Some(of_groups(name, entry, deploy, &groups))
 }
 
 /// The repository's program `entry` served as `deploy` states under `name`,
 /// each of `groups` held at its precision.
 fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
-    let program = Program::open(
+    let (stem, args) =
+        catalog::spelled_program(entry).unwrap_or_else(|| panic!("`{entry}` spells no program"));
+    let program = Program::open_with_args(
         &Source::dir(catalog::models_dir()),
-        &format!("{entry}.poem"),
+        &format!("{stem}.poem"),
+        &args,
     )
     .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
     let mut knobs = Knobs {

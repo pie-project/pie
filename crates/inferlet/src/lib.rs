@@ -29,7 +29,7 @@ impl<T> Context<T> for Option<T> {
 pub use serde;
 pub use serde_json;
 
-pub use inferlet_macros::main;
+pub use inferlet_macros::{driver, main};
 
 wit_bindgen::generate!({
     path: "wit",
@@ -40,11 +40,50 @@ wit_bindgen::generate!({
 
 pub use wit_bindgen;
 
+/// The bindings of `world driver`: its imports are the crate's own, and it
+/// exports `handler`, which [`driver`] implements.
+#[doc(hidden)]
+pub mod driver_world {
+    wit_bindgen::generate!({
+        path: "wit",
+        world: "driver",
+        pub_export_macro: true,
+        export_macro_name: "export_driver",
+        default_bindings_module: "::inferlet::driver_world",
+        with: {
+            "pie:inferlet/types@0.3.0": crate::pie::inferlet::types,
+            "pie:inferlet/model@0.3.0": crate::pie::inferlet::model,
+            "pie:inferlet/tokenizer@0.3.0": crate::pie::inferlet::tokenizer,
+            "pie:inferlet/pipeline@0.3.0": crate::pie::inferlet::pipeline,
+            "pie:inferlet/working-set@0.3.0": crate::pie::inferlet::working_set,
+            "pie:inferlet/channel@0.3.0": crate::pie::inferlet::channel,
+            "pie:inferlet/forward@0.3.0": crate::pie::inferlet::forward,
+            "pie:inferlet/grammar@0.3.0": crate::pie::inferlet::grammar,
+            "pie:inferlet/media@0.3.0": crate::pie::inferlet::media,
+            "pie:inferlet/frames@0.3.0": crate::pie::inferlet::frames,
+            "pie:inferlet/session@0.3.0": crate::pie::inferlet::session,
+            "pie:inferlet/system@0.3.0": crate::pie::inferlet::system,
+            "pie:inferlet/blob@0.3.0": crate::pie::inferlet::blob,
+            "pie:inferlet/serve@0.3.0": crate::pie::inferlet::serve,
+            "wasi:http/types@0.3.0": crate::wasi::http::types,
+            "wasi:http/client@0.3.0": crate::wasi::http::client,
+            "wasi:clocks/types@0.3.0": crate::wasi::clocks::types,
+            "wasi:clocks/monotonic-clock@0.3.0": crate::wasi::clocks::monotonic_clock,
+            "wasi:clocks/system-clock@0.3.0": crate::wasi::clocks::system_clock,
+            "wasi:filesystem/types@0.3.0": crate::wasi::filesystem::types,
+            "wasi:filesystem/preopens@0.3.0": crate::wasi::filesystem::preopens,
+        },
+    });
+}
+
+pub mod serve;
+pub use serve::{Request, Response};
+
 pub use pie::inferlet::types;
 
 pub mod beam;
 pub mod eta;
-pub mod facts;
+pub mod meta;
 /// The standard sampler's stage bodies ([`eta_dsl::sampler`]).
 pub use eta_dsl::sampler;
 pub mod date;
@@ -59,20 +98,17 @@ pub mod step;
 pub mod tokenizer;
 pub mod trigger;
 
-pub mod chat;
-
 pub mod latent;
 
 pub mod model {
-    pub use crate::facts::{
-        BlockDrafter, Fact, FactValue, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
-        draft_block, fact, facts, latent, schedule,
+    pub use crate::meta::{
+        BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
+        conditions, draft_block, draft_depth, latent, meta_value, schedule,
     };
     pub use crate::pie::inferlet::model::{
-        Condition, Encoding, InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl,
-        architecture, channel_capacity, conditions, draft_depth, frame_size, frames_in_flight,
-        kv_page_size, lane, max_pass_rows, max_sequence_tokens, name, output_vocab_size,
-        rs_state_size, run_ahead_window, switches,
+        InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,
+        frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows, max_sequence_tokens, meta,
+        name, output_vocab_size, rs_state_size, run_ahead_window, switches,
     };
 
     /// What a lane under these `(name, value)` switches binds.
@@ -125,6 +161,7 @@ pub(crate) fn handle_marker<'de, D: serde::Deserializer<'de>>(
 }
 
 pub mod frames {
+    pub use crate::pie::inferlet::blob::Blob;
     pub use crate::pie::inferlet::frames::{AudioFormat, Frames, ImageFormat, Pcm};
     use crate::pie::inferlet::session::{self, Handle, HandleKind};
 
@@ -211,6 +248,7 @@ pub mod grammar {
 }
 
 pub mod media {
-    pub use crate::pie::inferlet::forward::MediaSpan as Span;
-    pub use crate::pie::inferlet::media::{Audio, Image, Video};
+    pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
+    pub use crate::pie::inferlet::frames::{Filter, Frames};
+    pub use crate::pie::inferlet::media::{Audio, Image};
 }

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Writes a random Qwen3.5 snapshot the `qwen35_tiny` model entry imports.
+"""Writes a random Qwen3.5 snapshot the `qwen35(size=tiny)` model entry imports.
 
     python3 scripts/tiny_qwen35.py <out-dir> [--tokenizer <dir-with-tokenizer.json>]
 
-The tensors follow the Transformers spelling, at the `qwen35_tiny` entry's
+The tensors follow the Transformers spelling, at the `qwen35(size=tiny)` entry's
 dimensions.
 The weights are small random bf16 values, so the model serves any prompt and says
 nothing in particular; the tokenizer beside it is the real Qwen3.5 one, fetched from
 Hugging Face when no `--tokenizer` directory is given. Then:
 
-    ztensor import <out-dir> --spec qwen35_tiny --weights bf16
+    ztensor import --arch qwen35.poem -a size=tiny <out-dir> -o tiny.zt
 
-and serve the artifact by the entry (`[model] spec = "qwen35_tiny"`).
+and serve the artifact by the same architecture and arguments
+(`pie-server --arch qwen35.poem -a size=tiny --weights tiny.zt`).
 """
 import argparse
 import json

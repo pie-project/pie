@@ -1,160 +1,58 @@
-# Inkling and Inkling-Small, each with its miniature of seven layers and
-# eight experts, which reads a prefix of the whole model's checkpoint.
+# Inkling: `def model(size, layers, experts, kv_dtype)` is the program its
+# arguments name (`-a size=small`), `inkling(c)` the model of dimensions
+# `c`. Attention with a relative
+# bias over a local window, every `c.global_every`th layer over a longer
+# reach; short convolutions on its keys, values and both residual branches;
+# leading dense layers, then routed experts with sink experts always taken.
+# Its weights state no dtype: the deployment's precisions hold them; its kv
+# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
+# dtype. A deployment importing to
+# 4-bit codes lays them on the MLPs (the group `mlp`: dense, routed and
+# shared) alone, the rest at the compute dtype. A miniature reads the first
+# layers and experts of the whole model's checkpoint.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
-load("//lib/reads.poem", "flattened")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/peft.poem", "lora")
 
-TEMPLATE = template("inkling")
-TOKENIZER = tokenizer(markers = [
-    ["<|content_model_end_sampling|>", "<|endoftext|>"],
-    ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>"],
-])
+# Inkling's tokenizer: byte-level BPE under its split, its 199998 merges'
+# vocabulary then 60 added tokens, each pinned where the release spells it.
+# A word the vocabulary holds whole is taken whole, unmerged (the
+# release's `ignore_merges`).
+SPLIT = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
-SPECS = [
-    spec(
-        "inkling",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 66,
-        vocab = 200058,
-        embed_vocab = 201024,
-        hidden = 6144,
-        heads = 64,
-        head_dim = 128,
-        local_kv_heads = 16,
-        global_kv_heads = 8,
-        d_rel = 16,
-        window = 512,
-        global_extent = 1024,
-        conv_width = 4,
-        global_every = 6,
-        dense_layers = 2,
-        dense_inter = 24576,
-        experts = 256,
-        top_k = 6,
-        sink = 2,
-        moe_inter = 3072,
-        route_scale = 8.0,
-        mup = 24.0,
-        norm_eps = 1e-6,
-        log_floor = 128000,
-        log_alpha = 0.1,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-        ],
+UNUSED = [200007, 200009] + list(range(200011, 200020)) + [200021] + list(range(200025, 200028)) + list(range(200029, 200043)) + list(range(200044, 200049)) + list(range(200050, 200057))
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 200058,
+    split = SPLIT,
+    prefer_whole_token = True,
+    specials = dict(
+        {
+            "<|unused|>": 199998,
+            "<|endoftext|>": 199999,
+            "<|message_user|>": 200000,
+            "<|message_model|>": 200001,
+            "<|message_system|>": 200002,
+            "<|message_tool|>": 200003,
+            "<|content_text|>": 200004,
+            "<|content_image|>": 200005,
+            "<|content_model_end_sampling|>": 200006,
+            "<|content_thinking|>": 200008,
+            "<|end_message|>": 200010,
+            "<|content_audio_input|>": 200020,
+            "<|content_tool_error|>": 200022,
+            "<|audio|>": 200023,
+            "<|content_xml|>": 200024,
+            "<|begin_of_text|>": 200028,
+            "<|audio_end|>": 200043,
+            "<|content_invoke_tool_json|>": 200049,
+            "<|content_invoke_tool_text|>": 200057,
+        },
+        **{"<|unused_{}|>".format(i): i for i in UNUSED}
     ),
-    spec(
-        "inkling-mini-l7-e8",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 7,
-        vocab = 200058,
-        embed_vocab = 201024,
-        hidden = 6144,
-        heads = 64,
-        head_dim = 128,
-        local_kv_heads = 16,
-        global_kv_heads = 8,
-        d_rel = 16,
-        window = 512,
-        global_extent = 1024,
-        conv_width = 4,
-        global_every = 6,
-        dense_layers = 2,
-        dense_inter = 24576,
-        experts = 8,
-        top_k = 6,
-        sink = 2,
-        moe_inter = 3072,
-        route_scale = 8.0,
-        mup = 24.0,
-        norm_eps = 1e-6,
-        log_floor = 128000,
-        log_alpha = 0.1,
-    ),
-    spec(
-        "inkling-small",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 42,
-        vocab = 200058,
-        embed_vocab = 201024,
-        hidden = 4096,
-        heads = 32,
-        head_dim = 128,
-        local_kv_heads = 8,
-        global_kv_heads = 8,
-        d_rel = 16,
-        window = 512,
-        global_extent = 1024,
-        conv_width = 4,
-        global_every = 6,
-        dense_layers = 2,
-        dense_inter = 16384,
-        experts = 256,
-        top_k = 6,
-        sink = 2,
-        moe_inter = 2048,
-        route_scale = 8.0,
-        mup = 16.0,
-        norm_eps = 1e-6,
-        log_floor = 128000,
-        log_alpha = 0.1,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            # Attention, norms, convs, the router and the tables in bf16;
-            # the MLPs (dense, routed and shared) as 4-bit affine codes, from
-            # the bf16 or NVFP4 release alike.
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "inkling-small-mini-l7-e8",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "inkling",
-        layers = 7,
-        vocab = 200058,
-        embed_vocab = 201024,
-        hidden = 4096,
-        heads = 32,
-        head_dim = 128,
-        local_kv_heads = 8,
-        global_kv_heads = 8,
-        d_rel = 16,
-        window = 512,
-        global_extent = 1024,
-        conv_width = 4,
-        global_every = 6,
-        dense_layers = 2,
-        dense_inter = 16384,
-        experts = 8,
-        top_k = 6,
-        sink = 2,
-        moe_inter = 2048,
-        route_scale = 8.0,
-        mup = 16.0,
-        norm_eps = 1e-6,
-        log_floor = 128000,
-        log_alpha = 0.1,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-        ],
-    ),
-]
+)
 
 def short_conv(channels, width):
     s = struct(
@@ -167,12 +65,12 @@ def short_conv(channels, width):
 
     return module(s, forward)
 
-def dense_mlp(c, w):
+def dense_mlp(c):
     iw = c.dense_inter
     s = struct(
-        gate = linear(c.hidden, iw, w),
-        up = linear(c.hidden, iw, w),
-        down = linear(iw, c.hidden, w),
+        gate = linear(c.hidden, iw, group = "mlp"),
+        up = linear(c.hidden, iw, group = "mlp"),
+        down = linear(iw, c.hidden, group = "mlp"),
         scale = weight([1]),
     )
 
@@ -182,17 +80,17 @@ def dense_mlp(c, w):
 
     return module(s, forward)
 
-def moe_mlp(c, w, bank_dt):
+def moe_mlp(c):
     bank = c.experts + c.sink
     mi = c.moe_inter
     fan = c.top_k + c.sink
     s = struct(
-        router = linear(c.hidden, bank, w),
+        router = linear(c.hidden, bank, group = "router"),
         bias = weight([c.experts], dtype.f32),
         scale = weight([1], dtype.f32),
         # Each expert's gate rows, then its up rows.
-        gate_up = expert_bank(bank, 2 * mi, c.hidden, bank_dt),
-        down = expert_bank(bank, c.hidden, mi, bank_dt),
+        gate_up = expert_bank(bank, 2 * mi, c.hidden, None, group = "mlp"),
+        down = expert_bank(bank, c.hidden, mi, None, group = "mlp"),
     )
 
     def forward(s, x):
@@ -210,7 +108,7 @@ def moe_mlp(c, w, bank_dt):
 
     return module(s, forward)
 
-def decoder_layer(l, c, w, mlp_dt, kv_dt):
+def decoder_layer(l, c):
     hd = c.head_dim
     q_w = c.heads * hd
     r_w = c.heads * c.d_rel
@@ -224,11 +122,11 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
     kv_w = kv_heads * hd
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        q_proj = linear(c.hidden, q_w, w),
-        k_proj = linear(c.hidden, kv_w, w),
-        v_proj = linear(c.hidden, kv_w, w),
-        r_proj = linear(c.hidden, r_w, w),
-        o_proj = lora(linear(q_w, c.hidden, w)),
+        q_proj = linear(c.hidden, q_w, group = "proj"),
+        k_proj = linear(c.hidden, kv_w, group = "proj"),
+        v_proj = linear(c.hidden, kv_w, group = "proj"),
+        r_proj = linear(c.hidden, r_w, group = "proj"),
+        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps),
         rel_proj = weight([c.d_rel, extent]),
@@ -237,9 +135,9 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
         attn_conv = short_conv(c.hidden, kw),
         mlp_conv = short_conv(c.hidden, kw),
         # A layer's keys and values, two planes of its kv heads a token.
-        kv = state([tokens, 2, kv_heads, hd], kv_dt),
+        kv = state([tokens, 2, kv_heads, hd], getattr(c, "kv", None)),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = dense_mlp(c, mlp_dt) if l < c.dense_layers else moe_mlp(c, w, mlp_dt),
+        mlp = dense_mlp(c) if l < c.dense_layers else moe_mlp(c),
     )
 
     def forward(s, y, inputs, geometry, plans):
@@ -278,18 +176,10 @@ def decoder_layer(l, c, w, mlp_dt, kv_dt):
 
     return module(s, forward)
 
-# The weights and forward of Inkling: attention with a relative bias over a
-# local window, every sixth layer over a longer reach; short convolutions on
-# its keys, values and both residual branches; two dense layers, then routed
-# experts with sink experts always taken.
-
-def model(c, deploy):
-    # One dtype for every weight, or attention's and the tables' then the
-    # MLPs' (dense, routed and shared).
-    r = roles(deploy, "w", "mlp")
-    w, mlp_dt = r.w, r.mlp
+def inkling(c):
+    """The Inkling model of dimensions `c`."""
     head_scale = f32(1.0 / f32(c.mup))
-    n_layers = deploy.layers or c.layers
+    n_layers = c.layers
     has_local = n_layers > 0 and c.global_every > 1
     has_global = n_layers >= c.global_every
     geometry = [
@@ -298,11 +188,12 @@ def model(c, deploy):
     ]
 
     s = struct(
-        embed = embed(c.embed_vocab, c.hidden, w),
+        embed = embed(c.embed_vocab, c.hidden, group = "table"),
         embed_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        layers = [decoder_layer(l, c, w, mlp_dt, deploy.kv) for l in range(n_layers)],
+        layers = [decoder_layer(l, c) for l in range(n_layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        unembed = linear(c.hidden, c.vocab, w),
+        unembed = linear(c.hidden, c.vocab, group = "head"),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -318,99 +209,95 @@ def model(c, deploy):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))
 
-    return module(s, forward)
+    # Imported to `target`: 4-bit codes on the MLPs (dense, routed and shared)
+    # alone; attention, the router and the tables at the compute dtype.
+    def precisions(target):
+        if target in [dtype.u4g64]:
+            held = compute(target)
+            return {"proj": held, "router": held, "table": held, "head": held}
+        return {}
 
-# How an Inkling checkpoint is laid out: the language model under
-# `model.llm.`, its MLPs' gate and up projections interleaved row by row.
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+    )
 
-# An NVFP4 expert bank (ModelOpt's: e2m1 codes two a byte, an e4m3 scale a
-# 16 along each row, an f32 scale an expert), its first `count` experts and,
-# with `rows`, those rows of each in that order, widened to bf16, one kernel
-# op a tensor:
-# the codes times their block scales (exact in bf16), times the expert's
-# scale, rounded once.
+# The sizes of the releases, each its dimensions.
+SIZES = {
+    # Inkling (thinkingmachines/Inkling): 66 layers, every sixth global; two
+    # dense layers, then 256 routed experts, six a token, beside two sinks.
+    "l66": struct(
+        layers = 66,
+        experts = 256,
+        hidden = 6144,
+        heads = 64,
+        local_kv_heads = 16,
+        global_kv_heads = 8,
+        dense_inter = 24576,
+        moe_inter = 3072,
+        mup = 24.0,
+        vocab = 200058,
+        embed_vocab = 201024,
+        head_dim = 128,
+        d_rel = 16,
+        window = 512,
+        global_extent = 1024,
+        conv_width = 4,
+        global_every = 6,
+        dense_layers = 2,
+        top_k = 6,
+        sink = 2,
+        route_scale = 8.0,
+        norm_eps = 1e-6,
+        log_floor = 128000,
+        log_alpha = 0.1,
+    ),
+    # Inkling-Small (thinkingmachines/Inkling-Small): 42 layers, every sixth
+    # global; two dense layers, then 256 routed experts, six a token, beside two
+    # sinks.
+    "small": struct(
+        layers = 42,
+        experts = 256,
+        hidden = 4096,
+        heads = 32,
+        local_kv_heads = 8,
+        global_kv_heads = 8,
+        dense_inter = 16384,
+        moe_inter = 2048,
+        mup = 16.0,
+        vocab = 200058,
+        embed_vocab = 201024,
+        head_dim = 128,
+        d_rel = 16,
+        window = 512,
+        global_extent = 1024,
+        conv_width = 4,
+        global_every = 6,
+        dense_layers = 2,
+        top_k = 6,
+        sink = 2,
+        route_scale = 8.0,
+        norm_eps = 1e-6,
+        log_floor = 128000,
+        log_alpha = 0.1,
+    ),
+}
 
-def nvfp4_widened(reads, name, count, rows = None):
-    dims = shape(name)
-    out_rows = dims[1] if rows == None else len(rows)
-    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
-    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
-    at = name
-    F32 = raw(dtype.f32)
-    BF16 = raw(dtype.bf16)
-    reads.push(tensor(at + ".codes", cut(src(name)), raw(dtype.u8), internal = True))
-    codes = out(at + ".codes").transmute([count, out_rows, 2 * dims[2]], encoding(dtype.nvfp4))
-    reads.extend([
-        tensor(at + ".scales", cut(src(name + ".scale")).cast(F32), F32, internal = True),
-        tensor(at + ".blocked", codes.scale_by(out(at + ".scales")), BF16, internal = True),
-        tensor(at + ".gain", kept(src(name + ".scale2")).transmute([count, 1, 1], F32), F32, shape = [count, 1, 1], internal = True),
-        tensor(at + ".bf16", out(at + ".blocked").scale_by(out(at + ".gain")), BF16, internal = True),
-    ])
-    return out(at + ".bf16")
-
-def checkpoints(m):
-    c = m.spec
-    trunk = "model.llm."
-
-    def huggingface(reads, m):
-        at = lambda leaf: trunk + leaf
-        reads.read(m.embed, at("embed.weight"))
-        reads.read(m.embed_norm.w, at("embed_norm.weight"))
-        reads.read(m.final_norm.w, at("norm.weight"))
-        reads.read_expr(m.unembed, src(at("unembed.weight")).slice(0, 0, c.vocab))
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
-            reads.read(w.attn_norm.w, n("attn_norm.weight"))
-            reads.read(w.mlp_norm.w, n("mlp_norm.weight"))
-            reads.read(w.q_proj, n("attn.wq_du.weight"))
-            reads.read(w.k_proj, n("attn.wk_dv.weight"))
-            reads.read(w.v_proj, n("attn.wv_dv.weight"))
-            reads.read(w.r_proj, n("attn.wr_du.weight"))
-            reads.read(w.o_proj, n("attn.wo_ud.weight"))
-            reads.read(w.q_norm.w, n("attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("attn.k_norm.weight"))
-            reads.read(w.rel_proj, n("attn.rel_logits_proj.proj"))
-            for conv_w, leaf in [
-                (w.k_conv.w, "attn.k_sconv.weight"),
-                (w.v_conv.w, "attn.v_sconv.weight"),
-                (w.attn_conv.w, "attn_sconv.weight"),
-                (w.mlp_conv.w, "mlp_sconv.weight"),
-            ]:
-                reads.read_expr(conv_w, flattened(n(leaf), conv_w.shape))
-            f = w.mlp
-            if l < c.dense_layers:
-                w13 = src(n("mlp.w13_dn.weight"))
-                reads.read_expr(f.gate, w13.stride(0, 0, c.dense_inter, 2))
-                reads.read_expr(f.up, w13.stride(0, 1, c.dense_inter, 2))
-                reads.read(f.down, n("mlp.w2_md.weight"))
-                reads.read(f.scale, n("mlp.global_scale"))
-                continue
-            # A miniature's first experts, and the router's sink rows after
-            # the release's every expert.
-            stored = shape(n("mlp.gate.bias"))[0]
-            first = lambda expr: expr if c.experts == stored else expr.slice(0, 0, c.experts)
-            router = src(n("mlp.gate.weight"))
-            if c.experts == stored:
-                reads.read_expr(f.router, router)
-            else:
-                reads.read_expr(f.router, concat(0, [router.slice(0, 0, c.experts), router.slice(0, stored, c.sink)]))
-            reads.read_expr(f.bias, first(src(n("mlp.gate.bias"))))
-            reads.read(f.scale, n("mlp.gate.global_scale"))
-            shared_w13 = src(n("mlp.shared_experts.shared_w13_weight"))
-            shared_w2 = src(n("mlp.shared_experts.shared_w2_weight"))
-            w13, w2 = n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")
-            # A w13's gate rows (its even ones), then its up rows.
-            apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
-            if has(w13 + ".scale"):
-                # NVFP4 (the release's routed experts past layer 2): the rows
-                # gathered from the stored codes and scales, widened.
-                gate_up = nvfp4_widened(reads, w13, c.experts, apart)
-                down = nvfp4_widened(reads, w2, c.experts)
-            else:
-                gate_up = first(src(w13)).gather(1, apart)
-                down = first(src(w2))
-            # The routed experts, then the shared ones.
-            reads.read_expr(f.gate_up, concat(0, [gate_up, shared_w13.gather(1, apart)]))
-            reads.read_expr(f.down, concat(0, [down, shared_w2]))
-
-    return [checkpoint("hf", extra = huggingface)]
+def model(size = "small", layers = None, experts = None, kv_dtype = None):
+    """Inkling of the size `size` names (`SIZES`), `layers` deep and `experts`
+    routed experts wide where they are given (a miniature reading a prefix
+    of the whole checkpoint: `layers = 7, experts = 8`); its kv rows at the
+    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Inkling is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    fields = {k: getattr(c, k) for k in dir(c)}
+    if layers != None:
+        fields["layers"] = layers
+    if experts != None:
+        fields["experts"] = experts
+    if kv_dtype != None:
+        fields["kv"] = getattr(dtype, kv_dtype)
+    return inkling(struct(**fields))

@@ -35,7 +35,9 @@ pub fn spawn(
     let mut repository = Repository::from_dir(programs_dir);
     for builtin in builtins {
         check_name(builtin.name).context("a built-in inferlet's name")?;
-        if super::driver::is_bound() && super::driver::serves_a_route(builtin.name) {
+        // A route's driver is the one its configuration names, whatever is
+        // installed under its name.
+        if super::routes::is_mounted(builtin.name) {
             repository.bind(builtin.name, builtin.component);
         } else {
             repository.add_builtin(builtin.name, builtin.component);
@@ -104,6 +106,88 @@ pub async fn get_wasm_component(program: &Program) -> Option<InstalledComponent>
         })
         .ok();
     rx.await.ok().flatten()
+}
+
+/// Which world a program is built for: what it exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum World {
+    /// `world inferlet`: it exports `run`, and `pie run` launches it.
+    Inferlet,
+    /// `world driver`: it exports `handler`, and a route mounts it.
+    Driver,
+}
+
+impl World {
+    /// The interface a program of this world exports.
+    #[must_use]
+    pub const fn export(self) -> &'static str {
+        match self {
+            World::Inferlet => "pie:inferlet/run@0.3.0",
+            World::Driver => "pie:inferlet/handler@0.3.0",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            World::Inferlet => "world inferlet",
+            World::Driver => "world driver",
+        }
+    }
+
+    const fn use_(self) -> &'static str {
+        match self {
+            World::Inferlet => "`pie run` launches it",
+            World::Driver => "a `[routes]` entry mounts it",
+        }
+    }
+}
+
+/// The world `program`, loaded, is built for.
+///
+/// # Errors
+/// It is not loaded, or it exports neither world's interface.
+pub async fn world_of(program: &Program) -> Result<World> {
+    let main = get_wasm_component(program)
+        .await
+        .ok_or_else(|| anyhow!("{program} is not loaded"))?;
+    if main.script.is_some() {
+        return Ok(World::Inferlet);
+    }
+    let component = &main.component;
+    let ty = component.component_type();
+    let exports: Vec<&str> = ty
+        .exports(component.engine())
+        .map(|(name, _)| name)
+        .collect();
+    [World::Driver, World::Inferlet]
+        .into_iter()
+        .find(|world| exports.contains(&world.export()))
+        .ok_or_else(|| {
+            anyhow!(
+                "{program} exports neither `{}` nor `{}`: it is no Pie program",
+                World::Inferlet.export(),
+                World::Driver.export()
+            )
+        })
+}
+
+/// Refuses `program` where it is not built for `want`.
+///
+/// # Errors
+/// It is built for the other world, said by name.
+pub async fn expect_world(program: &Program, want: World) -> Result<()> {
+    let world = world_of(program).await?;
+    if world == want {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{program} is a `{}` program (it exports `{}`), and {}; this needs a `{}` program, which {}",
+        world.name(),
+        world.export(),
+        world.use_(),
+        want.name(),
+        want.use_()
+    )
 }
 
 /// A language component from bytes, for a host with no languages directory

@@ -15,9 +15,13 @@
 
   try {
     await loadRuntime(params);
-    // `spec`: the model entry serving an artifact a program's target was imported to.
-    const spec = params.get("spec");
-    await pie.bootLazy(modelUrl, `engine = false\n${spec ? `spec = ${JSON.stringify(spec)}\n` : ""}`);
+    // `arch` and `args` (JSON): the architecture the artifact was imported for.
+    const arch = params.get("arch");
+    const args = Object.entries(JSON.parse(params.get("args") ?? "{}"));
+    const lines = ["engine = false"];
+    if (arch) lines.push(`arch = ${JSON.stringify(arch)}`);
+    if (args.length) lines.push(`args = { ${args.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")} }`);
+    await pie.bootLazy(modelUrl, lines.join("\n") + "\n");
     const r = {};
 
     {

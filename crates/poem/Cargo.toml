@@ -30,6 +30,8 @@ allocative = { version = "0.3.6", optional = true }
 starlark_derive = { version = "0.14.2", optional = true }
 
 [dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 tempfile = "3"
 
 [lints]

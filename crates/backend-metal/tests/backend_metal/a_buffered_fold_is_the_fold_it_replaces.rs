@@ -20,32 +20,29 @@ fn fixture() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// The micro model of the qwen4 package: its widths are toys, its layers
-/// the real model's kinds.
-const MICRO: &str = "qwen38-flash-next-micro";
+/// The micro the fixture was generated for: Qwen 4's graph, its widths
+/// toys, its layers the real model's kinds.
+const MICRO: &str = "qwen38_flash_next(size=micro)";
 
-fn package() -> &'static poem::star::Package {
-    poem_compiler::catalog::package_of(MICRO).expect("the qwen4 package holds its micro model")
+fn program() -> poem::star::Program {
+    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    poem_compiler::catalog::open_spelled(&poem::star::Source::dir(models), MICRO)
+        .unwrap_or_else(|why| panic!("the micro model opens: {}", why.0))
 }
 
-fn deploy() -> poem::star::Deploy {
-    poem::star::Deploy {
-        weights: vec![Dtype::Bf16.into()],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: vec![],
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+/// The micro served as its bf16 fixture stores it, text alone.
+fn knobs() -> poem::star::Knobs {
+    poem::star::Knobs {
+        weights: Some(Dtype::Bf16),
+        kv: Some(Dtype::Bf16),
+        parts: Some(Default::default()),
+        ..poem::star::Knobs::default()
     }
 }
 
 fn traced() -> poem::Trace {
-    package()
-        .trace(MICRO, &deploy(), "qwen4-micro", Platform::Metal)
+    program()
+        .trace(MICRO, Platform::Metal, &knobs())
         .unwrap_or_else(|why| panic!("the micro model traces: {why:#}"))
 }
 
@@ -97,8 +94,8 @@ fn ready() -> Option<Shell> {
     let trace = traced();
     let source =
         ztensor_compat::index(fixture.join("model.safetensors")).expect("the fixture opens");
-    let contract = package()
-        .import(MICRO, &deploy(), &source, Platform::Metal)
+    let contract = program()
+        .import(&source, Platform::Metal, &knobs())
         .expect("the micro text's import fits the fixture it was generated for");
     drop(source);
     let shell = load(trace.clone(), &contract, &fixture);
@@ -135,7 +132,7 @@ fn load(
     .expect("the micro shell loads")
 }
 
-/// A Qwen3.5 shell (`qwen35_tiny`: gated-delta layers and attention, no
+/// A Qwen3.5 shell (`qwen35(size=tiny)`: gated-delta layers and attention, no
 /// PLE) over its own synthetic checkpoint.
 fn ready_gdn() -> Option<Shell> {
     if !backend_metal::device::present() {
@@ -143,7 +140,7 @@ fn ready_gdn() -> Option<Shell> {
         return None;
     }
     let fixture: &'static _ = Box::leak(Box::new(
-        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35_tiny", None),
+        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35(size=tiny)", None),
     ));
     let shell = load(fixture.trace.clone(), &fixture.contract, &fixture.container);
     Some(serving(shell, fixture.trace.clone()))

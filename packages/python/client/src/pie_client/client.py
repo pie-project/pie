@@ -293,7 +293,7 @@ class PieClient:
         """
         Initialize the client.
         :param server_uri: The WebSocket server URI (e.g., "ws://127.0.0.1:8080").
-            A URI with no path gets the gateway's `/v1/ws` upgrade path appended.
+            A URI with no path gets the gateway's `/_pie/ws` upgrade path appended.
         :param identity: Value for the `x-pie-identity` trust-edge header the
             gateway requires (`gateway/src/ingress/identity.rs`). A deployment
             terminates identity at an edge proxy; a direct client must supply it
@@ -332,7 +332,7 @@ class PieClient:
         from urllib.parse import urlsplit
         uri = self.server_uri
         if not urlsplit(uri).path.strip("/"):
-            uri = uri.rstrip("/") + "/v1/ws"
+            uri = uri.rstrip("/") + "/_pie/ws"
         self.ws = await websockets.connect(
             uri,
             additional_headers={"x-pie-identity": self.identity},

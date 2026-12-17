@@ -115,8 +115,59 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The check models stamped for `backend`: explicit `.zt` paths or directories
-/// in `req.check`, or matching artifacts under `req.artifacts`.
+/// The deployment `backend`'s loads of `artifact` read it by: the
+/// architecture `arch` names (else the one the artifact records it was
+/// imported for) serving it as stored on that backend, spelled `<entry>-<deploy>`, as the
+/// compiler's catalog reads a target.
+///
+/// # Errors
+///
+/// An artifact that records no architecture where `arch` names none, or one
+/// the architecture does not serve.
+pub fn served_as(
+    artifact: &Path,
+    arch: Option<&runtime::arch::Arch>,
+    backend: &str,
+) -> Result<String, String> {
+    let arch = match arch {
+        Some(arch) => arch.clone(),
+        None => checkpoint::file::serve::source_of(artifact)
+            .map_err(|why| why.to_string())?
+            .map(|source| runtime::arch::Arch::recorded(&source))
+            .ok_or_else(|| {
+                format!(
+                    "`{}` records no architecture it was imported for; import it again with \
+                     `ztensor import --arch <family>.poem`",
+                    artifact.display()
+                )
+            })?,
+    };
+    let platform = platform_of(backend)?;
+    runtime::catalog::clear_program();
+    let served =
+        runtime::catalog::serve_program(&arch, artifact, Some(platform)).map_err(|why| why.0)?;
+    Ok(format!("{}-{}", served.name, served.deploy))
+}
+
+/// The platform `backend` (`cuda`, `metal`, ...) compiles for.
+fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String> {
+    use runtime::engine::load::Platform;
+    [
+        Platform::Cuda,
+        Platform::Metal,
+        Platform::Wgpu,
+        Platform::Vulkan,
+        Platform::Xla,
+        Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|platform| platform.backend() == backend)
+    .ok_or_else(|| format!("no platform is the backend `{backend}`"))
+}
+
+/// The check models laid out for `backend`, each with the deployment it
+/// serves as ([`served_as`]): explicit `.zt` paths or directories in
+/// `req.check`, or matching artifacts under `req.artifacts`.
 fn pick_models(
     backend: &str,
     req: &TuneRequest<'_>,
@@ -128,9 +179,9 @@ fn pick_models(
     if req.check.is_empty() {
         if found.is_empty() && req.check_estimate {
             return Err(format!(
-                "a check of the estimate needs a `.zt` model stamped for {backend}; pass one with \
-                 `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
-                 `ztensor import <checkpoint_dir> -o model.zt`)"
+                "a check of the estimate needs a `.zt` model laid out for {backend}; pass one \
+                 with `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
+                 `ztensor import --arch <family>.poem -a size=... <checkpoint_dir> -o model.zt`)"
             ));
         }
         return Ok(found.into_iter().take(1).collect());
@@ -139,17 +190,10 @@ fn pick_models(
     for name in req.check {
         let candidate = Path::new(name);
         if candidate.is_file() {
-            let stamp = checkpoint::file::serve::stamp_of(candidate)
-                .ok()
-                .flatten()
-                .ok_or_else(|| format!("`{name}` carries no `.zt` serving stamp"))?;
-            if stamp.backend != backend {
-                return Err(format!(
-                    "`{name}` is stamped for `{}`, not `{backend}`; repack with `ztensor import <source> --platform {backend} -o <out.zt>`",
-                    stamp.backend
-                ));
-            }
-            picked.push((candidate.to_path_buf(), stamp.deployment));
+            picked.push((
+                candidate.to_path_buf(),
+                served_as(candidate, None, backend)?,
+            ));
             continue;
         }
         if candidate.is_dir() {
@@ -159,7 +203,7 @@ fn pick_models(
                 continue;
             }
             return Err(format!(
-                "no `.zt` artifact stamped for `{backend}` found under `{name}`"
+                "no `.zt` artifact laid out for `{backend}` found under `{name}`"
             ));
         }
         let hit = found
@@ -171,7 +215,8 @@ fn pick_models(
             })
             .ok_or_else(|| {
                 format!(
-                    "no `.zt` artifact stamped for `{backend}` found at `{name}`; pass an explicit `.zt` file path (packed with `ztensor import`)"
+                    "no `.zt` artifact laid out for `{backend}` found at `{name}`; pass an \
+                     explicit `.zt` file path (packed with `ztensor import`)"
                 )
             })?;
         picked.push(hit.clone());
@@ -179,8 +224,8 @@ fn pick_models(
     Ok(picked)
 }
 
-/// The `.zt` artifacts under `store` (flat or one directory deep) stamped for
-/// `backend`, as `(path, deployment)`, smallest file first.
+/// The `.zt` artifacts under `store` (flat or one directory deep) laid out
+/// for `backend` that serve, as `(path, deployment)`, smallest file first.
 fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
     let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(store) else {
@@ -190,13 +235,11 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
         if path.extension().is_none_or(|e| e != "zt") {
             return;
         }
-        let Some(stamp) = checkpoint::file::serve::stamp_of(&path).ok().flatten() else {
+        let Ok(deployment) = served_as(&path, None, backend) else {
             return;
         };
-        if stamp.backend == backend {
-            let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
-            out.push((bytes, path, stamp.deployment));
-        }
+        let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+        out.push((bytes, path, deployment));
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -942,6 +985,37 @@ pub fn teacher_forced_logits(
             dump_logits,
         );
         Err("`pie-doctor logits` requires building `pie-doctor` with `--features cuda` or `--features rocm`".into())
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    /// A canonical artifact, laid out for no backend, is one each backend
+    /// tunes on, each serving it by its own platform.
+    #[test]
+    fn a_canonical_artifact_serves_each_backend() {
+        let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.zt");
+        let records = checkpoint::layout::Records::canonical().with_source(
+            "tiny.poem",
+            &Default::default(),
+            "digest",
+        );
+        checkpoint::file::write::Writer::create_serving(
+            &path,
+            &std::collections::BTreeMap::new(),
+            records,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        for backend in ["cuda", "metal", "vulkan"] {
+            assert_eq!(platform_of(backend).unwrap().backend(), backend);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

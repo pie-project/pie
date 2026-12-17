@@ -1040,7 +1040,7 @@ pub struct SaveTo<'a> {
     pub path: std::path::PathBuf,
     pub provenance: (&'static str, String),
     /// The backend's registry: what the saved file is read against, and
-    /// what of it a load no longer reads ([`profile::Registry::prune`]).
+    /// what of it a load does not read ([`profile::Registry::prune`]).
     pub registry: &'a profile::Registry,
 }
 
@@ -1443,7 +1443,7 @@ fn lost(
 
 /// `measured` written into the user's file `save` names, as a load saves
 /// what it measured: the file keeps every section and key this pie still
-/// reads (a person's own decisions), drops each it no longer reads (said, by
+/// reads (a person's own decisions), drops each it does not read (said, by
 /// name), gains `measured` (each key it states replacing the file's) and how
 /// it was measured. The file must read back; a key that comes back short is
 /// said (`lost`) and the file saved all the same, since a load measures what
@@ -1455,7 +1455,7 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
             tracing::warn!(
                 profile = %save.path.display(),
                 key = %key,
-                "user profile: dropped a key this pie no longer reads"
+                "user profile: dropped a key this pie does not read"
             );
         }
         kept

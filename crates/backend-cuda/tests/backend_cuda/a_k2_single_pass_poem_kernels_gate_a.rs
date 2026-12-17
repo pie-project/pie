@@ -3,7 +3,7 @@
 //! Phase K2 Hard Exit Gate on L40S GPU:
 //! Verifies all 14 single-pass CUDA kernels in `kernels/cuda/elemwise/elemwise_k2.cu`
 //! compiled via `backend_cuda::jit::compile_nvrtc` against pure-f32 CPU references at
-//! Gate A (`min_row_cos >= 0.9999`), AND confirms all migrated single-pass covers are
+//! Gate A (`min_row_cos >= 0.9999`), AND confirms all its single-pass covers are
 //! declared as `KernelImpl::PoemConfigure` in `kernels/cuda/{elemwise,linear}/`.
 
 use std::ffi::{CString, c_void};
@@ -92,7 +92,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
         return;
     }
 
-    // 1. Assert all migrated Phase K2 CUDA symbols are `KernelImpl::PoemConfigure`.
+    // 1. Assert all these CUDA symbols are `KernelImpl::PoemConfigure`.
     let cuda_specs = poem_compiler::kernels::builtin_specs("cuda");
     for sym in [
         "fused.rmsnorm",

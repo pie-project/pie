@@ -851,8 +851,7 @@ mod tests {
     use crate::analysis::analyze;
 
     fn program(name: &str) -> Result<StreamProgram, String> {
-        let t = crate::catalog::repository()
-            .parse(name)
+        let t = crate::catalog::parse(name)
             .unwrap_or_else(|| panic!("{name} parses"))
             .trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();
@@ -864,7 +863,7 @@ mod tests {
     /// its attention (only the image rows go on); the exit the image rows' only.
     #[test]
     fn flux_2_minis_denoise_lowers_a_unit_a_layer_side() {
-        let p = program("flux2-mini-bf16-kv-bf16").unwrap_or_else(|e| panic!("{e}"));
+        let p = program("flux2(size=mini)-bf16-kv-bf16").unwrap_or_else(|e| panic!("{e}"));
         let names: Vec<&str> = p.classes.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["context", "latents"]);
         assert_eq!(p.hidden, 256);
@@ -938,8 +937,8 @@ mod tests {
     /// Klein's denoise has the miniature's layer bodies, over 5 double and 20 single blocks.
     #[test]
     fn klein_s_denoise_lowers_to_the_miniature_s_bodies() {
-        let p = program("flux2-klein-4b-bf16-kv-bf16").unwrap_or_else(|e| panic!("{e}"));
-        let mini = program("flux2-mini-bf16-kv-bf16").unwrap();
+        let p = program("flux2(size=klein_4b)-bf16-kv-bf16").unwrap_or_else(|e| panic!("{e}"));
+        let mini = program("flux2(size=mini)-bf16-kv-bf16").unwrap();
         assert_eq!(p.layer_bodies().len(), mini.layer_bodies().len());
         assert_eq!(p.stages.len(), 1 + 5 + 20 + 1);
         assert_eq!(p.hidden, 3072);
@@ -955,8 +954,7 @@ mod tests {
     /// A decode trace has no stream reading's rows: its layers' nodes run for no class.
     #[test]
     fn a_reading_with_no_rows_is_refused() {
-        let t = crate::catalog::repository()
-            .parse("flux2-mini-bf16-kv-bf16")
+        let t = crate::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();

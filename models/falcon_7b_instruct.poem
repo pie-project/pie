@@ -1,7 +1,0 @@
-# Falcon 7B Instruct (`tiiuae/falcon-7b-instruct`): the base release's
-# dimensions and tokenizer, and a chat template.
-
-load("./falcon_7b.poem", "D7B")
-load("./lib/falcon.poem", "falcon")
-
-MODEL = falcon(D7B)

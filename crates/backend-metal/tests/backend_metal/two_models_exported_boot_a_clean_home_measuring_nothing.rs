@@ -51,8 +51,8 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let _ = std::fs::remove_dir_all(&measured);
     let _ = std::fs::remove_dir_all(&clean);
     let models = [
-        fixture_of("qwen3-micro-text", None),
-        fixture_of("qwen35_tiny", None),
+        fixture_of("qwen35(size=micro)", None),
+        fixture_of("qwen35(size=tiny)", None),
     ];
     let first: Vec<Vec<String>> = models
         .iter()
@@ -80,7 +80,10 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let into = clean.join(stored.strip_prefix(&measured).expect("under the home"));
     std::fs::create_dir_all(into.parent().expect("a directory")).expect("the clean home");
     std::fs::write(&into, exported).expect("the export lands");
-    for (fixture, name) in models.iter().zip(["qwen3-micro-text", "qwen35_tiny"]) {
+    for (fixture, name) in models
+        .iter()
+        .zip(["qwen35(size=micro)", "qwen35(size=tiny)"])
+    {
         let timed = load(fixture, &clean).measured_at_load().to_vec();
         assert!(
             timed.is_empty(),

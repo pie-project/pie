@@ -93,82 +93,6 @@ class LaneDecl:
     embeds: bool
     outputs: List[OutputDecl]
 
-@dataclass
-class Encoding:
-    """
-    A prompt as the text reading `reading` writes it: tokenized by the
-    model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
-    `tokens` ids, its output `output` read out: only the row of its last
-    token where `end-row` (where a CLIP pools), else every row.
-    """
-    reading: str
-    tokenizer: str
-    output: str
-    tokens: int
-    end_row: bool
-
-@dataclass
-class Condition:
-    """
-    What the denoiser's input `input` is made of from a prompt: `blocks`
-    of rows one after another, each block's encodings side by side and
-    zero-padded to `width` columns where one is given.
-    """
-    input: str
-    blocks: List[List[Encoding]]
-    width: Optional[int]
-
-
-@dataclass
-class FactValue_Flag:
-    value: bool
-
-
-@dataclass
-class FactValue_Int:
-    value: int
-
-
-@dataclass
-class FactValue_Float:
-    value: float
-
-
-@dataclass
-class FactValue_Text:
-    value: str
-
-
-@dataclass
-class FactValue_Ints:
-    value: List[int]
-
-
-@dataclass
-class FactValue_Floats:
-    value: List[float]
-
-
-FactValue = Union[FactValue_Flag, FactValue_Int, FactValue_Float, FactValue_Text, FactValue_Ints, FactValue_Floats]
-"""
-── Stated facts ────────────────────────────────────────────────────
-A value the model states.
-"""
-
-
-@dataclass
-class Fact:
-    """
-    One fact the model states, by the name its guests read it by: what
-    its program states (`model(..., facts = ...)`: a diffusion model's
-    `latent.channels`, `latent.spatial_compression`, ...) and the block
-    drafter the engine seeds (`draft.rows`, `draft.mask_token`,
-    `draft.proposals_from`). The host reads none of them. Static.
-    """
-    name: str
-    value: FactValue
-
-
 def name() -> str:
     """
     The engine serves exactly one model; these are global functions over
@@ -178,18 +102,13 @@ def name() -> str:
     Returns the name of the bound model
     """
     raise NotImplementedError
-def architecture() -> str:
+def meta() -> str:
     """
-    Returns the model architecture identifier (e.g. "gemma4", "qwen3_6")
-    """
-    raise NotImplementedError
-def draft_depth() -> int:
-    """
-    How many tokens the model's own draft head proposes in one pass, each
-    fed the one before it: the leading entries of the `mtp.drafts` output
-    that are a chain, whatever width that output has. A guest drafting from
-    the head drafts at most this many a round. 0 for a model whose text
-    states no draft head. Static.
+    What the model publishes of itself to its guests, as one JSON object:
+    its program's `model(..., meta = {...})` (a draft head's depth, a
+    block drafter's shape, a diffusion model's latent space and what a
+    prompt makes of its inputs, ...), `{}` where it states none. The host
+    passes it on unread. Static.
     """
     raise NotImplementedError
 def switches() -> List[SwitchDecl]:
@@ -202,18 +121,6 @@ def lane(switches: List[Tuple[str, str]]) -> LaneDecl:
     The lane of these `(name, value)` switches; unset ones take defaults.
     
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
-    """
-    raise NotImplementedError
-def conditions() -> List[Condition]:
-    """
-    Each input a prompt makes, in the order the model states them; empty
-    where it states none, its prompt the `text` reading's `hidden` rows.
-    """
-    raise NotImplementedError
-def facts() -> List[Fact]:
-    """
-    Every fact the bound model states, in name order; empty for one that
-    states none.
     """
     raise NotImplementedError
 def max_pass_rows() -> int:

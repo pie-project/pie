@@ -15,7 +15,7 @@ use poem_compiler::Budget;
 use poem_ir::Trace;
 
 /// A dense model whose package states q, k and v apart.
-const ROW: &str = "qwen3-0.6b-bf16-kv-bf16";
+const ROW: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
 
@@ -221,16 +221,16 @@ fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[
 /// apart (the trace as the package records it) and joined (as it serves).
 const ROWS: [&str; 11] = [
     ROW,
-    "llama33-70b-mini-l4-bf16-kv-bf16",
-    "glm45_air_mini-bf16-kv-bf16",
-    "gemma4-e4b-mini-l6-bf16-kv-bf16",
-    "hy4_mini-bf16-kv-bf16",
-    "minimax_m3_mini-bf16-kv-bf16",
-    "nemotron_h_nano_mini-bf16-kv-bf16",
-    "qwen3-30b-a3b-mini-bf16-kv-bf16",
-    "qwen35_d0p8b-bf16-kv-bf16",
-    "dots3_note_prev_mini-bf16-kv-bf16",
-    "inkling-mini-l7-e8-bf16-kv-bf16",
+    "llama3(layers=4,size=70b)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+    "hunyuan4(size=mini)-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
+    "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
+    "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+    "qwen35(size=d0p8b)-bf16-kv-bf16",
+    "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
+    "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16",
 ];
 
 /// Rows whose legs apart this engine does not yet answer as joined: the
@@ -239,7 +239,7 @@ const ROWS: [&str; 11] = [
 /// does with its qkv write unfused: its unit-RMS q and k heads, unscaled,
 /// score keys 3.9 apart under its softmax scale, and its eight layers carry
 /// a last-place rounding 5% of the spread.
-const APART_OPEN: [&str; 1] = ["muse-glimmer-30b-mini-l8-bf16-kv-bf16"];
+const APART_OPEN: [&str; 1] = ["muse_glimmer(layers=8,size=30b)-bf16-kv-bf16"];
 
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]
@@ -345,6 +345,6 @@ fn check(name: &str) {
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.
 const ROUTED: [&str; 2] = [
-    "glm45_air_mini-bf16-kv-bf16",
-    "minimax_m3_mini-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
 ];

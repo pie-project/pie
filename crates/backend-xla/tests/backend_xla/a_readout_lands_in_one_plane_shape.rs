@@ -15,7 +15,7 @@ use crate::common_llm::{Model, Refs};
 /// next is refused: each fire's readouts held, as frames in flight hold them.
 fn outstanding(frames: u32) -> (usize, Option<usize>) {
     crate::common_llm::set_knob("FRAMES", frames);
-    let mut model = Model::load_with("qwen3-micro-text", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
     let facts = model.loaded.caps.chunks.clone();
     let shell = model.engine.shell_mut().expect("loaded");
     let depth = shell.pools().readout_depth();
@@ -77,7 +77,7 @@ fn a_fire_reading_out_past_the_store_is_refused() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen3-micro-text", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
     let facts = model.loaded.caps.chunks.clone();
     let shell = model.engine.shell_mut().expect("loaded");
     let store = shell.readout_store_rows().expect("a sequence store");

@@ -94,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
-          # The stock policies, drivers and models: the installers put
+          # The stock policies, drivers, inferlets, models and importers: the installers put
           # `share/` beside `bin/`, where pie loads them.
           bash scripts/build-share.sh "$bin/share/pie"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -115,9 +115,10 @@ jobs:
           bash scripts/ci/release.sh upload "${{ inputs.tag }}" "$asset"
 
   # Pure wasm: one asset per language serves every platform. install.sh
-  # extracts them into `<prefix>/share/pie/languages`; the built-in inferlets
-  # need none, being in the binary. The policies, drivers and models are in
-  # each binary archive (`share/pie/{policies,drivers,models}`).
+  # extracts them into `<prefix>/share/pie/languages`; the runtime's own
+  # inferlets need none, being Rust. The policies, drivers, inferlets, models and
+  # importers are in each binary archive
+  # (`share/pie/{policies,drivers,inferlets,models,importers}`).
   languages:
     name: "languages: assets"
     needs: plan
@@ -164,8 +165,11 @@ jobs:
           test -f "$HOME/.local/share/pie/policies/default.wasm"
           test -f "$HOME/.local/share/pie/policies/default-cluster.wasm"
           test -f "$HOME/.local/share/pie/drivers/chatml.wasm"
-          test -f "$HOME/.local/share/pie/models/qwen35_d0p8b.poem"
-          test -f "$HOME/.local/share/pie/models/lib/codec.poem"
+          test -f "$HOME/.local/share/pie/inferlets/prefill.wasm"
+          test -f "$HOME/.local/share/pie/inferlets/warm.wasm"
+          test -f "$HOME/.local/share/pie/models/qwen35.poem"
+          test -f "$HOME/.local/share/pie/models/lib/nn.poem"
+          [ ! -d importers ] || test -n "$(ls "$HOME/.local/share/pie/importers"/*.star)"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -186,8 +190,11 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\javascript.wasm")) { throw "missing javascript.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\policies\default.wasm")) { throw "missing default.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\drivers\chatml.wasm")) { throw "missing chatml.wasm" }
-          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35_d0p8b.poem")) { throw "missing qwen35_d0p8b.poem" }
-          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\codec.poem")) { throw "missing lib\codec.poem" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\prefill.wasm")) { throw "missing prefill.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\warm.wasm")) { throw "missing warm.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35.poem")) { throw "missing qwen35.poem" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\nn.poem")) { throw "missing lib\nn.poem" }
+          if ((Test-Path importers) -and -not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.star -ErrorAction SilentlyContinue)) { throw "missing importers" }
 
   notes:
     name: "release: notes"

@@ -23,6 +23,7 @@ fn metadata() -> Metadata {
             span_bytes: HEADS as u64 * ROW_BYTES,
             shape: vec![HEADS, DIM],
             encoding: Encoding::Raw(DType::F32),
+            profile: None,
         }],
     }
 }

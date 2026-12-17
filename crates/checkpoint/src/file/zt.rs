@@ -5,19 +5,34 @@ use ztensor::{Plane, Source, Tensor, Term};
 
 use crate::error::Error;
 use crate::file::{Attribute, Attributes, File, Metadata, RawTensor, TokenizerTables};
-use crate::term::{
-    MMA_TILED, dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical,
-};
+use crate::term::{dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical};
 use crate::types::{Axis, CheckpointFormat, DType, Encoding, FileId, QuantSpec, TensorId};
 
 fn index(path: &Path) -> Result<Source, Error> {
     if ztensor::memfs::is_mounted(path) {
         return Source::open(path).map_err(Error::from);
     }
-    ztensor_compat::index(path).map_err(Error::from)
+    #[cfg(feature = "import")]
+    return ztensor_compat::index(path).map_err(Error::from);
+    #[cfg(not(feature = "import"))]
+    native(path)
+}
+
+/// The `.zt` at `path`: what a build without `import` reads, refusing any
+/// other format with the command that converts it.
+#[cfg(not(feature = "import"))]
+pub(crate) fn native(path: &Path) -> Result<Source, Error> {
+    if path.extension().is_some_and(|e| e == "zt") {
+        return Source::open(path).map_err(Error::from);
+    }
+    Err(Error::Unsupported(format!(
+        "{} is not a `.zt`; this build reads `.zt` alone: convert it with `ztensor import`",
+        path.display()
+    )))
 }
 
 fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
+    #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
         return ztensor_compat::index_all(paths).map_err(Error::from);
     }
@@ -209,6 +224,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 tensor.name()
             ))
         })?;
+        let profile = ztensor::vocab::profile_in(tensor.attributes()).map(str::to_string);
         for plane in planes_of(&tensor)? {
             let id = TensorId(u32::try_from(tensors.len()).map_err(|_| {
                 Error::Checkpoint("checkpoint has more tensors than a tensor id holds".into())
@@ -221,6 +237,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 span_bytes: plane.len,
                 shape: plane.shape,
                 encoding: plane.encoding,
+                profile: profile.clone(),
             });
         }
     }
@@ -248,7 +265,7 @@ fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
             .collect()
     };
     match (tensor.layout(), tensor.term()) {
-        (None | Some(MMA_TILED), Some(term)) => {
+        (None, Some(term)) => {
             let planes = term.planes(tensor.shape()).map_err(Error::from)?;
             canonical(name, term, &planes, signed)
         }

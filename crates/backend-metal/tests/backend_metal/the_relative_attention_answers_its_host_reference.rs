@@ -85,7 +85,7 @@ fn the_relative_attention_answers_its_host_reference() {
             let po = upload(&u32s(&pos));
             let ow = upload(&u32s(&owners));
             let qp = upload(&u32s(&[0, m as u32]));
-            let mb = upload(&vec![1u8; m * np * page]);
+            let mb = upload(&vec![0xffu8; m * np * page / 8]);
             let eb = upload(&mask_words(&vec![0u32; m]));
             let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).unwrap();
             let tensor = |b: &Buffer, r: usize, c: usize, t: Dtype| {
@@ -107,7 +107,7 @@ fn the_relative_attention_answers_its_host_reference() {
                 positions: tensor(&po, m, 1, Dtype::I32),
                 last_page_len: tensor(&po, m, 1, Dtype::I32),
                 request_of_token: tensor(&ow, m, 1, Dtype::I32),
-                mask: tensor(&mb, m * np * page, 1, Dtype::U8),
+                mask: tensor(&mb, m * np * page / 8, 1, Dtype::U8),
                 mask_enabled: tensor(&eb, m, 1, Dtype::U32),
                 mask_stride: (np * page) as u32,
             };

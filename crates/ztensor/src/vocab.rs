@@ -9,6 +9,54 @@ pub trait Layout: Send + Sync {
     fn validate(&self, name: &str, obj: &Object) -> Result<()>;
 }
 
+/// What an object stands for that is no tensor of the model's: a profile
+/// names it in the object's `profile` attribute, and validates it.
+pub trait Profile: Send + Sync {
+    fn id(&self) -> &str;
+    fn validate(&self, name: &str, obj: &Object) -> Result<()>;
+}
+
+/// The attribute an object names its [`Profile`] by.
+pub const PROFILE: &str = "profile";
+
+/// A compiled tokenizer's objects, each one of its files' bytes.
+pub const TOKENIZER: &str = "pie.tokenizer/1";
+
+/// A model's configuration as its release states it: JSON bytes.
+pub const CONFIG: &str = "pie.config/1";
+
+/// The profile `obj` names, where it names one.
+pub fn profile_of(obj: &Object) -> Option<&str> {
+    profile_in(obj.attributes.as_ref())
+}
+
+/// The profile an object's `attributes` name, where they name one.
+pub fn profile_in(attributes: Option<&Value>) -> Option<&str> {
+    attr_text(attributes, PROFILE)
+}
+
+/// An object of bytes: one rank of `u8`, laid out by no layout.
+struct Bytes(&'static str);
+
+impl Profile for Bytes {
+    fn id(&self) -> &str {
+        self.0
+    }
+
+    fn validate(&self, name: &str, obj: &Object) -> Result<()> {
+        if obj.layout.is_some() || obj.term != Some(Term::Leaf(Leaf::U8)) || obj.shape.len() != 1 {
+            return Err(Error::reject(
+                Rule::LayoutRule,
+                format!(
+                    "{name:?}: a {} object is one rank of u8 bytes, laid out by no layout",
+                    self.0
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub trait Encoding: Send + Sync {
     fn id(&self) -> &str;
     fn encode(&self, decoded: &[u8]) -> Result<Vec<u8>>;
@@ -19,6 +67,7 @@ pub trait Encoding: Send + Sync {
 pub struct Vocabulary {
     layouts: Vec<Arc<dyn Layout>>,
     encodings: Vec<Arc<dyn Encoding>>,
+    profiles: Vec<Arc<dyn Profile>>,
 }
 
 impl std::fmt::Debug for Vocabulary {
@@ -32,13 +81,20 @@ impl std::fmt::Debug for Vocabulary {
                 "encodings",
                 &self.encodings.iter().map(|p| p.id()).collect::<Vec<_>>(),
             )
+            .field(
+                "profiles",
+                &self.profiles.iter().map(|p| p.id()).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
 
 impl Vocabulary {
     pub fn standard() -> Self {
-        let mut v = Self::default().with_layout(SparseCsr);
+        let mut v = Self::default()
+            .with_layout(SparseCsr)
+            .with_profile(Bytes(TOKENIZER))
+            .with_profile(Bytes(CONFIG));
         for row in gguf::TABLE {
             v = v.with_layout(gguf::Gguf::new(row));
         }
@@ -59,6 +115,19 @@ impl Vocabulary {
     pub fn with_layout(mut self, profile: impl Layout + 'static) -> Self {
         self.layouts.push(Arc::new(profile));
         self
+    }
+
+    pub fn with_profile(mut self, profile: impl Profile + 'static) -> Self {
+        self.profiles.push(Arc::new(profile));
+        self
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&dyn Profile> {
+        self.profiles
+            .iter()
+            .rev()
+            .find(|p| p.id() == id)
+            .map(Arc::as_ref)
     }
 
     pub fn with_encoding(mut self, profile: impl Encoding + 'static) -> Self {

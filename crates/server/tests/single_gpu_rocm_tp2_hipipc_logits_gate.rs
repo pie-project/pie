@@ -152,7 +152,7 @@ fn open_tp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, 
     let tp_coord = HostCoordinator::bind_uds(dir.join("tp.sock"), policy, None).expect("bind UDS");
     let tp_addr = comm::format_transport_addr(tp_coord.addr());
 
-    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16-tp2", Platform::Cuda, ckpt, 1);
+    let base_req = gpu_load_req("qwen3(size=0p6b)-bf16-kv-bf16-tp2", Platform::Cuda, ckpt, 1);
     let layer_count =
         poem_ir::GlobalAnalysis::from_trace(&base_req.trace).map_or(0, |ga| ga.decoder_layers);
 
@@ -253,7 +253,7 @@ fn single_gpu_rocm_tp2_hipipc_teacher_forced_logits_gate() {
         ))));
         let loaded = shard
             .load(gpu_load_req(
-                "qwen3-0.6b-bf16-kv-bf16",
+                "qwen3(size=0p6b)-bf16-kv-bf16",
                 Platform::Cuda,
                 &ckpt,
                 1,
@@ -341,7 +341,7 @@ fn single_gpu_rocm_tp2_hipipc_killed_rank_faults_without_hang() {
         let mut solo = Shard::local(Box::new(ShardCore::new(open_cuda(&shared_cache))));
         let loaded = solo
             .load(gpu_load_req(
-                "qwen3-0.6b-bf16-kv-bf16",
+                "qwen3(size=0p6b)-bf16-kv-bf16",
                 Platform::Cuda,
                 &ckpt,
                 1,
@@ -501,7 +501,7 @@ fn open_pp2_group(dir: &Path, ckpt: &Path, shared_cache: &Path) -> (ChildGuard, 
     .expect("bind TCP edge coordinator");
     let edge_addr = comm::format_transport_addr(edge_coord.addr());
 
-    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16", Platform::Cuda, ckpt, 2);
+    let base_req = gpu_load_req("qwen3(size=0p6b)-bf16-kv-bf16", Platform::Cuda, ckpt, 2);
     let stages =
         project_all_stages(&base_req.trace, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
     let stage = |s: u32| {
@@ -611,7 +611,7 @@ fn single_gpu_rocm_pp2_tcp_teacher_forced_logits_gate() {
         ))));
         let loaded = shard
             .load(gpu_load_req(
-                "qwen3-0.6b-bf16-kv-bf16",
+                "qwen3(size=0p6b)-bf16-kv-bf16",
                 Platform::Cuda,
                 &ckpt,
                 2,

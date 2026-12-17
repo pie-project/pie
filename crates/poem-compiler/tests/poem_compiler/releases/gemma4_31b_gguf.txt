@@ -1,0 +1,25 @@
+# The tensors of unsloth/gemma-4-31B-it-GGUF at c1ac76e99d5513b141e8adde7288b85c3f9c32ec:
+# the GGUF headers of BF16/, its 2 files.
+# A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
+BF16 4096x5376 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_k.weight
+F32 256 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_k_norm.weight
+BF16 5376x8192 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_output.weight
+BF16 8192x5376 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_q.weight
+F32 256 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_q_norm.weight
+BF16 4096x5376 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46,48-52,54-58}.attn_v.weight
+F32 5376 blk.{0-59}.attn_norm.weight
+BF16 5376x21504 blk.{0-59}.ffn_down.weight
+BF16 21504x5376 blk.{0-59}.ffn_gate.weight
+F32 5376 blk.{0-59}.ffn_norm.weight
+BF16 21504x5376 blk.{0-59}.ffn_up.weight
+F32 1 blk.{0-59}.layer_output_scale.weight
+F32 5376 blk.{0-59}.post_attention_norm.weight
+F32 5376 blk.{0-59}.post_ffw_norm.weight
+BF16 2048x5376 blk.{5,11,17,23,29,35,41,47,53,59}.attn_k.weight
+F32 512 blk.{5,11,17,23,29,35,41,47,53,59}.attn_k_norm.weight
+BF16 5376x16384 blk.{5,11,17,23,29,35,41,47,53,59}.attn_output.weight
+BF16 16384x5376 blk.{5,11,17,23,29,35,41,47,53,59}.attn_q.weight
+F32 512 blk.{5,11,17,23,29,35,41,47,53,59}.attn_q_norm.weight
+F32 5376 output_norm.weight
+F32 256 rope_freqs.weight
+BF16 262144x5376 token_embd.weight

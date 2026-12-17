@@ -82,7 +82,7 @@ impl Run<'_> {
             }
             // No lowering runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
-            Attn::RelPos { .. } => {
+            Attn::RelPos { .. } | Attn::Channel { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Attn::Voxel {

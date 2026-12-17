@@ -1,0 +1,183 @@
+# ESM-C (ESM++) protein language models as a program: `def model(size, ...)` is
+# the program its arguments name (`-a size=esmc_300m`), `esm_c(c)` the model of
+# dimensions `c`. A pre-LayerNorm bidirectional encoder: packed QKV under
+# full-width bias-free Q/K LayerNorms, NeoX rotary positions, attention
+# unmasked over each lane's rows kept at the deployment's kv dtype, a packed
+# `[gate | up]` SwiGLU FFN and a bias-free final LayerNorm, each residual
+# divided by the release's `residue_scaling_factor` (`RESIDUE_DEPTH`), under
+# its untied sequence head (`dense -> GELU -> LayerNorm -> linear`). It emits
+# the head's `"logits"` and the final hidden `"embeddings"` at the rows read
+# out.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection of the encoder; `table` the token table and
+# `head` the sequence head's projections, at the compute dtype whatever an
+# import's target.
+
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "layernorm")
+
+# ESM-C's residue vocabulary (ESM++'s `tokenizer.json`): its markers, one
+# token a residue, unsplit.
+TOKENIZER = tokenizer.char_bpe(
+    vocab = 33,
+    unk_id = 3,
+    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "|": 31, "<mask>": 32},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<cls>", "eos": "<eos>"},
+)
+
+def bidirectional_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        qkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
+        q_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        k_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        o = linear(c.hidden, c.hidden, group = "proj"),
+        kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
+    )
+
+    def forward(s, x, inputs, positions):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), c.hidden, c.hidden)
+        q, k = s.q_ln(q), s.k_ln(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def swiglu_packed(c):
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        gate_up = linear(c.hidden, 2 * c.inter, group = "proj"),
+        down = linear(c.inter, c.hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate_up(s.norm(x)), gating.swiglu(), c.inter))
+
+    return module(s, forward)
+
+# The depth ESM-C's residual scaling is stated against
+# (`ESMplusplusConfig`'s `residue_scaling_factor = sqrt(n_layers / 36)`): a
+# 36-layer model scales by one, a shallower one by more.
+RESIDUE_DEPTH = 36
+
+def encoder_layer(c):
+    # Each residual divided by the release's `residue_scaling_factor`, of its
+    # own depth whatever depth a deployment runs.
+    scale = sqrt(float(RESIDUE_DEPTH) / float(c.layers))
+    s = struct(
+        attn = bidirectional_attention(c),
+        ffn = swiglu_packed(c),
+    )
+
+    def add(x, y):
+        """`y + x / residue_scaling_factor`, the release's residual sum."""
+        return residual_add((x.cast(dtype.f32) * scale).cast(x.dtype) if scale != 1.0 else x, y)
+
+    def forward(s, y, inputs, positions):
+        y = add(s.attn(y, inputs, positions), y)
+        return add(s.ffn(y), y)
+
+    return module(s, forward)
+
+def sequence_head(c):
+    s = struct(
+        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        out = linear(c.hidden, c.vocab, bias = True, group = "head"),
+    )
+
+    def forward(s, x):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.out.bias, ops.linear.lm_head(h, s.out.w))
+
+    return module(s, forward)
+
+def esm_c(c, layers = None):
+    """The ESM-C model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [encoder_layer(c) for _ in range(layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        head = sequence_head(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.word_embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        y = s.final_norm(y)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("logits", s.head(x))
+        output("embeddings", x)
+
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    return program(s, forward, dims = c, precisions = precisions)
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ESM-C 300M (`Synthyra/ESMplusplus_small`): 30 layers at 960 wide.
+    "esmc_300m": struct(
+        layers = 30,
+        vocab = 64,
+        hidden = 960,
+        heads = 15,
+        head_dim = 64,
+        inter = 2560,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    # ESM-C 600M (`Synthyra/ESMplusplus_large`): 36 layers at 1152 wide.
+    "esmc_600m": struct(
+        layers = 36,
+        vocab = 64,
+        hidden = 1152,
+        heads = 18,
+        head_dim = 64,
+        inter = 3072,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    # ESM-C at a test fixture's miniature width: two layers at 256 wide.
+    "mini": struct(
+        layers = 2,
+        vocab = 64,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "esmc_300m", layers = None, kv_dtype = None):
+    """ESM C of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("ESM C is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return esm_c(c, layers = layers)

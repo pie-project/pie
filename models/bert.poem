@@ -1,0 +1,247 @@
+# The BERT and MPNet sentence embedders as a program: `def model(size, ...)` is
+# the program its arguments name (`-a size=all_minilm_l6_v2`), `bert(c)` the
+# model of dimensions `c`. A post-LayerNorm bidirectional encoder with learned
+# positions and an exact-GELU FFN; its attention unmasked over each lane's rows
+# (paged, its rows kept at the deployment's kv dtype), or, where
+# `c.rel_buckets` states MPNet's relative buckets, ragged with T5-style
+# bidirectional relative bias. It emits `"embeddings"`: each lane's rows pooled
+# as `c.pooling` states (the release's sentence-transformers pooling), then
+# L2-normalized, one row a lane.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection; the group `table` the token table, which an
+# import keeps at the compute dtype whatever its target.
+
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/nn.poem", "layernorm")
+load("./lib/pool.poem", "pooled_embedding")
+
+# BERT's uncased WordPiece (MiniLM, BGE, Nomic): 30522 ids, its five specials
+# where `bert-base-uncased` pins them.
+BERT_TOKENIZER = tokenizer.wordpiece(
+    vocab = 30522,
+    unk_id = 100,
+    lowercase = True,
+    specials = {"[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102, "[MASK]": 103},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "[CLS]", "eos": "[SEP]"},
+)
+
+# MPNet's: BERT's uncased vocabulary behind RoBERTa's four markers, and
+# `<mask>` last.
+MPNET_TOKENIZER = tokenizer.wordpiece(
+    vocab = 30527,
+    unk_id = 104,
+    lowercase = True,
+    specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "[UNK]": 104, "<mask>": 30526},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<s>", "eos": "</s>"},
+)
+
+def bidirectional_attention(c, relative):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    pos_len = c.max_pos - c.pos_offset
+    s = struct(
+        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        kv = None if relative else state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
+    )
+
+    def forward(s, x, inputs, rows, rel_table):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        if rel_table != None:
+            a = ops.attn.ragged(
+                ops.gather.pack_rows(q, rows.perm),
+                ops.gather.pack_rows(k, rows.perm),
+                ops.gather.pack_rows(v, rows.perm),
+                rows.csr,
+                rows.csr,
+                hd,
+                sm_scale,
+                ops.attn.relative_bias(rel_table, pos_len),
+            )
+            a = ops.gather.unpack_rows(a, rows.perm)
+        else:
+            plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+            pages = inputs.kv(s.kv)
+            ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def encoder_layer(c, relative):
+    s = struct(
+        attn = bidirectional_attention(c, relative),
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, inputs, rows, rel_table):
+        y = s.attn_norm(residual_add(s.attn(y, inputs, rows, rel_table), y))
+        h = s.fc2(ops.elemwise.gelu(s.fc1(y), False))
+        return s.ffn_norm(residual_add(h, y))
+
+    return module(s, forward)
+
+def bert(c, layers = None):
+    """The BERT (or, where `c.rel_buckets` states relative buckets, MPNet)
+    embedder of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    relative = getattr(c, "rel_buckets", 0) > 0
+    pos_len = c.max_pos - c.pos_offset
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        pos_embed = weight([pos_len, c.hidden]),
+        tok_type_bias = weight([c.hidden]) if getattr(c, "token_type", True) else None,
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        rel_bias = weight([c.rel_buckets, c.heads]) if relative else None,
+        layers = [encoder_layer(c, relative) for _ in range(layers)],
+        tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = residual_add(
+            s.word_embed(inputs.tokens()),
+            ops.gather.embed(inputs.positions(), s.pos_embed, pos_len),
+        )
+        if s.tok_type_bias != None:
+            y = add_bias(s.tok_type_bias, y)
+        y = s.emb_norm(y)
+        rows = None
+        rel_table = None
+        if s.rel_bias != None:
+            rows = struct(perm = inputs.row_permutation(), csr = inputs.lane_indptr())
+            rel_table = ops.elemwise.relative_bucket_bias(inputs, s.rel_bias, pos_len, c.rel_buckets, 128.0, True)
+        for layer in s.layers:
+            y = layer(y, inputs, rows, rel_table)
+        output("embeddings", pooled_embedding(y, inputs, c.pooling))
+
+    # Imported to `target`: the table at the compute dtype, the projections at
+    # the target.
+    def precisions(target):
+        return {"table": compute(target)}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+        # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
+    )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # all-MiniLM-L6-v2 (`sentence-transformers/all-MiniLM-L6-v2`): six BERT
+    # layers at 384 wide, its rows mean-pooled.
+    "all_minilm_l6_v2": struct(
+        layers = 6,
+        vocab = 30522,
+        hidden = 384,
+        heads = 12,
+        head_dim = 32,
+        inter = 1536,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+    # all-mpnet-base-v2 (`sentence-transformers/all-mpnet-base-v2`): twelve
+    # MPNet layers at 768 wide, relative buckets for positions beside learned ones
+    # offset past its padding id, no token types, its rows mean-pooled.
+    "all_mpnet_base_v2": struct(
+        layers = 12,
+        vocab = 30527,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 514,
+        pos_offset = 2,
+        rel_buckets = 32,
+        token_type = False,
+        eps = 1e-5,
+        pooling = "mean",
+        tokenizer = MPNET_TOKENIZER,
+    ),
+    # BGE small en v1.5 (`BAAI/bge-small-en-v1.5`): twelve BERT layers at 384
+    # wide, pooled at `[CLS]`.
+    "bge_small_en_v1p5": struct(
+        layers = 12,
+        vocab = 30522,
+        hidden = 384,
+        heads = 12,
+        head_dim = 32,
+        inter = 1536,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # BGE base en v1.5 (`BAAI/bge-base-en-v1.5`): twelve BERT layers at 768
+    # wide, pooled at `[CLS]`.
+    "bge_base_en_v1p5": struct(
+        layers = 12,
+        vocab = 30522,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # BGE large en v1.5 (`BAAI/bge-large-en-v1.5`): 24 BERT layers at 1024
+    # wide, pooled at `[CLS]`.
+    "bge_large_en_v1p5": struct(
+        layers = 24,
+        vocab = 30522,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # A BERT embedder at a test fixture's miniature width: two layers, a
+    # 4096-id table, pooled at `[CLS]`.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+}
+
+def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None):
+    """BERT of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("BERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return bert(c, layers = layers)

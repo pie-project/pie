@@ -168,7 +168,7 @@ impl Ranking {
 }
 
 /// The order an import lays a deployment's planes in its serving file
-/// (`pie model import`): the dense planes a fire reads, in the order the
+/// (`ztensor import`): the dense planes a fire reads, in the order the
 /// model's schedule reads them first, then each packed routed bank's planes
 /// as a group, then the dense routed banks. Registered planes (adapter
 /// banks, written at load) are not in the file's order.
@@ -842,7 +842,8 @@ mod tests {
     use super::*;
 
     fn gpt_oss() -> Trace {
-        poem_compiler::testing::deployment("gpt_oss_20b-bf16-mxfp4-kv-bf16").trace(Platform::Cuda)
+        poem_compiler::testing::deployment("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4")
+            .trace(Platform::Cuda)
     }
 
     fn scales_of(trace: &Trace) -> Attachments {
@@ -907,7 +908,7 @@ mod tests {
     }
 
     fn a_host_declared_table_leaves_the_device_and_nothing_else_does() {
-        let trace = poem_compiler::catalog::deployment("qwen38-flash-next-mini-bf16-kv-bf16")
+        let trace = poem_compiler::catalog::deployment("qwen38_flash_next(size=mini)-bf16-kv-bf16")
             .expect("the catalog ships the deployment")
             .trace(Platform::Cuda);
         let at = |name: &str| {

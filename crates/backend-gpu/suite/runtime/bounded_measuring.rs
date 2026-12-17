@@ -12,7 +12,7 @@ use super::outputs::contract_for;
 use crate::backend;
 use crate::model_logits::fixture;
 
-const MODEL: &str = "qwen3-micro-text";
+const MODEL: &str = "qwen3(size=sim)";
 const TOKENS: u32 = 256;
 
 #[test]
@@ -68,6 +68,7 @@ fn a_load_with_no_measurement_under_a_stated_bound_runs_no_frame_past_it() {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the model loads under the bound");
     super::outputs::measure_behind(&mut engine);

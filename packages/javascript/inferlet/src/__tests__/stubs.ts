@@ -11,16 +11,14 @@
 
 export const modelStub = {
   name: () => 'mock-model',
-  architecture: () => 'qwen3_5',
+  meta: (): string => '{}',
   outputVocabSize: () => 151936,
   kvPageSize: () => 16,
   frameSize: () => 1,
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
-  facts: (): Array<{ name: string; value: unknown }> => [],
-  draftDepth: () => 0,
-  switches: () => [{ name: 'mode', values: ['encode', 'denoise'] }],
+  switches: (): Array<{ name: string; values: string[] }> => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
     inputs: switches.some(([k, v]) => k === 'mode' && v === 'denoise')
       ? [{ name: 'self_cond_ids', axis: 'row', width: 4, dtype: 'i32' }]
@@ -210,81 +208,7 @@ export const forwardStub = {
   park: () => {},
 };
 
-// ── pie:inferlet/chat and pie:inferlet/reasoning ────────────────────────────
-//
-// jco lowers a WIT variant to `{ tag, val }`, and both decoders switch on
-// `tag` -- so the stub has to keep that shape exactly.
-
-export interface Variant {
-  tag: string;
-  val?: unknown;
-}
-
-class ScriptedDecoder {
-  static script: Variant[] = [];
-  fed: number[][] = [];
-  resets = 0;
-  #queue: Variant[];
-
-  constructor(script: Variant[]) {
-    this.#queue = [...script];
-  }
-
-  feed(tokens: Uint32Array): Variant {
-    this.fed.push(Array.from(tokens));
-    const next = this.#queue.shift();
-    // WIT declares `feed: func(...) -> result<event, error>`, which jco lowers
-    // to "returns an event or throws". There is no empty return, so a test
-    // that runs off the end of its script is a test bug, not an idle event.
-    if (next === undefined) {
-      throw new Error('decoder stub: script exhausted');
-    }
-    return next;
-  }
-
-  reset(): void {
-    this.resets += 1;
-  }
-}
-
-export const chatScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const chatStub = {
-  prefix: () => Uint32Array.from([0]),
-  system: (m: string) => Uint32Array.from([1, ...[...m].map((c) => c.charCodeAt(0))]),
-  firstUser: (m: string) => Uint32Array.from([2, ...[...m].map((c) => c.charCodeAt(0))]),
-  user: (m: string) => Uint32Array.from([3, ...[...m].map((c) => c.charCodeAt(0))]),
-  open: (s: string | undefined, tools: string[], effort?: string) =>
-    Uint32Array.from([1, ...[...(s ?? '')].map((c) => c.charCodeAt(0)), tools.length, effort ? 1 : 0]),
-  assistant: (m: string) => Uint32Array.from([5, ...[...m].map((c) => c.charCodeAt(0))]),
-  cue: () => Uint32Array.from([6]),
-  seal: () => Uint32Array.from([7]),
-  stopTokens: () => Uint32Array.from([8, 9]),
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(chatScript.events);
-      chatScript.last = this;
-    }
-  },
-};
-
-export const reasoningScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const reasoningStub = {
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(reasoningScript.events);
-      reasoningScript.last = this;
-    }
-  },
-};
-
-
-// ── pie:inferlet/grammar, tools, media ──────────────────────────────────────
+// ── pie:inferlet/grammar, media ─────────────────────────────────────────────
 //
 // Enough for the wrappers to import and marshal; a grammar "matches"
 // everything and terminates after 3 tokens.
@@ -342,32 +266,14 @@ export class MatcherStub {
 
 export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
 
-export const toolsStub = {
-  answers: (results: Array<[string, string]>) =>
-    Uint32Array.from([11, ...results.map(([n, v]) => n.length + v.length)]),
-  assistantCalls: (_m: string, calls: unknown[], current: boolean) =>
-    Uint32Array.from([12, calls.length, current ? 1 : 0]),
-  format: (tools: string[]) => (tools.length ? new GrammarStub('tools') : undefined),
-  Decoder: class {
-    n = 0;
-    feed() {
-      this.n += 1;
-      if (this.n === 1) return { tag: 'start' };
-      return { tag: 'call', val: { name: 'lookup', argumentsJson: '{"q": 1}' } };
-    }
-    reset() {
-      this.n = 0;
-    }
-  },
-};
-
 class ImageStub {
-  static fromBytes(data: Uint8Array) {
-    if (data.length === 0) throw witErr('empty image');
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
     return new ImageStub();
   }
-  tokens() {
-    return Uint32Array.from([5, 6, 7]);
+  static fromFrames(frames: unknown) {
+    if (frames == null) throw witErr('no frames');
+    return new ImageStub();
   }
   digest() {
     return new Uint8Array([1, 2]);
@@ -381,12 +287,6 @@ class ImageStub {
   grid() {
     return { t: 1, h: 2, w: 3 };
   }
-  prefixTokens() {
-    return Uint32Array.from([5]);
-  }
-  suffixTokens() {
-    return Uint32Array.from([7]);
-  }
 }
 
-export const mediaStub = { Image: ImageStub, Audio: ImageStub, Video: ImageStub };
+export const mediaStub = { Image: ImageStub, Audio: ImageStub };

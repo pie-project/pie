@@ -146,7 +146,6 @@ impl<'v> Arg<'v> for Row {
                 name: Some(s.0.name.clone()),
             });
         }
-        refuse_a_named_row(v)?;
         Ok(Row {
             id: ValueId::arg(Some(v))?,
             name: None,
@@ -164,19 +163,7 @@ impl<'v> Arg<'v> for StateName {
         if let Some(s) = v.downcast_ref::<StateValue>() {
             return Ok(StateName(s.0.name.clone()));
         }
-        refuse_a_named_row(v)?;
         wanted("a state", v)
-    }
-}
-
-/// A row is named by its `state(...)` handle, not by text.
-fn refuse_a_named_row(v: Star<'_>) -> anyhow::Result<()> {
-    match v.unpack_str() {
-        Some(name) => anyhow::bail!(
-            "a row is the `state(shape, dtype)` handle the layout holds, not the name \
-             {name:?}: rows are no longer looked up by string"
-        ),
-        None => Ok(()),
     }
 }
 
@@ -404,6 +391,7 @@ impl<'v> Arg<'v> for MropeForm {
                 ("interleaved", Interleaved),
                 ("blocked", Blocked),
                 ("split", Split),
+                ("sections", Sections),
             ],
         )
     }

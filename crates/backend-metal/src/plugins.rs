@@ -211,7 +211,7 @@ impl LoadedMetalPacks {
     /// Dispatches `cand` through `KernelImpl::PoemConfigure` if `cand.binding`
     /// points to a `PoemConfigure` spec whose `configure(call, dev)` matches.
     /// Returns `Ok(false)` when no matching plan exists so the caller falls back
-    /// cleanly to legacy dispatch or Layer-0 Reference Floor leaves.
+    /// to its symbol arms or Layer-0 Reference Floor leaves.
     pub fn try_dispatch(
         &self,
         run: &mut Run<'_>,
@@ -1861,7 +1861,7 @@ mod tests {
             }
         };
 
-        // --- A. 10 migrated arms.poem fused covers ---
+        // --- A. 10 arms.poem fused covers ---
         // A1. fused.mla_latents_rope (2-pass: mla.metal + rope_neox.metal)
         let mut c = CallSnapshot {
             symbol: "fused.mla_latents_rope".into(),

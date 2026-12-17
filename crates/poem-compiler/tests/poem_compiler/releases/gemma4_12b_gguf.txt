@@ -1,0 +1,25 @@
+# The tensors of unsloth/gemma-4-12b-it-GGUF at fc034cfff751157913579611efad8462ac1be606:
+# the GGUF headers of gemma-4-12b-it-BF16.gguf.
+# A line is dtype, shape, name; `{0-3,7}` in a name is one tensor for each index.
+BF16 2048x3840 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_k.weight
+F32 256 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_k_norm.weight
+BF16 3840x4096 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_output.weight
+BF16 4096x3840 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_q.weight
+F32 256 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_q_norm.weight
+BF16 2048x3840 blk.{0-4,6-10,12-16,18-22,24-28,30-34,36-40,42-46}.attn_v.weight
+F32 3840 blk.{0-47}.attn_norm.weight
+BF16 3840x15360 blk.{0-47}.ffn_down.weight
+BF16 15360x3840 blk.{0-47}.ffn_gate.weight
+F32 3840 blk.{0-47}.ffn_norm.weight
+BF16 15360x3840 blk.{0-47}.ffn_up.weight
+F32 1 blk.{0-47}.layer_output_scale.weight
+F32 3840 blk.{0-47}.post_attention_norm.weight
+F32 3840 blk.{0-47}.post_ffw_norm.weight
+BF16 512x3840 blk.{5,11,17,23,29,35,41,47}.attn_k.weight
+F32 512 blk.{5,11,17,23,29,35,41,47}.attn_k_norm.weight
+BF16 3840x8192 blk.{5,11,17,23,29,35,41,47}.attn_output.weight
+BF16 8192x3840 blk.{5,11,17,23,29,35,41,47}.attn_q.weight
+F32 512 blk.{5,11,17,23,29,35,41,47}.attn_q_norm.weight
+F32 3840 output_norm.weight
+F32 256 rope_freqs.weight
+BF16 262144x3840 token_embd.weight

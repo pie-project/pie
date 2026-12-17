@@ -1,7 +1,0 @@
-# Llama 2 7B Chat (`meta-llama/Llama-2-7b-chat-hf`): the base release's
-# dimensions and tokenizer, and a chat template.
-
-load("./llama2_7b.poem", "LLAMA2_7B")
-load("./lib/llama.poem", "llama")
-
-MODEL = llama(LLAMA2_7B)

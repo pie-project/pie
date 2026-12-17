@@ -1675,23 +1675,19 @@ mod tests {
     #[test]
     fn shared_tail_cut_forbidden_keeps_shared_cache_together() {
         // Real Gemma 4 E4B model has shared_tail (layers 24..42 borrow earlier KV caches).
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b-bf16-kv-bf16 in catalog");
+        let dep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b)-bf16-kv-bf16 in catalog");
         let trace = dep
-            .package()
-            .unwrap()
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .expect("trace gemma4-e4b");
+            .recorded(Platform::Cuda)
+            .expect("trace gemma4(size=e4b)");
 
         let forbidden = find_cut_forbidden_intervals(&trace);
         assert!(
             !forbidden.is_empty(),
-            "gemma4-e4b must detect shared_tail cut-forbidden intervals"
+            "gemma4(size=e4b) must detect shared_tail cut-forbidden intervals"
         );
 
-        let stages = partition_stages(&trace, 2).expect("partition gemma4-e4b into 2 stages");
+        let stages = partition_stages(&trace, 2).expect("partition gemma4(size=e4b) into 2 stages");
         assert_eq!(stages.len(), 2);
         let cut_layer = stages[1].layer_start;
         for &(lo, hi) in &forbidden {
@@ -1707,13 +1703,16 @@ mod tests {
         // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP),
         // DeepSeek-V4.1 (mHC + MoE + MLA).
         let cases = [
-            ("gemma4-e4b-mini-l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
             (
-                "qwen38-flash-next-mini-bf16-kv-bf16",
+                "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+                MeshPlan::new(2, 2, 1),
+            ),
+            (
+                "qwen38_flash_next(size=mini)-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -1784,15 +1783,9 @@ mod tests {
 
     #[test]
     fn stage_builder_rejects_unmapped_op_and_tracks_head_vs_tail_costs() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
+        let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
-        let whole = dep
-            .package()
-            .unwrap()
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
+        let whole = dep.recorded(Platform::Cuda).unwrap();
         let (node_layers, total_layers) = effective_node_layers(&whole);
         let (_, head_w, tail_w) = layer_costs(&whole, &node_layers, total_layers);
         assert!(
@@ -1823,15 +1816,9 @@ mod tests {
 
     #[test]
     fn project_filters_banks_shifts_cover_hints_and_rematches_covers() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
+        let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
-        let whole_raw = dep
-            .package()
-            .unwrap()
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
+        let whole_raw = dep.recorded(Platform::Cuda).unwrap();
         // Attach platform covers on the whole trace and inject a cross-stage hint
         // (spanning node 0 to the final node) plus a single-node stage-0 hint.
         let cat = crate::kernels::builtin_catalog("cuda");
@@ -1882,15 +1869,9 @@ mod tests {
 
     #[test]
     fn m9_rmsnorm_at_stage_boundary_stays_atomic_single_cut() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let whole = dep
-            .package()
-            .unwrap()
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
+        let dep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b) in catalog");
+        let whole = dep.recorded(Platform::Cuda).unwrap();
         let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
         assert_eq!(stages.len(), 2);
         let always_sends: Vec<_> = stages[0]
@@ -1921,17 +1902,11 @@ mod tests {
 
     #[test]
     fn weighted_stage_partition_scales_and_respects_shared_tail() {
-        let catalog = crate::catalog::repository();
         // Qwen3-0.6B has 28 uniform decoder layers: 1:2:2 (and 64:128:128) must
         // assign noticeably fewer layers to Stage 0 than Stages 1 and 2, identically.
-        let qdep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let qtrace = qdep
-            .package()
-            .unwrap()
-            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
-            .unwrap();
+        let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b) in catalog");
+        let qtrace = qdep.recorded(Platform::Cuda).unwrap();
         let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
         let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
         assert_eq!(w_small, w_gb, "weighted partition must be scale-invariant");
@@ -1947,14 +1922,9 @@ mod tests {
         assert!(partition_stages_weighted(&qtrace, 3, &[1, 2]).is_err());
 
         // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
-        let gdep = catalog
-            .deployment("gemma4-e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b in catalog");
-        let gtrace = gdep
-            .package()
-            .unwrap()
-            .trace(&gdep.model.id, &gdep.deploy, &gdep.name, Platform::Cuda)
-            .unwrap();
+        let gdep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b) in catalog");
+        let gtrace = gdep.recorded(Platform::Cuda).unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
         let gstages =
             partition_stages_weighted(&gtrace, 2, &[64, 256]).expect("gemma4 64:256 split");
@@ -1969,16 +1939,13 @@ mod tests {
 
     #[test]
     fn non_uniform_tp_per_stage_projects_cleanly_with_replicated_boundaries() {
-        let catalog = crate::catalog::repository();
-        for dep_name in ["qwen3-0.6b-bf16-kv-bf16", "gemma4-e4b-mini-l6-bf16-kv-bf16"] {
-            let dep = catalog
-                .deployment(dep_name)
+        for dep_name in [
+            "qwen3(size=0p6b)-bf16-kv-bf16",
+            "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+        ] {
+            let dep = crate::catalog::deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
-            let whole = dep
-                .package()
-                .unwrap()
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap();
+            let whole = dep.recorded(Platform::Cuda).unwrap();
 
             for tp_per_stage in [vec![1, 2], vec![2, 1], vec![1, 2, 1]] {
                 let pp = tp_per_stage.len() as u32;
@@ -2042,19 +2009,24 @@ mod tests {
 
     #[test]
     fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
-        let catalog = crate::catalog::repository();
         for (dep_name, expected_layers) in [
-            ("qwen3-0.6b-bf16-kv-bf16", 28u32),
-            ("llama31-8b-bf16-kv-bf16", 32u32),
-            ("gemma4-e4b-bf16-kv-bf16", 42u32),
-            ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
-            ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 24u32),
-            ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
+            ("qwen3(size=0p6b)-bf16-kv-bf16", 28u32),
+            ("llama3(size=8b)-bf16-kv-bf16", 32u32),
+            ("gemma4(size=e4b)-bf16-kv-bf16", 42u32),
+            ("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16", 6u32),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+                "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
+                24u32,
+            ),
+            ("qwen38_flash_next(size=mini)-bf16-kv-bf16", 4u32),
+            (
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
-            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", 5u32),
+            (
+                "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                5u32,
+            ),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)
@@ -2067,14 +2039,9 @@ mod tests {
         }
 
         // Explicit --pp-cuts indexing must place layers 0..8 on Stage 0 and 8..28 on Stage 1.
-        let qdep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let qwhole = qdep
-            .package()
-            .unwrap()
-            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
-            .unwrap();
+        let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b) in catalog");
+        let qwhole = qdep.recorded(Platform::Cuda).unwrap();
         let mesh =
             MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 8), (8, 28)]));
         let stages = project_all_stages(&qwhole, &mesh).expect("explicit 0:8,8:28");
@@ -2123,11 +2090,11 @@ mod tests {
         // refused with `"PP cuts need N recovered blocks, found M"`.
         for (dep_name, expected_err) in [
             (
-                "kimik3-mini-bf16-mxfp4-kv-bf16",
+                "kimi_k3(size=k3_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (
-                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+                "nemotron_h(layers=9,size=super)-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
                 "PP cuts need 9 recovered blocks, found 5",
             ),
         ] {

@@ -196,9 +196,12 @@ mod tests {
     #[test]
     fn a_routed_model_keeps_its_prompt_on_the_gpu() {
         assert!(
-            routes("qwen36_35b_a3b-u4g64-kv-bf16"),
+            routes("qwen36(size=35b_a3b)-u4g64-kv-bf16"),
             "Qwen3.6-35B-A3B routes its tokens"
         );
-        assert!(!routes("qwen38_27b-u4g64-kv-bf16"), "Qwen3.8-27B is dense");
+        assert!(
+            !routes("qwen38(size=27b)-u4g64-kv-bf16"),
+            "Qwen3.8-27B is dense"
+        );
     }
 }

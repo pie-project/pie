@@ -27,6 +27,7 @@ mod a_capability_typed_abi_enforces_capture_safety_and_sanitizer;
 mod a_capture_survives_a_load_on_another_thread;
 mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_cell_table_reads_each_rows_patch_and_group;
+mod a_channel_attention_answers_the_host_reference;
 mod a_channel_fed_voxel_input_lands_the_committed_cell;
 mod a_closed_channel_is_kept_until_its_last_instance_closes;
 mod a_closed_contexts_kept_memory_serves_the_next;
@@ -44,6 +45,7 @@ mod a_dropped_shell_takes_its_queues_with_it;
 mod a_faulted_epilogue_faults_its_own_lanes;
 #[cfg(feature = "cuda")]
 mod a_fired_router_and_mega_moe_answer_what_their_legs_answer;
+mod a_floor_launch_lands_the_rows_its_staged_window_names;
 #[cfg(feature = "cuda")]
 mod a_floored_window_is_read_by_its_fused_attention_under_generated_regions;
 mod a_fragmented_window_gets_a_view_per_run;
@@ -58,6 +60,8 @@ mod a_guest_slot_parks_on_the_host_and_comes_back;
 mod a_head_mix_answers_what_the_host_answers;
 mod a_host_function_runs_off_the_drivers_thread;
 #[cfg(feature = "cuda")]
+mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
+#[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
 #[cfg(feature = "cuda")]
 mod a_k2_single_pass_poem_kernels_gate_a;
@@ -69,6 +73,7 @@ mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;
 mod a_load_that_seats_no_weights_ahead_walks_its_streamed_experts;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
+mod a_masked_prompt_cut_to_its_staging_answers_as_whole;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;

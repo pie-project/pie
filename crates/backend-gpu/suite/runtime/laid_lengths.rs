@@ -49,7 +49,7 @@ pub fn serve(shell: &mut Shell, trace: &poem_ir::Trace) -> Vec<Vec<f32>> {
 #[test]
 fn an_unwalked_length_replays_its_family_with_a_laid_fill() {
     assert!(LENGTHS.iter().all(|&length| length < CONTEXT));
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };

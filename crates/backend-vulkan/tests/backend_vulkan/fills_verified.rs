@@ -9,7 +9,7 @@ use crate::runtime::laid_lengths::serve;
 
 #[test]
 fn every_laid_or_derived_fill_is_the_fires_own_walks() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let device = DeviceBoot {
         verify_fills: true,
         ..crate::gpu::device_boot()

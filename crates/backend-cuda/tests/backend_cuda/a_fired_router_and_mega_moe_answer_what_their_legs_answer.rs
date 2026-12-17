@@ -41,15 +41,18 @@ const CEILING: u32 = 256;
 /// GLU tiles need, and the Qwen3.5 micro's 512-wide rows are under the
 /// kernel's 1024-column chunk, so each of their fires is declined.
 const ROWS: [(&str, bool); 4] = [
-    ("qwen3-30b-a3b-mini-bf16-kv-bf16", true),
-    ("glm45_air_mini-bf16-kv-bf16", false),
-    ("deepseek_v4_flash_mini-bf16-kv-bf16", true),
-    ("qwen3-a3b-micro-bf16-kv-bf16", false),
+    (
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+        true,
+    ),
+    ("glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16", false),
+    ("deepseek4(size=v4_flash_mini)-bf16-kv-bf16", true),
+    ("qwen35(size=a3b_micro)-bf16-kv-bf16", false),
 ];
 
 /// The row whose fused router is its pair's to the bit, and whose mega-MoE
 /// is held to its apart kernels' own reach under another tuning.
-const CHAOTIC: &str = "deepseek_v4_flash_mini-bf16-kv-bf16";
+const CHAOTIC: &str = "deepseek4(size=v4_flash_mini)-bf16-kv-bf16";
 
 /// The share of the flags-off logits' spread a fused leg may move a logit:
 /// the kernels' own bf16 bound, carried through the row.
@@ -294,8 +297,7 @@ fn check(name: &str, mega_takes: bool, device: &str) {
     let row = match poem_compiler::catalog::deployment(name) {
         Some(row) => row,
         None => {
-            spelled = poem_compiler::catalog::repository()
-                .parse(name)
+            spelled = poem_compiler::catalog::parse(name)
                 .unwrap_or_else(|| panic!("`{name}` spells a deployment"));
             &spelled
         }

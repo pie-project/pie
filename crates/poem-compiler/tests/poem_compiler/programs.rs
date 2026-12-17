@@ -10,5 +10,6 @@ pub fn models() -> PathBuf {
 
 /// The program `entry` (a path under [`models`]).
 pub fn program(entry: &str) -> Program {
-    Program::open(&Source::dir(models()), entry).unwrap_or_else(|e| panic!("`{entry}`: {e:#}"))
+    poem_compiler::catalog::open_spelled(&Source::dir(models()), entry)
+        .unwrap_or_else(|e| panic!("`{entry}`: {e:#}"))
 }

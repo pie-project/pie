@@ -47,6 +47,16 @@ impl From<poem_exec::store::Fault> for Fault {
 
 const NHD: i32 = 0;
 
+/// The pages of each kind a pool can seat at most
+/// ([`Pools::seatable_pages`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatablePages {
+    /// Full-context kv pages.
+    pub kv: u64,
+    /// rs buffer pages.
+    pub rs: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accounting {
     pub card: u64,
@@ -562,10 +572,10 @@ impl Pools {
                     let restated = facts.row(index);
                     if let Some(seat) = restated.filter(|seat| seat.kv_heads != 0) {
                         let heads = u64::from(seat.kv_heads) * u64::from(seat.head_dim);
-                        // DeepSeek's quantized rows hold a 512-wide head in
+                        // Quantized MLA rows hold a 512-wide head in
                         // a u8 plane of the format the trace declares: its
                         // width (a compact pool's share of it) the format's.
-                        let ds_row = *dtype == Dtype::U8
+                        let quantized_row = *dtype == Dtype::U8
                             && heads == 512
                             && quantized.is_some_and(|f| {
                                 matches!(
@@ -577,7 +587,7 @@ impl Pools {
                                     && f.bytes() % keys_width == 0
                             })
                             && values_width == keys_width;
-                        if !ds_row && (heads != keys_width || heads != values_width) {
+                        if !quantized_row && (heads != keys_width || heads != values_width) {
                             return Err(Fault::Unbound {
                                 what: format!(
                                     "cache `{name}`, which declares the planes {planes:?} while \
@@ -1694,6 +1704,25 @@ impl Pools {
             .rs
             .as_ref()
             .map(|rs| (rs.slot.tokens, rs.layers.clone()))
+    }
+
+    /// The most full-context kv pages and rs buffer pages the range can
+    /// seat, every chunk it reserves taken by that shape alone: what pages
+    /// of each kind one fire can name, whatever its lanes' contexts.
+    #[must_use]
+    pub fn seatable_pages(&self) -> SeatablePages {
+        let chunks = u64::from(self.chunks.total());
+        let layout = self.chunks.layout();
+        SeatablePages {
+            kv: layout
+                .list
+                .as_ref()
+                .map_or(0, |list| chunks * u64::from(list.per_chunk)),
+            rs: layout
+                .rs
+                .as_ref()
+                .map_or(0, |rs| chunks * u64::from(rs.slot.per_chunk)),
+        }
     }
 
     /// Seats the rs buffer pages `pages` on slots of the state pool and

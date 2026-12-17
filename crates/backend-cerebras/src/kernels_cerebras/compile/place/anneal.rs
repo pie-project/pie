@@ -919,7 +919,7 @@ mod tests {
     /// a swap, an attending block's K / V columns.
     #[test]
     fn the_indexed_delta_is_the_energys_change() {
-        let p = decode_units("qwen3-0.6b-bf16-kv-bf16-l2");
+        let p = decode_units("qwen3(size=0p6b)-bf16-kv-bf16-l2");
         let s = &p.stream;
         let pr = super::super::stream::problem(s, &s.wiring()).unwrap();
         let model = super::model(

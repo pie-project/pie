@@ -2,15 +2,14 @@
 name = "lfm"
 version = "0.1.0"
 edition = "2024"
-description = "The LFM driver: LFM2, LFM2.5 and LFM3 chat, their calls as Python or XML in the form driver_args names, over OpenAI, Anthropic and Gemini."
+description = "The LFM driver: LFM2, LFM2.5 and LFM3 chat, their calls as Python or XML in the form args names, over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-chat = { path = "../chat" }
+compat = { path = "../compat" }
 inferlet = { path = "../../crates/inferlet" }
-inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]

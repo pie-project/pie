@@ -42,6 +42,85 @@ pub struct Config {
     /// Other workers' part in this one's passes, and its in theirs.
     #[serde(default)]
     pub offload: OffloadConfig,
+    /// The drivers that answer the HTTP API, each at a path prefix: a
+    /// request goes to the one at its path's longest prefix, `/` taking
+    /// every path no longer one does. With none, only the gateway's own
+    /// `/_pie/*` answers.
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, RouteConfig>,
+}
+
+/// A route's driver: its file (`"chatml.wasm"`, looked up among the
+/// install's drivers, or a path, `"./rerank.wasm"`), with the options it
+/// is handed with each request.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RouteConfig {
+    Driver(String),
+    With(RouteWith),
+}
+
+/// A route's driver with its options: `{ driver = "...", args = { ... } }`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteWith {
+    pub driver: String,
+    #[serde(default)]
+    pub args: Option<toml::Table>,
+}
+
+impl RouteConfig {
+    /// The driver's file, as the configuration names it.
+    #[must_use]
+    pub fn driver(&self) -> &str {
+        match self {
+            RouteConfig::Driver(driver) | RouteConfig::With(RouteWith { driver, .. }) => driver,
+        }
+    }
+
+    /// The route's options as its driver reads them, JSON: `{}` unstated.
+    ///
+    /// # Errors
+    ///
+    /// A value JSON has no spelling for, named by its key under `at`.
+    pub fn args_json(&self, at: &str) -> Result<serde_json::Value> {
+        match self {
+            RouteConfig::With(RouteWith {
+                args: Some(args), ..
+            }) => toml_json(at, args),
+            _ => Ok(serde_json::json!({})),
+        }
+    }
+}
+
+/// `table` as JSON, each value named by its key under `at` where JSON has
+/// no spelling for it.
+fn toml_json(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
+    fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
+        Ok(match value {
+            toml::Value::Datetime(_) => {
+                anyhow::bail!("{at}: JSON has no date or time; state it as a string")
+            }
+            toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+                .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
+                .into(),
+            toml::Value::String(s) => s.clone().into(),
+            toml::Value::Integer(i) => (*i).into(),
+            toml::Value::Boolean(b) => (*b).into(),
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| json(&format!("{at}[{i}]"), item))
+                .collect::<Result<Vec<_>>>()?
+                .into(),
+            toml::Value::Table(table) => toml_json(at, table)?,
+        })
+    }
+    Ok(table
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
+        .collect::<Result<serde_json::Map<_, _>>>()?
+        .into())
 }
 
 impl Config {
@@ -129,6 +208,17 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        for (prefix, route) in &self.routes {
+            ensure!(
+                prefix.starts_with('/'),
+                "routes.{prefix:?}: a route is a path prefix, starting `/`"
+            );
+            ensure!(
+                !route.driver().trim().is_empty(),
+                "routes.{prefix:?}: the route must name a driver's file"
+            );
+            route.args_json(&format!("routes.{prefix:?}.args"))?;
+        }
         self.engine.validate()?;
         self.server.validate()?;
         self.runtime.validate(Self::max_frames(self.engine.kind))?;
@@ -573,207 +663,70 @@ fn line_of(text: &str, table: &str, field: &str) -> Option<usize> {
     None
 }
 
-/// `[model] rope_scaling`: the YaRN a deployment stretches its model's
-/// native context by.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RopeScalingConfig {
-    pub rope_type: String,
-    pub factor: f64,
-    #[serde(default)]
-    pub original_max_position_embeddings: Option<u32>,
-}
-
-impl RopeScalingConfig {
-    /// The whole YaRN factor this states.
-    ///
-    /// # Errors
-    ///
-    /// A type other than YaRN, or a factor not a whole number past one.
-    pub fn yarn(&self) -> Result<u32> {
-        ensure!(
-            self.rope_type == "yarn",
-            "model.rope_scaling: pie stretches a served context by YaRN, not {:?}; other \
-             scalings are what a model's own package states",
-            self.rope_type
-        );
-        ensure!(
-            self.factor > 1.0 && self.factor.fract() == 0.0 && self.factor < 1024.0,
-            "model.rope_scaling.factor is a whole number past 1, not {}",
-            self.factor
-        );
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "checked whole and in range above"
-        )]
-        Ok(self.factor as u32)
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// What clients ask for this model by. Required, and free-form: it names
     /// the deployment, not the checkpoint.
     pub name: String,
-    /// Path to a `.zt` serving artifact (packed with `ztensor import`) or a
-    /// local checkpoint directory. See `weights::resolve`. `weights` names
-    /// it too, as a program's config spells it.
-    #[serde(alias = "weights")]
-    pub source: String,
-    /// The program that serves the checkpoint: an entry's stem
-    /// (`qwen35_d0p8b`, a file of the installed models) or a path to one
-    /// (`./my_model.poem`). It serves the checkpoint (a directory or a
-    /// GGUF) as stored: of the keys below, `kv_dtype` alone applies.
-    /// Unstated, the entry an artifact's stamp names serves it; a checkpoint
-    /// is served by the one entry that reads it, told by its tensors' names
-    /// and shapes, else by a package of the catalog.
-    #[serde(default)]
-    pub spec: Option<String>,
-    /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
-    /// banks joined with `+`, as `u4g64+u2g64`). The checkpoint stores its own
-    /// and is served at it; stating one picks between artifacts of one model
-    /// and refuses a checkpoint stored at another. Omit to serve what is
-    /// stored.
-    #[serde(default)]
-    pub weight_precision: Option<String>,
-    /// The dtype the kv cache is kept at. Omit for the model's default.
-    #[serde(default)]
-    pub kv_dtype: Option<String>,
-    /// Parts of the checkpoint to leave unloaded (`vision`, `selfcond`).
-    #[serde(default)]
-    pub skip_parts: Vec<String>,
-    /// The drafter to serve with (`mtp`, `dflash`, `dflash2`, `dspark`,
-    /// `eagle`), or `none` to serve without the checkpoint's. The artifact
-    /// must carry it — `ztensor import <target-dir> --aux <head-dir> --deployment <name>`
-    /// overlays an auxiliary head. Omit to serve with whatever the checkpoint
-    /// carries.
-    #[serde(default)]
-    pub drafter: Option<String>,
-    /// A rope scaling to serve the model past its native context, as
-    /// config.json (or vLLM's `--hf-overrides`) spells one: `{ rope_type =
-    /// "yarn", factor = 4 }`, the factor whole, its
-    /// `original_max_position_embeddings` the package's native context.
-    /// Unstated, a YaRN the checkpoint's config.json states is served where
-    /// the model's package does not turn one on its own.
-    #[serde(default)]
-    pub rope_scaling: Option<RopeScalingConfig>,
-    /// The driver that serves the HTTP API routes: its name (`chatml`, the
-    /// `share/pie/drivers/chatml.wasm` of an install), or a path to a
-    /// component of your own (one with a `/`, or ending `.wasm`);
-    /// `drivers/README.md` gives each model's. Unbound, those routes answer
-    /// 404, and `pie run` works as ever.
-    #[serde(default)]
-    pub driver: Option<String>,
-    /// The driver's own knobs, carried to it with every request and read by
-    /// nothing else: `{ format = "qwen3" }` names the release whose template
-    /// it writes. In the browser they need no `driver`: they are for the
-    /// program its page installs.
-    #[serde(default)]
-    pub driver_args: Option<toml::Table>,
+    /// The architecture serving the weights: a model file with its extension
+    /// (`qwen35.poem`, one of `share/pie/models`), or a path to one (it holds
+    /// a `/`). Required to serve: here, or as `--arch` states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// The architecture's arguments (`{ size = "4b", kv_dtype = "bf16" }`),
+    /// as `-a size=4b` states each.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub args: toml::Table,
+    /// The `.zt` artifact served, as `ztensor import` wrote it.
+    pub weights: String,
 }
 
 impl ModelConfig {
-    /// What this config changes about the deployment its checkpoint states.
+    /// The architecture `arch` and `args` state.
     ///
     /// # Errors
     ///
-    /// A precision or kv dtype word this build does not know; a part or
-    /// drafter word is checked against the model when the deployment is
-    /// composed.
-    pub fn overrides(&self) -> Result<runtime::engine::load::Overrides> {
-        let dtype = |word: &str, field: &str| {
-            poem::star::dtype_of(word.trim())
-                .ok_or_else(|| anyhow::anyhow!("model.{field} = {word:?} names no dtype"))
-        };
-        let precision = self
-            .weight_precision
-            .as_deref()
-            .map(|words| {
-                words
-                    .split('+')
-                    .map(|w| {
-                        poem::star::precision_of(w.trim()).ok_or_else(|| {
-                            anyhow::anyhow!("model.weight_precision = {w:?} names no dtype")
-                        })
-                    })
-                    .collect()
-            })
-            .transpose()?;
-        let kv = self
-            .kv_dtype
-            .as_deref()
-            .map(|w| dtype(w, "kv_dtype"))
-            .transpose()?;
-        let off = self
-            .skip_parts
-            .iter()
-            .map(|word| word.trim().to_string())
-            .collect();
-        let drafter = match self.drafter.as_deref().map(str::trim) {
-            None => None,
-            Some("none") => Some(None),
-            Some(word) => Some(Some(word.to_string())),
-        };
-        Ok(runtime::engine::load::Overrides {
-            precision,
-            kv,
-            off,
-            drafter,
-            tp: None,
-            ep: None,
-            rank: None,
-            expert_replicas: None,
-            yarn: self
-                .rope_scaling
-                .as_ref()
-                .map(RopeScalingConfig::yarn)
-                .transpose()?,
-            yarn_original: self
-                .rope_scaling
-                .as_ref()
-                .and_then(|r| r.original_max_position_embeddings),
-        })
+    /// No `arch` stated.
+    pub fn arch(&self) -> Result<runtime::arch::Arch> {
+        let file = self.arch.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "model {:?}: name the architecture serving {:?}: `[model] arch = \
+                 \"<family>.poem\"` in the config, or `--arch <family>.poem`",
+                self.name,
+                self.weights,
+            )
+        })?;
+        runtime::arch::Arch::of_table(file, &self.args).map_err(|why| anyhow::anyhow!(why.0))
     }
 
-    /// `driver_args` as a driver reads them, JSON: `{}` unstated.
+    /// Sets each of `args` over what `[model] args` states.
+    pub fn set_args(&mut self, args: &poem::Args) {
+        for (key, value) in args.iter() {
+            let value = match value {
+                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
+                poem::Arg::Int(i) => toml::Value::Integer(*i),
+                poem::Arg::Float(f) => toml::Value::Float(*f),
+                poem::Arg::Str(text) => toml::Value::String(text.clone()),
+            };
+            self.args.insert(key.to_string(), value);
+        }
+    }
+
+    /// What this config changes about the deployment its checkpoint states:
+    /// the kv dtype alone (`args.kv_dtype`).
     ///
     /// # Errors
     ///
-    /// A value JSON has no spelling for, named by its key.
-    pub fn driver_args_json(&self) -> Result<serde_json::Value> {
-        fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
-            Ok(match value {
-                toml::Value::Datetime(_) => {
-                    anyhow::bail!("{at}: JSON has no date or time; state it as a string")
-                }
-                toml::Value::Float(f) => serde_json::Number::from_f64(*f)
-                    .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
-                    .into(),
-                toml::Value::String(s) => s.clone().into(),
-                toml::Value::Integer(i) => (*i).into(),
-                toml::Value::Boolean(b) => (*b).into(),
-                toml::Value::Array(items) => items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| json(&format!("{at}[{i}]"), item))
-                    .collect::<Result<Vec<_>>>()?
-                    .into(),
-                toml::Value::Table(table) => object(at, table)?,
-            })
-        }
-        fn object(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
-            Ok(table
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
-                .collect::<Result<serde_json::Map<_, _>>>()?
-                .into())
-        }
-        object(
-            "model.driver_args",
-            self.driver_args.as_ref().unwrap_or(&toml::Table::new()),
-        )
+    /// A kv dtype word this build does not know.
+    pub fn overrides(&self) -> Result<runtime::engine::load::Overrides> {
+        let kv = runtime::arch::Arch::of_table("", &self.args)
+            .and_then(|arch| arch.kv())
+            .map_err(|why| anyhow::anyhow!("model.args: {}", why.0))?;
+        Ok(runtime::engine::load::Overrides {
+            kv,
+            ..Default::default()
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -782,48 +735,21 @@ impl ModelConfig {
             "model.name must be a non-empty string"
         );
         ensure!(
-            self.driver.as_ref().is_none_or(|d| !d.trim().is_empty()),
-            "model.driver must name a driver or a path to one"
+            !self.weights.trim().is_empty(),
+            "model.weights must be a path to a `.zt` artifact"
         );
-        self.driver_args_json()?;
-        ensure!(
-            !self.source.trim().is_empty(),
-            "model.source must be a path to a `.zt` artifact or checkpoint directory"
-        );
-        if let Some(spec) = &self.spec {
+        if let Some(arch) = &self.arch {
             ensure!(
-                !spec.trim().is_empty(),
-                "model.spec must name an entry or a path"
+                !arch.trim().is_empty(),
+                "model.arch must name a model file (`qwen35.poem`) or a path to one"
             );
-            self.refuse_unserved_keys(spec)?;
         }
         self.overrides()?;
         Ok(())
     }
-
-    /// Refuses the keys a program, `spec`, has no use for: it serves its
-    /// checkpoint as stored, and what these pick, the checkpoint states.
-    pub(crate) fn refuse_unserved_keys(&self, spec: &str) -> Result<()> {
-        for (stated, key) in [
-            (self.weight_precision.is_some(), "weight_precision"),
-            (!self.skip_parts.is_empty(), "skip_parts"),
-            (self.drafter.is_some(), "drafter"),
-            (self.rope_scaling.is_some(), "rope_scaling"),
-        ] {
-            ensure!(
-                !stated,
-                "model.{key} does not apply to a program (`model.spec = {spec:?}`), which \
-                 serves the checkpoint as it is stored: delete it"
-            );
-        }
-        Ok(())
-    }
 }
 
-/// `[runtime]`. `runtime.submit_deadline` and `runtime.silence_timeout` were
-/// removed (no lane is dropped from a frame, and no process terminated, on
-/// a timer any more): a config that still carries either is refused at load
-/// as an unknown field. To migrate, delete the line.
+/// `[runtime]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -1345,24 +1271,62 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_driver_and_its_args_are_the_models_keys() {
-        let with = |keys: &str| {
-            Config::parse(&MINIMAL_METAL.replace("[model]\n", &format!("[model]\n{keys}\n")))
-        };
-        let cfg = with("driver = \"chatml\"\ndriver_args = { thinks = false }").unwrap();
-        assert_eq!(cfg.model.driver.as_deref(), Some("chatml"));
-        // It crosses to an expert-parallel peer whole.
-        let sent = rmp_serde::to_vec_named(&cfg.model).unwrap();
-        let model: ModelConfig = rmp_serde::from_slice(&sent).unwrap();
-        assert_eq!(model.driver_args, cfg.model.driver_args);
-        for (keys, said) in [
-            ("driver = \"\"", "model.driver"),
-            ("driver_args = { at = 2026-01-01 }", "model.driver_args.at"),
-            ("driver_args = { of = [nan] }", "model.driver_args.of[0]"),
+    fn a_route_names_a_driver_with_its_args() {
+        let with = |routes: &str| Config::parse(&format!("{MINIMAL_METAL}\n[routes]\n{routes}\n"));
+        let cfg = with(
+            "\"/v1/embeddings\" = \"embed.wasm\"\n\"/\" = { driver = \"chatml.wasm\", args = { tools = \"xml\", think_cue = true } }",
+        )
+        .unwrap();
+        assert_eq!(cfg.routes["/v1/embeddings"].driver(), "embed.wasm");
+        assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
+        assert_eq!(
+            cfg.routes["/"].args_json("at").unwrap(),
+            serde_json::json!({"tools": "xml", "think_cue": true})
+        );
+        assert_eq!(
+            cfg.routes["/v1/embeddings"].args_json("at").unwrap(),
+            serde_json::json!({})
+        );
+        for (routes, said) in [
+            ("\"v1\" = \"embed.wasm\"", "path prefix"),
+            ("\"/\" = \"\"", "name a driver"),
+            (
+                "\"/\" = { driver = \"chatml.wasm\", args = { at = 2026-01-01 } }",
+                "args.at",
+            ),
         ] {
-            let why = format!("{:#}", with(keys).unwrap_err());
+            let why = format!("{:#}", with(routes).unwrap_err());
             assert!(why.contains(said), "{why}");
         }
+        // No route, no driver: none is mounted.
+        assert!(Config::parse(MINIMAL_METAL).unwrap().routes.is_empty());
+    }
+
+    /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; any
+    /// other is an unknown key.
+    #[test]
+    fn the_model_is_named_by_its_arch_args_and_weights() {
+        let cfg = Config::parse(&MINIMAL_METAL.replace(
+            "weights = \"./qwen3-0.6b.zt\"",
+            "arch = \"qwen3.poem\"\nargs = { size = \"0.6b\", kv_dtype = \"e4m3\" }\n\
+             weights = \"./qwen3-0.6b.zt\"",
+        ))
+        .expect("the four keys");
+        let arch = cfg.model.arch().unwrap();
+        assert_eq!(arch.file, "qwen3.poem");
+        assert_eq!(arch.args.get("size"), Some(&poem::Arg::Str("0.6b".into())));
+        assert_eq!(cfg.model.overrides().unwrap().kv, Some(poem::Dtype::E4m3));
+        let unstated = Config::parse(MINIMAL_METAL).unwrap();
+        let why = unstated.model.arch().unwrap_err().to_string();
+        assert!(why.contains("--arch"), "{why}");
+        let stated = MINIMAL_METAL.replace("[model]\n", "[model]\ndtype = \"bf16\"\n");
+        let why = Config::parse_file(&stated, None).unwrap_err();
+        assert!(
+            format!("{why:#}").contains("unknown key `model.dtype`"),
+            "{why:#}"
+        );
+        let kv = MINIMAL_METAL.replace("[model]\n", "[model]\nargs = { kv_dtype = \"q9\" }\n");
+        assert!(Config::parse(&kv).is_err());
     }
 
     /// The defaults said here are `daemon::paths`' own.
@@ -1380,7 +1344,7 @@ mod tests {
     const MINIMAL_METAL: &str = r#"
 [model]
 name = "default"
-source = "Qwen/Qwen3-0.6B"
+weights = "./qwen3-0.6b.zt"
 
 [engine]
 type = "metal"
@@ -1407,32 +1371,6 @@ device = ["metal:0"]
     /// suspends to disk rather than restarting processes. A stated 0 is no
     /// disk tier, a positive budget is its size, and a disk path or
     /// persistence beside a stated 0 is refused by name.
-    /// A program (`[model] spec`) serves `weights` as stored: of the keys
-    /// that pick a deployment, `kv_dtype` alone applies.
-    #[test]
-    fn a_program_serves_its_weights_as_stored() {
-        let program = MINIMAL_METAL.replace(
-            "source = \"Qwen/Qwen3-0.6B\"",
-            "spec = \"qwen35_d0p8b\"\nweights = \"./Qwen3.5-0.8B\"\nkv_dtype = \"e4m3\"",
-        );
-        let cfg = Config::parse_file(&program, None).expect("a program's config");
-        assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
-        assert_eq!(cfg.model.source, "./Qwen3.5-0.8B");
-        for key in [
-            "weight_precision = \"bf16\"",
-            "skip_parts = [\"vision\"]",
-            "drafter = \"mtp\"",
-            "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
-        ] {
-            let stated = program.replace("kv_dtype = \"e4m3\"", key);
-            let why = Config::parse_file(&stated, None).unwrap_err();
-            assert!(
-                format!("{why:#}").contains("does not apply to a program"),
-                "{key}: {why:#}"
-            );
-        }
-    }
-
     #[test]
     fn a_default_home_has_a_disk_tier_and_0_states_none() {
         let unset = Config::parse(MINIMAL_METAL).unwrap();
@@ -1614,7 +1552,7 @@ device = ["metal:0"]
         for (kind, spelled) in KINDS {
             assert_eq!(kind.as_str(), *spelled, "{kind:?} names itself");
             let toml = format!(
-                "[model]\nname = \"default\"\nsource = \"Qwen/Qwen3-0.6B\"\n\n\
+                "[model]\nname = \"default\"\nweights = \"./qwen3-0.6b.zt\"\n\n\
                  [engine]\ntype = \"{spelled}\"\ndevice = [\"{spelled}:0\"]\n"
             );
             let cfg: Config = toml::from_str(&toml)
@@ -1641,8 +1579,8 @@ device = ["metal:0"]
             ("adapters", "[model.adapters]\nseats = 1"),
         ] {
             let toml = MINIMAL_METAL.replace(
-                "source = \"Qwen/Qwen3-0.6B\"",
-                &format!("source = \"Qwen/Qwen3-0.6B\"\n{line}"),
+                "weights = \"./qwen3-0.6b.zt\"",
+                &format!("weights = \"./qwen3-0.6b.zt\"\n{line}"),
             );
             let err = toml::from_str::<Config>(&toml).unwrap_err().to_string();
             assert!(err.contains(&format!("unknown field `{key}`")), "{err}");

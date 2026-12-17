@@ -29,7 +29,7 @@ export function main(input) {
 }
 ```
 
-Exports `eta` (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`), `model`, `tokenizer`, `grammar`, `mask`, `chat`, `reasoning`, `tools`, `media`, and `session`. Trace containers emitted by `eta` are byte-identical to the Rust [`inferlet`](../../../crates/inferlet) crate's.
+Exports `eta` (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`), `model`, `tokenizer`, `grammar`, `mask`, `chat`, `media`, and `session`. Trace containers emitted by `eta` are byte-identical to the Rust [`inferlet`](../../../crates/inferlet) crate's.
 
 ## Build & test
 

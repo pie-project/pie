@@ -15,7 +15,7 @@ A worker runs one policy. Every one but `noop` does what `default` does too:
 the cache a process leaves stays on the device alone, its decoded tail goes
 before its prompt, and starts wait while the pools cannot hold the running
 processes to their ends. Hints are the process's props
-(`x-plex-hint-<name>` on the compat routes).
+(`x-plex-hint-<name>` on the API routes).
 
 | Name | Beside that | Hints |
 |---|---|---|

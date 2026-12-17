@@ -22,8 +22,48 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
+use ztensor::DigestAlgorithm;
+
 use crate::error::Error;
 use crate::slice_recipe::{BlobCache, SliceRecipe};
+
+/// The block a serving artifact's digests each cover: a reader checks a
+/// prefix of a blob without hashing the rest.
+pub const BLOCK_BYTES: u64 = 64 << 20;
+
+/// A digest of one of the algorithms an artifact states its blocks by,
+/// taken as its bytes arrive.
+pub enum Digesting {
+    Xxh3(Box<xxhash_rust::xxh3::Xxh3>),
+    Sha256(Box<sha2::Sha256>),
+}
+
+impl Digesting {
+    #[must_use]
+    pub fn new(algorithm: DigestAlgorithm) -> Digesting {
+        match algorithm {
+            DigestAlgorithm::Xxh3 => Digesting::Xxh3(Box::default()),
+            DigestAlgorithm::Sha256 => {
+                Digesting::Sha256(Box::new(<sha2::Sha256 as sha2::Digest>::new()))
+            }
+        }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Digesting::Xxh3(h) => h.update(bytes),
+            Digesting::Sha256(h) => sha2::Digest::update(h.as_mut(), bytes),
+        }
+    }
+
+    #[must_use]
+    pub fn finish(self) -> Vec<u8> {
+        match self {
+            Digesting::Xxh3(h) => h.digest().to_be_bytes().to_vec(),
+            Digesting::Sha256(h) => sha2::Digest::finalize(*h).to_vec(),
+        }
+    }
+}
 
 const MAGIC: &[u8; 4] = b"PIEZ";
 const STREAM_PROTOCOL_TAG: &[u8] = b"piez-v2";
@@ -73,8 +113,6 @@ pub struct RankSliceRequest {
     pub have_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_backend: Option<String>,
 }
 
 /// Result of materializing a remote rank's `.zt` into [`BlobCache`].
@@ -202,25 +240,6 @@ struct PreparedObject {
     digest: u64,
 }
 
-fn rewrite_stamp_backend_if_plain(attrs: &mut ztensor::format::cbor::Value, target_backend: &str) {
-    let ztensor::format::cbor::Value::Map(top) = attrs else {
-        return;
-    };
-    // The stamp and the layout record each state the backend.
-    for (k, v) in top.iter_mut() {
-        if (k.as_text() == Some(crate::serving::PROFILE)
-            || k.as_text() == Some(crate::layout::LAYOUT))
-            && let ztensor::format::cbor::Value::Map(fields) = v
-        {
-            for (fk, fv) in fields.iter_mut() {
-                if fk.as_text() == Some(crate::serving::Field::Backend.key()) {
-                    *fv = ztensor::format::cbor::Value::Text(target_backend.to_string());
-                }
-            }
-        }
-    }
-}
-
 fn resolve_source_object_name(src: &ztensor::Source, requested: &str) -> Option<String> {
     if src.get(requested).is_some() {
         return Some(requested.to_string());
@@ -289,7 +308,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     }
 
     let src = match ztensor::Source::options()
-        .vocabulary(&crate::serving::vocabulary())
+        .vocabulary(&ztensor::Vocabulary::standard())
         .open(zt_path)
     {
         Ok(s) => s,
@@ -305,16 +324,16 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     manifest_hasher.update(req.model_tag.as_bytes());
     manifest_hasher.update(&req.tp_rank.to_le_bytes());
     manifest_hasher.update(&req.tp_world.to_le_bytes());
-    if let Some(tb) = &req.target_backend {
-        manifest_hasher.update(tb.as_bytes());
-    }
 
-    // 1. Copy canonical `__meta__/*` sidecar objects first (sorted by name) so
+    // 1. Copy the objects a profile names first (sorted by name) so
     //    the materialized rank `.zt` preserves model config/tokenizer metadata
     //    while keeping all serving tensors in one contiguous run after metadata.
     let mut meta_names: Vec<String> = src
         .names()
-        .filter(|name| crate::file::meta::is_meta(name))
+        .filter(|name| {
+            src.tensor(name)
+                .is_ok_and(|t| ztensor::vocab::profile_in(t.attributes()).is_some())
+        })
         .map(str::to_string)
         .collect();
     meta_names.sort();
@@ -370,7 +389,6 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     resolved.sort_by(|a, b| a.0.cmp(&b.0));
     resolved.dedup_by(|a, b| a.0 == b.0);
 
-    let mut has_custom_layout = false;
     for (obj_name, param) in resolved {
         let tensor = match src.tensor(&obj_name) {
             Ok(t) => t,
@@ -460,9 +478,6 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
                 }
             };
             let layout = tensor.layout().map(str::to_string);
-            if layout.is_some() {
-                has_custom_layout = true;
-            }
             let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
                 Ok(a) => a,
                 Err(e) => {
@@ -490,26 +505,18 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         prepared.push(obj);
     }
 
-    // 3. Carry top-level canonical `.zt` manifest attributes (`pie.serving/1`
-    //    stamp, package identity, provenance) so remote shards recognize the
+    // 3. Carry top-level canonical `.zt` manifest attributes (the layout and
+    //    source records, provenance) so remote shards recognize the
     //    materialized rank `.zt` as a valid serving artifact instead of falling
     //    back to raw checkpoint format recognition.
     let file_attrs_cbor: Vec<u8> = match src.attributes() {
-        Some(attrs) => {
-            let mut attrs = attrs.clone();
-            if let Some(target) = req.target_backend.as_deref()
-                && !has_custom_layout
-            {
-                rewrite_stamp_backend_if_plain(&mut attrs, target);
+        Some(attrs) => match ztensor::format::cbor::encode(attrs) {
+            Ok(encoded) => encoded,
+            Err(e) => {
+                send_err(&mut stream, &format!("encode manifest attributes: {e}"));
+                return;
             }
-            match ztensor::format::cbor::encode(&attrs) {
-                Ok(encoded) => encoded,
-                Err(e) => {
-                    send_err(&mut stream, &format!("encode manifest attributes: {e}"));
-                    return;
-                }
-            }
-        }
+        },
         None => Vec::new(),
     };
     manifest_hasher.update(&(file_attrs_cbor.len() as u64).to_le_bytes());
@@ -646,9 +653,6 @@ fn request_index_key(req: &RankSliceRequest) -> String {
     h.update(req.model_tag.as_bytes());
     h.update(&req.tp_rank.to_le_bytes());
     h.update(&req.tp_world.to_le_bytes());
-    if let Some(tb) = &req.target_backend {
-        h.update(tb.as_bytes());
-    }
     for p in &req.params {
         h.update(p.name.as_bytes());
         h.update(&p.block_group.to_le_bytes());
@@ -768,27 +772,20 @@ pub fn fetch_rank_slices_to_cache(
             };
             let count = read_u32(&mut stream)? as usize;
 
-            let is_serving_artifact = file_attrs
-                .as_ref()
-                .is_some_and(|a| crate::serving::stated_profile(a).is_some());
             let tmp_zt = cache_dir.join(format!(
                 "stream-{}-{}.tmp",
                 std::process::id(),
                 xxh3_64(manifest_key.as_bytes())
             ));
-            let mut writer = if is_serving_artifact {
-                ztensor::Writer::options()
-                    .canonical(false)
-                    .align(4096)
-                    .blocks(crate::serving::BLOCK_BYTES)
-                    .vocabulary(&crate::serving::vocabulary())
-                    .create(&tmp_zt)
-            } else {
-                ztensor::Writer::options()
-                    .vocabulary(&crate::serving::vocabulary())
-                    .create(&tmp_zt)
-            }
-            .map_err(|e| io_err("create temp rank .zt", e))?;
+            // The rank's file is a serving artifact as its source is: its
+            // planes at the page floor, its blocks digested.
+            let mut writer = ztensor::Writer::options()
+                .canonical(false)
+                .align(ztensor::format::ALIGN_FLOOR)
+                .blocks(BLOCK_BYTES)
+                .vocabulary(&ztensor::Vocabulary::standard())
+                .create(&tmp_zt)
+                .map_err(|e| io_err("create temp rank .zt", e))?;
             if let Some(attrs) = file_attrs {
                 writer.set_attributes(attrs);
             }
@@ -989,7 +986,6 @@ mod tests {
             params: params.clone(),
             have_key: None,
             auth_token: Some("wrong-token".into()),
-            target_backend: None,
         };
         assert!(fetch_rank_slices_to_cache(&addr, &bad_req, &cache_r0, 1 << 20).is_err());
 
@@ -1001,7 +997,6 @@ mod tests {
             params: params.clone(),
             have_key: None,
             auth_token: Some("secret-token".into()),
-            target_backend: None,
         };
         let req_r1 = RankSliceRequest {
             tp_rank: 1,
@@ -1099,7 +1094,6 @@ mod tests {
             ],
             have_key: None,
             auth_token: None,
-            target_backend: None,
         };
         let mat = fetch_rank_slices_to_cache(
             &srv.addr().to_string(),
@@ -1128,31 +1122,31 @@ mod tests {
     }
 
     #[test]
-    fn streamed_serving_artifact_preserves_stamp_meta_blocks_and_cross_backend_plain() {
+    fn streamed_serving_artifact_preserves_records_meta_and_blocks() {
         use std::collections::BTreeMap;
 
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().join("canonical.serving.zt");
-        let stamp = crate::serving::Stamp::of("cuda", "qwen3-0.6b-bf16-kv-bf16")
-            .with_package("qwen3", "sha256:abc123");
+        let args = crate::layout::Args::from([("size".to_string(), "\"0.6b\"".to_string())]);
+        let records =
+            crate::layout::Records::canonical().with_source("qwen3.poem", &args, "sha256:abc123");
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
         provenance.insert(
-            crate::file::meta::SOURCE_KEY.to_string(),
+            crate::file::serve::SOURCE_KEY.to_string(),
             "Qwen/Qwen3-0.6B".to_string(),
         );
 
         crate::file::emit::write(
             &canonical,
-            &stamp,
+            &records,
             &provenance,
             4096,
             &[
-                crate::file::emit::Object::leaf(
-                    &crate::file::meta::meta_name("config.json"),
-                    vec![meta_cfg.len() as u64],
-                    ztensor::Leaf::U8,
+                crate::file::emit::Object::profiled(
+                    ztensor::vocab::CONFIG,
+                    crate::file::serve::CONFIG_OBJECT,
                     meta_cfg,
                 ),
                 crate::file::emit::Object::leaf(
@@ -1169,7 +1163,7 @@ mod tests {
         let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), canonical, None)
             .unwrap();
         let req = RankSliceRequest {
-            model_tag: "qwen3-0.6b-bf16-kv-bf16-pp1of2".into(),
+            model_tag: "qwen3(size=0p6b)-bf16-kv-bf16-pp1of2".into(),
             tp_rank: 0,
             tp_world: 1,
             params: vec![ParamSliceRequest {
@@ -1179,7 +1173,6 @@ mod tests {
             }],
             have_key: None,
             auth_token: None,
-            target_backend: Some("metal".into()),
         };
         let mat = fetch_rank_slices_to_cache(
             &srv.addr().to_string(),
@@ -1189,32 +1182,22 @@ mod tests {
         )
         .expect("stream serving artifact");
 
-        // 1. Recognized as a stamped serving artifact with target backend & package intact.
-        let got_stamp = crate::file::serve::stamp_of(&mat.path)
-            .expect("decode stamp")
-            .expect("streamed .zt must carry pie.serving/1 stamp");
-        assert_eq!(got_stamp.backend, "metal");
-        assert_eq!(got_stamp.package, "qwen3");
-        assert_eq!(got_stamp.package_digest, "sha256:abc123");
-        let layout = crate::file::serve::layout_of(&mat.path)
-            .expect("decode layout")
-            .expect("a streamed .zt carries its layout record");
-        assert_eq!(layout.backend, "metal");
-        got_stamp
-            .check(&crate::serving::Stamp::of(
-                "metal",
-                "qwen3-0.6b-bf16-kv-bf16-pp1of2",
-            ))
-            .expect("PP stage deployment matches canonical serving stamp");
+        // 1. Its entry intact.
+        let source = crate::file::serve::source_of(&mat.path)
+            .expect("decode source")
+            .expect("a streamed .zt carries its source record");
+        assert_eq!(source.arch, "qwen3.poem");
+        assert_eq!(source.args, args);
+        assert_eq!(source.digest, "sha256:abc123");
 
-        // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.
+        // 2. Opens as `Artifact` with block digests, its configuration intact, and zero tiling faults.
         let artifact = crate::file::serve::Artifact::open(&mat.path).expect("Artifact::open");
-        assert!(crate::serving::tiling_fault(&artifact.spans(), artifact.alignment()).is_none());
+        assert!(
+            crate::file::serve::tiling_fault(&artifact.spans(), artifact.alignment()).is_none()
+        );
         assert!(artifact.blocks("layers.0.qkv").is_ok());
         assert_eq!(
-            artifact
-                .object(&crate::file::meta::meta_name("config.json"))
-                .unwrap(),
+            artifact.object(crate::file::serve::CONFIG_OBJECT).unwrap(),
             meta_cfg
         );
         assert_eq!(artifact.plane("layers.0.qkv").unwrap(), layer_w.as_slice());

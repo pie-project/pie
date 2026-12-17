@@ -5,8 +5,8 @@ use ztensor::format::cbor::{self, Value};
 use ztensor::{Leaf, Plane, Term};
 
 use crate::error::Error;
-use crate::serving::{self, Stamp};
-use crate::term::{MMA_TILED, blob_planes, gguf_name, term_of};
+use crate::layout::Records;
+use crate::term::{blob_planes, gguf_name, term_of};
 use crate::types::{Encoding, TensorDecl};
 
 pub struct WriteTensor<'a> {
@@ -21,7 +21,7 @@ pub(crate) struct Described {
     pub attributes: Option<Value>,
 }
 
-pub(crate) fn object_of(decl: &TensorDecl, tiled: bool) -> Result<Described, Error> {
+pub(crate) fn object_of(decl: &TensorDecl) -> Result<Described, Error> {
     let name = &decl.name;
     if let Encoding::Quant(spec) = &decl.encoding
         && let Some(kind) = gguf_name(spec.scheme)
@@ -43,16 +43,6 @@ pub(crate) fn object_of(decl: &TensorDecl, tiled: bool) -> Result<Described, Err
             decl.encoding
         )));
     };
-    if tiled {
-        return Ok(Described {
-            term: Some(term),
-            layout: Some(MMA_TILED.to_string()),
-            attributes: Some(cbor::map([
-                ("band", u64::from(dtype::TILED_BAND)),
-                ("step", u64::from(dtype::TILED_STEP)),
-            ])),
-        });
-    }
     Ok(Described {
         term: Some(term),
         layout: None,
@@ -68,12 +58,11 @@ pub struct Writer {
     plane_of: BTreeMap<String, ztensor::format::plane_of::PlaneOf>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
-    serving: Option<Stamp>,
+    serving: Option<Records>,
 }
 
 struct Group {
     planes: Vec<String>,
-    tiled: bool,
 }
 
 struct Open {
@@ -96,14 +85,24 @@ struct Sharding {
     current_bytes: u64,
     index: u32,
     done: Vec<(String, PathBuf)>,
-    meta: Vec<(String, Vec<u8>)>,
+    profiled: Vec<(String, String, Vec<u8>)>,
 }
 
-fn write_meta_object(writer: &mut ztensor::Writer, name: &str, bytes: &[u8]) -> Result<(), Error> {
+fn write_profiled(
+    writer: &mut ztensor::Writer,
+    profile: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let attributes = Value::Map(vec![(
+        Value::Text(ztensor::vocab::PROFILE.to_string()),
+        Value::Text(profile.to_string()),
+    )]);
     writer
         .object(name, |o| {
             o.shape(vec![bytes.len() as u64])
                 .term(Leaf::U8)
+                .attributes(attributes)
                 .bytes(bytes)
         })
         .map_err(Error::from)
@@ -145,20 +144,20 @@ impl Writer {
     pub fn create_serving(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Stamp,
+        records: Records,
     ) -> Result<Self, Error> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 Error::Checkpoint(format!("cannot create {}: {err}", parent.display()))
             })?;
         }
-        Self::opened(path, metadata, Some(stamp))
+        Self::opened(path, metadata, Some(records))
     }
 
     pub fn append_serving(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Stamp,
+        records: Records,
     ) -> Result<Self, Error> {
         let mut carried = BTreeMap::new();
         {
@@ -166,7 +165,7 @@ impl Writer {
             if let Some(Value::Map(entries)) = source.attributes() {
                 for (key, value) in entries {
                     if let (Value::Text(key), Value::Text(value)) = (key, value)
-                        && !key.starts_with(serving::PROFILE_FAMILY)
+                        && !crate::layout::is_record_key(key)
                     {
                         carried.insert(key.clone(), value.clone());
                     }
@@ -185,7 +184,7 @@ impl Writer {
         }
         let writer = ztensor::Writer::options()
             .canonical(false)
-            .blocks(serving::BLOCK_BYTES)
+            .blocks(crate::stream::BLOCK_BYTES)
             .append(path)
             .map_err(Error::from)?;
         Ok(Self {
@@ -196,19 +195,22 @@ impl Writer {
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: carried,
-            serving: Some(stamp),
+            serving: Some(records),
         })
     }
 
     fn opened(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Option<Stamp>,
+        records: Option<Records>,
     ) -> Result<Self, Error> {
-        let mut writer = match &stamp {
+        let mut writer = match &records {
+            // An artifact's planes sit at the page floor: a backend maps one
+            // where it serves the plane as stored.
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
-                .blocks(serving::BLOCK_BYTES)
+                .align(ztensor::format::ALIGN_FLOOR)
+                .blocks(crate::stream::BLOCK_BYTES)
                 .publish(path)
                 .map_err(Error::from)?,
             None => ztensor::Writer::publish(path).map_err(Error::from)?,
@@ -224,7 +226,7 @@ impl Writer {
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
-            serving: stamp,
+            serving: records,
         })
     }
 
@@ -260,7 +262,7 @@ impl Writer {
                 current_bytes: 0,
                 index: 1,
                 done: Vec::new(),
-                meta: Vec::new(),
+                profiled: Vec::new(),
             }),
         })
     }
@@ -279,7 +281,6 @@ impl Writer {
         &mut self,
         object: impl Into<String>,
         planes: impl IntoIterator<Item = String>,
-        tiled: bool,
     ) -> Result<(), Error> {
         let object = object.into();
         let planes: Vec<String> = planes.into_iter().collect();
@@ -303,7 +304,7 @@ impl Writer {
             }
             self.member_of.insert(plane.clone(), object.clone());
         }
-        self.groups.insert(object, Group { planes, tiled });
+        self.groups.insert(object, Group { planes });
         Ok(())
     }
 
@@ -323,7 +324,6 @@ impl Writer {
     }
 
     pub fn begin_tensor(&mut self, decl: &TensorDecl, nbytes: u64) -> Result<(), Error> {
-        crate::file::meta::reject_reserved(&decl.name)?;
         if let Some(open) = &mut self.open {
             let next = match open.at {
                 At::Inside { plane, .. } => {
@@ -374,11 +374,11 @@ impl Writer {
                 decl.name
             )));
         }
-        let (planes, tiled) = match self.groups.get(&decl.name) {
-            Some(group) => (group.planes.clone(), group.tiled),
-            None => (vec![decl.name.clone()], false),
+        let planes = match self.groups.get(&decl.name) {
+            Some(group) => group.planes.clone(),
+            None => vec![decl.name.clone()],
         };
-        let mut described = object_of(decl, tiled)?;
+        let mut described = object_of(decl)?;
         if let Some(plane_of) = self.plane_of.get(&decl.name) {
             described.attributes = Some(plane_of.with(described.attributes.take()));
         }
@@ -504,14 +504,18 @@ impl Writer {
         self.end_tensor()
     }
 
-    pub fn add_meta(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.nothing_open("a metadata object")?;
+    /// Adds the object `name` of `bytes`, which the profile `profile`
+    /// (`ztensor::vocab::TOKENIZER`, `CONFIG`) names: no tensor of the
+    /// model's.
+    pub fn add_profiled(&mut self, profile: &str, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.nothing_open("a profiled object")?;
         if let Some(sharding) = &mut self.sharding {
-            sharding.meta.push((path.to_string(), bytes.to_vec()));
+            sharding
+                .profiled
+                .push((profile.to_string(), name.to_string(), bytes.to_vec()));
             return Ok(());
         }
-        let name = crate::file::meta::meta_name(path);
-        write_meta_object(self.writer(), &name, bytes)
+        write_profiled(self.writer(), profile, name, bytes)
     }
 
     fn nothing_open(&self, what: &str) -> Result<(), Error> {
@@ -564,8 +568,8 @@ impl Writer {
             .canonical(false)
             .publish(&sharding.root)
             .map_err(Error::from)?;
-        if let Some(stamp) = self.serving.take() {
-            root.set_attributes(serving_attributes(&stamp, &sharding.attributes)?);
+        if let Some(records) = self.serving.take() {
+            root.set_attributes(serving_attributes(&records, &sharding.attributes)?);
         } else if !sharding.attributes.is_empty() {
             root.set_attributes(text_map(&sharding.attributes));
         }
@@ -584,9 +588,8 @@ impl Writer {
                     .map_err(Error::from)?;
             }
         }
-        for (path, bytes) in &sharding.meta {
-            let name = crate::file::meta::meta_name(path);
-            write_meta_object(&mut root, &name, bytes)?;
+        for (profile, name, bytes) in &sharding.profiled {
+            write_profiled(&mut root, profile, name, bytes)?;
         }
         root.finish().map_err(Error::from)?;
         Ok(())
@@ -600,8 +603,8 @@ impl Writer {
         let serving = self.serving.take();
         let metadata = std::mem::take(&mut self.metadata);
         let mut writer = self.writer.take().expect("writer present");
-        if let Some(stamp) = serving {
-            writer.set_attributes(serving_attributes(&stamp, &metadata)?);
+        if let Some(records) = serving {
+            writer.set_attributes(serving_attributes(&records, &metadata)?);
         }
         writer.finish().map_err(Error::from)?;
         Ok(())
@@ -627,45 +630,23 @@ pub(crate) fn pad_to(
     Ok(())
 }
 
+/// The attributes of a serving artifact: its `records`, and beside them
+/// the provenance `metadata`, none of it under a record's key.
 pub(crate) fn serving_attributes(
-    stamp: &Stamp,
+    records: &Records,
     metadata: &BTreeMap<String, String>,
 ) -> Result<Value, Error> {
-    let Value::Map(mut entries) = stamp.encode() else {
-        return Err(Error::Internal(
-            "the stamp encoded to something that is not a map".to_string(),
-        ));
-    };
-    entries.extend(records_of(stamp));
+    let mut entries = records.encode();
     for (key, value) in metadata {
-        if key.starts_with(serving::PROFILE_FAMILY) || crate::layout::is_record_key(key) {
+        if crate::layout::is_record_key(key) {
             return Err(Error::Checkpoint(format!(
-                "the provenance key {key:?} is the key the stamp itself is written \
-                 under, so this artifact would carry two answers for it"
+                "the provenance key {key:?} is a key a serving artifact's records are \
+                 written under, so this artifact would carry two answers for it"
             )));
         }
         entries.push((Value::Text(key.clone()), Value::Text(value.clone())));
     }
     Ok(Value::Map(entries))
-}
-
-/// The records written beside `stamp`: the layout its planes are in, and,
-/// for an import of a program's entry, the entry and the program's digest.
-fn records_of(stamp: &Stamp) -> Vec<(Value, Value)> {
-    let layout = crate::layout::Layout {
-        backend: stamp.backend.clone(),
-        layout_revision: stamp.layout_revision,
-        adapters_zeroed: stamp.adapters_zeroed,
-    };
-    let mut records = vec![layout.encode()];
-    if let Some(entry) = stamp.package.strip_suffix(".poem") {
-        let source = crate::layout::Source {
-            entry: entry.to_string(),
-            digest: stamp.package_digest.clone(),
-        };
-        records.push(source.encode());
-    }
-    records
 }
 
 pub fn write_zt(
@@ -684,7 +665,7 @@ pub fn write_zt_grouped(
 ) -> Result<(), Error> {
     let mut writer = Writer::create(path, metadata)?;
     for (object, planes) in groups {
-        writer.group(object.clone(), planes.iter().cloned(), false)?;
+        writer.group(object.clone(), planes.iter().cloned())?;
     }
     let mut ordered: Vec<&WriteTensor<'_>> = tensors.iter().collect();
     ordered.sort_by_cached_key(|t| writer.order_key(&t.decl.name));

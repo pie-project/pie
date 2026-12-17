@@ -125,6 +125,7 @@ moe.tile_rows = [{ value = 64 }]
         };
         let bank = Bank {
             mpp_codes: None,
+            gains: None,
             codes: at(0, columns, k, Dtype::U4g64),
             scales: if mxfp4 {
                 at(1, columns, groups, Dtype::E8m0)

@@ -1,0 +1,203 @@
+# MiniCPM-5 MoE as a program: `model(size)` is MiniCPM-5 MoE of a size
+# (`SIZES`), `minicpm5(c)` the model of dimensions `c`. Gated GQA (a doubled
+# q_proj split into query and sigmoid output gate), leading dense SwiGLU
+# MLPs, then sigmoid-routed SwiGLU experts beside a shared SwiGLU expert,
+# read from Hugging Face or mlx_lm safetensors by `importers/minicpm5.star`.
+# Its weights state no dtype: the deployment's precisions hold them; its kv
+# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
+# dtype. A deployment imports its
+# weights to the dtype its `weights` knob states, the router (the group
+# `router`) kept at the compute dtype under 4-bit codes. A miniature
+# (`layers`, `experts`) reads the first layers and experts of the whole
+# model's checkpoint.
+
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
+
+# MiniCPM-5's tokenizer: byte-level BPE, its 130072 merges' vocabulary then
+# its added tokens, the first 22 of them spelling pieces of that vocabulary,
+# each pinned where the release spells it. It pre-tokenizes in two splits:
+# digits by threes, then words.
+SPLIT = [
+    "\\p{N}{1,3}",
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+]
+
+SPECIALS = dict(
+    {
+        "<s>": 0,
+        "</s>": 1,
+        "<tool_call>": 2,
+        "</tool_call>": 3,
+        "<|im_sep|>": 4,
+        "<|fim_prefix|>": 5,
+        "<|fim_middle|>": 6,
+        "<|fim_suffix|>": 7,
+        "<think>": 8,
+        "</think>": 9,
+        "<tool_response>": 10,
+        "</tool_response>": 11,
+        "<tools>": 12,
+        "</tools>": 13,
+        "<arguments>": 14,
+        "</arguments>": 15,
+        "<parameters>": 16,
+        "</parameters>": 17,
+        "<function": 18,
+        "</function>": 19,
+        "<param": 20,
+        "</param>": 21,
+        "<|im_start|>": 130072,
+        "<|im_end|>": 130073,
+        "<unk>": 130074,
+        "<|thought_begin|>": 130075,
+        "<|thought_end|>": 130076,
+        "<|tool_call|>": 130077,
+        "<|execute_start|>": 130078,
+        "<|execute_end|>": 130079,
+        "/think": 130080,
+        "/no_think": 130081,
+    },
+    **{"<unused_token_{}>".format(i): 130082 + i for i in range(478)}
+)
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 130560,
+    split = SPLIT,
+    specials = SPECIALS,
+    # What the release opens every encoding with.
+    roles = {"bos": "<s>"},
+)
+
+def gated_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o_proj = lora(linear(c.q_heads * hd, c.hidden, group = "proj")),
+        kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
+    )
+
+    def forward(s, x, inputs, positions):
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def decoder_layer(l, c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = gated_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "proj")
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.moe_inter,
+                c.experts,
+                min(c.top_k, c.experts),
+                None,
+                router_f32 = True,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def minicpm5(c):
+    """The MiniCPM-5 MoE model of dimensions `c`."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`: under 4-bit codes the router at the compute dtype.
+    def precisions(target):
+        return {"router": compute(target) if target == dtype.u4g64 else target}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+    )
+
+# The sizes: MiniCPM-5 15B-A2.5B (`openbmb/MiniCPM5-15B-A2.5B`), one dense
+# layer, then 160 routed experts, sixteen a token, beside a shared one.
+SIZES = {
+    "15b_a2p5b": struct(
+        vocab = 130560,
+        hidden = 2048,
+        layers = 28,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 8192,
+        experts = 160,
+        top_k = 16,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 3.66,
+        theta = 5000000.0,
+        eps = 1e-6,
+    ),
+    # Its miniature: the first four layers and sixteen of the routed experts,
+    # eight a token, at the release's widths, read from a prefix of the whole
+    # checkpoint. Its own top-k, so that it routes as the release does.
+    "mini": struct(
+        vocab = 130560,
+        hidden = 2048,
+        layers = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 8192,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 3.66,
+        theta = 5000000.0,
+        eps = 1e-6,
+    ),
+}
+
+def model(size = "15b_a2p5b", layers = None, kv_dtype = None):
+    """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return minicpm5(sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype))

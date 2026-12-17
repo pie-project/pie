@@ -18,6 +18,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "asr"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "base64"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -51,23 +61,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "chat"
+name = "chatml"
 version = "0.1.0"
 dependencies = [
- "grammar",
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
 
 [[package]]
-name = "chatml"
+name = "compat"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "grammar",
  "inferlet",
- "inferlet-wire",
+ "serde",
  "serde_json",
  "tokenizer",
 ]
@@ -76,9 +85,8 @@ dependencies = [
 name = "deepseek"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -87,8 +95,8 @@ dependencies = [
 name = "embed"
 version = "0.1.0"
 dependencies = [
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -103,10 +111,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "ergo"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -130,6 +137,15 @@ dependencies = [
  "bit-set",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "florence"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde_json",
 ]
 
 [[package]]
@@ -203,10 +219,9 @@ dependencies = [
 name = "gemma"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -215,10 +230,9 @@ dependencies = [
 name = "glm"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -239,10 +253,9 @@ dependencies = [
 name = "harmony"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -266,10 +279,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hunyuan"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -312,21 +324,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferlet-wire"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "inkling"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -335,10 +338,9 @@ dependencies = [
 name = "inst"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -347,10 +349,9 @@ dependencies = [
 name = "invoke"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -365,10 +366,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "kimi"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -377,9 +377,8 @@ dependencies = [
 name = "latent"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde_json",
 ]
 
@@ -393,10 +392,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 name = "lfm"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -417,10 +415,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "llama"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -461,10 +458,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "mimo"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -479,10 +475,9 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -491,10 +486,9 @@ dependencies = [
 name = "nemotron"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -565,10 +559,9 @@ dependencies = [
 name = "qwen4"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "grammar",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]
@@ -720,12 +713,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tts"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "turns"
 version = "0.1.0"
 dependencies = [
- "chat",
+ "compat",
  "inferlet",
- "inferlet-wire",
  "serde_json",
  "tokenizer",
 ]

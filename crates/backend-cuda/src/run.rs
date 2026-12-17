@@ -1809,6 +1809,52 @@ impl<'c> Run<'c> {
         self.standing().absolute()
     }
 
+    /// Whether `id`'s rows are laid at its plane's base under this window,
+    /// the window's own `win[1]` rows in (`Run::cut` leaves a token-rowed
+    /// value of the primary axis uncut under a moving window): a kernel
+    /// reading them adds the staged offset itself.
+    fn at_plane_base(&self, id: ValueId) -> bool {
+        let at = id.0 as usize;
+        if !self.plane_base()
+            || self.window().gathered.is_some()
+            || self.expert.get(at).copied().unwrap_or(false)
+            || self.readout_rowed_shaped(id)
+        {
+            return false;
+        }
+        let Some(Ty::Tensor { shape, .. }) = self.values.get(at).map(|decl| &decl.ty) else {
+            return false;
+        };
+        shape.first().is_some_and(|dim| {
+            matches!(
+                dim,
+                Dim::Tokens | Dim::TokensTimes(_) | Dim::Patches | Dim::Voxels
+            ) && dim.axis() == Some(poem_ir::RowAxis::PRIMARY)
+        })
+    }
+
+    /// The staged window a floor launch over result `out` and parameters
+    /// `ins` reads: under a recorded body a token-rowed result sits at its
+    /// plane's base with the window `win[1]` rows in, and the floor's
+    /// kernels land only what the window says; none where `out` is cut to
+    /// its rows already.
+    pub(crate) fn floor_staged(&self, out: ValueId, ins: &[ValueId]) -> crate::floor::Staged {
+        let win = self.live_at();
+        if win == 0 || !self.at_plane_base(out) {
+            return crate::floor::Staged::NONE;
+        }
+        let follows = ins
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| self.at_plane_base(v))
+            .fold(crate::floor::Staged::RESULT, |bits, (k, _)| bits | (1 << k));
+        crate::floor::Staged {
+            win,
+            follows,
+            fan: self.plane_fan(out).max(1),
+        }
+    }
+
     fn live_at(&self) -> u64 {
         let at = self
             .windows
@@ -3553,7 +3599,7 @@ impl<'c> Run<'c> {
             .map(|(_, slabs)| *slabs)
             .unwrap_or_else(|| {
                 panic!(
-                    "this fire binds no dsv4 compressor slabs for cache row {row}, which \
+                    "this fire binds no compressor slabs for cache row {row}, which \
                      `attention.pool_gather` reads beside the pool"
                 )
             })

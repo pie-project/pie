@@ -17,17 +17,17 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "paths": {
+      "pie:inferlet/blob": [
+        "./src/bindings/interfaces/pie-inferlet-blob.js"
+      ],
+      "pie:inferlet/blob@0.3.0": [
+        "./src/bindings/interfaces/pie-inferlet-blob.js"
+      ],
       "pie:inferlet/channel": [
         "./src/bindings/interfaces/pie-inferlet-channel.js"
       ],
       "pie:inferlet/channel@0.3.0": [
         "./src/bindings/interfaces/pie-inferlet-channel.js"
-      ],
-      "pie:inferlet/chat": [
-        "./src/bindings/interfaces/pie-inferlet-chat.js"
-      ],
-      "pie:inferlet/chat@0.3.0": [
-        "./src/bindings/interfaces/pie-inferlet-chat.js"
       ],
       "pie:inferlet/forward": [
         "./src/bindings/interfaces/pie-inferlet-forward.js"
@@ -65,17 +65,17 @@
       "pie:inferlet/pipeline@0.3.0": [
         "./src/bindings/interfaces/pie-inferlet-pipeline.js"
       ],
-      "pie:inferlet/reasoning": [
-        "./src/bindings/interfaces/pie-inferlet-reasoning.js"
-      ],
-      "pie:inferlet/reasoning@0.3.0": [
-        "./src/bindings/interfaces/pie-inferlet-reasoning.js"
-      ],
       "pie:inferlet/run": [
         "./src/bindings/interfaces/pie-inferlet-run.js"
       ],
       "pie:inferlet/run@0.3.0": [
         "./src/bindings/interfaces/pie-inferlet-run.js"
+      ],
+      "pie:inferlet/serve": [
+        "./src/bindings/interfaces/pie-inferlet-serve.js"
+      ],
+      "pie:inferlet/serve@0.3.0": [
+        "./src/bindings/interfaces/pie-inferlet-serve.js"
       ],
       "pie:inferlet/session": [
         "./src/bindings/interfaces/pie-inferlet-session.js"
@@ -94,12 +94,6 @@
       ],
       "pie:inferlet/tokenizer@0.3.0": [
         "./src/bindings/interfaces/pie-inferlet-tokenizer.js"
-      ],
-      "pie:inferlet/tools": [
-        "./src/bindings/interfaces/pie-inferlet-tools.js"
-      ],
-      "pie:inferlet/tools@0.3.0": [
-        "./src/bindings/interfaces/pie-inferlet-tools.js"
       ],
       "pie:inferlet/types": [
         "./src/bindings/interfaces/pie-inferlet-types.js"

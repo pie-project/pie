@@ -282,9 +282,13 @@ impl Model {
         };
         let deploy = poem::star::Deploy { layers, ..base };
         // A program held at a mix of precisions no one target is (gpt-oss's
-        // MXFP4 experts beside its trunk's): spelled by the tests' mixes, its
-        // cut stated in the name.
-        let cut = layers.map_or_else(|| name.to_string(), |l| format!("{name}-l{l}"));
+        // MXFP4 experts beside its trunk's): its groups stated after
+        // the name's `@`, its cut before it.
+        let cut = match (layers, name.split_once('@')) {
+            (Some(l), Some((named, groups))) => format!("{named}-l{l}@{groups}"),
+            (Some(l), None) => format!("{name}-l{l}"),
+            (None, _) => name.to_string(),
+        };
         let trace = match poem_compiler::testing::mixed(&cut) {
             Some(mixed) => mixed.trace(Platform::Xla),
             None => poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)
@@ -320,8 +324,7 @@ impl Model {
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::serving::Stamp::of("xla", name),
-                &[],
+                &checkpoint::layout::Records::canonical(),
                 &path,
             )
             .unwrap_or_else(|why| panic!("{name} imports: {why}"));
@@ -389,6 +392,7 @@ impl Model {
                 ordinal: 0,
                 frames_in_flight: u8::try_from(knob("FRAMES", 1)).unwrap_or(1),
                 steps: Default::default(),
+                contract: None,
             })
             .unwrap_or_else(|why| {
                 // (the checkpoint goes with a load that fails too)
@@ -599,8 +603,8 @@ impl Seq {
         lane
     }
 
-    /// The lane as the runtime fires it: legacy page ids in a degenerate
-    /// pool, slot refs (`tables`, `fixed`) in a shared one.
+    /// The lane as the runtime fires it: the slot's own pages in a pool the
+    /// load fixed, slot refs (`tables`, `fixed`) in a shared one.
     pub fn lane_of(&mut self, context: u32, word: u64, refs: &mut Refs, tokens: Vec<u32>) -> Lane {
         use engine::chunk::{SlotKind, SlotRole};
         let rows = tokens.len() as u32;

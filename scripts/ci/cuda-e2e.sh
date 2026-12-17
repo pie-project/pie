@@ -26,15 +26,19 @@ doctor=$target_dir/pie-doctor
 cargo build -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build -p pie-server -p pie-worker -p pie-doctor --features cuda
 bash scripts/build-policies.sh  # the daemons load them from policies/target/components
+bash scripts/build-drivers.sh   # the route below serves chatml from drivers/target/wasm32-wasip3/release
 (cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 # Download local checkpoint snapshot into the runner cache if needed, then pack `.zt`.
+# The artifact is named by the architecture and arguments it is imported for,
+# and `ztensor import` rebuilds a cached one whose records (pie.source/2,
+# its layout) are not this import's.
 snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
-artifact="$cache_root/Qwen--Qwen3.5-0.8B.cuda.zt"
+artifact="$cache_root/Qwen--Qwen3.5-0.8B.qwen35-size=d0p8b.cuda.zt"
 if [ ! -f "$snap/config.json" ]; then
     uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
 fi
-"$ztensor" import "$snap" --platform cuda --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=d0p8b "$snap" --out "$artifact"
 "$ztensor" info "$artifact"
 
 cat > "$work/config.toml" <<TOML
@@ -42,7 +46,9 @@ cat > "$work/config.toml" <<TOML
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "$artifact"
+arch = "qwen35.poem"
+args = { size = "d0p8b" }
+weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
 [engine]
@@ -52,6 +58,8 @@ device = ["cuda:0"]
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+[routes]
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
 TOML
 "$doctor" -c "$work/config.toml" || true
 
@@ -67,8 +75,8 @@ serve=$!
 trap 'kill $serve $gw_pid $ctrl_pid 2>/dev/null || true; rm -rf "$work"' EXIT
 for _ in $(seq 1 $(( ${PIE_E2E_BOOT_SECS:-240} / 2 ))); do grep -q "Cluster runtime ready\|✗" "$log" && break; sleep 2; done
 grep -q "Cluster runtime ready" "$log" || { echo "the server did not come up"; tail -30 "$log"; tail -20 "$gw_log"; tail -20 "$ctrl_log"; exit 1; }
-for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/v1/models" 2>/dev/null | grep -q '"id"' && break; sleep 0.5; done
-curl -fsS "http://127.0.0.1:$port/v1/models" | grep -q '"id"' || { echo "gateway did not see the worker"; tail -20 "$gw_log"; tail -20 "$ctrl_log"; exit 1; }
+for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/_pie/health" 2>/dev/null | grep -q ok && break; sleep 0.5; done
+curl -fsS "http://127.0.0.1:$port/_pie/health" | grep -q ok || { echo "gateway did not see the worker"; tail -20 "$gw_log"; tail -20 "$ctrl_log"; exit 1; }
 
 echo "== compat API suite"
 uv run --with openai --with anthropic --with google-genai python tests/builtins/test_compat.py --base-url "http://127.0.0.1:$port"

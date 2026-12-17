@@ -6,7 +6,6 @@ use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_streaming};
 use checkpoint::types::{ScaleForm, TensorId};
@@ -204,8 +203,6 @@ impl<B: GpuApi> Weights<B> {
         streamed: &[usize],
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
-
-        serves_this_deployment(path, trace.platform.backend())?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -877,20 +874,6 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
                   text stated the order outright, in which case it is the text that has to ask",
         }),
     }
-}
-
-pub fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let layout = match serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 
 #[derive(Debug, Clone, Copy)]

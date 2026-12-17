@@ -51,7 +51,7 @@
 //!
 //! Faithfulness: **Exact**.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;

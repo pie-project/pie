@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use runtime::inferlet::program::{Language, Program, ProgramHash, ProgramRef, Repository};
+use runtime::inferlet::program::Language;
 
 use crate::ui::{Mark, Palette};
 
@@ -164,7 +164,6 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     let named_engine = loaded_cfg.as_ref().and_then(LoadedConfig::named_engine);
 
     let languages_dir = parsed_cfg.and_then(|c| c.runtime.languages_dir.as_deref());
-    let inferlets_dir = parsed_cfg.and_then(|c| c.runtime.inferlets_dir.as_deref());
     let models_dir = opts
         .models_dir
         .as_deref()
@@ -191,7 +190,8 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
             .map(|l| check_language(l, languages_dir)),
     );
     sections.push(("system", system));
-    sections.push(("built-in inferlets", check_builtin_inferlets(inferlets_dir)));
+    sections.push(("routes", check_routes(parsed_cfg)));
+    sections.push(("built-in inferlets", check_prefill()));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -315,24 +315,26 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
-    let overrides = worker.model.overrides().ok();
-    let want = server::weights::Want {
-        backend: flavor.as_ref().ok().map(|f| f.as_str()),
-        overrides: overrides.as_ref(),
+    let arch = match worker.model.arch() {
+        Ok(arch) => match arch.open() {
+            Ok(program) => {
+                out.push(("arch".into(), program.identity(), Status::Pass));
+                Some(arch)
+            }
+            Err(why) => {
+                out.push(("arch".into(), why.0, Status::Fail));
+                None
+            }
+        },
+        Err(why) => {
+            out.push(("arch".into(), format!("{why:#}"), Status::Fail));
+            None
+        }
     };
-    match server::weights::resolve(&worker.model.source, want) {
+    match server::weights::resolve(&worker.model.weights, arch.as_ref()) {
         Ok(resolved) => out.push((
             "weights".into(),
-            match resolved {
-                server::weights::Model::Artifact(path) => {
-                    format!("artifact {}", crate::ui::short_path(&path))
-                }
-                server::weights::Model::Snapshot(path) => format!(
-                    "raw snapshot {} — `ztensor import` packs a serving `.zt` artifact",
-                    crate::ui::short_path(&path)
-                ),
-            },
+            format!("artifact {}", crate::ui::short_path(resolved.path())),
             Status::Pass,
         )),
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),
@@ -370,96 +372,82 @@ fn absent_because(name: &str) -> String {
     }
 }
 
-fn installed(inferlets_dir: Option<&Path>, name: &str) -> Option<Program> {
-    let dir = inferlets_dir?;
-    let repo = Repository::new(dir.to_path_buf());
-    repo.resolve(None, &ProgramRef::parse(name).ok()?).ok()
+/// The runtime's own inferlets, each read where the server reads it.
+fn check_prefill() -> Checks {
+    server::translate::RUNTIME_INFERLETS
+        .iter()
+        .map(|&(file, name)| {
+            let (does, without) = if file == "warm" {
+                (
+                    "times the host cover before ready",
+                    "the host cover is the estimate, measured by no warm run",
+                )
+            } else {
+                (
+                    "runs the passes other workers offload here",
+                    "this worker runs no pass another offloads to it",
+                )
+            };
+            match daemon::paths::inferlet_component(file) {
+                Ok((path, _)) => (
+                    name.to_string(),
+                    format!("{} {does}", crate::ui::short_path(&path)),
+                    Status::Pass,
+                ),
+                Err(why) => (name.to_string(), format!("{why}; {without}"), Status::Warn),
+            }
+        })
+        .collect()
 }
 
-fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
-    let what = "every `/v1/*` and `/v1beta/*` request";
-    let driver = match installed(inferlets_dir, client::DRIVER) {
-        Some(overridden) => (
-            client::DRIVER.to_string(),
-            format!(
-                "{overridden} in `[runtime] inferlets_dir` serves {what} in the bound driver's place"
-            ),
+/// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
+/// outside `/_pie/*` it answers.
+fn check_routes(config: Option<&server::Config>) -> Checks {
+    let routes = config
+        .map(|c| &c.routes)
+        .filter(|routes| !routes.is_empty());
+    let Some(routes) = routes else {
+        return vec![(
+            "/".to_string(),
+            "no `[routes]` mounts a driver: every HTTP path but `/_pie/*` answers 404 \
+             (`--driver <file>.wasm` mounts one at `/`)"
+                .to_string(),
             Status::Pass,
-        ),
-        None => (
-            client::DRIVER.to_string(),
-            format!("the driver `[model] driver` binds serves {what}"),
-            Status::Pass,
-        ),
+        )];
     };
-    let legacy = runtime::inferlet::driver::LEGACY.iter().map(|name| {
-        let builtin = builtins::find(name).map(|builtin| Program {
-            name: name.to_string(),
-            hash: ProgramHash::of(builtin.component),
-        });
-        match (builtin, installed(inferlets_dir, name)) {
-            (Some(builtin), None) => (
-                name.to_string(),
-                format!("{builtin} built in, serves a package's model's requests of its API with no driver bound"),
+    routes
+        .iter()
+        .map(|(prefix, route)| {
+            (
+                prefix.clone(),
+                format!("`{}` answers the paths under it", route.driver()),
                 Status::Pass,
-            ),
-            (Some(builtin), Some(overridden)) => (
-                name.to_string(),
-                format!(
-                    "{builtin} built in; {overridden} in `[runtime] inferlets_dir` serves in its place"
-                ),
-                Status::Pass,
-            ),
-            (None, Some(overridden)) => (
-                name.to_string(),
-                format!("{overridden} installed (not built into this binary)"),
-                Status::Pass,
-            ),
-            (None, None) => (
-                name.to_string(),
-                "not built into this binary, so a package's model needs a driver bound".to_string(),
-                Status::Warn,
-            ),
-        }
-    });
-    std::iter::once(driver).chain(legacy).collect()
+            )
+        })
+        .collect()
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
     let mut out = Checks::new();
     match runtime::catalog::require() {
-        Ok(()) => {
-            let shipped = runtime::catalog::shipped_catalog();
-            out.push((
-                "shipped".to_string(),
-                format!(
-                    "{} model entries, {} packages, {} deployments",
-                    runtime::catalog::entries().len(),
-                    shipped.packages().len(),
-                    shipped.deployments().count()
-                ),
-                Status::Pass,
-            ));
-        }
+        Ok(()) => out.push((
+            "shipped".to_string(),
+            format!("{} model entries", runtime::catalog::entries().len()),
+            Status::Pass,
+        )),
         Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
-    }
-    for why in runtime::catalog::shipped_faults() {
-        out.push(("shipped".to_string(), why.to_string(), Status::Fail));
-    }
-    for why in runtime::catalog::template_faults(&runtime::catalog::shipped_catalog()) {
-        out.push(("template".to_string(), why.to_string(), Status::Fail));
     }
     if let Some(dir) = overlay_dir {
         let short = crate::ui::short_path(dir);
         match runtime::catalog::overlay_dir(dir) {
-            Ok(()) => {
-                let overlaid_deps = runtime::catalog::deployments().len();
-                out.push((
-                    "models overlay".to_string(),
-                    format!("{short} overlaid cleanly ({overlaid_deps} total deployments)"),
-                    Status::Pass,
-                ));
-            }
+            Ok(()) => out.push((
+                "models overlay".to_string(),
+                format!(
+                    "{short} overlaid cleanly ({} model entries)",
+                    runtime::catalog::entries().len()
+                ),
+                Status::Pass,
+            )),
             Err(why) => {
                 out.push((
                     "models overlay".to_string(),
@@ -723,31 +711,6 @@ mod tests {
     fn tuning_of(config: &str) -> Checks {
         let parsed: toml::Value = toml::from_str(config).unwrap();
         check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn every_legacy_api_program_is_built_in_and_vice_versa() {
-        if builtins::all().is_empty()
-            && std::env::var_os("PIE_BUILTINS").is_some_and(|v| v == "skip")
-        {
-            return;
-        }
-        let legacy = runtime::inferlet::driver::LEGACY;
-        for name in legacy {
-            assert!(builtins::find(name).is_some(), "{name} is not built in");
-        }
-        for builtin in builtins::all() {
-            assert!(
-                legacy.contains(&builtin.name)
-                    || builtin.name == runtime::offload::prefill::PROGRAM,
-                "{} is built in but neither a package's API nor the runtime runs it",
-                builtin.name
-            );
-        }
-        assert!(
-            builtins::find(client::DRIVER).is_none(),
-            "the drivers' one name is the bound driver's, no built-in's"
-        );
     }
 
     #[test]

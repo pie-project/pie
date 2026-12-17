@@ -158,10 +158,10 @@ export class Server {
 
   /**
    * Boot the runtime and the WebGPU engine. `model` is the URL of a
-   * `.wgpu.zt` artifact served with Range support; `config` the boot config
+   * `.zt` artifact served with Range support; `config` the boot config
    * (an object, or TOML text). `packages` lays poem files over the ones this
    * package ships, as `[runtime] models_dir` does for `pie-server`: a path
-   * under that directory (`qwen_3.poem`) to its text or a URL, refused here if
+   * under that directory (`qwen3.poem`) to its text or a URL, refused here if
    * it does not load. Resolves once the weights are on the device, with every
    * registered language component installed.
    */

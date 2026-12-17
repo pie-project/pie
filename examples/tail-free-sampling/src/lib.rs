@@ -36,7 +36,7 @@
 //! oobabooga convention, rather than the original gist's `0..j+1`; the gist
 //! also indexes unsorted logits with a sorted rank, which is a plain bug.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

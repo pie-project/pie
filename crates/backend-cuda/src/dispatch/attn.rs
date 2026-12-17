@@ -185,6 +185,45 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
                 }
             }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                const OP: &str = "attn.channel";
+                #[cfg(feature = "device")]
+                {
+                    let q_t = self.tensor(*q);
+                    let g_t = self.tensor(*grid);
+                    if q_t.rows == 0 || g_t.rows == 0 {
+                        return Ok(());
+                    }
+                    if self.try_attn_primitive(
+                        OP,
+                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(q_t.rows),
+                            poem_ir::BoundAttr::U32(g_t.rows),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            unwindowed: true,
+                            live_rows: q_t.rows,
+                            ..Default::default()
+                        },
+                    )? {
+                        return Ok(());
+                    }
+                }
+                // (only the CUDA pack's `cuda/attn/channel.cu` runs it: ROCm ships none)
+                let _ = (q, k, v, grid, head_dim, o);
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
+            }
             Attn::RelPos {
                 q,
                 k,
@@ -976,11 +1015,11 @@ impl Run<'_> {
                             .to_string(),
                     });
                 }
-                if attn::compressed::decode::ds_rows(&self.pool(*cache)) {
+                if attn::compressed::decode::quantized_rows(&self.pool(*cache)) {
                     return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
-                        detail: "the cache holds DeepSeek's quantized rows, which only the fused \
-                                 `fused.pool_attention` and `fused.lse_sink` read"
+                        detail: "the cache holds compressed rows quantized on the way in, which \
+                                 only the fused `fused.pool_attention` and `fused.lse_sink` read"
                             .to_string(),
                     });
                 }
@@ -1090,8 +1129,8 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
-                    // DeepSeek's quantized rows, quantized on the way in.
+                if attn::compressed::decode::quantized_rows(&pool) {
+                    // Quantized MLA rows, quantized on the way in.
                     attn::compressed::kv_fp8::append(
                         self.ctx(),
                         self.ragged_lanes(*plane).data,
@@ -1991,7 +2030,7 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
+                if attn::compressed::decode::quantized_rows(&pool) {
                     attn::compressed::kv_fp8::store_entries(
                         self.ctx(),
                         self.tensor(*entries),

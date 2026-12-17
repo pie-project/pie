@@ -722,7 +722,7 @@ fn share(span: u64, live: u64) -> f64 {
 
 /// The key a model is named by on a device's checks: its deployment (the
 /// architecture as configured, with its weight and kv dtypes:
-/// `qwen3-8b-bf16-kv-bf16`), less any tensor-parallel width suffix, as one
+/// `qwen3(size=8b)-bf16-kv-bf16`), less any tensor-parallel width suffix, as one
 /// rank's fire is timed alone.
 #[must_use]
 pub fn model_class(trace: &Trace) -> &str {

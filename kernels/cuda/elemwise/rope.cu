@@ -751,6 +751,70 @@ __global__ void rope_mrope_split(
     }
 }
 
+// M-RoPE over contiguous sections at the head's own frequencies (Qwen2-VL's
+// text turn): pair i of the rotated prefix, (i, i + rotary_dim/2), turns at
+// theta^(-2i/rotary_dim) by the temporal position for i < s0, the row's for
+// the next s1, the column's for the next s2, the temporal one past them.
+template <class T>
+__global__ void rope_mrope_sections(
+    T* __restrict__ q,
+    T* __restrict__ k,
+    const i32* __restrict__ positions,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int rotary_dim,
+    float theta,
+    int s0, int s1, int s2,
+    const u32* __restrict__ win)
+{
+    const int n = blockIdx.x;
+
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+
+    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+
+    const int total_heads = num_q_heads + num_kv_heads;
+    const int half = rotary_dim / 2;
+
+    const int pos[3] = { positions[3 * row + 0],
+                         positions[3 * row + 1],
+                         positions[3 * row + 2] };
+
+    for (int t = threadIdx.x; t < total_heads * half; t += blockDim.x) {
+        const int head_idx = t / half;
+        const int dim_pair = t % half;
+
+        int axis = 0;
+        if (dim_pair >= s0 && dim_pair < s0 + s1) axis = 1;
+        else if (dim_pair >= s0 + s1 && dim_pair < s0 + s1 + s2) axis = 2;
+
+        const float freq = powf(theta,
+            -2.f * static_cast<float>(dim_pair) /
+                   static_cast<float>(rotary_dim));
+        const float ang = static_cast<float>(pos[axis]) * freq;
+        float cos_v, sin_v;
+        __sincosf(ang, &sin_v, &cos_v);
+
+        if (head_idx < num_q_heads) {
+            T* qp = q +
+                (static_cast<long long>(row) * num_q_heads + head_idx) * head_dim;
+            const float a = Elem<T>::to_f32(qp[dim_pair]);
+            const float b = Elem<T>::to_f32(qp[dim_pair + half]);
+            qp[dim_pair]        = Elem<T>::from_f32(a * cos_v - b * sin_v);
+            qp[dim_pair + half] = Elem<T>::from_f32(b * cos_v + a * sin_v);
+        } else {
+            const int kv_h = head_idx - num_q_heads;
+            T* kp = k +
+                (static_cast<long long>(row) * num_kv_heads + kv_h) * head_dim;
+            const float a = Elem<T>::to_f32(kp[dim_pair]);
+            const float b = Elem<T>::to_f32(kp[dim_pair + half]);
+            kp[dim_pair]        = Elem<T>::from_f32(a * cos_v - b * sin_v);
+            kp[dim_pair + half] = Elem<T>::from_f32(b * cos_v + a * sin_v);
+        }
+    }
+}
+
 // The most pairs a stated table turns: a 512-wide head turned whole.
 constexpr int kRopeTablePairs = 256;
 

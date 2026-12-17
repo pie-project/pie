@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use inferlet::frames::{Frames, ImageFormat};
+use inferlet::frames::{Blob, Frames, ImageFormat};
 use inferlet::latent::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -187,7 +187,8 @@ fn picture(name: &str, width: u32, height: u32) -> Result<Option<Frames>> {
     let Some(bytes) = inferlet::session::file(name) else {
         return Ok(None);
     };
-    let media = Frames::decode(&bytes).map_err(|why| format!("file `{name}`: {why}"))?;
+    let file = Blob::from_bytes(&bytes, "");
+    let media = Frames::decode(&file).map_err(|why| format!("file `{name}`: {why}"))?;
     if media.width() != width || media.height() != height {
         return Err(format!(
             "file `{name}` is {}x{}; this run is {width}x{height}",
@@ -215,7 +216,7 @@ fn template_of(input: &Input) -> Result<Option<PromptTemplate>> {
             if input.drop > 0 {
                 args["drop"] = input.drop.into();
             }
-            Ok(Some(chat::formats::latent::of_args(&args)?))
+            Ok(Some(compat::formats::latent::of_args(&args)?))
         }
         (None, None) if input.drop > 0 => {
             Err("`drop` counts the rows of a `template`: pass one".into())
@@ -291,7 +292,7 @@ async fn main(input: Input) -> Result<Output> {
     }
     let rect = input.mask_rect.as_deref().map(parse_rect).transpose()?;
     let gray = match picture("mask", width, height)? {
-        Some(m) => Some(m.encode(ImageFormat::RawRgb8)?),
+        Some(m) => Some(m.encode(ImageFormat::RawRgb8)?.bytes()),
         None => None,
     };
     let mask: Option<Vec<f32>> = (rect.is_some() || gray.is_some()).then(|| {

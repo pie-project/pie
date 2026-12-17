@@ -20,10 +20,11 @@ use backend_cpu::{Exchange, Forward, Group};
 use poem::star::{Deploy, Knobs, Program, Source};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const ENTRY: &str = "minimax_m25_mini.poem";
+const ENTRY: &str = "minimax_m2.poem";
 
-/// MiniMax-M2.5's program at a micro's widths: every dimension its mini
-/// states but the layers and experts made small, the forward as it is.
+/// MiniMax-M2.5's program at a micro's widths: every dimension its
+/// miniature (`layers=4, experts=16`) states but the layers and experts made
+/// small, the forward as it is.
 fn micro() -> Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let read = |path: &Path| std::fs::read_to_string(path).expect("a model's file is read");
@@ -41,13 +42,11 @@ fn micro() -> Program {
         entry = entry.replace(from, to);
     }
     let mut files = vec![(ENTRY.to_string(), entry)];
-    for lib in std::fs::read_dir(models.join("lib")).expect("models/lib is read") {
-        let path = lib.expect("a lib file").path();
-        let name = path.file_name().expect("its name").to_string_lossy();
-        files.push((format!("lib/{name}"), read(&path)));
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let source = Source::files(files).expect("the files are held");
-    Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
+    let args = poem::Args::parse(["size=m25", "layers=4", "experts=16"])
+        .expect("the miniature's arguments parse");
+    Program::open_with_args(&source, ENTRY, &args).unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 fn deploy(tp: u32) -> Deploy {

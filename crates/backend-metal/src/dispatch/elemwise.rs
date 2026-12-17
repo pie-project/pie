@@ -826,6 +826,54 @@ impl Run<'_> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
+                        form: MropeForm::Sections,
+                        rotary_dim,
+                        ..
+                    },
+                ..
+            } => {
+                if self.try_elemwise_rope(
+                    *q,
+                    Some(*k),
+                    *positions,
+                    "mrope_sections",
+                    *head_dim,
+                    *rotary_dim,
+                    *rotary_dim / 2,
+                    *theta,
+                    false,
+                    false,
+                    *sections,
+                    1.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                )? {
+                    return Ok(());
+                }
+                elemwise::rope_mrope::sections(
+                    self.ctx(),
+                    self.tensor(*q)?,
+                    self.tensor(*k)?,
+                    self.tensor(*positions)?,
+                    *sections,
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                )
+            }
+            Elemwise::Rope {
+                q,
+                k: Some(k),
+                positions,
+                head_dim,
+                theta,
+                freqs: None,
+                q_out: _,
+                k_out: _,
+                turn:
+                    poem_ir::Turn::Mrope {
+                        sections,
                         form: MropeForm::Blocked,
                         rotary_dim,
                         ..

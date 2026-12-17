@@ -31,25 +31,6 @@ pub const MAX_SESSION_BYTES: usize = 128;
 /// inferlet tokenizes.
 pub const PROMPT: &str = "prompt";
 
-/// A completion's prompt text exactly as the client sent it (the compat
-/// gateway sets it for `/v1/completions`): the runtime tokenizes it at
-/// arrival, as the compat inferlet will, to look its prefix up in the cache
-/// before the process is admitted.
-pub const RAW_PROMPT: &str = "raw-prompt";
-
-/// The tokens a raw prompt runs as: the model's prefix (a chat render's
-/// BOS), then the text's own, unless the text already spells the prefix (as
-/// vLLM and SGLang read it). One rule, for the compat inferlet that runs the
-/// prompt and the runtime that looks it up while it waits.
-#[must_use]
-pub fn raw_prompt_tokens(prefix: Vec<u32>, body: Vec<u32>) -> Vec<u32> {
-    if body.starts_with(&prefix) {
-        body
-    } else {
-        [prefix, body].concat()
-    }
-}
-
 /// The prompt's token ids (an array of integers), as a program that has them
 /// states them at launch: the runtime looks their prefix up in the cache
 /// before the process is admitted.
@@ -109,7 +90,7 @@ pub fn from_client(props: &mut Props) -> Result<(), String> {
                 "prop name '{name}' must be 1 to {MAX_NAME_BYTES} bytes"
             ));
         }
-        if let (PROMPT | RAW_PROMPT, Some(text)) = (name.as_str(), value.as_str()) {
+        if let (PROMPT, Some(text)) = (name.as_str(), value.as_str()) {
             if text.len() > MAX_PROMPT_BYTES {
                 return Err(format!(
                     "prop '{name}' is {} bytes, limit {MAX_PROMPT_BYTES}",
@@ -474,12 +455,5 @@ mod tests {
             assert!(props.is_empty());
             assert_eq!(session.as_deref(), Some("conv-1"));
         }
-    }
-
-    #[test]
-    fn a_raw_prompt_gets_the_prefix_once() {
-        assert_eq!(raw_prompt_tokens(vec![1], vec![5, 6]), vec![1, 5, 6]);
-        assert_eq!(raw_prompt_tokens(vec![1], vec![1, 5, 6]), vec![1, 5, 6]);
-        assert_eq!(raw_prompt_tokens(Vec::new(), vec![5]), vec![5]);
     }
 }

@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>pie: a chat by its driver's name</title>
-<p>The boot config names a driver (<code>driver</code> and <code>driver_args</code>, as <code>[model] driver</code> and <code>driver_args</code> do for <code>pie serve</code>): the worker fetches it alone (its log names each driver it fetches), and the API route's program is it. A name of no driver is refused with the list of them.</p>
+<p>The boot config mounts a driver at the route <code>/</code> (<code>routes: { "/": { driver, args } }</code>, as <code>[routes]</code> is for <code>pie serve</code>): the worker fetches it alone (its log names each driver it fetches), and every path but <code>/_pie/*</code> is served by it. A name of no driver is refused with the list of them.</p>
 <pre id="out"></pre>
 <script type="module">
   import { Server, load } from "../../packages/javascript/server-web/dist/pie.mjs";
@@ -13,11 +13,12 @@
   const model = params.get("model") ?? "models/tiny.wgpu.zt";
   const driver = params.get("driver") ?? "chatml";
   // The release whose template it writes, as drivers/README.md gives each model's.
-  const driverArgs = JSON.parse(params.get("driver_args") ?? '{"format":"qwen35"}');
+  const args = JSON.parse(params.get("route_args") ?? '{"format":"qwen35"}');
   const config = (named) => {
-    const config = { budget_device: "1GiB", measure: params.get("measure") !== "false", driver: named, driver_args: driverArgs };
-    // `spec`: the model entry serving an artifact a program's target was imported to.
-    if (params.get("spec")) config.spec = params.get("spec");
+    const config = { budget_device: "1GiB", measure: params.get("measure") !== "false", routes: { "/": { driver: named, args } } };
+    // `arch` and `args` (JSON): the architecture the artifact was imported for.
+    if (params.get("arch")) config.arch = params.get("arch");
+    if (params.get("args")) config.args = JSON.parse(params.get("args"));
     return config;
   };
 

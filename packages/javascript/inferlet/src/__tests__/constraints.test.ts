@@ -1,4 +1,4 @@
-// The grammar / mask / tools / media wrappers, against the stubs.
+// The grammar / mask / media wrappers, against the stubs.
 
 import { describe, expect, it } from 'vitest';
 
@@ -6,7 +6,6 @@ import * as grammar from '../grammar.js';
 import * as mask from '../mask.js';
 import * as media from '../media.js';
 import { ForwardPass } from '../eta/bridge.js';
-import * as tools from '../tools.js';
 
 describe('mask', () => {
   it('indexes word and bit', () => {
@@ -67,40 +66,36 @@ describe('grammar', () => {
   });
 });
 
-describe('tools', () => {
-  it('answers, replays calls, formats', () => {
-    expect(Array.from(tools.answers([['f', 'xyz'], ['g', '']]))).toEqual([11, 4, 1]);
-    expect(Array.from(tools.assistantCalls('', [{ name: 'f', argumentsJson: '{}' }], true))).toEqual([12, 1, 1]);
-    expect(tools.format([])).toBeUndefined();
-    expect(tools.format(['a'])!.toString()).toBe('tools');
-  });
-
-  it('decodes events', () => {
-    const d = new tools.Decoder();
-    expect(d.feed(Uint32Array.from([1]))).toEqual({ type: 'start' });
-    expect(d.feed(Uint32Array.from([2]))).toEqual({ type: 'call', call: { name: 'lookup', argumentsJson: '{"q": 1}' } });
-  });
-});
-
 describe('media', () => {
+  // A frames handle as `Image.fromFrames` reads it.
+  const still = (handle: unknown = {}) => ({ handle }) as unknown as Parameters<typeof media.Image.fromFrames>[0];
+
   it('wraps an image', () => {
-    const img = media.Image.fromBytes(new Uint8Array([1]));
-    expect(Array.from(img.tokens())).toEqual([5, 6, 7]);
+    const img = media.Image.fromFrames(still());
+    expect(img.tokenCount()).toBe(3);
     expect(img.grid()).toEqual({ t: 1, h: 2, w: 3 });
-    expect(() => media.Image.fromBytes(new Uint8Array())).toThrow(media.MediaError);
+    expect(() => media.Image.fromFrames(still(null))).toThrow(media.MediaError);
   });
 
-  it('ForwardPass.media hands the pass the WIT resources, tagged', () => {
-    const img = media.Image.fromBytes(new Uint8Array([1]));
-    const aud = media.Audio.fromBytes(new Uint8Array([2]));
+  it('decodes audio from a blob', () => {
+    expect(media.Audio.decode(new Uint8Array([2])).tokenCount()).toBe(3);
+    expect(() => media.Audio.decode(new Uint8Array())).toThrow(media.MediaError);
+  });
+
+  it('ForwardPass.media hands the pass the WIT resources, tagged, at their offsets', () => {
+    const img = media.Image.fromFrames(still());
+    const aud = media.Audio.decode(new Uint8Array([2]));
     const fwd = new ForwardPass();
-    fwd.media(0, [img, aud]);
+    fwd.media(0, [
+      [2, img],
+      [9, aud],
+    ]);
     expect((fwd.wit as unknown as { mediaLane: number }).mediaLane).toBe(0);
     expect((fwd.wit as unknown as { spans: unknown[] }).spans).toEqual([
-      { tag: 'image', val: img.handle },
-      { tag: 'audio', val: aud.handle },
+      { tokenOffset: 2, span: { tag: 'image', val: img.handle } },
+      { tokenOffset: 9, span: { tag: 'audio', val: aud.handle } },
     ]);
-    expect(() => fwd.media(0, [new Uint8Array() as unknown as media.Image])).toThrow(TypeError);
+    expect(() => fwd.media(0, [[0, new Uint8Array() as unknown as media.Image]])).toThrow(TypeError);
   });
 });
 

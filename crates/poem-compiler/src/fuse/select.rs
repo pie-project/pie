@@ -573,8 +573,7 @@ fn takes_dtypes(
     };
     match impl_ {
         poem_ir::KernelImpl::PoemConfigure(spec) => {
-            spec.builtin_fallback
-                || spec.variants.is_empty()
+            spec.variants.is_empty()
                 || spec.variants.iter().any(|variant| {
                     variant.when.iter().all(|(key, want)| {
                         match (key.strip_suffix(".dtype"), want) {

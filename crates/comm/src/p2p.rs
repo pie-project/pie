@@ -1500,8 +1500,7 @@ mod tests {
             .collect()
     }
 
-    /// One side of each edge comes up 30 s after the other started waiting,
-    /// twice the 15 s the dial and accept used to give up at: a late
+    /// One side of each edge comes up 30 s after the other started waiting: a late
     /// listener (the dialer retries refused connects) and a late dialer (the
     /// listener keeps accepting). Both meshes form.
     #[test]

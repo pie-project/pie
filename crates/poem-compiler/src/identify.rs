@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 
 use checkpoint::file::Metadata;
-use poem::Platform;
 use poem::star::{Fit, Program, Shared};
 
 use crate::catalog::Deployment;
@@ -99,7 +98,6 @@ pub fn identify_entry<'a>(
     source: &ztensor::Source,
     metadata: &Metadata,
     ruled_out: impl Fn(&Program) -> bool,
-    platform: Platform,
 ) -> Result<Identified, Unidentified> {
     let _shared = Shared::over(source);
     let mut reading: Vec<Reading> = Vec::new();
@@ -110,13 +108,32 @@ pub fn identify_entry<'a>(
     for (entry, program) in programs {
         match program.fits(source) {
             Fit::Foreign => {}
-            Fit::Misfit(_) => unfit.push((entry, program)),
-            Fit::Likely => match read_whole(entry, program, source, metadata, platform) {
-                Ok(read) => reading.push(read),
-                Err(why) => {
-                    refused.get_or_insert((entry.to_string(), why));
+            Fit::Misfit(_) => match sized(entry, &program, source, metadata) {
+                Some(Ok(read)) => reading.push(read),
+                Some(Err(why)) => {
+                    refused.get_or_insert(why);
+                    unfit.push((entry, program));
                 }
+                None => unfit.push((entry, program)),
             },
+            Fit::Likely => {
+                // A family is held to try its other sizes should this one be
+                // refused whole (its first tensors may fit at another size).
+                let again = (program.args().get("size").is_none() && !program.sizes().is_empty())
+                    .then(|| program.with_args(program.args()).ok())
+                    .flatten();
+                match read_whole(entry, program, source, metadata) {
+                    Ok(read) => reading.push(read),
+                    Err(why) => {
+                        refused.get_or_insert((entry.to_string(), why));
+                        if let Some(Some(Ok(read))) =
+                            again.as_ref().map(|p| sized(entry, p, source, metadata))
+                        {
+                            reading.push(read);
+                        }
+                    }
+                }
+            }
         }
     }
     let within: Vec<(String, String)> = reading
@@ -136,7 +153,7 @@ pub fn identify_entry<'a>(
     if found.len() > 1 {
         let kept: Vec<Deployment> = found
             .iter()
-            .filter(|served| !served.program().is_some_and(|s| ruled_out(&s.program)))
+            .filter(|served| !ruled_out(&served.program().program))
             .cloned()
             .collect();
         if !kept.is_empty() {
@@ -145,7 +162,9 @@ pub fn identify_entry<'a>(
     }
     match found.len() {
         0 => Err(Unidentified::None {
-            closest: refused.or_else(|| nearest(&unfit, source)),
+            closest: refused
+                .or_else(|| nearest(&unfit, source))
+                .or_else(|| refusing(&unfit, source)),
         }),
         1 => Ok(Identified {
             served: found.remove(0),
@@ -155,6 +174,37 @@ pub fn identify_entry<'a>(
             entries: found.into_iter().map(|d| d.name).collect(),
         }),
     }
+}
+
+/// A family's entry whose default size misfits `source`, read at the first
+/// other of its sizes (`SIZES`) that fits: that size read whole
+/// (`lfm2_moe(size=24b_a2b)`), or the first size refused whole and why.
+/// None where its arguments name a size, it states none, or none fits.
+fn sized(
+    entry: &str,
+    program: &Program,
+    source: &ztensor::Source,
+    metadata: &Metadata,
+) -> Option<Result<Reading, (String, String)>> {
+    if program.args().get("size").is_some() {
+        return None;
+    }
+    let mut refused = None;
+    for size in program.sizes() {
+        let args = program.args().clone().with("size", poem::Arg::Str(size));
+        let Ok(at) = program.with_args(&args) else {
+            continue;
+        };
+        if at.fits(source) != Fit::Likely {
+            continue;
+        }
+        let name = crate::catalog::program_spelling(entry, &args);
+        match read_whole(&name, at, source, metadata) {
+            Ok(read) => return Some(Ok(read)),
+            Err(why) => refused = refused.or(Some((name, why))),
+        }
+    }
+    refused.map(Err)
 }
 
 /// Of `programs`, none fitting `source`, the one holding the largest share
@@ -177,6 +227,15 @@ fn nearest(programs: &[(&str, Program)], source: &ztensor::Source) -> Option<(St
     nearest.map(|(_, entry, missed)| (entry, missed))
 }
 
+/// The first of `programs` whose format recognizes `source` and refuses it,
+/// and why.
+fn refusing(programs: &[(&str, Program)], source: &ztensor::Source) -> Option<(String, String)> {
+    programs.iter().find_map(|(entry, program)| {
+        let why = program.held_of(source).err()?;
+        Some(((*entry).to_string(), format!("{why:#}")))
+    })
+}
+
 /// The entry `entry` over `source` as an import reads it, every plane of it
 /// planned; or why it is refused.
 fn read_whole(
@@ -184,7 +243,6 @@ fn read_whole(
     program: Program,
     source: &ztensor::Source,
     metadata: &Metadata,
-    platform: Platform,
 ) -> Result<Reading, String> {
     let of_a_part: Vec<String> = program
         .parts()
@@ -200,7 +258,7 @@ fn read_whole(
     let served =
         Deployment::of_program(program, entry, source, None, None, 1, 1).map_err(|why| why.0)?;
     let contract = served
-        .contract(source, platform)
+        .canonical_contract(source)
         .map_err(|why| why.to_string())?;
     checkpoint::plan::compile(metadata, &contract, importing()).map_err(|why| why.to_string())?;
     let reads = contract

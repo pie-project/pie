@@ -1,0 +1,267 @@
+# Modern bidirectional embedders (Nomic Embed, Arctic-Embed L v2.0, GTE
+# multilingual) as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=nomic_embed_text_v1p5`), `nomic_embed(c)` the model
+# of dimensions `c`. A post-LayerNorm bidirectional encoder, its attention
+# unmasked over each lane's rows kept at the deployment's kv dtype, positions
+# by NeoX RoPE (`c.rotary`, linearly scaled by `c.rope_factor` where it states
+# one) or learned ones offset past the padding id, its MLP SwiGLU, packed GeGLU
+# or exact GELU as `c.mlp_kind` states. It emits `"embeddings"`: each lane's
+# rows pooled as `c.pooling` states, then L2-normalized, one row a lane.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection; `table` the token table, at the compute dtype
+# whatever an import's target.
+
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/nn.poem", "layernorm", "swiglu")
+load("./lib/pool.poem", "pooled_embedding")
+
+# BERT's uncased WordPiece (Nomic Embed's): 30522 ids, its five specials.
+BERT_TOKENIZER = tokenizer.wordpiece(
+    vocab = 30522,
+    unk_id = 100,
+    lowercase = True,
+    specials = {"[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102, "[MASK]": 103},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "[CLS]", "eos": "[SEP]"},
+)
+
+# XLM-RoBERTa's SentencePiece unigram (Arctic-Embed's, GTE's): 250002 ids.
+XLMR_TOKENIZER = tokenizer.unigram(
+    vocab = 250002,
+    prepend_always = True,
+    unk_id = 3,
+    specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 250001},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<s>", "eos": "</s>"},
+)
+
+def geglu_packed_mlp(hidden, inter, down_bias):
+    """GTE packed `[up | gate]` GeGLU MLP with exact erf GELU."""
+    s = struct(
+        up_gate = linear(hidden, 2 * inter, group = "proj"),
+        down = linear(inter, hidden, bias = down_bias, group = "proj"),
+    )
+
+    def forward(s, x):
+        up, gate = ops.gather.split_cols(s.up_gate(x), inter)
+        gated = (ops.elemwise.gelu(gate, False).cast(dtype.f32) * up.cast(dtype.f32)).cast(up.dtype)
+        return s.down(gated)
+
+    return module(s, forward)
+
+def gelu_mlp(hidden, inter, down_bias):
+    """Standard two-layer exact-GELU feed-forward block."""
+    s = struct(
+        fc1 = linear(hidden, inter, bias = True, group = "proj"),
+        fc2 = linear(inter, hidden, bias = down_bias, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.fc2(ops.elemwise.gelu(s.fc1(x), False))
+
+    return module(s, forward)
+
+def bidirectional_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None))
+    if c.qkv_packed:
+        s = struct(
+            qkv = linear(c.hidden, 3 * c.hidden, bias = c.qkv_bias, group = "proj"),
+            o = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            kv = kv,
+        )
+    else:
+        s = struct(
+            q = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            k = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            v = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            o = linear(c.hidden, c.hidden, bias = c.qkv_bias, group = "proj"),
+            kv = kv,
+        )
+
+    def forward(s, x, inputs, positions, scaling):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        if c.qkv_packed:
+            q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
+        else:
+            q, k, v = s.q(x), s.k(x), s.v(x)
+        if c.rotary:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k, scaling = scaling)
+        pages = inputs.kv(s.kv)
+        ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        a = ops.attn.paged(q, plan, pages, None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def encoder_layer(c):
+    if c.mlp_kind == "swiglu":
+        mlp = swiglu(c.hidden, c.inter, bias = c.down_bias, group = "proj")
+    elif c.mlp_kind == "geglu_packed":
+        mlp = geglu_packed_mlp(c.hidden, c.inter, c.down_bias)
+    elif c.mlp_kind == "gelu":
+        mlp = gelu_mlp(c.hidden, c.inter, c.down_bias)
+    else:
+        fail("nomic_embed: unknown mlp_kind `{}`".format(c.mlp_kind))
+
+    s = struct(
+        attn = bidirectional_attention(c),
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        mlp = mlp,
+        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        y = s.attn_norm(residual_add(s.attn(y, inputs, positions, scaling), y))
+        return s.mlp_norm(residual_add(s.mlp(y), y))
+
+    return module(s, forward)
+
+def nomic_embed(c, layers = None):
+    """The embedder of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    pos_len = c.max_pos - c.pos_offset
+    rope_cfg = {"rope_type": "linear", "factor": c.rope_factor} if (c.rotary and c.rope_factor > 0.0) else None
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        pos_embed = None if c.rotary else weight([pos_len, c.hidden]),
+        tok_type_bias = weight([c.hidden]),
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        layers = [encoder_layer(c) for _ in range(layers)],
+        tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        scaling = rope_scaling(rope_cfg)
+        y = s.word_embed(inputs.tokens())
+        if s.pos_embed != None:
+            y = residual_add(y, ops.gather.embed(positions, s.pos_embed, pos_len))
+        y = s.emb_norm(add_bias(s.tok_type_bias, y))
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        output("embeddings", pooled_embedding(y, inputs, c.pooling))
+
+    def precisions(target):
+        return {"table": compute(target)}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+    )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Nomic Embed Text v1.5 (`nomic-ai/nomic-embed-text-v1.5`): twelve layers at
+    # 768 wide, NeoX RoPE (theta 1000), packed bias-free QKV, SwiGLU, its rows
+    # mean-pooled.
+    "nomic_embed_text_v1p5": struct(
+        layers = 12,
+        vocab = 30528,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+    # GTE multilingual base (`Alibaba-NLP/gte-multilingual-base`): twelve layers at
+    # 768 wide, NeoX RoPE (theta 160000) linearly scaled, packed QKV, packed
+    # GeGLU, pooled at `<s>`.
+    "gte_multilingual_base": struct(
+        layers = 12,
+        vocab = 250048,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 8192,
+        pos_offset = 0,
+        rotary = True,
+        theta = 160000.0,
+        rope_factor = 1.0671404006768237,
+        qkv_packed = True,
+        qkv_bias = True,
+        mlp_kind = "geglu_packed",
+        down_bias = True,
+        eps = 1e-12,
+        pooling = "cls",
+        tokenizer = XLMR_TOKENIZER,
+    ),
+    # Snowflake Arctic-Embed L v2.0 (`Snowflake/snowflake-arctic-embed-l-v2.0`): an
+    # XLM-RoBERTa encoder, 24 layers at 1024 wide, learned positions offset past
+    # its padding id, pooled at `<s>`.
+    "snowflake_arctic_embed_l_v2p0": struct(
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        rotary = False,
+        theta = 0.0,
+        rope_factor = 0.0,
+        qkv_packed = False,
+        qkv_bias = True,
+        mlp_kind = "gelu",
+        down_bias = True,
+        eps = 1e-5,
+        pooling = "cls",
+        tokenizer = XLMR_TOKENIZER,
+    ),
+    # A Nomic-style embedder at a test fixture's miniature width: two layers, a
+    # 4096-id table, its rows mean-pooled.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+}
+
+def model(size = "nomic_embed_text_v1p5", layers = None, kv_dtype = None):
+    """The Nomic-style embedder of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("The Nomic-style embedder is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return nomic_embed(c, layers = layers)

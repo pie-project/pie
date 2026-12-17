@@ -88,12 +88,13 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
     // (a lane's rows pooled to one: no tile does it, and an alias of another row would read the
-    // wrong one; nor does one run relative-position attention, which a plain attention over the
-    // clip would silently stand in for)
+    // wrong one; nor does one run relative-position or channel attention, which a plain attention
+    // over the clip would silently stand in for)
     if let Some(node) = trace.nodes.iter().find(|n| {
         matches!(
             n.op,
-            Operation::Gather(Gather::SegmentPool { .. }) | Operation::Attn(Attn::RelPos { .. })
+            Operation::Gather(Gather::SegmentPool { .. })
+                | Operation::Attn(Attn::RelPos { .. } | Attn::Channel { .. })
         )
     }) {
         return Err(Refusal::Op(node.op.name()));

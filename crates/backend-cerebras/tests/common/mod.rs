@@ -12,7 +12,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{StreamStep, Values};
 use poem_ir::{Operands, Trace};
 
-pub const MINI: &str = "flux2-mini-bf16-kv-bf16";
+pub const MINI: &str = "flux2(size=mini)-bf16-kv-bf16";
 pub const CHANNELS: usize = 32;
 pub const CONTEXT: usize = 192;
 
@@ -106,6 +106,22 @@ pub fn context() -> Vec<f32> {
         .iter()
         .map(|u| bf16(u * s))
         .collect()
+}
+
+/// The miniature's schedule over `steps` steps, run as its `schedule` reading, with the
+/// sigmas the diffusers goldens (`flux_2_mini_*latent*.f32`) were made with in its place.
+/// The goldens took BFL's empirical shift frozen at 4096 tokens
+/// and 4 steps, resampled to 2 (`[1, 0.7672, 0]`). The program instead shifts by the latent's
+/// own tokens and the step count, as diffusers' `compute_empirical_mu` does, so the diffusers
+/// comparisons give the denoiser and the loop the goldens' sigmas. backend-cpu checks the
+/// program's schedule against diffusers' arithmetic.
+pub fn denoise(trace: &Trace, steps: u32) -> backend_cerebras::reading::Denoise {
+    assert_eq!(steps, 2, "the goldens are two steps");
+    let cells = grid()[1] * grid()[2];
+    let mut d =
+        backend_cerebras::reading::Denoise::of(trace, steps, cells).expect("a flow schedule");
+    d.sigmas = vec![1.0, 0.767_199_93, 0.0];
+    d
 }
 
 /// The latent at the first sigma, `voxels x CHANNELS`.
@@ -430,12 +446,17 @@ pub fn checkpoint(trace: &Trace, dir: &Path) {
     std::fs::write(dir.join("model.safetensors"), out).expect("the checkpoint is written");
 }
 
-/// The import contract the runtime's `contract_for` makes of a catalog model's checkpoint.
+/// The import contract the deployment `trace` is named by makes of its
+/// checkpoint, as the runtime's `contract_for` makes a served program's.
 pub fn contract_for(
     trace: &Trace,
     path: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
-    poem_compiler::catalog::repository().contract_for(trace, path)
+    let source = checkpoint::file::snapshot::open(path)
+        .map_err(|e| format!("open the checkpoint {path:?}: {e}"))?;
+    poem_compiler::testing::deployment(&trace.name)
+        .contract(&source, trace.platform)
+        .map_err(|e| format!("the import contract for {:?}: {e}", trace.name))
 }
 
 pub fn npy(rows: usize, width: usize, v: &[f32]) -> Vec<u8> {

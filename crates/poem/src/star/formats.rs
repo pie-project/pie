@@ -866,6 +866,10 @@ thread_local! {
     /// The weights whose readers stated, while a checkpoint is read, the
     /// dtype their read yields, each at it: checked against what it lands.
     pub(crate) static YIELDED: RefCell<Vec<Weight>> = const { RefCell::new(Vec::new()) };
+    /// Set while a program's declared weights are listed
+    /// (`Program::declared_weights`): the weights an own read lands, in
+    /// place of landing them.
+    pub(crate) static DECLARING: RefCell<Option<Vec<Weight>>> = const { RefCell::new(None) };
     /// The weights the compiler joins for the deployment being read.
     pub(crate) static JOINS: RefCell<Vec<crate::Join>> = const { RefCell::new(Vec::new()) };
     /// The weights the compiler lays out tiled for the deployment being read.
@@ -879,9 +883,6 @@ thread_local! {
     /// checkpoint stores its weights at: the tensors each weight reads, by
     /// the weight's name.
     pub(crate) static LEAVES: RefCell<Option<LeafReads>> = const { RefCell::new(None) };
-    /// Set while a deployment's formats are recognized without its lowering
-    /// (`Package::may_read`): whether anything read the lowering.
-    pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Set whenever `joined(...)` is queried during an import probe so the
     /// caller knows whether the lowering's join list could affect source lookups.
     pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -905,21 +906,10 @@ fn flat_names(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A read of the deployment's lowering: noted where a recognition runs
-/// without one, whose verdict then rests on nothing it skipped.
-fn lowering_read() {
-    UNLOWERED.with(|u| {
-        if u.get().is_some() {
-            u.set(Some(true));
-        }
-    });
-}
-
 /// `w` as the deployment being read cuts it: as it states, else as the
 /// compiler inferred, else whole.
 pub(crate) fn resolved(mut w: Weight) -> Weight {
     if w.shard == crate::Split::Inferred {
-        lowering_read();
         w.shard = CUTS.with(|cuts| {
             cuts.borrow()
                 .iter()
@@ -928,6 +918,21 @@ pub(crate) fn resolved(mut w: Weight) -> Weight {
         });
     }
     w
+}
+
+/// Each weight below `value` (a program's named state) read as an artifact
+/// of the program holds it: by its own name, this rank's share, cut as the
+/// deployment being read cuts it.
+pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
+    if let Some(w) = value.downcast_ref::<crate::star::values::WeightValue>() {
+        out.push(Read::Own(resolved(w.0.clone())));
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        own_reads(m.state, out);
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(_, v)| own_reads(v, out));
+    } else if let Some(l) = starlark::values::list::ListRef::from_value(value) {
+        l.iter().for_each(|v| own_reads(v, out));
+    }
 }
 
 /// The weight `value` is, cut as the deployment being read cuts it.
@@ -1283,7 +1288,7 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
-    /// paths via `//pie/codec.poem`'s `mapped`, optionally guarded by
+    /// paths via the importer codec's `mapped` (`importers/lib/codec.star`), optionally guarded by
     /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.
@@ -1357,7 +1362,6 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] path: &str,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
-        lowering_read();
         JOINED_READ.with(|j| j.set(true));
         Ok(JOINS.with(|joins| {
             joins

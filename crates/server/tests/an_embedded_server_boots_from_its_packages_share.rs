@@ -2,28 +2,65 @@
 //! states where (`Settings::share_dir`), and the boot's policy, the model's
 //! package and the driver the settings name are read there.
 
+use std::path::Path;
+
 use anyhow::Result;
-use checkpoint::{file::write::Writer, serving::Stamp};
 use server::{Server, Settings};
+
+/// A two-matrix program: the model the share's `models` holds.
+const ENTRY: &str = r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#;
+
+/// The program's checkpoint, an artifact: its two matrices, and the config
+/// it carries.
+fn artifact_at(path: &Path) -> Result<()> {
+    use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
+    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+        let decl = TensorDecl {
+            id: TensorId(u32::try_from(id)?),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: Encoding::Raw(DType::Bf16),
+            alignment: 1,
+            visibility: Default::default(),
+        };
+        writer.add_tensor(&decl, &[0u8; 64 * 16 * 2])?;
+    }
+    // The configuration sorts after both matrices.
+    writer.add_profiled(
+        ztensor::vocab::CONFIG,
+        server::weights::CONFIG_OBJECT,
+        b"{}",
+    )?;
+    writer.finish()?;
+    Ok(())
+}
 
 #[test]
 fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let home = tempfile::tempdir()?;
     let artifact = home.path().join("model.zt");
-    let package = runtime::catalog::package("vit").unwrap();
-    let tree = runtime::catalog::shipped_tree();
-    let mut writer = Writer::create_serving(
-        &artifact,
-        &Default::default(),
-        Stamp::of("metal", "vit-mini-bf16-kv-bf16").with_package(package.name(), &package.digest()),
-    )?;
-    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
-    writer.finish()?;
+    artifact_at(&artifact)?;
 
     let share = home.path().join("share/pie");
     std::fs::create_dir_all(share.join("policies"))?;
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}}}"#,
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "arch": "tiny_lm.poem"}}"#,
         home.path().join("cache")
     ))?;
 
@@ -36,17 +73,12 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let models = share.join("models");
     assert!(why.contains(&models.display().to_string()), "{why}");
 
-    std::fs::create_dir(&models)?;
-    let (_, vit) = tree
-        .packages
-        .iter()
-        .find(|(name, _)| name == "vit")
-        .unwrap();
-    for (file, text) in vit.iter().chain(&tree.library) {
-        let path = models.join(file.trim_start_matches("//"));
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, text)?;
-    }
+    std::fs::create_dir_all(models.join("lib"))?;
+    std::fs::write(models.join("tiny_lm.poem"), ENTRY)?;
+    std::fs::write(
+        models.join("lib/checkpoints.poem"),
+        include_str!("../../../importers/lib/codec.star"),
+    )?;
     // Nor a policy.
     let Err(why) = Server::embed(&artifact, &settings) else {
         panic!("a share with no policy booted");
@@ -55,8 +87,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let missing = share.join("policies").join("default.wasm");
     assert!(why.contains(&missing.display().to_string()), "{why}");
 
-    let policy = builtins::policy("default").unwrap();
-    std::fs::write(&missing, policy.component)?;
+    std::fs::write(&missing, policy::testing::component("default"))?;
     let server = Server::embed(&artifact, &settings)?;
     server.open_session()?;
     server.shutdown();
@@ -64,8 +95,8 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     // A driver the settings name is the share's too, refused where it is not
     // there and served once it is.
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?},
-            "driver": "chatml", "driver_args": {{"thinks": false}}}}"#,
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "arch": "tiny_lm.poem",
+            "routes": {{"/": {{"driver": "chatml.wasm", "args": {{"thinks": false}}}}}}}}"#,
         home.path().join("cache")
     ))?;
     let Err(why) = Server::embed(&artifact, &settings) else {

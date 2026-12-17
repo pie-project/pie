@@ -1,0 +1,308 @@
+# InfiX-V1 as a program: `model(size)` is the model of a size
+# (`SIZES`), `infix(c)` that of dimensions `c`; importers/infix.star reads
+# its releases. Hybrid full GQA and
+# asymmetric sliding-window GQA (q/k and v of their own widths, padded to
+# one head width), each with per-head QK RMSNorm, partial RoPE and learned
+# per-head sinks; leading dense SwiGLU layers, then sigmoid-routed SwiGLU
+# experts beside a shared one, clamped from `c.limit_from_layer` on. Its
+# weights state no dtype: the deployment's precisions hold them; its kv rows
+# are kept at the deployment's kv dtype. A deployment imports its weights to
+# the dtype its `weights` knob states, the router (the group `router`) kept
+# at the compute dtype under 4-bit codes.
+
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/peft.poem", "residual_lora")
+
+# InfiX-V1's tokenizer: byte-level BPE, its 128000 merges' vocabulary then
+# 1280 added tokens, each pinned where the release spells it (800 numbered
+# placeholders and 415 numbered span placeholders among them). It
+# pre-tokenizes in three splits: digits by threes, CJK runs, then words.
+SPLIT = [
+    "\\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+]
+
+SPECIALS = dict(
+    {
+        "<｜begin▁of▁sentence｜>": 0,
+        "<｜end▁of▁sentence｜>": 1,
+        "<｜▁pad▁｜>": 2,
+        "<｜fim▁hole｜>": 128800,
+        "<｜fim▁begin｜>": 128801,
+        "<｜fim▁end｜>": 128802,
+        "<｜User｜>": 128803,
+        "<｜Assistant｜>": 128804,
+        "<|EOT|>": 128805,
+        "<｜tool▁calls▁begin｜>": 128806,
+        "<｜tool▁calls▁end｜>": 128807,
+        "<｜tool▁call▁begin｜>": 128808,
+        "<｜tool▁call▁end｜>": 128809,
+        "<｜tool▁outputs▁begin｜>": 128810,
+        "<｜tool▁outputs▁end｜>": 128811,
+        "<｜tool▁output▁begin｜>": 128812,
+        "<｜tool▁output▁end｜>": 128813,
+        "<｜tool▁sep｜>": 128814,
+        "<｜begin▁of▁repo▁name｜>": 128815,
+        "<｜end▁of▁repo▁name｜>": 128816,
+        "<｜begin▁of▁file▁name｜>": 128817,
+        "<｜end▁of▁file▁name｜>": 128818,
+        "<｜begin▁of▁file｜>": 128819,
+        "<｜end▁of▁file｜>": 128820,
+        "<think>": 128821,
+        "</think>": 128822,
+        "<｜place▁holder▁for▁copy｜>": 128823,
+        "<｜place▁holder▁for▁pointer▁replace｜>": 128824,
+        "｜DSML｜": 128825,
+        "<｜begin▁sys｜>": 128826,
+        "<｜end▁sys｜>": 128827,
+        "<｜latest_reminder｜>": 128828,
+        "<｜action｜>": 128829,
+        "<｜query｜>": 128830,
+        "<｜authority｜>": 128831,
+        "<｜domain｜>": 128832,
+        "<｜task｜>": 128833,
+        "<｜political｜>": 128834,
+        "<｜entity｜>": 128835,
+        "<｜title｜>": 128836,
+        "<｜safety｜>": 128837,
+        "<｜answer｜>": 128838,
+        "<｜search｜>": 128839,
+        "<dsml:": 128840,
+        "</dsml:": 128841,
+        "<｜search▁begin｜>": 128842,
+        "<｜search▁end｜>": 128843,
+        "<｜extracted_url｜>": 128844,
+        "<｜read_url｜>": 128845,
+        "<｜end_of_query｜>": 128846,
+        "<｜rl_image_pad｜>": 129262,
+        "<｜rl_image_start｜>": 129263,
+        "<｜image2｜>": 129264,
+        "<｜/table>｜": 129265,
+        "<｜table｜>": 129266,
+        "<｜/td｜>": 129267,
+        "<｜td｜>": 129268,
+        "<｜/tr｜>": 129269,
+        "<｜tr｜>": 129270,
+        "<｜/polygon｜>": 129271,
+        "<｜polygon｜>": 129272,
+        "<｜/point｜>": 129273,
+        "<｜point｜>": 129274,
+        "<｜/box｜>": 129275,
+        "<｜box｜>": 129276,
+        "<｜/ref｜>": 129277,
+        "<｜ref｜>": 129278,
+        "<｜image｜>": 129279,
+    },
+    **dict(
+        {"<｜place▁holder▁no▁{}｜>".format(i): 128000 + i for i in range(800)},
+        **{"<|place_holder_mm_span_{}|>".format(("000" + str(i))[-4:]): 128826 + i for i in range(21, 436)}
+    )
+)
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 129280,
+    split = SPLIT,
+    specials = SPECIALS,
+)
+
+def full_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        sinks = weight([c.q_heads]),
+        kv = state([tokens, 2, c.kv_heads, c.head_dim]),
+    )
+
+    def forward(s, x, inputs, positions):
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, sinks = s.sinks, mask = True, scores = False)
+        return s.o(o)
+
+    return module(s, forward)
+
+def swa_attention(c):
+    """Asymmetric SWA: q/k (`c.swa_qk_dim` wide, per-head RMS-normed) and v
+    (`c.swa_v_dim` wide) padded to `c.swa_padded`-wide heads, then sliced
+    back to v's width before o_proj."""
+    qk = c.swa_qk_dim
+    vd = c.swa_v_dim
+    padded = c.swa_padded
+    sm_scale = f32(1.0 / f32(sqrt(qk)))
+    s = struct(
+        q = linear(c.hidden, c.swa_q_heads * qk, group = "proj"),
+        k = linear(c.hidden, c.swa_kv_heads * qk, group = "proj"),
+        v = linear(c.hidden, c.swa_kv_heads * vd, group = "proj"),
+        o = linear(c.swa_q_heads * vd, c.hidden, group = "proj"),
+        q_norm = rmsnorm_head(qk, eps = c.eps),
+        k_norm = rmsnorm_head(qk, eps = c.eps),
+        sinks = weight([c.swa_q_heads]),
+        kv = state([tokens, 2, c.swa_kv_heads, c.swa_padded]),
+    )
+
+    def forward(s, x, inputs, positions):
+        q_raw = s.q_norm(s.q(x))
+        k_raw = s.k_norm(s.k(x))
+        v_raw = s.v(x)
+        packed = ops.gather.concat_cols([q_raw, k_raw, v_raw])
+        q, k, v = ops.gather.split_qkv_padded(packed, c.swa_q_heads, c.swa_kv_heads, qk, vd, padded)
+        q, k = ops.elemwise.rope(q, positions, padded, c.swa_theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q, inputs, s.kv, c.swa_q_heads, c.swa_kv_heads, padded, sm_scale,
+            window = c.window, sinks = s.sinks, mask = True, scores = False,
+        )
+        o, _ = ops.gather.split_q_gate(o, vd)
+        return s.o(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c):
+    limit = c.swiglu_limit if l >= c.limit_from_layer else None
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = full_attention(c) if l in c.full_layers else swa_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "proj")
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.moe_inter,
+                c.experts,
+                min(c.top_k, c.experts),
+                None,
+                router_f32 = True,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                limit = limit,
+                shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs, positions))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def infix(c):
+    """The InfiX-V1 model of dimensions `c`; the release's tokenizer unless
+    `c.tokenizer` states another (or none)."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`: under 4-bit codes the router at the compute dtype.
+    def precisions(target):
+        return {"router": compute(target) if target == dtype.u4g64 else target}
+
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+    )
+
+# The sizes `model(size)` names, each the dimensions `infix(c)` is made of.
+SIZES = {
+    # InfiX-V1 (InfiX-ai/InfiX-V1-base): 42 layers, every fourth and the last two
+    # full attention, the rest sliding; one dense layer, then 288 routed
+    # experts, thirteen a token, beside a shared one.
+    "v1": struct(
+        vocab = 129280,
+        hidden = 4096,
+        layers = 42,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        swa_q_heads = 80,
+        swa_kv_heads = 8,
+        swa_qk_dim = 192,
+        swa_v_dim = 128,
+        swa_padded = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        swa_theta = 50000.0,
+        window = 512,
+        full_layers = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 41],
+        dense_layers = 1,
+        dense_inter = 15488,
+        experts = 288,
+        top_k = 13,
+        moe_inter = 1408,
+        shared_inter = 1408,
+        scaling = 2.0,
+        limit_from_layer = 39,
+        swiglu_limit = 16.0,
+        eps = 1e-5,
+    ),
+    # InfiX-V1's miniature: four layers at narrower widths, the first full
+    # attention and dense, the rest sliding over sixteen routed experts, eight a
+    # token, the last clamped. Its checkpoint is synthetic: it ships no
+    # tokenizer of its own vocabulary.
+    "v1_mini": struct(
+        vocab = 32768,
+        hidden = 2048,
+        layers = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 128,
+        swa_q_heads = 16,
+        swa_kv_heads = 4,
+        swa_qk_dim = 192,
+        swa_v_dim = 128,
+        swa_padded = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        swa_theta = 50000.0,
+        window = 512,
+        full_layers = [0],
+        dense_layers = 1,
+        dense_inter = 4096,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 2.0,
+        limit_from_layer = 3,
+        swiglu_limit = 16.0,
+        eps = 1e-5,
+        tokenizer = None,
+    ),
+}
+
+def model(size = "v1"):
+    """InfiX-V1 of the size `size` names (`SIZES`)."""
+    if size not in SIZES:
+        fail("InfiX-V1 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return infix(SIZES[size])

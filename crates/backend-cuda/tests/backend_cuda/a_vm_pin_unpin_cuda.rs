@@ -94,6 +94,7 @@ fn load_request(trace: poem::Trace, checkpoint: std::path::PathBuf) -> LoadReque
         ordinal: 0,
         frames_in_flight: 1,
         steps: Default::default(),
+        contract: None,
     }
 }
 

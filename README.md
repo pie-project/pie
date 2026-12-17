@@ -45,7 +45,7 @@ alike, as Qwen 3.6 and Qwen 3.8 27B do, the import lists them, and you name
 one:
 
 ```bash
-pie model import Qwen/Qwen3.8-27B --spec qwen38_27b
+pie model import Qwen/Qwen3.8-27B --arch qwen38.poem -a size=27b
 ```
 
 See the [install guide](https://pie-project.org/docs/install) for manual
@@ -106,11 +106,11 @@ pie run main.py -- --prompt "The capital of France is"
 pie-client submit --path main.py -- --prompt "The capital of France is"
 ```
 
-`pie serve` also speaks the
-[OpenAI](crates/builtins/inferlets/compat-openai),
-[Anthropic](crates/builtins/inferlets/compat-anthropic), and
-[Gemini](crates/builtins/inferlets/compat-gemini) APIs on the same port as
-[built-in inferlets](crates/builtins/inferlets):
+`pie serve` also speaks the OpenAI, Anthropic, and Gemini APIs on the same
+port, through the [driver](drivers/README.md) mounted at a path prefix
+(`--driver <name>` for `/`, or `[routes]` in the configuration). Pie's own
+endpoints are under `/_pie/`; with no driver mounted, every other path answers
+404:
 
 ```python
 from openai import OpenAI

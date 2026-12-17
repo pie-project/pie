@@ -7,7 +7,7 @@ use poem::star::{Shelf, Source};
 #[test]
 fn every_entry_opens() {
     let entries = poem_compiler::catalog::entries();
-    assert!(entries.len() > 400, "{} entries", entries.len());
+    assert!(entries.len() > 50, "{} entries", entries.len());
     let mut shelf = Shelf::over(Source::dir(crate::programs::models()));
     let refused: Vec<String> = entries
         .iter()

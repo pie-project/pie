@@ -26,7 +26,7 @@
 
 mod verify;
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::beam::BeamGroup;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;

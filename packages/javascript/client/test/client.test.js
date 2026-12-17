@@ -7,7 +7,7 @@ import { PieClient, Process } from '../src/index.js';
 
 test('client package import and construction work', () => {
     const client = new PieClient('ws://127.0.0.1:8080');
-    assert.equal(client.serverUri, 'ws://127.0.0.1:8080/v1/ws');
+    assert.equal(client.serverUri, 'ws://127.0.0.1:8080/_pie/ws');
 });
 
 test('pending requests are rejected and cleared', async () => {

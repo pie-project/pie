@@ -3,7 +3,9 @@ package org.pieproject.server
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 
 class ConfigurationTest {
     private fun encoded(configuration: PieServer.Configuration) =
@@ -23,6 +25,19 @@ class ConfigurationTest {
     fun leavesUnsetOptionsOut() {
         val config = encoded(PieServer.Configuration().apply { maxConcurrentProcesses = null })
         assertNull(config["max_concurrent_processes"])
+    }
+
+    @Test
+    fun encodesRoutesByPrefix() {
+        val config = encoded(
+            PieServer.Configuration().apply {
+                routes = mapOf("/" to PieServer.Route("chatml.wasm", buildJsonObject { put("format", "qwen35") }))
+            },
+        )
+        assertEquals(
+            """{"/":{"driver":"chatml.wasm","args":{"format":"qwen35"}}}""",
+            config["routes"].toString(),
+        )
     }
 
     @Test

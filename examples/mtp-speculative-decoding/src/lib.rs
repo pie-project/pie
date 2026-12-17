@@ -26,7 +26,7 @@
 //!
 //! **ROLLBACK IS OVERWRITE.** The next fire writes again the slots past the accepted run.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

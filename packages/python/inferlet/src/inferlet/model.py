@@ -16,12 +16,12 @@ source the way they do in the Rust `inferlet` crate.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import Enum
 
 from wit_world.imports import model as _model
 
-Fact = _model.Fact
 InputAxis = _model.InputAxis
 InputDecl = _model.InputDecl
 LaneDecl = _model.LaneDecl
@@ -48,9 +48,30 @@ def name() -> str:
     return _model.name()
 
 
-def architecture() -> str:
-    """Model architecture identifier (e.g. ``"gemma4"``, ``"qwen3_6"``)."""
-    return _model.architecture()
+def meta() -> dict:
+    """What the bound model publishes of itself to its guests: its
+    program's ``model(..., meta = ...)``, parsed; ``{}`` where it states none."""
+    try:
+        stated = json.loads(_model.meta())
+    except ValueError:
+        return {}
+    return stated if isinstance(stated, dict) else {}
+
+
+def _at(stated: dict, *path: str):
+    for key in path:
+        if not isinstance(stated, dict):
+            return None
+        stated = stated.get(key)
+    return stated
+
+
+def _int(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _float(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 @dataclass(frozen=True)
@@ -63,19 +84,27 @@ class BlockDrafter:
 
 
 def draft_block() -> BlockDrafter | None:
-    """The bound model's block drafter (its ``draft.*`` facts), if it carries one."""
-    stated = facts()
-    rows = _int(stated, "draft.rows")
-    mask_token = _int(stated, "draft.mask_token")
-    proposals_from = _int(stated, "draft.proposals_from")
+    """The bound model's block drafter (its meta's ``draft.block``), where
+    it states one and its deployment serves it (its ``reading`` switch reads
+    a ``draft``)."""
+    reading = switch("reading")
+    if reading is None or "draft" not in reading.values:
+        return None
+    block = _at(meta(), "draft", "block")
+    if not isinstance(block, dict):
+        return None
+    rows = _int(block.get("rows"))
+    mask_token = _int(block.get("mask_token"))
+    proposals_from = _int(block.get("proposals_from"))
     if not rows or mask_token is None or proposals_from is None:
         return None
     return BlockDrafter(rows, mask_token, proposals_from)
 
 
 def draft_depth() -> int:
-    """Tokens the model's draft head chains in one pass; 0 with no head."""
-    return _model.draft_depth()
+    """Tokens the model's draft head chains in one pass (its meta's
+    ``draft.depth``); 0 with no head."""
+    return _int(_at(meta(), "draft", "depth")) or 0
 
 
 def run_ahead_window() -> int:
@@ -110,7 +139,7 @@ def rs_state_size() -> int:
     return _model.rs_state_size()
 
 
-# -- generative facts ----------------------------------------------------------
+# -- lanes and what a model publishes -----------------------------------------
 
 
 def switches() -> list[SwitchDecl]:
@@ -126,33 +155,6 @@ def switch(name: str) -> SwitchDecl | None:
 def lane(switches: list[tuple[str, str]]) -> LaneDecl:
     """The lane of these ``(name, value)`` switches; unset ones take their defaults."""
     return _model.lane(list(switches))
-
-
-def facts() -> list[Fact]:
-    """Every fact the bound model states by name, in name order: what its
-    program states (``model(..., facts = ...)``) and the block drafter the
-    engine seeds (``draft.*``)."""
-    return _model.facts()
-
-
-def fact(name: str):
-    """The value of the fact ``name`` the bound model states (``int``,
-    ``float``, ``bool``, ``str``, or a list of numbers), or ``None``."""
-    return _find(facts(), name)
-
-
-def _find(stated: list[Fact], name: str):
-    return next((f.value.value for f in stated if f.name == name), None)
-
-
-def _int(stated: list[Fact], name: str) -> int | None:
-    v = _find(stated, name)
-    return v if isinstance(v, int) and not isinstance(v, bool) else None
-
-
-def _float(stated: list[Fact], name: str) -> float | None:
-    v = _find(stated, name)
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 @dataclass(frozen=True)
@@ -195,37 +197,41 @@ class ScheduleFact:
 
 
 def latent() -> LatentSpace | None:
-    """The latent space a denoiser works in (its ``latent.*`` facts), or ``None``."""
-    stated = facts()
+    """The latent space a denoiser works in (its meta's ``latent``), or ``None``."""
+    stated = _at(meta(), "latent")
+    if not isinstance(stated, dict):
+        return None
     values = [
-        _int(stated, f"latent.{name}")
+        _int(stated.get(name))
         for name in ("channels", "spatial_compression", "temporal_compression", "first_frames")
     ]
     return None if None in values else LatentSpace(*values)
 
 
 _KINDS = {"flow": ScheduleKind.FLOW, "epsilon": ScheduleKind.EPSILON, "v": ScheduleKind.V}
-_STREAM = "schedule.stream_shift."
 
 
 def schedule() -> ScheduleFact | None:
-    """The schedule the denoiser was trained under (its ``schedule.*``
-    facts), or ``None`` when nothing states one."""
-    stated = facts()
-    word = _find(stated, "schedule.kind")
+    """The schedule the denoiser was trained under (its meta's
+    ``schedule``), or ``None`` when nothing states one."""
+    stated = _at(meta(), "schedule")
+    if not isinstance(stated, dict):
+        return None
+    word = stated.get("kind")
     kind = _KINDS.get(word) if isinstance(word, str) else None
-    shift = _float(stated, "schedule.shift")
-    train_steps = _int(stated, "schedule.train_steps")
+    shift = _float(stated.get("shift"))
+    train_steps = _int(stated.get("train_steps"))
     if kind is None or shift is None or train_steps is None:
         return None
-    pinned = _find(stated, "schedule.pinned_sigmas")
+    pinned = stated.get("pinned_sigmas")
+    shifts = stated.get("stream_shifts")
     return ScheduleFact(
         kind,
         shift,
         train_steps,
-        _float(stated, "schedule.boundary"),
+        _float(stated.get("boundary")),
         [float(x) for x in pinned] if isinstance(pinned, list) else [],
-        [StreamShift(f.name[len(_STREAM):], float(f.value.value)) for f in stated if f.name.startswith(_STREAM)],
+        [StreamShift(lane, float(v)) for lane, v in shifts.items()] if isinstance(shifts, dict) else [],
     )
 
 

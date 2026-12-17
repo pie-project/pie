@@ -1,120 +1,44 @@
-# ESM-2 Protein Language Models (`facebook/esm2_t33_650M_UR50D`,
-# `esm2_t30_150M_UR50D`, `esm2_t12_35M_UR50D`, `esm2_t36_3B_UR50D`):
-# pre-LayerNorm bidirectional Transformer encoder with NeoX rotary position
-# embeddings (theta=10000), exact erf GELU FFN, final encoder LayerNorm, and
-# tied masked-LM projection (`dense -> GELU -> LayerNorm -> tied decoder + bias`).
+# ESM-2 protein language models as a program: `def model(size, ...)` is the
+# program its arguments name (`-a size=esm2_t12_35m`), `esm2(c)` the model of
+# dimensions `c`. A pre-LayerNorm bidirectional encoder with NeoX rotary
+# positions, ragged unmasked attention over each lane's rows, an exact-GELU FFN
+# and a final LayerNorm, under its masked-LM head (`dense -> GELU -> LayerNorm
+# -> tied decoder + bias`). It emits the head's `"logits"` and the final hidden
+# `"embeddings"` at the rows read out. Where the release states
+# `token_dropout`, its embeddings are rescaled by each lane's masked share
+# (`drop_masked`).
+#
+# It runs on CUDA and the CPU alone: that share is a `gather.segment_pool`,
+# which Metal, wgpu, Vulkan, XLA and ROCm refuse by name, having no kernel.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection of the encoder; `table` the token table and
+# `head` the masked-LM head's dense, at the compute dtype whatever an
+# import's target.
 
-load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/nn.poem", "layernorm")
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/nn.poem", "layernorm")
 
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<cls>"], ["<eos>"]])
+# ESM's residue vocabulary, as its `vocab.txt` lists it: its markers, one
+# token a residue, split on whitespace as its tokenizer splits.
+TOKENIZER_MASK = 32
+TOKENIZER = tokenizer.char_bpe(
+    vocab = 33,
+    split = r"[^\s]+",
+    unk_id = 3,
+    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "<null_1>": 31, "<mask>": TOKENIZER_MASK},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<cls>", "eos": "<eos>"},
+)
 
-SPECS = [
-    spec(
-        "esm2-t33-650m",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "esm2",
-        layers = 33,
-        vocab = 33,
-        hidden = 1280,
-        heads = 20,
-        head_dim = 64,
-        inter = 5120,
-        max_pos = 1026,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "esm2-t30-150m",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "esm2",
-        layers = 30,
-        vocab = 33,
-        hidden = 640,
-        heads = 20,
-        head_dim = 32,
-        inter = 2560,
-        max_pos = 1026,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "esm2-t12-35m",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "esm2",
-        layers = 12,
-        vocab = 33,
-        hidden = 480,
-        heads = 20,
-        head_dim = 24,
-        inter = 1920,
-        max_pos = 1026,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "esm2-t36-3b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "esm2",
-        layers = 36,
-        vocab = 33,
-        hidden = 2560,
-        heads = 40,
-        head_dim = 64,
-        inter = 10240,
-        max_pos = 1026,
-        theta = 10000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "esm2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "esm2",
-        layers = 2,
-        vocab = 33,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        max_pos = 1026,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-]
-
-# Submodules: bidirectional RoPE self-attention, pre-LN ESM-2 encoder layer,
-# and tied masked-LM head.
-
-def bidirectional_attention(c, proj):
+def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.hidden, proj, bias = True),
-        k = linear(c.hidden, c.hidden, proj, bias = True),
-        v = linear(c.hidden, c.hidden, proj, bias = True),
-        o = linear(c.hidden, c.hidden, proj, bias = True),
+        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
     )
 
     def forward(s, x, g, positions):
@@ -131,13 +55,13 @@ def bidirectional_attention(c, proj):
 
     return module(s, forward)
 
-def encoder_layer(c, proj):
+def encoder_layer(c):
     s = struct(
         attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        attn = bidirectional_attention(c, proj),
+        attn = bidirectional_attention(c),
         ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        fc1 = linear(c.hidden, c.inter, proj, bias = True),
-        fc2 = linear(c.inter, c.hidden, proj, bias = True),
+        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
     )
 
     def forward(s, y, g, positions):
@@ -147,11 +71,33 @@ def encoder_layer(c, proj):
 
     return module(s, forward)
 
-def mlm_head(c, dense_dt):
+# The share of tokens ESM's training masked out of the input: 15% chosen, 80%
+# of them replaced by `<mask>`.
+TRAINED_MASKED = 0.15 * 0.8
+
+def drop_masked(y, ids, inputs):
+    """`y`, the embedding of `ids`, as the release reads it (its config's
+    `token_dropout`): a `<mask>`'s row zeroed, and every row scaled by the
+    share of tokens left unmasked in training over the share its own lane
+    leaves unmasked, its markers counted. A lane masking nothing is scaled
+    by 0.88."""
+    kept = ops.gather.reshape(ids.cast(dtype.f32).ne(float(TOKENIZER_MASK)), [1])
+    share = ops.gather.segment_pool(
+        ops.gather.pack_rows(kept, inputs.row_permutation()),
+        inputs.lane_indptr(),
+        "mean",
+    )
+    # A lane of nothing but masks keeps no row, so what it divides by is moot;
+    # the floor keeps it from dividing by none.
+    share = ops.gather.rows(share, inputs.request_of_token()).max(1e-6)
+    scale = kept * (1.0 - TRAINED_MASKED) / share
+    return (y.cast(dtype.f32) * scale).cast(y.dtype)
+
+def mlm_head(c):
     s = struct(
-        dense = linear(c.hidden, c.hidden, dense_dt, bias = True),
+        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
         norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        bias = weight([c.vocab], dense_dt),
+        bias = weight([c.vocab]),
     )
 
     def forward(s, x, word_embed):
@@ -160,24 +106,24 @@ def mlm_head(c, dense_dt):
 
     return module(s, forward)
 
-# Root model: ESM-2 bidirectional protein language model.
-
-def model(c, deploy):
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    n_layers = deploy.layers or c.layers
-
+def esm2(c, layers = None):
+    """The ESM-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
     s = struct(
-        word_embed = embed(c.vocab, c.hidden, dense_dt),
-        layers = [encoder_layer(c, proj) for _ in range(n_layers)],
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [encoder_layer(c) for _ in range(layers)],
         final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        lm_head = mlm_head(c, dense_dt),
+        lm_head = mlm_head(c),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
         positions = inputs.positions()
         g = struct(perm = inputs.row_permutation(), csr = inputs.lane_indptr())
-        y = s.word_embed(inputs.tokens())
+        ids = inputs.tokens()
+        y = s.word_embed(ids)
+        if c.token_dropout:
+            y = drop_masked(y, ids, inputs)
         for layer in s.layers:
             y = layer(y, g, positions)
         y = s.final_norm(y)
@@ -185,56 +131,87 @@ def model(c, deploy):
         output("logits", s.lm_head(x, s.word_embed))
         output("embeddings", x)
 
-    return module(s, forward)
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
 
-# Checkpoints: Hugging Face EsmForMaskedLM (`esm.embeddings.word_embeddings.*`,
-# `esm.encoder.layer.{l}.*`, `esm.encoder.emb_layer_norm_after.*`, `lm_head.*`).
+    return program(s, forward, dims = c, precisions = precisions)
 
-def checkpoints(m):
-    c = m.spec
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ESM-2 35M (`facebook/esm2_t12_35M_UR50D`): twelve layers at 480 wide.
+    "esm2_t12_35m": struct(
+        layers = 12,
+        vocab = 33,
+        hidden = 480,
+        heads = 20,
+        head_dim = 24,
+        inter = 1920,
+        theta = 10000.0,
+        eps = 1e-5,
+        token_dropout = True,
+    ),
+    # ESM-2 150M (`facebook/esm2_t30_150M_UR50D`): 30 layers at 640 wide.
+    "esm2_t30_150m": struct(
+        layers = 30,
+        vocab = 33,
+        hidden = 640,
+        heads = 20,
+        head_dim = 32,
+        inter = 2560,
+        theta = 10000.0,
+        eps = 1e-5,
+        token_dropout = True,
+    ),
+    # ESM-2 650M (`facebook/esm2_t33_650M_UR50D`): 33 layers at 1280 wide.
+    "esm2_t33_650m": struct(
+        layers = 33,
+        vocab = 33,
+        hidden = 1280,
+        heads = 20,
+        head_dim = 64,
+        inter = 5120,
+        theta = 10000.0,
+        eps = 1e-5,
+        token_dropout = True,
+    ),
+    # ESM-2 3B (`facebook/esm2_t36_3B_UR50D`): 36 layers at 2560 wide.
+    "esm2_t36_3b": struct(
+        layers = 36,
+        vocab = 33,
+        hidden = 2560,
+        heads = 40,
+        head_dim = 64,
+        inter = 10240,
+        theta = 10000.0,
+        eps = 1e-5,
+        token_dropout = True,
+    ),
+    # ESM-2 at a test fixture's miniature width: two layers at 256 wide.
+    "mini": struct(
+        layers = 2,
+        vocab = 33,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        theta = 10000.0,
+        eps = 1e-5,
+        token_dropout = True,
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        reads.read(m.word_embed, "esm.embeddings.word_embeddings.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "esm.encoder.layer.{}.{}".format(l, leaf)
-            read_ln(reads, w.attn_norm, n("attention.LayerNorm"))
-            read_b(reads, w.attn.q, n("attention.self.query"))
-            read_b(reads, w.attn.k, n("attention.self.key"))
-            read_b(reads, w.attn.v, n("attention.self.value"))
-            read_b(reads, w.attn.o, n("attention.output.dense"))
-            read_ln(reads, w.ffn_norm, n("LayerNorm"))
-            read_b(reads, w.fc1, n("intermediate.dense"))
-            read_b(reads, w.fc2, n("output.dense"))
-        read_ln(reads, m.final_norm, "esm.encoder.emb_layer_norm_after")
-        read_b(reads, m.lm_head.dense, "lm_head.dense")
-        read_ln(reads, m.lm_head.norm, "lm_head.layer_norm")
-        reads.read(m.lm_head.bias, "lm_head.bias")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: (
-                has("esm.embeddings.word_embeddings.weight")
-                and has("esm.encoder.layer.0.attention.self.query.weight")
-                and has("lm_head.dense.weight")
-            ),
-            states = {
-                "hidden_size": c.hidden,
-                "vocab_size": c.vocab,
-                "num_attention_heads": c.heads,
-                "num_hidden_layers": len(m.layers),
-                "intermediate_size": c.inter,
-                "max_position_embeddings": c.max_pos,
-                "layer_norm_eps": c.eps,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "esm2_t12_35m", layers = None):
+    """ESM-2 of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("ESM-2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    return esm2(c, layers = layers)

@@ -485,14 +485,13 @@ impl<I: PoolId> ShapePool<I> {
     /// `n` ids from the partly filled chunks outside logical chunks
     /// `outside`, opening none ([`super::shared::SharedPool::take_refs_outside`]);
     /// `None` for a pool of no shared shape, or short of them.
+    /// VM callers use [`super::vm::take_pages`] before locking the store.
     pub fn try_alloc_outside(
         &mut self,
         n: usize,
         outside: &std::collections::BTreeSet<u32>,
     ) -> Option<Vec<I>> {
         let (shared, shape) = self.shared_shape()?;
-        let tracker = self.vm.as_ref().map(|(tracker, _)| Arc::clone(tracker));
-        let _taking = tracker.as_deref().map(crate::store::vm::VmTracker::kv_take);
         let credits = shared
             .lock()
             .unwrap()
@@ -560,11 +559,8 @@ impl<I: PoolId> ShapePool<I> {
 
     /// The `n` lowest free ids, ascending, or none when fewer than `n`
     /// stand free.
+    /// VM callers use [`super::vm::take_pages`] before locking the store.
     pub fn try_alloc_n(&mut self, n: usize) -> Option<Vec<I>> {
-        // No guest take between the check of the target and the note of
-        // the alloc ([`crate::store::vm::guest_take`]).
-        let tracker = self.vm.as_ref().map(|(tracker, _)| Arc::clone(tracker));
-        let _taking = tracker.as_deref().map(crate::store::vm::VmTracker::kv_take);
         if self.vm_target_capacity().is_some() && n > self.available() {
             return None;
         }

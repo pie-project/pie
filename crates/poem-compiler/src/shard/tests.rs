@@ -49,7 +49,7 @@ fn score_reductions(trace: &poem_ir::Trace) -> usize {
 /// added.
 #[test]
 fn a_split_row_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -70,7 +70,7 @@ fn a_split_row_reduces_each_projection_once() {
         1,
         "the tied head's logits, once"
     );
-    let whole = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(trace.nodes.len(), whole.nodes.len() + 48 + 1 + 1 + 1);
@@ -83,7 +83,7 @@ fn a_split_row_reduces_each_projection_once() {
 /// (`score_reductions`), never a layer.
 #[test]
 fn an_inferred_package_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("llama31-8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("llama3(size=8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -93,7 +93,7 @@ fn an_inferred_package_reduces_each_projection_once() {
             .filter(|node| poem_ir::Operands::name(&node.op) == op)
             .count()
     };
-    let whole = crate::catalog::deployment("llama31-8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("llama3(size=8b)-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(score_reductions(&trace), 1, "the score row, once");
@@ -118,8 +118,8 @@ const LLAMA_8B_LAYERS: usize = 32;
 /// reduced so too; nothing is gathered but the vocab-split head's logits.
 #[test]
 fn a_vision_tower_cuts_as_a_trunk_does() {
-    let deployment = crate::catalog::deployment("glm53-flash-vision-u8g64-u2g64-kv-bf16-tp2")
-        .expect("the catalog ships the row");
+    let deployment =
+        crate::testing::deployment("glm5_next(size=v53_flash)-vision-u4g64-kv-bf16-tp2");
     let trace = deployment.trace(Platform::Cuda);
     let shard = |name: &str| {
         &trace
@@ -148,8 +148,7 @@ fn a_vision_tower_cuts_as_a_trunk_does() {
             .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_reduce")
             .count()
     };
-    let text = crate::catalog::deployment("glm53-flash-u8g64-u2g64-kv-bf16-tp2")
-        .expect("the text row")
+    let text = crate::testing::deployment("glm5_next(size=v53_flash)-u4g64-kv-bf16-tp2")
         .trace(Platform::Cuda);
     assert_eq!(
         reduces(&trace),
@@ -168,12 +167,14 @@ const GLM_TOWER_BLOCKS: usize = 24;
 #[test]
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
-    let split = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16-tp8")
-        .expect("the catalog ships the row")
-        .trace(Platform::Cuda);
-    let whole = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16")
-        .expect("the one-rank row")
-        .trace(Platform::Cuda);
+    let split = crate::testing::deployment(
+        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
+    )
+    .trace(Platform::Cuda);
+    let whole = crate::testing::deployment(
+        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+    )
+    .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
         let mut names: Vec<&str> = trace
             .nodes
@@ -226,7 +227,7 @@ fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
 /// split names.
 #[test]
 fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
-    let trace = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp4")
+    let trace = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp4")
         .expect("the catalog ships the row")
         .trace(Platform::Cuda);
     let mut splits = 0;
@@ -269,7 +270,7 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
 /// head, 200058 rows, is cut two ways and held whole four.
 #[test]
 fn inkling_splits_through_its_convolutions_and_biased_attention() {
-    const ROW: &str = "inkling-mini-l7-e8-bf16-kv-bf16";
+    const ROW: &str = "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16";
     const LAYERS: usize = 7;
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
@@ -341,13 +342,13 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in ["wan22-mini-d128-bf16-kv-bf16", "ltx25-mini-bf16-kv-bf16"] {
-        let whole = crate::catalog::deployment(row)
-            .expect("the one-rank row")
-            .trace(Platform::Cuda);
-        let split = crate::catalog::deployment(&format!("{row}-tp2"))
-            .expect("the row splits two ways")
-            .trace(Platform::Cuda);
+    for row in [
+        "wan2(size=mini_d128)-bf16-kv-bf16",
+        "ltx2(size=2p5_mini)-bf16-kv-bf16",
+    ] {
+        let whole = crate::testing::deployment(row).trace(Platform::Cuda);
+        let split =
+            crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);
         let count = |trace: &poem_ir::Trace, op: &str| {
             (trace.nodes.iter())
                 .filter(|node| poem_ir::Operands::name(&node.op) == op)
@@ -393,7 +394,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
 /// on every rank: split two ways it runs every op one rank does.
 #[test]
 fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen38-flash-next-mini-bf16-kv-bf16";
+    const ROW: &str = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
         .trace(Platform::Cuda);
@@ -433,11 +434,12 @@ fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
 #[test]
 fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
     for row in [
-        "deepseek_v41_flash_mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4",
-        "deepseek_v4_base-bf16-kv-bf16",
+        "deepseek4(size=v41_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+        "deepseek4(size=v4_base)-bf16-kv-bf16",
     ] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
-        let split = crate::testing::deployment(&format!("{row}-tp2")).trace(Platform::Cuda);
+        let split =
+            crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);
         let ops = |trace: &poem_ir::Trace| {
             let mut names: Vec<&str> = (trace.nodes.iter())
                 .map(|node| poem_ir::Operands::name(&node.op))
@@ -460,7 +462,7 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
             cut("layers.1.attn.q_up"),
             "{row}: q's up projection by its heads"
         );
-        if row.starts_with("deepseek_v41") {
+        if row.starts_with("deepseek4(size=v41") {
             assert!(cut("dspark.stages.0.attn.q_up"), "a DSpark stage's heads");
             assert!(
                 cut("layers.1.attn.o_down"),
@@ -484,7 +486,7 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
 /// after, and holds the reduced projections' outputs as partial sums.
 #[test]
 fn the_distribution_names_the_collectives_the_rewrite_lands() {
-    let deployment = crate::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let mut trace = deployment.recorded(Platform::Cuda).expect("traces");
     let shape = crate::pack::shape(&trace);
@@ -622,7 +624,7 @@ fn a_product_of_two_routes_reads_them_reduced() {
 fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16";
+    const ROW: &str = "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
     let dep = crate::testing::deployment(ROW);
     for platform in [Platform::Metal, Platform::Cuda] {
         let whole = (dep.recorded(platform)).unwrap_or_else(|why| panic!("{}", why.0));
@@ -724,7 +726,9 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
     use poem_ir::{Split, Trace};
-    let deployment = crate::testing::deployment("deepseek_v41_flash-dspark-u4g64-mxfp4-kv-bf16");
+    let deployment = crate::testing::deployment(
+        "deepseek4(size=v41_flash)-dspark-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+    );
     let mut whole = deployment.trace(poem_ir::Platform::Metal);
     for param in &mut whole.params {
         param.shard = Split::Inferred;
@@ -763,7 +767,7 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
 fn a_dspark_head_is_cut_by_its_vocabulary() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "deepseek_v41_flash_mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    const ROW: &str = "deepseek4(size=v41_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
     let whole = crate::testing::deployment(ROW)
         .recorded(Platform::Metal)
         .unwrap_or_else(|why| panic!("{}", why.0));

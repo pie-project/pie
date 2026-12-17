@@ -1,133 +1,67 @@
-# Unlimited-OCR (`baidu/Unlimited-OCR`): Baidu's DeepSeek-V2 MHA MoE OCR VLM
-# with 12 layers (layer 0 dense SwiGLU, layers 1..11 64-expert k=6 greedy
-# SwiGLU MoE + 2 shared experts), 10-head MHA, the DeepSeek-OCR DeepEncoder
-# (SAM-ViT-B over 16x16 patches, its conv neck and two stride-2 convs, then
-# CLIP-L-14 over the SAM features) and a linear 2048->1280 projector.
+# Baidu's DeepSeek-V2 MHA MoE VLMs over the DeepSeek-OCR DeepEncoder as a
+# family (Unlimited-OCR, and Unlimited-SVG, its sizes `svg_3b` and
+# `svg_mini`): `def model(size, ...)` is the program its arguments name
+# (`-a size=3b`), `unlimited_ocr(c)` the model of dimensions `c`,
+# `c.tokenizer` its release's tokenizer. 12 layers (layer 0 dense SwiGLU,
+# the rest a 64-expert top-6 greedy SwiGLU MoE beside 2 shared experts),
+# 10-head MHA; the DeepEncoder (SAM-ViT-B over 16x16 patches, its conv neck
+# and two stride-2 convs, then CLIP-L-14 over the SAM features) and a linear
+# 2048->1280 projector, the part `vision`.
+#
+# A still is its 1024 x 1024 base view: 16 x 16 tokens, one per 4 x 4 block
+# of patches, each row of them closed by `image_newline` and the still by
+# `view_seperator` (16 x (16 + 1) + 1 = 273 rows, as the reference lays it
+# out); the tower's rows land at the blocks, and those 17 at the rows
+# `inputs.image_marks()` marks.
+#
+# A single-request LoRA adapts each layer where `c.adapter` says: over the
+# residual stream (`"residual"`, as Unlimited-OCR's package serves it) or on
+# the attention's output projection (`"o_proj"`, as Unlimited-SVG's does).
+#
+# Its weights state no dtype: the deployment's precisions hold them;
+# imported to a target, the attention and dense projections and the routed
+# experts take it, and the table, the head, the router, the shared experts
+# and the tower stay at the compute dtype. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by `importers/unlimited_ocr.star`.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/attn.poem", "attend")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
-load("//lib/reads.poem", "flattened")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "lora", "residual_lora")
 
-# The HF chat template writes each message's text as it is, an image as
-# `<image>`, and an eos after an assistant turn: no role markers, no think
-# tags.
-TEMPLATE = template("raw", stop = ["<｜end▁of▁sentence｜>"])
-TOKENIZER = tokenizer(
-    markers = [["<｜end▁of▁sentence｜>"]],
-    parts = {"vision": [["<image>"]]},
+# Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
+# BPE (its split left unchecked), its ends and image placeholder pinned
+# where both releases spell them. Unlimited-SVG adds its own tokens past
+# these; both files hold 128,827 ids, and both start a text with the same
+# token.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128827,
+    specials = {
+        "<｜begin▁of▁sentence｜>": 0,
+        "<｜end▁of▁sentence｜>": 1,
+        "<｜▁pad▁｜>": 2,
+        "<image>": 128815,
+        "<|User|>": 128825,
+        "<|Assistant|>": 128826,
+    },
+    roles = {"bos": "<｜begin▁of▁sentence｜>"},
 )
 
-SPECS = [
-    spec(
-        "unlimited-ocr",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "unlimited_ocr",
-        layers = 12,
-        vocab = 129280,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-        parts = ["vision"],
-        hidden = 1280,
-        q_heads = 10,
-        kv_heads = 10,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 6848,
-        experts = 64,
-        top_k = 6,
-        moe_inter = 896,
-        shared_inter = 1792,
-        theta = 10000.0,
-        eps = 1e-6,
-        vision = struct(
-            patch = 16,
-            grid = 64,
-            block = 4,
-            sam_hidden = 768,
-            sam_inter = 3072,
-            sam_heads = 12,
-            sam_depth = 12,
-            sam_window = 14,
-            sam_global = [2, 5, 8, 11],
-            sam_neck = 256,
-            sam_down = [512, 1024],
-            sam_eps = 1e-6,
-            clip_hidden = 1024,
-            clip_inter = 4096,
-            clip_heads = 16,
-            clip_depth = 24,
-            clip_eps = 1e-5,
-        ),
-    ),
-    spec(
-        "unlimited-ocr-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "unlimited_ocr",
-        layers = 4,
-        vocab = 32768,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        parts = ["vision"],
-        hidden = 1280,
-        q_heads = 10,
-        kv_heads = 10,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 896,
-        shared_inter = 1792,
-        theta = 10000.0,
-        eps = 1e-6,
-        vision = struct(
-            patch = 16,
-            grid = 64,
-            block = 4,
-            sam_hidden = 768,
-            sam_inter = 1536,
-            sam_heads = 12,
-            sam_depth = 2,
-            sam_window = 14,
-            sam_global = [1],
-            sam_neck = 256,
-            sam_down = [512, 1024],
-            sam_eps = 1e-6,
-            clip_hidden = 1024,
-            clip_inter = 2048,
-            clip_heads = 16,
-            clip_depth = 2,
-            clip_eps = 1e-5,
-        ),
-    ),
-]
-
-# Submodules: the DeepEncoder (SAM-ViT-B with windowed and global attention
-# under decomposed relative positions, its conv neck and downsamplers, then
-# CLIP-L over the SAM features), MHA attention, greedy-routed SwiGLU MoE +
-# shared SwiGLU, and the pre-norm decoder layer.
-#
-# The tower runs on the image's 64x64 patch rows as the host cuts them, 4x4
-# blocks in order. A row knows its own grid position, never another row's
-# index, so everything that reaches across rows does so by attention within
-# the image's rows: each attention's keys carry their position, and
-# what the reference spells as a window, a relative bias or a conv tap is a
-# term of the query-key product over extra head columns (`attn_geometry`,
-# `conv_geometry`). The 16x16 rows the tower hands on sit at the rows whose
-# position is a multiple of 4, the first of each block, which one pool of
-# each block's 16 rows lands at the block's token.
+def image(v):
+    """How a still is cut: into `v.patch`-pixel patches, `v.block`² of them
+    a token, each row of tokens closed by a newline row and the still by a
+    separator row."""
+    return media.image(
+        patch = v.patch,
+        block = v.block,
+        mrope = False,
+        mean = [0.5, 0.5, 0.5],
+        std = [0.5, 0.5, 0.5],
+        row_end = 1,
+        end = 1,
+    )
 
 def _heads(like, heads, width):
     """Each column of a `heads * width` row as `(head, column within it)`."""
@@ -302,21 +236,21 @@ def conv_taps(x, g, segments):
     o = ops.attn.dense(g.q, g.k, x, segments, 64, 1.0)
     return (o * g.mask).cast(x.dtype).gather_cols(g.perm)
 
-def sam_block(v, window, dt):
+def sam_block(v, window):
     dim, heads = v.sam_hidden, v.sam_heads
     hd = dim // heads
     rel = 2 * (v.sam_window if window else v.grid) - 1
     s = struct(
-        norm1 = layernorm(dim, dt, eps = v.sam_eps),
-        qkv = linear(dim, 3 * dim, dt, bias = dt),
-        rel_h = linear(dim, heads * rel, dt),
-        rel_w = linear(dim, heads * rel, dt),
-        out = linear(dim, dim, dt, bias = dt),
-        norm2 = layernorm(dim, dt, eps = v.sam_eps),
-        fc1 = linear(dim, v.sam_inter, dt, bias = dt),
-        fc2 = linear(v.sam_inter, dim, dt, bias = dt),
-        k_bias = weight([dim], dt) if window else None,
-        v_bias = weight([dim], dt) if window else None,
+        norm1 = layernorm(dim, eps = v.sam_eps),
+        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
+        rel_h = linear(dim, heads * rel, group = "tower"),
+        rel_w = linear(dim, heads * rel, group = "tower"),
+        out = linear(dim, dim, bias = True, group = "tower"),
+        norm2 = layernorm(dim, eps = v.sam_eps),
+        fc1 = linear(dim, v.sam_inter, bias = True, group = "tower"),
+        fc2 = linear(v.sam_inter, dim, bias = True, group = "tower"),
+        k_bias = weight([dim]) if window else None,
+        v_bias = weight([dim]) if window else None,
     )
 
     def forward(s, y, g, segments):
@@ -361,16 +295,16 @@ def quick_gelu(x):
     xf = x.cast(dtype.f32)
     return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
 
-def clip_block(v, dt):
+def clip_block(v):
     dim, heads = v.clip_hidden, v.clip_heads
     hd = dim // heads
     s = struct(
-        norm1 = layernorm(dim, dt, eps = v.clip_eps),
-        qkv = linear(dim, 3 * dim, dt, bias = dt),
-        out = linear(dim, dim, dt, bias = dt),
-        norm2 = layernorm(dim, dt, eps = v.clip_eps),
-        fc1 = linear(dim, v.clip_inter, dt, bias = dt),
-        fc2 = linear(v.clip_inter, dim, dt, bias = dt),
+        norm1 = layernorm(dim, eps = v.clip_eps),
+        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
+        out = linear(dim, dim, bias = True, group = "tower"),
+        norm2 = layernorm(dim, eps = v.clip_eps),
+        fc1 = linear(dim, v.clip_inter, bias = True, group = "tower"),
+        fc2 = linear(v.clip_inter, dim, bias = True, group = "tower"),
     )
 
     def forward(s, y, g, segments):
@@ -384,29 +318,34 @@ def clip_block(v, dt):
 
     return module(s, forward)
 
-def vision_tower(v, out_dim, dt):
+def vision_tower(v, out_dim):
     dim, neck = v.sam_hidden, v.sam_neck
     width = v.clip_hidden
     patch_w = 3 * v.patch * v.patch
     cells = v.grid * v.grid
     s = struct(
-        patch_embed = linear(patch_w, dim, dt, bias = dt),
-        sam_pos = weight([cells, dim], dt),
-        sam_blocks = [sam_block(v, i not in v.sam_global, dt) for i in range(v.sam_depth)],
-        neck0 = linear(dim, neck, dt),
-        neck1 = layernorm(neck, dt, eps = v.sam_eps),
-        neck2 = linear(9 * neck, neck, dt),
-        neck3 = layernorm(neck, dt, eps = v.sam_eps),
-        net2 = linear(9 * neck, v.sam_down[0], dt),
-        net3 = linear(9 * v.sam_down[0], v.sam_down[1], dt),
-        cls = weight([width], dt),
-        clip_pos = weight([cells, width], dt),
-        pre_norm = layernorm(width, dt, eps = v.clip_eps),
-        clip_blocks = [clip_block(v, dt) for _ in range(v.clip_depth)],
-        projector = linear(v.sam_down[1] + width, out_dim, dt, bias = dt),
+        patch_embed = linear(patch_w, dim, bias = True, group = "tower"),
+        sam_pos = weight([cells, dim]),
+        sam_blocks = [sam_block(v, i not in v.sam_global) for i in range(v.sam_depth)],
+        neck0 = linear(dim, neck, group = "tower"),
+        neck1 = layernorm(neck, eps = v.sam_eps),
+        neck2 = linear(9 * neck, neck, group = "tower"),
+        neck3 = layernorm(neck, eps = v.sam_eps),
+        net2 = linear(9 * neck, v.sam_down[0], group = "tower"),
+        net3 = linear(9 * v.sam_down[0], v.sam_down[1], group = "tower"),
+        cls = weight([width]),
+        clip_pos = weight([cells, width]),
+        pre_norm = layernorm(width, eps = v.clip_eps),
+        clip_blocks = [clip_block(v) for _ in range(v.clip_depth)],
+        projector = linear(v.sam_down[1] + width, out_dim, bias = True, group = "tower"),
+        # The rows the tower reads no patch for: the one closing each row of
+        # blocks, the one closing the still.
+        newline = weight([out_dim]),
+        separator = weight([out_dim]),
     )
 
     def forward(s, inputs):
+        dt = s.projector.bias.dtype
         segments = inputs.patch_segments()
         pos = inputs.patch_positions()
         x = ops.gather.pixels(inputs.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
@@ -455,15 +394,16 @@ def vision_tower(v, out_dim, dt):
 
     return module(s, forward)
 
-def attention(c, proj_dt, kv_dt):
+def attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
+    o_proj = linear(c.q_heads * hd, c.hidden)
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
-        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        o_proj = lora(o_proj) if c.adapter == "o_proj" else o_proj,
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -475,48 +415,69 @@ def attention(c, proj_dt, kv_dt):
 
     return module(s, forward)
 
-def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt):
+def routed_moe(c, experts, top_k):
+    """DeepSeek-V2's MoE as the release routes it: the router's logits at
+    f32, each token's `top_k` experts by their softmax over all `experts`,
+    weighted by those probabilities as they stand (not renormalized over
+    the picked), plus the shared experts."""
+    s = struct(
+        router = linear(c.hidden, experts, group = "router"),
+        gate = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
+        up = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
+        down = expert_bank(experts, c.hidden, c.moe_inter, None, group = "experts"),
+        shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+    )
+
+    def forward(s, x):
+        logits = ops.linear.matmul_f32(x, s.router)
+        routes, _ = ops.linear.moe_route(logits.cast(dtype.bf16), experts, top_k, routing.softmax())
+        top = ops.elemwise.reduce_max_row(logits)
+        total = ops.elemwise.reduce_sum_row((logits - top).exp())
+        weights = (logits.gather_cols(routes.cast(dtype.f32)) - top).exp() / total
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
+        act_h = glu(gate, gating.swiglu(), up = up)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act_h, s.down, routes, top_k), weights)
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, proj_dt, kv_dt),
+        attn = attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = (
-            swiglu(c.hidden, c.dense_inter, proj_dt)
+            swiglu(c.hidden, c.dense_inter)
             if l < c.dense_layers
-            else moe(
-                c.hidden, c.moe_inter, n_experts, top_k, experts_dt,
-                router_dt = dense_dt,
-                shared = swiglu(c.hidden, c.shared_inter, dense_dt),
-            )
+            else routed_moe(c, n_experts, top_k)
         ),
-        lora = residual_lora(c.hidden),
+        lora = residual_lora(c.hidden) if c.adapter == "residual" else None,
     )
 
     def forward(s, y, inputs, positions):
         x = s.attn_norm(y)
-        o = s.lora(x, s.attn(x, inputs, positions))
+        o = s.attn(x, inputs, positions)
+        if s.lora != None:
+            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
-# Root model: Unlimited-OCR.
-
-def model(c, deploy):
-    r = roles(deploy, "proj", "experts")
-    proj_dt, experts_dt = r.proj, r.experts
-    dense_dt = compute(proj_dt)
-    n_layers = deploy.layers or c.layers
-    n_experts = deploy.experts or c.experts
+def unlimited_ocr(c, layers = None, experts = None):
+    """The model of dimensions `c`, `layers` deep (`c.layers` if none), each
+    MoE layer of `experts` experts (`c.experts` if none), its DeepEncoder the
+    part `vision`."""
+    n_experts = experts or c.experts
     top_k = min(c.top_k, n_experts)
-    build_tower = ("vision" in deploy.parts) and c.vision != None
-
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        head = linear(c.hidden, c.vocab, dense_dt),
-        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, n_experts, top_k) for l in range(layers or c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tower = vision_tower(c.vision, c.hidden, dense_dt) if build_tower else None,
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -525,165 +486,192 @@ def model(c, deploy):
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            # The rows no block lands at: each row of blocks' newline, the
+            # still's separator.
+            marks = inputs.image_marks().cast(dtype.f32)
+            y = marks.eq(1.0).select(s.tower.newline, y)
+            y = marks.eq(2.0).select(s.tower.separator, y)
         positions = inputs.positions()
         for layer in s.layers:
             y = layer(y, inputs, positions)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    return module(s, forward)
+    # Imported to `target`: the attention and dense projections and the routed
+    # experts at the target; the table, the head, the router, the shared
+    # experts and the tower at the compute dtype.
+    def precisions(target):
+        dense = compute(target)
+        return {"table": dense, "head": dense, "router": dense, "shared": dense, "tower": dense}
 
-# Domain metadata: vision framing. The reference's base view: one 1024x1024
-# frame, 16x16 patches, a token for each 4x4 block of them (the SAM grid
-# downsampled twice).
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"vision": "tower"},
+        media = {"vision": image(c.vision)},
+        precisions = precisions,
+    )
 
-def media(c, deploy):
-    if "vision" not in deploy.parts or c.vision == None:
-        return None
-    v = c.vision
-    side = v.grid * v.patch
-
-    def ocr_frame(h, w, budget):
-        if h <= 0 or w <= 0:
-            fail("a {} x {} image is empty".format(h, w))
-        return (side, side)
-
-    return struct(image = struct(
-        patch = v.patch,
-        block = v.block,
-        mrope = False,
-        prefix = "",
-        placeholder = "<image>",
-        suffix = "",
-        frame = ocr_frame,
-    ))
-
-# How an Unlimited-OCR checkpoint is laid out (`baidu/Unlimited-OCR`).
-
-def checkpoints(m):
-    c = m.spec
-    moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
-    n_experts = moe_layers[0].gate.shape[0] if moe_layers else c.experts
-
-    states = {
-        "hidden_size": c.hidden,
-        "vocab_size": c.vocab,
-        "num_hidden_layers": len(m.layers),
-        "n_routed_experts": n_experts,
-        "num_attention_heads": c.q_heads,
-        "num_key_value_heads": c.kv_heads,
-    }
-
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def per_head(name, heads):
-        """A relative-position table `[rel, hd]` as the block-diagonal
-        `[heads * rel, heads * hd]` that scores each head's query against it."""
-        rel, hd = shape(name)
-        enc = stored(name)
-        rows = []
-        for h in range(heads):
-            parts = [src(name)]
-            if h > 0:
-                parts = [fill(0.0, [rel, h * hd], enc)] + parts
-            if h < heads - 1:
-                parts = parts + [fill(0.0, [rel, (heads - 1 - h) * hd], enc)]
-            rows.append(concat(1, parts))
-        return concat(0, rows)
-
-    def on_grid(name, grid, block):
-        """CLIP's `[1 + n * n, width]` position table as a `grid * grid` one
-        each patch row reads at its own position: a block's first row the
-        entry of its block, every other row the class entry."""
-        side = grid // block
-        at = []
-        for h in range(grid):
-            for w in range(grid):
-                first = h % block == 0 and w % block == 0
-                at.append(1 + (h // block) * side + w // block if first else 0)
-        return src(name).gather(0, at)
-
-    def read(reads, m):
-        reads.read(m.embed, "model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.norm.weight")
-        reads.read(m.head, "lm_head.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.attn.q_proj, n("self_attn.q_proj.weight"))
-            reads.read(w.attn.k_proj, n("self_attn.k_proj.weight"))
-            reads.read(w.attn.v_proj, n("self_attn.v_proj.weight"))
-            reads.read(w.attn.o_proj, n("self_attn.o_proj.weight"))
-            f = w.mlp
-            if not hasattr(f, "router"):
-                reads.read(f.gate, n("mlp.gate_proj.weight"))
-                reads.read(f.up, n("mlp.up_proj.weight"))
-                reads.read(f.down, n("mlp.down_proj.weight"))
-            else:
-                reads.read(f.router, n("mlp.gate.weight"))
-                def stack_e(bank, leaf):
-                    names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
-                    dims = list(bank.shape)
-                    if bank.cut_axis != None:
-                        dims[bank.cut_axis] = -1
-                    reads.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
-                stack_e(f.gate, "gate_proj")
-                stack_e(f.up, "up_proj")
-                stack_e(f.down, "down_proj")
-                reads.read(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
-                reads.read(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
-                reads.read(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
-        if m.tower != None:
-            t, v = m.tower, c.vision
-            sam = lambda leaf: "model.sam_model." + leaf
-            clip = lambda leaf: "model.vision_model." + leaf
-            reads.read_expr(t.patch_embed.w, flattened(sam("patch_embed.proj.weight"), t.patch_embed.w.shape))
-            reads.read(t.patch_embed.bias, sam("patch_embed.proj.bias"))
-            reads.read_expr(t.sam_pos, flattened(sam("pos_embed"), t.sam_pos.shape))
-            for i, b in enumerate(t.sam_blocks):
-                bn = lambda leaf: sam("blocks.{}.{}".format(i, leaf))
-                read_ln(reads, b.norm1, bn("norm1"))
-                read_b(reads, b.qkv, bn("attn.qkv"))
-                if b.k_bias != None:
-                    reads.read_expr(b.k_bias, src(bn("attn.qkv.bias")).slice(0, v.sam_hidden, v.sam_hidden))
-                    reads.read_expr(b.v_bias, src(bn("attn.qkv.bias")).slice(0, 2 * v.sam_hidden, v.sam_hidden))
-                reads.read_expr(b.rel_h, per_head(bn("attn.rel_pos_h"), v.sam_heads))
-                reads.read_expr(b.rel_w, per_head(bn("attn.rel_pos_w"), v.sam_heads))
-                read_b(reads, b.out, bn("attn.proj"))
-                read_ln(reads, b.norm2, bn("norm2"))
-                read_b(reads, b.fc1, bn("mlp.lin1"))
-                read_b(reads, b.fc2, bn("mlp.lin2"))
-            reads.read_expr(t.neck0, flattened(sam("neck.0.weight"), t.neck0.shape))
-            read_ln(reads, t.neck1, sam("neck.1"))
-            reads.read_expr(t.neck2, flattened(sam("neck.2.weight"), t.neck2.shape))
-            read_ln(reads, t.neck3, sam("neck.3"))
-            reads.read_expr(t.net2, flattened(sam("net_2.weight"), t.net2.shape))
-            reads.read_expr(t.net3, flattened(sam("net_3.weight"), t.net3.shape))
-            reads.read(t.cls, clip("embeddings.class_embedding"))
-            reads.read_expr(t.clip_pos, on_grid(clip("embeddings.position_embedding.weight"), v.grid, v.block))
-            read_ln(reads, t.pre_norm, clip("pre_layrnorm"))
-            for i, b in enumerate(t.clip_blocks):
-                bn = lambda leaf: clip("transformer.layers.{}.{}".format(i, leaf))
-                read_ln(reads, b.norm1, bn("layer_norm1"))
-                read_b(reads, b.qkv, bn("self_attn.qkv_proj"))
-                read_b(reads, b.out, bn("self_attn.out_proj"))
-                read_ln(reads, b.norm2, bn("layer_norm2"))
-                read_b(reads, b.fc1, bn("mlp.fc1"))
-                read_b(reads, b.fc2, bn("mlp.fc2"))
-            read_b(reads, t.projector, "model.projector.layers")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.view_seperator") and has("model.sam_model.neck.0.weight"),
-            states = states,
-            extra = read,
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Unlimited-OCR (`baidu/Unlimited-OCR`), its DeepEncoder a part a deployment may serve without.
+    "3b": struct(
+        vocab = 129280,
+        hidden = 1280,
+        layers = 12,
+        q_heads = 10,
+        kv_heads = 10,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 6848,
+        experts = 64,
+        top_k = 6,
+        moe_inter = 896,
+        shared_inter = 1792,
+        theta = 10000.0,
+        eps = 1e-6,
+        adapter = "residual",
+        vision = struct(
+            patch = 16,
+            grid = 64,
+            block = 4,
+            sam_hidden = 768,
+            sam_inter = 3072,
+            sam_heads = 12,
+            sam_depth = 12,
+            sam_window = 14,
+            sam_global = [2, 5, 8, 11],
+            sam_neck = 256,
+            sam_down = [512, 1024],
+            sam_eps = 1e-6,
+            clip_hidden = 1024,
+            clip_inter = 4096,
+            clip_heads = 16,
+            clip_depth = 24,
+            clip_eps = 1e-5,
         ),
-    ]
+    ),
+    # Unlimited-OCR's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
+    "mini": struct(
+        vocab = 32768,
+        hidden = 1280,
+        layers = 4,
+        q_heads = 10,
+        kv_heads = 10,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 16,
+        top_k = 6,
+        moe_inter = 896,
+        shared_inter = 1792,
+        theta = 10000.0,
+        eps = 1e-6,
+        adapter = "residual",
+        vision = struct(
+            patch = 16,
+            grid = 64,
+            block = 4,
+            sam_hidden = 768,
+            sam_inter = 1536,
+            sam_heads = 12,
+            sam_depth = 2,
+            sam_window = 14,
+            sam_global = [1],
+            sam_neck = 256,
+            sam_down = [512, 1024],
+            sam_eps = 1e-6,
+            clip_hidden = 1024,
+            clip_inter = 2048,
+            clip_heads = 16,
+            clip_depth = 2,
+            clip_eps = 1e-5,
+        ),
+    ),
+    # Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
+    "svg_3b": struct(
+        vocab = 129280,
+        hidden = 1280,
+        layers = 12,
+        q_heads = 10,
+        kv_heads = 10,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 6848,
+        experts = 64,
+        top_k = 6,
+        moe_inter = 896,
+        shared_inter = 1792,
+        theta = 10000.0,
+        eps = 1e-6,
+        adapter = "o_proj",
+        vision = struct(
+            patch = 16,
+            grid = 64,
+            block = 4,
+            sam_hidden = 768,
+            sam_inter = 3072,
+            sam_heads = 12,
+            sam_depth = 12,
+            sam_window = 14,
+            sam_global = [2, 5, 8, 11],
+            sam_neck = 256,
+            sam_down = [512, 1024],
+            sam_eps = 1e-6,
+            clip_hidden = 1024,
+            clip_inter = 4096,
+            clip_heads = 16,
+            clip_depth = 24,
+            clip_eps = 1e-5,
+        ),
+    ),
+    # Unlimited-SVG's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
+    "svg_mini": struct(
+        vocab = 32768,
+        hidden = 1280,
+        layers = 4,
+        q_heads = 10,
+        kv_heads = 10,
+        head_dim = 128,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 16,
+        top_k = 6,
+        moe_inter = 896,
+        shared_inter = 1792,
+        theta = 10000.0,
+        eps = 1e-6,
+        adapter = "o_proj",
+        vision = struct(
+            patch = 16,
+            grid = 64,
+            block = 4,
+            sam_hidden = 768,
+            sam_inter = 1536,
+            sam_heads = 12,
+            sam_depth = 2,
+            sam_window = 14,
+            sam_global = [1],
+            sam_neck = 256,
+            sam_down = [512, 1024],
+            sam_eps = 1e-6,
+            clip_hidden = 1024,
+            clip_inter = 2048,
+            clip_heads = 16,
+            clip_depth = 2,
+            clip_eps = 1e-5,
+        ),
+    ),
+}
+
+def model(size = "3b", layers = None, experts = None, kv_dtype = None):
+    """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
+    given (a miniature reading its checkpoint's first ones), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Unlimited-OCR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
+    return unlimited_ocr(c, layers = layers, experts = experts)

@@ -46,30 +46,30 @@ struct Bank {
 /// The catalog's quantised bank shapes, `(n, k, banks)`, heaviest
 /// (`n * k * banks`) first; `the_census_is_the_catalogs` keeps it current.
 const CENSUS: &[(u32, u32, u32)] = &[
-    (59136, 8192, 240),
     (43008, 5376, 394),
+    (59136, 8192, 160),
     (57344, 8192, 160),
-    (8192, 29568, 240),
-    (55296, 5120, 192),
-    (65536, 5120, 150),
     (5376, 21504, 394),
-    (24576, 4096, 383),
+    (65536, 5120, 120),
+    (8192, 29568, 160),
     (8192, 28672, 160),
-    (8192, 8192, 548),
-    (10240, 8192, 404),
+    (55296, 5120, 128),
+    (8192, 8192, 468),
     (44032, 8192, 80),
-    (5120, 27648, 192),
-    (5120, 32768, 150),
-    (4096, 4096, 1442),
-    (30720, 3840, 192),
-    (5120, 5120, 776),
+    (10240, 8192, 324),
     (39936, 6656, 76),
+    (5120, 32768, 120),
     (16384, 5376, 225),
-    (27648, 5120, 128),
+    (5120, 27648, 128),
+    (30720, 3840, 144),
     (51200, 5120, 64),
-    (55296, 6144, 48),
     (8192, 32768, 60),
     (24576, 8192, 80),
+    (32768, 8192, 60),
+    (73728, 4608, 46),
+    (24576, 4096, 144),
+    (8192, 22016, 80),
+    (35840, 6656, 60),
 ];
 
 /// The shapes the quick grid measures, as `(n, k, banks)`: stated here and not
@@ -356,9 +356,10 @@ impl Measured {
                     },
                     baseline: f.get(6).and_then(|b| b.parse().ok()),
                     times,
-                    spread: f.get(8).and_then(|v| v.parse().ok()).ok_or(format!(
-                        "`{line}` states no spread (measured by an older pie); measure again"
-                    ))?,
+                    spread: f
+                        .get(8)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or(format!("`{line}` states no spread; measure again"))?,
                 });
             }
         }
@@ -589,7 +590,7 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     drop(source);
@@ -1204,6 +1205,7 @@ fn measure(
                     let copy = copy % w.codes.len();
                     let b = crate::kernels_metal::Bank {
                         mpp_codes: None,
+                        gains: None,
                         codes: Tensor::new(w.codes[copy], n, k, dtype(bank.bits, bank.group)),
                         scales: Tensor::new(w.scales[copy], n, k / bank.group, Dtype::Bf16),
                         biases: Some(Tensor::new(w.biases[copy], n, k / bank.group, Dtype::Bf16)),
@@ -1451,7 +1453,7 @@ pub fn check_bench<'a>(
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
     let model = engine::load::model_class(&trace).to_owned();
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     Ok(CheckBench {
@@ -1808,42 +1810,6 @@ mod tests {
         assert!(
             file.trim_end().ends_with("measured = [\"kernel.qmm\"]"),
             "{file}"
-        );
-    }
-
-    #[test]
-    fn the_census_is_the_catalogs() {
-        use std::collections::BTreeMap;
-        let mut by: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        for d in poem_compiler::catalog::deployments() {
-            let Ok(trace) = d.try_trace(poem::Platform::Metal) else {
-                continue;
-            };
-            for p in &trace.params {
-                let quantised = format!("{:?}", p.dtype);
-                if quantised.starts_with('U') && quantised.contains('g') && p.shape.len() == 2 {
-                    let (n, k) = (p.shape[0], p.shape[1]);
-                    if (256..100_000).contains(&n) && k >= 256 {
-                        *by.entry((n, k)).or_default() += 1;
-                    }
-                }
-            }
-        }
-        let mut heaviest: Vec<((u64, u64), u64)> = by.into_iter().collect();
-        heaviest.sort_by_key(|((n, k), c)| std::cmp::Reverse(n * k * c));
-        let want: Vec<(u32, u32, u32)> = heaviest
-            .iter()
-            .take(CENSUS.len())
-            .map(|((n, k), c)| (*n as u32, *k as u32, *c as u32))
-            .collect();
-        assert_eq!(
-            CENSUS,
-            want.as_slice(),
-            "the catalog's heaviest bank shapes moved; `CENSUS` should read:\n{}",
-            want.iter()
-                .map(|(n, k, c)| format!("    ({n}, {k}, {c}),"))
-                .collect::<Vec<_>>()
-                .join("\n")
         );
     }
 

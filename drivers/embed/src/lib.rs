@@ -1,43 +1,32 @@
 //! The embed driver: OpenAI's `/v1/embeddings` over a model whose graph
 //! pools each lane to one vector (`"embeddings"`, one row a lane).
 //!
-//! `main` reads the request ([`inferlet_wire::embeddings`]), encodes each
+//! `main` reads the request ([`compat::embeddings`]), encodes each
 //! text (after the request's `prefix`, if any) and wraps it in the tokens
 //! the model gives the roles `bos` and `eos`, each only where the model
 //! states it; ids a request sends are taken as they are. Each input is a
 //! pass of one lane, so one program serves them all, and the passes a fire
 //! can carry go out together. Each pass's row comes back as its vector, cut
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
-//! its `driver_args`).
+//! its `args`).
 
+use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
+use compat::{ApiError, Incoming, emit_error};
 use inferlet::eta::prelude::*;
-use inferlet_wire::embeddings::{self, EmbeddingRequest, Input, Widths};
-use inferlet_wire::{ApiError, Envelope, emit_error, is_emitted};
 use serde_json::Value;
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|args| Cut::of_args(args).map(drop)) {
-        return Ok(answer);
-    }
-    envelope.asks_for("/v1/embeddings").map_err(emit_error)?;
-    let req = embeddings::parse(&envelope.body).map_err(emit_error)?;
-    let cut =
-        Cut::of_args(&envelope.driver_args).map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let (vectors, tokens) = embed(&req, &cut).await.map_err(|e| {
-        if is_emitted(&e) {
-            return e;
-        }
-        emit_error(ApiError::openai_server(e))
-    })?;
-    Ok(embeddings::body(
-        &model::name(),
-        &vectors,
-        req.encoding,
-        tokens,
-    ))
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: Value,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let incoming = Incoming::of(&req)?;
+    incoming.asks_for("/v1/embeddings")?;
+    let req = embeddings::parse(&incoming.body)?;
+    let cut = Cut::of_args(&args).map_err(ApiError::openai_server)?;
+    let (vectors, tokens) = embed(&req, &cut).await.map_err(compat::refusal)?;
+    let body = embeddings::body(&model::name(), &vectors, req.encoding, tokens);
+    Ok(compat::reply(&body))
 }
 
 /// How a release's vectors are cut, as its model card says.
@@ -75,7 +64,7 @@ const FORMATS: &[Format] = &[
     },
 ];
 
-/// The cut the deployment's `driver_args` name, as `{"format": "qwen3"}`.
+/// The cut the route's `args` name, as `{"format": "qwen3"}`.
 /// With none named a vector is only served whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Cut {
@@ -90,10 +79,10 @@ impl Cut {
         }
         let args = args
             .as_object()
-            .ok_or_else(|| format!("the embed driver's `driver_args` is a table, not {args}"))?;
+            .ok_or_else(|| format!("the embed driver's `args` is a table, not {args}"))?;
         if let Some(other) = args.keys().find(|key| *key != "format") {
             return Err(format!(
-                "the embed driver reads `format` from `driver_args`, not `{other}`"
+                "the embed driver reads `format` from `args`, not `{other}`"
             ));
         }
         let Some(stated) = args.get("format") else {
@@ -102,7 +91,7 @@ impl Cut {
         let format = FORMATS.iter().find(|f| stated == f.name).ok_or_else(|| {
             let names: Vec<&str> = FORMATS.iter().map(|f| f.name).collect();
             format!(
-                "the embed driver's `driver_args.format` is one of {}, not {stated}",
+                "the embed driver's `args.format` is one of {}, not {stated}",
                 names.join(", ")
             )
         })?;

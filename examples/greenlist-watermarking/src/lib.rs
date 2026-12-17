@@ -10,7 +10,7 @@
 //! greenlist. Hashing the vocabulary on the host cost five milliseconds a
 //! token — most of the token — and pinned the loop to one fire in flight.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 

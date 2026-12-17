@@ -1,99 +1,38 @@
-# ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): Zyphra's 11-layer GDN 3:1 + head-gated GQA
-# + 64-expert latent SwiGLU MoE + Full AttnRes TTS backbone with logit softcap,
-# 10 audio codebook embeddings, speaker projector, and 3 conditioning embeddings.
+# ZONOS3 as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A hybrid GDN / gated GQA trunk with full attention residuals
+# (AttnRes) and latent MoE layers, and its audio front end (codebook, speaker
+# and conditioning embeddings), the part `audio`, which a deployment may serve
+# without. The mixers' projections are the group `proj`, the routed banks
+# `experts`, the rest `dense`: under 4-bit targets the dense group stays at
+# the compute dtype.
 
-load("//lib/attn.poem", "attend", "logit_softcap")
-load("//lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
-load("//lib/norm.poem", "rmsnorm_gated")
-load("//lib/ssm.poem", "gdn_gates")
+load("./lib/attn.poem", "attend", "logit_softcap")
+load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
+load("./lib/peft.poem", "residual_lora")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
+load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/ssm.poem", "gdn_gates")
 
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "zonos3-mini",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "zonos3",
-        layers = 11,
-        vocab = 8197,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        parts = ["audio"],
-        hidden = 1024,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 32,
-        pad_head_dim = 64,
-        gdn_heads = 4,
-        gdn_dim = 128,
-        conv_kernel = 4,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 64,
-        top_k = 2,
-        moe_latent = 256,
-        moe_inter = 1536,
-        out_vocab = 40980,
-        theta = 10000.0,
-        softcap = 15.0,
-        eps = 1e-5,
-        audio = struct(
-            n_codebooks = 10,
-            audio_vocab = 4098,
-            speaker_dim = 192,
-            cond_buckets = [11, 11, 31],
-        ),
-    ),
-    spec(
-        "zonos3-sim",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "zonos3",
-        layers = 4,
-        vocab = 8197,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        parts = ["audio"],
-        hidden = 1024,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 32,
-        pad_head_dim = 64,
-        gdn_heads = 4,
-        gdn_dim = 128,
-        conv_kernel = 4,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 16,
-        top_k = 2,
-        moe_latent = 256,
-        moe_inter = 512,
-        out_vocab = 8197,
-        theta = 10000.0,
-        softcap = 15.0,
-        eps = 1e-5,
-        audio = struct(
-            n_codebooks = 10,
-            audio_vocab = 4098,
-            speaker_dim = 192,
-            cond_buckets = [11, 11, 31],
-        ),
-    ),
-]
+# ZONOS3's tokenizer: a byte-level BPE (`superbpe8192.json`, held as a string
+# under the GGUF's `zonos3.tokenizer.json` key), its ids 4 above the
+# source's (`text_tokenizer_spec.offset`). The four below
+# are named as the release's `ZONOS3-Mini-hf` tokenizer names them, and it
+# wraps each text in its bos and eos.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 8196,
+    split = r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)",
+    offset = 4,
+    roles = {"bos": "<|zonos_bos|>", "eos": "<|zonos_eos|>"},
+    specials = {
+        "<|zonos_pad|>": 0,
+        "<|zonos_unk|>": 1,
+        "<|zonos_bos|>": 2,
+        "<|zonos_eos|>": 3,
+        "<|endoftext|>": 4,
+        "<|pad|>": 5,
+    },
+)
 
 # Submodules: AttnRes blend, audio/speaker/condition embedder, fused-projection
 # GDN mixer, head-gated GQA padded 32->64 with per-head temperature scaling,
@@ -140,17 +79,17 @@ def audio_frontend(c):
 
     return module(s, forward)
 
-def gdn_mixer(c, proj_dt, dense_dt):
+def gdn_mixer(c):
     h_w = c.gdn_heads * c.gdn_dim
     qkv = 3 * h_w
     in_w = qkv + h_w + 2 * c.gdn_heads
     s = struct(
-        gdn_in = linear(c.hidden, in_w, proj_dt),
-        conv = causal_conv(qkv, c.conv_kernel, dense_dt),
+        gdn_in = linear(c.hidden, in_w, group = "proj"),
+        conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.gdn_heads]),
         a_log = weight([c.gdn_heads], dtype.f32),
         norm = weight([c.gdn_dim], dtype.f32),
-        out_proj = linear(h_w, c.hidden, proj_dt),
+        out_proj = linear(h_w, c.hidden, group = "proj"),
         conv_state = state([c.conv_kernel, qkv], dtype.bf16),
         delta_state = state([c.gdn_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
     )
@@ -166,18 +105,18 @@ def gdn_mixer(c, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def gated_gqa(c, proj_dt, dense_dt, kv_dt):
+def gated_gqa(c):
     hd = c.head_dim
     phd = c.pad_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
-        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        q_proj = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
         temp = weight([c.q_heads], dtype.f32),
-        gate = linear(c.hidden, c.q_heads, dense_dt),
-        o_proj = linear(c.q_heads * hd, c.hidden, proj_dt),
-        kv = state([tokens, 2, c.kv_heads, phd], kv_dt),
+        gate = linear(c.hidden, c.q_heads, group = "dense"),
+        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        kv = state([tokens, 2, c.kv_heads, phd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -194,16 +133,16 @@ def gated_gqa(c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-def latent_moe(c, n_experts, top_k, dense_dt, experts_dt):
+def latent_moe(c, n_experts, top_k):
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.eps),
-        router = linear(c.hidden, n_experts, dense_dt),
+        router = linear(c.hidden, n_experts, group = "dense"),
         bias = weight([n_experts], dtype.f32),
-        latent_down = linear(c.hidden, c.moe_latent, dense_dt),
-        latent_up = linear(c.moe_latent, c.hidden, dense_dt),
-        gate = expert_bank(n_experts, c.moe_inter, c.moe_latent, experts_dt),
-        up = expert_bank(n_experts, c.moe_inter, c.moe_latent, experts_dt),
-        down = expert_bank(n_experts, c.moe_latent, c.moe_inter, experts_dt),
+        latent_down = linear(c.hidden, c.moe_latent, group = "dense"),
+        latent_up = linear(c.moe_latent, c.hidden, group = "dense"),
+        gate = expert_bank(n_experts, c.moe_inter, c.moe_latent, group = "experts"),
+        up = expert_bank(n_experts, c.moe_inter, c.moe_latent, group = "experts"),
+        down = expert_bank(n_experts, c.moe_latent, c.moe_inter, group = "experts"),
     )
 
     def forward(s, x):
@@ -223,20 +162,21 @@ def latent_moe(c, n_experts, top_k, dense_dt, experts_dt):
 
     return module(s, forward)
 
-def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, with_adapter):
+def decoder_layer(l, c, n_experts, top_k):
     is_attn = (l + 1) % c.attn_every == 0
     s = struct(
         attn_q = weight([c.hidden], dtype.f32),
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        mixer = gated_gqa(c, proj_dt, dense_dt, kv_dt) if is_attn else gdn_mixer(c, proj_dt, dense_dt),
+        mixer = gated_gqa(c) if is_attn else gdn_mixer(c),
         mlp_q = weight([c.hidden], dtype.f32),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = (
-            swiglu(c.hidden, c.dense_inter, proj_dt)
+            swiglu(c.hidden, c.dense_inter, group = "proj")
             if l < c.dense_layers
-            else latent_moe(c, n_experts, top_k, dense_dt, experts_dt)
+            else latent_moe(c, n_experts, top_k)
         ),
-        lora = residual_lora(c.hidden) if with_adapter else None,
+        # A request's adapter, held only where the audio part is cut.
+        lora = unless_part("audio", residual_lora(c.hidden)),
     )
 
     def forward(s, history, inputs, positions):
@@ -252,24 +192,18 @@ def decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, kv_dt, 
 
     return module(s, forward)
 
-# Root model: ZONOS3-Mini.
-
-def model(c, deploy):
-    r = roles(deploy, "proj", "experts")
-    proj_dt, experts_dt = r.proj, r.experts
-    dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
-    n_layers = deploy.layers or c.layers
-    n_experts = deploy.experts or c.experts
+def zonos3(c):
+    """The ZONOS3 model of dimensions `c`."""
+    n_experts = c.experts
     top_k = min(c.top_k, n_experts)
-    has_audio = ("audio" in deploy.parts) and c.audio != None
-
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        head = linear(c.hidden, c.out_vocab, dense_dt),
-        layers = [decoder_layer(l, c, n_experts, top_k, proj_dt, dense_dt, experts_dt, deploy.kv, not has_audio) for l in range(n_layers)],
+        tokenizer = TOKENIZER,
+        embed = embed(c.vocab, c.hidden, group = "dense"),
+        head = linear(c.hidden, c.out_vocab, group = "dense"),
+        layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
         final_q = weight([c.hidden], dtype.f32),
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        audio_in = audio_frontend(c) if has_audio else None,
+        audio_in = audio_frontend(c),
     )
 
     def forward(s, inputs):
@@ -288,67 +222,97 @@ def model(c, deploy):
         x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
-    return module(s, forward)
+    # Imported to `target`: under 4-bit codes the dense group stays at the
+    # compute dtype.
+    def precisions(target):
+        return {"dense": compute(target) if target == dtype.u4g64 else target}
 
-# How a ZONOS3-Mini GGUF checkpoint is laid out (`general.architecture=zonos3`).
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"audio": "audio_in"},
+        precisions = precisions,
+    )
 
-def checkpoints(m):
-    def read_q(reads, w, row):
-        reads.read_expr(w, src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
-
-    def read_gguf(reads, m):
-        reads.read(m.embed, "text_embd.weight")
-        reads.read(m.final_norm.w, "output_norm.weight")
-        reads.read(m.head, "output.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "blk.{}.{}".format(l, leaf)
-            read_q(reads, w.attn_q, 2 * l)
-            read_q(reads, w.mlp_q, 2 * l + 1)
-            reads.read(w.attn_norm.w, n("attn_norm.weight"))
-            reads.read(w.mlp_norm.w, n("ffn_norm.weight"))
-            mx = w.mixer
-            if hasattr(mx, "q_proj"):
-                reads.read(mx.q_proj, n("attn_q.weight"))
-                reads.read(mx.k_proj, n("attn_k.weight"))
-                reads.read(mx.v_proj, n("attn_v.weight"))
-                reads.read(mx.temp, n("attn_temp"))
-                reads.read(mx.gate, n("attn_gate.weight"))
-                reads.read(mx.o_proj, n("attn_output.weight"))
-            else:
-                reads.read(mx.gdn_in, n("gdn_in.weight"))
-                reads.read(mx.conv.w, n("gdn_conv.weight"))
-                reads.read(mx.dt_bias, n("gdn_dt_bias"))
-                reads.read(mx.a_log, n("gdn_A_log"))
-                reads.read(mx.norm, n("gdn_norm.weight"))
-                reads.read(mx.out_proj, n("attn_output.weight"))
-            f = w.mlp
-            if not hasattr(f, "router"):
-                reads.read(f.gate, n("ffn_gate.weight"))
-                reads.read(f.up, n("ffn_up.weight"))
-                reads.read(f.down, n("ffn_down.weight"))
-            else:
-                reads.read(f.router_norm.w, n("router_norm.weight"))
-                reads.read(f.router, n("router.weight"))
-                reads.read(f.bias, n("router_bias"))
-                reads.read(f.latent_down, n("ffn_latent_down.weight"))
-                reads.read(f.latent_up, n("ffn_latent_up.weight"))
-                reads.read(f.gate, n("ffn_gate_exps.weight"))
-                reads.read(f.up, n("ffn_up_exps.weight"))
-                reads.read(f.down, n("ffn_down_exps.weight"))
-        read_q(reads, m.final_q, 2 * len(m.layers))
-        if m.audio_in != None:
-            ai = m.audio_in
-            for i, ae in enumerate(ai.audio_embd):
-                reads.read(ae, "audio_embd.{}.weight".format(i))
-            reads.read(ai.speaker_proj.w, "speaker_proj.weight")
-            reads.read(ai.speaker_proj.bias, "speaker_proj.bias")
-            for i, ce in enumerate(ai.cond_embd):
-                reads.read(ce, "cond_embd.{}.weight".format(i))
-
-    return [
-        checkpoint(
-            "gguf",
-            recognizes = lambda chk: has("text_embd.weight") and has("attnres_q.weight"),
-            extra = read_gguf,
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): a hybrid GDN / gated GQA trunk with
+    # attention residuals and latent MoE, and its audio front end, the part
+    # `audio`.
+    "mini": struct(
+        layers = 11,
+        vocab = 8197,
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 64,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 1536,
+        out_vocab = 40980,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
         ),
-    ]
+    ),
+    # A miniature: few layers and experts at narrow widths, for tests.
+    "sim": struct(
+        layers = 4,
+        vocab = 8197,
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 16,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 512,
+        out_vocab = 8197,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
+    ),
+}
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+def model(size = "mini", kv_dtype = None):
+    """ZONOS3 of the size `size` names (`SIZES`), its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("ZONOS3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return zonos3(c)

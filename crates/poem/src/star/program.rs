@@ -1,6 +1,6 @@
 //! A program: one entry file that binds `MODEL = model(state, forward, ...)`,
 //! evaluated alone with the files it loads, each once. It names no
-//! deployment and states no `SPECS`; its sizes are its entry's arguments.
+//! deployment; its sizes are its entry's arguments.
 //!
 //! A program's files are evaluated where a layout is declared, so the entry
 //! may build its weights (`embed`, `linear`, `struct`, …) at its top, and they
@@ -34,6 +34,7 @@ use crate::star::package::{Evaluated, top_level_bindings};
 use crate::star::source::Source;
 use crate::star::tokenizers::SpecValue;
 use crate::star::values::DtypeValue;
+use crate::{Arg, Args};
 use crate::{Dtype, Platform, Trace as Recorded};
 use checkpoint::contract::ModelContract;
 use starlark::environment::Module;
@@ -64,12 +65,12 @@ pub(crate) struct ModelGen<V> {
     /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
     /// quantization of the activations a product over it reads.
     pub(crate) acts: V,
-    /// The facts it states by name for its guests (`{"latent.channels":
-    /// 32}`), a dict, empty where it states none.
-    pub(crate) facts: V,
-    /// Each denoiser input a prompt makes (`{"pooled": condition(...)}`), or
-    /// `None`.
-    pub(crate) conditions: V,
+    /// What it publishes of itself to its guests (`{"latent": {"channels":
+    /// 32}}`): a dict of plain values the host passes on as JSON, unread.
+    pub(crate) meta: V,
+    /// The dimensions the family made it of (`c`), which its importer
+    /// reads a release by, or `None`.
+    pub(crate) dims: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -91,8 +92,8 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
-            facts: self.facts.freeze(freezer)?,
-            conditions: self.conditions.freeze(freezer)?,
+            meta: self.meta.freeze(freezer)?,
+            dims: self.dims.freeze(freezer)?,
         })
     }
 }
@@ -115,8 +116,8 @@ where
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
-            "facts" => Some(self.facts.to_value()),
-            "conditions" => Some(self.conditions.to_value()),
+            "meta" => Some(self.meta.to_value()),
+            "dims" => Some(self.dims.to_value()),
             _ => None,
         }
     }
@@ -125,17 +126,29 @@ where
         vec![
             "acts".into(),
             "checkpoints".into(),
-            "conditions".into(),
+            "dims".into(),
             "exclusive".into(),
-            "facts".into(),
             "forward".into(),
             "kv".into(),
             "media".into(),
+            "meta".into(),
             "parts".into(),
             "precisions".into(),
             "state".into(),
         ]
     }
+}
+
+/// `program`: `model` by another name, for an entry whose own `def model(...)`
+/// hides the builtin from its file.
+pub(crate) fn aliases(builder: &mut GlobalsBuilder) {
+    let own = GlobalsBuilder::new().with(globals).build();
+    let model = own
+        .iter()
+        .find_map(|(name, value)| (name == "model").then_some(value))
+        .expect("`model` is a builtin");
+    builder.frozen_heap().add_reference(own.heap());
+    builder.set("program", model);
 }
 
 #[starlark_module]
@@ -151,13 +164,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// media.image(...)}`); `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
-    /// blocks), which a checkpoint served as stored takes; `facts`, what it
-    /// states of itself by name for its guests to read (`{"latent.channels":
-    /// 32}`), each a bool, an int, a float, a string, or a list of ints or of
-    /// numbers, which the host passes through unread; and `conditions`, each
-    /// denoiser input a prompt makes, by its name (`{"pooled":
-    /// condition([[encoded("clip", ...)]])}`). A program's entry binds one as
-    /// `MODEL`.
+    /// blocks), which a checkpoint served as stored takes; `meta`, what it
+    /// publishes of itself to its guests (`{"latent": {"channels": 32}}`), a
+    /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
+    /// them, which the host passes on as JSON, unread; and `dims`, the
+    /// dimensions the family made it of, which its importer reads as
+    /// `m.dims`. A program's entry returns one from its `def model(...)`, or
+    /// binds one as `MODEL`; `program` is this builtin by another name, for a
+    /// file whose own `model` hides it.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -168,8 +182,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] conditions: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] dims: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -243,20 +257,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         acts_of(acts)?;
-        let facts = facts
+        let meta = meta
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
-        let stated = facts_of(facts)?;
-        let conditions = conditions.into_option().unwrap_or_else(Value::new_none);
-        if !conditions.is_none() {
-            if !stated.iter().any(|(name, _)| name.starts_with("latent.")) {
-                anyhow::bail!(
-                    "`model(..., conditions = ...)`: what a prompt makes is a denoiser's; state \
-                     its latent space (`facts = {{\"latent.channels\": ...}}`)"
-                );
-            }
-            conditions_of(conditions)?;
-        }
+        meta_of(meta)?;
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -267,8 +271,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             exclusive,
             precisions,
             acts,
-            facts,
-            conditions,
+            meta,
+            dims: dims.into_option().unwrap_or_else(Value::new_none),
         }))
     }
 
@@ -649,9 +653,11 @@ impl Declared {
                         .collect()
                 })
                 .ok_or_else(not_groups)?;
-            if members.len() < 2 {
+            // A group of one is a program's one drafter, as its arguments
+            // name it.
+            if members.is_empty() {
                 anyhow::bail!(
-                    "`model(..., exclusive = ...)`: a group holds two parts or more, not {group}"
+                    "`model(..., exclusive = ...)`: a group holds a part or more, not {group}"
                 );
             }
             for (at, member) in members.iter().enumerate() {
@@ -770,6 +776,15 @@ impl Declared {
 pub struct Program {
     source: Source,
     entry: String,
+    /// The arguments its entry's `model(...)` is called with.
+    args: Args,
+    /// The `checkpoints(b, s, m)` of the importer that reads a release onto
+    /// it ([`importer_at`]), where there is one.
+    importer: Option<OwnedFrozenValue>,
+    /// The file that importer was read from.
+    importer_file: Option<std::path::PathBuf>,
+    /// Whether its entry's `model(...)` takes a `kv_dtype`.
+    takes_kv: bool,
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
     model: OwnedFrozenValue,
@@ -842,61 +857,98 @@ impl Shelf {
 
     /// [`Program::open`].
     pub fn open(&mut self, entry: &str) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, &mut self.library)
+        self.open_with_args(entry, &Args::new())
+    }
+
+    /// [`Program::open_with_args`].
+    pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
+        Program::opened(&self.source, entry, args, None, &mut self.library)
     }
 }
 
 impl Program {
-    /// The program whose entry is the file at `entry` under `source`.
+    /// The program whose entry is the file at `entry` under `source`, opened
+    /// with no arguments.
     pub fn open(source: &Source, entry: &str) -> anyhow::Result<Program> {
+        Program::open_with_args(source, entry, &Args::new())
+    }
+
+    /// The program whose entry is the file at `entry` under `source`, its
+    /// `def model(...)` called with `args` as keyword arguments: a config's
+    /// `[model] args`, a command line's `-a key=value`. An entry binding
+    /// `MODEL` takes none.
+    pub fn open_with_args(source: &Source, entry: &str, args: &Args) -> anyhow::Result<Program> {
         Program::opened(
             source,
             entry,
+            args,
+            None,
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
-    /// [`Program::open`], the library files `library` holds evaluated already
-    /// not evaluated again, and those it lacks left in it.
+    /// [`Program::open_with_args`], a release read onto it by
+    /// `importers/<entry's stem>.star` under `importers`, where there is one,
+    /// whatever `source` holds: for an entry held in memory, which has no
+    /// importer beside it.
+    pub fn open_with_importers(
+        source: &Source,
+        entry: &str,
+        args: &Args,
+        importers: &std::path::Path,
+    ) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            args,
+            Some(importers),
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open_with_args`], the library files `library` holds
+    /// evaluated already not evaluated again, and those it lacks left in it;
+    /// its importer looked for under `importers` where that is given.
     fn opened(
         source: &Source,
         entry: &str,
+        args: &Args,
+        importers: Option<&std::path::Path>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
-        // An in-memory source without the importer's codecs is read with the
-        // ones embedded, as a package is.
-        let with_codec;
-        let source = match source {
-            Source::Files(files) if !files.contains_key(crate::star::package::CODEC_PATH) => {
-                let mut files = files.clone();
-                files.insert(
-                    crate::star::package::CODEC_PATH.to_string(),
-                    crate::star::package::CODEC.to_string(),
-                );
-                with_codec = Source::Files(files);
-                &with_codec
-            }
-            source => source,
-        };
         let key = source.resolve(None, entry)?;
         let text = source.read(&key)?;
         let ast =
             starlark::syntax::AstModule::parse(&key, text, &starlark::syntax::Dialect::Extended)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         let bound = top_level_bindings(&ast);
-        if bound.contains("SPECS") {
-            anyhow::bail!(
-                "`{key}` binds `SPECS`: it is a package in the older style, which `Package` reads, \
-                 not a program's entry"
-            );
-        }
-        if !bound.contains("MODEL") {
-            anyhow::bail!("`{key}` binds no `MODEL`: a program's entry binds `MODEL = model(...)`");
+        let parameters = crate::star::package::entry_parameters(&ast);
+        let called = parameters.is_some();
+        let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
+        match (bound.contains("MODEL"), called) {
+            (false, false) => anyhow::bail!(
+                "`{key}` binds no `MODEL` and defines no `model` its arguments call: a \
+                 program's entry defines `def model(...)`, each parameter with a default, or \
+                 binds `MODEL = model(...)`"
+            ),
+            (true, true) => anyhow::bail!(
+                "`{key}` binds `MODEL` and defines `model`: a program's entry does one"
+            ),
+            (true, false) if !args.is_empty() => anyhow::bail!(
+                "`{key}` binds `MODEL`, which takes no arguments, and is given `{args}`; an \
+                 entry taking arguments defines `def model(...)`"
+            ),
+            _ => {}
         }
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
-        let (modules, order, model) = evaluate(source, &key, &Knobs::default(), library)?;
-        let (tokenizers, read) = stated_of(&key, &model, None)?;
+        let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
+        let importer_file = match importers {
+            Some(dir) => importer_in(dir, &key),
+            None => importer_at(source, &key),
+        };
+        let importer = importer_file.as_deref().map(imported_by).transpose()?;
+        let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model
@@ -1000,32 +1052,12 @@ impl Program {
             }
         }
         let media = declared_media(&model);
-        // A still's markers, which the host splices, are
-        // each one token of the model's tokenizer, pinned at its id.
-        for (part, Media::Image(image)) in &media {
-            let Some(m) = &image.markers else { continue };
-            // A release that marks no start or end states an empty one.
-            let around = [&m.prefix, &m.suffix].into_iter().filter(|s| !s.is_empty());
-            for marker in around.chain([&m.placeholder]) {
-                if !tokenizers
-                    .values()
-                    .any(|(spec, _)| spec.specials.contains_key(marker))
-                {
-                    anyhow::bail!(
-                        "`{key}`: the part `{part}`'s media marks a still with {marker:?}, which \
-                         no tokenizer of the model pins as one token"
-                    );
-                }
-            }
-        }
         // Of an in-memory source, the files it is made of alone.
         let source = match source {
             Source::Files(files) => Source::Files(
                 files
                     .iter()
-                    .filter(|(file, _)| {
-                        order.contains(file) || *file == crate::star::package::CODEC_PATH
-                    })
+                    .filter(|(file, _)| order.contains(file))
                     .map(|(file, text)| (file.clone(), text.clone()))
                     .collect(),
             ),
@@ -1034,6 +1066,10 @@ impl Program {
         Ok(Program {
             source,
             entry: key,
+            args: args.clone(),
+            importer,
+            importer_file,
+            takes_kv,
             modules,
             order,
             model,
@@ -1054,6 +1090,37 @@ impl Program {
         &self.entry
     }
 
+    /// The arguments the entry's `model(...)` was called with.
+    #[must_use]
+    pub fn args(&self) -> &Args {
+        &self.args
+    }
+
+    /// The arguments the entry is called with under `knobs`: its own, and,
+    /// where it takes a `kv_dtype` its arguments do not state, the dtype
+    /// `knobs` keep the kv at, by its word (`"e4m3"`), as a command line's
+    /// `-a kv_dtype=e4m3` states it.
+    fn args_under(&self, knobs: &Knobs) -> Args {
+        match knobs.kv {
+            Some(kv) if self.takes_kv && self.args.get(KV_DTYPE).is_none() => self
+                .args
+                .clone()
+                .with(KV_DTYPE, Arg::Str(crate::star::values::word(kv))),
+            _ => self.args.clone(),
+        }
+    }
+
+    /// What names the program: its entry, and its arguments where it has
+    /// any (`qwen35.poem size=4b layers=2`).
+    #[must_use]
+    pub fn identity(&self) -> String {
+        if self.args.is_empty() {
+            self.entry.clone()
+        } else {
+            format!("{} {}", self.entry, self.args)
+        }
+    }
+
     /// Every file of the program, by its path under the root, as each was
     /// evaluated: once each, the entry last.
     pub fn files(&self) -> impl Iterator<Item = &str> {
@@ -1061,7 +1128,8 @@ impl Program {
     }
 
     /// A digest of every file of the program (the files it loads among
-    /// them), each by its path: what an artifact records of what serves it.
+    /// them), each by its path, and of its arguments where it has any: what
+    /// an artifact records of what serves it.
     pub fn digest(&self) -> anyhow::Result<String> {
         let mut hasher = blake3::Hasher::new();
         for file in &self.order {
@@ -1069,6 +1137,10 @@ impl Program {
             hasher.update(file.as_bytes());
             hasher.update(&[0]);
             hasher.update(self.source.read(file)?.as_bytes());
+        }
+        if !self.args.is_empty() {
+            hasher.update(&[1]);
+            hasher.update(self.args.to_string().as_bytes());
         }
         Ok(hasher.finalize().to_hex().to_string())
     }
@@ -1113,6 +1185,33 @@ impl Program {
         self.modules
             .get(file)
             .is_some_and(|m| m.names().any(|n| n.as_str() == name))
+    }
+
+    /// The sizes the entry's family states: its top-level `SIZES` dict's
+    /// keys, in its order, each what `-a size=...` names; none where it binds
+    /// no such dict (an entry of one size, or none).
+    #[must_use]
+    pub fn sizes(&self) -> Vec<String> {
+        let Some(sizes) = self
+            .modules
+            .get(&self.entry)
+            .filter(|m| m.names().any(|n| n.as_str() == "SIZES"))
+            .and_then(|m| m.get("SIZES").ok())
+        else {
+            return Vec::new();
+        };
+        starlark::values::dict::DictRef::from_value(sizes.value())
+            .map(|d| {
+                d.keys()
+                    .filter_map(|k| k.unpack_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The program its entry makes of `args` in place of its own.
+    pub fn with_args(&self, args: &Args) -> anyhow::Result<Program> {
+        Program::open_with_args(&self.source, &self.entry, args)
     }
 
     /// The model's tokenizers: each field of its state that holds one, by the
@@ -1181,22 +1280,11 @@ impl Program {
         Ok(stated)
     }
 
-    /// The facts the model states by name for its guests (`model(...,
-    /// facts = ...)`), in name order: empty where it states none.
+    /// What the model publishes of itself to its guests (`model(..., meta =
+    /// ...)`), as JSON: `{}` where it states nothing.
     #[must_use]
-    pub fn stated_facts(&self) -> crate::facts::Facts {
-        facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
-    }
-
-    /// Each denoiser input a prompt makes (`model(..., conditions = ...)`),
-    /// by the input's name.
-    #[must_use]
-    pub fn conditions(&self) -> Vec<(String, crate::generative::Condition)> {
-        let conditions = self.frozen_model().conditions.to_value();
-        if conditions.is_none() {
-            return Vec::new();
-        }
-        conditions_of(conditions).unwrap_or_default()
+    pub fn meta(&self) -> String {
+        meta_of(self.frozen_model().meta.to_value()).expect("checked when the model was made")
     }
 
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
@@ -1218,7 +1306,13 @@ impl Program {
         self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args_under(&knobs),
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         let _facts = Facts::set(self.facts(&knobs, &policy)?);
         let _held = Held::with(&knobs, policy);
@@ -1259,14 +1353,139 @@ impl Program {
     }
 
     /// [`Program::import`], its weights stored as the compiler lowers them
-    /// (`lowering`), as [`crate::star::Package::import_lowered`] stores a
-    /// package's.
+    /// (`lowering`).
     pub fn import_lowered(
         &self,
         src: &ztensor::Source,
         platform: Platform,
         knobs: &Knobs,
         lowering: &crate::Lowering,
+    ) -> Result<ModelContract, crate::import::Error> {
+        self.import_reading(
+            src,
+            Some(platform),
+            knobs,
+            lowering,
+            self.importer.clone(),
+            None,
+        )
+    }
+
+    /// The canonical artifact `src` (as [`Program::import_canonical`] reads
+    /// a release to) loaded on `platform` by `tp` ranks: each weight read by
+    /// its own name, then laid out as `lowering` lays the deployment's
+    /// weights (joined, tiled, and cut to each rank's share).
+    pub fn import_own(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+        tp: u32,
+    ) -> Result<ModelContract, crate::import::Error> {
+        self.import_reading(src, Some(platform), knobs, lowering, None, Some(tp))
+    }
+
+    /// Each weight the program declares under `knobs`, served as they state,
+    /// by its canonical name at its declared dtype: what a canonical artifact
+    /// stores of it.
+    pub fn declared_weights(
+        &self,
+        knobs: &Knobs,
+    ) -> Result<Vec<crate::Weight>, crate::import::Error> {
+        struct Declaring;
+        impl Drop for Declaring {
+            fn drop(&mut self) {
+                crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = None);
+            }
+        }
+        crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = Some(Vec::new()));
+        let _declaring = Declaring;
+        let nothing =
+            ztensor::Source::merge(Vec::new()).map_err(|e| crate::import::Error::Illegible {
+                name: self.entry.clone(),
+                detail: format!("{e:#}"),
+            })?;
+        self.import_reading(
+            &nothing,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            None,
+            Some(1),
+        )?;
+        Ok(crate::star::formats::DECLARING
+            .with(|d| d.borrow_mut().take())
+            .unwrap_or_default())
+    }
+
+    /// The release `src` read onto the program under `knobs`, each weight by
+    /// its canonical name (the path of its field in the state) at the dtype
+    /// the program declares it: placed for no platform, joined, cut and tiled
+    /// nowhere, what a platform's lowering then lays out. Read by the
+    /// importer at `importer`, else by the entry's own ([`Program::importer`]),
+    /// else by the model's own `checkpoints(b, s)`.
+    pub fn import_canonical(
+        &self,
+        src: &ztensor::Source,
+        knobs: &Knobs,
+        importer: Option<&std::path::Path>,
+    ) -> Result<ModelContract, crate::import::Error> {
+        let importer = match importer {
+            Some(file) => Some(
+                imported_by(file).map_err(|e| crate::import::Error::Illegible {
+                    name: self.entry.clone(),
+                    detail: format!("{e:#}"),
+                })?,
+            ),
+            None => self.importer.clone(),
+        };
+        self.import_reading(
+            src,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            importer,
+            None,
+        )
+    }
+
+    /// The importer that reads a release onto this program, where there is
+    /// one ([`importer_at`]).
+    pub fn importer(&self) -> Option<std::path::PathBuf> {
+        self.importer_file.clone()
+    }
+
+    /// [`Program::import_lowered`], the release read by the importer at
+    /// `importer` (its `checkpoints(b, s, m)`, `m` this program's model),
+    /// or, with none, by the model's own `checkpoints(b, s)`.
+    pub fn import_lowered_by(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+        importer: Option<&std::path::Path>,
+    ) -> Result<ModelContract, crate::import::Error> {
+        let importer =
+            importer
+                .map(imported_by)
+                .transpose()
+                .map_err(|e| crate::import::Error::Illegible {
+                    name: self.entry.clone(),
+                    detail: format!("{e:#}"),
+                })?;
+        self.import_reading(src, Some(platform), knobs, lowering, importer, None)
+    }
+
+    fn import_reading(
+        &self,
+        src: &ztensor::Source,
+        platform: Option<Platform>,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+        importer: Option<OwnedFrozenValue>,
+        own: Option<u32>,
     ) -> Result<ModelContract, crate::import::Error> {
         use crate::star::formats;
         let illegible = |detail: String| crate::import::Error::Illegible {
@@ -1292,8 +1511,14 @@ impl Program {
         let served = self
             .served(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())
-            .map_err(|e| illegible(format!("{e:#}")))?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args_under(&knobs),
+            &knobs,
+            &mut Evaluated::default(),
+        )
+        .map_err(|e| illegible(format!("{e:#}")))?;
         let policy = self
             .policy(&model, &knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
@@ -1328,10 +1553,15 @@ impl Program {
                 .and_then(|state| without(state, &dead, heap))
                 .and_then(|state| cut(state, knobs.layers, heap))
                 .map_err(|e| illegible(format!("{e:#}")))?;
-            let checkpoints = checkpoints_of(model);
-            if checkpoints.is_none() {
+            let checkpoints = match &importer {
+                Some(own) => heap.access_owned_frozen_value(own),
+                None => checkpoints_of(model),
+            };
+            if own.is_none() && checkpoints.is_none() {
                 return Err(illegible(
-                    "the model states no `checkpoints(b, s)` to read a checkpoint by".to_string(),
+                    "the model states no `checkpoints(b, s)` to read a checkpoint by, and no \
+                     importer reads one onto it"
+                        .to_string(),
                 ));
             }
             let root = heap.alloc(crate::star::module::Module {
@@ -1354,7 +1584,11 @@ impl Program {
                 .state;
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
-                let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
+                let mut built = match platform {
+                    Some(platform) => crate::import::Builder::new(src, own.unwrap_or(1), platform),
+                    None => crate::import::Builder::canonical(src),
+                }
+                .tiling(&tiled);
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
@@ -1368,13 +1602,42 @@ impl Program {
                 Some(name) => crate::import::Error::Missing(name),
                 None => illegible(format!("{e}")),
             };
+            if own.is_some() {
+                let mut reads = Vec::new();
+                formats::own_reads(named, &mut reads);
+                let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
+                if declaring {
+                    let weights = reads
+                        .into_iter()
+                        .filter_map(|read| match read {
+                            formats::Read::Own(w) => Some(w),
+                            _ => None,
+                        })
+                        .collect();
+                    formats::DECLARING.with(|d| *d.borrow_mut() = Some(weights));
+                    return Ok(ModelContract {
+                        alignment: 0,
+                        tensors: Vec::new(),
+                        groups: Vec::new(),
+                    });
+                }
+                // A weight whose values the program states is pushed from
+                // them (above), not read again as stored.
+                reads.retain(|read| match read {
+                    formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
+                    _ => true,
+                });
+                return build(reads);
+            }
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::YIELDED.with(|y| y.borrow_mut().clear());
             formats::missed();
             let b = heap.alloc(formats::ReadsHandle);
-            let listed = eval
-                .eval_function(checkpoints, &[b, named], &[])
-                .map_err(missed)?;
+            let listed = match importer {
+                Some(_) => eval.eval_function(checkpoints, &[b, named, model], &[]),
+                None => eval.eval_function(checkpoints, &[b, named], &[]),
+            }
+            .map_err(missed)?;
             let body = formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
             if listed.is_none() {
                 return build(body);
@@ -1474,7 +1737,7 @@ impl Program {
         }
         LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
         let surveyed = Surveyed;
-        stated_of(&self.entry, &self.model, Some(src))?;
+        stated_of(&self.entry, &self.model, self.importer.as_ref(), Some(src))?;
         let leaves = LEAVES.with(|l| l.borrow_mut().take()).unwrap_or_default();
         drop(surveyed);
         Ok(leaves)
@@ -1591,9 +1854,7 @@ impl Program {
         if leaves.is_empty() {
             anyhow::bail!(
                 "`{}`: no format the model lists reads this checkpoint, so it tells no weight's \
-                 dtype; a compiled artifact is served by its older deployment, and a pure `.zt` \
-                 (its tensors as the release names them) is read as safetensors are from Phase \
-                 2b",
+                 dtype",
                 self.entry
             );
         }
@@ -1665,7 +1926,7 @@ impl Program {
     /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
-        let (_, parts) = stated_of(&self.entry, &self.model, Some(src))?;
+        let (_, parts) = stated_of(&self.entry, &self.model, self.importer.as_ref(), Some(src))?;
         let names: BTreeSet<&str> = src.names().collect();
         let held = |(name, prefix): &(String, bool)| {
             if *prefix {
@@ -2013,18 +2274,68 @@ impl Program {
             return Ok(None);
         };
         // (a target of no groups, which the model's policy lays out as is)
-        let stated = self
-            .model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model")
-            .precisions
-            .to_value();
-        if affine_group(target).is_none() && stated.is_none() {
+        if affine_group(target).is_none() && self.frozen_model().precisions.to_value().is_none() {
             return Ok(None);
         }
+        self.first_laid(knobs, |path, leaf, dtype| {
+            if leaf.dtype.is_some() {
+                return None;
+            }
+            let group = affine_group(dtype)?;
+            let k = *leaf.kind.shape().last()?;
+            (!k.is_multiple_of(group)).then(|| {
+                format!(
+                    "`{path}` contracts over {k}, which is not a whole number of the \
+                     {group}-code groups {dtype:?} holds it in"
+                )
+            })
+        })
+    }
+
+    /// The first weight the program declares at a quantized dtype that
+    /// `knobs`' target would lay out at another quantized one (its group's
+    /// dtype as the model's `precisions(target)` states it, else the
+    /// target), named with both: the declaration holds the weight, so a
+    /// target quantizing it otherwise is refused, never silently passed
+    /// over. A weight declared at a compute dtype (`dtype.bf16`), or a
+    /// target laying it out at one, is no conflict. `None` where there is
+    /// none, or no target.
+    pub fn contradicted(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
+        if knobs.weights.is_none() {
+            return Ok(None);
+        }
+        let quantized = |dtype: Dtype| crate::compute_dtype(dtype) != Some(dtype);
+        self.first_laid(knobs, |path, leaf, laid| {
+            let declared = leaf.dtype?.dtype;
+            (quantized(declared) && quantized(laid) && declared != laid).then(|| {
+                format!(
+                    "`{path}` is declared at {declared:?}, and the target would hold it \
+                     at {laid:?}"
+                )
+            })
+        })
+    }
+
+    /// The first finding `visit` makes of a leaf weight of a part `knobs`
+    /// serves and `knobs.precisions` holds none of, given the dtype its
+    /// target lays it out at: its group's as the model's `precisions(target)`
+    /// states it, else the target. `None` with no target.
+    fn first_laid(
+        &self,
+        knobs: &Knobs,
+        mut visit: impl FnMut(&str, &crate::star::module::DeferredLeaf, Dtype) -> Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(target) = knobs.weights else {
+            return Ok(None);
+        };
         let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args_under(&knobs),
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         let unserved: Vec<&String> = self
             .declared
@@ -2043,28 +2354,16 @@ impl Program {
         leaves(state, "", &mut found);
         for (path, leaf) in found {
             let under = |field: &&String| path == **field || path.starts_with(&format!("{field}."));
-            if leaf.dtype.is_some()
-                || knobs.precisions.contains_key(&path)
-                || unserved.iter().any(under)
-            {
+            if knobs.precisions.contains_key(&path) || unserved.iter().any(under) {
                 continue;
             }
-            let dtype = leaf
+            let laid = leaf
                 .group
                 .as_ref()
                 .and_then(|g| policy.get(g))
                 .map_or(target, |p| p.dtype);
-            let Some(group) = affine_group(dtype) else {
-                continue;
-            };
-            let shape = leaf.kind.shape();
-            if let Some(&k) = shape.last()
-                && !k.is_multiple_of(group)
-            {
-                return Ok(Some(format!(
-                    "`{path}` contracts over {k}, which is not a whole number of the \
-                     {group}-code groups {dtype:?} holds it in"
-                )));
+            if let Some(why) = visit(&path, leaf, laid) {
+                return Ok(Some(why));
             }
         }
         Ok(None)
@@ -2082,7 +2381,13 @@ impl Program {
         knobs: &Knobs,
     ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
         let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args_under(&knobs),
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         self.facts(&knobs, &policy)
     }
@@ -2128,12 +2433,9 @@ impl Program {
     }
 }
 
-/// The tokenizers of the model `model` binds (the entry at `entry`): the
-/// fields of its state that hold one, and where its `checkpoints(b, s)` reads
 /// Whether each weight `contract` reads whole from one tensor of `src`, as
 /// it is stored, is declared at that tensor's extents: what a program checks
-/// a checkpoint's dimensions by, where an older package checked the
-/// configuration it states. A dimension stated otherwise (a hidden size, a vocabulary) fails
+/// a checkpoint's dimensions by. A dimension stated otherwise (a hidden size, a vocabulary) fails
 /// here, naming the tensor, the shape declared and the shape stored; a read
 /// that slices, joins or unpacks is checked when its contract is planned.
 fn extents_agree(contract: &ModelContract, src: &ztensor::Source) -> Result<(), String> {
@@ -2275,6 +2577,7 @@ type Tokenizers = BTreeMap<String, (TokenizerSpec, Vec<String>)>;
 fn stated_of(
     entry: &str,
     model: &OwnedFrozenValue,
+    importer: Option<&OwnedFrozenValue>,
     src: Option<&ztensor::Source>,
 ) -> anyhow::Result<(Tokenizers, PartReads)> {
     use crate::star::formats;
@@ -2283,7 +2586,7 @@ fn stated_of(
         .downcast_ref::<FrozenModel>()
         .expect("`open` checked `MODEL` is a model");
     let fields = tokenizer_fields(model);
-    if frozen.checkpoints.is_none() {
+    if frozen.checkpoints.is_none() && importer.is_none() {
         return Ok((
             fields
                 .into_iter()
@@ -2331,7 +2634,10 @@ fn stated_of(
         let model = heap.access_owned_frozen_value(model);
         let (state, forward) = parts_of(model);
         let state = unless_decided(state, None, heap);
-        let checkpoints = checkpoints_of(model);
+        let checkpoints = match importer {
+            Some(own) => heap.access_owned_frozen_value(own),
+            None => checkpoints_of(model),
+        };
         let root = heap.alloc(crate::star::module::Module {
             state,
             forward,
@@ -2354,9 +2660,11 @@ fn stated_of(
                  named, no weight read): {e}"
             )
         };
-        let listed = eval
-            .eval_function(checkpoints, &[b, named], &[])
-            .map_err(probed)?;
+        let listed = match importer {
+            Some(_) => eval.eval_function(checkpoints, &[b, named, model], &[]),
+            None => eval.eval_function(checkpoints, &[b, named], &[]),
+        }
+        .map_err(probed)?;
         if listed.is_none() {
             return Ok(());
         }
@@ -2444,28 +2752,6 @@ impl Acts {
             Acts::ByGroup(by) => by.get(group).map_or(&[], Vec::as_slice),
         }
     }
-}
-
-/// `model(..., conditions = ...)`'s dict, each input's name to its
-/// `condition(...)`, in the order stated.
-fn conditions_of(v: Value<'_>) -> anyhow::Result<Vec<(String, crate::generative::Condition)>> {
-    let entries = dict_entries(v).ok_or_else(|| {
-        anyhow::anyhow!(
-            "`model(..., conditions = ...)` maps a denoiser input's name to its \
-             `condition(...)`, not {}",
-            v.get_type()
-        )
-    })?;
-    (entries.into_iter())
-        .map(|(input, condition)| {
-            let input = (input.unpack_str()).ok_or_else(|| {
-                anyhow::anyhow!("`model(..., conditions = ...)`: {input} names no input")
-            })?;
-            let condition = crate::star::generative::condition_of(condition)
-                .map_err(|why| anyhow::anyhow!("`conditions[{input:?}]`: {why}"))?;
-            Ok((input.to_string(), condition))
-        })
-        .collect()
 }
 
 /// The acts `acts` (`model(..., acts = ...)`) states.
@@ -2873,6 +3159,7 @@ impl Drop for Held {
 fn evaluate(
     source: &Source,
     key: &str,
+    args: &Args,
     knobs: &Knobs,
     library: &mut Evaluated,
 ) -> anyhow::Result<(
@@ -2887,12 +3174,18 @@ fn evaluate(
         .iter()
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
-    library
+    // Every file but the entry is a library: a family's file and the
+    // helpers under `lib/` alike stay evaluated for the next entry. A
+    // library over the entry (a family loading another's file, opened as an
+    // entry here) goes with it, as its loads name a file no longer held.
+    let over: Vec<String> = library
         .modules
-        .retain(|file, _| crate::star::package::is_library(file));
-    let model = modules[key]
-        .get("MODEL")
-        .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
+        .keys()
+        .filter(|file| library.order_of(file).iter().any(|f| f == key))
+        .cloned()
+        .collect();
+    library.modules.retain(|file, _| !over.contains(file));
+    let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
             "`{key}` binds `MODEL` to {}, not `model(state, forward, ...)`",
@@ -2900,6 +3193,58 @@ fn evaluate(
         );
     }
     Ok((modules, order, model))
+}
+
+/// The name of the function an entry defines, which is called with the
+/// program's arguments.
+const ENTRY: &str = "model";
+
+/// The argument a family keeping its kv at a dtype it is given takes: the
+/// dtype's word (`"e4m3"`), which a deployment's kv knob states where its
+/// arguments do not.
+const KV_DTYPE: &str = "kv_dtype";
+
+/// The model the entry `entry` (at `key`) makes of `args`: what its
+/// `def model(...)` returns, called with them as keyword arguments, or the
+/// `MODEL` it binds.
+fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<OwnedFrozenValue> {
+    if entry.names().any(|n| n.as_str() == "MODEL") {
+        return entry
+            .get("MODEL")
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"));
+    }
+    let function = entry
+        .get(ENTRY)
+        .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
+    Module::with_temp_heap(|module| -> anyhow::Result<OwnedFrozenValue> {
+        {
+            let heap = module.heap();
+            let function = heap.access_owned_frozen_value(&function);
+            let named: Vec<(&str, Value<'_>)> = args
+                .iter()
+                .map(|(name, arg)| {
+                    let value = match arg {
+                        Arg::Bool(b) => Value::new_bool(*b),
+                        Arg::Int(i) => heap.alloc(*i),
+                        Arg::Float(f) => heap.alloc(StarlarkFloat(*f)),
+                        Arg::Str(s) => heap.alloc(s.as_str()),
+                    };
+                    (name, value)
+                })
+                .collect();
+            let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+            let mut eval = Evaluator::new(&module);
+            let model = eval
+                .eval_function(function, &[], &named)
+                .map_err(|e| anyhow::anyhow!("`{key}`: `model({args})`: {e}"))?;
+            module.set("MODEL", model);
+        }
+        module
+            .freeze()
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e:?}"))?
+            .get("MODEL")
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))
+    })
 }
 
 /// The state and forward of `model`, a model value on a heap.
@@ -2931,6 +3276,42 @@ fn tokenizer_fields(model: &OwnedFrozenValue) -> Vec<(String, FrozenValue, Token
 }
 
 /// The `checkpoints` of `model`, a model value on a heap.
+/// The importer of the entry `entry` of `source`: `importers/<its stem>.star`
+/// beside the directory of entries, where there is one.
+fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
+    let Source::Dir(models) = source else {
+        return None;
+    };
+    importer_in(&models.parent()?.join("importers"), entry)
+}
+
+/// The importer of the entry `entry` in the directory of importers
+/// `importers`: `<its stem>.star` there, where there is one.
+fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::PathBuf> {
+    let stem = entry.rsplit('/').next()?.strip_suffix(".poem")?;
+    let file = importers.join(format!("{stem}.star"));
+    file.is_file().then_some(file)
+}
+
+/// The `checkpoints(b, s, m)` the importer at `file` defines: the file
+/// evaluated with what it loads, each by a path relative to it.
+fn imported_by(file: &std::path::Path) -> anyhow::Result<OwnedFrozenValue> {
+    let dir = file
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("the importer {file:?} is in no directory"))?;
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("the importer {file:?} has no name"))?;
+    let source = Source::dir(dir);
+    let key = source.resolve(None, name)?;
+    let mut library = Evaluated::default();
+    library.freeze("importers", &key, &source, Stage::Declare, &mut Vec::new())?;
+    library.modules[&key]
+        .get("checkpoints")
+        .map_err(|_| anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`"))
+}
+
 fn checkpoints_of(model: Value<'_>) -> Value<'_> {
     if let Some(m) = model.downcast_ref::<Model>() {
         return m.checkpoints;
@@ -2942,8 +3323,8 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
         .to_value()
 }
 
-/// Whether `new` (a program's trace) serves every lane `old` (the older
-/// deployment's) does: for each pick of a value for every switch they
+/// Whether `new` (a program's trace) serves every lane `old` (another
+/// trace of it) does: for each pick of a value for every switch they
 /// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
 /// A switch whose arms one step reads together (a decoder's cross-attention
 /// reading the memory stream beside its own tokens) is no lane's: pinned to
@@ -2970,7 +3351,7 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     let declared = switches(old);
     if declared != switches(new) {
         return Err(format!(
-            "the older deployment declares the switches {declared:?}, the program {:?}",
+            "`old` declares the switches {declared:?}, the program {:?}",
             switches(new)
         ));
     }
@@ -2990,7 +3371,7 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     let together = joint(old);
     if together != joint(new) {
         return Err(format!(
-            "the older deployment reads the arms of {together:?} together, the program of {:?}",
+            "`old` reads the arms of {together:?} together, the program of {:?}",
             joint(new)
         ));
     }
@@ -3021,78 +3402,68 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     Ok(picks.len())
 }
 
-/// A model's named facts (`model(..., facts = ...)`): a dict of names to a
-/// bool, an int, a float, a string, or a list of ints or of numbers.
-fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
-    use crate::facts::FactValue;
-    use starlark::values::UnpackValue;
-    let entries = dict_entries(v).ok_or_else(|| {
-        anyhow::anyhow!(
-            "`model(..., facts = ...)` maps each fact's name to its value, not {}",
+/// A model's `meta` (`model(..., meta = ...)`) as JSON: a dict keyed by
+/// strings whose values are plain (a bool, an int, a finite float, a string,
+/// `None`, or a list or such dict of them).
+fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
+    if dict_entries(v).is_none() {
+        anyhow::bail!(
+            "`model(..., meta = ...)` is a dict of what the model publishes, not {}",
+            v.get_type()
+        );
+    }
+    fn plain(v: Value<'_>, at: &str) -> anyhow::Result<()> {
+        if v.is_none() || v.get_type() == "bool" || v.get_type() == "int" {
+            return Ok(());
+        }
+        if v.unpack_str().is_some() {
+            return Ok(());
+        }
+        if let Some(f) = v.downcast_ref::<StarlarkFloat>() {
+            if f.0.is_finite() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "`model(..., meta = ...)`: `{at}` is a finite float, not {}",
+                f.0
+            );
+        }
+        if let Some(list) = ListRef::from_value(v) {
+            for (i, item) in list.iter().enumerate() {
+                plain(item, &format!("{at}[{i}]"))?;
+            }
+            return Ok(());
+        }
+        if let Some(entries) = dict_entries(v) {
+            for (key, item) in entries {
+                let key = key.unpack_str().ok_or_else(|| {
+                    let dict = if at.is_empty() {
+                        "it".to_string()
+                    } else {
+                        format!("`{at}`")
+                    };
+                    anyhow::anyhow!(
+                        "`model(..., meta = ...)`: {dict} is keyed by strings, not {key}"
+                    )
+                })?;
+                let at = if at.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{at}.{key}")
+                };
+                plain(item, &at)?;
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "`model(..., meta = ...)`: `{at}` is a bool, an int, a float, a string, None, or a \
+             list or dict of them, not {}",
             v.get_type()
         )
-    })?;
-    let int = |value: Value<'_>| {
-        (i64::unpack_value(value).ok().flatten()).filter(|_| value_is_int(value))
-    };
-    let float = |value: Value<'_>| value.downcast_ref::<StarlarkFloat>().map(|f| f.0);
-    let mut facts = BTreeMap::new();
-    for (key, value) in entries {
-        let name = (key.unpack_str())
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("`model(..., facts = ...)`: a fact is named, not {key}")
-            })?;
-        let stated = if let Some(flag) = value.unpack_bool() {
-            Some(FactValue::Flag(flag))
-        } else if let Some(i) = int(value) {
-            Some(FactValue::Int(i))
-        } else if let Some(f) = float(value) {
-            Some(FactValue::Float(f))
-        } else if let Some(text) = value.unpack_str() {
-            Some(FactValue::Text(text.to_string()))
-        } else if let Some(list) = ListRef::from_value(value) {
-            let items: Vec<Value<'_>> = list.iter().collect();
-            if items.iter().all(|&item| int(item).is_some()) {
-                Some(FactValue::Ints(items.into_iter().filter_map(int).collect()))
-            } else {
-                (items.iter())
-                    .map(|&item| float(item).or_else(|| int(item).map(|i| i as f64)))
-                    .collect::<Option<Vec<f64>>>()
-                    .map(FactValue::Floats)
-            }
-        } else {
-            None
-        };
-        let stated = stated.ok_or_else(|| {
-            anyhow::anyhow!(
-                "`model(..., facts = ...)`: the fact `{name}` is a bool, an int, a float, a \
-                 string, or a list of ints or of numbers, not {}",
-                value.get_type()
-            )
-        })?;
-        if let FactValue::Float(f) = stated
-            && !f.is_finite()
-        {
-            anyhow::bail!(
-                "`model(..., facts = ...)`: the fact `{name}` is a finite float, not {f}"
-            );
-        }
-        if let FactValue::Floats(fs) = &stated
-            && let Some(f) = fs.iter().find(|f| !f.is_finite())
-        {
-            anyhow::bail!(
-                "`model(..., facts = ...)`: the fact `{name}` holds {f}, no finite float"
-            );
-        }
-        facts.insert(name.to_string(), stated);
     }
-    Ok(facts.into_iter().collect())
-}
-
-/// Whether `value` is a Starlark int (a bool is not).
-fn value_is_int(value: Value<'_>) -> bool {
-    value.get_type() == "int"
+    plain(v, "")?;
+    v.to_json()
+        .map_err(|e| anyhow::anyhow!("`model(..., meta = ...)`: {e}"))
 }
 
 /// The codes each group of an affine bank stored as `dtype` holds

@@ -7,7 +7,7 @@ use poem_ir::{ClassSet, Platform, Trace};
 /// A text whose bake withdraws a mask a copy carries. (Qwen3's one
 /// withdrawn mask is its score capture, whose rows no copy scatters back: it
 /// splits at every bucket.)
-const SERVED: &str = "gemma4-e2b";
+const SERVED: &str = "gemma4(size=e2b)";
 
 const PAGE: i32 = 4;
 
@@ -31,9 +31,8 @@ fn profile() -> DeviceProfile {
 }
 
 fn baked() -> (Trace, CompiledModel) {
-    let mut trace = poem_compiler::catalog::deployments()
-        .find(|row| row.name.starts_with(SERVED))
-        .unwrap_or_else(|| panic!("the catalog no longer names a {SERVED} text"))
+    let mut trace = poem_compiler::catalog::deployment(SERVED)
+        .unwrap_or_else(|| panic!("no program serves {SERVED}"))
         .trace(Platform::Metal);
     poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
         .expect("regime desugar restores the decode/prefill axis");

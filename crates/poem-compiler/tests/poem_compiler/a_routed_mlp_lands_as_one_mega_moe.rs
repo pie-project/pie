@@ -63,15 +63,15 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
     ]);
     for (deployment, fold) in [
         (
-            "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
+            "deepseek4(size=v4_flash)-fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
         (
-            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek4(size=v4_flash_mini)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
-        ("deepseek_v4_flash-bf16-kv-bf16", Fold::Weighted),
-        ("glm47-bf16-kv-bf16", Fold::Weighted),
+        ("deepseek4(size=v4_flash)-bf16-kv-bf16", Fold::Weighted),
+        ("glm4(size=v47)-bf16-kv-bf16", Fold::Weighted),
     ] {
         let trace = poem_compiler::testing::deployment(deployment).trace(Platform::Cuda);
         let layers = trace
@@ -101,14 +101,14 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
         poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
     for (stem, deployment, experts, act) in [
         (
-            "deepseek_v4_flash",
-            "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
+            "deepseek4(size=v4_flash)",
+            "deepseek4(size=v4_flash)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             Dtype::Mxfp4,
             None,
         ),
         (
-            "glm47",
-            "glm47-bf16-nvfp4a4-kv-bf16",
+            "glm4(size=v47)",
+            "glm4(size=v47)-bf16-nvfp4a4-kv-bf16",
             Dtype::Nvfp4,
             Some(ActQuant::Nvfp4),
         ),
@@ -119,7 +119,7 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
             .unwrap_or_else(|| panic!("`{stem}` spells bf16"));
         let target = poem_compiler::catalog::target(stem, deploy.clone())
             .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
-        let served = target.program().expect("a target is its program's");
+        let served = target.program();
         let mut knobs = served.knobs.clone();
         for (name, group) in served.program.groups() {
             if group == "experts" {

@@ -1005,7 +1005,7 @@ def test_chat_token_ids(http: Http):
 def test_speculative_image_tokens_match(http: Http):
     status, text = http.get("/v1/models")
     assert status == 200, text
-    if not any("qwen38_27b" in model["id"] for model in json.loads(text)["data"]):
+    if not any(model["id"].startswith("qwen38(") and "size=27b" in model["id"] for model in json.loads(text)["data"]):
         raise Skip("requires Qwen3.8-27B drafting by DFlash2 beside its tower")
     red = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"

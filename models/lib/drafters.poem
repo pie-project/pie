@@ -1,0 +1,177 @@
+# Speculative drafters a family serves one of, as its `drafter` argument
+# names: a single-step MTP head (`mtp`), EAGLE's head (`eagle`: MTP's without
+# its pre-fc norms and final norm), and a DFlash-family block drafter
+# (`dflash`), which drafts a block of rows on a lane of its own. A family
+# hands in what is its own: its attention, its MLP, its norm.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+
+def mtp(c, attn, mlp, norm, eagle = False, dtype = None):
+    """A single-step draft head over the trunk's hidden states and logits:
+    MTP's, or, where `eagle`, EAGLE's (no `pre_fc` norms, no final `norm`).
+    `attn` is the family's attention over the head's own kv, `mlp` its MLP,
+    `norm()` a norm of `c.hidden` columns; its `fc` projections declared at
+    `dtype` where one is given, as released where none."""
+    s = struct(
+        pre_fc = None if eagle else struct(embedding = norm(), hidden = norm()),
+        fc_embed = linear(c.hidden, c.hidden, dtype),
+        fc_hidden = linear(c.hidden, c.hidden, dtype),
+        mixer_norm = norm(),
+        attn = attn,
+        mlp_norm = norm(),
+        mlp = mlp,
+        norm = None if eagle else norm(),
+    )
+
+    def forward(s, inputs, x, logits, embed, head):
+        input_draft = inputs.on(fact.drafts)
+        plan = ops.attn.plan(input_draft, c.q_heads, c.kv_heads, c.head_dim, None)
+        hidden = x.on(fact.drafts)
+        chosen = ops.sampling.argmax([logits.on(fact.drafts)])
+        e = embed(chosen)
+        if s.pre_fc != None:
+            e = s.pre_fc.embedding(e)
+            hidden = s.pre_fc.hidden(hidden)
+        dy = residual_add(s.fc_embed(e), s.fc_hidden(hidden))
+        o = s.attn(s.mixer_norm(dy), input_draft, plan = plan)
+        dy = residual_add(o, dy)
+        dy = residual_add(s.mlp(s.mlp_norm(dy)), dy)
+        read = s.norm(dy) if s.norm != None else dy
+        proposal = ops.linear.lm_head(read, head)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
+
+    return module(s, forward)
+
+def dyn_conv(hidden, conv):
+    """Dynamic two-sided block convolution of DFlash2's sublayers."""
+    s = struct(
+        base = weight([2 * conv.taps, hidden]),
+        proj = linear(hidden, 2 * conv.taps * (hidden // conv.group)),
+    )
+
+    def forward(s, x, coeff = None):
+        if coeff == None:
+            c_out = s.proj(x)
+            return ops.ssm.dyn_conv(x, c_out, s.base, 0, conv.taps, conv.group), c_out
+        return ops.ssm.dyn_conv(x, coeff, s.base, 1, conv.taps, conv.group)
+
+    return module(s, forward)
+
+def dflash_attention(hidden, d, norm_eps, kv, window):
+    """DFlash GQA with plus-one per-head q/k norms over paged `kv`."""
+    dq, dkv, hd = d.q_heads, d.kv_heads, d.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(hidden, dq * hd, group = "proj"),
+        k_proj = linear(hidden, dkv * hd, group = "proj"),
+        v_proj = linear(hidden, dkv * hd, group = "proj"),
+        o_proj = linear(dq * hd, hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, block_inputs = None):
+        if block_inputs == None:
+            k, v = s.k_proj(x), s.v_proj(x)
+            k = s.k_norm(k)
+            k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
+            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+            return None
+
+        plan = ops.attn.plan(block_inputs, dq, dkv, hd, window)
+        q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
+        q, k = s.q_norm(q), s.k_norm(k)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        causal = window != None and not d.bidirectional
+        o = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, dkv, sm_scale, causal = causal)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def dflash_block(hidden, d, norm_eps, kv, window):
+    """One DFlash block: pre-norm GQA and SwiGLU, each under a dynamic
+    convolution where `d.conv` states one."""
+    s = struct(
+        mixer_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        attn = dflash_attention(hidden, d, norm_eps, kv, window),
+        mlp_norm = rmsnorm(hidden, eps = norm_eps, plus_one = True),
+        mlp = swiglu(hidden, d.inter),
+        attn_conv = dyn_conv(hidden, d.conv) if d.conv != None else None,
+        mlp_conv = dyn_conv(hidden, d.conv) if d.conv != None else None,
+    )
+
+    def forward(s, h, inputs, block_inputs, positions):
+        x = s.mixer_norm(h)
+        attn_coeff = None
+        if s.attn_conv != None:
+            x, attn_coeff = s.attn_conv(x)
+        o = s.attn(x, inputs, positions, block_inputs = block_inputs)
+        if s.attn_conv != None:
+            o = s.attn_conv(o, attn_coeff)
+        h = residual_add(o, h)
+
+        x = s.mlp_norm(h)
+        mlp_coeff = None
+        if s.mlp_conv != None:
+            x, mlp_coeff = s.mlp_conv(x)
+        f = s.mlp(x)
+        if s.mlp_conv != None:
+            f = s.mlp_conv(f, mlp_coeff)
+        return residual_add(f, h)
+
+    return module(s, forward)
+
+def dflash_selector(hidden, vocab, readout):
+    """DFlash2's candidate selector, or DSpark's Markov bigram lattice."""
+    s = struct(
+        hidden_projection = linear(hidden, readout.rank) if readout.kind == "selector" else None,
+        pred = weight([vocab, readout.rank]),
+        succ = weight([vocab, readout.rank]),
+    )
+
+    def forward(s, dlogits, inputs, read, block_draft, proposals_from, pad_token):
+        unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
+        # Beside a tower the placeholder stands for a still's rows: never a draft.
+        if pad_token != None:
+            unary = cand.cast(dtype.f32).eq(pad_token).select(float("-inf"), unary)
+        hb = read.on(block_draft)
+        hp = s.hidden_projection(hb) if s.hidden_projection != None else None
+        toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
+        return ops.sampling.selector_walk(cand, unary, hp, toks, s.pred, s.succ, proposals_from)
+
+    return module(s, forward)
+
+def dflash(c, d, kv = None):
+    """A DFlash-family block drafter: the trunk's residuals at `d.taps`,
+    fused, drafting a block of `d.block` rows; its blocks' kv at `kv` (the
+    deployment's where None)."""
+    s = struct(
+        fc = [linear(c.hidden, c.hidden) for _ in range(len(d.taps))],
+        hidden_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        blocks = [
+            dflash_block(c.hidden, d, c.norm_eps, state([tokens, 2, d.kv_heads, d.head_dim], kv), win)
+            for win in d.windows
+        ],
+        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        selector = dflash_selector(c.hidden, c.vocab, d.readout) if d.readout != None else None,
+        config = d,
+    )
+
+    def forward(s, inputs, fused, h_block, block_draft):
+        h_ctx = s.hidden_norm(fused)
+        ctx_positions = inputs.positions().on(~block_draft)
+        for b in s.blocks:
+            b.attn(h_ctx, inputs, ctx_positions)
+
+        input_block = inputs.on(block_draft)
+        block_positions = inputs.positions().on(block_draft)
+        h = h_block
+        for b in s.blocks:
+            h = b(h, inputs, input_block, block_positions)
+        return s.norm(h)
+
+    return module(s, forward)

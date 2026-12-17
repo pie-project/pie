@@ -12,13 +12,13 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
 /// A split, a part and each kind of drafter, each on a small program that
 /// has it.
 const ROWS: &[&str] = &[
-    "qwen35_d9b-u4g64-kv-bf16-tp2",
-    "qwen35_d9b-vision-u4g64-kv-bf16",
-    "qwen35_d9b-mtp-u4g64-kv-bf16",
-    "qwen35_d9b-dflash-u4g64-kv-bf16",
-    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
-    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
-    "qwen38_27b-dspark-u4g64-kv-bf16",
+    "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+    "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+    "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+    "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+    "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+    "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+    "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
 ];
 
 const PLATFORM: Platform = Platform::Cuda;
@@ -54,12 +54,12 @@ fn refuses_split_mrope(op: &poem_ir::ops::Operation) -> bool {
 const CANNOT_SERVE: &[(&str, &[&str])] = &[];
 #[cfg(not(feature = "rocm"))]
 const CANNOT_SERVE: &[(&str, &[&str])] = &[
-    ("gemma4-26b-a4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-31b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=26b_a4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=31b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
 /// Each row, traced once: its name, the ops it names (the
@@ -143,23 +143,10 @@ fn every_catalog_deployment_dispatches_every_case() {
         .iter()
         .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
     every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::sample()
-            .chain(poem_compiler::catalog::targets(TARGETS))
+        poem_compiler::catalog::targets(TARGETS)
             .chain(poem_compiler::catalog::rows(ROWS))
             .chain(exempted)
             .filter(|row| names.insert(row.name.clone())),
-    );
-}
-
-/// [`every_catalog_deployment_dispatches_every_case`] over every row and split
-/// the catalog builds, not a sample of them.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn every_catalog_deployment_dispatches_every_row() {
-    every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::every()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

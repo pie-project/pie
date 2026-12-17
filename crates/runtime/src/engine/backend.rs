@@ -44,6 +44,10 @@ pub struct SchedulerLimits {
     /// The most voxel rows one step's lanes carry
     /// ([`::engine::FireLimits::max_voxel_rows`]; 0: no bound).
     pub max_voxel_rows: usize,
+    /// The most attention-mask bits one step's lanes stage, summed
+    /// ([`::engine::FireLimits::mask_bits`]; 0: no bound past the fire's
+    /// rows over the context).
+    pub max_mask_bits: usize,
     /// The step compositions the load stated (CONTRACT-BC 24): the step
     /// builder forms none outside them, a member whose joining would leave
     /// the set going in a later step and a lone member outside it refused at
@@ -490,6 +494,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             ports: eta_ir::registry::PortMask::NONE,
             geometry: eta_ir::registry::GeometryClass::Host,
@@ -502,9 +507,6 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             adapter_attachments: false,
             has_lora: false,
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             facts: Default::default(),
             inputs: Vec::new(),
             classes: Default::default(),
@@ -572,6 +574,7 @@ mod tests {
             max_patch_rows: 0,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
         };
         assert_eq!(smallest_fire(std::iter::empty()), None, "no engine yet");

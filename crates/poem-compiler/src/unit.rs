@@ -70,16 +70,31 @@ pub(crate) fn partition(regions: &[Region]) -> Result<(Vec<RowAxis>, Vec<u32>), 
         .position(|held| *held == RowAxis::PRIMARY)
         .unwrap_or(0) as u32;
 
+    let unit_of_axis =
+        |axis: RowAxis| units.iter().position(|held| *held == axis).unwrap_or(0) as u32;
     let mut open = 0u32;
+    let mut open_mask: Option<&poem_ir::ClassSet> = None;
     let mut units_of: Vec<u32> = Vec::with_capacity(regions.len());
-    for region in regions {
+    for (r, region) in regions.iter().enumerate() {
         let unit = match region.axis {
-            Some(axis) => units.iter().position(|held| *held == axis).unwrap_or(0) as u32,
+            Some(axis) => unit_of_axis(axis),
             None if region.phase != Phase::Capture => primary,
+            // A region of no rows of its own (a weight's cast, read by the
+            // next reading's first kernel) launches with the unit it runs
+            // under. That is the one before it only where the same classes
+            // run both; where the classes change, it is the next one of the
+            // same classes: under the unit before, it would see none of its
+            // own classes' rows and never run.
+            None if open_mask.is_some_and(|mask| *mask != region.mask) => regions[r + 1..]
+                .iter()
+                .filter(|later| later.phase == Phase::Capture)
+                .find_map(|later| later.axis.filter(|_| later.mask == region.mask))
+                .map_or(open, unit_of_axis),
             None => open,
         };
         if region.phase == Phase::Capture {
             open = unit;
+            open_mask = Some(&region.mask);
         }
         units_of.push(unit);
     }
@@ -139,6 +154,42 @@ mod tests {
         a_unit_that_resumes_after_another_is_refused_rather_than_recorded_twice();
         the_patch_ladder_is_its_own_ladder_and_is_refused_on_its_own_terms();
         a_patch_column_is_reserved_at_the_patch_ceiling();
+        a_region_of_no_rows_runs_under_the_unit_of_its_own_classes();
+    }
+
+    /// A weight's cast standing alone between one reading's tower (patch
+    /// rows, classes 0) and the next reading's trunk (token rows, classes
+    /// 1), which reads it: it runs under the trunk's unit, whose fires hold
+    /// its classes' rows, not the tower's, whose fires of class 1 hold none.
+    fn a_region_of_no_rows_runs_under_the_unit_of_its_own_classes() {
+        use crate::compiled::{Lowering, Phase, Region};
+        use poem_ir::ClassSet;
+
+        let region = |nodes: std::ops::Range<u32>, class: usize, axis: Option<RowAxis>| Region {
+            nodes,
+            mask: ClassSet::of([class]),
+            phase: Phase::Capture,
+            axis,
+            lowering: Lowering::AlwaysLaunch,
+            stream: 0,
+            wait: Vec::new(),
+            open: None,
+            close: None,
+            collective: false,
+            ep_collective: false,
+            eager_only: false,
+        };
+        let regions = [
+            region(0..2, 0, Some(RowAxis::Patches)),
+            region(2..3, 0, None),
+            region(3..4, 1, None),
+            region(4..6, 1, Some(RowAxis::Tokens)),
+        ];
+        let (units, units_of) = super::partition(&regions).expect("partitions");
+        let axis_of = |r: usize| units[units_of[r] as usize];
+        assert_eq!(axis_of(1), RowAxis::Patches, "the tower's own cast");
+        assert_eq!(axis_of(2), RowAxis::Tokens, "the trunk's cast");
+        assert_eq!(axis_of(3), RowAxis::Tokens);
     }
 
     fn a_patch_row_against_no_patch_ceiling_is_refused_by_name() {

@@ -12,7 +12,6 @@ use checkpoint::file::serve::Artifact;
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
-use checkpoint::serving;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
 use poem_ir::{Dtype, Trace};
 
@@ -78,11 +77,8 @@ pub struct Weights {
 
 #[derive(Debug, Clone, Copy)]
 struct Bank {
-    /// Unused legacy param slot (`None` for all `Def::Bank` adapter banks).
-    /// backed by `Trace::banks` (`Def::Bank(bank_idx)`).
-    param: Option<usize>,
-    /// Index in `Trace::banks` (`Def::Bank(idx)`), when declared via `adapter_weight`.
-    bank_idx: Option<usize>,
+    /// Index in `Trace::banks` (`Def::Bank(idx)`), declared via `adapter_weight`.
+    bank_idx: usize,
     /// Where its address table lies in the tables region: one GPU address
     /// an adapter id ([`ADAPTER_IDS`]), what the correction reads through.
     table_at: u64,
@@ -114,8 +110,7 @@ fn banks(trace: &Trace, _places: &[Place]) -> BTreeMap<String, Bank> {
             (
                 bank.name.clone(),
                 Bank {
-                    param: None,
-                    bank_idx: Some(idx),
+                    bank_idx: idx,
                     table_at: 0,
                     adapters: ADAPTER_IDS,
                     slot,
@@ -140,8 +135,6 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend())?;
-
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
         } else {
@@ -163,7 +156,7 @@ impl Weights {
             .enumerate()
             .map(|(at, param)| (param.name.as_str(), at))
             .collect();
-        let pairings = pairings(&landing, &index)?;
+        let pairings = pairings(trace, &landing, &index)?;
         // A warm load keeps each streamable weight out of the mapped
         // windows, read out of the serving file through a window of its own
         // that only a miss opens: a held set seats it in the pool, a
@@ -263,6 +256,7 @@ impl Weights {
             weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
                 Some(pairing) => WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
+                    gains: pairing.gains.map(dense).transpose()?,
                     codes: dense(at)?,
                     scales: dense(pairing.scales)?,
                     biases: pairing.biases.map(dense).transpose()?,
@@ -285,6 +279,7 @@ impl Weights {
                         group: 128,
                         bits: 2,
                         mpp_codes: None,
+                        gains: None,
                         ld: place.width,
                     })
                 }
@@ -341,9 +336,7 @@ impl Weights {
         }
         let unlaid = Buffer::zeroed(device, 0)?;
         for bank in self.banks.values() {
-            let Some(idx) = bank.bank_idx else {
-                continue;
-            };
+            let idx = bank.bank_idx;
             if self.table.2.len() <= idx {
                 self.table.2.resize(idx + 1, None);
             }
@@ -378,28 +371,13 @@ impl Weights {
         let mut table_at = crate::arena::room(self.widest_bank_plane());
         let mut entries: Vec<(u64, u64)> = Vec::new();
         for bank in self.banks.values_mut() {
-            if let Some(idx) = bank.bank_idx {
-                let Some(Some(minted)) = self.table.2.get(idx).copied() else {
-                    return Err(Fault::Unbound {
-                        what: format!("bank {idx}'s handle, which the load did not mint"),
-                    });
-                };
-                handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
-            } else if let Some(param) = bank.param {
-                let Some(Some(WeightRow::Dense(plane))) = self.table.0.get(param).copied() else {
-                    return Err(Fault::Unbound {
-                        what: format!("registered bank param {param}'s plane"),
-                    });
-                };
-                // The bank's tensor is its address table: an id a row.
-                handles.rebind_at(plane.buf, region.view(), region.at(table_at))?;
-                self.table.0[param] = Some(WeightRow::Dense(Tensor::new(
-                    plane.buf,
-                    ADAPTER_IDS,
-                    1,
-                    Dtype::I64,
-                )));
-            }
+            let idx = bank.bank_idx;
+            let Some(Some(minted)) = self.table.2.get(idx).copied() else {
+                return Err(Fault::Unbound {
+                    what: format!("bank {idx}'s handle, which the load did not mint"),
+                });
+            };
+            handles.rebind_at(minted.buf, region.view(), region.at(table_at))?;
             bank.table_at = table_at;
             for id in 0..u64::from(ADAPTER_IDS) {
                 entries.push((table_at + id * 8, zero));
@@ -452,8 +430,8 @@ impl Weights {
             Some(
                 "this load reads its planes in place from the imported artifact's file \
                  mapping, which a reload cannot write: restart the server on the new \
-                 checkpoint, or serve the checkpoint's own directory (`[model] source` set \
-                 to its path) to make its weights reloadable",
+                 artifact, or import it without the file mapping's layout to make its \
+                 weights reloadable",
             )
         } else if !self.hosted.is_empty() || !self.filed.is_empty() {
             Some(
@@ -481,7 +459,6 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        serves_this_deployment(path, trace.platform.backend())?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1010,11 +987,14 @@ impl Weights {
 struct Pairing {
     scales: usize,
     biases: Option<usize>,
+    /// An NVFP4 bank's tensor scales, one f32 a row.
+    gains: Option<usize>,
     group: u32,
     bits: u32,
 }
 
 fn pairings<'a>(
+    trace: &'a Trace,
     landing: &'a LoadPlan,
     index: &BTreeMap<&str, usize>,
 ) -> Result<BTreeMap<&'a str, Pairing>> {
@@ -1043,7 +1023,7 @@ fn pairings<'a>(
                 })
         };
         let bits = match attachment.scale_form {
-            ScaleForm::RawE8M0 => 4,
+            ScaleForm::RawE8M0 | ScaleForm::E4m3TensorScaled => 4,
             ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
                 Some((_, bits)) => bits,
                 None => {
@@ -1062,13 +1042,6 @@ fn pairings<'a>(
                           point this shell stamps reads them in the width they are stored",
                 });
             }
-            ScaleForm::E4m3TensorScaled => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
-                          no point this shell stamps reads one; it serves on cuda",
-                });
-            }
             ScaleForm::F32Tensor => {
                 return Err(Fault::Param {
                     name: (*name).to_string(),
@@ -1077,7 +1050,25 @@ fn pairings<'a>(
                 });
             }
         };
+        // An NVFP4 bank's second companion is its tensor scales, not zero
+        // points.
+        let gains = match (attachment.scale_form, attachment.zero_point_tensor) {
+            (ScaleForm::E4m3TensorScaled, Some(id)) => Some(row(
+                id,
+                "is an NVFP4 bank whose tensor scales this plan does not publish as a \
+                 param of their own",
+            )?),
+            (ScaleForm::E4m3TensorScaled, None) => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an NVFP4 bank whose attachment names no tensor scales; its e4m3 \
+                          scales are half of each weight",
+                });
+            }
+            _ => None,
+        };
         let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
+            (ScaleForm::E4m3TensorScaled, _) => None,
             (_, Some(id)) => Some(row(
                 id,
                 "is an affine bank whose zero points this plan does not publish as a \
@@ -1102,12 +1093,45 @@ fn pairings<'a>(
                      param of their own",
                 )?,
                 biases,
+                gains,
                 group: attachment.group_size,
                 bits,
             },
         );
     }
+    out.extend(mxfp8_banks(trace, index));
     Ok(out)
+}
+
+/// The MXFP8 banks of `trace`: raw e4m3 codes `[.., n, k]` beside raw e8m0
+/// exponents `[.., n, k / block]` under the codes' scales name, which a bank
+/// stated plane by plane pairs by name (no load attachment names the
+/// exponents as the codes' scales). A routed bank: three axes or more.
+fn mxfp8_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a str, Pairing)> {
+    trace
+        .params
+        .iter()
+        .filter(|param| param.dtype == Dtype::E4m3 && param.shape.len() >= 3)
+        .filter_map(|param| {
+            let scales = *index.get(format!("{}{}", param.name, poem_ir::SCALES).as_str())?;
+            let exponents = &trace.params[scales];
+            let (&k, lead) = param.shape.split_last()?;
+            let (&blocks, exponent_lead) = exponents.shape.split_last()?;
+            let group = k.checked_div(blocks)?;
+            let paired = exponents.dtype == Dtype::E8m0 && lead == exponent_lead;
+            (paired && group * blocks == k).then_some(())?;
+            Some((
+                param.name.as_str(),
+                Pairing {
+                    scales,
+                    biases: None,
+                    gains: None,
+                    group: u32::try_from(group).ok()?,
+                    bits: 8,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
@@ -1132,20 +1156,6 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let layout = match serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Place {
     offset: u64,
@@ -1165,7 +1175,7 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
             let (rows, width) = rectangle(&param.shape);
             Ok(match param.dtype {
                 Dtype::Mxfp4 => rows.saturating_mul(width),
-                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
+                Dtype::Nvfp4 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
                     rows.saturating_mul(width).div_ceil(2)
                 }
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
@@ -1433,7 +1443,7 @@ fn warm(
     let partition = (target.tp_rank, target.tp_size);
     let artifact = Artifact::open(path).map_err(|_| None)?;
     let spans = artifact.spans();
-    let align = serving::alignment(&spans);
+    let align = serve::alignment(&spans);
     if align == 0 || !align.is_multiple_of(ALIGN) {
         return Err(Some(format!(
             "its serving offsets are aligned to {align} and a matrix operand on this \
@@ -1488,15 +1498,30 @@ fn warm(
     let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
-        let object = locate(&param.name)
-            .map(|found| (param.name.as_str(), found))
-            .or_else(|| {
-                verbatim
-                    .get(param.name.as_str())
-                    .and_then(|from| locate(from).map(|found| (*from, found)))
-            });
+        // A plane the contract derives or re-encodes lands through it: only
+        // one it reads as stored is mapped out of the file.
+        let object = contract
+            .reads_as_stored(&param.name)
+            .then(|| {
+                locate(&param.name)
+                    .map(|found| (param.name.as_str(), found))
+                    .or_else(|| {
+                        verbatim
+                            .get(param.name.as_str())
+                            .and_then(|from| locate(from).map(|found| (*from, found)))
+                    })
+            })
+            .flatten();
         let Some(object) = object else {
             let Some(residue_of) = residue_of(contract, &param.name) else {
+                if !contract.reads_as_stored(&param.name) {
+                    return Err(Some(format!(
+                        "`{}` is not stored as this load reads it, so the load lands it \
+                         through the contract",
+                        param.name,
+                    ))
+                    .into());
+                }
                 return Err(Some(format!(
                     "it carries no plane `{}` and this contract declares none — the \
                      artifact and the trace were not written from each other",
@@ -1840,6 +1865,7 @@ fn warm(
                 let codes = row(index)?;
                 WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
+                    gains: pairing.gains.map(row).transpose()?,
                     ld: codes.width,
                     codes,
                     scales: row(pairing.scales)?,
@@ -1865,6 +1891,7 @@ fn warm(
                     group: 128,
                     bits: 2,
                     mpp_codes: None,
+                    gains: None,
                 })
             }
             None => WeightRow::Dense(row(index)?),
@@ -2062,7 +2089,7 @@ mod tests {
     }
 
     fn the_store_is_laid_out_aligned_disjoint_and_in_plan_order() {
-        let trace = poem_compiler::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16")
+        let trace = poem_compiler::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
             .expect("the catalog ships the deployment")
             .trace(Platform::Metal);
         let places = places(&trace).expect("every param of a bf16 deployment has an element size");

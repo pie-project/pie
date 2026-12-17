@@ -118,7 +118,7 @@ impl ForwardHybrid for MoeW4a8 {
     }
 }
 
-fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
+fn write_serving_artifact(path: &Path, trace: &Trace, _model_name: &str) {
     let floats = path.with_extension("floats.zt");
     let mut writer = ztensor::Writer::create(&floats).expect("floats checkpoint opens");
     let mut planes: Vec<_> = trace.params.iter().collect();
@@ -180,8 +180,7 @@ fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract,
-        &checkpoint::serving::Stamp::of("cuda", model_name),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         path,
     )
     .expect("mxfp4 serving artifact imports");

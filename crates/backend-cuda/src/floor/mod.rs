@@ -524,6 +524,35 @@ __device__ __forceinline__ uint32_t floor_bcast_col(
     return c / (out_cols / in_cols);
 }
 
+// The rows a launch lands under a recorded body's staged window `win`
+// (`[rows, row_offset, lanes, lane_offset]`): its first `win[0] * fan`,
+// which sit from row `win[1] * fan` of every plane laid at its base (the
+// result's, and each parameter's whose bit `follows` sets). Without a
+// window a launch's planes are cut to its rows already.
+__device__ __forceinline__ uint32_t floor_live_rows(const uint32_t* win, uint32_t fan, uint32_t rows) {
+    return win == nullptr ? rows : min(rows, win[0] * fan);
+}
+
+__device__ __forceinline__ uint32_t floor_row_offset(const uint32_t* win, uint32_t fan) {
+    return win == nullptr ? 0u : win[1] * fan;
+}
+
+// The result's row for the launch's row `r`: the window's (`r + off`) when
+// it is laid at its plane's base (`follows` bit 31), else `r` (a scratch the
+// launch lands from its first row).
+__device__ __forceinline__ uint32_t floor_result_row(uint32_t follows, uint32_t r, uint32_t off) {
+    return ((follows >> 31) & 1u) ? r + off : r;
+}
+
+// Parameter `k`'s row for the launch's row `r`: the window's (`r + off`)
+// for a plane laid at its base, row 0 for one row every row reads, else `r`.
+__device__ __forceinline__ uint32_t floor_param_row(
+    uint32_t follows, uint32_t k, uint32_t r, uint32_t off, uint32_t is_weight, uint32_t rows
+) {
+    if ((follows >> k) & 1u) return r + off;
+    return (is_weight != 0u || rows == 1u) ? 0u : r;
+}
+
 __global__ void floor_binary_op(
     const void* __restrict__ x,
     const void* __restrict__ y,
@@ -539,16 +568,21 @@ __global__ void floor_binary_op(
     uint32_t y_is_w,
     uint32_t z_rows,
     uint32_t z_cols,
-    uint32_t op_code
+    uint32_t op_code,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(z_rows) * z_cols;
     if (tid >= total) return;
     uint32_t r = static_cast<uint32_t>(tid / z_cols);
     uint32_t c = static_cast<uint32_t>(tid % z_cols);
-    uint32_t xr = (x_is_w != 0u || x_rows == 1u) ? 0u : r;
+    if (r >= floor_live_rows(win, fan, z_rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    uint32_t xr = floor_param_row(follows, 0u, r, off, x_is_w, x_rows);
     uint32_t xc = floor_bcast_col(c, z_cols, x_is_w, x_cols);
-    uint32_t yr = (y_is_w != 0u || y_rows == 1u) ? 0u : r;
+    uint32_t yr = floor_param_row(follows, 1u, r, off, y_is_w, y_rows);
     uint32_t yc = floor_bcast_col(c, z_cols, y_is_w, y_cols);
     float a = floor_load_as_f32(x, x_dt, static_cast<size_t>(xr) * x_cols + xc);
     float b = floor_load_as_f32(y, y_dt, static_cast<size_t>(yr) * y_cols + yc);
@@ -570,7 +604,7 @@ __global__ void floor_binary_op(
         case 13u: out = (a <= b) ? 1.0f : 0.0f; break;
         default: break;
     }
-    floor_store_from_f32(z, z_dt, tid, out);
+    floor_store_from_f32(z, z_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * z_cols + c, out);
 }
 
 __global__ void floor_cast_op(
@@ -579,13 +613,21 @@ __global__ void floor_cast_op(
     uint32_t x_dt,
     uint32_t y_dt,
     uint32_t rows,
-    uint32_t cols
+    uint32_t cols,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * cols;
     if (tid >= total) return;
-    float v = floor_load_as_f32(x, x_dt, tid);
-    floor_store_from_f32(y, y_dt, tid, v);
+    uint32_t r = static_cast<uint32_t>(tid / cols);
+    uint32_t c = static_cast<uint32_t>(tid % cols);
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    uint32_t xr = floor_param_row(follows, 0u, r, off, 0u, 0u);
+    float v = floor_load_as_f32(x, x_dt, static_cast<size_t>(xr) * cols + c);
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * cols + c, v);
 }
 
 __global__ void floor_unary_op(
@@ -595,12 +637,20 @@ __global__ void floor_unary_op(
     uint32_t y_dt,
     uint32_t rows,
     uint32_t cols,
-    uint32_t op_code
+    uint32_t op_code,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * cols;
     if (tid >= total) return;
-    float a = floor_load_as_f32(x, x_dt, tid);
+    uint32_t r = static_cast<uint32_t>(tid / cols);
+    uint32_t c = static_cast<uint32_t>(tid % cols);
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    uint32_t xr = floor_param_row(follows, 0u, r, off, 0u, 0u);
+    float a = floor_load_as_f32(x, x_dt, static_cast<size_t>(xr) * cols + c);
     float out = a;
     switch (op_code) {
         case 0u: out = expf(a); break;
@@ -623,7 +673,7 @@ __global__ void floor_unary_op(
         case 17u: out = atanf(a); break;
         default: break;
     }
-    floor_store_from_f32(y, y_dt, tid, out);
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * cols + c, out);
 }
 
 __global__ void floor_select_op(
@@ -645,17 +695,22 @@ __global__ void floor_select_op(
     uint32_t b_cols,
     uint32_t b_is_w,
     uint32_t y_rows,
-    uint32_t y_cols
+    uint32_t y_cols,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(y_rows) * y_cols;
     if (tid >= total) return;
     uint32_t r = static_cast<uint32_t>(tid / y_cols);
     uint32_t c = static_cast<uint32_t>(tid % y_cols);
-    float cv = floor_load_as_f32(cond, c_dt, static_cast<size_t>((c_is_w != 0u || c_rows == 1u) ? 0u : r) * c_cols + floor_bcast_col(c, y_cols, c_is_w, c_cols));
-    float av = floor_load_as_f32(a, a_dt, static_cast<size_t>((a_is_w != 0u || a_rows == 1u) ? 0u : r) * a_cols + floor_bcast_col(c, y_cols, a_is_w, a_cols));
-    float bv = floor_load_as_f32(b, b_dt, static_cast<size_t>((b_is_w != 0u || b_rows == 1u) ? 0u : r) * b_cols + floor_bcast_col(c, y_cols, b_is_w, b_cols));
-    floor_store_from_f32(y, y_dt, tid, (cv != 0.0f) ? av : bv);
+    if (r >= floor_live_rows(win, fan, y_rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    float cv = floor_load_as_f32(cond, c_dt, static_cast<size_t>(floor_param_row(follows, 0u, r, off, c_is_w, c_rows)) * c_cols + floor_bcast_col(c, y_cols, c_is_w, c_cols));
+    float av = floor_load_as_f32(a, a_dt, static_cast<size_t>(floor_param_row(follows, 1u, r, off, a_is_w, a_rows)) * a_cols + floor_bcast_col(c, y_cols, a_is_w, a_cols));
+    float bv = floor_load_as_f32(b, b_dt, static_cast<size_t>(floor_param_row(follows, 2u, r, off, b_is_w, b_rows)) * b_cols + floor_bcast_col(c, y_cols, b_is_w, b_cols));
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * y_cols + c, (cv != 0.0f) ? av : bv);
 }
 
 __global__ void floor_fill_op(
@@ -663,25 +718,34 @@ __global__ void floor_fill_op(
     uint32_t y_dt,
     uint32_t rows,
     uint32_t cols,
-    float value
+    float value,
+    const uint32_t* __restrict__ win,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * cols;
     if (tid >= total) return;
-    floor_store_from_f32(y, y_dt, tid, value);
+    uint32_t r = static_cast<uint32_t>(tid / cols);
+    uint32_t c = static_cast<uint32_t>(tid % cols);
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(r + floor_row_offset(win, fan)) * cols + c, value);
 }
 
 __global__ void floor_iota_op(
     void* __restrict__ y,
     uint32_t y_dt,
     uint32_t rows,
-    uint32_t cols
+    uint32_t cols,
+    const uint32_t* __restrict__ win,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * cols;
     if (tid >= total) return;
+    uint32_t r = static_cast<uint32_t>(tid / cols);
     uint32_t c = static_cast<uint32_t>(tid % cols);
-    floor_store_from_f32(y, y_dt, tid, static_cast<float>(c));
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(r + floor_row_offset(win, fan)) * cols + c, static_cast<float>(c));
 }
 
 __global__ void floor_peer_op(
@@ -693,16 +757,24 @@ __global__ void floor_peer_op(
     uint32_t y_dt,
     uint32_t rows,
     uint32_t x_cols,
-    uint32_t y_cols
+    uint32_t y_cols,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * y_cols;
     if (tid >= total) return;
     uint32_t r = static_cast<uint32_t>(tid / y_cols);
-    uint32_t idx = static_cast<uint32_t>(floor_load_as_f32(at, at_dt, tid));
+    uint32_t c = static_cast<uint32_t>(tid % y_cols);
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    uint32_t xr = floor_param_row(follows, 0u, r, off, 0u, 0u);
+    uint32_t ar = floor_param_row(follows, 1u, r, off, 0u, 0u);
+    uint32_t idx = static_cast<uint32_t>(floor_load_as_f32(at, at_dt, static_cast<size_t>(ar) * y_cols + c));
     if (idx >= x_cols) idx = 0u;
-    float v = floor_load_as_f32(x, x_dt, static_cast<size_t>(r) * x_cols + idx);
-    floor_store_from_f32(y, y_dt, tid, v);
+    float v = floor_load_as_f32(x, x_dt, static_cast<size_t>(xr) * x_cols + idx);
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * y_cols + c, v);
 }
 
 // axis_kind: 0 = Row ([R, W] -> [R, 1]), 1 = Head(param) ([R, W] -> [R, W/param]),
@@ -718,14 +790,19 @@ __global__ void floor_reduce_op(
     uint32_t y_cols,
     uint32_t axis_kind,
     uint32_t axis_param,
-    uint32_t op_code
+    uint32_t op_code,
+    const uint32_t* __restrict__ win,
+    uint32_t follows,
+    uint32_t fan
 ) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(rows) * y_cols;
     if (tid >= total) return;
     uint32_t r = static_cast<uint32_t>(tid / y_cols);
     uint32_t oc = static_cast<uint32_t>(tid % y_cols);
-    size_t row_base = static_cast<size_t>(r) * x_cols;
+    if (r >= floor_live_rows(win, fan, rows)) return;
+    const uint32_t off = floor_row_offset(win, fan);
+    size_t row_base = static_cast<size_t>(floor_param_row(follows, 0u, r, off, 0u, 0u)) * x_cols;
 
     float acc = (op_code == 0u) ? 0.0f : ((op_code == 1u) ? -3.402823466e38f : 3.402823466e38f);
     if (axis_kind == 0u) {
@@ -752,7 +829,7 @@ __global__ void floor_reduce_op(
             else acc = fminf(acc, v);
         }
     }
-    floor_store_from_f32(y, y_dt, tid, acc);
+    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * y_cols + oc, acc);
 }
 
 }  // extern "C"
@@ -1005,6 +1082,32 @@ fn launch_1d(
     Ok(())
 }
 
+/// Where a floor launch's rows sit under a recorded body's staged window
+/// (`[rows, row_offset, lanes, lane_offset]`, at `win`): which of its
+/// parameters lay their rows at the plane's base (bit `k` the launch's `k`th
+/// parameter; [`Staged::RESULT`] its result, a fill's or an iota's always),
+/// and the rows a token takes. The
+/// floor's kernels are blind to the window otherwise, and would land a
+/// recorded body's rows from the plane's first instead of the window's.
+/// [`Staged::NONE`]: planes cut to the launch's rows already, as eager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Staged {
+    pub win: u64,
+    pub follows: u32,
+    pub fan: u32,
+}
+
+impl Staged {
+    /// The result's bit in `follows`.
+    pub const RESULT: u32 = 1 << 31;
+
+    pub const NONE: Self = Self {
+        win: 0,
+        follows: 0,
+        fan: 1,
+    };
+}
+
 /// Normalize operand `(rows, cols)` for Layer-0 floor broadcast kernels.
 ///
 /// 1D parameter weights `[C]` are stored by `weights::rectangle` as
@@ -1024,6 +1127,7 @@ fn floor_operand_shape(t: crate::kernels_cuda::Tensor, is_weight: bool) -> (u32,
 }
 
 /// Layer 0 Reference Floor dispatch for any `Elemwise::Binary`.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_binary(
     ctx: &crate::kernels_cuda::Ctx,
     x: crate::kernels_cuda::Tensor,
@@ -1032,6 +1136,7 @@ pub fn dispatch_binary(
     y_is_weight: bool,
     z: crate::kernels_cuda::Tensor,
     op: poem_ir::BinaryOp,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1065,7 +1170,12 @@ pub fn dispatch_binary(
         let (mut yr, mut yc) = floor_operand_shape(y, y_is_weight);
         let mut yw = u32::from(y_is_weight);
         let (mut zr, mut zc) = (z.rows, z.width);
-        let mut params: [*mut core::ffi::c_void; 15] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 18] = [
             (&raw mut px).cast(),
             (&raw mut py).cast(),
             (&raw mut pz).cast(),
@@ -1081,6 +1191,9 @@ pub fn dispatch_binary(
             (&raw mut zr).cast(),
             (&raw mut zc).cast(),
             (&raw mut op_code).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1121,11 +1234,12 @@ pub fn dispatch_binary(
             y_is_weight,
             &mut dst,
             op_code,
+            staged,
         )
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, x, x_is_weight, y, y_is_weight, z, op);
+        let _ = (ctx, x, x_is_weight, y, y_is_weight, z, op, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.binary",
         })
@@ -1137,6 +1251,7 @@ pub fn dispatch_cast(
     ctx: &crate::kernels_cuda::Ctx,
     x: crate::kernels_cuda::Tensor,
     y: crate::kernels_cuda::Tensor,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1147,13 +1262,21 @@ pub fn dispatch_cast(
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut cols) = (y.rows, y.width);
-        let mut params: [*mut core::ffi::c_void; 6] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 9] = [
             (&raw mut px).cast(),
             (&raw mut py).cast(),
             (&raw mut x_dt).cast(),
             (&raw mut y_dt).cast(),
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1165,11 +1288,11 @@ pub fn dispatch_cast(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
-        crate::kernels_cuda::elemwise::pointwise::floor_cast(ctx, x, &mut dst)
+        crate::kernels_cuda::elemwise::pointwise::floor_cast(ctx, x, &mut dst, staged)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, x, y);
+        let _ = (ctx, x, y, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.cast",
         })
@@ -1182,6 +1305,7 @@ pub fn dispatch_unary(
     x: crate::kernels_cuda::Tensor,
     y: crate::kernels_cuda::Tensor,
     op: poem_ir::UnaryOp,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1213,7 +1337,12 @@ pub fn dispatch_unary(
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut cols) = (y.rows, y.width);
-        let mut params: [*mut core::ffi::c_void; 7] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 10] = [
             (&raw mut px).cast(),
             (&raw mut py).cast(),
             (&raw mut x_dt).cast(),
@@ -1221,6 +1350,9 @@ pub fn dispatch_unary(
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
             (&raw mut op_code).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1253,11 +1385,11 @@ pub fn dispatch_unary(
             U::Atan => 17,
         };
         let mut dst = y;
-        crate::kernels_cuda::elemwise::pointwise::floor_unary(ctx, x, &mut dst, op_code)
+        crate::kernels_cuda::elemwise::pointwise::floor_unary(ctx, x, &mut dst, op_code, staged)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, x, y, op);
+        let _ = (ctx, x, y, op, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.unary",
         })
@@ -1275,6 +1407,7 @@ pub fn dispatch_select(
     b: crate::kernels_cuda::Tensor,
     b_is_weight: bool,
     y: crate::kernels_cuda::Tensor,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1296,7 +1429,12 @@ pub fn dispatch_select(
         let (mut br, mut bc) = floor_operand_shape(b, b_is_weight);
         let mut bw = u32::from(b_is_weight);
         let (mut yr, mut yc) = (y.rows, y.width);
-        let mut params: [*mut core::ffi::c_void; 19] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 22] = [
             (&raw mut pc).cast(),
             (&raw mut pa).cast(),
             (&raw mut pb).cast(),
@@ -1316,6 +1454,9 @@ pub fn dispatch_select(
             (&raw mut bw).cast(),
             (&raw mut yr).cast(),
             (&raw mut yc).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1342,11 +1483,22 @@ pub fn dispatch_select(
             b,
             b_is_weight,
             &mut dst,
+            staged,
         )
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, cond, c_is_weight, a, a_is_weight, b, b_is_weight, y);
+        let _ = (
+            ctx,
+            cond,
+            c_is_weight,
+            a,
+            a_is_weight,
+            b,
+            b_is_weight,
+            y,
+            staged,
+        );
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.select",
         })
@@ -1358,6 +1510,7 @@ pub fn dispatch_fill(
     ctx: &crate::kernels_cuda::Ctx,
     y: crate::kernels_cuda::Tensor,
     value: f32,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1369,12 +1522,15 @@ pub fn dispatch_fill(
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
-        let mut params: [*mut core::ffi::c_void; 5] = [
+        let (mut pwin, mut fan) = (staged.win, staged.fan);
+        let mut params: [*mut core::ffi::c_void; 7] = [
             (&raw mut py).cast(),
             (&raw mut y_dt).cast(),
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
             (&raw mut value).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1386,11 +1542,11 @@ pub fn dispatch_fill(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
-        crate::kernels_cuda::elemwise::pointwise::fill(ctx, value, &mut dst)
+        crate::kernels_cuda::elemwise::pointwise::fill(ctx, value, &mut dst, staged)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, y, value);
+        let _ = (ctx, y, value, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.fill",
         })
@@ -1401,6 +1557,7 @@ pub fn dispatch_fill(
 pub fn dispatch_iota(
     ctx: &crate::kernels_cuda::Ctx,
     y: crate::kernels_cuda::Tensor,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1411,11 +1568,14 @@ pub fn dispatch_iota(
         };
         let mut py = y.ptr;
         let (mut rows, mut cols) = (y.rows, y.width);
-        let mut params: [*mut core::ffi::c_void; 4] = [
+        let (mut pwin, mut fan) = (staged.win, staged.fan);
+        let mut params: [*mut core::ffi::c_void; 6] = [
             (&raw mut py).cast(),
             (&raw mut y_dt).cast(),
             (&raw mut rows).cast(),
             (&raw mut cols).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1427,11 +1587,11 @@ pub fn dispatch_iota(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
-        crate::kernels_cuda::elemwise::pointwise::iota(ctx, &mut dst)
+        crate::kernels_cuda::elemwise::pointwise::iota(ctx, &mut dst, staged)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, y);
+        let _ = (ctx, y, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.iota",
         })
@@ -1444,6 +1604,7 @@ pub fn dispatch_peer(
     x: crate::kernels_cuda::Tensor,
     at: crate::kernels_cuda::Tensor,
     y: crate::kernels_cuda::Tensor,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1456,7 +1617,12 @@ pub fn dispatch_peer(
         };
         let (mut px, mut pat, mut py) = (x.ptr, at.ptr, y.ptr);
         let (mut rows, mut xc, mut yc) = (y.rows, x.width, y.width);
-        let mut params: [*mut core::ffi::c_void; 9] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 12] = [
             (&raw mut px).cast(),
             (&raw mut pat).cast(),
             (&raw mut py).cast(),
@@ -1466,6 +1632,9 @@ pub fn dispatch_peer(
             (&raw mut rows).cast(),
             (&raw mut xc).cast(),
             (&raw mut yc).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1477,11 +1646,11 @@ pub fn dispatch_peer(
     #[cfg(feature = "rocm")]
     {
         let mut dst = y;
-        crate::kernels_cuda::elemwise::pointwise::floor_peer(ctx, x, at, &mut dst)
+        crate::kernels_cuda::elemwise::pointwise::floor_peer(ctx, x, at, &mut dst, staged)
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, x, at, y);
+        let _ = (ctx, x, at, y, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.peer",
         })
@@ -1495,6 +1664,7 @@ pub fn dispatch_reduce(
     y: crate::kernels_cuda::Tensor,
     op: poem_ir::ReduceOp,
     axis: poem_ir::ReduceAxis,
+    staged: Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     {
@@ -1515,7 +1685,12 @@ pub fn dispatch_reduce(
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut xc, mut yc) = (y.rows, x.width, y.width);
-        let mut params: [*mut core::ffi::c_void; 10] = [
+        let Staged {
+            win: mut pwin,
+            mut follows,
+            mut fan,
+        } = staged;
+        let mut params: [*mut core::ffi::c_void; 13] = [
             (&raw mut px).cast(),
             (&raw mut py).cast(),
             (&raw mut x_dt).cast(),
@@ -1526,6 +1701,9 @@ pub fn dispatch_reduce(
             (&raw mut axis_kind).cast(),
             (&raw mut axis_param).cast(),
             (&raw mut op_code).cast(),
+            (&raw mut pwin).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         launch_1d(
             ctx,
@@ -1548,12 +1726,12 @@ pub fn dispatch_reduce(
         };
         let mut dst = y;
         crate::kernels_cuda::elemwise::pointwise::floor_reduce(
-            ctx, x, &mut dst, axis_kind, axis_param, op_code,
+            ctx, x, &mut dst, axis_kind, axis_param, op_code, staged,
         )
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, x, y, op, axis);
+        let _ = (ctx, x, y, op, axis, staged);
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.reduce",
         })
@@ -1906,7 +2084,13 @@ mod tests {
         let (mut p_x, mut p_y) = (d_x as u64, d_y as u64);
         let (mut x_dt, mut y_dt) = (0u32, 0u32);
         let (mut rv, mut cv, mut op) = (rows, cols, 17u32);
-        let mut params: [*mut c_void; 7] = [
+        // An eager launch: no staged window, its planes cut to its rows.
+        let Staged {
+            win: mut p_win,
+            mut follows,
+            mut fan,
+        } = Staged::NONE;
+        let mut params: [*mut c_void; 10] = [
             (&raw mut p_x).cast(),
             (&raw mut p_y).cast(),
             (&raw mut x_dt).cast(),
@@ -1914,6 +2098,9 @@ mod tests {
             (&raw mut rv).cast(),
             (&raw mut cv).cast(),
             (&raw mut op).cast(),
+            (&raw mut p_win).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         // SAFETY: `func` is the loaded `floor_unary_op`; `params` points to live argument storage matching its ABI, and device pointers are freed after synchronizing.
         unsafe {
@@ -1985,7 +2172,7 @@ mod tests {
                 dtype::Dtype::I64,
             ] {
                 let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
-                match dispatch_fill(&ctx, t, 1.0) {
+                match dispatch_fill(&ctx, t, 1.0, Staged::NONE) {
                     Ok(()) => {}
                     Err(crate::kernels_cuda::Error::Unsupported { op }) => {
                         return Err(format!(
@@ -2005,7 +2192,7 @@ mod tests {
                         ));
                     }
                 }
-                match dispatch_iota(&ctx, t) {
+                match dispatch_iota(&ctx, t, Staged::NONE) {
                     Ok(()) => {}
                     Err(crate::kernels_cuda::Error::Unsupported { op }) => {
                         return Err(format!(
@@ -2131,9 +2318,18 @@ mod tests {
         ];
         if dtypes.iter().all(|&dt| {
             let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
-            all_binary
-                .iter()
-                .all(|&op| is_supported(dispatch_binary(&ctx, t, false, t, false, t, op)))
+            all_binary.iter().all(|&op| {
+                is_supported(dispatch_binary(
+                    &ctx,
+                    t,
+                    false,
+                    t,
+                    false,
+                    t,
+                    op,
+                    Staged::NONE,
+                ))
+            })
         }) {
             supported.insert("elemwise.binary");
         }
@@ -2141,14 +2337,14 @@ mod tests {
         if dtypes.iter().all(|&dt| {
             let src = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
             let dst = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dtype::Dtype::F32);
-            is_supported(dispatch_cast(&ctx, src, dst))
+            is_supported(dispatch_cast(&ctx, src, dst, Staged::NONE))
         }) {
             supported.insert("elemwise.cast");
         }
 
         if dtypes.iter().all(|&dt| {
             let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
-            is_supported(dispatch_fill(&ctx, t, 1.0))
+            is_supported(dispatch_fill(&ctx, t, 1.0, Staged::NONE))
         }) {
             supported.insert("elemwise.fill");
         }
@@ -2168,7 +2364,7 @@ mod tests {
 
         if dtypes.iter().all(|&dt| {
             let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
-            is_supported(dispatch_iota(&ctx, t))
+            is_supported(dispatch_iota(&ctx, t, Staged::NONE))
         }) {
             supported.insert("elemwise.iota");
         }
@@ -2177,7 +2373,7 @@ mod tests {
             let x = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
             let at = crate::kernels_cuda::Tensor::new(0x2000, 4, 8, dtype::Dtype::I32);
             let y = crate::kernels_cuda::Tensor::new(0x3000, 4, 8, dt);
-            is_supported(dispatch_peer(&ctx, x, at, y))
+            is_supported(dispatch_peer(&ctx, x, at, y, Staged::NONE))
         }) {
             supported.insert("elemwise.peer");
         }
@@ -2197,7 +2393,7 @@ mod tests {
             all_reduce_ops.iter().all(|&op| {
                 all_reduce_axes.iter().all(|&(axis, y_cols)| {
                     let y = crate::kernels_cuda::Tensor::new(0x2000, 4, y_cols, dt);
-                    is_supported(dispatch_reduce(&ctx, x, y, op, axis))
+                    is_supported(dispatch_reduce(&ctx, x, y, op, axis, Staged::NONE))
                 })
             })
         }) {
@@ -2209,7 +2405,17 @@ mod tests {
             let a = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
             let b = crate::kernels_cuda::Tensor::new(0x3000, 4, 16, dt);
             let y = crate::kernels_cuda::Tensor::new(0x4000, 4, 16, dt);
-            is_supported(dispatch_select(&ctx, c, false, a, false, b, false, y))
+            is_supported(dispatch_select(
+                &ctx,
+                c,
+                false,
+                a,
+                false,
+                b,
+                false,
+                y,
+                Staged::NONE,
+            ))
         }) {
             supported.insert("elemwise.select");
         }
@@ -2239,7 +2445,7 @@ mod tests {
             let y = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
             all_unary
                 .iter()
-                .all(|&op| is_supported(dispatch_unary(&ctx, x, y, op)))
+                .all(|&op| is_supported(dispatch_unary(&ctx, x, y, op, Staged::NONE)))
         }) {
             supported.insert("elemwise.unary");
         }

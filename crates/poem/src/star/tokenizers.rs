@@ -5,18 +5,13 @@
 //! vocabulary is read from: candidates tried in order, each a path relative to
 //! the checkpoint's directory or `"gguf:tokenizer.ggml"`, the tokenizer tables
 //! of the checkpoint's own GGUF metadata.
-//!
-//! The `tokenizer` global is still callable as the older
-//! `tokenizer(markers = ..., pinned = ..., parts = ...)` of a package's specs.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::LazyLock;
 
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::{Globals, GlobalsBuilder, Methods, MethodsBuilder, MethodsStatic};
-use starlark::eval::{Arguments, Evaluator};
+use starlark::environment::{GlobalsBuilder, Methods, MethodsBuilder, MethodsStatic};
 use starlark::starlark_simple_value;
 use starlark::values::UnpackValue;
 use starlark::values::dict::UnpackDictEntries;
@@ -49,8 +44,7 @@ impl fmt::Display for SpecValue {
 #[starlark_value(type = "tokenizer_spec")]
 impl<'v> StarlarkValue<'v> for SpecValue {}
 
-/// The `tokenizer` global: callable as the older constructor, and the
-/// namespace of the tokenizer kinds.
+/// The `tokenizer` global: the namespace of the tokenizer kinds.
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct Namespace;
 
@@ -62,32 +56,8 @@ impl fmt::Display for Namespace {
     }
 }
 
-/// The older constructor the namespace answers a call with.
-static LEGACY: LazyLock<Globals> = LazyLock::new(|| {
-    GlobalsBuilder::new()
-        .with(crate::star::manifest::legacy_tokenizer)
-        .build()
-});
-
 #[starlark_value(type = "tokenizer")]
 impl<'v> StarlarkValue<'v> for Namespace {
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        args.no_positional_args(eval.heap())?;
-        let named = args.names_map()?;
-        let named: Vec<(&str, Value<'v>)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        let legacy = LEGACY
-            .iter()
-            .find_map(|(name, value)| (name == "tokenizer").then_some(value))
-            .expect("the older constructor is registered")
-            .to_value();
-        eval.eval_function(legacy, &[], &named)
-    }
-
     fn get_methods() -> Option<&'static Methods> {
         static RES: MethodsStatic = MethodsStatic::new("tokenizer", kinds);
         Some(RES.methods())

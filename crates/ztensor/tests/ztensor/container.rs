@@ -510,7 +510,7 @@ fn a_plane_states_the_format_and_role_it_holds() {
     assert_eq!(read("b"), Some(scales));
     let b = src.tensor("b").unwrap().attributes().unwrap().clone();
     assert_eq!(b.get("band").and_then(cbor::Value::as_u64), Some(16));
-    // An older artifact's plane states nothing of it.
+    // A plane written without it states nothing of it.
     assert_eq!(read("c"), None);
 
     // Ill-formed, refused.

@@ -248,7 +248,7 @@ fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
     }
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

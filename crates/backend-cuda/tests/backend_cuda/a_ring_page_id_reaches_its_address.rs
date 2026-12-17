@@ -20,7 +20,7 @@ fn a_ring_page_id_reaches_its_address() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "gemma4-e4b-mini-l6",
+        "gemma4(layers=6,size=e4b,vision=false)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

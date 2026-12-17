@@ -4,7 +4,7 @@
 //! `strsim` to compute pairwise similarity between the extracted answers and
 //! selects the most central (consensus) answer.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::tokenizer::TextDecoder;
 use serde::Deserialize;

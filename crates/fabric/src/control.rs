@@ -90,6 +90,10 @@ pub struct WorkerInfo {
     /// Coupled EP group membership (`None` for independent `--dp` replicas).
     #[serde(default)]
     pub ep_group: Option<EpGroupMember>,
+    /// The path prefixes its `[routes]` mount, by which a gateway routes a
+    /// request that names no model.
+    #[serde(default)]
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +173,9 @@ pub struct RoutableWorker {
     /// Coupled EP fault domain (`None` for independent `--dp` replicas).
     #[serde(default)]
     pub ep_group: Option<EpGroupMember>,
+    /// The path prefixes it serves ([`WorkerInfo::routes`]).
+    #[serde(default)]
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +532,7 @@ mod tests {
                     ep_rank: 0,
                     ep_size: 2,
                 }),
+                routes: vec!["/v1".into(), "/v1/images".into()],
             }],
         };
 

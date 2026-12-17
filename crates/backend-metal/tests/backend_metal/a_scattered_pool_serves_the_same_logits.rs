@@ -53,7 +53,7 @@ pub(super) fn write_serving(path: &Path, trace: &Trace) {
         .collect();
     emit::write(
         path,
-        &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         16384,
         &objects,
@@ -205,17 +205,10 @@ pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
     drop(source);
     let container = dir.join(format!("{name}.serving.zt"));
     if !container.exists() {
-        let tiled: Vec<&str> = trace
-            .params
-            .iter()
-            .filter(|param| param.dtype == Dtype::U4g64tiled)
-            .map(|param| param.name.as_str())
-            .collect();
         checkpoint::testkit::artifact::import(
             &floats,
             &imported,
-            &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
-            &tiled,
+            &checkpoint::layout::Records::canonical(),
             &container,
         )
         .unwrap_or_else(|why| panic!("{name} imports: {why}"));
@@ -935,7 +928,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen3-micro-text", "qwen35_tiny"] {
+    for model in ["qwen35(size=micro)", "qwen35(size=tiny)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -1002,19 +995,19 @@ fn a_refused_evacuation_moves_nothing() {
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen3-micro-text", false);
+    check("qwen35(size=micro)", false);
 }
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l1", false);
+    check("gemma4(layers=1,size=e4b,vision=false)", false);
 }
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35_tiny", true);
+    check("qwen35(size=tiny)", true);
 }
 
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
@@ -1050,8 +1043,8 @@ fn a_pool_over_buffers_serves_the_same_logits() {
         return;
     }
     let _over = OverBuffers::cap();
-    check("qwen3-micro-text", false);
-    check("qwen35_tiny", true);
+    check("qwen35(size=micro)", false);
+    check("qwen35(size=tiny)", true);
 }
 
 /// The range over four buffers or fewer, every buffer past the first reached
@@ -1067,10 +1060,10 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         return;
     }
     for (model, hybrid) in [
-        ("qwen3-micro-text", false),
-        ("qwen35-tiny", true),
-        ("lfm2_moe_24b_a2b_mini", true),
-        ("nemotron_h_nano_mini", true),
+        ("qwen35(size=micro)", false),
+        ("qwen35(size=tiny)", true),
+        ("lfm2_moe(layers=5,size=24b_a2b)", true),
+        ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
         for buffers in [2, 4] {
             check_placed(
@@ -1099,7 +1092,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "qwen35_tiny";
+    let model = "qwen35(size=tiny)";
     const CHUNK: u64 = 256 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()
@@ -1132,7 +1125,7 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let name = "qwen38-flash-next-mini-bf16-kv-bf16";
+    let name = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);

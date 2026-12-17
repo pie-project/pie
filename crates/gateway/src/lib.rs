@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
 use crate::admission::AdmissionDecision;
-use crate::blob::{BlobStore, GatewayOriginStore};
+use crate::blob::GatewayOriginStore;
 use crate::policy::By;
 use crate::route::RoutingHandle;
 use crate::session::{AdmitReject, DispatchFail, Facts, Sessions, TurnRouter};
@@ -73,6 +73,11 @@ pub struct GatewayState {
     pub sessions: Sessions,
     pub workers: WorkerRegistry,
     pub router: Arc<policy::Cluster>,
+    /// The bodies of this replica's in-flight requests too large to send
+    /// inline.
+    pub blobs: Arc<GatewayOriginStore>,
+    /// The routing table, for what model a request is for.
+    pub routing: RoutingHandle,
 }
 
 struct RouteBackend {
@@ -402,7 +407,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         workers.clone(),
     );
     let sessions = Sessions::new(Arc::new(RouteBackend {
-        routing,
+        routing: routing.clone(),
         workers: workers.clone(),
         located: Mutex::default(),
         router: router.clone(),
@@ -446,12 +451,13 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         }
         other => other,
     };
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(GatewayOriginStore::new(format!("http://{origin_addr}")));
+    let blobs = GatewayOriginStore::new(format!("http://{origin_addr}"));
     let state = GatewayState {
         sessions: sessions.clone(),
         workers: workers.clone(),
         router,
+        blobs: blobs.clone(),
+        routing,
     };
 
     let worker_server = worker::serve(config.worker_listen, sessions, workers)

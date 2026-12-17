@@ -1,94 +1,39 @@
 //! The Inkling driver: Inkling, Inkling-Small and Inkling 2 chat over the
 //! OpenAI, Anthropic and Gemini APIs. Every part of a turn is a message of
-//! its own, framed by special tokens ([`template`]); the deployment's
-//! `driver_args` say which of two forms the release writes.
+//! its own, framed by special tokens ([`template`]); the route's
+//! `args` say which of two forms the release writes.
 //!
-//! `main` reads the gateway's envelope into a request ([`inferlet_wire`]),
-//! renders its prompt ([`template`], [`prompt`]), and generates each choice
-//! in one flat loop over [`inferlet::step`]: fire, take a token, classify it
-//! ([`demux`]), stop where the turn ends, and send the frames the wire's
-//! stream functions answer. Nothing calls back into it.
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the template's ([`template`], [`prompt`]), the answer read
+//! by its [`demux`].
 
-pub mod demux;
-pub mod frame;
+pub use compat::formats::inkling::demux;
+pub use compat::formats::inkling::frame;
 pub mod prompt;
-pub use chat::formats::inkling as template;
+pub use compat::formats::inkling as template;
 
-use std::cell::RefCell;
+use compat::turn::{Named, Opened};
 
-use chat::relay::Relay;
-use chat::reply::{logprob, sampling, token};
-use inferlet::demux::Event;
-use inferlet::eta::Pipeline;
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
-use inferlet::holdback::HoldBack;
-use inferlet::step::{self, Generation};
 use inferlet::tokenizer::token_id;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{
-    ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, ResponseFormat, Token, ToolCall, ToolChoice, call_id, emit_error, emit_json,
-    parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
-    sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
-};
 
 use crate::demux::{Demux, Marks};
 use crate::frame::{Framing, Held, Kind, Need};
 use crate::template::{Format, STOPS};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|args| Model::load(args).map(drop)) {
-        return Ok(answer);
-    }
-    let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
-    let short_id = match &envelope.continuation {
-        Some(continued) => continued.id.clone(),
-        None => inferlet::runtime::instance_id()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(12)
-            .collect(),
-    };
-    let host = Host {
-        short_id: short_id.clone(),
-        created: envelope.time,
-        model: inferlet::model::name(),
-        prefix_tokens: 0,
-    };
-    let n = req.options.n;
-    // Several choices generate side by side: their frames go out plain.
-    let (continuable, continues) = if n > 1 {
-        (false, None)
-    } else {
-        (envelope.continuable, envelope.continuation.clone())
-    };
-    let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
-    // The release's form of the template: its model's fact, never the request's.
-    let model =
-        Model::load(&envelope.driver_args).map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let continued = continues.map(|c| c.tokens).unwrap_or_default();
-
-    let outcomes = chat::join_all((0..n).map(|index| {
-        let choice = req.choice_request(index);
-        let (protocol, host, model, relay) = (&protocol, &host, &model, &relay);
-        let continued = &continued;
-        async move { generate(protocol, choice, host, model, relay, continued).await }
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
-
-    if protocol.streams(&req) {
-        relay
-            .borrow_mut()
-            .send(sse_done(&protocol, &req, &host, &outcomes));
-        return Ok(String::new());
-    }
-    Ok(emit_json(&protocol, &req, &host, &outcomes))
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = 0;
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -101,15 +46,12 @@ struct Model {
 }
 
 impl Model {
-    fn load(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, token_id)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(
-        driver_args: &serde_json::Value,
-        id: impl Fn(&str) -> Option<u32>,
-    ) -> Result<Self, String> {
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -119,7 +61,7 @@ impl Model {
             })
         };
         Ok(Self {
-            format: Format::of_args(driver_args)?,
+            format: Format::of_args(args)?,
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             marks: Marks::find(id)?,
         })
@@ -214,21 +156,16 @@ fn only(ids: &[u32], words: usize) -> Vec<u32> {
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
+    use compat::guide::Format as Answer;
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
         let frame = Framing::new(model.marks, kind, model.format.cues());
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
-    if req.forces_tool_call() {
-        if req.response_format != ResponseFormat::Text {
-            return Err(
-                "a forced tool call and a response_format cannot both constrain one response"
-                    .into(),
-            );
-        }
-        let names: Vec<String> = req
-            .callable_tools()
+    if let Some(forced) = compat::guide::forced(req)? {
+        let names: Vec<String> = forced
+            .callable
             .iter()
             .filter_map(|tool| {
                 let tool: serde_json::Value = serde_json::from_str(tool).ok()?;
@@ -241,34 +178,19 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
         }
         let grammars = std::iter::once(frame::names_grammar(&names))
             .chain(names.iter().map(|name| frame::call_grammar(name)))
-            .map(|source| Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}")))
+            .map(|source| compat::guide::calls(&source))
             .collect::<Result<_, _>>()?;
-        // A tool named is called once; `required` may call several times.
-        let one = matches!(req.tool_choice, ToolChoice::Named(_));
+        let one = forced.one;
         return framed(Kind::Calls { names, one }, grammars);
     }
-    let grammar = match &req.response_format {
-        ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(tag) => {
-            tag.validate()?;
-            let structures = tag
-                .structures
-                .iter()
-                .map(|s| trigger::Structure {
-                    begin: s.begin.clone(),
-                    schema: s.schema.clone(),
-                    end: s.end.clone(),
-                })
-                .collect();
-            // A grammar could end where a message or the turn could.
-            let mut ends = stops.to_vec();
-            ends.push(model.marks.end);
-            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::by(tag)));
+    let grammar = match compat::guide::format(req)? {
+        Answer::Text => return Ok(None),
+        // A grammar could end where a message or the turn could.
+        Answer::Tag(tag) => {
+            let ends = [stops, &[model.marks.end]].concat();
+            return Ok(Some(compat::guide::tag(tag, ends)));
         }
-        ResponseFormat::JsonObject => Grammar::json(),
-        ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-            .map_err(|e| format!("response_format schema: {e:?}"))?,
+        Answer::Document(grammar) => grammar,
     };
     if !raw {
         return framed(Kind::Answer, vec![grammar]);
@@ -276,432 +198,83 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     Ok(Some(Guide::whole(&grammar, stops)))
 }
 
-/// The tokens so far, read: content on its way out passes the stop-sequence
-/// filter, and what the filter lets through is the content.
-struct Output {
-    demux: Demux,
-    /// The response's short id and the request's choice, which name its calls.
-    short_id: String,
-    choice: u32,
-    tool_calls: Vec<ToolCall>,
-    stops: HoldBack,
-    include_stop: bool,
-    content: String,
-    finish: Option<Finish>,
-    stop_sequence: Option<String>,
-    stop_token: Option<u32>,
-}
-
-/// Where a choice's events go: its stream's frames, out through the relay.
-struct Sink<'a> {
-    stream: Option<ChatStream>,
-    relay: &'a RefCell<Relay>,
-}
-
-impl Sink<'_> {
-    fn send(&mut self, frames: Vec<Frame>) {
-        if !frames.is_empty() {
-            self.relay.borrow_mut().send(frames);
-        }
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
+        // The release's form of the template: its model's fact, never the request's.
+        Self::of(args)
     }
 
-    fn event(&mut self, frames: impl FnOnce(&mut ChatStream) -> Vec<Frame>) {
-        if let Some(s) = self.stream.as_mut() {
-            let frames = frames(s);
-            self.send(frames);
-        }
-    }
-}
-
-impl Output {
-    fn new(req: &ChatRequest, demux: Demux, short_id: &str) -> Self {
-        Self {
-            demux,
-            short_id: short_id.into(),
-            choice: req.choice,
-            tool_calls: Vec::new(),
-            stops: HoldBack::new(req.stop.clone()),
-            include_stop: req.include_stop_str_in_output,
-            content: String::new(),
-            finish: None,
-            stop_sequence: None,
-            stop_token: None,
-        }
-    }
-
-    /// One token classified and out, content through the stop filter:
-    /// whether a stop sequence ended the content.
-    fn feed(&mut self, token: u32, sink: &mut Sink) -> bool {
-        let events = self.demux.feed(token);
-        self.deliver(events, sink)
-    }
-
-    /// The turn's `nth` token, sampled here or continued from where it ran:
-    /// whether it ended the turn.
-    fn token(
-        &mut self,
-        id: u32,
-        nth: usize,
+    fn open(
+        &self,
+        protocol: &ChatProtocol,
         req: &ChatRequest,
-        stops: &[u32],
-        sink: &mut Sink,
-    ) -> bool {
-        let Some((finish, stop_token)) = req.read_token(stops, id, nth, || self.feed(id, sink))
-        else {
-            return false;
-        };
-        self.finish = Some(finish);
-        self.stop_token = stop_token;
-        true
+        host: &Host,
+    ) -> Result<Opened<Named<Demux>>, String> {
+        // A grammar that cannot be built and a conversation the template
+        // refuses are the request's mistakes, a 400 in its protocol's shape.
+        let invalid = |e: String| emit_error(protocol.invalid(e));
+        let guide = guide(req, self).map_err(invalid)?;
+        let prompt = prompt::build(req, self.format).map_err(invalid)?;
+        let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+        let callable = !req.callable_tools().is_empty();
+        let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
+        let demux = Demux::new(self.marks, bytes, callable, raw);
+        Ok(Opened {
+            prompt,
+            guide,
+            read: Named::new(demux, host, req),
+        })
     }
-
-    fn deliver(&mut self, events: Vec<Event>, sink: &mut Sink) -> bool {
-        for event in events {
-            match event {
-                Event::Text(text) => {
-                    let released = self.stops.push(&text);
-                    self.text(&released.text, sink);
-                    if let Some(hit) = released.hit {
-                        let marker = self.stops.marker(hit).to_string();
-                        if self.include_stop {
-                            self.text(&marker, sink);
-                        }
-                        self.finish = Some(Finish::StopSequence);
-                        self.stop_sequence = Some(marker);
-                        return true;
-                    }
-                }
-                Event::Reasoning(text) => sink.event(|s| sse_reasoning(s, &text)),
-                Event::ReasoningEnd => sink.event(sse_reasoning_end),
-                Event::ToolCall { name, arguments } => {
-                    let call = ToolCall {
-                        id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
-                        name,
-                        arguments,
-                    };
-                    sink.event(|s| sse_tool_call(s, &call));
-                    self.tool_calls.push(call);
-                }
-            }
-        }
-        false
-    }
-
-    /// The generation ended: what was held goes out, calls among it.
-    fn end(&mut self, sink: &mut Sink) {
-        if self.stop_sequence.is_some() {
-            return;
-        }
-        let held = self.demux.finish();
-        if !self.deliver(held, sink) {
-            let rest = self.stops.flush();
-            self.text(&rest, sink);
-        }
-    }
-
-    fn text(&mut self, text: &str, sink: &mut Sink) {
-        if !text.is_empty() {
-            self.content.push_str(text);
-            sink.event(|s| sse_content(s, text));
-        }
-    }
-}
-
-/// One choice, start to finish: its prompt, its generation a token at a
-/// time, and the frames it streams on the way.
-async fn generate(
-    protocol: &ChatProtocol,
-    req: ChatRequest,
-    host: &Host,
-    model: &Model,
-    relay: &RefCell<Relay>,
-    continued: &[u32],
-) -> Result<Finished, String> {
-    let streaming = protocol.streams(&req);
-    // Ahead of the stream's first frame: a grammar that cannot be built and
-    // a conversation the template refuses are the request's mistakes, a
-    // 400 in its protocol's shape.
-    let invalid = |e: String| emit_error(protocol.invalid(e));
-    let mut matcher = guide(&req, model).map_err(invalid)?;
-    let mut prompt = prompt::build(&req, model.format).map_err(invalid)?;
-    let prompt_len = prompt.tokens.len();
-    let mut sink = Sink {
-        stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
-        relay,
-    };
-    if let Some(s) = sink.stream.as_mut() {
-        let frames = sse_start(s, prompt_len);
-        sink.send(frames);
-    }
-    // A turn continued here goes on after what the client was sent.
-    prompt.tokens.extend_from_slice(continued);
-    let mut generated = 0;
-    let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
-    let callable = !req.callable_tools().is_empty();
-    let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
-    let demux = Demux::new(model.marks, bytes, callable, raw);
-    let mut out = Output::new(&req, demux, &host.short_id);
-    let ids = req.return_token_ids;
-    let prompt_token_ids = if ids {
-        prompt.tokens[..prompt_len].to_vec()
-    } else {
-        Vec::new()
-    };
-    if ids && let Some(s) = sink.stream.as_mut() {
-        sse_prompt_tokens(s, &prompt_token_ids);
-    }
-    let mut token_ids: Vec<u32> = Vec::new();
-    // The guide stands where the turn stood, or its grammar would begin again
-    // in the middle of the answer.
-    if let Some(guide) = matcher.as_mut() {
-        guide.replay(continued)?;
-    }
-    // What the client was sent passes through the decoders, the stop filter
-    // and the stream again, whose frames the client has (the relay drops
-    // them), so they all stand where they stood.
-    let mut ended = false;
-    for &token in continued {
-        if ids {
-            token_ids.push(token);
-            if let Some(s) = sink.stream.as_mut() {
-                sse_tokens(s, &[token]);
-            }
-        }
-        generated += 1;
-        ended = out.token(token, generated, &req, &model.stops, &mut sink);
-        if ended {
-            break;
-        }
-    }
-    ended |= matcher.as_ref().is_some_and(Guide::is_terminated);
-
-    let mut prompt_logprobs = Vec::new();
-    let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
-    let budget = req.max_tokens.saturating_sub(continued.len());
-    let mut sampled = 0usize;
-    let ran: Result<(), String> = async {
-        // Nothing is left of it: it ends as it would have where it ran.
-        if ended || budget == 0 {
-            // The client has its prompt's scores, whose frame is one of those
-            // the relay drops.
-            if !continued.is_empty()
-                && req.sampling.prompt_logprobs.is_some()
-                && let Some(s) = sink.stream.as_mut()
-            {
-                let frames = sse_prompt_logprobs(s, &[]);
-                sink.send(frames);
-            }
-            return Ok(());
-        }
-        let s = sampling(&req.sampling);
-        let pipe = Pipeline::new();
-        // Drafting where it pays: greedy (or sampled under
-        // `speculative_sampled`, by temperature alone), with nothing a
-        // draft cannot carry (penalties, a grammar, logprobs).
-        let sampled_at = (s.temperature > 0.0).then_some((s.temperature, s.seed));
-        let draft = (req.sampling.speculative
-            && (sampled_at.is_none() || (req.sampling.speculative_sampled && s.untruncated()))
-            && !s.penalized()
-            && matcher.is_none()
-            && s.logprobs.is_none()
-            && s.prompt_logprobs.is_none())
-        .then(|| step::drafter(&pipe))
-        .flatten();
-        let mut generation = match draft {
-            Some(draft) => {
-                let (m, anchor) =
-                    step::dflash_prefill(pipe, &prompt.tokens, &prompt.ends, draft, sampled_at)
-                        .await?;
-                Generation::Drafted {
-                    m: Box::new(m),
-                    anchor,
-                    first: true,
-                }
-            }
-            None => {
-                let mask = matcher.as_ref().map(Guide::mask);
-                let run = step::prefill(
-                    pipe,
-                    step::Prompt {
-                        tokens: &prompt.tokens,
-                        images: &[],
-                        ends: &prompt.ends,
-                    },
-                    s,
-                    budget,
-                    mask.as_deref(),
-                )
-                .await?;
-                Generation::Plain(Box::new(run))
-            }
-        };
-        if let Generation::Plain(run) = &mut generation
-            && req.sampling.prompt_logprobs.is_some()
-        {
-            // The first prompt token has no score; each after it the row before its.
-            let scored = std::mem::take(&mut run.prompt_logprobs);
-            prompt_logprobs = prompt.tokens[..prompt_len]
-                .iter()
-                .zip(std::iter::once(None).chain(scored.into_iter().map(Some)))
-                .map(|(&id, lp)| (token(id), lp.map(logprob)))
-                .collect();
-            if let Some(s) = sink.stream.as_mut() {
-                let frames = sse_prompt_logprobs(s, &prompt_logprobs);
-                sink.send(frames);
-            }
-        }
-        'generation: loop {
-            // The next tokens: a fire's one, or a drafted round's kept
-            // proposals and the target's own.
-            let batch: Vec<(u32, Option<step::Logprob>)> = match &mut generation {
-                Generation::Plain(run) => {
-                    while step::wants_fire(run) {
-                        let mask = matcher.as_ref().map(Guide::mask);
-                        step::fire(run, mask.as_deref())?;
-                    }
-                    match step::take(run).await? {
-                        Some(next) => vec![next],
-                        None => break,
-                    }
-                }
-                Generation::Drafted { m, anchor, first } => {
-                    let tokens = if std::mem::take(first) {
-                        vec![*anchor]
-                    } else {
-                        match step::dflash_width(m) {
-                            None => vec![step::dflash_plain(m, *anchor).await?],
-                            Some(width) => step::step_dflash(m, *anchor, width).await?,
-                        }
-                    };
-                    *anchor = *tokens.last().unwrap_or(anchor);
-                    tokens.into_iter().map(|t| (t, None)).collect()
-                }
-            };
-            for (id, lp) in batch {
-                sampled += 1;
-                if let Some(m) = matcher.as_mut() {
-                    m.accept(id)?;
-                }
-                // One token's turn: named, counted, ended on a stop, classified.
-                relay.borrow_mut().note(id);
-                if ids {
-                    token_ids.push(id);
-                    if let Some(s) = sink.stream.as_mut() {
-                        sse_tokens(s, &[id]);
-                    }
-                }
-                if let Some(lp) = lp {
-                    let step = (token(id), logprob(lp));
-                    if let Some(s) = sink.stream.as_mut() {
-                        sse_logprobs(s, std::slice::from_ref(&step));
-                    }
-                    logprobs.push(step);
-                }
-                generated += 1;
-                let ended = out.token(id, generated, &req, &model.stops, &mut sink);
-                // A drafted generation keeps its own count of the budget.
-                let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
-                if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {
-                    match &mut generation {
-                        Generation::Plain(run) => step::stop(run),
-                        Generation::Drafted { m, .. } => step::dflash_stop(m),
-                    }
-                    break 'generation;
-                }
-            }
-        }
-        Ok(())
-    }
-    .await;
-    // Stopped by the host, it ends here with what it sampled.
-    let mut stop_reason = None;
-    if let Err(e) = ran {
-        match step::stopped(&e) {
-            Some(reason) => stop_reason = Some(reason),
-            None => return Err(e),
-        }
-    }
-    let cached_tokens = inferlet::session::cached_tokens() as usize;
-    out.end(&mut sink);
-
-    let mut finish = match out.finish {
-        _ if stop_reason.is_some() => Finish::Abort,
-        Some(f) => f,
-        None if matcher.as_ref().is_some_and(Guide::is_terminated) => Finish::Stop,
-        None => Finish::Length,
-    };
-    if finish == Finish::Stop && !out.tool_calls.is_empty() {
-        finish = Finish::ToolCalls;
-    }
-    let continued = continued.len();
-    let mut outcome = Finished::new(finish, std::mem::take(&mut out.content));
-    outcome.stop_sequence = out.stop_sequence.take();
-    outcome.stop_token = out.stop_token;
-    outcome.stop_reason = stop_reason;
-    outcome.prompt_tokens = prompt.tokens.len() - continued;
-    outcome.cached_tokens = cached_tokens.min(prompt.tokens.len() - continued);
-    outcome.completion_tokens = sampled + continued;
-    outcome.reasoning = std::mem::take(&mut out.demux.reasoning_text);
-    outcome.tool_calls = std::mem::take(&mut out.tool_calls);
-    outcome.logprobs = logprobs;
-    outcome.prompt_logprobs = prompt_logprobs;
-    outcome.prompt_token_ids = prompt_token_ids;
-    outcome.token_ids = token_ids;
-    if let Some(s) = sink.stream.as_mut() {
-        let frames = sse_finish(s, &outcome);
-        sink.send(frames);
-    }
-    Ok(outcome)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
+    use compat::{ChatStream, sse_content, sse_reasoning};
+    use inferlet::demux::Event;
     use serde_json::json;
 
-    /// A reply over `answer`: its content, reasoning and calls, streamed as
-    /// its frames or whole.
-    fn reply(answer: &[u32], streamed: bool) -> (Output, String) {
+    /// The request a reply over an answer answers: one that can call `f`.
+    fn request(streamed: bool) -> ChatRequest {
         let mut req = ChatRequest::new(Vec::new());
         req.tools = vec![json!({"function": {"name": "f"}}).to_string()];
         req.stream = streamed;
+        req
+    }
+
+    /// A reply over `answer`, whole: its content, reasoning and calls.
+    fn reply(answer: &[u32]) -> compat::turn::Answer {
+        let req = request(false);
+        let read = |host: &Host| Named::new(Demux::new(MARKS, bytes, true, false), host, &req);
+        compat::turn::answer(&req, read, answer.iter().copied(), None)
+    }
+
+    /// The frames a streamed reply over `answer` sends of its text.
+    fn frames(answer: &[u32]) -> String {
+        let req = request(true);
         let host = Host {
             short_id: "x".into(),
             created: 0,
             model: "m".into(),
             prefix_tokens: 0,
         };
-        let relay = RefCell::new(Relay::new(false, None, "x".into()));
-        let stream = ChatStream::new(&ChatProtocol::OpenAiChat, &req, &host);
+        let mut stream = ChatStream::new(&ChatProtocol::OpenAiChat, &req, &host);
+        let mut demux = Demux::new(MARKS, bytes, true, false);
         let mut frames = String::new();
-        let mut sink = Sink {
-            stream: None,
-            relay: &relay,
-        };
-        let mut out = Output::new(&req, Demux::new(MARKS, bytes, true, false), "x");
-        if streamed {
-            // What the sink would send, kept.
-            let mut stream = stream;
-            for &token in answer {
-                for event in out.demux.feed(token) {
-                    frames.push_str(&format!(
-                        "{:?}",
-                        match event {
-                            Event::Text(s) => sse_content(&mut stream, &s),
-                            Event::Reasoning(s) => sse_reasoning(&mut stream, &s),
-                            _ => Vec::new(),
-                        }
-                    ));
-                }
+        for &token in answer {
+            for event in demux.feed(token) {
+                frames.push_str(&format!(
+                    "{:?}",
+                    match event {
+                        Event::Text(s) => sse_content(&mut stream, &s),
+                        Event::Reasoning(s) => sse_reasoning(&mut stream, &s),
+                        _ => Vec::new(),
+                    }
+                ));
             }
-        } else {
-            for &token in answer {
-                out.feed(token, &mut sink);
-            }
-            out.end(&mut sink);
         }
-        (out, frames)
+        frames
     }
 
     #[test]
@@ -719,16 +292,16 @@ mod tests {
         ]);
         // Inkling's prompt already holds the first token; Inkling 2's does not.
         for answer in [&answer[..], &answer[1..]] {
-            let (out, _) = reply(answer, false);
+            let out = reply(answer);
             assert_eq!(out.content, "On it.");
-            assert_eq!(out.demux.reasoning_text, "why");
+            assert_eq!(out.reasoning, "why");
             let calls: Vec<_> = out
                 .tool_calls
                 .iter()
                 .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
                 .collect();
             assert_eq!(calls, [("call_x_0", "f", r#"{"a":1}"#)]);
-            let (_, frames) = reply(answer, true);
+            let frames = frames(answer);
             assert!(frames.contains("reasoning") && !frames.contains("mark_"));
         }
     }

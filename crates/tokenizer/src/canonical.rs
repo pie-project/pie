@@ -170,8 +170,7 @@ enum PipelineDescriptor {
         dummy_prefix: DummyPrefixDescriptor,
         #[serde(default)]
         strip_decoder_marker: bool,
-        /// The normalizer's steps before spaces become markers; an artifact
-        /// baked before they were kept ran none.
+        /// The normalizer's steps before spaces become markers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         normalizers: Vec<crate::normalize::StepDescriptor>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -183,14 +182,10 @@ enum PipelineDescriptor {
         replacement: String,
         prepend_always: bool,
         unk_id: u32,
-        /// The normalizer's steps; an artifact baked before they were kept
-        /// stated none and collapsed space runs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        normalizers: Option<Vec<crate::normalize::StepDescriptor>>,
-        /// `whole`, `metaspace` or `whitespace` ([`crate::UnigramSplit`]);
-        /// an artifact baked before it was kept walked the text whole.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        split: Option<String>,
+        /// The normalizer's steps.
+        normalizers: Vec<crate::normalize::StepDescriptor>,
+        /// `whole`, `metaspace`, `whitespace` or `words` ([`crate::UnigramSplit`]).
+        split: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         byte_fallback: bool,
     },
@@ -216,8 +211,7 @@ struct AddedTokenDescriptor {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
-    /// Whether the model states it as text; an artifact baked before it was
-    /// kept states none.
+    /// Whether the model states it as text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     text: bool,
 }
@@ -320,21 +314,17 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             replacement: replacement.clone(),
             prepend_always: *prepend_always,
             unk_id: scores.unk_id(),
-            normalizers: Some(
-                normalizers
-                    .iter()
-                    .map(crate::normalize::Step::describe)
-                    .collect(),
-            ),
-            split: Some(
-                match split {
-                    crate::UnigramSplit::Whole => "whole",
-                    crate::UnigramSplit::Metaspace => "metaspace",
-                    crate::UnigramSplit::Whitespace => "whitespace",
-                    crate::UnigramSplit::Words => "words",
-                }
-                .to_string(),
-            ),
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::describe)
+                .collect(),
+            split: match split {
+                crate::UnigramSplit::Whole => "whole",
+                crate::UnigramSplit::Metaspace => "metaspace",
+                crate::UnigramSplit::Whitespace => "whitespace",
+                crate::UnigramSplit::Words => "words",
+            }
+            .to_string(),
             byte_fallback: scores.byte_fallback(),
         },
         Pipeline::WordPiece {
@@ -535,25 +525,16 @@ fn rebuild_pipeline(
                     Ok((piece, score))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let normalizers = match normalizers {
-                Some(steps) => steps
-                    .iter()
-                    .map(crate::normalize::Step::rebuild)
-                    .collect::<Result<Vec<_>>>()?,
-                None => vec![crate::normalize::Step::rebuild(
-                    &crate::normalize::StepDescriptor::Replace {
-                        literal: None,
-                        regex: Some(" {2,}".to_string()),
-                        content: " ".to_string(),
-                    },
-                )?],
-            };
-            let split = match split.as_deref() {
-                None | Some("whole") => crate::UnigramSplit::Whole,
-                Some("metaspace") => crate::UnigramSplit::Metaspace,
-                Some("whitespace") => crate::UnigramSplit::Whitespace,
-                Some("words") => crate::UnigramSplit::Words,
-                Some(other) => anyhow::bail!("a Unigram split {other:?}"),
+            let normalizers = normalizers
+                .iter()
+                .map(crate::normalize::Step::rebuild)
+                .collect::<Result<Vec<_>>>()?;
+            let split = match split.as_str() {
+                "whole" => crate::UnigramSplit::Whole,
+                "metaspace" => crate::UnigramSplit::Metaspace,
+                "whitespace" => crate::UnigramSplit::Whitespace,
+                "words" => crate::UnigramSplit::Words,
+                other => anyhow::bail!("a Unigram split {other:?}"),
             };
             Pipeline::Unigram {
                 scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id, byte_fallback)?,

@@ -1,8 +1,8 @@
 //! What a request types stays text: a marker spelled in any of its fields
 //! gives the prompt a plain word there gives.
 
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -64,12 +64,15 @@ fn shown(tokens: &[u32]) -> String {
 }
 
 fn request(body: &Value) -> ChatRequest {
-    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
     parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
 }
 
 fn written(body: &Value) -> String {
-    let prompt = prompt::build_with(&request(body), encode, |_| Ok((vec![PICTURE], ()))).unwrap();
+    let prompt = prompt::build_with(&request(body), encode, |_| {
+        Ok((inferlet::pieces::Span::from(vec![PICTURE]), ()))
+    })
+    .unwrap();
     shown(&prompt.tokens)
 }
 

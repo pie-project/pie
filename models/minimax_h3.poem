@@ -1,181 +1,55 @@
-# MiniMax H3: FL2VA (joint video-and-audio diffusion transformer) and Image
-# (audio-disabled 6-step image diffusion transformer), each paired with the
-# Qwen3-VL text encoder, plus their miniatures without the text encoder.
+# MiniMax H3 as a program: `minimax_h3(c)` is the model of dimensions `c`,
+# each size's in `SIZES`. FL2VA, a joint video-and-audio diffusion transformer,
+# or Image, its audio-disabled image transformer (`c.has_audio`), each with,
+# where `c.has_te` states it, the Qwen3-VL text encoder. Its readings:
+# `text` (the encoder's), `denoise` and `schedule`, the flow schedule it
+# samples under: FL2VA's video grid at a static shift of 12, Image's six
+# pinned sigmas resampled to the steps asked, and the audio and reference
+# streams each on a grid of their own shift. Its projections and the
+# encoder's table are the group `proj`, held at the deployment's precision.
+# `def model(size)` is the program its argument names (`-a size=image`); a
+# release is read onto it by importers/minimax_h3.star.
 
-load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/schedules.poem", "stream_flow_sigmas")
+load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/schedules.poem", "stream_flow_sigmas")
+load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "minimax-h3-fl2va",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "minimax_h3",
-        layers = 50,
-        vocab = 151936,
-        dim = 5376,
-        heads = 56,
-        head_dim = 128,
-        inter = 14336,
-        blocks = 50,
-        refiners = 2,
-        text_dim = 5120,
-        t_freq = 256,
-        t_hidden = 5376,
-        t_dim = 2688,
-        rope_freqs = 16,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        audio_channels = 32,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 4,
-        video_shift = 12.0,
-        audio_shift = 3.0,
-        train_steps = 1,
-        steps = 50,
-        pinned_sigmas = None,
-        has_audio = True,
-        has_te = True,
-        te_hidden = 5120,
-        te_vocab = 151936,
-        te_q_heads = 64,
-        te_kv_heads = 8,
-        te_head_dim = 128,
-        te_inter = 25600,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 50,
-    ),
-    spec(
-        "minimax-h3-image",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "minimax_h3",
-        layers = 50,
-        vocab = 151936,
-        dim = 5376,
-        heads = 56,
-        head_dim = 128,
-        inter = 14336,
-        blocks = 50,
-        refiners = 2,
-        text_dim = 5120,
-        t_freq = 256,
-        t_hidden = 5376,
-        t_dim = 2688,
-        rope_freqs = 16,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 1,
-        video_shift = 12.0,
-        train_steps = 1,
-        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
-        has_audio = False,
-        has_te = True,
-        te_hidden = 5120,
-        te_vocab = 151936,
-        te_q_heads = 64,
-        te_kv_heads = 8,
-        te_head_dim = 128,
-        te_inter = 25600,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 50,
-    ),
-    spec(
-        "minimax-h3-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "minimax_h3",
-        layers = 3,
-        vocab = 0,
-        dim = 128,
-        heads = 2,
-        head_dim = 64,
-        inter = 256,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 64,
-        t_freq = 32,
-        t_hidden = 128,
-        t_dim = 64,
-        rope_freqs = 8,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        audio_channels = 32,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 4,
-        video_shift = 12.0,
-        audio_shift = 3.0,
-        train_steps = 1,
-        steps = 50,
-        pinned_sigmas = None,
-        has_audio = True,
-        has_te = False,
-    ),
-    spec(
-        "minimax-h3-image-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "minimax_h3",
-        layers = 3,
-        vocab = 0,
-        dim = 128,
-        heads = 2,
-        head_dim = 64,
-        inter = 256,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 64,
-        t_freq = 32,
-        t_hidden = 128,
-        t_dim = 64,
-        rope_freqs = 8,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 1,
-        video_shift = 12.0,
-        train_steps = 1,
-        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
-        has_audio = False,
-        has_te = False,
-    ),
-]
+# Qwen3-VL's, the text encoder's: byte-level BPE, its 151643 merges'
+# vocabulary then 26 added tokens.
+QWEN3_TEXT_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|image_pad|>": 151655,
+    },
+    roles = {"pad": "<|endoftext|>"},
+)
 
 # Submodules: Qwen3 text encoder, joint video/audio DiT attention and SwiGLU
 # MLP, refiner and per-modality adaLN denoiser blocks, and 3-D RoPE position
 # computation.
 
-def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks, kv_dtype):
+def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, banks),
-        k = linear(hidden, kv_heads * head_dim, banks),
-        v = linear(hidden, kv_heads * head_dim, banks),
-        o = linear(q_heads * head_dim, hidden, banks),
+        q = linear(hidden, q_heads * head_dim, group = "proj"),
+        k = linear(hidden, kv_heads * head_dim, group = "proj"),
+        v = linear(hidden, kv_heads * head_dim, group = "proj"),
+        o = linear(q_heads * head_dim, hidden, group = "proj"),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, banks),
-        kv = state([tokens, 2, kv_heads, head_dim], kv_dtype),
+        mlp = swiglu(hidden, inter, group = "proj"),
+        kv = state([tokens, 2, kv_heads, head_dim]),
     )
 
     def forward(s, y, arm, plan, positions):
@@ -192,9 +66,9 @@ def qwen3_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks, k
 
     return module(s, forward)
 
-def qwen3_encoder(c, banks, kv_dtype):
+def qwen3_encoder(c):
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, banks),
+        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
         layers = [
             qwen3_layer(
                 c.te_hidden,
@@ -204,8 +78,6 @@ def qwen3_encoder(c, banks, kv_dtype):
                 c.te_inter,
                 c.te_theta,
                 c.te_eps,
-                banks,
-                kv_dtype,
             )
             for _ in range(c.te_layers)
         ],
@@ -225,17 +97,17 @@ def qwen3_encoder(c, banks, kv_dtype):
 
     return module(s, forward)
 
-def dit_attention(c, banks):
+def dit_attention(c):
     hd = c.head_dim
     inner = c.heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     rope_dims = [2 * c.rope_freqs, 2 * c.rope_freqs, 2 * c.rope_freqs, 0]
     rotary_dim = 6 * c.rope_freqs
     s = struct(
-        qkv = linear(c.dim, 3 * inner, banks),
+        qkv = linear(c.dim, 3 * inner, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(inner, c.dim, banks),
+        out = linear(inner, c.dim, group = "proj"),
     )
 
     def forward(s, x, g, positions):
@@ -259,10 +131,10 @@ def dit_attention(c, banks):
 
     return module(s, forward)
 
-def dit_mlp(c, banks):
+def dit_mlp(c):
     s = struct(
-        fc1 = linear(c.dim, 2 * c.inter, banks),
-        fc2 = linear(c.inter, c.dim, banks),
+        fc1 = linear(c.dim, 2 * c.inter, group = "proj"),
+        fc2 = linear(c.inter, c.dim, group = "proj"),
     )
 
     def forward(s, x):
@@ -270,12 +142,12 @@ def dit_mlp(c, banks):
 
     return module(s, forward)
 
-def refiner_block(c, banks):
+def refiner_block(c):
     s = struct(
         norm1 = rmsnorm(c.dim, eps = c.eps),
         norm2 = rmsnorm(c.dim, eps = c.eps),
-        attn = dit_attention(c, banks),
-        mlp = dit_mlp(c, banks),
+        attn = dit_attention(c),
+        mlp = dit_mlp(c),
     )
 
     def forward(s, x, geom):
@@ -284,14 +156,14 @@ def refiner_block(c, banks):
 
     return module(s, forward)
 
-def denoiser_block(c, banks):
+def denoiser_block(c):
     modality = {"latents": 0, "reference": 0, "audio": 2, "context": 1}
     s = struct(
         norm1 = rmsnorm(c.dim, eps = c.eps),
         norm2 = rmsnorm(c.dim, eps = c.eps),
-        attn = dit_attention(c, banks),
-        mlp = dit_mlp(c, banks),
-        adaln = [linear(c.t_dim, 6 * c.dim, banks, bias = True) for _ in range(3 if c.has_audio else 2)],
+        attn = dit_attention(c),
+        mlp = dit_mlp(c),
+        adaln = [linear(c.t_dim, 6 * c.dim, group = "proj", bias = True) for _ in range(3 if c.has_audio else 2)],
     )
 
     def forward(s, x, sides, lanes, joint, positions):
@@ -388,23 +260,23 @@ def rope_positions(c):
 
     return module(s, forward)
 
-def denoiser(c, banks):
+def denoiser(c):
     video_features = c.latent_channels * c.patch[0] * c.patch[1] * c.patch[2]
     slot = {"latents": 0, "context": 0, "reference": 1, "audio": 2}
     timestep_slots = 4
     s = struct(
-        video_patch = linear(video_features, c.dim, banks, bias = True),
-        audio_patch = linear(c.audio_channels, c.dim, banks, bias = True) if c.has_audio else None,
-        condition = linear(c.text_dim, c.dim, banks, bias = True),
-        t_in = linear(c.t_freq, c.t_hidden, banks, bias = True),
-        t_out = linear(c.t_hidden, c.t_dim, banks, bias = True),
-        refine = [refiner_block(c, banks) for _ in range(c.refiners)],
+        video_patch = linear(video_features, c.dim, group = "proj", bias = True),
+        audio_patch = linear(c.audio_channels, c.dim, group = "proj", bias = True) if c.has_audio else None,
+        condition = linear(c.text_dim, c.dim, group = "proj", bias = True),
+        t_in = linear(c.t_freq, c.t_hidden, group = "proj", bias = True),
+        t_out = linear(c.t_hidden, c.t_dim, group = "proj", bias = True),
+        refine = [refiner_block(c) for _ in range(c.refiners)],
         refine_norm = rmsnorm(c.dim, eps = c.eps),
-        blocks = [denoiser_block(c, banks) for _ in range(c.blocks)],
+        blocks = [denoiser_block(c) for _ in range(c.blocks)],
         final_norm = rmsnorm(c.dim, eps = c.eps),
-        final_adaln = linear(c.t_dim, 2 * c.dim, banks, bias = True),
-        video_out = linear(c.dim, video_features, banks, bias = True),
-        audio_out = linear(c.dim, c.audio_channels, banks, bias = True) if c.has_audio else None,
+        final_adaln = linear(c.t_dim, 2 * c.dim, group = "proj", bias = True),
+        video_out = linear(c.dim, video_features, group = "proj", bias = True),
+        audio_out = linear(c.dim, c.audio_channels, group = "proj", bias = True) if c.has_audio else None,
         rope = rope_positions(c),
     )
 
@@ -475,36 +347,6 @@ def denoiser(c, banks):
 
     return module(s, forward)
 
-# Root model: the text encoder's `text` reading and the `denoise` reading.
-
-def model(c, deploy):
-    banks = roles(deploy, "banks", exact = True).banks
-    rotary_dim = 6 * c.rope_freqs
-    if rotary_dim % 2 != 0 or rotary_dim > c.head_dim:
-        fail("the three rotary axes cover {} of a {}-wide head".format(rotary_dim, c.head_dim))
-    s = struct(
-        dit = denoiser(c, banks),
-        te = qwen3_encoder(c, banks, deploy.kv) if c.has_te else None,
-    )
-
-    def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise", "schedule"])
-        switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
-        switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        # Ahead of the towers, as FLUX.2's: the schedule its fact states, the
-        # audio and reference streams each on their own grid.
-        sampling_schedule(reading("schedule"), c)
-        if s.te != None:
-            s.te(reading("text"))
-        s.dit(reading("denoise"))
-
-    return module(s, forward)
-
-# The schedule its fact states, as a `schedule` reading: FL2VA's video grid
-# at its shift (the fact's pinned grid at `steps - 1` steps), Image's pinned
-# sigmas resampled to the steps asked; each other stream on its own shift.
-
 def sampling_schedule(arm, c):
     streams = [("audio", c.audio_shift), ("reference", 1.0)] if c.has_audio else [("reference", 1.0)]
     if c.pinned_sigmas != None:
@@ -512,151 +354,170 @@ def sampling_schedule(arm, c):
     else:
         stream_flow_sigmas(arm, 64, c.train_steps, shift = c.video_shift, streams = streams)
 
-# Domain metadata: video-audio (or image-only) latent space and shifted flow schedule.
-
-def generative(m):
-    c = m.spec
-    if c.pinned_sigmas != None:
-        pinned = c.pinned_sigmas
-    else:
-        n = max(c.steps, 2)
-        pinned = []
-        for i in range(n - 1):
-            base = 1.0 - float(i) / float(n - 1)
-            pinned.append(c.video_shift * base / (1.0 + (c.video_shift - 1.0) * base))
-    shifts = (
-        [("latents", c.video_shift), ("audio", c.audio_shift), ("reference", 1.0)]
-        if c.has_audio
-        else [("latents", c.video_shift), ("reference", 1.0)]
-    )
-    return generation(
-        latent = latent_space(
-            channels = c.latent_channels,
-            spatial_compression = c.spatial_compression,
-            temporal_compression = c.temporal_compression,
-            first_frames = 1,
-        ),
-        schedule = schedule(
-            "flow",
-            shift = c.video_shift,
-            train_steps = c.train_steps,
-            pinned_sigmas = pinned,
-            stream_shifts = shifts,
-        ),
+def minimax_h3(c):
+    """The MiniMax H3 model of dimensions `c`."""
+    rotary_dim = 6 * c.rope_freqs
+    if rotary_dim % 2 != 0 or rotary_dim > c.head_dim:
+        fail("the three rotary axes cover {} of a {}-wide head".format(rotary_dim, c.head_dim))
+    s = struct(
+        tokenizer = QWEN3_TEXT_TOKENIZER if c.has_te else None,
+        dit = denoiser(c),
+        te = qwen3_encoder(c) if c.has_te else None,
     )
 
-# How a MiniMax H3 checkpoint is laid out: a pipeline's components under
-# `dit.` and `te.`, or (for the miniature, which carries no text encoder) a
-# bare transformer state_dict. The fused qkv interleaves q, k and v head by
-# head, and the adaLN projections' slices come in another order.
+    def forward(s, inputs):
+        switch("reading", (["text"] if s.te != None else []) + ["denoise", "schedule"])
+        switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's.
+        sampling_schedule(reading("schedule"), c)
+        if s.te != None:
+            s.te(reading("text"))
+        s.dit(reading("denoise"))
 
-def checkpoints(m):
-    c = m.spec
+    return program(
+        s,
+        forward,
+        dims = c,
+        meta = {
+            "latent": {
+                "channels": c.latent_channels,
+                "spatial_compression": c.spatial_compression,
+                "temporal_compression": c.temporal_compression,
+                "first_frames": 1,
+            },
+        },
+    )
 
-    def read_biased(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # MiniMax H3 FL2VA: the joint video-and-audio DiT with its Qwen3-VL text encoder.
+    "fl2va": struct(
+        dim = 5376,
+        heads = 56,
+        head_dim = 128,
+        inter = 14336,
+        blocks = 50,
+        refiners = 2,
+        text_dim = 5120,
+        t_freq = 256,
+        t_hidden = 5376,
+        t_dim = 2688,
+        rope_freqs = 16,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        audio_channels = 32,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 4,
+        video_shift = 12.0,
+        audio_shift = 3.0,
+        train_steps = 1,
+        pinned_sigmas = None,
+        has_audio = True,
+        has_te = True,
+        te_hidden = 5120,
+        te_vocab = 151936,
+        te_q_heads = 64,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 25600,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 50,
+    ),
+    # MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
+    "image": struct(
+        dim = 5376,
+        heads = 56,
+        head_dim = 128,
+        inter = 14336,
+        blocks = 50,
+        refiners = 2,
+        text_dim = 5120,
+        t_freq = 256,
+        t_hidden = 5376,
+        t_dim = 2688,
+        rope_freqs = 16,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 1,
+        video_shift = 12.0,
+        train_steps = 1,
+        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
+        has_audio = False,
+        has_te = True,
+        te_hidden = 5120,
+        te_vocab = 151936,
+        te_q_heads = 64,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 25600,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 50,
+    ),
+    # MiniMax H3 FL2VA's miniature: two blocks, 128 wide, no text encoder.
+    "mini": struct(
+        dim = 128,
+        heads = 2,
+        head_dim = 64,
+        inter = 256,
+        blocks = 2,
+        refiners = 1,
+        text_dim = 64,
+        t_freq = 32,
+        t_hidden = 128,
+        t_dim = 64,
+        rope_freqs = 8,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        audio_channels = 32,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 4,
+        video_shift = 12.0,
+        audio_shift = 3.0,
+        train_steps = 1,
+        pinned_sigmas = None,
+        has_audio = True,
+        has_te = False,
+    ),
+    # MiniMax H3 Image's miniature: two blocks, 128 wide, no text encoder.
+    "image_mini": struct(
+        dim = 128,
+        heads = 2,
+        head_dim = 64,
+        inter = 256,
+        blocks = 2,
+        refiners = 1,
+        text_dim = 64,
+        t_freq = 32,
+        t_hidden = 128,
+        t_dim = 64,
+        rope_freqs = 8,
+        eps = 1e-5,
+        rope_theta = 10000.0,
+        latent_channels = 24,
+        patch = [1, 2, 2],
+        spatial_compression = 16,
+        temporal_compression = 1,
+        video_shift = 12.0,
+        train_steps = 1,
+        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
+        has_audio = False,
+        has_te = False,
+    ),
+}
 
-    def adaln_order(slices):
-        return {
-            2: [1, 0],
-            3: [1, 0, 2],
-            6: [1, 0, 2, 4, 3, 5],
-            9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
-        }[slices]
-
-    def reordered(e, order, width, axis = 0):
-        return concat(axis, [e.slice(axis, i * width, width) for i in order])
-
-    def modulation(reads, w, stem, order, width):
-        rows = lambda e: reordered(e, order, width)
-        reads.read_over(w.w, stem + ".weight", rows)
-        reads.read_over(w.bias, stem + ".bias", rows)
-
-    def read_attention(reads, a, stem):
-        name = stem + ".qkv_proj.weight"
-        raw_dtype = stored(name).raw
-        if raw_dtype == None:
-            fail("`{}`: `{}` is stored {}; a fused qkv bank is a raw plane".format(a.qkv.name, name, stored(name)))
-        heads = c.heads
-        group = c.head_dim * c.dim
-        want = a.qkv.shape
-
-        def interleaved(e):
-            grouped = e.transmute([3 * heads, group], raw(raw_dtype))
-            return concat(0, [grouped.stride(0, which, heads, 3) for which in range(3)]).transmute(want, raw(raw_dtype))
-
-        reads.read_over(a.qkv, name, interleaved)
-        reads.read(a.q_norm.w, stem + ".q_norm.weight")
-        reads.read(a.k_norm.w, stem + ".k_norm.weight")
-        reads.read(a.out, stem + ".out_proj.weight")
-
-    def read_block(reads, b, stem):
-        reads.read(b.norm1.w, stem + ".norm1.weight")
-        reads.read(b.norm2.w, stem + ".norm2.weight")
-        read_attention(reads, b.attn, stem + ".attn")
-        reads.read(b.mlp.fc1, stem + ".mlp.fc1.weight")
-        reads.read(b.mlp.fc2, stem + ".mlp.fc2.weight")
-
-    def read_te(reads, te, prefix):
-        reads.read(te.embed, prefix + "embed_tokens.weight")
-        for l, w in enumerate(te.layers):
-            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.q, n("self_attn.q_proj.weight"))
-            reads.read(w.k, n("self_attn.k_proj.weight"))
-            reads.read(w.v, n("self_attn.v_proj.weight"))
-            reads.read(w.o, n("self_attn.o_proj.weight"))
-            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-
-    def read(reads, m, prefix):
-        dit = m.dit
-        at = lambda tail: prefix + tail
-
-        read_biased(reads, dit.video_patch, at("video_patch_proj"))
-        if dit.audio_patch != None:
-            read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
-        read_biased(reads, dit.condition, at("condition_proj"))
-        read_biased(reads, dit.t_in, at("time_embedder.proj_in"))
-        read_biased(reads, dit.t_out, at("time_embedder.proj_out"))
-
-        for i, b in enumerate(dit.refine):
-            read_block(reads, b, at("token_refiner.blocks.{}".format(i)))
-        reads.read(dit.refine_norm.w, at("token_refiner.final_norm.weight"))
-
-        for i, b in enumerate(dit.blocks):
-            stem = at("blocks.{}".format(i))
-            read_block(reads, b, stem)
-            for k, w in enumerate(b.adaln):
-                base = k * 6
-                order = [base + s for s in adaln_order(6)]
-                modulation(reads, w, stem + ".adaln_proj.linear", order, c.dim)
-
-        reads.read(dit.final_norm.w, at("final_layer.norm.weight"))
-        modulation(reads, dit.final_adaln, at("final_layer.adaln_proj.linear"), adaln_order(2), c.dim)
-        read_biased(reads, dit.video_out, at("final_layer.video_out"))
-        if dit.audio_out != None:
-            read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
-
-        if m.te != None:
-            read_te(reads, m.te, "te.model.language_model.")
-
-    has_audio = m.dit.audio_patch != None
-    matches_audio = lambda p: has(p + "audio_patch_proj.weight") if has_audio else (has(p + "video_patch_proj.weight") and not has(p + "audio_patch_proj.weight"))
-    out = [checkpoint(
-        "hf",
-        recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
-        extra = lambda reads, m: read(reads, m, "dit."),
-    )]
-    if m.te == None:
-        out.append(checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: not has_prefix("dit.") and matches_audio(""),
-            extra = lambda reads, m: read(reads, m, ""),
-        ))
-    return out
+def model(size = "fl2va"):
+    """MiniMax H3 of the size `size` names (`SIZES`)."""
+    if size not in SIZES:
+        fail("MiniMax H3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return minimax_h3(SIZES[size])

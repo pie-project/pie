@@ -1662,7 +1662,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         #[starlark(default = NoneOr::None)] variants: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = false)] builtin: bool,
         #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let _ = pattern;
@@ -1752,7 +1751,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 manifest_source: ctx_src.clone(),
                 base_dir: ctx_base,
                 variants: parsed,
-                builtin_fallback: builtin,
             })
         } else {
             KernelImpl::Builtin
@@ -1795,41 +1793,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             });
         });
         Ok(NoneType)
-    }
-
-    // ---- Legacy pass constructor (concrete [u32; 3] dims, zero DimExpr) ----
-    fn launch_pass<'v>(
-        entry: &str,
-        grid: Star<'v>,
-        block: Star<'v>,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-    ) -> anyhow::Result<LaunchPassValue> {
-        Ok(LaunchPassValue {
-            pass: LaunchPass {
-                source: String::new(),
-                entry: entry.to_owned(),
-                grid: unpack_dim3(grid)?,
-                block: unpack_dim3(block)?,
-                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
-                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
-                cluster: 0,
-                cooperative: false,
-                arch_accelerated: false,
-                programmatic: false,
-                constants: Vec::new(),
-                threadgroup_mem: Vec::new(),
-                tier: 0,
-                page_strides_slot: None,
-                args: unpack_launch_args(args)?,
-                native: None,
-            },
-            step_key: None,
-            plan_bytes: 0,
-            scratch_bytes: 0,
-            zeroed_bytes: 0,
-        })
     }
 
     fn cuda_launch<'v>(
@@ -2190,7 +2153,6 @@ fn trace_star_alt<'v>(
 fn pattern_eval_globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         crate::star::package::base()
-            .with(crate::star::manifest::manifest)
             .with(crate::star::tokenizers::globals)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
@@ -2238,10 +2200,6 @@ const DEFAULT_MODEL_LIBS: &[(&str, &str)] = &[
     (
         "//lib/peft.poem",
         include_str!("../../../../models/lib/peft.poem"),
-    ),
-    (
-        "//lib/reads.poem",
-        include_str!("../../../../models/lib/reads.poem"),
     ),
     (
         "//lib/rope.poem",

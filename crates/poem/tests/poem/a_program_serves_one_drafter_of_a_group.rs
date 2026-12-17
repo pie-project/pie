@@ -60,7 +60,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;

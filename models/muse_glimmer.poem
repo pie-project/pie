@@ -1,111 +1,38 @@
-# Muse Glimmer 30B, and its eight-layer miniature, which reads the first
-# eight layers of the whole model's checkpoint.
+# Muse Glimmer: `def model(size, layers, kv_dtype)` is the program its
+# arguments name (`-a size=30b`), `muse_glimmer(c)` the model of dimensions
+# `c`; `layers`, a miniature's depth, reads the first layers of the whole
+# model's checkpoint.
+# A dense decoder of sliding-window layers with a full-attention layer every
+# `c.full_every`-th, gated attention and sandwich norms. Its weights state no
+# dtype: the deployment's precisions hold them, each projection in the group
+# `proj`, the table `table` and the head `head`. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by importers/muse_glimmer.star.
 
-load("//lib/attn.poem", "attend", "logit_softcap")
-load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
-load("//lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/attn.poem", "attend", "logit_softcap")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/peft.poem", "lora")
+load("./lib/text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
-TEMPLATE = template("atem")
-TOKENIZER = tokenizer(markers = [["<|eot|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>"]])
-
-SPECS = [
-    spec(
-        "muse-glimmer-30b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 52,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "muse-glimmer-30b-mini-l24",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 24,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "muse-glimmer-30b-mini-l8",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 8,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-    ),
-]
-
-# Muse Glimmer: a dense decoder of sliding-window layers with a full-attention
-# layer every fourth, gated attention and sandwich norms.
-
-def layer(l, c, proj, kv):
+def layer(l, c):
     full = l % c.full_every == c.full_every - 1
     q_w = c.q_heads * c.head_dim
     kv_w = c.kv_heads * c.head_dim
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(c.head_dim)))
     s = struct(
-        q = linear(c.hidden, q_w, proj),
-        k = linear(c.hidden, kv_w, proj),
-        v = linear(c.hidden, kv_w, proj),
-        gate = linear(c.hidden, q_w, proj),
-        o_proj = lora(linear(q_w, c.hidden, proj)),
-        kv = kv,
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        gate = linear(c.hidden, q_w, group = "proj"),
+        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
-        mlp = swiglu(c.hidden, c.inter, proj),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
     )
 
     def forward(s, y, inputs, positions, windows):
@@ -131,13 +58,15 @@ def layer(l, c, proj, kv):
 
     return module(s, forward)
 
-def model(c, deploy):
-    w = roles(deploy, "w", exact = True).w
-    n_layers = deploy.layers or c.layers
+def muse_glimmer(c, layers = None):
+    """The Muse Glimmer model of dimensions `c`, `layers` deep (`c.layers`
+    if none: a miniature reads its checkpoint's first layers)."""
+    layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, w),
-        lm_head = linear(c.hidden, c.vocab, w),
-        layers = [layer(l, c, w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(n_layers)],
+        tokenizer = MUSE_GLIMMER_TOKENIZER,
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        lm_head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [layer(l, c) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -150,39 +79,40 @@ def model(c, deploy):
         x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
-    return module(s, forward)
+    return program(s, forward, dims = c)
 
-# How a Muse Glimmer checkpoint is laid out: Hugging Face's names, the text
-# model under `model.language_model.`, and MLX's, under `language_model.model.`.
+# The sizes of the release, each its dimensions.
+SIZES = {
+    # Muse Glimmer 30B: a dense decoder, sliding-window layers with a full one
+    # every fourth.
+    "30b": struct(
+        vocab = 202048,
+        hidden = 6656,
+        layers = 52,
+        full_every = 4,
+        q_heads = 32,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 19968,
+        window = 2048,
+        theta = 500000.0,
+        qk_scale = 3.87,
+        softcap = 20.0,
+        output_multiplier = 0.19611613,
+        norm_eps = 1e-5,
+        post_norm_eps = 1e-8,
+    ),
+}
 
-def checkpoints(m):
-    def glimmer_checkpoint(name, trunk, lm_head):
-        t = lambda leaf: trunk + leaf
-        n = lambda leaf: t("layers.{l}." + leaf)
-        return checkpoint(
-            name,
-            recognizes = lambda checkpoint: has(trunk + "embed_tokens.weight"),
-            quantized = "read",
-            map = [
-                (t("embed_tokens.weight"), "embed"),
-                (t("norm.weight"), "final_norm.w"),
-                (lm_head, "lm_head"),
-                (n("input_layernorm.weight"), "layers.{l}.attn_norm.w"),
-                (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm.w"),
-                (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm.w"),
-                (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm.w"),
-                (n("self_attn.q_proj.weight"), "layers.{l}.q"),
-                (n("self_attn.k_proj.weight"), "layers.{l}.k"),
-                (n("self_attn.v_proj.weight"), "layers.{l}.v"),
-                (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
-                (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
-                (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
-                (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
-                (n("mlp.down_proj.weight"), "layers.{l}.mlp.down"),
-            ],
-        )
-
-    return [
-        glimmer_checkpoint("hf", "model.language_model.", "lm_head.weight"),
-        glimmer_checkpoint("mlx", "language_model.model.", "language_model.lm_head.weight"),
-    ]
+def model(size = "30b", layers = None, kv_dtype = None):
+    """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading the release's first layers); its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Muse Glimmer is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        fields = {k: getattr(c, k) for k in dir(c)}
+        fields["kv"] = getattr(dtype, kv_dtype)
+        c = struct(**fields)
+    return muse_glimmer(c, layers = layers)

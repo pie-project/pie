@@ -1,0 +1,597 @@
+//! The gateway relays every path outside `/_pie/*` to the driver its route
+//! mounts, knowing no API: the method, path, query, headers and body reach
+//! the worker as they came, and the driver's status, headers and body bytes
+//! are the reply. The gateway's own paths are under `/_pie/`, and a path
+//! there it serves nothing at is its 404, never a driver's.
+//!
+//! The workers here stand in for a runtime with routes mounted: each answers
+//! by the path it is handed, and refuses a path no route takes as the
+//! runtime does. Two serve different models, so a request reaching the
+//! right one proves its model chose it.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use client::{ClientMessage, ServeBody, ServerMessage};
+use fabric::control::{
+    Ack, DirectoryView, GatewayDecisions, GatewayInfo, Health, ProcessEvent, Role, RoutingTable,
+    WorkerInfo, WorkerStatus,
+};
+use fabric::gateway::{
+    Accepted, GatewayInboundClient, LINK_MAX_FRAME_BYTES, Request, Tokens, WorkerControl,
+    connect_gateway_link, dispatch_codec, until_link_lost,
+};
+use futures::StreamExt;
+use ids::{GatewayId, MemberId, ReqId, SessionId, WorkerId};
+use serde_json::{Value, json};
+use tarpc::serde_transport::tcp;
+use tarpc::server::{BaseChannel, Channel};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+#[derive(Clone)]
+struct EmbeddedControl(controller::Handle);
+
+impl gateway::GatewayControl for EmbeddedControl {
+    async fn register_gateway(&self, info: GatewayInfo) -> anyhow::Result<GatewayId> {
+        Ok(self.0.register_gateway(info).await)
+    }
+
+    async fn heartbeat(&self, id: MemberId) -> anyhow::Result<Ack> {
+        Ok(self.0.heartbeat(id).await)
+    }
+
+    fn routing_watch(&self) -> watch::Receiver<RoutingTable> {
+        self.0.gateway_watch()
+    }
+
+    async fn cluster_events(
+        &self,
+        gateway: GatewayId,
+        events: Vec<ProcessEvent>,
+    ) -> anyhow::Result<()> {
+        self.0.cluster_events(gateway, events);
+        Ok(())
+    }
+
+    fn decisions_watch(&self, gateway: GatewayId) -> watch::Receiver<GatewayDecisions> {
+        self.0.decisions_watch(gateway)
+    }
+
+    fn directory_watch(&self) -> watch::Receiver<DirectoryView> {
+        self.0.directory_watch()
+    }
+
+    async fn deregister_worker(&self, worker: WorkerId) -> anyhow::Result<()> {
+        self.0.deregister_worker(worker).await;
+        Ok(())
+    }
+}
+
+/// A request a worker was handed, with the model it serves.
+#[derive(Debug, Clone)]
+struct Handed {
+    model: String,
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// A body past the inline limit: its hash and size, and the reference
+    /// the request carried.
+    blob: Option<(String, u64, Vec<fabric::gateway::BlobRef>)>,
+}
+
+type Served = Arc<Mutex<Vec<Handed>>>;
+
+/// A worker serving `model` whose routes are this test's: see the module.
+#[derive(Clone)]
+struct DriverWorker {
+    worker_id: WorkerId,
+    model: String,
+    gateway: GatewayInboundClient,
+    served: Served,
+}
+
+/// A WAV header and a few samples: bytes no text decoding keeps whole.
+const SPEECH: [&[u8]; 2] = [
+    b"RIFF\x24\0\0\0WAVEfmt ",
+    &[0x00, 0xff, 0x80, 0x7f, 0xfe, 0x01],
+];
+
+impl DriverWorker {
+    /// What the driver mounted at `handed`'s path sends back for it.
+    fn answer(&self, corr_id: u32, handed: &Handed) -> Vec<ServerMessage> {
+        let head = |status: u16, content_type: &str| ServerMessage::ServeHead {
+            corr_id,
+            status,
+            headers: vec![
+                ("content-type".into(), content_type.into()),
+                ("x-driver".into(), self.model.clone()),
+            ],
+        };
+        let chunk = |data: &[u8]| ServerMessage::ServeChunk {
+            corr_id,
+            data: data.to_vec(),
+        };
+        let end = ServerMessage::ServeEnd { corr_id };
+        match handed.path.as_str() {
+            "/v1/rerank" | "/v1/models" => {
+                let echo = json!({
+                    "model": self.model,
+                    "method": handed.method,
+                    "query": handed.query,
+                    "body": String::from_utf8_lossy(&handed.body),
+                });
+                vec![
+                    head(200, "application/json"),
+                    chunk(echo.to_string().as_bytes()),
+                    end,
+                ]
+            }
+            "/v1/audio/speech" => [head(200, "audio/wav")]
+                .into_iter()
+                .chain(SPEECH.iter().map(|bytes| chunk(bytes)))
+                .chain([end])
+                .collect(),
+            "/custom/stream" => vec![
+                head(200, "text/event-stream"),
+                chunk(b"data: one\n\n"),
+                chunk(b"event: delta\ndata: {\"n\":2}\n\n"),
+                end,
+            ],
+            "/custom/teapot" => vec![head(418, "text/plain"), chunk(b"short and stout"), end],
+            "/custom/cut" => vec![
+                head(200, "text/plain"),
+                chunk(b"half"),
+                ServerMessage::ServeAbort {
+                    corr_id,
+                    reason: "the driver trapped".into(),
+                },
+            ],
+            other => vec![ServerMessage::Response {
+                corr_id,
+                ok: false,
+                result: format!("no route serves `{other}`"),
+            }],
+        }
+    }
+}
+
+impl WorkerControl for DriverWorker {
+    async fn dispatch(self, _: tarpc::context::Context, req: Request) -> Accepted {
+        let gw = self.gateway.clone();
+        let req_id = req.req_id;
+        let ClientMessage::Serve {
+            corr_id,
+            method,
+            path,
+            query,
+            headers,
+            body,
+            ..
+        } = req.message
+        else {
+            panic!("unexpected {:?}", req.message);
+        };
+        let (body, blob) = match body {
+            ServeBody::Inline(body) => (body.into_vec(), None),
+            ServeBody::Blob { hash, size } => (Vec::new(), Some((hash, size, req.blobs.clone()))),
+        };
+        let handed = Handed {
+            model: self.model.clone(),
+            method,
+            path,
+            query,
+            headers,
+            body,
+            blob,
+        };
+        self.served.lock().unwrap().push(handed.clone());
+        let answer = self.answer(corr_id, &handed);
+        tokio::spawn(async move {
+            for message in answer {
+                let _ = gw
+                    .push_tokens(until_link_lost(), req_id, Tokens::Chunk(message))
+                    .await;
+            }
+            let _ = gw.push_tokens(until_link_lost(), req_id, Tokens::Eos).await;
+        });
+        Accepted::Ok {
+            worker: self.worker_id,
+        }
+    }
+
+    async fn cancel(self, _: tarpc::context::Context, _: ReqId) {}
+    async fn set_executors(self, _: tarpc::context::Context, _: ReqId, _: Vec<WorkerId>) {}
+    async fn set_priority(
+        self,
+        _: tarpc::context::Context,
+        _: ReqId,
+        _: fabric::gateway::Priority,
+    ) {
+    }
+    async fn end_session(self, _: tarpc::context::Context, _: SessionId) {}
+    async fn drain(self, _: tarpc::context::Context) {}
+    async fn replicate(
+        self,
+        _: tarpc::context::Context,
+        _: Vec<[u8; 32]>,
+        _: String,
+    ) -> Result<u32, String> {
+        Ok(0)
+    }
+    async fn plex_session(self, _: tarpc::context::Context, _: String, _: Option<String>) {}
+    async fn share_groups(self, _: tarpc::context::Context, _: fabric::control::ShareGrants) {}
+    async fn memory_budgets(
+        self,
+        _: tarpc::context::Context,
+        _: fabric::control::BudgetDirectives,
+    ) {
+    }
+}
+
+struct Rig {
+    listen_addr: SocketAddr,
+    served: Served,
+    _gateway: gateway::GatewayHandle,
+    _ctrl: controller::Handle,
+}
+
+/// A gateway with a worker for each of `models`.
+async fn rig(models: &[&str]) -> Rig {
+    let ctrl = controller::embed(controller::Config::default());
+    let gw_cfg = gateway::Config {
+        listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        ..gateway::Config::default()
+    };
+    let gw = gateway::bind(gw_cfg, EmbeddedControl(ctrl.clone()))
+        .await
+        .expect("bind gateway");
+    let listen_addr = gw.listen_addr;
+    let worker_addr = gw.worker_addr;
+    let gateway = gw.into_handle();
+    let served = Served::default();
+
+    for model in models {
+        let worker_id = ctrl
+            .register_worker(WorkerInfo {
+                role: Role::Decode,
+                model: model.to_string(),
+                engine: "cpu".to_string(),
+                addr: "127.0.0.1:1".to_string(),
+                prior: None,
+                ep_group: None,
+                // Every path: the two pools tie, and the request names one.
+                routes: vec!["/".to_string()],
+            })
+            .await;
+        ctrl.report_worker(worker_id, WorkerStatus::default()).await;
+        let mut conn = tcp::connect(worker_addr, dispatch_codec);
+        conn.config_mut().max_frame_length(LINK_MAX_FRAME_BYTES);
+        let transport = conn.await.expect("connect worker to gateway");
+        let (server_half, inbound) = connect_gateway_link(transport);
+        inbound
+            .register(until_link_lost(), worker_id)
+            .await
+            .expect("register worker on gateway");
+        let mut routing = ctrl.gateway_watch();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if routing
+                    .borrow_and_update()
+                    .workers
+                    .iter()
+                    .any(|w| w.id == worker_id && w.health == Health::Healthy)
+                {
+                    break;
+                }
+                routing.changed().await.expect("routing watch open");
+            }
+        })
+        .await
+        .expect("worker became healthy");
+        let worker = DriverWorker {
+            worker_id,
+            model: model.to_string(),
+            gateway: inbound,
+            served: served.clone(),
+        };
+        tokio::spawn(
+            BaseChannel::with_defaults(server_half)
+                .execute(worker.serve())
+                .for_each_concurrent(None, |req| async move {
+                    tokio::spawn(req);
+                }),
+        );
+    }
+    Rig {
+        listen_addr,
+        served,
+        _gateway: gateway,
+        _ctrl: ctrl,
+    }
+}
+
+struct Reply {
+    status: u16,
+    headers: String,
+    body: Vec<u8>,
+    /// Whether the body came chunked, and then whether its last chunk came.
+    chunked: bool,
+    terminated: bool,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): {} {}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.lines().find_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+}
+
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(at) = raw.windows(2).position(|w| w == b"\r\n") {
+        let len = std::str::from_utf8(&raw[..at]).unwrap();
+        let len = usize::from_str_radix(len.split(';').next().unwrap().trim(), 16).unwrap();
+        if len == 0 {
+            break;
+        }
+        let Some(chunk) = raw.get(at + 2..at + 2 + len) else {
+            break;
+        };
+        out.extend_from_slice(chunk);
+        raw = raw.get(at + 2 + len + 2..).unwrap_or_default();
+    }
+    out
+}
+
+/// One HTTP/1.1 request to the gateway, its whole reply.
+async fn send(
+    rig: &Rig,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Reply {
+    let mut stream = TcpStream::connect(rig.listen_addr).await.expect("connect");
+    let mut head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        rig.listen_addr,
+        body.len()
+    );
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    head += "\r\n";
+    stream.write_all(head.as_bytes()).await.expect("write head");
+    // A body refused by its length may be cut off: its reply is read anyway.
+    let _ = stream.write_all(body).await;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 64 * 1024];
+        while let Ok(n @ 1..) = stream.read(&mut buf).await {
+            raw.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("a reply within 5s");
+    let at = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head and a body");
+    let headers = String::from_utf8(raw[..at].to_vec()).unwrap();
+    let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
+    let rest = &raw[at + 4..];
+    let chunked = headers
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body = if chunked {
+        dechunk(rest)
+    } else {
+        rest.to_vec()
+    };
+    Reply {
+        status,
+        headers,
+        body,
+        chunked,
+        terminated: rest.ends_with(b"0\r\n\r\n"),
+    }
+}
+
+const JSON: (&str, &str) = ("Content-Type", "application/json");
+
+impl Rig {
+    fn last(&self) -> Handed {
+        self.served
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a request was relayed")
+    }
+}
+
+/// A path reaches the driver of the model its body names, with its method,
+/// query, headers and body as they came; the driver's status, headers and
+/// bytes are the reply.
+#[tokio::test]
+async fn a_request_reaches_the_driver_of_the_model_it_names_as_it_came() {
+    let rig = rig(&["alpha", "org/beta"]).await;
+    let body = br#"{"model":"org/beta","query":"q","documents":["a","b"]}"#;
+    let reply = send(
+        &rig,
+        "POST",
+        "/v1/rerank?top_n=1&x=%2F",
+        &[
+            JSON,
+            ("Authorization", "Bearer secret"),
+            ("X-Plex-Tenant", "acme"),
+            ("X-Custom", "kept"),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("x-driver"), Some("org/beta"));
+    assert_eq!(reply.header("content-type"), Some("application/json"));
+    let answer = reply.json();
+    assert_eq!(answer["model"], "org/beta");
+    assert_eq!(answer["query"], "top_n=1&x=%2F");
+    let handed = rig.last();
+    assert_eq!(handed.model, "org/beta");
+    assert_eq!(handed.method, "POST");
+    assert_eq!(handed.path, "/v1/rerank");
+    assert_eq!(handed.body, body);
+    let names: Vec<&str> = handed.headers.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"x-custom"), "{names:?}");
+    assert!(names.contains(&"content-type"), "{names:?}");
+    for gone in ["authorization", "x-plex-tenant", "host", "content-length"] {
+        assert!(
+            !names.contains(&gone),
+            "{gone} reached the driver: {names:?}"
+        );
+    }
+    // The model header names it over the body.
+    let reply = send(
+        &rig,
+        "POST",
+        "/v1/rerank",
+        &[JSON, ("x-pie-model", "alpha")],
+        body,
+    )
+    .await;
+    assert_eq!(reply.header("x-driver"), Some("alpha"));
+}
+
+/// A driver's bytes are the reply's, whole: audio no text decoding keeps.
+#[tokio::test]
+async fn a_driver_s_bytes_are_the_reply_s() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "POST", "/v1/audio/speech", &[JSON], b"{}").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), Some("audio/wav"));
+    assert_eq!(reply.body, SPEECH.concat());
+}
+
+/// A stream the driver writes passes as it wrote it, and its status is the
+/// driver's own.
+#[tokio::test]
+async fn a_driver_s_stream_and_status_pass_as_they_are() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/custom/stream", &[], b"").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), Some("text/event-stream"));
+    assert_eq!(
+        String::from_utf8(reply.body).unwrap(),
+        "data: one\n\nevent: delta\ndata: {\"n\":2}\n\n"
+    );
+    let reply = send(&rig, "GET", "/custom/teapot", &[], b"").await;
+    assert_eq!(reply.status, 418);
+    assert_eq!(reply.body, b"short and stout");
+}
+
+/// A response the driver cuts short is cut short to the client: the body
+/// never ends as a whole one does.
+#[tokio::test]
+async fn a_response_cut_short_is_no_whole_one() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/custom/cut", &[], b"").await;
+    assert_eq!(reply.status, 200);
+    assert!(reply.chunked, "{}", reply.headers);
+    assert!(!reply.terminated, "a cut body ended as a whole one");
+}
+
+/// A path no route takes is a 404, and the gateway's model list is no
+/// longer its own: `/v1/models` is a driver's path like any other.
+#[tokio::test]
+async fn a_path_no_route_takes_is_a_404() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/v1/nothing/here?x=1", &[], b"").await;
+    assert_eq!(reply.status, 404);
+    let text = String::from_utf8(reply.body).unwrap();
+    assert!(text.contains("/v1/nothing/here"), "{text}");
+    assert_eq!(rig.last().method, "GET");
+    let reply = send(&rig, "GET", "/v1/models", &[], b"").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(rig.last().path, "/v1/models");
+}
+
+/// The gateway's own paths are under `/_pie/`: one it serves nothing at is
+/// its 404, and no driver sees any.
+#[tokio::test]
+async fn the_gateway_s_own_paths_are_under_pie() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
+    assert_eq!(reply.status, 200);
+    let reply = send(&rig, "POST", "/_pie/no/such", &[JSON], b"{}").await;
+    assert_eq!(reply.status, 404);
+    let text = String::from_utf8(reply.body).unwrap();
+    assert!(
+        text.contains("the gateway serves nothing at `/_pie/no/such`"),
+        "{text}"
+    );
+    assert!(
+        rig.served.lock().unwrap().is_empty(),
+        "a driver saw a /_pie path"
+    );
+}
+
+/// `/_pie/health` is ready once a worker is linked: 503 before, 200 and the
+/// pools with their prefixes after.
+#[tokio::test]
+async fn health_is_ready_once_a_pool_is_routable() {
+    let empty = rig(&[]).await;
+    let reply = send(&empty, "GET", "/_pie/health", &[], b"").await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.json(), json!({"status": "waiting", "pools": {}}));
+
+    let rig = rig(&["alpha", "beta"]).await;
+    let want = json!({"status": "ok", "pools": {"alpha": ["/"], "beta": ["/"]}});
+    let mut reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
+    for _ in 0..40 {
+        if reply.status == 200 && reply.json() == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
+    }
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json(), want);
+}
+
+/// A body past the inline limit crosses by reference to the gateway's held
+/// copy; one under it, inline.
+#[tokio::test]
+async fn a_body_past_the_inline_limit_crosses_by_reference() {
+    let rig = rig(&["alpha"]).await;
+    let big = vec![b' '; ServeBody::INLINE_MAX + 1];
+    let reply = send(&rig, "POST", "/v1/rerank", &[JSON], &big).await;
+    assert_eq!(reply.status, 200);
+    let handed = rig.last();
+    let (hash, size, blobs) = handed.blob.expect("crossed by reference");
+    assert_eq!(size, big.len() as u64);
+    assert_eq!(blobs.len(), 1);
+    assert_eq!(blobs[0].hash, hash);
+    assert!(handed.body.is_empty());
+    let small = vec![b' '; ServeBody::INLINE_MAX];
+    send(&rig, "POST", "/v1/rerank", &[JSON], &small).await;
+    assert!(rig.last().blob.is_none());
+    assert_eq!(rig.last().body, small);
+}

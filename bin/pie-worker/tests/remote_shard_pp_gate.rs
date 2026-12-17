@@ -100,6 +100,7 @@ fn load_req(trace: Trace, pp: u32) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: u8::try_from(pp.max(1)).unwrap_or(1),
         steps: StepRules::default(),
+        contract: None,
     }
 }
 
@@ -490,18 +491,109 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     );
 }
 
-fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> std::path::PathBuf {
+/// `qwen3(size=sim)` at the gate's own 512-token tokenizer
+/// ([`write_qwen3_sim_snapshot`]'s), where the shipped entry states Qwen 3's
+/// release one: an entry of its own beside a copy of the shipped families,
+/// served by its path.
+const GATE_ENTRY: &str = r#"
+load("./qwen3.poem", "qwen3")
+load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+GATE = struct(
+    layers = 2,
+    vocab = 512,
+    hidden = 256,
+    q_heads = 2,
+    kv_heads = 1,
+    head_dim = 128,
+    inter = 256,
+    tied = True,
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+    tokenizer = tokenizer.byte_bpe(
+        vocab = 512,
+        split = QWEN2_SPLIT_REGEX,
+        nfc = True,
+        specials = {
+            "<|endoftext|>": 0,
+            "<|im_start|>": 1,
+            "<|im_end|>": 2,
+            "<think>": 259,
+            "</think>": 260,
+            "<tool_call>": 261,
+            "</tool_call>": 262,
+            "<tool_response>": 263,
+            "</tool_response>": 264,
+        },
+    ),
+)
+
+MODEL = qwen3(GATE)
+"#;
+
+/// The gate's entry, written under `tmp` beside a copy of the shipped
+/// `models` and `importers`, read as Qwen 3's importer reads: its path.
+fn gate_entry(tmp: &Path) -> std::path::PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                copy(&path, &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(&path, to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    let models = tmp.join("models");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"),
+        &models,
+    );
+    let importers = tmp.join("importers");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers"),
+        &importers,
+    );
+    std::fs::write(
+        importers.join("qwen3_gate.star"),
+        "load(\"./qwen3.star\", qwen3 = \"checkpoints\")\n\n\
+         def checkpoints(b, s, m):\n    return qwen3(b, s, m)\n",
+    )
+    .unwrap();
+    let entry = models.join("qwen3_gate.poem");
+    std::fs::write(&entry, GATE_ENTRY).unwrap();
+    entry
+}
+
+/// The arguments serving the gate's artifact: `--arch` its entry's path,
+/// `--weights` the artifact.
+fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let snap_dir = tmp.join("qwen3-sim-snap");
     let zt_path = tmp.join("qwen3-sim.zt");
     std::fs::create_dir_all(home).unwrap();
     write_qwen3_sim_snapshot(&snap_dir);
-    pack_snapshot_to_zt(
-        &snap_dir,
-        Some("qwen3-sim-bf16-kv-bf16"),
-        Platform::Cuda,
-        &zt_path,
-    );
-    zt_path
+    let entry = gate_entry(tmp);
+    let entry = entry.to_str().unwrap();
+    pack_snapshot_to_zt(&snap_dir, entry, &zt_path);
+    vec![
+        "--arch".to_string(),
+        entry.to_string(),
+        "--weights".to_string(),
+        zt_path.display().to_string(),
+    ]
+}
+
+/// A worker's config under `home` mounting the chat driver at `/` with the
+/// format the gate's tokenizer spells.
+fn chat_config(home: &Path) -> String {
+    write_cache_config(
+        home,
+        "[routes.\"/\"]\ndriver = \"chatml.wasm\"\nargs = { format = \"qwen3\" }\n",
+    )
+    .display()
+    .to_string()
 }
 
 fn write_qwen3_sim_snapshot(dir: &Path) {
@@ -640,24 +732,22 @@ fn write_qwen3_sim_snapshot(dir: &Path) {
 fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_rank() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
-    let zt_path = import_qwen3_sim_zt(tmp.path(), &home);
+    let served = import_qwen3_sim_zt(tmp.path(), &home);
+    let config = chat_config(&home);
+    let served: Vec<&str> = served.iter().map(String::as_str).collect();
 
     let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
-    let zt_str = zt_path.display().to_string();
 
     let base_cluster = TestCluster::start();
     let base_ctrl = base_cluster.controller_addr.to_string();
+    let base_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain(["--engine", "cpu", "--pp", "1", "--controller", &base_ctrl])
+        .collect();
     let mut base_proc = spawn_serve(
         &home,
-        &[
-            &zt_str,
-            "--engine",
-            "cpu",
-            "--pp",
-            "1",
-            "--controller",
-            &base_ctrl,
-        ],
+        &base_args,
         "Cluster runtime ready",
         "baseline CPU pie serve",
         Duration::from_secs(90),
@@ -691,10 +781,10 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         None,
         "remote CPU pie serve --join",
     );
-    let mut pp_proc = spawn_serve(
-        &home,
-        &[
-            &zt_str,
+    let pp_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain([
             "--engine",
             "cpu",
             "--pp",
@@ -705,7 +795,11 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
             &tok_str,
             "--controller",
             &pp_ctrl,
-        ],
+        ])
+        .collect();
+    let mut pp_proc = spawn_serve(
+        &home,
+        &pp_args,
         "Cluster runtime ready",
         "CPU pie serve --pp 2 --rendezvous",
         Duration::from_secs(90),
@@ -733,8 +827,9 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
 fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let leader_home = tmp.path().join("ep-leader-home");
-    let zt_path = import_qwen3_sim_zt(tmp.path(), &leader_home);
-    let zt_str = zt_path.display().to_string();
+    let served = import_qwen3_sim_zt(tmp.path(), &leader_home);
+    let config = chat_config(&leader_home);
+    let served: Vec<&str> = served.iter().map(String::as_str).collect();
 
     let cluster = TestCluster::start();
     let ctrl_str = cluster.controller_addr.to_string();
@@ -746,13 +841,17 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
 
     // Follower runs bare `pie-worker --engine cpu --join <rdv_addr> --auth-token-file <tok>`:
     // zero model, zero controller, zero --ep-group/--ep-rank/--ep-size flags!
-    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "");
+    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "")
+        .display()
+        .to_string();
     let mut follower_cmd = Command::new(pie_bin());
     follower_cmd.args([
         "-c",
-        &follower_cfg.display().to_string(),
+        &follower_cfg,
         "--engine",
         "cpu",
+        // No `--driver`: the follower mounts the leader's routes, so each EP
+        // runtime answers the chat route, either taking a turn.
         "--join",
         &rdv_str,
         "--auth-token-file",
@@ -760,10 +859,10 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
     ]);
     let mut ep_follower = ProcessGuard::spawn_piped(&mut follower_cmd, "EP rank 1 follower");
 
-    let mut ep_leader = spawn_serve(
-        &leader_home,
-        &[
-            &zt_str,
+    let leader_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain([
             "--engine",
             "cpu",
             "--ep",
@@ -774,7 +873,11 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
             &tok_str,
             "--controller",
             &ctrl_str,
-        ],
+        ])
+        .collect();
+    let mut ep_leader = spawn_serve(
+        &leader_home,
+        &leader_args,
         "Cluster runtime ready",
         "EP rank 0 leader",
         Duration::from_secs(90),

@@ -2286,7 +2286,7 @@ pub fn attend_fresh(
         }
         (Walk::PerRow, None)
             // A decode reads its rows' pages through the page-copy kernel
-            // wherever it holds them, at any row count (v6e qwen3-0.6b, against
+            // wherever it holds them, at any row count (v6e qwen3(size=0p6b), against
             // the per-row walk: c1 +3.7%, c8 +8.4%, c16 +16.7%, c32 +13.1%,
             // c64 level, a masked beam-4 step 2.353 -> 2.162 ms); the walk
             // reads what it cannot hold.

@@ -64,6 +64,10 @@ pub struct ProcessCtx {
     /// This context's count among those a shutdown waits to see torn down
     /// ([`super::teardown::all_torn_down`]).
     live: Option<super::teardown::Live>,
+    /// Where a served request's response goes, where this launch serves one.
+    serve_sink: Option<crate::inferlet::host::serve::ServeSink>,
+    /// Whether the served response's body stream is opened.
+    serve_opened: bool,
 }
 
 /// How a process's working sets key what they share.
@@ -275,6 +279,8 @@ impl ProcessCtx {
             cached_tokens: 0,
             keying: None,
             live: Some(super::teardown::Live::new()),
+            serve_sink: None,
+            serve_opened: false,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),
@@ -357,6 +363,26 @@ impl ProcessCtx {
 
     pub(crate) fn keying(&self) -> Option<&Keying> {
         self.keying.as_ref()
+    }
+
+    /// Gives this launch the request it serves's response sink.
+    pub(crate) fn set_serve_sink(&mut self, sink: crate::inferlet::host::serve::ServeSink) {
+        self.serve_sink = Some(sink);
+    }
+
+    /// The sink of the response this launch serves, where it serves one.
+    pub(crate) fn serve_sink(&self) -> Option<&crate::inferlet::host::serve::ServeSink> {
+        self.serve_sink.as_ref()
+    }
+
+    /// Whether the served response's body stream is opened: its head went out.
+    pub(crate) fn serve_opened(&self) -> bool {
+        self.serve_opened
+    }
+
+    /// Marks the served response's body stream opened: false where it was.
+    pub(crate) fn open_serve_stream(&mut self) -> bool {
+        !std::mem::replace(&mut self.serve_opened, true)
     }
 
     pub(crate) fn set_props(&mut self, props: client::Props) {

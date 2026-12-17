@@ -33,8 +33,9 @@ fn lane(
 }
 
 fn classes_of(name: &str) -> (Trace, LaneClasses) {
-    let trace = poem_compiler::catalog::deployment(name)
-        .unwrap_or_else(|| panic!("the catalog ships `{name}`"))
+    let trace = (poem_compiler::catalog::deployment(name).cloned())
+        .or_else(|| poem_compiler::catalog::parse(name))
+        .unwrap_or_else(|| panic!("no program serves `{name}`"))
         .trace(poem_ir::Platform::Cuda);
     let voxels = trace.values.iter().any(|decl| {
         matches!(&decl.ty, Ty::Tensor { shape, .. }
@@ -58,7 +59,7 @@ type Told<'a> = (&'a [(&'a str, &'a str)], (bool, bool, &'a [&'a str]));
 fn a_lane_is_told_what_its_classes_run_every_case() {
     let rows: [(&str, &[Told]); 5] = [
         (
-            "flux2-klein-4b-bf16-kv-bf16",
+            "flux2(size=klein_4b)-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden"])),
                 (
@@ -74,7 +75,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "z-image-mini-bf16-kv-bf16",
+            "z_image(size=mini)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -87,7 +88,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "flux2-mini-bf16-kv-bf16",
+            "flux2(size=mini)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -100,7 +101,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "wan22-mini-nano-bf16-kv-bf16",
+            "wan2(size=mini_nano)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -113,7 +114,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "hunyuanimage3-mini-bf16-kv-bf16",
+            "hunyuan3_image(size=mini)-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden", "logits"])),
                 (

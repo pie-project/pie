@@ -43,7 +43,7 @@ impl Walk<'_> {
             // A user file is a load's own output: an entry of it that does
             // not read (written by another pie, in another form) is skipped
             // alone, by name, and measured again; the rest of the file is
-            // read. No older form is read in its place.
+            // read.
             let before = self.diags.len();
             let (key, rates) = (k.get_ref().to_string(), &mut rates);
             self.rate_entry(k, v, rates);
@@ -94,8 +94,8 @@ impl Walk<'_> {
                 self.stale_rates.push(other.to_string());
                 self.unread
                     .push((format!("rates.{other}"), Unread::Entry(v.span())));
-                // A user file is a load's own output, written by an older
-                // pie: a rate this pie no longer reads is left unread, the
+                // A user file is a load's own output, written by another
+                // pie: a rate this pie does not read is left unread, the
                 // rest of the file read (a checked-in file stating one is
                 // refused by name).
                 if self.strict == Strict::User {
@@ -297,7 +297,7 @@ impl Walk<'_> {
         };
         // One entry in another form (another pie's) or of a key stated
         // before is skipped alone, by name, and that model settles again;
-        // the list's others are read. No older form is read in its place.
+        // the list's others are read.
         let mut out: Vec<crate::curves::DenseSettled> = Vec::with_capacity(all.len());
         for (at, entry) in all.iter().enumerate() {
             match one(entry.get_ref()) {

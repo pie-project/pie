@@ -111,10 +111,10 @@ fn traces(name: &str) {
 
 #[test]
 fn nemotron_nano_traces_on_a_dry_device() {
-    traces("nemotron_h_nano_mini-bf16-kv-bf16");
+    traces("nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16");
 }
 
 #[test]
 fn nemotron_ultra_traces_on_a_dry_device() {
-    traces("nemotron_h_ultra_mini-bf16-kv-bf16");
+    traces("nemotron_h(experts=64,layers=9,size=ultra)-bf16-kv-bf16");
 }

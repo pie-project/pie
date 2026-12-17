@@ -41,11 +41,9 @@ toml = "1.1"
 tracing = "0.1"
 
 [dev-dependencies]
-# The policies, built and staged where `daemon::paths` finds them by name,
-# for the tests that boot a worker and a controller on their defaults.
-builtins = { path = "../../crates/builtins", features = ["test-policies"] }
 backend-cpu = { path = "../../crates/backend-cpu" }
-checkpoint = { path = "../../crates/checkpoint" }
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../../crates/checkpoint", features = ["import"] }
 client = { package = "pie-client", path = "../../crates/client" }
 comm = { path = "../../crates/comm" }
 controller = { path = "../../crates/controller" }

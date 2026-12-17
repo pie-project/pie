@@ -774,6 +774,7 @@ impl Engine for Cuda {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
@@ -797,7 +798,6 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        refuse_an_artifact_for_another_backend(&path, trace.platform.backend())?;
         let (contract, plan) = self.settle_plan(&trace, &path)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
@@ -981,9 +981,6 @@ impl Engine for Cuda {
         let weights_from_cache = shell.weights_from_cache();
         let weights_resident = shell.weights_resident();
         let paging = shell.paging();
-        let trace = shell.trace();
-        let drafter = trace.drafter;
-
         let caps = Capabilities {
             device: DeviceFacts {
                 backend: "cuda".to_string(),
@@ -1032,14 +1029,12 @@ impl Engine for Cuda {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: shell.mask_bits(),
             },
             has_lora: true,
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: drafter.map_or(0, |d| d.rows),
-            draft_mask_token: drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)
@@ -1853,7 +1848,6 @@ impl Cuda {
             .shell
             .as_mut()
             .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
-        refuse_an_artifact_for_another_backend(path, shell.trace().platform.backend())?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, target, &mut self.torn)
@@ -2620,74 +2614,6 @@ mod tests {
         let raised = patch_ladder(&trace_with(vec![Dim::Patches]), &tiny).expect("a ladder");
         assert_eq!(raised.max_patches, PATCH_LATTICE_FLOOR);
         assert_eq!(raised.buckets, vec![PATCH_LATTICE_FLOOR]);
-    }
-}
-
-/// Refuses an artifact laid out for another backend or layout revision
-/// before anything of it is opened: whether it serves the trace is its
-/// planes' to say, each checked by name, shape and dtype as it lands.
-fn refuse_an_artifact_for_another_backend(
-    path: &std::path::Path,
-    backend: &str,
-) -> EngineResult<()> {
-    let layout = match checkpoint::file::serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Error::Load(why.to_string())),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Error::Load(mismatch.refuse(&path.display().to_string())))
-}
-
-#[cfg(test)]
-mod serving_stamp_tests {
-    use super::refuse_an_artifact_for_another_backend as refuse;
-    use checkpoint::file::emit::{self, Object};
-    use checkpoint::serving::Stamp;
-    use std::collections::BTreeMap;
-
-    fn artifact(dir: &std::path::Path, backend: &str, deployment: &str) -> std::path::PathBuf {
-        let path = dir.join(format!("{backend}-{deployment}.zt"));
-        let bytes = vec![7u8; 8192];
-        emit::write(
-            &path,
-            &Stamp::of(backend, deployment),
-            &BTreeMap::new(),
-            4096,
-            &[Object::leaf("embed", vec![8192], ztensor::Leaf::U8, &bytes)],
-            |o, p, _| panic!("{o}/{p} is not streamed here"),
-        )
-        .expect("the fixture artifact writes");
-        path
-    }
-
-    fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuda_stamp_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn an_artifact_for_another_shell_is_refused_before_anything_is_opened() {
-        let dir = tmp("cross");
-        let foreign = artifact(&dir, "metal", "qwen_3");
-        let why = refuse(&foreign, "cuda").expect_err("a metal artifact is not servable here");
-        let said = format!("{why}");
-        for wanted in [
-            "backend",
-            "\"metal\"",
-            "\"cuda\"",
-            "import the checkpoint again",
-        ] {
-            assert!(
-                said.contains(wanted),
-                "the refusal does not say {wanted:?}: {said}"
-            );
-        }
-        refuse(&artifact(&dir, "cuda", "qwen_3"), "cuda").expect("a cuda artifact serves on cuda");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

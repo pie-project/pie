@@ -72,7 +72,7 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
         ))));
         let loaded = shard
             .load(gpu_load_req(
-                "qwen3-0.6b-bf16-kv-bf16",
+                "qwen3(size=0p6b)-bf16-kv-bf16",
                 Platform::Cuda,
                 &cuda_zt,
                 1,
@@ -108,7 +108,12 @@ fn run_tp2_logits_gate(label: &str, toml_override: Option<&str>) {
         HostCoordinator::bind_uds(tmp.path().join("tp.sock"), policy, None).expect("bind UDS");
     let tp_addr = comm::format_transport_addr(tp_coord.addr());
 
-    let base_req = gpu_load_req("qwen3-0.6b-bf16-kv-bf16-tp2", Platform::Cuda, &cuda_zt, 1);
+    let base_req = gpu_load_req(
+        "qwen3(size=0p6b)-bf16-kv-bf16-tp2",
+        Platform::Cuda,
+        &cuda_zt,
+        1,
+    );
     let layer_count =
         poem_ir::GlobalAnalysis::from_trace(&base_req.trace).map_or(0, |ga| ga.decoder_layers);
 

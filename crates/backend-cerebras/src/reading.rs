@@ -311,7 +311,7 @@ impl Reading {
             host[k]
                 .as_array()
                 .cloned()
-                .ok_or_else(|| format!("host.json: no `{k}` (compiled by an older build?)"))
+                .ok_or_else(|| format!("host.json: no `{k}`"))
         };
         let classes = list("classes")?
             .iter()
@@ -1886,19 +1886,52 @@ pub struct Denoise {
 }
 
 impl Denoise {
-    /// `steps` steps of the schedule the poem states for `model` over `image_rows` rows.
-    pub fn of(model: &str, steps: u32, image_rows: Option<u32>) -> R<Denoise> {
-        let facts = poem_compiler::catalog::parse(model)
-            .ok_or_else(|| format!("no catalog model {model}"))?
-            .try_generative()
-            .map_err(|e| format!("{model}: {e:?}"))?
-            .ok_or_else(|| format!("{model} states no generative facts"))?;
-        let s = facts
-            .schedule
-            .ok_or_else(|| format!("{model} states no schedule"))?;
+    /// `steps` steps of the schedule `trace` computes in its `schedule`
+    /// reading over a latent of `latent_cells` cells, run on the host: its
+    /// `sigmas` row's first `steps` columns and the terminal 0 past them, and
+    /// the step count its `timesteps` row scales them by.
+    pub fn of(trace: &Trace, steps: u32, latent_cells: u32) -> R<Denoise> {
+        let out = |name: &str| {
+            (trace.outputs.iter())
+                .find(|o| o.name == name)
+                .map(|o| o.value)
+                .ok_or_else(|| format!("`{}` reads out no `{name}`", trace.name))
+        };
+        let (sigmas, timesteps) = (out("sigmas")?, out("timesteps")?);
+        let word =
+            (trace.facts).word(&poem_ir::Request::new(1, false).switched("reading", "schedule"));
+        let step = StreamStep {
+            lanes: vec![StreamLane {
+                word,
+                rows: 1,
+                clip: None,
+            }],
+            inputs: vec![
+                ("steps", vec![steps as f32]),
+                ("latent_cells", vec![latent_cells as f32]),
+            ],
+            tokens: Vec::new(),
+        };
+        let got = Forward::host(trace.clone()).stream_values(&step, &[], &[sigmas, timesteps])?;
+        let row = |value: ValueId| match got.iter().rev().find(|c| c.value == value) {
+            Some(Captured {
+                rows: 1,
+                values: Values::F32(v),
+                ..
+            }) => Ok(v.clone()),
+            _ => Err(format!("`{}`'s schedule is no f32 row", trace.name)),
+        };
+        let (sigmas, timesteps) = (row(sigmas)?, row(timesteps)?);
+        let n = steps as usize;
+        if n == 0 || n >= sigmas.len() {
+            return Err(format!(
+                "{steps} steps do not fit a schedule of {}",
+                sigmas.len()
+            ));
+        }
         Ok(Denoise {
-            sigmas: s.flow_sigmas(steps, image_rows)?,
-            train_steps: s.train_steps.max(1),
+            sigmas: sigmas[..=n].to_vec(),
+            train_steps: (timesteps[0] / sigmas[0]).round() as u32,
             latent: "latents".into(),
             timestep: "timestep".into(),
             velocity: "velocity".into(),

@@ -128,6 +128,70 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
     }
 }
 
+/// The contract a load reads a checkpoint onto a trace's params by (the
+/// runtime's `contract_for`): how a canonical artifact, its weights by their
+/// canonical names, lands as the planes the trace reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub type ContractFn =
+    fn(&Trace, &Path) -> std::result::Result<checkpoint::contract::ModelContract, String>;
+
+/// The planes of `trace` read from the canonical artifact at `path` by the
+/// contract `contract` states for it: its weights by their canonical names
+/// laid out, in memory, as the trace's params.
+#[cfg(not(target_arch = "wasm32"))]
+fn weights_by_contract(
+    path: &Path,
+    trace: &Trace,
+    contract: &checkpoint::contract::ModelContract,
+) -> Result<(WeightFn, u64)> {
+    let said = |what: &str, why: &dyn std::fmt::Display| {
+        Error::Load(format!("checkpoint {}: {what}: {why}", path.display()))
+    };
+    let metadata = checkpoint::file::zt::parse(path).map_err(|e| said("read its header", &e))?;
+    let plan = checkpoint::plan::compile(
+        &metadata,
+        contract,
+        checkpoint::plan::StorageTarget::default(),
+    )
+    .map_err(|e| said("plan its load", &e))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let host = checkpoint::executor::Execution::new(&plan, dir)
+        .run()
+        .map_err(|e| said("load it", &e))?;
+    let mut decoded: BTreeMap<String, Arc<Vec<f32>>> = BTreeMap::new();
+    let mut weight_bytes = 0u64;
+    for param in &trace.params {
+        if decoded.contains_key(&param.name) {
+            continue;
+        }
+        let decl = plan
+            .tensors
+            .iter()
+            .find(|d| d.name == param.name)
+            .ok_or_else(|| said(&format!("`{}`", param.name), &"no plane of its load"))?;
+        let bytes = host
+            .tensors
+            .get(&param.name)
+            .ok_or_else(|| said(&format!("`{}`", param.name), &"not landed"))?;
+        let leaf = match decl.encoding {
+            checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16) => ztensor::Leaf::BF16,
+            checkpoint::types::Encoding::Raw(checkpoint::types::DType::F16) => ztensor::Leaf::F16,
+            checkpoint::types::Encoding::Raw(checkpoint::types::DType::F32) => ztensor::Leaf::F32,
+            ref other => {
+                return Err(said(
+                    &format!("`{}`", param.name),
+                    &format!("lands {other:?}, which the cpu backend does not decode"),
+                ));
+            }
+        };
+        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
+        let vals = decode_zt_leaf_f32(leaf, bytes, expected)?;
+        weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
+        decoded.insert(param.name.clone(), Arc::new(vals));
+    }
+    Ok((served_weights(decoded), weight_bytes))
+}
+
 /// Loads all checkpoint parameters referenced by `trace` directly from a canonical
 /// `.zt` file into a shared `WeightFn` (zero extra disk cache bytes).
 ///
@@ -183,10 +247,15 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
         decoded.insert(param.name.clone(), Arc::new(vals));
     }
 
+    Ok((served_weights(decoded), weight_bytes))
+}
+
+/// The weights `decoded` holds, by name: every param of the loaded trace.
+fn served_weights(decoded: BTreeMap<String, Arc<Vec<f32>>>) -> WeightFn {
     let decoded = Arc::new(decoded);
-    let weight_fn: WeightFn = Arc::new(move |name: &str, count: usize| {
-        // Every param the trace names was loaded above, so a name or size
-        // outside it is a caller's bug: fail loudly rather than serve zeros.
+    Arc::new(move |name: &str, count: usize| {
+        // Every param the trace names was loaded, so a name or size outside
+        // it is a caller's bug: fail loudly rather than serve zeros.
         let v = decoded
             .get(name)
             .unwrap_or_else(|| panic!("weight `{name}` is not a parameter of the loaded trace"));
@@ -197,8 +266,7 @@ pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
             v.len()
         );
         (**v).clone()
-    });
-    Ok((weight_fn, weight_bytes))
+    })
 }
 
 /// Logical page residency state tracked for Phase 0b Pin/Unpin verification.
@@ -213,6 +281,10 @@ enum PageState {
 /// VM `Pin`/`Unpin` state tracking.
 pub struct CpuBackend {
     weights: Option<WeightFn>,
+    /// How a canonical artifact lands as a trace's planes, where the boot
+    /// gives one.
+    #[cfg(not(target_arch = "wasm32"))]
+    contract: Option<ContractFn>,
     mesh: Option<MeshComm>,
     auth_token: Option<String>,
     trace: Option<Trace>,
@@ -260,6 +332,8 @@ impl CpuBackend {
     pub fn from_checkpoint() -> Self {
         Self {
             weights: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            contract: None,
             mesh: None,
             auth_token: None,
             trace: None,
@@ -287,6 +361,15 @@ impl CpuBackend {
         }
     }
 
+    /// This backend, landing a canonical artifact (its weights by their
+    /// canonical names) by the contract `contract` states.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_contract(mut self, contract: ContractFn) -> Self {
+        self.contract = Some(contract);
+        self
+    }
+
     /// Creates a checkpoint-backed [`CpuBackend`] wired into a `PP x TP x EP` [`MeshComm`] grid.
     #[must_use]
     pub fn from_checkpoint_with_mesh(mesh: MeshComm) -> Self {
@@ -294,6 +377,40 @@ impl CpuBackend {
             mesh: Some(mesh),
             ..Self::from_checkpoint()
         }
+    }
+
+    /// The weights of `trace` from the `.zt` at `path`: each param by its own
+    /// name, or, where it stores some under no name of a param (a canonical
+    /// artifact), as the contract lays them out.
+    fn weights_of(
+        &self,
+        path: &Path,
+        trace: &Trace,
+        sent: Option<&str>,
+    ) -> Result<(WeightFn, u64)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sent) = sent {
+            let contract = serde_json::from_str(sent).map_err(|e| {
+                Error::Load(format!("the contract sent for {}: {e}", path.display()))
+            })?;
+            return weights_by_contract(path, trace, &contract);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(contract) = self.contract {
+            let src = ztensor::Source::open(path)
+                .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
+            let named = trace.params.iter().all(|p| src.get(&p.name).is_some());
+            if !named {
+                let contract = contract(trace, path).map_err(|e| {
+                    Error::Load(format!(
+                        "checkpoint {}: no contract reads it: {e}",
+                        path.display()
+                    ))
+                })?;
+                return weights_by_contract(path, trace, &contract);
+            }
+        }
+        weights_from_zt(path, trace)
     }
 
     /// Creates a [`CpuBackend`] backed by a custom weight generator.
@@ -628,7 +745,11 @@ impl Backend for CpuBackend {
         if self.weights.is_none() {
             match &plan.request.checkpoint {
                 Checkpoint::Path(path) => {
-                    let (wfn, bytes) = weights_from_zt(path, &plan.request.trace)?;
+                    let (wfn, bytes) = self.weights_of(
+                        path,
+                        &plan.request.trace,
+                        plan.request.contract.as_deref(),
+                    )?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
@@ -672,7 +793,6 @@ impl Backend for CpuBackend {
                                 params,
                                 have_key: None,
                                 auth_token: self.auth_token.clone(),
-                                target_backend: Some("cpu".into()),
                             };
                             let mat = checkpoint::stream::fetch_rank_slices_to_cache(
                                 stream_addr,
@@ -691,7 +811,11 @@ impl Backend for CpuBackend {
                             ));
                         }
                     };
-                    let (wfn, bytes) = weights_from_zt(&resolved, &plan.request.trace)?;
+                    let (wfn, bytes) = self.weights_of(
+                        &resolved,
+                        &plan.request.trace,
+                        plan.request.contract.as_deref(),
+                    )?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
@@ -793,6 +917,7 @@ impl Backend for CpuBackend {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             ports: PortMask::DECODE_ENVELOPE,
             geometry: GeometryClass::DecodeEnvelope,
@@ -805,9 +930,6 @@ impl Backend for CpuBackend {
             adapter_attachments: false,
             has_lora: false,
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             facts,
             inputs,
             classes,
@@ -1538,6 +1660,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         }
     }
 

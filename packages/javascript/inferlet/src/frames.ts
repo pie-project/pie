@@ -1,9 +1,11 @@
 // Pictures and sound the host holds — `pie:inferlet/frames`.
 //
 // They stay out of linear memory: a guest makes them from a channel or bytes,
-// and hands them to the client, or takes them as a client moved them in. A
-// still is frames of one.
+// decodes, resizes and crops them, and hands them to the client or to
+// `media.Image.fromFrames`, or takes them as a client moved them in. A still
+// is frames of one.
 
+import * as _blob from 'pie:inferlet/blob@0.3.0';
 import * as _frames from 'pie:inferlet/frames@0.3.0';
 import * as _session from 'pie:inferlet/session@0.3.0';
 
@@ -23,10 +25,46 @@ function wit<T>(what: string, f: () => T): T {
   }
 }
 
+/** How `resize` resamples: as Pillow does (`bilinear-no-antialias`: torch's bilinear). */
+export type Filter = _frames.Filter;
+
 /** `count` frames of `width` x `height` RGB8, held by the host. */
 export class Frames {
   /** @internal */
   constructor(readonly handle: _frames.Frames) {}
+
+  /**
+   * An encoded picture (PNG, JPEG, GIF or WebP) or y4m clip; an animated GIF
+   * is every frame. A blob is decoded where it is, on the host.
+   */
+  static decode(data: Uint8Array | _blob.Blob): Frames {
+    const blob = data instanceof Uint8Array ? _blob.Blob.fromBytes(data, '') : data;
+    return new Frames(wit('decode', () => _frames.Frames.decode(blob)));
+  }
+
+  /** Every frame resampled to `width` x `height` by `filter`. */
+  resize(width: number, height: number, filter: Filter): Frames {
+    return new Frames(wit('resize', () => this.handle.resize(width, height, filter)));
+  }
+
+  /**
+   * The `width` x `height` window of every frame whose top left is
+   * `(left, top)`; past the picture, `fill`. A negative offset pads.
+   */
+  crop(
+    left: number,
+    top: number,
+    width: number,
+    height: number,
+    fill: [number, number, number] = [0, 0, 0],
+  ): Frames {
+    return new Frames(wit('crop', () => this.handle.crop(left, top, width, height, fill)));
+  }
+
+  /** Frame `index` alone, a still. */
+  frame(index: number): Frames {
+    return new Frames(wit('frame', () => this.handle.frame(index)));
+  }
 
   static fromRgb8(data: Uint8Array, width: number, height: number, count = 1, fps = 0): Frames {
     return new Frames(wit('frames', () => _frames.Frames.fromRgb8(data, width, height, count, fps)));

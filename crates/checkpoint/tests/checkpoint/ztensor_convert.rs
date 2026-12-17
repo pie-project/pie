@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use checkpoint::contract::materialize::materialize_contract;
 use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve::plane_name;
 use checkpoint::file::write::{WriteTensor, write_zt, write_zt_grouped};
 use checkpoint::file::zt;
-use checkpoint::serving::plane_name;
 
 use checkpoint::types::{
     DType, Encoding, QuantScheme, QuantSpec, TensorDecl, TensorId, Visibility,

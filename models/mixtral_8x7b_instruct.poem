@@ -1,7 +1,0 @@
-# Mixtral 8x7B Instruct (`mistralai/Mixtral-8x7B-Instruct-v0.1`): the base
-# release's dimensions, and a chat template.
-
-load("./mixtral_8x7b.poem", "D8X7B")
-load("./lib/llama.poem", "llama")
-
-MODEL = llama(D8X7B)

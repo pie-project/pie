@@ -1,114 +1,45 @@
-# Qwen3-ASR: a Whisper-style audio encoder in front of a dense Qwen3 that
-# writes the transcript.
+# The Qwen3-ASR family (`Qwen/Qwen3-ASR-{0.6B,1.7B}`): `def model(size, ...)`
+# is the program its arguments name (`-a size=1p7b`), `qwen3_asr(c)` the
+# model of dimensions `c`, read onto by `importers/qwen3_asr.star`. A
+# Whisper-style audio encoder (three strided convolutions over the log-mel,
+# pre-norm layers attending within windows) in front of a dense Qwen3 thinker
+# that reads the encoder's rows in place of its audio tokens' embeddings (the
+# stream `audio`). Three readings: `audio.conv`, `audio.encode` and `text`.
+# The log-mel and the encoder's chunking are its caller's.
+#
+# The thinker's projections are the group `proj`, its table `table` and its
+# head `head`; the audio tower's `tower`, which always computes.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//pie/codec.poem", "mapped")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "<asr_text>"]])
+# The release's added tokens a clip and a transcript are framed with.
+SPECIALS = {
+    "<|endoftext|>": 151643,
+    "<|im_start|>": 151644,
+    "<|im_end|>": 151645,
+    "<|audio_start|>": 151669,
+    "<|audio_end|>": 151670,
+    "<|audio_pad|>": 151676,
+    "<asr_text>": 151704,
+}
 
-SPECS = [
-    spec(
-        "qwen3-asr-0.6b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_asr",
-        layers = 28,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 1024,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 3072,
-        theta = 1000000.0,
-        eps = 1e-6,
-        audio_mels = 128,
-        audio_chunk = 100,
-        audio_channels = 480,
-        audio_bands = 16,
-        audio_width = 896,
-        audio_heads = 14,
-        audio_inter = 3584,
-        audio_layers = 18,
-        audio_out = 1024,
-        audio_window = 104,
-        audio_eps = 1e-5,
-    ),
-    spec(
-        "qwen3-asr-1.7b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_asr",
-        layers = 28,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 6144,
-        theta = 1000000.0,
-        eps = 1e-6,
-        audio_mels = 128,
-        audio_chunk = 100,
-        audio_channels = 480,
-        audio_bands = 16,
-        audio_width = 1024,
-        audio_heads = 16,
-        audio_inter = 4096,
-        audio_layers = 24,
-        audio_out = 2048,
-        audio_window = 104,
-        audio_eps = 1e-5,
-    ),
-    spec(
-        "qwen3-asr-1.7b-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_asr",
-        layers = 2,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 6144,
-        theta = 1000000.0,
-        eps = 1e-6,
-        audio_mels = 128,
-        audio_chunk = 100,
-        audio_channels = 480,
-        audio_bands = 16,
-        audio_width = 1024,
-        audio_heads = 16,
-        audio_inter = 4096,
-        audio_layers = 2,
-        audio_out = 2048,
-        audio_window = 104,
-        audio_eps = 1e-5,
-    ),
-]
-
-# Submodules: three strided convolutions over the log-mel, eighteen pre-norm
-# encoder layers attending within windows, and the dense Qwen3 thinker that
-# reads the encoder's rows in place of its audio tokens' embeddings.
+# Qwen's byte-level BPE: the release ships it as `vocab.json` and
+# `merges.txt` (151643 merged pieces) and names its added tokens, these
+# among them, in `tokenizer_config.json`; the pair states no pipeline, so
+# the split is stated here.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151705,
+    nfc = True,
+    split = QWEN2_SPLIT_REGEX,
+    specials = SPECIALS,
+)
 
 def strided_conv(c_out, c_in):
     s = struct(
-        w = weight([c_out, c_in * 9], dtype.bf16),
+        w = weight([c_out, c_in * 9]),
         bias = weight([c_out], dtype.f32),
     )
 
@@ -117,21 +48,21 @@ def strided_conv(c_out, c_in):
 
     return module(s, forward)
 
-def tower_layer(c, dense):
+def tower_layer(c):
     w = c.audio_width
     n_heads = c.audio_heads
     hd = w // n_heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        attn_norm = layernorm(w, dtype.bf16, eps = c.audio_eps),
-        q = linear(w, w, dense, bias = True),
-        k = linear(w, w, dense, bias = True),
-        v = linear(w, w, dense, bias = True),
-        out = [linear(hd, w, dense) for _ in range(n_heads)],
-        out_bias = weight([w], dense),
-        mlp_norm = layernorm(w, dtype.bf16, eps = c.audio_eps),
-        fc1 = linear(w, c.audio_inter, dense, bias = True),
-        fc2 = linear(c.audio_inter, w, dense, bias = True),
+        attn_norm = layernorm(w, eps = c.audio_eps),
+        q = linear(w, w, bias = True, group = "tower"),
+        k = linear(w, w, bias = True, group = "tower"),
+        v = linear(w, w, bias = True, group = "tower"),
+        out = [linear(hd, w, group = "tower") for _ in range(n_heads)],
+        out_bias = weight([w]),
+        mlp_norm = layernorm(w, eps = c.audio_eps),
+        fc1 = linear(w, c.audio_inter, bias = True, group = "tower"),
+        fc2 = linear(c.audio_inter, w, bias = True, group = "tower"),
     )
 
     def split_heads(x):
@@ -163,12 +94,11 @@ def audio_convolver(c):
     """A clip of log-mel chunks, the bands down each and time across, through
     the three strided convolutions; then each time step's bands, projected,
     as one row."""
-    dense = dtype.bf16
     s = struct(
         conv1 = strided_conv(c.audio_channels, 1),
         conv2 = strided_conv(c.audio_channels, c.audio_channels),
         conv3 = strided_conv(c.audio_channels, c.audio_channels),
-        conv_out = linear(c.audio_channels * c.audio_bands, c.audio_width, dense),
+        conv_out = linear(c.audio_channels * c.audio_bands, c.audio_width, group = "tower"),
     )
 
     def forward(s, arm):
@@ -187,12 +117,11 @@ def audio_convolver(c):
 def audio_encoder(c):
     """Windows of time steps, one a frame of the clip, through the encoder."""
     w = c.audio_width
-    dense = dtype.bf16
     s = struct(
-        layers = [tower_layer(c, dense) for _ in range(c.audio_layers)],
-        norm_out = layernorm(w, dtype.bf16, eps = c.audio_eps),
-        proj1 = linear(w, w, dense, bias = True),
-        proj2 = linear(w, c.audio_out, dense, bias = True),
+        layers = [tower_layer(c) for _ in range(c.audio_layers)],
+        norm_out = layernorm(w, eps = c.audio_eps),
+        proj1 = linear(w, w, bias = True, group = "tower"),
+        proj2 = linear(w, c.audio_out, bias = True, group = "tower"),
     )
 
     def forward(s, arm):
@@ -219,20 +148,20 @@ def audio_tower(c):
 
     return module(s, forward)
 
-def thinker_layer(c, banks):
+def thinker_layer(c):
     hidden, hd, inter = c.hidden, c.head_dim, c.inter
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.eps),
-        q = linear(hidden, c.q_heads * hd, banks),
-        k = linear(hidden, c.kv_heads * hd, banks),
-        v = linear(hidden, c.kv_heads * hd, banks),
-        o = linear(c.q_heads * hd, hidden, banks),
+        q = linear(hidden, c.q_heads * hd, group = "proj"),
+        k = linear(hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.q_heads * hd, hidden, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
         mlp_norm = rmsnorm(hidden, eps = c.eps),
-        mlp = swiglu(hidden, inter, banks),
-        kv = state([tokens, 2, c.kv_heads, hd], dtype.bf16),
+        mlp = swiglu(hidden, inter, group = "proj"),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, y, arm, positions):
@@ -248,14 +177,14 @@ def thinker_layer(c, banks):
 
     return module(s, forward)
 
-def thinker(c, banks):
+def thinker(c):
     """The dense Qwen3 the transcript is written by: pre-norm attention with
     q and k normed per head, a SwiGLU MLP, the final norm and its head."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, banks),
-        layers = [thinker_layer(c, banks) for _ in range(c.layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [thinker_layer(c) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, banks),
+        head = linear(c.hidden, c.vocab, group = "head"),
     )
 
     def forward(s, arm):
@@ -273,13 +202,12 @@ def thinker(c, banks):
 
     return module(s, forward)
 
-# Root model: three readings — the convolutions over one clip of log-mel
-# frames, the encoder over windows of their rows, and the Qwen3 thinker.
-
-def model(c, deploy):
+def qwen3_asr(c):
+    """The Qwen3-ASR model of dimensions `c`."""
     s = struct(
         audio = audio_tower(c),
-        text = thinker(c, roles(deploy, "text").text),
+        text = thinker(c),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -290,92 +218,81 @@ def model(c, deploy):
         s.audio.encoder(reading("audio.encode"))
         return s.text(reading("text"))
 
-    return module(s, forward)
+    # Imported to `target`: the audio tower always computes.
+    def precisions(target):
+        return {"tower": compute(target)}
 
-# How a Qwen3-ASR checkpoint is laid out: Hugging Face's state_dict, the
-# encoder under `thinker.audio_tower.`, the language model under
-# `thinker.model.` and its head at `thinker.lm_head`.
+    return program(s, forward, precisions = precisions, dims = c)
 
-def checkpoints(m):
-    c = m.spec
-    tower_prefix = "thinker.audio_tower."
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
 
-    encoder_rows = [
-        ("ln_post.weight", "norm_out.w"),
-        ("ln_post.bias", "norm_out.bias"),
-        ("proj1.weight", "proj1.w"),
-        ("proj1.bias", "proj1.bias"),
-        ("proj2.weight", "proj2.w"),
-        ("proj2.bias", "proj2.bias"),
-        ("layers.{l}.self_attn_layer_norm.weight", "layers.{l}.attn_norm.w"),
-        ("layers.{l}.self_attn_layer_norm.bias", "layers.{l}.attn_norm.bias"),
-        ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q.w"),
-        ("layers.{l}.self_attn.q_proj.bias", "layers.{l}.q.bias"),
-        ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k.w"),
-        ("layers.{l}.self_attn.k_proj.bias", "layers.{l}.k.bias"),
-        ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v.w"),
-        ("layers.{l}.self_attn.v_proj.bias", "layers.{l}.v.bias"),
-        ("layers.{l}.self_attn.out_proj.bias", "layers.{l}.out_bias"),
-        ("layers.{l}.final_layer_norm.weight", "layers.{l}.mlp_norm.w"),
-        ("layers.{l}.final_layer_norm.bias", "layers.{l}.mlp_norm.bias"),
-        ("layers.{l}.fc1.weight", "layers.{l}.fc1.w"),
-        ("layers.{l}.fc1.bias", "layers.{l}.fc1.bias"),
-        ("layers.{l}.fc2.weight", "layers.{l}.fc2.w"),
-        ("layers.{l}.fc2.bias", "layers.{l}.fc2.bias"),
-    ]
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Qwen3-ASR 0.6B (`Qwen/Qwen3-ASR-0.6B`).
+    "0p6b": struct(
+        vocab = 151936,
+        layers = 28,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        theta = 1000000.0,
+        eps = 1e-6,
+        audio_mels = 128,
+        audio_chunk = 100,
+        audio_channels = 480,
+        audio_bands = 16,
+        audio_width = 896,
+        audio_heads = 14,
+        audio_inter = 3584,
+        audio_layers = 18,
+        audio_out = 1024,
+        audio_window = 104,
+        audio_eps = 1e-5,
+    ),
+    # Qwen3-ASR 1.7B (`Qwen/Qwen3-ASR-1.7B`).
+    "1p7b": struct(
+        vocab = 151936,
+        layers = 28,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        theta = 1000000.0,
+        eps = 1e-6,
+        audio_mels = 128,
+        audio_chunk = 100,
+        audio_channels = 480,
+        audio_bands = 16,
+        audio_width = 1024,
+        audio_heads = 16,
+        audio_inter = 4096,
+        audio_layers = 24,
+        audio_out = 2048,
+        audio_window = 104,
+        audio_eps = 1e-5,
+    ),
+}
 
-    thinker_rows = [
-        ("model.embed_tokens.weight", "embed"),
-        ("model.norm.weight", "norm.w"),
-        ("lm_head.weight", "head"),
-        ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-        ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-        ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-        ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-        ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-        ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm.w"),
-        ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm.w"),
-        ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-        ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-        ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-        ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-    ]
-
-    def under(prefix, rows):
-        out = []
-        for names, path in rows:
-            names = [prefix + n for n in names] if type(names) == "list" else prefix + names
-            out.append((names, path))
-        return out
-
-    def read_strided_conv(reads, conv_mod, stem):
-        name = stem + ".weight"
-        reads.read_expr(conv_mod.w, src(name).transmute(conv_mod.w.shape, stored(name)))
-        reads.read(conv_mod.bias, stem + ".bias")
-
-    def read(reads, m):
-        a = m.audio
-        for i, conv_mod in enumerate([a.conv.conv1, a.conv.conv2, a.conv.conv3]):
-            read_strided_conv(reads, conv_mod, tower_prefix + "conv2d{}".format(i + 1))
-        reads.read(a.conv.conv_out, tower_prefix + "conv_out.weight")
-        mapped(reads, a.encoder, under(tower_prefix, encoder_rows))
-        hd = c.audio_width // c.audio_heads
-        for l, w in enumerate(a.encoder.layers):
-            out = tower_prefix + "layers.{}.self_attn.out_proj.weight".format(l)
-            for h, part in enumerate(w.out):
-                reads.read_expr(part, src(out).slice(1, h * hd, hd))
-        mapped(reads, m.text, under("thinker.", thinker_rows))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: has(tower_prefix + "conv_out.weight"),
-            states = {
-                "thinker_config.text_config.hidden_size": c.hidden,
-                "thinker_config.text_config.num_hidden_layers": len(m.text.layers),
-                "thinker_config.audio_config.d_model": c.audio_width,
-                "thinker_config.audio_config.encoder_layers": len(m.audio.encoder.layers),
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None):
+    """Qwen3-ASR of the size `size` names (`SIZES`); `layers` thinker layers
+    and `audio_layers` encoder layers deep where they are given (a miniature
+    reading its checkpoint's first layers: `size=1p7b`, `layers=2`,
+    `audio_layers=2` is the 1.7B miniature); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Qwen3-ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if audio_layers != None:
+        c = amended(c, audio_layers = audio_layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return qwen3_asr(c)

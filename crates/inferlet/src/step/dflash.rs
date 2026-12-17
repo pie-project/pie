@@ -131,7 +131,7 @@ async fn pass(
     // the rows are taken back, so the pass is not final.
     fwd.retractable()?;
     if drafting {
-        fwd.switch(0, "block_draft", "on").context("draft block")?;
+        fwd.switch(0, "reading", "draft").context("draft block")?;
     }
     fwd.embed(&toks, &indptr)?;
     fwd.readout(&readout)?;

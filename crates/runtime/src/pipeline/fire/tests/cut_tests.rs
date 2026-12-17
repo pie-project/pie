@@ -187,9 +187,6 @@ fn synthetic_media_span(
         payload: vec![42u8; (patch_rows as usize) * 12],
         rows: patch_rows,
         positions: vec![0u32; (patch_rows as usize) * 2],
-        prefix: vec![1],
-        placeholder: 151_655,
-        suffix: vec![2],
         row_end: 0,
         end: 0,
     })
@@ -206,7 +203,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         let mut cursor = 10u32;
         for _ in 0..8 {
             let span = synthetic_media_span(64, 256);
-            matched.push(crate::pipeline::media::MatchedRun {
+            matched.push(crate::pipeline::media::BoundRun {
                 lane: 0,
                 anchor: cursor,
                 rows: 64,
@@ -277,7 +274,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
     // Per-fire `max_patch_rows` forces span-boundary cuts even when rows fit.
     let mut req = prefill_lane(0, 600, 16);
     let matched: Vec<_> = (0..6)
-        .map(|i| crate::pipeline::media::MatchedRun {
+        .map(|i| crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: 10 + i * 70,
             rows: 64,
@@ -319,7 +316,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
     // Single indivisible span wider than `share` (e.g. concurrent-lane share=64
     // vs 128-row span <= 512 capacity) makes forward progress cleanly.
     let mut wide_req = prefill_lane(0, 260, 16);
-    let wide_matched = vec![crate::pipeline::media::MatchedRun {
+    let wide_matched = vec![crate::pipeline::media::BoundRun {
         lane: 0,
         anchor: 20,
         rows: 128,
@@ -364,13 +361,14 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         max_patch_rows: 4096,
         max_clips: 4,
         max_voxel_rows: 1024,
+        max_mask_bits: 0,
         shapes: None,
     };
 
     // 1. Legal 8 x 64px request (total 1143 rows > 512, but each span is 64 <= 512).
     let req_legal = prefill_lane(0, 1143, 16);
     let matched_8: Vec<_> = (0..8)
-        .map(|i| crate::pipeline::media::MatchedRun {
+        .map(|i| crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: 10 + i * 70,
             rows: 64,
@@ -381,7 +379,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
 
     // 2. Single indivisible image span of 1024 token rows > 512 fire rows.
     let req_huge = prefill_lane(0, 1100, 16);
-    let matched_huge = vec![crate::pipeline::media::MatchedRun {
+    let matched_huge = vec![crate::pipeline::media::BoundRun {
         lane: 0,
         anchor: 10,
         rows: 1024,
@@ -396,7 +394,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
     // 3. 17 images > max_images (16), refused at admission BEFORE 512-row fire limit.
     let req_17 = prefill_lane(0, 1300, 16);
     let matched_17: Vec<_> = (0..17)
-        .map(|i| crate::pipeline::media::MatchedRun {
+        .map(|i| crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: 10 + i * 70,
             rows: 64,
@@ -410,7 +408,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
     );
 
     // 4. Single image exceeding max_patch_rows (5000 > 4096).
-    let matched_patch = vec![crate::pipeline::media::MatchedRun {
+    let matched_patch = vec![crate::pipeline::media::BoundRun {
         lane: 0,
         anchor: 10,
         rows: 256,

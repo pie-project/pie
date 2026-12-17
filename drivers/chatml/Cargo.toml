@@ -2,15 +2,14 @@
 name = "chatml"
 version = "0.1.0"
 edition = "2024"
-description = "The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat with <think> reasoning and <tool_call> calls (XML or Hermes JSON, per driver_args), over OpenAI, Anthropic and Gemini."
+description = "The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat with <think> reasoning and <tool_call> calls (XML or Hermes JSON, per args), over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-chat = { path = "../chat" }
+compat = { path = "../compat" }
 inferlet = { path = "../../crates/inferlet" }
-inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]

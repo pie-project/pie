@@ -349,11 +349,11 @@ const DECODES: usize = 4;
 
 /// The models served: Qwen3's residual norms, Gemma 4's sandwich norms.
 const MODELS: [&str; 5] = [
-    "qwen3-micro-text",
-    "gemma4-e4b-mini-l1",
-    "dots3_note_prev_mini",
-    "gemma4-e4b-mini-l30",
-    "gemma4-e4b-mini-l36",
+    "qwen35(size=micro)",
+    "gemma4(layers=1,size=e4b,vision=false)",
+    "dots3_note(experts=16,layers=6)",
+    "gemma4(layers=30,size=e4b,vision=false)",
+    "gemma4(layers=36,size=e4b,vision=false)",
 ];
 
 /// `fixture` served under `overrides`: a prefill's logits, then each greedy
@@ -412,7 +412,7 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
         let against = format!("{model}'s unfused ops");
         // dots3 routes: at one decode step of five its eighth expert is not
         // the ops', and that step alone is past `close`'s bound.
-        if model == "dots3_note_prev_mini" {
+        if model == "dots3_note(experts=16,layers=6)" {
             close_past_routing(&synth, &ops, &carry, &against);
         } else {
             close(&synth, &ops, &carry, &against);
@@ -493,9 +493,17 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
     for (model, routed, kvs) in [
-        ("gemma4-e4b-mini-l1", false, &[Dtype::Bf16, Dtype::E4m3][..]),
-        ("glm45_air_mini", true, &[Dtype::Bf16, Dtype::E4m3]),
-        ("qwen3-micro-text", false, &[Dtype::Bf16]),
+        (
+            "gemma4(layers=1,size=e4b,vision=false)",
+            false,
+            &[Dtype::Bf16, Dtype::E4m3][..],
+        ),
+        (
+            "glm4(experts=16,layers=4,size=v45_air)",
+            true,
+            &[Dtype::Bf16, Dtype::E4m3],
+        ),
+        ("qwen35(size=micro)", false, &[Dtype::Bf16]),
     ] {
         for &kv in kvs {
             let fixture = packed_fixture_kv(model, kv);
@@ -599,10 +607,10 @@ const REORDERED: &str =
 /// and whether it routes its rows to experts.
 #[cfg(feature = "cuda")]
 const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm45_air_mini", &[37, 100], true),
-    ("glm47_mini", &[37, 100], true),
-    ("gemma4-e4b-mini-l1", &[37, 100], false),
-    ("qwen3-micro-text", &[37, 100], false),
+    ("glm4(experts=16,layers=4,size=v45_air)", &[37, 100], true),
+    ("glm4(experts=16,layers=5,size=v47)", &[37, 100], true),
+    ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
+    ("qwen35(size=micro)", &[37, 100], false),
 ];
 
 /// Two models loaded and served at once in one process, a thread each, as a

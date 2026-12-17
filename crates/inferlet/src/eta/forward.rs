@@ -245,7 +245,9 @@ impl ForwardPass {
         Ok(())
     }
 
-    pub fn media(&self, lane: u32, spans: &[wit_forward::MediaSpan<'_>]) -> Result<(), String> {
+    /// Lane `lane`'s media spans, each at the row of the lane's tokens its
+    /// run starts at.
+    pub fn media(&self, lane: u32, spans: &[wit_forward::MediaAt<'_>]) -> Result<(), String> {
         self.wit.media(lane, spans)
     }
 

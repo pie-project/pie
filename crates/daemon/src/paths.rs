@@ -42,7 +42,7 @@ pub fn set_share_dir(dir: impl Into<PathBuf>) {
 }
 
 /// Where pie looks for the files of `share/pie/<kind>` (`models`, `drivers`,
-/// `policies`, `languages`), in order:
+/// `inferlets`, `policies`, `languages`), in order:
 /// 1. the directory [`set_share_dir`] stated, and then nowhere else;
 /// 2. `<exe_dir>/../share/pie/<kind>` (of the executable as invoked, then
 ///    with its links resolved): an install's, and what a checkout's scripts
@@ -79,14 +79,21 @@ pub fn share_dirs(kind: &str) -> Vec<PathBuf> {
 /// Where the checkouts [`share_dirs`] knows of keep `share/pie/<kind>`.
 fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
     let built = match kind {
-        // Filled by `scripts/build-policies.sh`, and by any build of
-        // `builtins` with `test-policies` (the policy hosts' tests).
+        // Filled by `scripts/build-policies.sh`.
         "policies" => "policies/target/components",
-        // Filled by `scripts/build-drivers.sh`, and by any build of `builtins`.
+        // Filled by `scripts/build-drivers.sh`.
         "drivers" => "drivers/target/wasm32-wasip3/release",
+        // Filled by `scripts/build-inferlets.sh`.
+        "inferlets" => "inferlets/target/wasm32-wasip3/release",
         "models" => "models",
         _ => return Vec::new(),
     };
+    checkouts().map(|root| root.join(built)).collect()
+}
+
+/// The checkouts [`share_dirs`] knows of: the one the executable lies under,
+/// and, in a debug build, the one it was built from.
+fn checkouts() -> impl Iterator<Item = PathBuf> {
     let above = std::env::current_exe()
         .ok()
         .and_then(|exe| checkout_above(&exe).map(Path::to_path_buf));
@@ -94,11 +101,20 @@ fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
     let own = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     #[cfg(not(debug_assertions))]
     let own = None;
-    above
+    above.into_iter().chain(own)
+}
+
+/// The drivers' README, whose table lists the route (`driver` and `args`)
+/// each model entry takes: `share/pie/drivers/README.md` (beside the
+/// drivers, as `scripts/build-drivers.sh` places it), else a checkout's
+/// `drivers/README.md`. `None` where there is none.
+#[must_use]
+pub fn drivers_readme() -> Option<PathBuf> {
+    share_dirs("drivers")
         .into_iter()
-        .chain(own)
-        .map(|root| root.join(built))
-        .collect()
+        .map(|dir| dir.join("README.md"))
+        .chain(checkouts().map(|root| root.join("drivers/README.md")))
+        .find(|path| path.is_file())
 }
 
 /// The checkout of pie `exe` lies under, told by this crate in it.
@@ -192,6 +208,12 @@ pub fn driver_component(spec: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
     component("drivers", "driver", spec)
 }
 
+/// The runtime's own inferlet `name` (`share/pie/inferlets/<name>.wasm`, as
+/// [`share_dirs`] finds it), and the file it was read from.
+pub fn inferlet_component(name: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
+    component("inferlets", "inferlet", name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,7 +230,7 @@ mod tests {
     fn a_kind_is_looked_for_beside_the_executable_then_in_the_checkout() {
         let exe = std::env::current_exe().unwrap();
         let prefix = exe.parent().and_then(Path::parent).unwrap();
-        for kind in ["models", "drivers", "policies", "languages"] {
+        for kind in ["models", "drivers", "inferlets", "policies", "languages"] {
             let dirs = share_dirs(kind);
             assert_eq!(dirs[0], prefix.join("share").join("pie").join(kind));
         }
@@ -216,11 +238,15 @@ mod tests {
         assert!(
             share_dirs("models")
                 .iter()
-                .any(|dir| dir.join("lib/codec.poem").is_file())
+                .any(|dir| dir.join("lib/nn.poem").is_file())
         );
+        #[cfg(debug_assertions)]
+        assert!(drivers_readme().is_some_and(|readme| readme.ends_with("README.md")));
         let why = driver_component("no-such-driver").unwrap_err().to_string();
         assert!(why.contains("no driver `no-such-driver`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
+        let why = inferlet_component("no-such").unwrap_err().to_string();
+        assert!(why.contains("scripts/build-inferlets.sh"), "{why}");
     }
 
     #[test]

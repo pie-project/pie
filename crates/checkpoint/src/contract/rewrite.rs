@@ -805,6 +805,7 @@ pub fn compose_bridge(
                 span_bytes,
                 shape: ty.shape.clone(),
                 encoding: ty.encoding.clone(),
+                profile: None,
             });
             file_offset = file_offset.saturating_add(span_bytes);
 
@@ -1049,6 +1050,7 @@ mod tests {
             span_bytes: elems * dtype.bytes_ceil(),
             shape: shape.to_vec(),
             encoding: Encoding::Raw(dtype),
+            profile: None,
         }
     }
 

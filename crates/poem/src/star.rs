@@ -7,7 +7,6 @@
 mod bind;
 mod formats;
 mod forward;
-mod generative;
 mod layout;
 pub(crate) use layout::of_fact;
 mod manifest;
@@ -27,9 +26,9 @@ mod tokenizers;
 mod values;
 
 pub use formats::Shared;
-pub use manifest::{Manifest, Model, Published, Template, Tokenizer, dtype_of, precision_of};
-pub use media::{Filter, Image, Laid, Markers, Media, Pad, Place, Resize, Round};
-pub use package::{Package, is_entry};
+pub use manifest::{Model, Tokenizer, dtype_of, precision_of};
+pub use media::{Image, Media};
+pub use package::{is_entry, shared_files};
 pub use paths::{AliasOf, aliases, renamed};
 pub use program::{Fit, Holding, Knobs, Program, Shelf, same_lanes};
 pub use run::{Deploy, ImageSpec};

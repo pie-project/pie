@@ -16,7 +16,9 @@ use poem_compiler::catalog::Deployment;
 use poem_ir::{Def, Linear, Operation, Trace};
 
 /// The V4.1 miniature's program.
-const ENTRY: &str = "deepseek_v41_flash_mini.poem";
+const ENTRY: &str = "deepseek4(size=v41_flash_mini).poem";
+/// The file of its family, whose `SIZES` the test restates.
+const FAMILY: &str = "deepseek4.poem";
 /// What the test restates of the miniature: its drafter's experts, eight
 /// against the trunk's sixteen, and every expert narrowed so the checkpoint
 /// stays small.
@@ -41,21 +43,21 @@ impl Drop for Scratch {
 fn program() -> Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let read = |path: &Path| std::fs::read_to_string(path).expect("a model's file is read");
-    let mut entry = read(&models.join(ENTRY));
+    let mut family = read(&models.join(FAMILY));
     for (from, to) in RESTATED {
-        assert!(entry.contains(from), "{ENTRY} states `{from}`");
-        entry = entry.replace(from, to);
+        assert!(family.contains(from), "{FAMILY} states `{from}`");
+        family = family.replace(from, to);
     }
-    let mut files = vec![(ENTRY.to_string(), entry)];
-    for lib in std::fs::read_dir(models.join("lib")).expect("models/lib is read") {
-        let path = lib.expect("a lib file").path();
-        if path.is_file() {
-            let name = path.file_name().expect("its name").to_string_lossy();
-            files.push((format!("lib/{name}"), read(&path)));
-        }
-    }
+    let mut files: Vec<_> = poem::star::shared_files(&models)
+        .expect("the shared files are read")
+        .into_iter()
+        .filter(|(name, _)| name != FAMILY)
+        .collect();
+    files.push((FAMILY.to_string(), family));
     let source = Source::files(files).expect("the files are held");
-    Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
+    // Held in memory, it is read by the family's importer in the checkout.
+    poem_compiler::catalog::open_spelled_with(&source, ENTRY, &models.join("../importers"))
+        .unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 /// The routed expert counts `trace` selects over, each once.
@@ -187,8 +189,7 @@ fn a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", &row.name),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{} imports: {why}", row.name));

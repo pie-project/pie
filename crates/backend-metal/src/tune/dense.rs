@@ -187,9 +187,7 @@ impl Measured {
                     baseline: f.get(3).and_then(|b| b.parse().ok()),
                     spread: f
                         .get(5)
-                        .ok_or(format!(
-                            "`{line}` states no spread (measured by an older pie); measure again"
-                        ))?
+                        .ok_or(format!("`{line}` states no spread; measure again"))?
                         .split(',')
                         .map(|s| s.parse().ok())
                         .collect(),

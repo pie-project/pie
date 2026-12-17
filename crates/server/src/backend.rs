@@ -356,7 +356,8 @@ fn default_disk_kv_dir(
 }
 
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
-/// factor a deployment turns at past the config.
+/// factor a deployment turns at past the config: the one the served
+/// program publishes ([`poem::meta::CONTEXT`]), else its config's.
 #[cfg_attr(
     not(any(feature = "backend-cuda", feature = "net")),
     allow(
@@ -368,10 +369,16 @@ fn declared_context(
     snapshot_dir: &Path,
     overrides: &runtime::engine::load::Overrides,
 ) -> Option<u32> {
-    let config = crate::weights::config_of(snapshot_dir).ok()?;
     let stretch = overrides
         .yarn
         .map(|factor| (f64::from(factor), overrides.yarn_original.map(f64::from)));
+    let stated = runtime::catalog::served_program()
+        .and_then(|served| poem::meta::context(&served.meta()))
+        .and_then(|stated| u32::try_from(stated).ok());
+    if let Some(stated) = stated {
+        return crate::weights::stretched(f64::from(stated), stretch);
+    }
+    let config = crate::weights::config_of(snapshot_dir).ok()?;
     crate::weights::declared_context(&config, stretch)
 }
 
@@ -1909,6 +1916,17 @@ pub(crate) fn create_cpu_shard_group(
             }
             let mut req = base_request.clone();
             req.trace = stage_traces[&(s, t)].clone();
+            // A joined process holds no program to lay its stage out by: it
+            // is sent the contract.
+            if endpoint != "local"
+                && let engine::load::Checkpoint::Path(path) = &req.checkpoint
+                && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
+            {
+                req.contract = Some(
+                    serde_json::to_string(&contract)
+                        .map_err(|e| anyhow!("the stage {s} contract does not encode: {e}"))?,
+                );
+            }
             shard_plans.insert(
                 shard_id,
                 ShardLoadPlan {
@@ -1934,6 +1952,7 @@ pub(crate) fn create_cpu_shard_group(
                 if let Some(tok) = &auth_token {
                     cpu = cpu.with_auth_token(tok.clone());
                 }
+                let cpu = cpu.with_contract(runtime::engine::load::contract_for);
                 shard::Shard::loopback(Box::new(cpu))
             } else {
                 mesh.prejoined

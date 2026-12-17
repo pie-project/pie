@@ -1,7 +1,7 @@
 //! Host-interpreted Eta guest plane for `backend-cpu` (Stage `P-1`, TP Rank 0 only).
 //!
 //! Uses `eta-exec`'s deterministic host interpreter (`eta_exec::Interpreted`) so
-//! `backend-cpu` can execute real Inferlets (standard samplers, `compat-openai`,
+//! `backend-cpu` can execute real Inferlets (standard samplers, the drivers,
 //! `text-completion`, `chat`) across `PP x TP` shard meshes without a GPU.
 
 use std::collections::BTreeMap;

@@ -447,9 +447,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let mut pack_specs = specs.clone();
     // Always keep built-in Tier-1 primitive `.poem` specs (non-`fused.*`)
     // loaded in `LoadedPacks` — even under `--no-kernels`, `fuse_chains=off`,
-    // or stripped chip profiles — so direct primitive dispatch runs without
-    // legacy CUDA Rust fallback launchers while `specs` / `Binding::Pack`
-    // covers remain governed strictly by `catalog`.
+    // or stripped chip profiles — so direct primitive dispatch always finds
+    // them, while `specs` / `Binding::Pack` covers remain governed strictly
+    // by `catalog`.
     for builtin in crate::specs() {
         if !builtin.symbol.starts_with("fused.")
             && matches!(builtin.impl_, poem_ir::KernelImpl::PoemConfigure(_))
@@ -549,9 +549,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         after_weights,
     );
     tracing::info!("{room_line}");
-    let (banks, banks_said) = room::beside(boot, after_weights)?;
-    let after_weights = after_weights - banks;
-    let room_line = format!("{room_line}{banks_said}");
+    let (mut banks, banks_said) = room::beside(boot, after_weights)?;
+    let mut after_weights = after_weights - banks;
+    let mut room_line = format!("{room_line}{banks_said}");
     // A declared context is the model's, not the operator's: it is served at
     // the longest one sequence of which takes half the room this line leaves
     // (this process's context and modules already out of it), and the fit
@@ -682,6 +682,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 plan,
                 beside: sequence,
             });
+        }
+        // Banks held beside the fires that leave no rung room for one
+        // sequence are streamed instead: the fires are sized in the room
+        // as it is, and the banks take what the pool has past them.
+        let fits = |live: u64| {
+            candidates.iter().any(|candidate| {
+                candidate
+                    .plan
+                    .is_ok_and(|(span, _)| span.saturating_add(candidate.beside) <= live)
+            })
+        };
+        if banks > 0 && !fits(after_weights) && fits(after_weights + banks) {
+            tracing::info!(
+                "the weight cache streams its routed banks ({} MiB): held beside the fires, \
+                 they would leave no rung room for one sequence",
+                banks >> 20
+            );
+            after_weights += banks;
+            banks = 0;
+            room_line = room_line.replace(&banks_said, "");
         }
         // The lanes one fire carries (`Shell::fire_lanes`): the runtime
         // fires a wider wave as fires of this many, and a rung's check fire
@@ -941,6 +961,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        banks_beside: banks > 0,
         device,
         engine,
         compiled,
@@ -973,15 +994,21 @@ impl Shell {
     /// collectives.
     pub fn stage(boot: Boot<'_>) -> Result<Staged> {
         let mut boot = boot;
-        // ROCm ships no relative-position attention: refused by name before anything loads.
+        // ROCm ships no relative-position or channel attention: refused by name before anything loads.
         #[cfg(feature = "rocm")]
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         let rules = boot.steps.clone();
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            banks_beside,
             mut device,
             engine,
             compiled,
@@ -1197,6 +1224,7 @@ impl Shell {
             engine,
             &asked,
             ceiling,
+            banks_beside,
         )?;
         let paging = paging
             .windowed(
@@ -1664,6 +1692,12 @@ impl Shell {
                 .map_or(0, |planes| planes.len()),
             // A stretch a packing an attention stating a mask reads.
             stated_feeds.len(),
+            // A fire's beam work names no more pages than the pool seats.
+            pools.seatable_pages(),
+            // The lanes stating masks are held to an allowance, the runtime
+            // cutting a pass to it; a wide class stages a plane for lanes
+            // stating none, which the runtime does not count.
+            wide.is_empty().then_some(mask_allowance(&boot.knobs)),
         )?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
@@ -2028,8 +2062,7 @@ impl Shell {
         }
         shell.walk_steps(&rules);
         let walked = if shell.pools.fresh() {
-            let (filed, held_copied) = shell.preseats(boot.knobs.weights_held);
-            shell.size_arming(filed || held_copied)?
+            shell.size_arming()?
         } else {
             None
         };
@@ -2304,17 +2337,7 @@ impl Shell {
 }
 
 fn patch_fold(trace: &poem_ir::Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(
-                poem_ir::Gather::MergeRows { side, .. } | poem_ir::Gather::PoolRows { side, .. },
-            ) => Some(side.saturating_mul(*side)),
-            _ => None,
-        })
-        .fold(1u32, |fold, side| fold.saturating_mul(side))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) -> Option<u32> {
@@ -2322,6 +2345,10 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// Whether the routed banks the weight cache takes are held beside the
+    /// fires ([`room::beside`]), or streamed, the fires sized in the room
+    /// as it is.
+    pub(super) banks_beside: bool,
     pub(super) device: Context,
     pub(super) engine: crate::chip::Engine,
     pub(super) compiled: CompiledModel,
@@ -2403,6 +2430,17 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
         })
         .max()?;
     Some((sms / heads.max(1)).max(1) * rows)
+}
+
+/// The pinned bytes a staging slot gives the masks one fire's lanes state:
+/// [`crate::inputs::MASK_ALLOWANCE`], or a test's.
+fn mask_allowance(knobs: &crate::Knobs) -> u64 {
+    #[cfg(feature = "test-pins")]
+    if let Some(bytes) = knobs.mask_allowance {
+        return bytes;
+    }
+    let _ = knobs;
+    crate::inputs::MASK_ALLOWANCE
 }
 
 /// The activation rungs below the largest (SPEC decision 6): for every

@@ -35,8 +35,6 @@ use crate::{Precision, Weight};
 pub(crate) enum Stage {
     /// Outside any package lifecycle stage (e.g., standalone Rust test helpers).
     None,
-    /// Freezing top-level `.poem` module statements.
-    TopLevel,
     /// Evaluating `layout(id, deploy)` / `declare(...)`.
     Declare,
     /// Evaluating `forward(m, inputs)`.
@@ -76,9 +74,6 @@ pub(crate) fn require_forward(what: &str) -> anyhow::Result<()> {
         Stage::Formats => {
             anyhow::bail!("`{what}` is legal only inside `forward`, not `formats`/`LENSES`")
         }
-        Stage::TopLevel => {
-            anyhow::bail!("`{what}` is legal only inside `forward`, not module top-level")
-        }
     }
 }
 
@@ -93,9 +88,6 @@ pub(crate) fn require_declare(what: &str) -> anyhow::Result<()> {
         Stage::Formats => anyhow::bail!(
             "`{what}` is legal only inside `layout`/`declare`, not `formats`/`LENSES`"
         ),
-        Stage::TopLevel => {
-            anyhow::bail!("`{what}` is legal only inside `layout`/`declare`, not module top-level")
-        }
     }
 }
 
@@ -824,22 +816,13 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
 
 #[cfg(test)]
 mod tests {
-    use crate::star::{Deploy, Package, aliases};
-    use crate::{Dtype, Platform, Precision};
+    use crate::Platform;
+    use crate::star::{Knobs, Program, Source, aliases};
 
-    fn deploy_bf16() -> Deploy {
-        Deploy {
-            weights: vec![Precision::of(Dtype::Bf16)],
-            kv: Dtype::Bf16,
-            tp: 1,
-            ep: 1,
-            parts: Vec::new(),
-            drafter: None,
-            yarn: None,
-            tap: None,
-            layers: None,
-            experts: None,
-        }
+    /// The program `m.poem` of `files` traced on one rank.
+    fn traced(files: &[(&str, &str)]) -> anyhow::Result<crate::Trace> {
+        let source = Source::files(files.iter().copied())?;
+        Program::open(&source, "m.poem")?.trace("m", Platform::Cuda, &Knobs::default())
     }
 
     fn trace_digest(t: &crate::Trace) -> String {
@@ -848,69 +831,39 @@ mod tests {
     }
 
     #[test]
-    fn module_deferred_leaf_aliasing_and_checkpoints_emit_identical_trace_and_contract() {
+    fn module_deferred_leaf_aliasing_emits_identical_trace() {
         let manual_src = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-
-SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
-]
-
-def model(c, deploy):
-    e = weight([c.vocab, c.hidden], dtype.bf16)
-    kv0 = state([1, c.hidden], dtype.bf16)
-    s = struct(
-        embed = e,
-        head = e,
-        layers = [
-            struct(
-                q = weight([c.hidden, c.hidden], dtype.bf16),
-                o = weight([c.hidden, c.hidden], dtype.bf16),
-                kv = kv0,
-            ),
-            struct(
-                q = weight([c.hidden, c.hidden], dtype.bf16),
-                o = weight([c.hidden, c.hidden], dtype.bf16),
-                kv = kv0,
-            ),
-        ],
-    )
-
-    def forward(s, inputs):
-        x = ops.gather.embed(inputs.tokens(), s.embed, c.vocab)
-        for l in s.layers:
-            q = ops.linear.matmul(x, l.q)
-            x = ops.linear.matmul(q, l.o)
-        logits = ops.linear.matmul(x, s.head)
-        output("logits", logits)
-
-    return module(s, forward)
-
-def checkpoints(m):
-    c = m.spec
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embed.weight"),
-            states = [config("hidden_size", c.hidden), config("num_hidden_layers", len(m.layers))],
-            map = [
-                ("embed.weight", "embed"),
-                ("layers.{l}.q.weight", "layers.{l}.q"),
-                ("layers.{l}.o.weight", "layers.{l}.o"),
-            ],
+e = weight([64, 16], dtype.bf16)
+kv0 = state([1, 16], dtype.bf16)
+s = struct(
+    embed = e,
+    head = e,
+    layers = [
+        struct(
+            q = weight([16, 16], dtype.bf16),
+            o = weight([16, 16], dtype.bf16),
+            kv = kv0,
         ),
-    ]
+        struct(
+            q = weight([16, 16], dtype.bf16),
+            o = weight([16, 16], dtype.bf16),
+            kv = kv0,
+        ),
+    ],
+)
+
+def forward(s, inputs):
+    x = ops.gather.embed(inputs.tokens(), s.embed, 64)
+    for l in s.layers:
+        q = ops.linear.matmul(x, l.q)
+        x = ops.linear.matmul(q, l.o)
+    logits = ops.linear.matmul(x, s.head)
+    output("logits", logits)
+
+MODEL = model(s, forward)
 "#;
 
         let modern_src = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-
-SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
-]
-
 def proj_pair(hidden, dt, kv_state):
     s = struct(
         q = linear(hidden, hidden, dt),
@@ -923,49 +876,29 @@ def proj_pair(hidden, dt, kv_state):
 
     return module(s, forward)
 
-def model(c, deploy):
-    e = embed(c.vocab, c.hidden, dtype.bf16)
-    kv0 = state([1, c.hidden], dtype.bf16)
-    s = struct(
-        embed = e,
-        head = e.as_linear(),
-        layers = [proj_pair(c.hidden, dtype.bf16, kv0) for _ in range(c.layers)],
-    )
+e = embed(64, 16, dtype.bf16)
+kv0 = state([1, 16], dtype.bf16)
+s = struct(
+    embed = e,
+    head = e.as_linear(),
+    layers = [proj_pair(16, dtype.bf16, kv0) for _ in range(2)],
+)
 
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            x = l(x)
-        output("logits", s.head(x))
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        x = l(x)
+    output("logits", s.head(x))
 
-    return module(s, forward)
-
-def checkpoints(m):
-    c = m.spec
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embed.weight"),
-            states = {"hidden_size": c.hidden, "num_hidden_layers": len(m.layers)},
-            map = [
-                ("embed.weight", "embed"),
-                ("layers.{l}.q.weight", "layers.{l}.q"),
-                ("layers.{l}.o.weight", "layers.{l}.o"),
-            ],
-        ),
-    ]
+MODEL = model(s, forward)
 "#;
 
-        let legacy = Package::new("legacy", &[("model.poem", manual_src)]).unwrap();
-        let modern = Package::new("modern", &[("model.poem", modern_src)]).unwrap();
-        let d = deploy_bf16();
-
-        let t_legacy = legacy.trace("m", &d, "m", Platform::Cuda).unwrap();
-        let (t_modern_res, found_aliases) = aliases(|| modern.trace("m", &d, "m", Platform::Cuda));
-        let t_modern = t_modern_res.unwrap();
+        let t_manual = traced(&[("m.poem", manual_src)]).unwrap_or_else(|e| panic!("{e:#}"));
+        let (t_modern, found_aliases) = aliases(|| traced(&[("m.poem", modern_src)]));
+        let t_modern = t_modern.unwrap_or_else(|e| panic!("{e:#}"));
 
         assert_eq!(
-            trace_digest(&t_legacy),
+            trace_digest(&t_manual),
             trace_digest(&t_modern),
             "modern module(s, forward) + DeferredLeaf must emit bit-identical Trace"
         );
@@ -982,340 +915,32 @@ def checkpoints(m):
                 .any(|a| a.path == "layers.1.kv" && a.canonical == "layers.0.kv"),
             "expected layers.1.kv -> layers.0.kv alias, got {found_aliases:?}"
         );
-
-        // Verify ModelContract parity via a synthetic ztensor checkpoint!
-        let dir = tempfile::tempdir().unwrap();
-        let ckpt_path = dir.path().join("model.zt");
-        let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
-        writer
-            .add(
-                "embed.weight",
-                vec![64, 16],
-                ztensor::Leaf::BF16,
-                &[0u8; 64 * 16 * 2],
-            )
-            .unwrap();
-        for l in 0..2 {
-            writer
-                .add(
-                    format!("layers.{l}.o.weight"),
-                    vec![16, 16],
-                    ztensor::Leaf::BF16,
-                    &[0u8; 16 * 16 * 2],
-                )
-                .unwrap();
-            writer
-                .add(
-                    format!("layers.{l}.q.weight"),
-                    vec![16, 16],
-                    ztensor::Leaf::BF16,
-                    &[0u8; 16 * 16 * 2],
-                )
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let cfg = ztensor::format::cbor::Value::Map(vec![
-            (
-                ztensor::format::cbor::Value::Text("hidden_size".into()),
-                ztensor::format::cbor::Value::Uint(16),
-            ),
-            (
-                ztensor::format::cbor::Value::Text("num_hidden_layers".into()),
-                ztensor::format::cbor::Value::Uint(2),
-            ),
-        ]);
-        let src = ztensor::Source::open(&ckpt_path)
-            .unwrap()
-            .with_attribute("config", cfg);
-        let c_legacy = legacy.import("m", &d, &src, Platform::Cuda).unwrap();
-        let c_modern = modern.import("m", &d, &src, Platform::Cuda).unwrap();
-        let d_legacy = format!("{c_legacy:?}");
-        let d_modern = format!("{c_modern:?}");
-        assert_eq!(
-            blake3::hash(d_legacy.as_bytes()),
-            blake3::hash(d_modern.as_bytes()),
-            "declarative checkpoints must emit bit-identical ModelContract"
-        );
     }
 
     #[test]
-    fn stage_purity_and_strict_checkpoint_kinds_are_enforced() {
+    fn stage_purity_is_enforced() {
         let bad_fwd = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
+def forward(s, inputs):
+    _ = linear(8, 8, dtype.bf16)
+    output("logits", s.e(inputs.tokens()))
 
-def model(c, deploy):
-    s = struct(e = embed(8, 8, dtype.bf16))
-
-    def forward(s, inputs):
-        _ = linear(8, 8, dtype.bf16)
-        output("logits", s.e(inputs.tokens()))
-
-    return module(s, forward)
+MODEL = model(struct(e = embed(8, 8, dtype.bf16)), forward)
 "#;
-        let pkg = Package::new("bad_fwd", &[("m.poem", bad_fwd)]).unwrap();
-        let err = pkg
-            .trace("m", &deploy_bf16(), "m", Platform::Cuda)
-            .unwrap_err()
-            .to_string();
+        let err = format!("{:#}", traced(&[("m.poem", bad_fwd)]).unwrap_err());
         assert!(
             err.contains("legal only inside `layout`/`declare`"),
             "unexpected error: {err}"
         );
 
         let bad_decl = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
-
-def model(c, deploy):
-    _ = ops.elemwise.fill(None, 1.0)
-    return module(struct(), lambda s, inputs: None)
+_ = ops.elemwise.fill(None, 1.0)
+MODEL = model(struct(), lambda s, inputs: None)
 "#;
-        let pkg2 = Package::new("bad_decl", &[("m.poem", bad_decl)]).unwrap();
-        let err2 = pkg2
-            .trace("m", &deploy_bf16(), "m", Platform::Cuda)
-            .unwrap_err()
-            .to_string();
+        let err = format!("{:#}", traced(&[("m.poem", bad_decl)]).unwrap_err());
         assert!(
-            err2.contains("legal only inside `forward`"),
-            "unexpected error: {err2}"
+            err.contains("legal only inside `forward`"),
+            "unexpected error: {err}"
         );
-
-        let bad_kind = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
-
-def model(c, deploy):
-    return module(struct(e = embed(8, 8, dtype.bf16)), lambda s, inputs: output("logits", s.e(inputs.tokens())))
-
-def checkpoints(m):
-    return [checkpoint("transformers", map = [("e.weight", "e")])]
-"#;
-        let pkg3 = Package::new("bad_kind", &[("m.poem", bad_kind)]).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let ckpt_path = dir.path().join("m.zt");
-        let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
-        writer
-            .add(
-                "e.weight",
-                vec![8, 8],
-                ztensor::Leaf::BF16,
-                &[0u8; 8 * 8 * 2],
-            )
-            .unwrap();
-        writer.finish().unwrap();
-        let src = ztensor::Source::open(&ckpt_path).unwrap();
-        let err3 = pkg3
-            .import("m", &deploy_bf16(), &src, Platform::Cuda)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err3.contains("checkpoint format kind must be \"hf\", \"gguf\", or \"mlx\""),
-            "unexpected error: {err3}"
-        );
-    }
-
-    #[test]
-    fn constitution_skeleton_traces_and_imports_cleanly() {
-        let src = r#"
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
-
-TEMPLATE = template("chatml", stop = ["<|im_end|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>"]])
-
-SPECS = [
-    spec(
-        "example-tiny",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        vocab = 64,
-        layers = 2,
-        hidden = 16,
-        q_heads = 2,
-        kv_heads = 2,
-        head_dim = 8,
-        inter = 32,
-        eps = 1e-6,
-        theta = 1000000.0,
-        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-    ),
-]
-
-def decoder_layer(c, proj_dt, kv_dt):
-    hd = c.head_dim
-    scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        q = linear(c.hidden, c.q_heads * hd, proj_dt, bias = True),
-        k = linear(c.hidden, c.kv_heads * hd, proj_dt, bias = True),
-        v = linear(c.hidden, c.kv_heads * hd, proj_dt, bias = True),
-        o = linear(c.q_heads * hd, c.hidden, proj_dt),
-        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, proj_dt),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
-    )
-    def forward(s, y, inputs, pos):
-        x = s.attn_norm(y)
-        q, k, v = s.q(x), s.k(x), s.v(x)
-        q, k = ops.elemwise.rope(q, pos, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, scale, mask = True)
-        y = residual_add(s.o(o), y)
-        return residual_add(s.mlp(s.mlp_norm(y)), y)
-    return module(s, forward)
-
-def model(c, deploy):
-    proj_dt = roles(deploy, "proj", exact = True).proj
-    s = struct(
-        embed = embed(c.vocab, c.hidden, proj_dt),
-        layers = [decoder_layer(c, proj_dt, deploy.kv) for _ in range(c.layers)],
-        norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, proj_dt),
-    )
-    def forward(s, inputs):
-        pos = inputs.positions()
-        y = s.embed(inputs.tokens())
-        for layer in s.layers:
-            y = layer(y, inputs, pos)
-        x = ops.gather.rows(s.norm(y), inputs.readout_rows())
-        output("logits", s.head(x))
-    return module(s, forward)
-
-def checkpoints(m):
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight"),
-            states = {
-                "hidden_size": "len(norm.w)",
-                "num_hidden_layers": "len(layers)",
-            },
-            map = [
-                ("model.embed_tokens.weight", "embed"),
-                ("model.norm.weight", "norm.w"),
-                ("lm_head.weight", "head"),
-                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q.w"),
-                ("model.layers.{l}.self_attn.q_proj.bias", "layers.{l}.q.bias"),
-                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k.w"),
-                ("model.layers.{l}.self_attn.k_proj.bias", "layers.{l}.k.bias"),
-                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v.w"),
-                ("model.layers.{l}.self_attn.v_proj.bias", "layers.{l}.v.bias"),
-                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-                ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-                ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-                ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-            ],
-        ),
-    ]
-"#;
-        let files = [
-            (
-                "//lib/attn.poem",
-                include_str!("../../../../models/lib/attn.poem"),
-            ),
-            (
-                "//lib/elemwise.poem",
-                include_str!("../../../../models/lib/elemwise.poem"),
-            ),
-            (
-                "//lib/peft.poem",
-                include_str!("../../../../models/lib/peft.poem"),
-            ),
-            (
-                "//lib/mlp.poem",
-                include_str!("../../../../models/lib/mlp.poem"),
-            ),
-            (
-                "//lib/nn.poem",
-                include_str!("../../../../models/lib/nn.poem"),
-            ),
-            (
-                "//lib/norm.poem",
-                include_str!("../../../../models/lib/norm.poem"),
-            ),
-            ("example.poem", src),
-        ];
-        let pkg = Package::new("example", &files).expect("package loads");
-        assert_eq!(pkg.manifest().models.len(), 1);
-        assert_eq!(pkg.manifest().models[0].id, "example-tiny");
-        let d = deploy_bf16();
-        let trace = pkg
-            .trace("example-tiny", &d, "example-tiny", Platform::Cuda)
-            .expect("constitution model traces");
-        assert!(trace.params.iter().any(|p| p.name == "layers.0.q.w"));
-        assert!(trace.params.iter().any(|p| p.name == "layers.0.q.bias"));
-        assert!(trace.params.iter().any(|p| p.name == "layers.0.o"));
-        assert!(trace.params.iter().any(|p| p.name == "norm.w"));
-
-        // Verify checkpoint import + `len(norm.w)` state check.
-        let dir = tempfile::tempdir().unwrap();
-        let ckpt_path = dir.path().join("model.zt");
-        let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
-        let mut entries: Vec<(String, Vec<u64>)> = vec![
-            ("lm_head.weight".into(), vec![64, 16]),
-            ("model.embed_tokens.weight".into(), vec![64, 16]),
-            ("model.norm.weight".into(), vec![16]),
-        ];
-        for l in 0..2 {
-            entries.push((format!("model.layers.{l}.input_layernorm.weight"), vec![16]));
-            entries.push((
-                format!("model.layers.{l}.post_attention_layernorm.weight"),
-                vec![16],
-            ));
-            for p in ["q_proj", "k_proj", "v_proj"] {
-                entries.push((
-                    format!("model.layers.{l}.self_attn.{p}.weight"),
-                    vec![16, 16],
-                ));
-                entries.push((format!("model.layers.{l}.self_attn.{p}.bias"), vec![16]));
-            }
-            entries.push((
-                format!("model.layers.{l}.self_attn.o_proj.weight"),
-                vec![16, 16],
-            ));
-            entries.push((
-                format!("model.layers.{l}.mlp.gate_proj.weight"),
-                vec![32, 16],
-            ));
-            entries.push((format!("model.layers.{l}.mlp.up_proj.weight"), vec![32, 16]));
-            entries.push((
-                format!("model.layers.{l}.mlp.down_proj.weight"),
-                vec![16, 32],
-            ));
-        }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, shape) in entries {
-            let nbytes = (shape.iter().product::<u64>() * 2) as usize;
-            writer
-                .add(name, shape, ztensor::Leaf::BF16, &vec![0u8; nbytes])
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let cfg = ztensor::format::cbor::Value::Map(vec![
-            (
-                ztensor::format::cbor::Value::Text("hidden_size".into()),
-                ztensor::format::cbor::Value::Uint(16),
-            ),
-            (
-                ztensor::format::cbor::Value::Text("num_hidden_layers".into()),
-                ztensor::format::cbor::Value::Uint(2),
-            ),
-        ]);
-        let ckpt = ztensor::Source::open(&ckpt_path)
-            .unwrap()
-            .with_attribute("config", cfg);
-        let contract = pkg
-            .import("example-tiny", &d, &ckpt, Platform::Cuda)
-            .expect("import succeeds");
-        assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.w"));
-        assert!(contract.tensors.iter().any(|t| t.name == "layers.0.q.bias"));
     }
 
     #[test]
@@ -1323,39 +948,33 @@ def checkpoints(m):
         let make = |body: &str| {
             format!(
                 r#"
-SPECS = [spec(
-    "op-test",
-    template = template("chatml", stop = ["<|im_end|>"]),
-    tokenizer = tokenizer(markers = [["<|im_end|>"]]),
-    vocab = 32,
-    layers = 1,
-    hidden = 16,
-    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-)]
-def model(c, deploy):
-    s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        head = linear(c.hidden, c.vocab, dtype.bf16),
-    )
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
+s = struct(
+    embed = embed(32, 16, dtype.bf16),
+    head = linear(16, 32, dtype.bf16),
+)
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
 {body}
-        output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
-    return module(s, forward)
-def checkpoints(m):
-    return []
+    output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
+MODEL = model(s, forward)
 "#
             )
         };
-        let sugar = make(
+        let dedent = |body: &str| {
+            body.lines()
+                .map(|line| line.strip_prefix("    ").unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let sugar = make(&dedent(
             r#"        a = (2.0 * x).cast(dtype.f32)
         b = (1.0 + a - 0.5) / 2.0
         cols = iota_like(a, 16)
         idx = (cols // 2.0) + (cols % 2.0)
         z = (-b).abs().lt(3.0).select(b.exp() + b.sigmoid(), b.tanh())
         y = (z * (idx * 0.25 + 1.0)).cast(dtype.bf16)"#,
-        );
-        let raw = make(
+        ));
+        let raw = make(&dedent(
             r#"        a = ops.elemwise.cast(ops.elemwise.scale(2.0, x), dtype.f32)
         b0 = ops.elemwise.add(ops.elemwise.fill(a, 1.0), a)
         b1 = ops.elemwise.sub(b0, ops.elemwise.fill(b0, 0.5))
@@ -1373,16 +992,9 @@ def checkpoints(m):
         idx_s = ops.elemwise.mul(idx, ops.elemwise.fill(idx, 0.25))
         idx_p = ops.elemwise.add(idx_s, ops.elemwise.fill(idx_s, 1.0))
         y = ops.elemwise.cast(ops.elemwise.mul(z, idx_p), dtype.bf16)"#,
-        );
-        let d = deploy_bf16();
-        let t_sugar = Package::new("op_sugar", &[("m.poem", &sugar)])
-            .unwrap()
-            .trace("op-test", &d, "op-test", Platform::Cuda)
-            .unwrap();
-        let t_raw = Package::new("op_raw", &[("m.poem", &raw)])
-            .unwrap()
-            .trace("op-test", &d, "op-test", Platform::Cuda)
-            .unwrap();
+        ));
+        let t_sugar = traced(&[("m.poem", &sugar)]).unwrap_or_else(|e| panic!("{e:#}"));
+        let t_raw = traced(&[("m.poem", &raw)]).unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(t_sugar.nodes.len(), t_raw.nodes.len());
         for (a, b) in t_sugar.nodes.iter().zip(&t_raw.nodes) {
             assert_eq!(format!("{:?}", a.op), format!("{:?}", b.op));
@@ -1390,76 +1002,44 @@ def checkpoints(m):
     }
 
     #[test]
-    fn lora_dora_and_ia3_preserve_base_checkpoint_paths_and_declare_adapter_banks() {
+    fn lora_dora_and_ia3_preserve_base_paths_and_declare_adapter_banks() {
         let src = r#"
-load("//lib/peft.poem", "lora", "dora", "ia3")
+load("./lib/peft.poem", "lora", "dora", "ia3")
 
-SPECS = [spec(
-    "peft-path-test",
-    template = template("raw", stop = ["<eos>"]),
-    tokenizer = tokenizer(markers = [["<eos>"]]),
-    vocab = 32,
-    layers = 1,
-    hidden = 16,
-    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-)]
+s = struct(
+    embed = embed(32, 16, dtype.bf16),
+    layers = [
+        struct(
+            q = dora(linear(16, 16, dtype.bf16), rank = 4, alpha = 8),
+            o = lora(linear(16, 16, dtype.bf16), rank = 4),
+            up = ia3(linear(16, 32, dtype.bf16)),
+            down = linear(32, 16, dtype.bf16),
+        )
+    ],
+    head = linear(16, 32, dtype.bf16),
+)
 
-def model(c, deploy):
-    s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        layers = [
-            struct(
-                q = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8),
-                o = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4),
-                up = ia3(linear(c.hidden, c.hidden * 2, dtype.bf16)),
-                down = linear(c.hidden * 2, c.hidden, dtype.bf16),
-            )
-        ],
-        head = linear(c.hidden, c.vocab, dtype.bf16),
-    )
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        x = l.o(l.q(x))
+        x = l.down(l.up(x))
+    output("logits", s.head(x))
 
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            x = l.o(l.q(x))
-            x = l.down(l.up(x))
-        output("logits", s.head(x))
-
-    return module(s, forward)
-
-def checkpoints(m):
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embed.weight"),
-            states = [],
-            map = [
-                ("embed.weight", "embed"),
-                ("layers.{l}.q.weight", "layers.{l}.q"),
-                ("layers.{l}.o.weight", "layers.{l}.o"),
-                ("layers.{l}.up.weight", "layers.{l}.up"),
-                ("layers.{l}.down.weight", "layers.{l}.down"),
-                ("head.weight", "head"),
-            ],
-        ),
-    ]
+MODEL = model(s, forward)
 "#;
-        let files = [
+        let trace = traced(&[
             (
-                "//lib/elemwise.poem",
+                "lib/elemwise.poem",
                 include_str!("../../../../models/lib/elemwise.poem"),
             ),
             (
-                "//lib/peft.poem",
+                "lib/peft.poem",
                 include_str!("../../../../models/lib/peft.poem"),
             ),
-            ("peft.poem", src),
-        ];
-        let pkg = Package::new("peft_path_test", &files).expect("package loads");
-        let d = deploy_bf16();
-        let trace = pkg
-            .trace("peft-path-test", &d, "peft-path-test", Platform::Cuda)
-            .expect("peft model traces");
+            ("m.poem", src),
+        ])
+        .unwrap_or_else(|e| panic!("{e:#}"));
 
         // Primary path transparency: base weights keep their exact unwrapped names.
         for expected in ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"] {
@@ -1523,33 +1103,5 @@ def checkpoints(m):
             })
             .count();
         assert_eq!(scale_gathers, 2, "q.scale + up.scale");
-
-        // Checkpoint import succeeds with zero changes to base `checkpoints(m)` paths.
-        let dir = tempfile::tempdir().unwrap();
-        let ckpt_path = dir.path().join("model.zt");
-        let mut writer = ztensor::Writer::create(&ckpt_path).unwrap();
-        let mut entries: Vec<(&str, Vec<u64>)> = vec![
-            ("embed.weight", vec![32, 16]),
-            ("head.weight", vec![32, 16]),
-            ("layers.0.down.weight", vec![16, 32]),
-            ("layers.0.o.weight", vec![16, 16]),
-            ("layers.0.q.weight", vec![16, 16]),
-            ("layers.0.up.weight", vec![32, 16]),
-        ];
-        entries.sort_by_key(|(name, _)| *name);
-        for (name, shape) in entries {
-            let nbytes = (shape.iter().product::<u64>() * 2) as usize;
-            writer
-                .add(name, shape, ztensor::Leaf::BF16, &vec![0u8; nbytes])
-                .unwrap();
-        }
-        writer.finish().unwrap();
-        let ckpt = ztensor::Source::open(&ckpt_path).unwrap();
-        let contract = pkg
-            .import("peft-path-test", &d, &ckpt, Platform::Cuda)
-            .expect("checkpoint import succeeds transparently");
-        for expected in ["layers.0.q", "layers.0.o", "layers.0.up", "layers.0.down"] {
-            assert!(contract.tensors.iter().any(|t| t.name == expected));
-        }
     }
 }

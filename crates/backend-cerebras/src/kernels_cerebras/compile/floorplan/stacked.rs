@@ -254,13 +254,15 @@ mod tests {
     /// the one-layer one, whose second unit column would store no per-layer inputs, finds none.
     #[test]
     fn a_shape_with_a_derived_arrangement_plans() {
-        let p =
-            crate::kernels_cerebras::compile::target::searched("gemma4-e4b-mini-l24-bf16-kv-bf16")
-                .plan;
+        let p = crate::kernels_cerebras::compile::target::searched(
+            "gemma4(layers=24,size=e4b,vision=false)-bf16-kv-bf16",
+        )
+        .plan;
         crate::kernels_cerebras::compile::program::Program::of(p).unwrap();
-        let t = poem_compiler::catalog::parse("gemma4-e4b-mini-l1-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
+        let t =
+            poem_compiler::catalog::parse("gemma4(layers=1,size=e4b,vision=false)-bf16-kv-bf16")
+                .unwrap()
+                .trace(poem_ir::Platform::Cerebras);
         let e = crate::kernels_cerebras::compile::target::plan(
             &t,
             &crate::kernels_cerebras::compile::target::Ask::default(),
@@ -272,7 +274,7 @@ mod tests {
     /// KV) on six units of seven would mix them (the chip hung on that pick); seven of six plan.
     #[test]
     fn units_of_mixed_layer_kinds_are_refused() {
-        let t = poem_compiler::catalog::parse("gemma4-e4b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("gemma4(size=e4b)-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let s = crate::kernels_cerebras::compile::target::shape(&t).unwrap();

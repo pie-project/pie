@@ -19,7 +19,7 @@ fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let whole = fixture_of("qwen3-micro-text", None);
+    let whole = fixture_of("qwen35(size=micro)", None);
     let stages = project_all_stages(&whole.trace, &MeshPlan::new(2, 1, 1)).expect("pp=2 projects");
     let first = stages
         .into_iter()
@@ -127,6 +127,7 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     engine

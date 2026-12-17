@@ -20,7 +20,7 @@
 //! **identical**. If a rejected draft ever leaked into later state, the two
 //! would diverge.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

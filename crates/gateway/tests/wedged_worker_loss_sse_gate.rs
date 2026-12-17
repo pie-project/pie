@@ -1,14 +1,15 @@
-//! Regression gate: wedged worker lane on fatal shard fault must still deliver
-//! structured SSE / HTTP errors and a clean EOF to OpenAI-compat clients well
-//! within `DRAIN_GRACE` (no TCP reset, no hang on wedged turn tasks).
+//! Regression gate: a wedged worker lane on a fatal shard fault must still
+//! end every relayed HTTP response well within `DRAIN_GRACE` (no hang on
+//! wedged turn tasks): one that had its head is cut short, never ended as a
+//! whole one, and one that had none is a 503.
 //!
 //! Exercises the exact standalone fatal-fault shutdown sequence:
 //! 1. `sessions.begin_drain()`
 //! 2. Worker drops its gateway `serve_task` (`disconnect_control_plane`), even
 //!    while a wedged per-turn task still holds a `GatewayInboundClient` clone.
-//! 3. `sessions.drain(...)` waits for in-flight HTTP handlers to flush errors.
+//! 3. `sessions.drain(...)` waits for in-flight HTTP handlers to end.
 //! 4. `GatewayHandle::shutdown_within(...)` flushes final HTTP bytes and closes
-//!    client sockets cleanly (FIN, not RST).
+//!    client sockets.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use fabric::gateway::{
 };
 use futures::StreamExt;
 use ids::{GatewayId, MemberId, ReqId, SessionId, WorkerId};
-use serde_json::{Value, json};
+use serde_json::json;
 use tarpc::serde_transport::tcp;
 use tarpc::server::{BaseChannel, Channel};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -81,9 +82,8 @@ struct WedgedWorker {
 
 impl WorkerControl for WedgedWorker {
     async fn dispatch(self, _: tarpc::context::Context, req: Request) -> Accepted {
-        let corr_id = match &req.message {
-            ClientMessage::LaunchProcess { corr_id, .. } => *corr_id,
-            _ => 1,
+        let ClientMessage::Serve { corr_id, .. } = req.message else {
+            panic!("unexpected {:?}", req.message);
         };
         let gw = self.gateway.clone();
         let req_id = req.req_id;
@@ -92,38 +92,25 @@ impl WorkerControl for WedgedWorker {
         // Deliberately leak a wedged task that retains `gw: GatewayInboundClient`
         // forever, mimicking a `session_driver` blocked on a wedged GPU lane.
         tokio::spawn(async move {
-            let pid = format!("proc-{}", req_id.0);
-            let _ = gw
-                .push_tokens(
-                    until_link_lost(),
-                    req_id,
-                    Tokens::Chunk(ServerMessage::Response {
-                        corr_id,
-                        ok: true,
-                        result: pid.clone(),
-                    }),
-                )
-                .await;
-            for i in 0..emit_chunks {
-                let frame = json!({
-                    "data": json!({
-                        "id": "chatcmpl-wedged",
-                        "choices": [{"index": 0, "delta": {"content": format!("tok-{i}")}}]
-                    }).to_string(),
-                    "continuation": {"id": "chatcmpl-wedged", "tokens": [100 + i]}
-                })
-                .to_string();
+            let push = async |message: ServerMessage| {
                 let _ = gw
-                    .push_tokens(
-                        until_link_lost(),
-                        req_id,
-                        Tokens::Chunk(ServerMessage::ProcessEvent {
-                            process_id: pid.clone(),
-                            event: "message".to_string(),
-                            value: frame,
-                        }),
-                    )
+                    .push_tokens(until_link_lost(), req_id, Tokens::Chunk(message))
                     .await;
+            };
+            if emit_chunks > 0 {
+                push(ServerMessage::ServeHead {
+                    corr_id,
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                })
+                .await;
+            }
+            for i in 0..emit_chunks {
+                push(ServerMessage::ServeChunk {
+                    corr_id,
+                    data: format!("data: tok-{i}\n\n").into_bytes(),
+                })
+                .await;
             }
             wedged.notify_one();
             // Wedge forever while holding `gw` alive!
@@ -196,6 +183,7 @@ async fn setup_rig(emit_chunks: usize) -> TestRig {
             addr: "127.0.0.1:1".to_string(),
             prior: None,
             ep_group: None,
+            routes: Vec::new(),
         })
         .await;
     ctrl.report_worker(worker_id, WorkerStatus::default()).await;
@@ -270,7 +258,7 @@ fn decode_chunked_body(raw: &str) -> String {
 }
 
 #[tokio::test]
-async fn wedged_streaming_turn_flushes_structured_sse_error_and_clean_eof_within_drain_grace() {
+async fn wedged_streaming_turn_is_cut_short_within_drain_grace() {
     let rig = setup_rig(3).await;
 
     let mut stream = TcpStream::connect(rig.listen_addr)
@@ -323,18 +311,18 @@ async fn wedged_streaming_turn_flushes_structured_sse_error_and_clean_eof_within
         rig.sessions.live()
     });
 
-    // Client must read the structured SSE error and clean EOF (NOT TCP reset) well inside 2s.
+    // The client's connection ends well inside 2s: a cut body may end it
+    // either way.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match stream.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => received.extend_from_slice(&buf[..n]),
-                Err(e) => panic!("expected clean HTTP EOF after SSE error, got I/O error: {e}"),
             }
         }
     })
     .await
-    .expect("client observed clean EOF within 2s");
+    .expect("client's connection ended within 2s");
 
     let live_after = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
         .await
@@ -355,42 +343,22 @@ async fn wedged_streaming_turn_flushes_structured_sse_error_and_clean_eof_within
         headers.starts_with("HTTP/1.1 200 OK"),
         "expected HTTP 200 SSE response, got:\n{headers}"
     );
-    let body_text = if headers
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        assert!(
-            raw_body.ends_with("0\r\n\r\n"),
-            "chunked SSE stream must end with clean terminator, got:\n{raw_body:?}"
-        );
-        decode_chunked_body(raw_body)
-    } else {
-        raw_body.to_string()
-    };
-
-    assert!(body_text.contains("tok-0") && body_text.contains("tok-2"));
-    // Find the terminal `event: error` SSE frame and validate its structured JSON payload.
-    let error_frame = body_text
-        .split("\n\n")
-        .find(|frame| frame.lines().any(|l| l.trim() == "event: error"))
-        .unwrap_or_else(|| panic!("missing `event: error` SSE frame in:\n{body_text}"));
-    let data_line = error_frame
-        .lines()
-        .find_map(|l| l.strip_prefix("data:").map(str::trim))
-        .unwrap_or_else(|| panic!("missing `data:` line in error frame:\n{error_frame}"));
-    let parsed: Value = serde_json::from_str(data_line)
-        .unwrap_or_else(|e| panic!("SSE error data is not valid JSON ({e}): {data_line}"));
-    assert_eq!(
-        parsed["error"]["message"].as_str(),
-        Some(gateway::session::LOST_AFTER_OUTPUT),
-        "unexpected error payload: {parsed}"
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{headers}"
     );
-    assert_eq!(parsed["error"]["type"].as_str(), Some("server_error"));
+    assert!(
+        !raw_body.ends_with("0\r\n\r\n"),
+        "a body cut short must not end as a whole one:\n{raw_body:?}"
+    );
+    let body_text = decode_chunked_body(raw_body);
+    assert!(body_text.contains("tok-0") && body_text.contains("tok-2"));
 }
 
 #[tokio::test]
-async fn wedged_non_streaming_turn_flushes_structured_http_error_and_clean_eof_within_drain_grace()
-{
+async fn wedged_turn_with_no_head_is_a_503_within_drain_grace() {
     let rig = setup_rig(0).await;
 
     let mut stream = TcpStream::connect(rig.listen_addr)
@@ -413,7 +381,7 @@ async fn wedged_non_streaming_turn_flushes_structured_http_error_and_clean_eof_w
         .await
         .expect("write request");
 
-    // Wait until the worker has accepted LaunchProcess and wedged before emitting any output.
+    // Wait until the worker has taken the request and wedged before any output.
     tokio::time::timeout(Duration::from_secs(2), rig.wedged.notified())
         .await
         .expect("worker wedged on turn");
@@ -455,12 +423,8 @@ async fn wedged_non_streaming_turn_flushes_structured_http_error_and_clean_eof_w
         headers.starts_with("HTTP/1.1 503 Service Unavailable"),
         "expected HTTP 503 structured error, got:\n{headers}\nbody:\n{raw_body}"
     );
-    let parsed: Value = serde_json::from_str(raw_body.trim())
-        .unwrap_or_else(|e| panic!("HTTP 503 body is not valid JSON ({e}): {raw_body}"));
-    assert_eq!(
-        parsed["error"]["message"].as_str(),
-        Some(gateway::session::LOST_AFTER_OUTPUT),
-        "unexpected error payload: {parsed}"
+    assert!(
+        raw_body.contains(gateway::session::LOST_AFTER_OUTPUT),
+        "unexpected body: {raw_body}"
     );
-    assert_eq!(parsed["error"]["type"].as_str(), Some("server_error"));
 }

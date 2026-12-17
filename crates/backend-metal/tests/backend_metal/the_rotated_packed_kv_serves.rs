@@ -188,7 +188,7 @@ fn word(query_len: u32) -> u64 {
     FACTS
         .get_or_init(|| {
             trace_of(
-                "qwen3-micro-text",
+                "qwen35(size=micro)",
                 Dtype::Bf16,
                 Dtype::Bf16,
                 Platform::Metal,
@@ -212,13 +212,13 @@ enum Deployment {
 /// The package's model `deployment` names at `head_dim`, and its kv dtype.
 fn model_of(deployment: Deployment, head_dim: u32) -> (String, Dtype) {
     match deployment {
-        Deployment::PlainBf16 => (format!("qwen3-micro-text-hd{head_dim}"), Dtype::Bf16),
+        Deployment::PlainBf16 => (format!("qwen35(size=micro_hd{head_dim})"), Dtype::Bf16),
         Deployment::RotatedBf16 => (
-            format!("qwen3-micro-text-hd{head_dim}-rotated"),
+            format!("qwen35(rotate_kv=true,size=micro_hd{head_dim})"),
             Dtype::Bf16,
         ),
         Deployment::RotatedU4 => (
-            format!("qwen3-micro-text-hd{head_dim}-rotated"),
+            format!("qwen35(rotate_kv=true,size=micro_hd{head_dim})"),
             Dtype::KvU4,
         ),
     }

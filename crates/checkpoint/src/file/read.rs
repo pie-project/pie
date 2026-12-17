@@ -2,8 +2,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::Error;
+#[cfg(feature = "import")]
+use crate::file::diffusers;
 use crate::file::zt;
-use crate::file::{Attributes, Metadata, TokenizerTables, diffusers};
+use crate::file::{Attributes, Metadata, TokenizerTables};
 
 pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let single = snapshot_dir.join("model.safetensors");
@@ -203,10 +205,12 @@ fn specialized_zt_files(snapshot_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-pub fn read_meta(metadata: &Metadata, path: &str) -> Result<Option<Vec<u8>>, Error> {
+/// The bytes of the object a profile names, of `name`; none where the
+/// checkpoint holds no such object.
+pub fn read_object(metadata: &Metadata, name: &str) -> Result<Option<Vec<u8>>, Error> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let Some(object) = metadata.meta_object(path) else {
+    let Some(object) = metadata.profiled_object(name) else {
         return Ok(None);
     };
     let file = metadata
@@ -262,7 +266,7 @@ fn discover(snapshot_dir: &Path) -> Result<Discovered, Error> {
         return Err(Error::Checkpoint(format!(
             "{} holds {} serving artifacts and this load names none of them: {}. \
              Two artifacts of one model is what the naming is for — a different \
-             backend, degree or precision — so `[model] source` has to name the \
+             backend, degree or precision — so `[model] weights` has to name the \
              file rather than the directory.",
             snapshot_dir.display(),
             specialized.len(),
@@ -295,6 +299,7 @@ fn one_or_set(mut files: Vec<PathBuf>) -> Discovered {
 }
 
 pub fn parse_metadata(snapshot_dir: &Path) -> Result<Metadata, Error> {
+    #[cfg(feature = "import")]
     if diffusers::is_pipeline(snapshot_dir) {
         return zt::describe(&diffusers::open(snapshot_dir)?);
     }
@@ -305,6 +310,7 @@ pub fn parse_metadata(snapshot_dir: &Path) -> Result<Metadata, Error> {
 }
 
 pub fn parse_groups(snapshot_dir: &Path) -> Result<Vec<(String, Vec<String>)>, Error> {
+    #[cfg(feature = "import")]
     if diffusers::is_pipeline(snapshot_dir) {
         return zt::describe_groups(&diffusers::open(snapshot_dir)?);
     }
@@ -320,6 +326,7 @@ pub fn parse_groups(snapshot_dir: &Path) -> Result<Vec<(String, Vec<String>)>, E
 }
 
 pub fn parse_attributes(snapshot_dir: &Path) -> Result<Attributes, Error> {
+    #[cfg(feature = "import")]
     if diffusers::is_pipeline(snapshot_dir) {
         return Ok(Attributes::default());
     }
@@ -330,6 +337,7 @@ pub fn parse_attributes(snapshot_dir: &Path) -> Result<Attributes, Error> {
 }
 
 pub fn parse_tokenizer(snapshot_dir: &Path) -> Result<TokenizerTables, Error> {
+    #[cfg(feature = "import")]
     if diffusers::is_pipeline(snapshot_dir) {
         return Ok(TokenizerTables::default());
     }

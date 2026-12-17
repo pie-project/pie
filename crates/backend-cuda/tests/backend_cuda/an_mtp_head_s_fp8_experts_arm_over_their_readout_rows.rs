@@ -22,8 +22,8 @@ use poem_ir::Trace;
 /// GLM-5.3's is block FP8 throughout (the head's routed banks too), cut to
 /// its three dense layers and one routed one.
 const ROWS: [&str; 2] = [
-    "qwen4_35b_a3b_mini-mtp-bf16-e4m3tile128a8-kv-bf16",
-    "glm53_mini-mtp-e4m3tile128a8-kv-bf16-l4",
+    "qwen4(size=35b_a3b_mini)-mtp-bf16-e4m3tile128a8-kv-bf16@experts=e4m3tile128a8",
+    "glm5(experts=8,layers=7,size=v53)-mtp-e4m3tile128a8-kv-bf16-l4",
 ];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.
@@ -205,8 +205,7 @@ fn an_mtp_head_s_fp8_experts_arm_over_their_readout_rows() {
         checkpoint::testkit::artifact::import(
             &floats,
             &contract_of(&floats, &trace),
-            &checkpoint::serving::Stamp::of("cuda", row),
-            &[],
+            &checkpoint::layout::Records::canonical(),
             &artifact,
         )
         .unwrap_or_else(|why| panic!("{row} imports: {why}"));

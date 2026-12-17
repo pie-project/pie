@@ -1169,8 +1169,8 @@ impl Frame {
     }
 }
 
-/// A held fill's ticket ([`Context::host_fill_ticket`]): what the reads of
-/// its slots through plain pointers wait on until the host releases it.
+/// A held fill's ticket. Reads of its slots through plain pointers wait
+/// until the host releases it.
 pub struct HostRelease {
     #[cfg(target_vendor = "apple")]
     event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,

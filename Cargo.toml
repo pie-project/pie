@@ -8,9 +8,9 @@ members = [
     "bin/pie-gateway",
     "bin/pie-pool",
 
-    "crates/builtins",
     "crates/daemon",
     "crates/runtime",
+    "crates/artifact",
     "crates/tune",
     "crates/controller",
     "crates/units",
@@ -46,7 +46,6 @@ members = [
     "crates/eta-compiler",
 
     "crates/inferlet",
-    "crates/inferlet-wire",
     "crates/inferlet-macros",
     "crates/policy",
     "crates/wasmtime-web",
@@ -56,7 +55,6 @@ members = [
     "crates/poem",
     "crates/poem-compiler",
     "crates/kernel-abi",
-    "crates/chat-template",
     "crates/media",
     "crates/poem-loop",
     "crates/backend-cuda",
@@ -86,9 +84,9 @@ default-members = [
     "bin/pie-controller",
     "bin/pie-gateway",
     "bin/pie-pool",
-    "crates/builtins",
     "crates/daemon",
     "crates/runtime",
+    "crates/artifact",
     "crates/tune",
     "crates/controller",
     "crates/units",
@@ -128,7 +126,6 @@ default-members = [
     "crates/eta-ir",
     "crates/eta-dsl",
     "crates/eta-compiler",
-    "crates/inferlet-wire",
     "crates/inferlet-macros",
     "packages/python/server",
     "packages/javascript/server",
@@ -139,8 +136,8 @@ default-members = [
 exclude = [
     "examples",
     "drivers",
-    "crates/builtins/inferlets",
     "policies",
+    "inferlets",
     ".claude",
 ]
 

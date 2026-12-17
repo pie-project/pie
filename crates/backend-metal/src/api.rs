@@ -875,6 +875,7 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
 
         if ordinal > 0 {
@@ -969,31 +970,29 @@ impl Engine for Metal {
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
         let mut cut: Option<engine::chunk::FitShort> = None;
-        // A declared context whose one sequence the budget does not hold
-        // beside the weights even with no fire: no fire's scratch admits,
-        // so the fire narrows to its least (the context comes first) and
-        // the context then shortens. Straight to that least, not one
-        // prepared load a halving.
-        if fits && !admits(0) {
-            let mut least = budgets.max_tokens;
-            loop {
-                let narrower = (least / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                if narrower >= least {
-                    break;
-                }
-                least = narrower;
+        // A declared context shortens beside the widest fire (`fit_context`
+        // below), so it never narrows the fire: what does is real memory, the
+        // fire's scratch beside the weights and the least sequence, one
+        // page's. A stated kv budget is held whole, so the fire narrows to
+        // leave it room.
+        let least_sequence = demand(page_size.max(1)).map_err(fault)?;
+        let fire_admits = |scratch: u64| {
+            if fits {
+                crate::store::accounting::Accounting::of(
+                    working_set,
+                    outside,
+                    residency.device.budget,
+                    weights,
+                    scratch,
+                    least_sequence,
+                )
+                .with_streamable(streamable)
+                .admit()
+                .is_ok()
+            } else {
+                admits(scratch)
             }
-            if least < budgets.max_tokens {
-                tracing::warn!(
-                    "one sequence of the declared {declared}-token context does not fit beside \
-                     the resident weights on this device: fires narrowed from {} to {least} \
-                     forward tokens before the context shortens",
-                    budgets.max_tokens,
-                );
-                budgets.max_tokens = least;
-                budgets.buckets.retain(|&rows| rows <= least);
-            }
-        }
+        };
         let mut shell = loop {
             let mut prepared = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
@@ -1045,10 +1044,10 @@ impl Engine for Metal {
                 })
                 .map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                // The context comes first: the fire narrows to its least
-                // before a fitted context shortens.
+                // A stated budget no fire's scratch admits beside is refused
+                // by the admission below, at any width.
                 if narrower >= budgets.max_tokens
-                    || admits(prepared.arena_bytes())
+                    || fire_admits(prepared.arena_bytes())
                     || (!fits && !admits(0))
                 {
                     break prepared;
@@ -1203,6 +1202,7 @@ impl Engine for Metal {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: 0,
             },
             has_lora: true,
             pages_per_lane: false,
@@ -1212,9 +1212,6 @@ impl Engine for Metal {
             // first one's (one frame of prompts goes at a time).
             hold_for_arrivals: true,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)
@@ -2610,7 +2607,7 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        const NAME: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
         let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
@@ -2664,7 +2661,7 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        const NAME: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
         let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
             .recorded(poem_ir::Platform::Metal)

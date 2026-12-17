@@ -120,6 +120,7 @@ fn metal_qwen35_schema_emits_canonical_affine_u4_arena() {
                 span_bytes,
                 shape,
                 encoding: Encoding::Raw(dtype),
+                profile: None,
             };
             offset += span_bytes;
             tensor
@@ -271,6 +272,7 @@ fn direct_copy_lowers_to_identity_extent_write() {
             span_bytes: 8,
             shape: vec![2, 2],
             encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
         }],
     };
 
@@ -505,7 +507,7 @@ fn a_serving_target_refuses_the_encode_a_conversion_target_runs() {
         .count();
     assert_eq!(
         encodes, 1,
-        "the conversion plan carries the encode, so `pie model import` writes \
+        "the conversion plan carries the encode, so `ztensor import` writes \
          the codes the load now insists on"
     );
 }
@@ -540,6 +542,7 @@ fn packed_quant_source_requires_exact_affine_size() {
         span_bytes: 32,
         shape: vec![4, 8],
         encoding: Encoding::Quant(quant(QuantScheme::GgufQ4_0, DType::Bf16)),
+        profile: None,
     });
 
     let contract = ModelContract {
@@ -1444,6 +1447,7 @@ fn nemotron_h_expert_metadata() -> Metadata {
             span_bytes: bytes,
             shape,
             encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
         });
         offset += bytes;
     }
@@ -1475,6 +1479,7 @@ fn quant_metadata() -> Metadata {
                 span_bytes: 16,
                 shape: vec![4, 8],
                 encoding: Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
+                profile: None,
             },
             RawTensor {
                 id: TensorId(3),
@@ -1484,6 +1489,7 @@ fn quant_metadata() -> Metadata {
                 span_bytes: 4,
                 shape: vec![4],
                 encoding: Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
+                profile: None,
             },
             RawTensor {
                 id: TensorId(4),
@@ -1493,6 +1499,7 @@ fn quant_metadata() -> Metadata {
                 span_bytes: 14,
                 shape: vec![4, 7],
                 encoding: Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
+                profile: None,
             },
         ],
     }
@@ -1557,6 +1564,7 @@ fn gpt_oss_mxfp4_metadata_with_intermediate(intermediate: i64) -> Metadata {
             span_bytes: bytes,
             shape,
             encoding: Encoding::Raw(dtype),
+            profile: None,
         });
         offset += bytes;
     }
@@ -1580,6 +1588,7 @@ fn raw(id: u32, name: &str, offset: u64, shape: &[i64], dtype: DType) -> RawTens
         span_bytes: 8,
         shape: shape.to_vec(),
         encoding: Encoding::Raw(dtype),
+        profile: None,
     }
 }
 
@@ -1663,6 +1672,7 @@ fn mla_q_kv_a_fusion_produces_joined_tensor() {
             span_bytes: bytes,
             shape: shape.clone(),
             encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
         });
         offset += bytes;
     }
@@ -1825,6 +1835,7 @@ fn a_padded_head_dim_zeroes_the_buffer_before_it_writes_the_rows() {
             span_bytes: 32,
             shape: vec![4, 4],
             encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
         }],
     };
 
@@ -1905,6 +1916,7 @@ fn a_padded_head_dim_materializes_zeros_where_no_source_covers() {
             span_bytes: 32,
             shape: vec![4, 4],
             encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
         }],
     };
     let contract = ModelContract {
@@ -2299,7 +2311,7 @@ fn a_rank_3_bank_encodes_and_its_scales_keep_the_expert_axis() {
 
 /// An MLX affine bank is grouped by 32, 64 or 128 columns: its scales and
 /// zero points are laid a group each, by the group its spec states (a
-/// 2-bit bank at 32 or 128 used to be laid as if grouped by 64).
+/// 2-bit bank at 32 or 128 too).
 fn an_affine_encode_lays_its_scales_by_the_group_it_states() {
     for (bits, group) in [(2u8, 32u32), (2, 64), (2, 128), (4, 32), (4, 64), (8, 64)] {
         let spec = QuantSpec {
@@ -2363,6 +2375,7 @@ fn re_encoding_one_quantized_scheme_as_another_is_refused() {
             span_bytes: 4096,
             shape: vec![64, 64],
             encoding: Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
+            profile: None,
         }],
     };
     let contract = ModelContract {
@@ -2442,6 +2455,7 @@ fn negative_plane(dir: &std::path::Path, values: &[f32]) -> Metadata {
             span_bytes: bytes.len() as u64,
             shape: vec![values.len() as i64],
             encoding: Encoding::Raw(DType::F32),
+            profile: None,
         }],
     }
 }
@@ -2580,6 +2594,7 @@ fn tiled_codes(dir: &std::path::Path, rows: usize, k: usize) -> Metadata {
             span_bytes: bytes.len() as u64,
             shape: vec![rows as i64, k as i64],
             encoding: tiled_u4(),
+            profile: None,
         }],
     }
 }

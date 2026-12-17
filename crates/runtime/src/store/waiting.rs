@@ -1,6 +1,5 @@
 //! The cached prefix of a process waiting for admission: its prompt's tokens
-//! (`prompt-tokens`, or a completion's `raw-prompt` tokenized as the compat
-//! inferlet will) looked up in the kv stores when it arrives, and again when
+//! (`prompt-tokens`) looked up in the kv stores when it arrives, and again when
 //! an entry that can change what it finds joins or leaves a store's cache,
 //! until it starts. It reads the stores and holds no page: what to keep for
 //! it is the policy's choice. The policy hears it as
@@ -270,21 +269,6 @@ pub(crate) fn watched() -> bool {
     WATCHED.load(Ordering::Relaxed)
 }
 
-/// The prompt's tokens as the process will run them, where its props say.
-pub(crate) fn prompt_tokens(props: &Props) -> Option<Vec<u32>> {
-    if let Some(tokens) = props::prompt_tokens(props) {
-        return Some(tokens);
-    }
-    let raw = props.get(props::RAW_PROMPT)?.as_str()?;
-    let model = crate::model::model();
-    // A model stating no template (a program's) prefixes what its driver
-    // does, not the host: no tokens are told.
-    Some(props::raw_prompt_tokens(
-        model.instruct()?.prefix(),
-        model.tokenizer().ok()?.tokenizer().encode(raw),
-    ))
-}
-
 /// The store's page keys for `tokens` as `ask` would key them: whole pages
 /// from row 0, hashed outside its lock.
 fn page_keys(stores: &Stores, ask: &ShareAs, tokens: &[u32]) -> Arc<[Hash256]> {
@@ -357,7 +341,7 @@ fn watch(stores: &[Stores], pid: ProcessId, keys: Vec<(StoreId, Arc<[Hash256]>)>
 /// and kept up to date while it waits, in what `ask` would find (its
 /// tenant's scope: it has asked nothing yet, and sees no other tenant's).
 pub(crate) fn arrived(pid: ProcessId, props: &Props, ask: ShareAs) {
-    if !props.contains_key(props::PROMPT_TOKENS) && !props.contains_key(props::RAW_PROMPT) {
+    if !props.contains_key(props::PROMPT_TOKENS) {
         return;
     }
     if !crate::rt::has_runtime() {
@@ -379,7 +363,7 @@ pub(crate) fn arrived(pid: ProcessId, props: &Props, ask: ShareAs) {
     let props = props.clone();
     crate::rt::spawn_blocking(move || {
         let stores = registry::all_for_model(MODEL);
-        let tokens = match prompt_tokens(&props) {
+        let tokens = match props::prompt_tokens(&props) {
             Some(tokens) if !stores.is_empty() => tokens,
             _ => {
                 waiting().forget(pid);

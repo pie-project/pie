@@ -3,7 +3,7 @@
 //! owns the loop around them; nothing here loops over a generation, takes a
 //! callback or decides when a turn ends.
 //!
-//! The sampler is one ETA epilogue: the OpenAI penalties (presence,
+//! The sampler is one ETA epilogue: the penalties (presence,
 //! frequency, and the multiplicative repetition penalty) over a vocabulary
 //! histogram carried on the device, an optional grammar mask, temperature,
 //! then min-p, top-k and top-p truncation and a Gumbel-max draw. Temperature
@@ -52,7 +52,7 @@ use crate::sampler::{self, Knobs, Slots};
 
 pub use crate::sampler::LogprobsMode;
 
-/// Sampling parameters. The defaults are the OpenAI defaults: temperature 1,
+/// Sampling parameters. The defaults are the HTTP APIs' own: temperature 1,
 /// no truncation, no penalties.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
@@ -139,11 +139,13 @@ pub struct Logprob {
 }
 
 /// What a prompt is: its tokens, the pictures its spans hold (in the order
-/// they sit in `tokens`), and where its messages end (each a checkpoint).
+/// they sit in `tokens`), the row of `tokens` each one's run starts at, and
+/// where its messages end (each a checkpoint).
 #[derive(Clone, Copy)]
 pub struct Prompt<'a> {
     pub tokens: &'a [u32],
     pub images: &'a [media::Image],
+    pub at: &'a [u32],
     pub ends: &'a [u32],
 }
 
@@ -476,7 +478,7 @@ pub async fn prefill(
     max_tokens: usize,
     mask: Option<&[u32]>,
 ) -> Result<Run> {
-    let (images, ends, prompt) = (prompt.images, prompt.ends, prompt.tokens);
+    let (images, at, ends, prompt) = (prompt.images, prompt.at, prompt.ends, prompt.tokens);
     if max_tokens == 0 {
         return Err("a generation samples at least one token".into());
     }
@@ -486,6 +488,13 @@ pub async fn prefill(
     prompt_fits(prompt.len())?;
     if sampling.prompt_logprobs.is_some() && !images.is_empty() {
         return Err("prompt logprobs score a text prompt; this one carries pictures".into());
+    }
+    if at.len() != images.len() {
+        return Err(format!(
+            "a prompt of {} pictures places {} runs",
+            images.len(),
+            at.len()
+        ));
     }
     let guided = mask.is_some();
     let vocab = model::output_vocab_size();
@@ -547,7 +556,12 @@ pub async fn prefill(
     fwd.release_on_drop();
     fwd.embed(&toks, &embed_indptr)?;
     if !images.is_empty() {
-        let spans: Vec<media::Span> = images.iter().map(media::Span::Image).collect();
+        let spans: Vec<media::At> = (images.iter().zip(at))
+            .map(|(image, &at)| media::At {
+                token_offset: at,
+                span: media::Span::Image(image),
+            })
+            .collect();
         fwd.media(0, &spans)?;
     }
     fwd.state(&[&ws], StateGeometry::folding())?;

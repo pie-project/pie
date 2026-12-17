@@ -679,17 +679,7 @@ fn declared_width(trace: &Trace, want: RuntimeInput) -> u64 {
 }
 
 fn patch_fold(trace: &Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            Operation::Gather(Gather::PoolRows { side, .. } | Gather::MergeRows { side, .. }) => {
-                Some(side.saturating_mul(side))
-            }
-            _ => None,
-        })
-        .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn place_routes(
@@ -1564,9 +1554,14 @@ pub struct Shell<B: Serve> {
 
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
-        // No kernel here runs relative-position attention: refused by name before anything loads.
+        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         // Each phase's time, said once the load stands: what a boot that
         // measures nothing still spends, by name.

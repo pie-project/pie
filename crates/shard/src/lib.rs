@@ -1235,6 +1235,7 @@ mod tests {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             ports: PortMask::NONE,
             geometry: GeometryClass::Host,
@@ -1247,9 +1248,6 @@ mod tests {
             adapter_attachments: false,
             has_lora: false,
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             classes: poem_ir::LaneClasses::default(),
@@ -1287,6 +1285,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         }
     }
 

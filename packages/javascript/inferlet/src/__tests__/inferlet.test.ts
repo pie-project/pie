@@ -10,10 +10,9 @@ import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
 import * as session from '../session.js';
 import * as chat from '../chat.js';
-import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, modelStub, reasoningScript, sessionSpy, tokenIds, tokenizers } from './stubs.js';
+import { ForwardPassStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -25,10 +24,8 @@ describe('package surface', () => {
       'mask',
       'media',
       'model',
-      'reasoning',
       'session',
       'tokenizer',
-      'tools',
     ]);
   });
 
@@ -45,7 +42,7 @@ describe('package surface', () => {
 describe('model', () => {
   it('reports identity', () => {
     expect(model.name()).toBe('mock-model');
-    expect(model.architecture()).toBe('qwen3_5');
+    expect(model.meta()).toEqual({});
   });
 
   it('reports recurrent state and declared switches', () => {
@@ -69,27 +66,29 @@ describe('model', () => {
     expect(model.runAheadWindow()).toBe(4);
   });
 
-  it('reads the stated facts as what they state', () => {
-    const int = (val: number) => ({ tag: 'int', val: BigInt(val) });
-    const float = (val: number) => ({ tag: 'float', val });
-    const stated = [
-      { name: 'draft.mask_token', value: int(7) },
-      { name: 'draft.proposals_from', value: int(1) },
-      { name: 'draft.rows', value: int(16) },
-      { name: 'latent.channels', value: int(32) },
-      { name: 'latent.first_frames', value: int(1) },
-      { name: 'latent.spatial_compression', value: int(8) },
-      { name: 'latent.temporal_compression', value: int(1) },
-      { name: 'schedule.boundary', value: float(0.875) },
-      { name: 'schedule.kind', value: { tag: 'text', val: 'flow' } },
-      { name: 'schedule.pinned_sigmas', value: { tag: 'floats', val: Float64Array.from([1, 0.5]) } },
-      { name: 'schedule.shift', value: float(3) },
-      { name: 'schedule.stream_shift.video', value: float(12) },
-      { name: 'schedule.train_steps', value: int(1000) },
-    ];
-    const facts = vi.spyOn(modelStub, 'facts').mockReturnValue(stated);
+  it('reads the meta as what it states', () => {
+    const stated = {
+      draft: { depth: 1, block: { rows: 16, mask_token: 7, proposals_from: 1 } },
+      latent: { channels: 32, spatial_compression: 8, temporal_compression: 1, first_frames: 1 },
+      schedule: {
+        kind: 'flow',
+        shift: 3,
+        train_steps: 1000,
+        boundary: 0.875,
+        pinned_sigmas: [1, 0.5],
+        stream_shifts: { video: 12 },
+      },
+    };
+    const meta = vi.spyOn(modelStub, 'meta').mockReturnValue(JSON.stringify(stated));
     try {
-      expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      expect(model.draftBlock()).toBeUndefined();
+      const switches = vi.spyOn(modelStub, 'switches').mockReturnValue([{ name: 'reading', values: ['trunk', 'draft'] }]);
+      try {
+        expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      } finally {
+        switches.mockRestore();
+      }
+      expect(model.draftDepth()).toBe(1);
       expect(model.latent()).toEqual({ channels: 32, spatialCompression: 8, temporalCompression: 1, firstFrames: 1 });
       expect(model.schedule()).toEqual({
         kind: 'flow',
@@ -100,7 +99,7 @@ describe('model', () => {
         streamShifts: [{ lane: 'video', shift: 12 }],
       });
     } finally {
-      facts.mockRestore();
+      meta.mockRestore();
     }
   });
 
@@ -216,10 +215,13 @@ describe('chat formats', () => {
   });
 
   it("writes the template's runs, its slots filled", () => {
+    const now = new Date();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const today = `${String(now.getUTCDate()).padStart(2, '0')} ${months[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
     const prompt = chat.Format.named('llama/llama31').prompt('  Be terse. ', 'Count.\n');
     expect(text(prompt)).toBe(
       '<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n' +
-        'Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n' +
+        `Cutting Knowledge Date: December 2023\nToday Date: ${today}\n\n` +
         'Be terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nCount.<|eot_id|>' +
         '<|start_header_id|>assistant<|end_header_id|>\n\n',
     );
@@ -243,35 +245,6 @@ describe('chat formats', () => {
   it('refuses what the template refuses', () => {
     expect(() => chat.Format.named('gemma/gemma2').prompt('s', 'u')).toThrow('System role not supported');
     expect(chat.Format.named('gemma/gemma2').prompt(undefined, 'u').length).toBeGreaterThan(0);
-  });
-});
-
-describe('reasoning decoder', () => {
-  beforeEach(() => {
-    reasoningScript.events = [];
-  });
-
-  const decoder = (events: { tag: string; val?: unknown }[]) => {
-    reasoningScript.events = events;
-    return new reasoning.Decoder();
-  };
-
-  it('maps start, delta and complete', () => {
-    const d = decoder([
-      { tag: 'start' },
-      { tag: 'delta', val: 'think' },
-      { tag: 'complete', val: 'think' },
-    ]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Start());
-    expect(d.feed(Uint32Array.from([2]))).toEqual(reasoning.Event.Delta('think'));
-    // The WIT case is `complete`; the inferlet library calls it `End`. The rename is the
-    // reason this mapping is worth pinning.
-    expect(d.feed(Uint32Array.from([3]))).toEqual(reasoning.Event.End('think'));
-  });
-
-  it('turns an empty delta into idle', () => {
-    const d = decoder([{ tag: 'delta', val: '' }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Idle());
   });
 });
 

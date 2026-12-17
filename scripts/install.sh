@@ -125,9 +125,8 @@ detect_cuda_flavor() {
     PIE_FLAVOR_REASON="NVIDIA driver $driver supports CUDA 13"
     PIE_DETECTED_FLAVOR=cuda13.0
   else
-    # CUDA 12 builds (driver floor 525) were published through 0.4.x and are
-    # no longer: pie ships the 13 ABI only, which needs the r580 driver.
-    PIE_FLAVOR_REASON="NVIDIA driver $driver is older than 580 (CUDA 13 minimum; CUDA 12 builds are no longer published)"
+    # pie ships the CUDA 13 ABI only, which needs the r580 driver.
+    PIE_FLAVOR_REASON="NVIDIA driver $driver is below 580 (the CUDA 13 minimum)"
   fi
 }
 
@@ -238,15 +237,18 @@ ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 
-# In the binary archive: the scheduling policies and the drivers
-# (`<name>.wasm`), and the models (`<entry>.poem` and the `lib/` they load).
-for kind in policies drivers models; do
+# In the binary archive: the scheduling policies, the drivers and the
+# runtime's own inferlets (`<name>.wasm`), the models (`<entry>.poem` and the `lib/` they load), and
+# the importers `ztensor import` reads a release by (`<family>.star`).
+for kind in policies drivers inferlets models importers; do
   step "Installing ${kind}"
   if [ -d "${tmp}/share/pie/${kind}" ]; then
     mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
     cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
       || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
     ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
+  elif [ "$kind" = importers ]; then
+    detail "The archive carries no importers"
   elif [ "$kind" = policies ]; then
     warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
   else
@@ -318,4 +320,5 @@ esac
 heading "Next steps"
 detail "pie --version && pie-server --version"
 detail "pie-doctor"
-detail "ztensor import ./checkpoint -o ./model.zt && pie-server ./model.zt"
+detail "ztensor import --arch <family>.poem -a size=... ./checkpoint -o ./model.zt"
+detail "pie-server --arch <family>.poem -a size=... --weights ./model.zt --driver chatml.wasm"

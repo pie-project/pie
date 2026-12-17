@@ -110,7 +110,7 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     }
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -165,7 +165,7 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     }
     assert!(
         !residual_pairs.is_empty(),
-        "qwen3-micro-text should contain [ResidualAdd, Rmsnorm] pairs"
+        "qwen35(size=micro) should contain [ResidualAdd, Rmsnorm] pairs"
     );
 
     // Confirm the compiler really placed `y_out` in a distinct arena slot from `y`.

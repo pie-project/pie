@@ -2,7 +2,7 @@
 
 //! Real L40S GPU verification of `N6.2`:
 //! 1. `--no-kernels` Reference Floor (`Knobs::no_kernels = true`) attaches **0**
-//!    `Binding::Pack` covers and executes `qwen3-micro-text` purely on the
+//!    `Binding::Pack` covers and executes `qwen35(size=micro)` purely on the
 //!    Reference Floor with CUDA Graphs armed.
 //! 2. Consolidated `pie-kernels-cuda` `PieKernelVtable` pack registers its
 //!    entries (`fused.rmsnorm`, `fused.residual_add`, `fused.residual_add_rmsnorm`,
@@ -82,7 +82,7 @@ fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
     let ckpt = dir.join("qwen3-micro-text.zt");
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

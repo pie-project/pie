@@ -1,0 +1,531 @@
+# ERNIE-5.5 Flash as a program: `model(size)` is ERNIE-5.5 Flash of a size
+# (`SIZES`), `ernie5(c)` the model of dimensions `c`. Four-stream Sinkhorn
+# hyper-connections around hybrid compressed-pool sliding-128 attention
+# (VHA) and gated MLA with a DSA lightning indexer (the layers
+# `c.mla_layers`), a leading dense SiTU layer, then latent SiTU MoE beside a
+# shared SiTU expert, read from Hugging Face safetensors by
+# `importers/ernie5.star`. Its weights state no dtype: the deployment's
+# precisions hold them; its kv rows, pooled entries and index keys are kept
+# at the `kv_dtype` it is given, else at the deployment's kv dtype. Groups: the projections (`proj`, the
+# dense and shared SiTU MLPs among them), the routed experts (`experts`),
+# and the rest (`dense`: tables, router, the compressor's and the indexer's
+# keys). The latent up-projection and the grouped output state bf16: no
+# product of theirs reads a release's block FP8.
+# Each import target lays out one recipe:
+#
+# - `bf16`: every weight bf16;
+# - `mxfp4`: the experts MXFP4, the rest at the compute dtype;
+# - `e4m3tile128a8`: the projections block FP8, the experts MXFP4;
+# - `fp8b128a8`: the projections FP8 (e8m0 block scales), the experts
+#   MXFP4, both quantizing their activations.
+
+load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse", "sink")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load(
+    "./lib/hyper.poem",
+    "hc_collapse",
+    "hc_expand",
+    "hc_fold",
+    "hc_gates",
+    "hc_project",
+    "hc_rmsnorm_f32",
+)
+load("./lib/peft.poem", "residual_lora")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "layernorm", "rmsnorm")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "sized")
+
+# ERNIE 5.5's tokenizer: byte-level BPE, its 201216 ids the first 1216 of
+# them added tokens, each pinned where the release spells it: 21 named,
+# then `<ERNIE_mask:14>` to `<ERNIE_mask:1208>`. Its release pre-tokenizes
+# digits apart before its splits, which no stated split says: the split is
+# the release file's own.
+SPECIALS = dict(
+    {
+        "<|ERNIE_PAD|>": 0,
+        "<|ERNIE_BEGIN|>": 1,
+        "<|ERNIE_MASK|>": 2,
+        "<|ERNIE_endofprompt|>": 3,
+        "<|ERNIE_prefixoftext|>": 4,
+        "<|ERNIE_middleoftext|>": 5,
+        "<|ERNIE_suffixoftext|>": 6,
+        "<|ernie:im_start|>": 7,
+        "<|ernie:im_end|>": 8,
+        "<ernie:system_setting>": 9,
+        "</ernie:system_setting>": 10,
+        "<ernie:global_setting>": 11,
+        "</ernie:global_setting>": 12,
+        "<ernie:tool_list>": 13,
+        "</ernie:tool_list>": 14,
+        "<ernie:tool_output>": 15,
+        "</ernie:tool_output>": 16,
+        "<ernie:tool_call>": 17,
+        "</ernie:tool_call>": 18,
+        "<ernie:think>": 19,
+        "</ernie:think>": 20,
+    },
+    **{"<ERNIE_mask:{}>".format(i): 7 + i for i in range(14, 1209)}
+)
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 201216,
+    specials = SPECIALS,
+    # What the release opens every encoding with: its post-processor's mask
+    # token, not the `<|ERNIE_BEGIN|>` its config names.
+    roles = {"bos": "<|ERNIE_MASK|>"},
+)
+
+def hc_gate(c):
+    s = struct(
+        base = weight([c.streams * (c.streams + 2)], dtype.f32),
+        dynamic = linear(c.streams * c.hidden, c.streams * (c.streams + 2), dtype.f32),
+        scale = weight([3], dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        mixed = hc_project(normed, s.dynamic, c.streams)
+        return hc_gates(mixed, streams, s.scale, s.base, c.streams, c.gate_eps, c.alpha, c.sinkhorn)
+
+    return module(s, forward)
+
+def hc_head(c):
+    s = struct(
+        base = weight([c.streams], dtype.f32),
+        dynamic = linear(c.streams * c.hidden, c.streams, dtype.f32),
+        scale = weight([1], dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        mixed = hc_project(normed, s.dynamic, c.streams)
+        return hc_collapse(mixed, streams, s.scale, s.base, c.streams, c.gate_eps)
+
+    return module(s, forward)
+
+def pool_compressor(c):
+    ratio = c.pool_ratio
+    dim = c.kv_latent
+    s = struct(
+        wkv = linear(c.hidden, dim, group = "dense"),
+        wgate = linear(c.hidden, dim, group = "dense"),
+        ape = weight([ratio, dim], dtype.f32),
+        norm = rmsnorm(dim, eps = c.norm_eps),
+    )
+
+    def forward(s, x, pages, write_page, write_offset, bpos, breq):
+        ops.attn.pool_state_write(s.wkv(x), s.wgate(x), pages, write_page, write_offset, dim, ratio)
+        pooled = ops.attn.pool_gather(bpos, breq, pages, s.ape, dim, ratio, dtype.bf16)
+        return s.norm(pooled)
+
+    return module(s, forward)
+
+def vha_mix(o, u, v, heads, dim):
+    """ERNIE 5.5's post-mix of an attention's heads: over every head `h`,
+    `o[h] + sum_r v[h, r] * sum_g u[g, r] * o[g]` (`dim` a head)."""
+    by_rank = ops.linear.einsum("mgd,gr->mrd", ops.gather.reshape(o, [heads, dim]), u)
+    mixed = ops.linear.einsum("mrd,hr->mhd", by_rank, v)
+    return residual_add(ops.gather.reshape(mixed, [heads * dim]), o)
+
+def vha_attention(c):
+    """Compressed sliding-128 VHA attention with gated grouped output."""
+    q_w = c.heads * c.head_dim
+    o_out = c.o_groups * c.o_lora
+    o_in = q_w // c.o_groups
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
+    ratio = c.pool_ratio
+    s = struct(
+        q_down = linear(c.hidden, c.q_lora, group = "proj"),
+        q_norm = rmsnorm(c.q_lora, eps = c.norm_eps),
+        q_up = linear(c.q_lora, q_w, group = "proj"),
+        kv_down = linear(c.hidden, c.kv_latent, group = "proj"),
+        kv_norm = rmsnorm(c.kv_latent, eps = c.norm_eps),
+        gate = linear(c.q_lora, o_out, group = "proj"),
+        o_down = linear(o_in, o_out, dtype.bf16),
+        o_up = linear(o_out, c.hidden, group = "proj"),
+        sink = weight([c.heads], dtype.f32),
+        vha_u = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
+        vha_v = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
+        kv = state([tokens, c.kv_latent], getattr(c, "kv", None)),
+        pool_entries = state([tokens // ratio, c.kv_latent], getattr(c, "kv", None)),
+        compressor = pool_compressor(c),
+    )
+
+    def forward(s, x, inputs, positions, plan):
+        pages = inputs.kv(s.kv)
+        wp = inputs.write_page(s.kv)
+        wo = inputs.write_offset(s.kv)
+
+        def rotate(t, pos, theta, inverse = False):
+            return ops.elemwise.rope(
+                t, pos, c.head_dim, theta,
+                rotary.last(
+                    c.rope_dim,
+                    interleaved = True,
+                    inverse = inverse,
+                    yarn = yarn(factor = 16.0, beta_fast = 32.0, beta_slow = 1.0, original_max_position = 65536),
+                ),
+            )
+
+        q_a = s.q_norm(s.q_down(x))
+        q = rotate(rmsnorm_no_scale(s.q_up(q_a), c.head_dim, c.norm_eps), positions, c.theta)
+        plane = rotate(s.kv_norm(s.kv_down(x)), positions, c.theta)
+        ops.attn.kv_append(plane, None, pages, wp, wo)
+
+        bpos, breq, brope = ops.attn.pool_boundary(positions, inputs.row_valid(), ratio)
+        pooled = rotate(s.compressor(x, pages, wp, wo, bpos, breq), brope, c.compress_theta)
+        entries = inputs.kv(s.pool_entries)
+        ops.attn.pool_kv_append(pooled, bpos, breq, entries, inputs.write_page(s.pool_entries), inputs.write_offset(s.pool_entries))
+
+        o, lse = ops.attn.paged(q, plan, pages, c.window, c.head_dim, 1, sm_scale, lse = True)
+        po, plse = ops.attn.pool_lse(q, positions, inputs.request_of_token(), entries, ratio, c.heads, c.head_dim, sm_scale)
+        o, lse = merge_lse(o, lse, po, plse, c.heads, c.head_dim)
+        o = sink(o, lse, s.sink, c.head_dim)
+        o = rotate(o, positions, c.theta, inverse = True)
+        if c.vha_rank:
+            o = vha_mix(o, s.vha_u, s.vha_v, c.heads, c.head_dim)
+        routes = ops.linear.group_routes(o, c.o_groups)
+        o = ops.linear.matmul_grouped(o, s.o_down, routes, c.o_groups)
+        o = gate_sigmoid_mul(o, s.gate(q_a))
+        return s.o_up(o)
+
+    return module(s, forward)
+
+def dsa_indexer(c, keys):
+    idx_w = c.index_heads * c.index_head_dim
+    s = struct(
+        q_proj = linear(c.mla_q_lora, idx_w, group = "proj"),
+        k_proj = linear(c.hidden, c.index_head_dim, group = "dense"),
+        weights_proj = linear(c.hidden, c.index_heads, group = "dense"),
+        k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs, positions, q_a = None, cached = None):
+        if q_a == None:
+            cached_keys = inputs.kv(s.keys)
+            k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, c.mla_qk_rope, c.theta)
+            ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+            return cached_keys
+        q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, c.mla_qk_rope, c.theta)
+        scores = s.weights_proj(x)
+        return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def mla_attention(c):
+    qk_dim = c.mla_qk_nope + c.mla_qk_rope
+    v_width = c.mla_heads * c.mla_v_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_dim)))
+    s = struct(
+        q_a_proj = linear(c.hidden, c.mla_q_lora, group = "proj"),
+        q_a_norm = rmsnorm(c.mla_q_lora, eps = c.norm_eps),
+        q_b_proj = linear(c.mla_q_lora, c.mla_heads * qk_dim, group = "proj"),
+        kv_a_proj = linear(c.hidden, c.mla_kv_lora + c.mla_qk_rope, group = "proj"),
+        kv_a_norm = rmsnorm(c.mla_kv_lora, eps = c.norm_eps),
+        kv_b_proj = linear(c.mla_kv_lora, c.mla_heads * (c.mla_qk_nope + c.mla_v_dim), dtype.bf16),
+        gate = linear(c.mla_q_lora, v_width, group = "proj"),
+        o_proj = linear(v_width, c.hidden, group = "proj"),
+        sink = weight([c.mla_heads]),
+        vha_u = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
+        vha_v = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
+        kv = state([tokens, [c.mla_kv_lora, c.mla_qk_rope]], getattr(c, "kv", None)),
+        indexer = dsa_indexer(c, state([tokens, c.index_head_dim], getattr(c, "kv", None))),
+    )
+
+    def forward(s, x, inputs, positions, _plan = None):
+        cached = s.indexer(x, inputs, positions)
+        pages = inputs.kv(s.kv)
+        wp = inputs.write_page(s.kv)
+        wo = inputs.write_offset(s.kv)
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
+        kv_c_raw, k_pe_raw = ops.gather.split_cols(s.kv_a_proj(x), c.mla_kv_lora)
+        kv_c = s.kv_a_norm(kv_c_raw)
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, c.mla_qk_rope, c.theta, rotary.last(c.mla_qk_rope, interleaved = True))
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, wp, wo)
+        q_nope, q_pe = ops.attn.mla_split_q_b(s.q_b_proj(q_a), c.mla_heads, c.mla_qk_nope, c.mla_qk_rope)
+        q_pe = ops.elemwise.rope(q_pe, positions, c.mla_qk_rope, c.theta, rotary.last(c.mla_qk_rope, interleaved = True))
+        ops.attn.mla_plan(inputs, c.mla_heads, c.mla_kv_lora)
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.mla_kv_lora, c.mla_qk_nope, c.mla_v_dim)
+        scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.mla_kv_lora, sm_scale, selection = selection, sinks = s.sink)
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.mla_kv_lora, c.mla_qk_nope, c.mla_v_dim)
+        if c.vha_rank:
+            o = vha_mix(o, s.vha_u, s.vha_v, c.mla_heads, c.mla_v_dim)
+        return s.o_proj(gate_sigmoid_mul(o, s.gate(q_a)))
+
+    return module(s, forward)
+
+def situ_mlp(hidden, inter, beta, cap):
+    s = struct(
+        gate = linear(hidden, inter, group = "proj"),
+        up = linear(hidden, inter, group = "proj"),
+        down = linear(inter, hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.situ(beta, up_cap = cap), up = s.up(x)))
+
+    return module(s, forward)
+
+def split_route(x, routers, bias, gain, experts, top_k, scaling):
+    """ERNIE 5.5's pick, `(routes, weights)`: an expert's score is the sum of
+    its sigmoids under each of `routers`; the `top_k` are picked by score
+    plus `bias`, their scores renormalized, then each times its expert's
+    learned `gain` (`scaling`, where it is None)."""
+    score = None
+    for router in routers:
+        one = ops.linear.matmul_f32(x, router).sigmoid()
+        score = one if score == None else score + one
+    # The pick alone: a softmax keeps the order of what it reads.
+    routes, _ = ops.linear.moe_route(score + bias, experts, top_k, routing.softmax())
+    at = routes.cast(dtype.f32)
+    picked = score.gather_cols(at)
+    weights = picked / picked.sum_row()
+    if gain == None:
+        return routes, weights * fill_like(weights, scaling)
+    return routes, weights * (fill_like(score, 0.0) + gain).gather_cols(at)
+
+def latent_moe(c, top_k):
+    s = struct(
+        router = linear(c.hidden, c.experts, group = "dense"),
+        router_1 = linear(c.hidden, c.experts, group = "dense") if c.split_routing else None,
+        bias = weight([c.experts], dtype.f32),
+        gain = weight([c.experts], dtype.f32) if c.learned_scaling else None,
+        fc1_latent = linear(c.hidden, c.moe_latent, group = "proj"),
+        latent_norm = rmsnorm(c.moe_latent, eps = c.norm_eps),
+        fc2_latent = linear(c.moe_latent, c.hidden, group = "proj"),
+        gate = expert_bank(c.experts, c.moe_inter, c.moe_latent, None, group = "experts"),
+        up = expert_bank(c.experts, c.moe_inter, c.moe_latent, None, group = "experts"),
+        down = expert_bank(c.experts, c.moe_latent, c.moe_inter, None, group = "experts"),
+        shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap),
+    )
+
+    def forward(s, x):
+        if c.split_routing or c.learned_scaling:
+            routers = [s.router, s.router_1] if c.split_routing else [s.router]
+            routes, scores = split_route(x, routers, s.bias, s.gain, c.experts, top_k, c.scaling)
+        else:
+            routes, scores = ops.linear.moe_route(
+                ops.linear.matmul_f32(x, s.router),
+                c.experts,
+                top_k,
+                routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = s.bias,
+            )
+        z = s.fc1_latent(x)
+        g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
+        u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
+        act = glu(g, gating.situ(c.situ_beta, up_cap = c.situ_cap), up = u)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act, s.down, routes, top_k), scores)
+        routed = s.fc2_latent(s.latent_norm(routed))
+        return residual_add(routed, s.shared(x))
+
+    return module(s, forward)
+
+def decoder_layer(l, c, top_k):
+    is_mla = l in c.mla_layers
+    s = struct(
+        attn_hc = hc_gate(c),
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = mla_attention(c) if is_mla else vha_attention(c),
+        mlp_hc = hc_gate(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = (
+            situ_mlp(c.hidden, c.dense_inter, c.situ_beta, c.situ_cap)
+            if l < c.dense_layers
+            else latent_moe(c, top_k)
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, streams, inputs, positions, plan):
+        x, post_mix, comb_mix = s.attn_hc(streams)
+        hx = s.attn_norm(x)
+        o = s.attn(hx, inputs, positions, plan)
+        o = s.lora(hx, o)
+        streams = hc_fold(o, streams, post_mix, comb_mix)
+        x, post_mix, comb_mix = s.mlp_hc(streams)
+        m = s.mlp(s.mlp_norm(x))
+        return hc_fold(m, streams, post_mix, comb_mix)
+
+    return module(s, forward)
+
+# The weights and forward of ERNIE-5.5 Flash.
+
+def multimax(x, ranges, ts):
+    """ERNIE 5.5's learned multimax over its logits `x`, in f32 (its
+    reference's order): `x + t0·relu(r0 − x) + t1·relu(x − r1) +
+    t2·relu(r2 − x)² + t3·relu(x − r3)²`, `r` the four `ranges` and `t` the
+    four gains `ts`."""
+    xf = x.cast(dtype.f32)
+    zero = fill_like(xf, 0.0)
+    r_row, t_row = zero + ranges, zero + ts
+    r = [r_row.gather_cols(fill_like(xf, float(i))) for i in range(4)]
+    t = [t_row.gather_cols(fill_like(xf, float(i))) for i in range(4)]
+    a = (r[0] - xf).max(0.0)
+    b = (xf - r[1]).max(0.0)
+    lo = (r[2] - xf).max(0.0)
+    hi = (xf - r[3]).max(0.0)
+    y = xf + t[0] * a
+    y = y + t[1] * b
+    y = y + t[2] * (lo * lo)
+    return y + t[3] * (hi * hi)
+
+def ernie5(c):
+    """The ERNIE-5.5 Flash model of dimensions `c`."""
+    top_k = min(c.top_k, c.experts)
+
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "dense"),
+        head = linear(c.hidden, c.vocab, group = "dense"),
+        multimax_ranges = weight([4], dtype.f32) if c.multimax else None,
+        multimax_ts = weight([4], dtype.f32) if c.multimax else None,
+        layers = [decoder_layer(l, c, top_k) for l in range(c.layers)],
+        hc_out = hc_head(c),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        plan = ops.attn.plan(inputs, c.heads, 1, c.head_dim, window = c.window)
+        streams = hc_expand(s.embed(inputs.tokens()), c.streams)
+        for layer in s.layers:
+            streams = layer(streams, inputs, positions, plan)
+        y = s.hc_out(streams)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        if c.multimax:
+            logits = multimax(logits, s.multimax_ranges, s.multimax_ts)
+        output("logits", logits)
+
+    # Imported to `target`, each by its recipe (above):
+    # what is not `dense` (and, under MXFP4, the projections too) at the
+    # compute dtype, the experts MXFP4 under an FP8 target (what quantizes
+    # its activations is the deployment's `act`, by group).
+    def precisions(target):
+        held = compute(target)
+        if target == dtype.mxfp4:
+            return {"proj": held, "dense": held}
+        if target in [dtype.e4m3tile128, dtype.fp8b128]:
+            return {"dense": held, "experts": dtype.mxfp4}
+        return {"dense": held}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        precisions = precisions,
+        # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
+        # blocks, as its config states.
+        acts = [dtype.fp8b128a8, dtype.e4m3tile128a8, dtype.mxfp4a8],
+    )
+
+# The sizes: ERNIE-5.5 Flash (`baidu/ERNIE-5.5-Flash-Preview`), 43 layers,
+# gated MLA at layers 7, 14, 21, 28, 35 and 42, compressed-pool VHA
+# elsewhere, one dense layer, then 512 latent routed experts, ten a token,
+# beside a shared one; and its miniature, four layers (the last gated MLA),
+# 16 routed experts, at narrow widths, of a synthetic checkpoint (vocab
+# 32768) that ships no tokenizer of its own.
+SIZES = {
+    "flash": struct(
+        layers = 43,
+        vocab = 201216,
+        hidden = 4096,
+        mla_layers = [7, 14, 21, 28, 35, 42],
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1024,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 8000000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        pool_ratio = 128,
+        vha_rank = 16,
+        mla_heads = 64,
+        mla_q_lora = 1024,
+        mla_kv_lora = 512,
+        mla_qk_nope = 192,
+        mla_qk_rope = 64,
+        mla_v_dim = 256,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        dense_layers = 1,
+        dense_inter = 14336,
+        experts = 512,
+        top_k = 10,
+        moe_latent = 2048,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        scaling = 3.0,
+        split_routing = True,
+        learned_scaling = True,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-6,
+        multimax = True,
+    ),
+    "mini": struct(
+        layers = 4,
+        vocab = 32768,
+        hidden = 2048,
+        mla_layers = [3],
+        heads = 16,
+        head_dim = 256,
+        q_lora = 512,
+        kv_latent = 256,
+        o_groups = 4,
+        o_lora = 256,
+        rope_dim = 64,
+        theta = 8000000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        pool_ratio = 128,
+        vha_rank = 16,
+        mla_heads = 16,
+        mla_q_lora = 512,
+        mla_kv_lora = 512,
+        mla_qk_nope = 128,
+        mla_qk_rope = 64,
+        mla_v_dim = 128,
+        index_heads = 16,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        dense_layers = 1,
+        dense_inter = 4096,
+        experts = 16,
+        top_k = 6,
+        moe_latent = 1024,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 3.0,
+        split_routing = True,
+        learned_scaling = True,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-6,
+        multimax = True,
+        tokenizer = None,
+    ),
+}
+
+def model(size = "flash", layers = None, kv_dtype = None):
+    """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep
+    where given (a miniature reading its checkpoint's first layers), its kv
+    rows, pooled entries and index keys at the dtype `kv_dtype` names
+    (`"e4m3"`), the deployment's where none."""
+    return ernie5(sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype))

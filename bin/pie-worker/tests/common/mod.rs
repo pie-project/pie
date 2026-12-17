@@ -20,10 +20,57 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_CUDA_ZT: &str = "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
+pub const DEFAULT_CUDA_ZT: &str =
+    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen3_0p6b.cuda.zt";
 
 pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
+}
+
+/// The architecture the artifact at `zt` was imported for, and its
+/// arguments: what a worker serves it by.
+pub fn arch_of(zt: &Path) -> runtime::arch::Arch {
+    let source = checkpoint::file::serve::source_of(zt)
+        .unwrap_or_else(|why| panic!("{}: {why}", zt.display()))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} records no architecture it was imported for: import it again with \
+                 `ztensor import --arch <family>.poem`",
+                zt.display()
+            )
+        });
+    runtime::arch::Arch::recorded(&source)
+}
+
+/// The arguments serving the artifact at `zt`: `--arch`, each `-a` it was
+/// imported under, `--weights`.
+pub fn served_by(zt: &Path) -> Vec<String> {
+    let arch = arch_of(zt);
+    let mut args = vec!["--arch".to_string(), arch.file.clone()];
+    for (key, value) in arch.args.iter() {
+        args.push("-a".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--weights".to_string());
+    args.push(zt.display().to_string());
+    args
+}
+
+/// A worker's arguments with each artifact among them served by the
+/// architecture it was imported for ([`served_by`]), where they state no
+/// `--weights` of their own.
+pub fn with_entries(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let stated = args.contains(&"--weights");
+    for &arg in args {
+        let path = Path::new(arg);
+        if !stated && path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+            out.extend(served_by(path));
+        } else {
+            out.push(arg.to_string());
+        }
+    }
+    out
 }
 
 /// Writes an isolated stateless `worker.toml` pointing `[runtime] cache_dir`
@@ -424,7 +471,7 @@ pub fn spawn_join_follower(
     let mut cmd = Command::new(pie_bin());
     cmd.arg("-c").arg(&cfg_path);
     if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
+        cmd.args(with_entries(&[&ckpt.display().to_string()]));
     }
     cmd.args(["--join", leader_addr, "--engine", engine]);
     if let Some(tok) = token_file {
@@ -471,7 +518,7 @@ pub fn spawn_joined_shard(
     let mut cmd = Command::new(pie_bin());
     cmd.arg("-c").arg(&cfg_path);
     if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
+        cmd.args(with_entries(&[&ckpt.display().to_string()]));
     }
     cmd.args([
         "--join",
@@ -761,6 +808,10 @@ pub fn build_load_req(
     tp: Option<u32>,
     frames_in_flight: u8,
 ) -> engine::load::LoadRequest {
+    // The architecture it was imported for serves it, as `[model] arch` names it.
+    runtime::catalog::clear_program();
+    runtime::catalog::serve_program(&arch_of(ckpt), ckpt, Some(platform))
+        .unwrap_or_else(|why| panic!("{}: {}", ckpt.display(), why.0));
     let overrides = runtime::engine::load::Overrides {
         tp,
         ..Default::default()
@@ -1020,7 +1071,7 @@ pub fn spawn_serve(
         let cfg_path = write_cache_config(cache_dir, "");
         cmd.arg("-c").arg(&cfg_path);
     }
-    cmd.args(args);
+    cmd.args(with_entries(args));
     ProcessGuard::spawn_and_wait(&mut cmd, marker, label, timeout)
 }
 
@@ -1070,26 +1121,36 @@ pub fn write_user_profile_override(
     path
 }
 
-/// Packs a local Safetensors/GGUF snapshot directory into a stamped serving `.zt`
-/// artifact in-process without spawning external CLI tools.
-pub fn pack_snapshot_to_zt(
-    snap_dir: &Path,
-    deployment: Option<&str>,
-    platform: poem_ir::Platform,
-    out_zt: &Path,
-) {
+/// Imports a local Safetensors/GGUF snapshot directory into a canonical
+/// `.zt` for the program `entry` (a model entry's stem, or its path),
+/// in-process: each weight under its canonical name at the dtype the program
+/// declares it, served as stored, stating the format of each and the entry it
+/// was imported for. Every platform lays it out, and each rank cuts its share
+/// of it, at load.
+pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
+    use ztensor::format::plane_of::{PlaneOf, Role};
     let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
-    let (deployment, contract) = match deployment {
-        Some(name) => {
-            runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, name)
-                .expect("conversion_contract_named")
-        }
-        None => runtime::engine::load::conversion_contract(&opened, &metadata, platform)
-            .map(|(n, c)| (n.to_string(), c))
-            .expect("conversion_contract"),
-    };
+    let stem = Path::new(entry)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(entry)
+        .to_string();
+    let program = runtime::catalog::open_spec(entry).unwrap_or_else(|why| panic!("{}", why.0));
+    let served =
+        runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
+            .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
+    let digest = served.digest();
+    let s = served.program();
+    let contract = s
+        .program
+        .import_canonical(&opened, &s.knobs, None)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
+    let declared = s
+        .program
+        .declared_weights(&s.knobs)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
     drop(opened);
 
     let target = checkpoint::plan::StorageTarget {
@@ -1102,15 +1163,14 @@ pub fn pack_snapshot_to_zt(
         .run()
         .expect("execute load plan");
 
-    let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
-    let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
-    let backend_word = format!("{platform:?}").to_lowercase();
-    let stamp = checkpoint::serving::Stamp::of(&backend_word, &deployment)
-        .with_package(row.origin_name(), &row.digest());
+    // Recorded by its file's name, as pie.source/2 states an architecture.
+    let arch = format!("{stem}.poem");
+    let records =
+        checkpoint::layout::Records::canonical().with_source(&arch, &Default::default(), &digest);
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
-        stamp,
+        records,
     )
     .expect("create serving zt");
 
@@ -1128,16 +1188,35 @@ pub fn pack_snapshot_to_zt(
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero));
         }
-        let tiled = trace.params.iter().any(|param| {
-            param.name == object && param.dtype == checkpoint::types::DType::U4g64tiled
-        });
-        writer.group(object, planes, tiled).expect("group planes");
+        writer.group(object, planes).expect("group planes");
+    }
+    for w in &declared {
+        let format = w.dtype.spelling().to_string();
+        for (name, role) in [
+            (poem::scales_name(&w.name), Role::Scales),
+            (poem::biases_name(&w.name), Role::Biases),
+            (poem::global_scales_name(&w.name), Role::GlobalScales),
+            (poem::input_scales_name(&w.name), Role::InputScales),
+            (w.name.clone(), Role::Codes),
+        ] {
+            writer.plane_of(
+                name,
+                PlaneOf {
+                    format: format.clone(),
+                    role,
+                },
+            );
+        }
     }
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
     writer
-        .add_meta(checkpoint::file::meta::CONFIG_OBJECT, &cfg_bytes)
-        .expect("add config meta");
+        .add_profiled(
+            ztensor::vocab::CONFIG,
+            checkpoint::file::serve::CONFIG_OBJECT,
+            &cfg_bytes,
+        )
+        .expect("add config");
 
     let tok_path = snap_dir.join("tokenizer.json");
     if tok_path.exists() {
@@ -1146,7 +1225,9 @@ pub fn pack_snapshot_to_zt(
             .to_canonical()
             .expect("canonical tokenizer");
         for (path, bytes) in canonical.objects() {
-            writer.add_meta(path, bytes).expect("add tokenizer meta");
+            writer
+                .add_profiled(ztensor::vocab::TOKENIZER, path, bytes)
+                .expect("add tokenizer");
         }
     }
 
@@ -1161,5 +1242,4 @@ pub fn pack_snapshot_to_zt(
         writer.add_tensor(decl, bytes).expect("add tensor");
     }
     writer.finish().expect("finish serving zt");
-    runtime::engine::load::verify_artifact(out_zt, platform).expect("verify packed zt");
 }

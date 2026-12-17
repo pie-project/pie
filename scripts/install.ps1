@@ -203,9 +203,10 @@ try {
     $prefixDir = Split-Path -Parent $installDir
     $shareDir = Join-Path $prefixDir "share\pie"
 
-    # In the binary archive: the scheduling policies and the drivers
-    # (`<name>.wasm`), and the models (`<entry>.poem` and the `lib\` they load).
-    foreach ($kind in @("policies", "drivers", "models")) {
+    # In the binary archive: the scheduling policies, the drivers and the
+    # runtime's own inferlets (`<name>.wasm`), the models (`<entry>.poem` and the `lib\` they load), and
+    # the importers `ztensor import` reads a release by (`<family>.star`).
+    foreach ($kind in @("policies", "drivers", "inferlets", "models", "importers")) {
         Write-Step "Installing $kind"
         $kindSrc = Join-Path $extractDir "share\pie\$kind"
         $kindDir = Join-Path $shareDir $kind
@@ -213,6 +214,8 @@ try {
             New-Item -ItemType Directory -Force -Path $kindDir | Out-Null
             Copy-Item -Force -Recurse -Path (Join-Path $kindSrc "*") -Destination $kindDir
             Write-Ok "$kind were installed to $kindDir"
+        } elseif ($kind -eq "importers") {
+            Write-Detail "The archive carries no importers"
         } elseif ($kind -eq "policies") {
             Write-Warn "the archive carries no policies; pie-server needs $(Join-Path $kindDir "default.wasm") (or [runtime] worker_policy naming a .wasm path)"
         } else {

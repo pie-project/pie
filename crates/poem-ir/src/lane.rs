@@ -1201,7 +1201,7 @@ mod tests {
         assert!(why.contains("node 2") && why.contains("v1"), "{why}");
     }
 
-    /// The trace an older deployment that serves `off` records: no switch,
+    /// The trace a program serving `off` alone records: no switch,
     /// the off arm's cast on every row.
     fn recorded_off() -> Trace {
         let mut facts = crate::Facts::default();

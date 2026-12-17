@@ -1,167 +1,38 @@
-# Qwen3-TTS (12 Hz): a Qwen3 talker that speaks a frame's first codebook,
-# a small predictor for the other fifteen, and the codec decoder that turns
-# the frames into 24 kHz audio. A deployment's second dtype, if it states
-# one, is the predictor's: it runs fifteen times a frame, the talker once.
+# The Qwen3-TTS family (12 Hz): `def model(size, ...)` is the program its
+# arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions
+# `c`, read onto by `importers/qwen3_tts.star`. The talker (a dense Qwen3
+# stack over text and summed codec codes), the code predictor reading out
+# the later codebooks through a bank of heads, and the speech tokenizer's
+# codec (quantizer, prenet, decoder), each its own reading. The talker's
+# weights are the group `talker`, the predictor's `predictor`; the codec
+# table and the talker's head (`dense`) stay at the compute dtype.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/norm.poem", "standardize")
-load("//pie/codec.poem", "mapped")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "standardize")
+load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<tts_pad>", "<tts_text_bos>", "<tts_text_eod>"]])
-
-SPECS = [
-    spec(
-        "qwen3-tts-0.6b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_tts",
-        layers = 28,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-            schema(weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
-        ],
-        text_width = 2048,
-        hidden = 1024,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 3072,
-        theta = 1000000.0,
-        eps = 1e-6,
-        pred_hidden = 1024,
-        pred_q_heads = 16,
-        pred_kv_heads = 8,
-        pred_head_dim = 128,
-        pred_inter = 3072,
-        pred_theta = 1000000.0,
-        pred_eps = 1e-6,
-        pred_layers = 5,
-        talker_codes = 3072,
-        pred_books = 15,
-        book_size = 2048,
-        # The predictor's heads, one a book and a last none routes to: a route
-        # row is even, as a bf16 row lands in whole words on Vulkan.
-        pred_heads = 16,
-        codec_books = 16,
-        codec_book = 2048,
-        codec_dim = 256,
-        codec_latent = 512,
-        codec_pre = 1024,
-        codec_hidden = 512,
-        codec_heads = 16,
-        codec_head_dim = 64,
-        codec_inter = 1024,
-        codec_layers = 8,
-        codec_window = 72,
-        codec_theta = 10000.0,
-        codec_eps = 1e-5,
-        codec_up = [2, 2],
-        codec_width = 1536,
-        codec_rates = [8, 5, 4, 3],
-    ),
-    spec(
-        "qwen3-tts-1.7b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_tts",
-        layers = 28,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-            schema(weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
-        ],
-        text_width = 2048,
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 6144,
-        theta = 1000000.0,
-        eps = 1e-6,
-        pred_hidden = 1024,
-        pred_q_heads = 16,
-        pred_kv_heads = 8,
-        pred_head_dim = 128,
-        pred_inter = 3072,
-        pred_theta = 1000000.0,
-        pred_eps = 1e-6,
-        pred_layers = 5,
-        talker_codes = 3072,
-        pred_books = 15,
-        book_size = 2048,
-        pred_heads = 16,
-        codec_books = 16,
-        codec_book = 2048,
-        codec_dim = 256,
-        codec_latent = 512,
-        codec_pre = 1024,
-        codec_hidden = 512,
-        codec_heads = 16,
-        codec_head_dim = 64,
-        codec_inter = 1024,
-        codec_layers = 8,
-        codec_window = 72,
-        codec_theta = 10000.0,
-        codec_eps = 1e-5,
-        codec_up = [2, 2],
-        codec_width = 1536,
-        codec_rates = [8, 5, 4, 3],
-    ),
-    spec(
-        "qwen3-tts-1.7b-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3_tts",
-        layers = 2,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-        text_width = 2048,
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 6144,
-        theta = 1000000.0,
-        eps = 1e-6,
-        pred_hidden = 1024,
-        pred_q_heads = 16,
-        pred_kv_heads = 8,
-        pred_head_dim = 128,
-        pred_inter = 3072,
-        pred_theta = 1000000.0,
-        pred_eps = 1e-6,
-        pred_layers = 2,
-        talker_codes = 3072,
-        pred_books = 15,
-        book_size = 2048,
-        pred_heads = 16,
-        codec_books = 16,
-        codec_book = 2048,
-        codec_dim = 256,
-        codec_latent = 512,
-        codec_pre = 1024,
-        codec_hidden = 512,
-        codec_heads = 16,
-        codec_head_dim = 64,
-        codec_inter = 1024,
-        codec_layers = 2,
-        codec_window = 72,
-        codec_theta = 10000.0,
-        codec_eps = 1e-5,
-        codec_up = [2, 2],
-        codec_width = 1536,
-        codec_rates = [8, 5, 4, 3],
-    ),
-]
+# Qwen3-TTS's tokenizer, Qwen's: byte-level BPE over its `vocab.json` and
+# `merges.txt`, 151643 merged pieces, then the added tokens its
+# `tokenizer_config.json` names, the TTS markers among them.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151676,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|audio_start|>": 151669,
+        "<|audio_end|>": 151670,
+        "<tts_pad>": 151671,
+        "<tts_text_bos>": 151672,
+        "<tts_text_eod>": 151673,
+        "<tts_text_bos_single>": 151674,
+        "<|audio_pad|>": 151675,
+    },
+)
 
 # Submodules: dense Qwen3 stack for talker and predictor, plus the speech
 # tokenizer's codec split into independent quantizer, prenet, and decoder
@@ -171,14 +42,14 @@ def stack_layer(hidden, q_heads, kv_heads, head_dim, inter, theta, eps, banks):
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_heads * head_dim, banks),
-        k = linear(hidden, kv_heads * head_dim, banks),
-        v = linear(hidden, kv_heads * head_dim, banks),
-        o = linear(q_heads * head_dim, hidden, banks),
+        q = linear(hidden, q_heads * head_dim, group = banks),
+        k = linear(hidden, kv_heads * head_dim, group = banks),
+        v = linear(hidden, kv_heads * head_dim, group = banks),
+        o = linear(q_heads * head_dim, hidden, group = banks),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
         mlp_norm = rmsnorm(hidden, eps = eps),
-        mlp = swiglu(hidden, inter, banks),
+        mlp = swiglu(hidden, inter, group = banks),
         kv = state([tokens, 2, kv_heads, head_dim], dtype.bf16),
     )
 
@@ -409,12 +280,9 @@ def codec(c):
 
     return module(s, forward)
 
-# Root model: the talker, the code predictor, and the codec's quantizer,
-# prenet, and decoder, each its own reading.
-
-def model(c, deploy):
-    w = roles(deploy, "talker", "predictor")
-    banks, per_book = w.talker, w.predictor
+def qwen3_tts(c):
+    """The Qwen3-TTS model of dimensions `c`."""
+    banks, per_book = "talker", "predictor"
     n_codes = c.talker_codes + c.pred_books * c.book_size + 1
 
     # Each code's row of the head that reads out the book after its own, a
@@ -429,17 +297,18 @@ def model(c, deploy):
         route_values += [1.0 if j == b else 0.0 for j in range(c.pred_heads)]
 
     s = struct(
-        text_embed = embed(c.vocab, c.text_width, banks),
-        text_fc1 = linear(c.text_width, c.text_width, banks, bias = True),
-        text_fc2 = linear(c.text_width, c.hidden, banks, bias = True),
+        tokenizer = TOKENIZER,
+        text_embed = embed(c.vocab, c.text_width, group = banks),
+        text_fc1 = linear(c.text_width, c.text_width, bias = True, group = banks),
+        text_fc2 = linear(c.text_width, c.hidden, bias = True, group = banks),
         # Dense: the talker sums a frame's codes off it by their weights.
-        codec_embed = embed(n_codes, c.hidden),
-        pred_proj = linear(c.hidden, c.pred_hidden, per_book, bias = True) if c.hidden != c.pred_hidden else None,
+        codec_embed = embed(n_codes, c.hidden, group = "dense"),
+        pred_proj = linear(c.hidden, c.pred_hidden, bias = True, group = per_book) if c.hidden != c.pred_hidden else None,
         talker = qwen3_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, banks),
         predictor = qwen3_stack(c.pred_layers, c.pred_hidden, c.pred_q_heads, c.pred_kv_heads, c.pred_head_dim, c.pred_inter, c.pred_theta, c.pred_eps, per_book),
-        talker_head = linear(c.hidden, c.talker_codes),
-        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden, per_book),
-        route = embed(n_codes, c.pred_heads, values = route_values),
+        talker_head = linear(c.hidden, c.talker_codes, group = "dense"),
+        books_head = expert_bank(c.pred_heads, c.book_size, c.pred_hidden, group = per_book),
+        route = embed(n_codes, c.pred_heads, dtype.bf16, values = route_values),
         codec = codec(c),
     )
 
@@ -482,196 +351,121 @@ def model(c, deploy):
         output("hidden", said)
         return said
 
-    return module(s, forward)
+    # Imported to `target`: the predictor at it, the codec table and the
+    # talker's head at the compute dtype, and under 4-bit codes the talker at
+    # 8 (it runs once a frame, the predictor fifteen times).
+    def precisions(target):
+        if target == dtype.u4g64:
+            return {"dense": compute(target), "talker": dtype.u8g64}
+        return {"dense": compute(target)}
 
-# How a Qwen3-TTS checkpoint is laid out: Hugging Face's state_dict, all under
-# `talker.`, and the speech tokenizer's decoder under `decoder.` in its own
-# safetensors.
+    return program(s, forward, precisions = precisions, dims = c)
 
-def cast_to(expr, held, want):
-    """`expr`, held as `held`, read as `want`: cast only where they differ (a
-    cast to the encoding it is held in plans as no load)."""
-    return expr if held == want else expr.cast(want)
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
 
-def checkpoints(m):
-    c = m.spec
-    dec = "decoder."
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Qwen3-TTS 0.6B (12 Hz): the talker, its code predictor and the codec decoder.
+    "0p6b": struct(
+        layers = 28,
+        vocab = 151936,
+        text_width = 2048,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        theta = 1000000.0,
+        eps = 1e-6,
+        pred_hidden = 1024,
+        pred_q_heads = 16,
+        pred_kv_heads = 8,
+        pred_head_dim = 128,
+        pred_inter = 3072,
+        pred_theta = 1000000.0,
+        pred_eps = 1e-6,
+        pred_layers = 5,
+        talker_codes = 3072,
+        pred_books = 15,
+        book_size = 2048,
+        pred_heads = 16,
+        codec_books = 16,
+        codec_book = 2048,
+        codec_dim = 256,
+        codec_latent = 512,
+        codec_pre = 1024,
+        codec_hidden = 512,
+        codec_heads = 16,
+        codec_head_dim = 64,
+        codec_inter = 1024,
+        codec_layers = 8,
+        codec_window = 72,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_up = [2, 2],
+        codec_width = 1536,
+        codec_rates = [8, 5, 4, 3],
+    ),
+    # Qwen3-TTS 1.7B (12 Hz).
+    "1p7b": struct(
+        layers = 28,
+        vocab = 151936,
+        text_width = 2048,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 6144,
+        theta = 1000000.0,
+        eps = 1e-6,
+        pred_hidden = 1024,
+        pred_q_heads = 16,
+        pred_kv_heads = 8,
+        pred_head_dim = 128,
+        pred_inter = 3072,
+        pred_theta = 1000000.0,
+        pred_eps = 1e-6,
+        pred_layers = 5,
+        talker_codes = 3072,
+        pred_books = 15,
+        book_size = 2048,
+        pred_heads = 16,
+        codec_books = 16,
+        codec_book = 2048,
+        codec_dim = 256,
+        codec_latent = 512,
+        codec_pre = 1024,
+        codec_hidden = 512,
+        codec_heads = 16,
+        codec_head_dim = 64,
+        codec_inter = 1024,
+        codec_layers = 8,
+        codec_window = 72,
+        codec_theta = 10000.0,
+        codec_eps = 1e-5,
+        codec_up = [2, 2],
+        codec_width = 1536,
+        codec_rates = [8, 5, 4, 3],
+    ),
+}
 
-    # A dense Qwen3 stack's layers and final norm, under its prefix.
-    stack_rows = [
-        ("norm.weight", "norm.w"),
-        ("layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-        ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-        ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-        ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-        ("layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
-        ("layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm.w"),
-        ("layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm.w"),
-        ("layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-        ("layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-        ("layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-        ("layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-    ]
-
-    # The codec's prenet transformer, but for the two projections its layer
-    # scales fold into.
-    prenet_rows = [
-        ("input_proj.weight", "input.w"),
-        ("input_proj.bias", "input.bias"),
-        ("norm.weight", "norm.w"),
-        ("output_proj.weight", "output.w"),
-        ("output_proj.bias", "output.bias"),
-        ("layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-        ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
-        ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
-        ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
-        ("layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-        ("layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-        ("layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-    ]
-
-    def under(prefix, rows):
-        out = []
-        for names, path in rows:
-            names = [prefix + n for n in names] if type(names) == "list" else prefix + names
-            out.append((names, path))
-        return out
-
-    def as_plane(name, shape):
-        return src(name).transmute(shape, stored(name))
-
-    def read_linear(reads, w, stem):
-        reads.read(w.w, stem + ".weight")
-        reads.read(w.bias, stem + ".bias")
-
-    def read_causal_conv(reads, conv_mod, stem, shape):
-        reads.read_expr(conv_mod.w, as_plane(stem + ".weight", shape))
-        reads.read(conv_mod.bias, stem + ".bias")
-
-    def read_snake(reads, sn, stem):
-        reads.read(sn.alpha, stem + ".alpha")
-        reads.read(sn.beta, stem + ".beta")
-
-    def scaled(reads, w, name, by):
-        """`w` the checkpoint tensor `name` times the declared factor `by`."""
-        reads.push(tensor(w.name + ".scaled", src(name).scale_by(by), stored(name), shape = w.shape, internal = True))
-        want = encoding(w.dtype)
-        reads.push(tensor(w.name, cast_to(out(w.name + ".scaled"), stored(name), want), want, shape = w.shape))
-
-    def negated(reads, w, name):
-        """`w` the checkpoint tensor `name` negated."""
-        reads.push(tensor(w.name + ".negated", src(name).scale(-1.0), stored(name), shape = w.shape, internal = True))
-        want = encoding(w.dtype)
-        reads.push(tensor(w.name, cast_to(out(w.name + ".negated"), stored(name), want), want, shape = w.shape))
-
-    def factor(reads, name, shape):
-        """The checkpoint tensor `name` read as `shape`, declared to scale by."""
-        reads.push(tensor(name + ".factor", as_plane(name, shape), stored(name), shape = shape, internal = True))
-        return out(name + ".factor")
-
-    def read_codec(reads, codec_mod):
-        """The speech tokenizer's decoder (`decoder.` in its own safetensors)."""
-        q = codec_mod.quantizer
-        p = codec_mod.prenet
-        d = codec_mod.decoder
-
-        books = [dec + "quantizer.rvq_first.vq.layers.0._codebook"]
-        books += [dec + "quantizer.rvq_rest.vq.layers.{}._codebook".format(k) for k in range(c.pred_books)]
-        parts = []
-        for k, stem in enumerate(books):
-            # A book's codes are its embedding sums over its usage counts.
-            usage = stem + ".cluster_usage"
-            reads.push(tensor("codec.usage.{}".format(k), src(usage).transmute([c.codec_book, 1], stored(usage)).unary("rsqrt"), stored(usage), shape = [c.codec_book, 1], internal = True))
-            inv = out("codec.usage.{}".format(k))
-            name = "codec.codes.{}".format(k)
-            reads.push(tensor(name + ".half", src(stem + ".embedding_sum").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
-            reads.push(tensor(name, out(name + ".half").scale_by(inv), stored(usage), shape = [c.codec_book, c.codec_dim], internal = True))
-            parts.append(out(name))
-        want = encoding(q.codes.dtype)
-        reads.push(tensor(q.codes.name, cast_to(concat(0, parts), stored(books[0] + ".cluster_usage"), want), want, shape = q.codes.shape))
-        first = dec + "quantizer.rvq_first.output_proj.weight"
-        rest = dec + "quantizer.rvq_rest.output_proj.weight"
-        reads.read_expr(q.project, concat(0, [as_plane(first, [c.codec_latent, c.codec_dim]), as_plane(rest, [c.codec_latent, c.codec_dim])]))
-
-        pre = dec + "pre_conv.conv.weight"
-        reads.read_expr(p.pre.w, src(pre).permute([c.codec_pre, c.codec_latent, 3], [0, 2, 1], stored(pre)).transmute([c.codec_pre, 3 * c.codec_latent], stored(pre)))
-        reads.read(p.pre.bias, dec + "pre_conv.conv.bias")
-        t = dec + "pre_transformer."
-        mapped(reads, p, under(t, prenet_rows))
-        for l, w in enumerate(p.layers):
-            n = lambda s: "{}layers.{}.{}".format(t, l, s)
-            # Each layer scale folds into the projection it scales.
-            scale = n("self_attn_layer_scale.scale")
-            scaled(reads, w.o, n("self_attn.o_proj.weight"), factor(reads, scale, [c.codec_hidden, 1]))
-            scale = n("mlp_layer_scale.scale")
-            scaled(reads, w.mlp.down, n("mlp.down_proj.weight"), factor(reads, scale, [c.codec_hidden, 1]))
-
-        for i, u in enumerate(d.upsamplers):
-            r = c.codec_up[i]
-            n = lambda s: "{}upsample.{}.{}".format(dec, i, s)
-            w = n("0.conv.weight")
-            reads.read_expr(u.w.w, src(w).permute([c.codec_pre, c.codec_pre, r], [1, 2, 0], stored(w)).transmute([r * c.codec_pre, c.codec_pre], stored(w)))
-            reads.read_expr(u.w.bias, src(n("0.conv.bias")).gather(0, [o // r for o in range(r * c.codec_pre)]))
-            reads.read_expr(u.dw.w, as_plane(n("1.dwconv.conv.weight"), [c.codec_pre, 7]))
-            reads.read(u.dw.bias, n("1.dwconv.conv.bias"))
-            reads.read(u.norm.w, n("1.norm.weight"))
-            reads.read(u.norm.bias, n("1.norm.bias"))
-            reads.read(u.fc1.w, n("1.pwconv1.weight"))
-            reads.read(u.fc1.bias, n("1.pwconv1.bias"))
-            reads.read(u.fc2, n("1.pwconv2.weight"))
-            negated(reads, u.fc2_bias, n("1.pwconv2.bias"))
-            reads.read(u.gamma, n("1.gamma"))
-
-        read_causal_conv(reads, d.first, dec + "decoder.0.conv", [c.codec_width, c.codec_pre * 7])
-        c_in = c.codec_width
-        for i, b in enumerate(d.blocks):
-            r = c.codec_rates[i]
-            n = lambda s: "{}decoder.{}.block.{}".format(dec, i + 1, s)
-            c_out = c_in // 2
-            read_snake(reads, b.snake, n("0"))
-            up = n("1.conv.weight")
-            # The transposed conv as a causal conv of two taps (the frame before,
-            # then the frame) into `r` phases a channel.
-            reads.read_expr(b.up.w, src(up).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up)))
-            reads.read_expr(b.up.bias, src(n("1.conv.bias")).gather(0, [o // r for o in range(r * c_out)]))
-            for j, unit in enumerate(b.units):
-                at = lambda s: n("{}.{}".format(2 + j, s))
-                read_snake(reads, unit.snake1, at("act1"))
-                read_causal_conv(reads, unit.conv1, at("conv1.conv"), [c_out, c_out * 7])
-                read_snake(reads, unit.snake2, at("act2"))
-                reads.read_expr(unit.conv2.w, as_plane(at("conv2.conv.weight"), [c_out, c_out]))
-                reads.read(unit.conv2.bias, at("conv2.conv.bias"))
-            c_in = c_out
-        read_snake(reads, d.snake, dec + "decoder.5")
-        last = dec + "decoder.6.conv"
-        held = stored(last + ".weight")
-        reads.read_expr(d.last.w, concat(0, [as_plane(last + ".weight", [1, c_in * 7]), fill(0.0, [1, c_in * 7], held)]))
-        reads.read_expr(d.last.bias, concat(0, [src(last + ".bias"), fill(0.0, [1], stored(last + ".bias"))]))
-
-    def read(reads, m):
-        reads.read(m.text_embed, "talker.model.text_embedding.weight")
-        read_linear(reads, m.text_fc1, "talker.text_projection.linear_fc1")
-        read_linear(reads, m.text_fc2, "talker.text_projection.linear_fc2")
-        table = ["talker.model.codec_embedding.weight"]
-        table += ["talker.code_predictor.model.codec_embedding.{}.weight".format(j) for j in range(c.pred_books)]
-        held = stored(table[0])
-        reads.read_expr(m.codec_embed, concat(0, [src(name) for name in table] + [fill(0.0, [1, c.hidden], held)]))
-        reads.read(m.talker_head, "talker.codec_head.weight")
-        heads = ["talker.code_predictor.lm_head.{}.weight".format(j) for j in range(c.pred_books)]
-        planes = [as_plane(name, [1, c.book_size, c.pred_hidden]) for name in heads]
-        planes.append(fill(0.0, [1, c.book_size, c.pred_hidden], stored(heads[0])))
-        reads.read_expr(m.books_head, concat(0, planes))
-        if m.pred_proj != None:
-            read_linear(reads, m.pred_proj, "talker.code_predictor.small_to_mtp_projection")
-        mapped(reads, m.talker, under("talker.model.", stack_rows))
-        mapped(reads, m.predictor, under("talker.code_predictor.model.", stack_rows))
-        read_codec(reads, m.codec)
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (m.pred_proj != None),
-            extra = read,
-            states = {"talker_config.hidden_size": c.hidden},
-        ),
-    ]
+def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None):
+    """Qwen3-TTS of the size `size` names (`SIZES`); its talker `layers`,
+    its code predictor `pred_layers` and its codec decoder `codec_layers`
+    deep where they are given (a miniature reading its checkpoint's first
+    layers: `size=1p7b`, each 2, is the 1.7B miniature). Its kv rows are
+    held bf16."""
+    if size not in SIZES:
+        fail("Qwen3-TTS is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if pred_layers != None:
+        c = amended(c, pred_layers = pred_layers)
+    if codec_layers != None:
+        c = amended(c, codec_layers = codec_layers)
+    return qwen3_tts(c)

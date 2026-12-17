@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use checkpoint::error::Error;
 use checkpoint::file::emit::{self, Object, Payload};
 use checkpoint::file::serve::{self, Artifact};
-use checkpoint::serving::{self, Field, PROFILE, Stamp};
-use ztensor::format::cbor::{self, Value};
+use checkpoint::layout::Records;
 use ztensor::{Leaf, Term};
 
-const BLOCK: u64 = serving::BLOCK_BYTES;
+const BLOCK: u64 = checkpoint::stream::BLOCK_BYTES;
 
 fn tmpdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pie_serving_{tag}_{}", std::process::id()));
@@ -17,16 +15,9 @@ fn tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-fn stamp() -> Stamp {
-    Stamp {
-        serving: serving::PROFILE.to_string(),
-        backend: "cuda".to_string(),
-        deployment: "qwen_3".to_string(),
-        layout_revision: 1,
-        adapters_zeroed: true,
-        package: "qwen_3".to_string(),
-        package_digest: "0".repeat(64),
-    }
+/// What the fixture states of itself: of no entry, laid out for no backend.
+fn records() -> Records {
+    Records::canonical()
 }
 
 fn plane(seed: u8, len: usize) -> Vec<u8> {
@@ -92,11 +83,15 @@ impl Fixture {
             banked("layer.0.expert_down_bank", &self.codes, &self.scales),
             leaf("layer.0.norm", &self.norm),
             leaf("head", &self.embed),
-            leaf("__meta__/model/descriptor", b"{\"deployment\":\"qwen_3\"}"),
+            Object::profiled(
+                ztensor::vocab::CONFIG,
+                "model/config",
+                b"{\"deployment\":\"qwen_3\"}",
+            ),
         ];
         emit::write(
             path,
-            &stamp(),
+            &records(),
             &provenance(),
             align,
             &objects,
@@ -117,11 +112,11 @@ impl Drop for Fixture {
 fn provenance() -> BTreeMap<String, String> {
     BTreeMap::from([
         (
-            checkpoint::file::meta::VERSION_KEY.to_string(),
+            checkpoint::file::serve::VERSION_KEY.to_string(),
             "0.4.0".to_string(),
         ),
         (
-            checkpoint::file::meta::SOURCE_KEY.to_string(),
+            checkpoint::file::serve::SOURCE_KEY.to_string(),
             "qwen/qwen3-30b-a3b".to_string(),
         ),
     ])
@@ -142,27 +137,25 @@ fn flip(path: &Path, object: &str, at: u64) {
 fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
     a_tied_plane_is_one_span_under_two_names();
-    the_stamp_comes_back_whole_and_a_mismatch_names_the_field();
-    a_profile_version_this_build_does_not_implement_is_not_a_broken_file();
     an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot();
     a_flipped_byte_is_named_by_its_object_and_its_block();
     an_entry_subset_verify_reaches_only_its_own_blocks();
     a_prefix_of_the_sequence_verifies_without_reading_the_rest();
     a_file_written_at_one_alignment_verifies_under_another();
     the_header_door_and_the_mapping_door_say_the_same_thing();
-    a_deployment_built_the_same_way_accepts_the_artifact();
-    an_artifact_for_another_shell_is_refused_naming_the_field();
-    a_tp1_artifact_stripped_of_its_serving_key_is_an_ordinary_checkpoint();
     every_weight_carries_a_layout_ztensor_itself_defines();
     a_mounted_artifact_is_served_and_verified_out_of_memory();
     a_chunked_mount_is_verified_across_its_seams();
-    an_artifact_states_its_layout_and_a_programs_entry();
+    an_artifact_states_a_programs_entry();
 }
 
-fn an_artifact_states_its_layout_and_a_programs_entry() {
+/// The arguments the program fixture is imported under.
+fn args() -> checkpoint::layout::Args {
+    checkpoint::layout::Args::from([("layers".to_string(), "2".to_string())])
+}
+
+fn an_artifact_states_a_programs_entry() {
     let fixture = Fixture::write("layout", 4096);
-    let layout = serve::layout_of(&fixture.path).unwrap();
-    assert_eq!(layout, Some(checkpoint::layout::Layout::of("cuda")));
     // A package's import names no entry.
     assert_eq!(serve::source_of(&fixture.path).unwrap(), None);
 
@@ -170,34 +163,21 @@ fn an_artifact_states_its_layout_and_a_programs_entry() {
     let bytes = plane(9, 4096);
     emit::write(
         &program,
-        &Stamp::of("metal", "").with_package("tiny_lm.poem", "d1"),
+        &Records::canonical().with_source("tiny_lm.poem", &args(), "d1"),
         &provenance(),
         4096,
         &[leaf("embed", &bytes)],
         |object, plane, _| panic!("{object}/{plane} is handed in"),
     )
     .unwrap();
-    let layout = serve::layout_of(&program).unwrap().unwrap();
-    assert_eq!(layout.check("metal"), Ok(()));
-    assert_eq!(layout.check("cuda").unwrap_err().field, "backend");
     let source = serve::source_of(&program).unwrap().unwrap();
     assert_eq!(
         source,
         checkpoint::layout::Source {
-            entry: "tiny_lm".to_string(),
+            arch: "tiny_lm.poem".to_string(),
+            args: args(),
             digest: "d1".to_string(),
         }
-    );
-
-    // A file of the older stamp alone is imported again.
-    let older = fixture.dir.join("older.zt");
-    restate(&fixture.path, &older, |attributes| {
-        strip(attributes, checkpoint::layout::LAYOUT);
-    });
-    let why = serve::layout_of(&older).unwrap_err().to_string();
-    assert!(
-        why.contains("pie.serving/1") && why.contains("import it again"),
-        "{why}"
     );
 }
 
@@ -212,7 +192,6 @@ fn a_chunked_mount_is_verified_across_its_seams() {
     let artifact = Artifact::open(fake).unwrap();
     assert!(artifact.source().store(ztensor::StoreId(0)).is_memory());
     assert_eq!(artifact.mapped_len(), bytes.len() as u64);
-    assert_eq!(artifact.stamp(), &stamp());
     assert_eq!(&*artifact.object_bytes("embed").unwrap(), fixture.embed);
     assert_eq!(
         &*artifact.object_bytes("layer.0.norm").unwrap(),
@@ -222,8 +201,7 @@ fn a_chunked_mount_is_verified_across_its_seams() {
     assert!(err.contains("two chunks"), "{err}");
     assert!(artifact.plane("embed").is_err());
     artifact.verify_all().unwrap();
-    assert_eq!(serve::stamp_of(fake).unwrap(), Some(stamp()));
-    assert_eq!(serve::read_head(fake).unwrap().0, stamp());
+    serve::read_head(fake).unwrap();
     assert_eq!(
         checkpoint::file::zt::artifact_identity(fake).unwrap(),
         checkpoint::file::zt::artifact_identity(&fixture.path).unwrap()
@@ -253,15 +231,13 @@ fn a_mounted_artifact_is_served_and_verified_out_of_memory() {
     let artifact = Artifact::open(fake).unwrap();
     assert!(artifact.source().store(ztensor::StoreId(0)).is_memory());
     assert_eq!(artifact.mapped_len(), bytes.len() as u64);
-    assert_eq!(artifact.stamp(), &stamp());
     assert_eq!(artifact.plane("embed").unwrap(), fixture.embed);
     assert_eq!(
         artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
         fixture.scales,
     );
     artifact.verify_all().unwrap();
-    assert_eq!(serve::stamp_of(fake).unwrap(), Some(stamp()));
-    assert_eq!(serve::read_head(fake).unwrap().0, stamp());
+    serve::read_head(fake).unwrap();
     assert_eq!(
         checkpoint::file::zt::artifact_identity(fake).unwrap(),
         checkpoint::file::zt::artifact_identity(&fixture.path).unwrap()
@@ -309,7 +285,7 @@ fn every_plane_reads_back_as_the_bytes_that_were_written() {
     let spans = artifact.spans();
     assert_eq!(spans.len(), 4, "four weights, one of which has two planes");
     assert_eq!(artifact.alignment(), emit::SERVING_ALIGN);
-    assert!(serving::tiling_fault(&spans, artifact.alignment()).is_none());
+    assert!(serve::tiling_fault(&spans, artifact.alignment()).is_none());
     assert!(spans[0].offset > 0 && spans[0].end() > spans[0].offset);
     artifact.verify_all().unwrap();
 }
@@ -326,74 +302,11 @@ fn a_tied_plane_is_one_span_under_two_names() {
     artifact.verify(&["embed", "head"]).unwrap();
 }
 
-fn the_stamp_comes_back_whole_and_a_mismatch_names_the_field() {
-    let fixture = Fixture::write("stamp", 4096);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-    assert_eq!(artifact.stamp(), &stamp());
-    artifact.check(&stamp()).unwrap();
-
-    let wants = |mutate: fn(&mut Stamp)| {
-        let mut deployment = stamp();
-        mutate(&mut deployment);
-        artifact.check(&deployment).unwrap_err()
-    };
-    for (field, mismatch) in [
-        (Field::Backend, wants(|it| it.backend = "metal".to_string())),
-        (
-            Field::Deployment,
-            wants(|it| it.deployment = "qwen_3-bf16".to_string()),
-        ),
-        (Field::LayoutRevision, wants(|it| it.layout_revision = 2)),
-    ] {
-        assert_eq!(mismatch.field, field);
-        let sentence = mismatch.refuse(&fixture.path.to_string_lossy());
-        assert!(sentence.contains(field.key()), "{sentence}");
-        assert!(sentence.contains(&mismatch.artifact), "{sentence}");
-        assert!(sentence.contains(&mismatch.deployment), "{sentence}");
-        assert!(sentence.contains("nothing here deletes it"), "{sentence}");
-        assert!(sentence.contains("ztensor import --force"), "{sentence}");
-    }
-    assert!(fixture.path.exists(), "a refusal deleted the artifact");
-}
-
-fn a_profile_version_this_build_does_not_implement_is_not_a_broken_file() {
-    let fixture = Fixture::write("version", 4096);
-    let future = fixture.dir.join("future.zt");
-    restate(&fixture.path, &future, |attributes| {
-        rename(attributes, PROFILE, "pie.serving/2");
-    });
-    let why = Artifact::open(&future).unwrap_err();
-    assert!(matches!(why, Error::Unsupported(_)), "{why}");
-    assert!(format!("{why}").contains("re-import"), "{why}");
-    assert!(format!("{why}").contains("pie.serving/2"), "{why}");
-    let why = format!("{why}");
-    assert!(why.contains("nothing here deletes it"), "{why}");
-    assert!(
-        why.contains(&format!(
-            "ztensor import --force {}",
-            future.to_string_lossy()
-        )),
-        "{why}",
-    );
-    assert!(future.exists(), "a refusal deleted the artifact");
-
-    let plain = fixture.dir.join("plain.zt");
-    strip_every_serving_key(&fixture.path, &plain);
-    let why = Artifact::open(&plain).unwrap_err();
-    assert!(matches!(why, Error::Checkpoint(_)), "{why}");
-    assert!(format!("{why}").contains("ordinary checkpoint"), "{why}");
-    assert!(
-        format!("{why}").contains("nothing here deletes it"),
-        "{why}"
-    );
-}
-
 fn an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot() {
     let fixture = Fixture::write("split", 4096);
     flip(&fixture.path, "layer.0.norm", 3);
 
     let artifact = Artifact::open(&fixture.path).expect("a rotted file still opens");
-    assert_eq!(artifact.stamp(), &stamp());
     assert_eq!(artifact.sequence().len(), 4);
     assert_eq!(artifact.alignment(), 4096);
 
@@ -496,105 +409,10 @@ fn a_file_written_at_one_alignment_verifies_under_another() {
 
 fn the_header_door_and_the_mapping_door_say_the_same_thing() {
     let fixture = Fixture::write("doors", 4096);
-    let (stated, manifest) = serve::read_head(&fixture.path).unwrap();
+    let manifest = serve::read_head(&fixture.path).unwrap();
     let artifact = Artifact::open(&fixture.path).unwrap();
-    assert_eq!(&stated, artifact.stamp());
-    assert_eq!(serving::sequence(&manifest), artifact.sequence());
-}
-
-fn a_deployment_built_the_same_way_accepts_the_artifact() {
-    let mine = Stamp::of("cuda", "qwen_3");
-    let deployment = Stamp::of("cuda", "qwen_3");
-    mine.check(&deployment)
-        .expect("a deployment built from the same facts accepts it");
-}
-
-fn an_artifact_for_another_shell_is_refused_naming_the_field() {
-    let artifact = Stamp::of("cuda", "qwen_3");
-    let deployment = Stamp::of("metal", "qwen_3");
-    let why = artifact
-        .check(&deployment)
-        .expect_err("a cuda artifact is not servable on metal");
-    assert_eq!(why.field, serving::Field::Backend);
-    let said = why.refuse("/srv/pie/q3.zt");
-    for wanted in ["backend", "\"cuda\"", "\"metal\"", "ztensor import --force"] {
-        assert!(
-            said.contains(wanted),
-            "the refusal does not say {wanted:?}: {said}"
-        );
-    }
-    // Parallelism suffixes (`-tpN`, `-ppN`, `-epN`) are decoupled from the
-    // canonical serving `.zt` stamp so local TP/PP/EP slices read directly
-    // from the single artifact with zero extra disk bytes (Rev 7 §2.3).
-    let sharded = Stamp::of("cuda", "qwen_3-tp2");
-    assert!(artifact.check(&sharded).is_ok());
-    let pp_sharded = Stamp::of("cuda", "qwen_3-pp2-tp2");
-    assert!(artifact.check(&pp_sharded).is_ok());
-    // The kv a config caches at names the deployment and no plane.
-    let bf16 = Stamp::of("cuda", "qwen_3-bf16-kv-bf16-tp2");
-    assert!(
-        bf16.check(&Stamp::of("cuda", "qwen_3-bf16-kv-e4m3-tp2"))
-            .is_ok()
-    );
-    assert_eq!(
-        bf16.check(&Stamp::of("cuda", "qwen_3-u4g64-kv-bf16-tp2"))
-            .unwrap_err()
-            .field,
-        serving::Field::Deployment,
-    );
-}
-
-fn a_tp1_artifact_stripped_of_its_serving_key_is_an_ordinary_checkpoint() {
-    let fixture = Fixture::write("strip", 4096);
-    let before = ztensor::read::manifest_of(&fixture.path).unwrap().unwrap();
-    assert!(
-        !serving_keys(before.attributes.as_ref().unwrap()).is_empty(),
-        "the fixture had nothing to strip",
-    );
-    let stripped = fixture.dir.join("stripped.zt");
-    strip_every_serving_key(&fixture.path, &stripped);
-
-    let source = ztensor::Source::open(&stripped).unwrap();
-    let after = source.provenance().as_root().unwrap().clone();
-    assert_eq!(
-        after.objects.keys().collect::<Vec<_>>(),
-        before.objects.keys().collect::<Vec<_>>(),
-    );
-    for (name, object) in &after.objects {
-        let was = &before.objects[name];
-        assert_eq!(object.shape, was.shape, "{name}'s shape moved");
-        assert_eq!(object.term, was.term, "{name}'s type moved");
-        assert_eq!(object.layout, was.layout, "{name}'s layout moved");
-        assert_eq!(object.blob, was.blob, "{name} moved");
-    }
-    let servable = Artifact::open(&fixture.path).unwrap();
-    for name in after.objects.keys() {
-        let tensor = source.tensor(name).unwrap();
-        assert_eq!(
-            tensor.map().unwrap(),
-            servable.object(name).unwrap(),
-            "{name}'s bytes changed",
-        );
-        tensor.verify().unwrap();
-    }
-    drop(servable);
-    assert!(
-        after.attributes.is_none() || serving_keys(after.attributes.as_ref().unwrap()).is_empty(),
-    );
-    let attributes = after.attributes.as_ref().unwrap();
-    assert!(attributes.get(checkpoint::file::meta::SOURCE_KEY).is_some());
-    assert_eq!(
-        after.objects["layer.0.expert_down_bank"]
-            .term
-            .as_ref()
-            .map(ToString::to_string)
-            .as_deref(),
-        Some("g32_e2m1_e8m0_n"),
-    );
-
-    let why = Artifact::open(&stripped).unwrap_err();
-    assert!(format!("{why}").contains(PROFILE), "{why}");
-    assert!(format!("{why}").contains("ordinary checkpoint"), "{why}");
+    assert_eq!(&manifest, artifact.manifest());
+    assert_eq!(serve::sequence(&manifest), artifact.sequence());
 }
 
 fn every_weight_carries_a_layout_ztensor_itself_defines() {
@@ -613,92 +431,4 @@ fn every_weight_carries_a_layout_ztensor_itself_defines() {
             "{name} carries the unregistered layout {layout:?}",
         );
     }
-}
-
-fn strip_every_serving_key(from: &Path, to: &Path) {
-    restate(from, to, |attributes| {
-        for key in [
-            PROFILE,
-            checkpoint::layout::LAYOUT,
-            checkpoint::layout::SOURCE,
-        ] {
-            strip(attributes, key);
-        }
-    });
-}
-
-fn restate(from: &Path, to: &Path, edit: impl FnOnce(&mut Value)) {
-    const FOOTER: usize = 40;
-    let raw = std::fs::read(from).unwrap();
-    let footer = &raw[raw.len() - FOOTER..];
-    let at = u64::from_le_bytes(footer[0..8].try_into().unwrap()) as usize;
-    let len = u64::from_le_bytes(footer[8..16].try_into().unwrap()) as usize;
-
-    let mut manifest = cbor::decode(&raw[at..at + len]).unwrap();
-    let Value::Map(entries) = &mut manifest else {
-        panic!("a manifest that is not a map");
-    };
-    let mut edit = Some(edit);
-    for (key, value) in entries.iter_mut() {
-        if matches!(key, Value::Text(key) if key == "attributes")
-            && let Some(edit) = edit.take()
-        {
-            edit(value);
-        }
-    }
-
-    let encoded = cbor::encode(&manifest).unwrap();
-    let mut out = raw[..at].to_vec();
-    out.extend_from_slice(&encoded);
-    let digest = xxhash_rust::xxh3::xxh3_64(&encoded);
-    let mut footer = [0u8; FOOTER];
-    footer[0..8].copy_from_slice(&(at as u64).to_le_bytes());
-    footer[8..16].copy_from_slice(&(encoded.len() as u64).to_le_bytes());
-    footer[16..24].copy_from_slice(&digest.to_le_bytes());
-    footer[24..28].copy_from_slice(&3u32.to_le_bytes());
-    footer[32..40].copy_from_slice(&[0x89, b'Z', b'T', b'2', 0x0d, 0x0a, 0x1a, 0x0a]);
-    out.extend_from_slice(&footer);
-    std::fs::write(to, out).unwrap();
-}
-
-fn serving_keys(attributes: &Value) -> Vec<String> {
-    let Value::Map(entries) = attributes else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|(key, _)| match key {
-            Value::Text(key) if key.starts_with("pie.serving/") => Some(key.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn strip(attributes: &mut Value, key: &str) {
-    if let Value::Map(entries) = attributes {
-        entries.retain(|(spelled, _)| !matches!(spelled, Value::Text(it) if it == key));
-    }
-}
-
-fn rename(attributes: &mut Value, from: &str, to: &str) {
-    if let Value::Map(entries) = attributes {
-        for (key, _) in entries.iter_mut() {
-            if matches!(key, Value::Text(it) if it == from) {
-                *key = Value::Text(to.to_string());
-            }
-        }
-    }
-}
-
-#[test]
-fn a_stamp_naming_a_programs_entry_alone_states_no_deployment_to_differ_by() {
-    let wanted = Stamp::of("cuda", "tiny_lm");
-    let entry = Stamp::of("cuda", "").with_package("tiny_lm.poem", "");
-    assert_eq!(entry.check(&wanted), Ok(()));
-    // What it does state is still checked.
-    let elsewhere = entry.check(&Stamp::of("metal", "tiny_lm")).unwrap_err();
-    assert_eq!(elsewhere.field, Field::Backend);
-    // A stamp naming neither is no program's.
-    let unnamed = Stamp::of("cuda", "").check(&wanted).unwrap_err();
-    assert_eq!(unnamed.field, Field::Deployment);
 }

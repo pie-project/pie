@@ -1,15 +1,14 @@
-pub mod chat;
+pub mod blob;
 pub mod forward;
 pub mod frames;
 pub mod grammar;
 pub mod media;
 pub mod model;
 pub mod pipeline;
-pub mod reasoning;
+pub mod serve;
 pub mod session;
 pub mod system;
 pub mod tokenizer;
-pub mod tools;
 pub mod types;
 pub mod working_set;
 
@@ -52,20 +51,19 @@ wasmtime::component::bindgen!({
         "wasi:clocks": wasmtime_wasi::p3::bindings::clocks,
         "wasi:filesystem": wasmtime_wasi::p3::bindings::filesystem,
         "pie:inferlet/working-set.working-set": working_set::WorkingSet,
-        "pie:inferlet/tokenizer.handle": crate::model::tokenizers::Handle,
+        "pie:inferlet/tokenizer.handle": tokenizer::Handle,
         "pie:inferlet/grammar.grammar": grammar::Grammar,
         "pie:inferlet/grammar.matcher": grammar::Matcher,
         "pie:inferlet/channel.channel": forward::Channel,
         "pie:inferlet/forward.forward-pass": forward::ForwardPass,
         "pie:inferlet/pipeline.pipeline": pipeline::Pipeline,
         "pie:inferlet/media.image": media::Image,
-        "pie:inferlet/media.video": media::Video,
         "pie:inferlet/media.audio": media::Audio,
         "pie:inferlet/frames.frames": frames::Frames,
         "pie:inferlet/frames.pcm": frames::Pcm,
-        "pie:inferlet/chat.decoder": chat::Decoder,
-        "pie:inferlet/tools.decoder": tools::Decoder,
-        "pie:inferlet/reasoning.decoder": reasoning::Decoder,
+        "pie:inferlet/blob.blob": blob::Blob,
+        "pie:inferlet/serve.response": serve::Response,
+        "pie:inferlet/serve.body-stream": serve::BodyStream,
     },
     imports: { default: async | trappable },
     exports: { default: async },
@@ -87,9 +85,8 @@ pub fn add_to_linker(
     pie::inferlet::media::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::frames::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::system::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
-    pie::inferlet::chat::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
-    pie::inferlet::tools::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
-    pie::inferlet::reasoning::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
+    pie::inferlet::blob::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
+    pie::inferlet::serve::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
 
     Ok(())
 }

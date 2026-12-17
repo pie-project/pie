@@ -36,7 +36,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;
@@ -198,7 +198,6 @@ fn a_part_named_apart_from_its_field_is_cut_by_its_field() {
 #[test]
 fn a_part_s_media_goes_where_the_part_is_cut() {
     let image = "media.image(patch = 16, block = 2, mrope = True, \
-                 resize = resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216), \
                  mean = [0.5, 0.5, 0.5], std = [0.5, 0.5, 0.5])";
     let with_media = ENTRY.replace(
         "    parts = {\"vision\": \"vision\"},\n",
@@ -210,7 +209,11 @@ fn a_part_s_media_goes_where_the_part_is_cut() {
         panic!("{served:?}");
     };
     assert_eq!((i.patch, i.block, i.mrope), (16, 2, true));
-    assert_eq!(i.resize.frame(500, 333).unwrap(), (512, 320));
+    assert_eq!(i.blocks(512, 320).unwrap(), (16, 10));
+    assert!(
+        i.blocks(500, 333).is_err(),
+        "a still is cut as it arrives, never sized"
+    );
     assert!(p.media(&serving(&[])).is_empty());
     assert_eq!(p.media(&Knobs::default()).len(), 1);
 
@@ -219,34 +222,13 @@ fn a_part_s_media_goes_where_the_part_is_cut() {
     let why = format!("{:#}", program(&stray).unwrap_err());
     assert!(why.contains("\"audio\" is no part `parts` names"), "{why}");
 
-    // A still stretched to one fixed frame, whatever its size.
-    let fixed = with_media.replace(
-        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
-        "resize.fixed(height = 1024, width = 1024)",
-    );
-    let p = program(&fixed).unwrap_or_else(|e| panic!("{e:#}"));
-    let served = p.media(&serving(&["vision"]));
-    let Some(poem::star::Media::Image(i)) = served.get("vision") else {
-        panic!("{served:?}");
-    };
-    assert_eq!(i.resize.frame(500, 333).unwrap(), (1024, 1024));
-    assert!(i.resize.frame(0, 333).is_err());
-    let empty = with_media.replace(
-        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
-        "resize.fixed(height = 0, width = 1024)",
-    );
-    let why = format!("{:#}", program(&empty).unwrap_err());
-    assert!(why.contains("`resize.fixed`"), "{why}");
-
-    // A still fit within its longest side, each side a multiple of a step.
-    let fit = with_media.replace(
-        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
-        "resize.fit(longest = 1024, step = 16)",
-    );
-    let p = program(&fit).unwrap_or_else(|e| panic!("{e:#}"));
-    let served = p.media(&serving(&["vision"]));
-    let Some(poem::star::Media::Image(i)) = served.get("vision") else {
-        panic!("{served:?}");
-    };
-    assert_eq!(i.resize.frame(300, 2000).unwrap(), (160, 1024));
+    // What size a still is read at is its driver's, and the tokens it is
+    // spelled with: a media states neither.
+    for stated in [
+        "resize = resize.fixed(height = 1024, width = 1024), ",
+        "markers = [\"<a>\", \"<b>\", \"<c>\"], ",
+    ] {
+        let sized = with_media.replace("mrope = True, ", &format!("mrope = True, {stated}"));
+        assert!(program(&sized).is_err(), "{stated}");
+    }
 }

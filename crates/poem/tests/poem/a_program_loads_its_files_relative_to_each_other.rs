@@ -1,9 +1,9 @@
 //! A program's entry and what it loads, by paths relative to each file, from
 //! a directory or an in-memory map; each file evaluated once, a cycle refused
-//! with its chain, no path out of the root; and the older packages, their
-//! `//lib/` and `//pie/` loads, still read as they were.
+//! with its chain, no path out of the root; the shared helpers under `lib/`
+//! load each other as `//lib/…`.
 
-use poem::star::{Package, Program, Source, is_entry};
+use poem::star::{Program, Source, is_entry};
 
 const FORWARD: &str = "def forward(s, inputs):\n    pass\n";
 
@@ -120,7 +120,7 @@ fn no_load_leaves_the_root() {
 
 #[test]
 fn a_program_file_loads_only_by_a_relative_path() {
-    for id in ["//lib/x.poem", "//pie/codec.poem", "lib/x.poem"] {
+    for id in ["//lib/x.poem", "lib/x.poem"] {
         let source = files(&[
             (
                 "m.poem",
@@ -134,7 +134,7 @@ fn a_program_file_loads_only_by_a_relative_path() {
 }
 
 #[test]
-fn a_shared_helper_under_lib_loads_the_others_as_the_older_packages_do() {
+fn a_shared_helper_under_lib_loads_the_others_by_the_library_prefix() {
     // The models' own helpers: `nn.poem` loads `//lib/attn.poem` and more.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let dir = tempfile::tempdir().unwrap();
@@ -225,60 +225,40 @@ fn a_micro_model_declares_its_weights_at_its_top() {
 }
 
 #[test]
-fn an_entry_binds_a_model_and_no_specs() {
+fn an_entry_binds_a_model() {
     let source = files(&[
         ("none.poem", "X = 1\n"),
-        ("specs.poem", "MODEL = 1\nSPECS = []\n"),
         ("wrong.poem", "MODEL = struct()\n"),
         ("fwd.poem", "MODEL = model(struct(), 3)\n"),
     ]);
     assert!(refused(&source, "none.poem").contains("binds no `MODEL`"));
-    assert!(refused(&source, "specs.poem").contains("binds `SPECS`"));
     assert!(refused(&source, "wrong.poem").contains("not `model(state, forward, ...)`"));
     assert!(refused(&source, "fwd.poem").contains("`forward` is a function"));
 
     assert!(is_entry(&entry("", "struct()")));
-    assert!(!is_entry("MODEL = 1\nSPECS = []\n"));
     assert!(!is_entry("def model(c, deploy):\n    pass\n"));
 }
 
 #[test]
-fn an_older_package_loads_as_it_did_and_refuses_an_entry() {
-    // `//lib/`, `//pie/codec.poem` and a bare name still resolve in a package.
-    let package = Package::new(
-        "old",
-        &[
-            ("old.poem", "load(\"//lib/x.poem\", \"X\")\nload(\"//pie/codec.poem\", \"mapped\")\nload(\"helper.poem\", \"H\")\nY = X + H\n"),
-            ("helper.poem", "H = 1\n"),
-            ("//lib/x.poem", "X = 1\n"),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    // The files keep the names they were given; the codec is not one of them.
-    let mut names: Vec<&str> = package.files().map(|(f, _)| f).collect();
-    names.sort_unstable();
-    assert_eq!(names, ["//lib/x.poem", "helper.poem", "old.poem"]);
-
-    // The codec read from `models/lib/` is the one embedded, and moves no digest.
-    let codec = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../models/lib/codec.poem"
-    ))
-    .unwrap();
-    let with_codec = Package::new(
-        "old",
-        &[
-            ("old.poem", "load(\"//lib/x.poem\", \"X\")\nload(\"//pie/codec.poem\", \"mapped\")\nload(\"helper.poem\", \"H\")\nY = X + H\n"),
-            ("helper.poem", "H = 1\n"),
-            ("//lib/x.poem", "X = 1\n"),
-            ("//lib/codec.poem", &codec),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(with_codec.digest(), package.digest());
-
-    let why = Package::new("new", &[("m.poem", &entry("", "struct()"))])
-        .err()
-        .expect("an entry is no package file");
-    assert!(format!("{why:#}").contains("binds `MODEL`"), "{why:#}");
+fn an_entry_a_library_loads_is_opened_and_the_library_after_it() {
+    // `b.poem` is a family's file and an entry: `c.poem` loads it through
+    // `a.poem`, which the shelf holds once `d.poem` has loaded it.
+    let source = files(&[
+        ("b.poem", &entry("B = 2", "struct(b = B)")),
+        ("a.poem", "load(\"./b.poem\", \"B\")\nA = B + 1\n"),
+        (
+            "c.poem",
+            &entry("load(\"./a.poem\", \"A\")", "struct(a = A)"),
+        ),
+        (
+            "d.poem",
+            &entry("load(\"./a.poem\", \"A\")", "struct(d = A)"),
+        ),
+    ]);
+    let mut shelf = poem::star::Shelf::over(source);
+    for entry in ["d.poem", "b.poem", "c.poem"] {
+        shelf
+            .open(entry)
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    }
 }

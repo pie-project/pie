@@ -1,5 +1,5 @@
-//! What ERNIE 5.5 reads that the older package dropped, run on the host
-//! from `models/lib/ernie5.poem` and set against its reference's formula
+//! What ERNIE 5.5 reads, run on the host
+//! from `models/ernie5.poem` and set against its reference's formula
 //! (baidu/vLLM-ERNIE, `models/ernie5_5/nvidia`), computed here in the
 //! reference's order. Where a piece reads a layer's weights, the same check
 //! runs over the release's own (ignored in the suite; each tensor of one
@@ -18,19 +18,12 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Platform, Request};
 
 /// What a program of `entry` (its forward reading `x`, `width` wide) beside
-/// every file of `models/lib` writes over the rows of `x`, its weights
-/// `planes` by name.
+/// every file of `models/` an entry may load writes over the rows of `x`,
+/// its weights `planes` by name.
 fn run(entry: &str, width: usize, x: &[f32], planes: &BTreeMap<&str, Vec<f32>>) -> Vec<Output> {
-    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib");
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let mut files = vec![("t.poem".to_string(), entry.to_string())];
-    for file in std::fs::read_dir(&lib).expect("models/lib is read") {
-        let path = file.expect("a lib file").path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        files.push((
-            format!("lib/{name}"),
-            std::fs::read_to_string(&path).unwrap(),
-        ));
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let program =
         Program::open(&Source::files(files).unwrap(), "t.poem").unwrap_or_else(|e| panic!("{e:#}"));
     let trace = program
@@ -115,7 +108,7 @@ fn multimax(x: f32, r: [f32; 4], t: [f32; 4]) -> f32 {
 fn the_multimax_over_the_logits_is_the_reference_s() {
     const WIDTH: usize = 96;
     let entry = r#"
-load("./lib/ernie5.poem", "multimax")
+load("./ernie5.poem", "multimax")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.f32, "row", 96)
@@ -169,7 +162,7 @@ fn routes_as_the_reference(hidden: usize, top_k: usize, planes: &BTreeMap<&str, 
     let experts = planes["bias"].len();
     let entry = format!(
         r#"
-load("./lib/ernie5.poem", "split_route")
+load("./ernie5.poem", "split_route")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.bf16, "row", {hidden})
@@ -263,7 +256,7 @@ fn mixes_heads_as_the_reference(heads: usize, dim: usize, planes: &BTreeMap<&str
     let width = heads * dim;
     let entry = format!(
         r#"
-load("./lib/ernie5.poem", "vha_mix")
+load("./ernie5.poem", "vha_mix")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.bf16, "row", {width})

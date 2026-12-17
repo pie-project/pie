@@ -1,0 +1,24 @@
+[package]
+name = "compat"
+version = "0.1.0"
+edition = "2024"
+description = "What every driver shares: the HTTP API codecs (requests read, replies and streams written), the chat formats each family's releases write their prompts by, and the leaf helpers a driver's turn is made of (generation loop, answer readers, tool-call readers, multipart bodies). A library: no driver of its own."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "compat"
+path = "src/lib.rs"
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+grammar = { path = "../../crates/grammar" }
+tokenizer = { path = "../../crates/tokenizer" }
+
+[features]
+# The answer readers' test vocabularies, for a driver's own tests.
+testing = []

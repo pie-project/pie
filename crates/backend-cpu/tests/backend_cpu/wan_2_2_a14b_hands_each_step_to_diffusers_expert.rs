@@ -6,7 +6,7 @@
 
 use crate::schedule::{Schedule, stated};
 
-const ENTRY: &str = "wan22_t2v_a14b.poem";
+const ENTRY: &str = "wan2(size=t2v_a14b)";
 
 /// The steps the high-noise expert fires at a step count: counted from
 /// `UniPCMultistepScheduler`, the scheduler the release names, on its own

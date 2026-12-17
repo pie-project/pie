@@ -2050,7 +2050,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = trace("flux2-mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let l = lower(&t, &o, &[]).unwrap_or_else(|e| panic!("{e}"));
         let gemms = l
             .ops
@@ -2110,7 +2110,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = trace("flux2-mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let at = |c: u32| candidates(&t, &o, &[], Some((c, 128, 32)), (762, 1172), 4);
         let (wide, _) = at(32).unwrap_or_else(|e| panic!("{e}"));
         let p = &wide.first().expect("32 x 128 places").1;

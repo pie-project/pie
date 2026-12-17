@@ -133,7 +133,7 @@ pub enum CommTransportKind {
 /// Collective / P2P link topology for a logical communicator channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommTopology {
-    /// Legacy single-hub [`HostCoordinator`] star relay (default for backwards compat).
+    /// Single-hub [`HostCoordinator`] star relay (the default).
     #[default]
     Star,
     /// Direct 1-hop peer-to-peer mesh where every rank connects to every other rank
@@ -245,8 +245,8 @@ pub struct CommChannelConfig {
     pub peers: Vec<PeerEndpoint>,
     #[serde(default)]
     pub auth: CommAuth,
-    /// Link topology (`Star` default for backwards compatibility; `FullMesh`,
-    /// `Ring`, or `BridgeBroadcast` for direct peer-to-peer / multi-trunk fabrics).
+    /// Link topology (`Star` by default; `FullMesh`, `Ring`, or
+    /// `BridgeBroadcast` for direct peer-to-peer / multi-trunk fabrics).
     #[serde(default)]
     pub topology: CommTopology,
     /// Local bind address (`ip:port`, e.g. `0.0.0.0:19100`) for accepting

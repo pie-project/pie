@@ -102,7 +102,9 @@ impl Run<'_> {
             }
             // No Metal kernel runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
-            Attn::RelPos { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Attn::RelPos { .. } | Attn::Channel { .. } => {
+                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            }
             Attn::Voxel {
                 q,
                 k,

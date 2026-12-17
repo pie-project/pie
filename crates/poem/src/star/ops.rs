@@ -727,6 +727,24 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
+        name: "channel",
+        params: &["q", "k", "v", "grid", "head_dim"],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let k: Value = a.next()?;
+            let v: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let head_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("attn.channel", || {
+                    ops::attn::channel(&q, &k, &v, &grid, head_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
         name: "rel_pos",
         params: &[
             "q",

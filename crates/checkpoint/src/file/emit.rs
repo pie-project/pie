@@ -6,7 +6,7 @@ use ztensor::Term;
 use ztensor::format::cbor::Value;
 
 use crate::error::Error;
-use crate::serving::{self, Stamp};
+use crate::layout::Records;
 use crate::term::blob_planes;
 
 pub const SERVING_ALIGN: u64 = 2 << 20;
@@ -59,11 +59,24 @@ impl<'a> Object<'a> {
             planes: vec![Payload::Whole(bytes)],
         }
     }
+
+    /// The object `name` of `bytes`, which `profile` names
+    /// (`ztensor::vocab::TOKENIZER`, `CONFIG`): no tensor of the model's.
+    #[must_use]
+    pub fn profiled(profile: &str, name: &'a str, bytes: &'a [u8]) -> Object<'a> {
+        Object {
+            attributes: Some(Value::Map(vec![(
+                Value::Text(ztensor::vocab::PROFILE.to_string()),
+                Value::Text(profile.to_string()),
+            )])),
+            ..Object::leaf(name, vec![bytes.len() as u64], ztensor::Leaf::U8, bytes)
+        }
+    }
 }
 
 pub fn write(
     path: &Path,
-    stamp: &Stamp,
+    records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -76,7 +89,7 @@ pub fn write(
     refuse_for_space(directory, path, objects)?;
 
     let temp = partial_path(path);
-    if let Err(why) = emit(&temp, stamp, provenance, align, objects, fill) {
+    if let Err(why) = emit(&temp, records, provenance, align, objects, fill) {
         let _ = std::fs::remove_file(&temp);
         return Err(why);
     }
@@ -93,7 +106,7 @@ pub fn write(
 
 fn emit(
     target: &Path,
-    stamp: &Stamp,
+    records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -102,20 +115,21 @@ fn emit(
     let mut writer = ztensor::Writer::options()
         .canonical(false)
         .align(align)
-        .blocks(serving::BLOCK_BYTES)
-        .vocabulary(&serving::vocabulary())
+        .blocks(crate::stream::BLOCK_BYTES)
+        .vocabulary(&ztensor::Vocabulary::standard())
         .create(target)
         .map_err(Error::from)?;
 
-    let metadata = objects.iter().filter(|it| !serving::is_serving(it.name));
-    let served = objects.iter().filter(|it| serving::is_serving(it.name));
+    let profiled = |it: &&Object<'_>| ztensor::vocab::profile_in(it.attributes.as_ref()).is_some();
+    let metadata = objects.iter().filter(profiled);
+    let served = objects.iter().filter(|it| !profiled(it));
     for object in metadata.chain(served) {
         if let Err(why) = add(&mut writer, object, &mut fill) {
             writer.abandon();
             return Err(why);
         }
     }
-    let attributes = match super::write::serving_attributes(stamp, provenance) {
+    let attributes = match super::write::serving_attributes(records, provenance) {
         Ok(attributes) => attributes,
         Err(why) => {
             writer.abandon();
@@ -378,8 +392,8 @@ fn check_tiling(temp: &Path, path: &Path) -> Result<(), Error> {
         .ok_or_else(|| {
             Error::Internal(format!("{} was written without a manifest", path.display()))
         })?;
-    let spans = serving::spans(&manifest);
-    if let Some(fault) = serving::tiling_fault(&spans, serving::alignment(&spans)) {
+    let spans = super::serve::spans(&manifest);
+    if let Some(fault) = super::serve::tiling_fault(&spans, super::serve::alignment(&spans)) {
         return Err(Error::Checkpoint(format!(
             "the serving artifact {} {fault}",
             path.display(),

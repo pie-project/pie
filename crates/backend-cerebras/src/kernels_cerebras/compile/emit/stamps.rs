@@ -178,7 +178,10 @@ mod tests {
     /// the loop's root and unit 0's weight and CY PEs, each at its source's `tdbg` length.
     #[test]
     fn a_stamping_build_probes_every_unit_and_its_phases() {
-        for file in ["llama31-8b-bf16-kv-bf16", "gpt_oss_20b-bf16-mxfp4-kv-bf16"] {
+        for file in [
+            "llama3(size=8b)-bf16-kv-bf16",
+            "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        ] {
             let prog =
                 Program::of(crate::kernels_cerebras::compile::target::searched(file).plan).unwrap();
             let plain = kernels(&prog, &Levers::of(&prog.plan.levers, "").unwrap()).unwrap();

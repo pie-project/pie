@@ -36,7 +36,7 @@ impl<'v> StarlarkValue<'v> for DtypeValue {
             .is_some_and(|other| other.0 == self.0))
     }
 
-    /// Hashed, so a dict may key on dtypes (`state(by_kv = ...)`).
+    /// Hashed, so a dict may key on dtypes.
     fn write_hash(
         &self,
         hasher: &mut starlark::collections::StarlarkHasher,

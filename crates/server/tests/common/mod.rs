@@ -92,6 +92,7 @@ pub fn gpu_load_req(
         ordinal: 0,
         frames_in_flight,
         steps: engine::StepRules::default(),
+        contract: None,
     }
 }
 

@@ -3,7 +3,7 @@
 //! Phase K0b Gate B End-to-End Parity Test on L40S GPU:
 //! Verifies `--no-kernels` Reference Floor (`Knobs::no_kernels = true`, 0
 //! `Binding::Pack` covers) against the single ground-truth `backend-cpu` oracle
-//! across prefill + decode steps on `qwen3-micro-text` and `qwen4-micro`,
+//! across prefill + decode steps on `qwen35(size=micro)` and `qwen38_flash_next(size=micro)`,
 //! asserting Gate B `min_row_cos >= 0.9995` (bf16).
 
 use std::collections::HashMap;
@@ -271,6 +271,6 @@ fn a_no_kernels_floor_matches_cpu_oracle_gate_b() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
-    verify_model_gate_b("qwen3-micro-text", &[7, 13, 19, 29], 41, 0.9999);
-    verify_model_gate_b("qwen38-flash-next-micro", &[5, 11, 17, 23], 37, 0.999);
+    verify_model_gate_b("qwen35(size=micro)", &[7, 13, 19, 29], 41, 0.9999);
+    verify_model_gate_b("qwen38_flash_next(size=micro)", &[5, 11, 17, 23], 37, 0.999);
 }

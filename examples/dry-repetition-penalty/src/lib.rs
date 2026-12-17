@@ -76,7 +76,7 @@
 //! tokenizer-dependent), and `max_ngram` caps the match length, so the penalty
 //! saturates at `multiplier · base^(max_ngram − allowed_length)`.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

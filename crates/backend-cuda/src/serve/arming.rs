@@ -425,15 +425,13 @@ impl Shell {
     /// lattice fired once, size-only (`crate::sizing`), in arming's order.
     /// Nothing launches, copies or commits; the slabs are laid at what the
     /// walk asked before any fire runs, and none is allocated later.
-    /// `preseats`: the load seats its weights before it arms
-    /// ([`Shell::preseats`]); where it does not, its fires read the experts
-    /// streamed until the runtime holds them, and each composition is
-    /// walked both ways.
-    pub(super) fn size_arming(
-        &mut self,
-        preseats: bool,
-    ) -> Result<Option<crate::sizing::Footprint>> {
-        let both = !preseats && self.pools.walk_finds_held();
+    /// Where the routed experts' tables could be located, each composition
+    /// is walked both ways: the pool is fitted after the walk, and a fit
+    /// that does not hold the weights whole leaves its fires reading them
+    /// streamed, as is a load's that seats none before it arms until the
+    /// runtime holds them.
+    pub(super) fn size_arming(&mut self) -> Result<Option<crate::sizing::Footprint>> {
+        let both = self.pools.walk_finds_held();
         // The walk names the dynamic entries arming will ask for, compiled
         // after it one module a source (`LoadedPacks::flush_deferred`); an
         // entry the compiler declines there (a ROCm scratch spill) leaves

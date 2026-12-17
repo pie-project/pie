@@ -6,7 +6,7 @@ use poem_ir::{Def, Dtype, Linear, Operation, Platform};
 
 #[test]
 fn a_u4_trunk_projection_decodes_on_the_tiled_arm() {
-    let deployment = poem_compiler::catalog::deployment("gemma4-31b-u4g64-kv-bf16")
+    let deployment = poem_compiler::catalog::deployment("gemma4(size=31b)-u4g64-kv-bf16")
         .expect("the 31b u4 row ships");
     let trace = deployment.trace(Platform::Cuda);
     let mut row_major = Vec::new();

@@ -1,5 +1,5 @@
 // The corner checks against a native `pie serve`, over its websocket, from node (scripts/ci/lavapipe.sh runs them):
-//   node tests/browser/tools/native.mjs [ws://127.0.0.1:28417/v1/ws]
+//   node tests/browser/tools/native.mjs [ws://127.0.0.1:28417/_pie/ws]
 import { createRequire } from "node:module";
 import { PieClient } from "../../../packages/javascript/client/src/index.js";
 import { runCorners } from "../corners.mjs";
@@ -12,7 +12,7 @@ globalThis.WebSocket = class extends WsWebSocket {
   }
 };
 
-const uri = process.argv[2] ?? "ws://127.0.0.1:28417/v1/ws";
+const uri = process.argv[2] ?? "ws://127.0.0.1:28417/_pie/ws";
 const root = new URL("../../..", import.meta.url).pathname;
 
 const client = new PieClient(uri);

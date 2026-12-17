@@ -33,7 +33,7 @@
 //!
 //! It prints one `golden <model> <step> <hash> <argmax>` line a step and one
 //! `golden <model> all <hash>` line a model. `PIE_GOLDEN_MODELS` (a comma
-//! list) picks and orders the models; `PIE_GOLDEN_OUT` writes the lines to a
+//! list, [`spelled_list`]) picks and orders the models; `PIE_GOLDEN_OUT` writes the lines to a
 //! file; `PIE_GOLDEN_CHECK` compares them with such a file and fails on the
 //! first model whose hash moved, unless `PIE_GOLDEN_AGAINST` names the
 //! earlier run's `PIE_GOLDEN_LOGITS` rows and each of this run's lies within
@@ -67,22 +67,75 @@ const CONTEXT: u32 = 1024;
 const MODELS: &[&str] = &[
     // Dense full attention (Llama 3.3's miniature keeps the whole's width,
     // some 10 GB of planes: too heavy for a probe run on a shared device).
-    "qwen3-micro-text",
+    "qwen35(size=micro)",
     // Sliding windows beside global layers, a shared kv tail.
-    "gemma4-e4b-mini-l6",
+    "gemma4(layers=6,size=e4b,vision=false)",
     // Gated delta net state beside full attention.
-    "qwen35_tiny",
+    "qwen35(size=tiny)",
     // Mamba state beside attention, routed experts.
-    "nemotron_h_nano_mini",
+    "nemotron_h(experts=16,layers=6,size=nano)",
     // Compressed pools and hash-routed layers.
-    "deepseek_v4_flash_mini",
+    "deepseek4(size=v4_flash_mini)",
     // Dots3's normed k.
-    "dots3_note_prev_mini",
+    "dots3_note(experts=16,layers=6)",
     // Lightning attention beside full, routed experts.
-    "minimax_m3_mini",
+    "minimax_m3(experts=8,layers=6,size=m3)",
     // Windowed and full GQA, routed experts.
-    "mimo26-flash-mini",
+    "mimo2(size=flash_mini)",
 ];
+
+/// The deployments a comma list spells. A comma inside a family's
+/// arguments (`gemma4(layers=6,size=e4b)`) is the spelling's own, as is one
+/// between the `key=dtype` options after its `@`.
+fn spelled_list(list: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (at, c) in list.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                pieces.push(&list[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&list[start..]);
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
+        // A deployment's name holds `=` only inside parentheses: a bare
+        // `key=dtype` continues the options of the one before it.
+        let bare_option = piece
+            .split('(')
+            .next()
+            .is_some_and(|head| head.contains('='));
+        match out.last_mut() {
+            Some(last) if bare_option && last.contains('@') => {
+                last.push(',');
+                last.push_str(piece);
+            }
+            _ => out.push(piece.to_string()),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_spelled_list_keeps_each_spelling_whole() {
+    assert_eq!(
+        spelled_list(
+            "gemma4(layers=6,size=e4b,vision=false), qwen35(size=tiny),\
+             deepseek4(size=v4_flash_mini)-u4g64-kv-bf16@proj=u4g64,experts=u2g64,mimo2(size=flash_mini)"
+        ),
+        [
+            "gemma4(layers=6,size=e4b,vision=false)",
+            "qwen35(size=tiny)",
+            "deepseek4(size=v4_flash_mini)-u4g64-kv-bf16@proj=u4g64,experts=u2g64",
+            "mimo2(size=flash_mini)",
+        ]
+    );
+}
 
 /// One step of the script: a prefill of so many rows, or a greedy decode.
 #[derive(Clone, Copy)]
@@ -284,7 +337,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 /// The same planes as a serving artifact: the file a deployed model loads
 /// from, whose planes lie in it as the trace reads them.
-fn write_serving(path: &Path, trace: &Trace, model: &str) {
+fn write_serving(path: &Path, trace: &Trace, _model: &str) {
     use checkpoint::file::emit::{self, Object};
     let planes = seeded_planes(trace);
     let objects: Vec<Object<'_>> = planes
@@ -293,7 +346,7 @@ fn write_serving(path: &Path, trace: &Trace, model: &str) {
         .collect();
     emit::write(
         path,
-        &checkpoint::serving::Stamp::of("cuda", model),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         4096,
         &objects,
@@ -520,17 +573,10 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
             let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
                 .expect("the seeded floats are read by the plan's own names");
             drop(source);
-            let tiled: Vec<&str> = trace
-                .params
-                .iter()
-                .filter(|param| param.dtype == Dtype::U4g64tiled)
-                .map(|param| param.name.as_str())
-                .collect();
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::serving::Stamp::of("cuda", model),
-                &tiled,
+                &checkpoint::layout::Records::canonical(),
                 &partial,
             )
             .unwrap_or_else(|why| panic!("{model} imports: {why}"));
@@ -1220,13 +1266,7 @@ fn served_by_refs(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
 fn models() -> Vec<String> {
     std::env::var("PIE_GOLDEN_MODELS").map_or_else(
         |_| MODELS.iter().map(|m| (*m).to_string()).collect(),
-        |list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string)
-                .collect()
-        },
+        |list| spelled_list(&list),
     )
 }
 
@@ -1823,7 +1863,10 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     let cache = cache_dir();
     let mut roles = std::collections::BTreeSet::new();
     let mut unaligned = false;
-    for model in ["qwen35_tiny", "gemma4-e4b-mini-l6"] {
+    for model in [
+        "qwen35(size=tiny)",
+        "gemma4(layers=6,size=e4b,vision=false)",
+    ] {
         for (held, bytes) in tier_round_trip(model, &cache) {
             roles.insert(held);
             unaligned |= bytes % 4096 != 0;
@@ -2060,9 +2103,9 @@ fn rs_page(shell: &mut Shell) -> u32 {
 
 /// The model the buffered probes serve: a chunked recurrence whose rows a
 /// lane may buffer unfolded, gated delta net state by default, another
-/// (`nemotron_h_nano_mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
+/// (`nemotron_h(experts=16,layers=6,size=nano)`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
 fn buffered_model() -> String {
-    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35_tiny".to_string())
+    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35(size=tiny)".to_string())
 }
 
 /// A prefill folded as it lands, then decodes that buffer their rows past
@@ -2876,6 +2919,7 @@ fn submitted_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .unwrap_or_else(|why| panic!("{} loads: {why}", fixture.model));
     let facts = loaded.caps.chunks.clone();
@@ -3205,8 +3249,10 @@ fn golden_rows() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["deepseek_v4_flash_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["deepseek4(size=v4_flash_mini)".to_string()],
+        |_| models(),
+    );
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -3421,8 +3467,10 @@ fn golden_held_small() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3469,8 +3517,10 @@ fn golden_held_small_against_cached() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3549,8 +3599,10 @@ fn golden_experts() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -3869,7 +3921,7 @@ fn golden_eager_resume() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["qwen35_tiny".to_string()], |_| models());
+        .map_or_else(|_| vec!["qwen35(size=tiny)".to_string()], |_| models());
     let tops = |steps: &[(u64, u32)]| steps.iter().map(|step| step.1).collect::<Vec<u32>>();
     for model in models {
         let fixture = fixture(&model, &cache);
@@ -3995,7 +4047,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38-flash-next-micro` by default; `qwen35_tiny` for GDN alone).
+/// (`qwen38_flash_next(size=micro)` by default; `qwen35(size=tiny)` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {
@@ -4005,7 +4057,7 @@ fn golden_partial_fold_keeps_its_rows() {
     }
     let cache = cache_dir();
     let model = std::env::var("PIE_GOLDEN_PARTIAL")
-        .unwrap_or_else(|_| "qwen38-flash-next-micro".to_string());
+        .unwrap_or_else(|_| "qwen38_flash_next(size=micro)".to_string());
     let fixture = fixture(&model, &cache);
     let tokens: Vec<u32> = (0..6).map(|t| (t * 7 + 11) % 1000).collect();
     let next: Vec<u32> = (6..9).map(|t| (t * 7 + 11) % 1000).collect();
@@ -4132,7 +4184,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16".to_string()],
+        |_| vec!["deepseek4(size=v4_flash_mini)-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
         |_| models(),
     );
     for model in models {
@@ -4302,8 +4354,8 @@ fn golden_windowed_arms() {
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
         |_| {
             vec![
-                "gemma4-e4b-mini-l6".to_string(),
-                "mimo26-flash-mini".to_string(),
+                "gemma4(layers=6,size=e4b,vision=false)".to_string(),
+                "mimo2(size=flash_mini)".to_string(),
             ]
         },
         |_| models(),
@@ -4338,7 +4390,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     assert_eq!(dir, tmp.join("fixtures-poem"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Create two older fixtures for other models and one stale key for `qwen3-micro-text`.
+    // Create two older fixtures for other models and one stale key for `qwen35(size=micro)`.
     let old_other = dir.join("llama-0000000000000001.zt");
     let newer_other = dir.join("gemma-0000000000000002.zt");
     let stale_qwen = dir.join("qwen3-micro-text-00000000000000aa.zt");
@@ -4353,7 +4405,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     // so `fresh_qwen` + `newer_other` fit within 8192 bytes.
     prune_fixtures_dir(
         &dir,
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         "qwen3-micro-text-00000000000000bb.zt",
         0,
         8192,
@@ -4374,7 +4426,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     std::fs::write(&serving_qwen, vec![5u8; 4096]).unwrap();
     prune_fixtures_dir(
         &dir,
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         "qwen3-micro-text-00000000000000cc.serving.zt",
         0,
         16384,

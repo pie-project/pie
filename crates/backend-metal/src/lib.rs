@@ -101,12 +101,12 @@ mod tests {
     /// A part and each kind of drafter, each on a small program that has it. No
     /// split: this backend has one device, and refuses the collectives one names.
     const ROWS: &[&str] = &[
-        "qwen35_d9b-vision-u4g64-kv-bf16",
-        "qwen35_d9b-mtp-u4g64-kv-bf16",
-        "qwen35_d9b-dflash-u4g64-kv-bf16",
-        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
-        "qwen38_27b-dspark-u4g64-kv-bf16",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
     ];
 
     /// Every cover symbol this backend's catalog forms on a catalog deployment is
@@ -115,9 +115,8 @@ mod tests {
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
-        for row in poem_compiler::catalog::deployments()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS))
+        for row in
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
         {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
@@ -141,9 +140,9 @@ mod tests {
     }
 
     /// Regression checks for the Metal regressions:
-    /// 1. `deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16` must compile cleanly without
+    /// 1. `deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16` must compile cleanly without
     ///    `HeterogeneousCover` across multi-output covers.
-    /// 2. `qwen3-0.6b-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
+    /// 2. `qwen3(size=0p6b)-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
     ///    must alias `y_out` in-place onto `y` (0 copies per layer).
     #[test]
     fn metal_mxfp4_compiles_and_qwen3_residual_stream_is_in_place() {
@@ -155,8 +154,9 @@ mod tests {
             ..poem_compiler::Budget::default()
         };
         let profile = poem_compiler::DeviceProfile::default();
-        let dsv41 =
-            poem_compiler::testing::deployment("deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16");
+        let dsv41 = poem_compiler::testing::deployment(
+            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        );
         let trace = dsv41.trace(poem_ir::Platform::Metal);
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,
@@ -164,7 +164,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile).expect(
-            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
+            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
         );
         // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
         // (including dead outputs like `x = v212` or `post`/`comb`) must receive
@@ -182,7 +182,7 @@ mod tests {
             .collect();
         assert!(
             !hc_gates_covers.is_empty(),
-            "expected fused.hc_gates covers on deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16"
+            "expected fused.hc_gates covers on deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16"
         );
         for cover in &hc_gates_covers {
             for cand in &cover.candidates {
@@ -200,10 +200,8 @@ mod tests {
             }
         }
 
-        let qwen = poem_compiler::catalog::deployments()
-            .into_iter()
-            .find(|r| r.name == "qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b-bf16-kv-bf16 in catalog");
+        let qwen = poem_compiler::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b)-bf16-kv-bf16 is a target");
         let qtrace = qwen.trace(poem_ir::Platform::Metal);
         let qcovered = poem_compiler::fuse::select::annotate_specs(
             qtrace,
@@ -211,7 +209,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         let qcompiled = poem_compiler::compile(&qcovered, &budget, &profile)
-            .expect("qwen3-0.6b-bf16-kv-bf16 compiles on Metal");
+            .expect("qwen3(size=0p6b)-bf16-kv-bf16 compiles on Metal");
         let aliases = poem_ir::cover::effective_aliases(&qcovered, &qcompiled.classes);
         let res_covers: Vec<_> = qcovered
             .covers
@@ -226,7 +224,7 @@ mod tests {
             .collect();
         assert!(
             !res_covers.is_empty(),
-            "expected fused.residual_add_rmsnorm covers on qwen3-0.6b"
+            "expected fused.residual_add_rmsnorm covers on qwen3(size=0p6b)"
         );
         let aliased_res = res_covers
             .iter()
@@ -250,7 +248,7 @@ mod tests {
     #[test]
     fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("qwen35_d0p8b-u4g64-kv-bf16")
+        let row = poem_compiler::catalog::deployment("qwen35(size=d0p8b)-u4g64-kv-bf16")
             .expect("the 0.8B at u4g64");
         let covered = poem_compiler::fuse::select::annotate_specs(
             row.trace(poem_ir::Platform::Metal),
@@ -296,11 +294,11 @@ mod tests {
     #[test]
     fn gemma4_e2b_metal_readout_tail_compiles_with_unsplit_readout_plans() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
-            .expect("gemma4-e2b-bf16-kv-bf16 in catalog");
+        let row = poem_compiler::catalog::deployment("gemma4(size=e2b)-bf16-kv-bf16")
+            .expect("gemma4(size=e2b)-bf16-kv-bf16 in catalog");
         let mut trace = row.trace(poem_ir::Platform::Metal);
         poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
-            .expect("gemma4-e2b regime desugar");
+            .expect("gemma4(size=e2b) regime desugar");
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,
             &catalog,
@@ -313,7 +311,7 @@ mod tests {
         };
         let profile = poem_compiler::DeviceProfile::default();
         let compiled = poem_compiler::compile(&covered, &budget, &profile)
-            .expect("gemma4-e2b-bf16-kv-bf16 compiles on Metal");
+            .expect("gemma4(size=e2b)-bf16-kv-bf16 compiles on Metal");
         assert!(compiled.arena.bytes > 0);
         // Every readout-tail `fused.rmsnorm` / `fused.softcap` / `fused.residual_add*`
         // cover has a leading `Dim::Readouts` output whose tensor row count is
@@ -333,7 +331,7 @@ mod tests {
             .count();
         assert!(
             readout_covers > 100,
-            "expected >100 readout-row covers on gemma4-e2b Metal trace, got {readout_covers}"
+            "expected >100 readout-row covers on gemma4(size=e2b) Metal trace, got {readout_covers}"
         );
     }
 }

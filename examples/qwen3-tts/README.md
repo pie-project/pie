@@ -13,13 +13,25 @@ Import the checkpoint with its speech tokenizer beside it
 then build the guest and run it:
 
 ```bash
-pie model import <checkpoint> --deployment qwen3-tts-0.6b-u8g64-u4g64-kv-bf16
+ztensor import <checkpoint> --arch qwen3_tts.poem -a size=0p6b -o qwen3-tts-0p6b.zt
 cargo build -p qwen3-tts --release   # from examples
 pie run qwen3-tts -o ./out -- --text "Hello there." --speaker ryan --stream
 ```
 
-The deployment `u8g64-u4g64` keeps the talker at 8 bits and the predictor,
-which runs fifteen times a frame, at 4.
+## Serve it
+
+The `tts` driver answers OpenAI's `/v1/audio/speech` over the same model,
+as a WAV or raw PCM streamed as it decodes:
+
+```toml
+[model]
+arch = "qwen3_tts.poem"
+args = { size = "0p6b" }
+weights = "./qwen3-tts-0p6b.zt"
+
+[routes]
+"/v1/audio/speech" = { driver = "tts.wasm" }
+```
 
 ## Inputs
 

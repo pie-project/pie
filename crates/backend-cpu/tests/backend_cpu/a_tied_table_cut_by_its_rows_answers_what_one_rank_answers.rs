@@ -6,21 +6,36 @@
 //! rank's logits are the ones one rank answers, at 2, 4 and 8 ranks, through
 //! a prefill and the decode after it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
-use poem::star::{Deploy, Package};
+use poem::star::{Deploy, Knobs, Program, Source};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MODEL: &str = "qwen3-0.6b";
+const MODEL: &str = "qwen3(size=0p6b)";
+const ENTRY: &str = "qwen3.poem";
 
-/// Qwen3's package at a micro's widths: the 0.6B's tied table and forward,
-/// its layers, heads and vocabulary made small. Only the 0.6B's own `spec(`
-/// is rewritten, so the package's other specs keep their widths.
-fn micro() -> Package {
-    let package = poem_compiler::catalog::package_of(MODEL).expect("the catalog holds Qwen3");
-    let small = [
+/// Qwen3's program at a micro's widths: the 0.6B's tied table and forward,
+/// its layers, heads and vocabulary made small. Only the 0.6B's own size is
+/// rewritten, so the family's other sizes keep their widths.
+fn micro() -> Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let entry = std::fs::read_to_string(models.join(ENTRY)).expect("the family's file is read");
+    let start = entry
+        .find("\"0p6b\": struct(")
+        .expect("the family states the 0.6B");
+    let end = start
+        + entry[start..]
+            .find('\n')
+            .expect("the 0.6B's size ends its line");
+    let mut size = entry[start..end].to_string();
+    assert!(
+        size.contains("tied = True,"),
+        "the 0.6B reads its head tied"
+    );
+    for (from, to) in [
         ("layers = 28,", "layers = 2,"),
         ("vocab = 151936,", "vocab = 512,"),
         ("hidden = 1024,", "hidden = 256,"),
@@ -28,39 +43,18 @@ fn micro() -> Package {
         ("kv_heads = 8,", "kv_heads = 2,"),
         ("head_dim = 128,", "head_dim = 32,"),
         ("inter = 3072,", "inter = 64,"),
-    ];
-    let mut found = false;
-    let files: Vec<(String, String)> = package
-        .files()
-        .map(|(file, source)| {
-            let mut source = source.to_string();
-            let head = format!("\"{MODEL}\",");
-            if let Some(start) = source.find(&head) {
-                found = true;
-                let end = start
-                    + source[start..]
-                        .find("schema = [")
-                        .expect("the spec states its schemas");
-                let mut spec = source[start..end].to_string();
-                assert!(
-                    spec.contains("tied = True,"),
-                    "the 0.6B reads its head tied"
-                );
-                for (from, to) in small {
-                    assert!(spec.contains(from), "the 0.6B's spec states `{from}`");
-                    spec = spec.replace(from, to);
-                }
-                source.replace_range(start..end, &spec);
-            }
-            (file.to_string(), source)
-        })
-        .collect();
-    assert!(found, "a package file states the {MODEL} spec");
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(f, s)| (f.as_str(), s.as_str()))
-        .collect();
-    Package::new(package.name(), &files).unwrap_or_else(|why| panic!("{why:#}"))
+    ] {
+        assert!(size.contains(from), "the 0.6B's size states `{from}`");
+        size = size.replace(from, to);
+    }
+    let mut entry = entry;
+    entry.replace_range(start..end, &size);
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.retain(|(name, _)| name != ENTRY);
+    files.push((ENTRY.to_string(), entry));
+    let source = Source::files(files).expect("the files are held");
+    let args = poem::Args::parse(["size=0p6b"]).expect("the size parses");
+    Program::open_with_args(&source, ENTRY, &args).unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 fn deploy(tp: u32) -> Deploy {
@@ -71,10 +65,14 @@ fn deploy(tp: u32) -> Deploy {
 }
 
 /// The trace each of `tp` ranks runs, every activation held f32.
-fn lowered(package: &Package, tp: u32) -> Trace {
+fn lowered(program: &Program, tp: u32) -> Trace {
     let deploy = deploy(tp);
-    let trace = package
-        .trace(MODEL, &deploy, MODEL, Platform::Cuda)
+    let knobs = Knobs {
+        weights: Some(Dtype::Bf16),
+        ..Knobs::default()
+    };
+    let trace = program
+        .trace(MODEL, Platform::Cuda, &knobs)
         .unwrap_or_else(|why| panic!("the micro traces: {why:#}"));
     let mut trace = poem_compiler::catalog::lowered(trace, &deploy)
         .unwrap_or_else(|why| panic!("the micro splits {tp} ways: {why}"));

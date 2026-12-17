@@ -888,9 +888,8 @@ fn arrival_prompt_tokens(props: &Props) -> Option<u32> {
     if let Some(ids) = client::props::prompt_tokens(props) {
         return u32::try_from(ids.len()).ok();
     }
-    [client::props::RAW_PROMPT, client::props::PROMPT]
-        .iter()
-        .find_map(|name| props.get(*name).and_then(|v| v.as_str()))
+    (props.get(client::props::PROMPT))
+        .and_then(|v| v.as_str())
         .map(|text| (text.len() as f64 * client::props::TOKENS_PER_BYTE).ceil() as u32)
 }
 #[cfg(test)]
@@ -997,16 +996,14 @@ mod tests {
         })
     }
 
-    fn component(name: &str) -> &'static [u8] {
-        builtins::policy(name)
-            .unwrap_or_else(|| panic!("no built-in policy {name}"))
-            .component
+    fn component(name: &str) -> Vec<u8> {
+        ::policy::testing::component(name)
     }
 
     /// A port whose rounds a test runs itself, `test-watch` loaded.
     fn port(cache: Cache) -> Port {
         let host = manual();
-        host.load("test-watch", component("test-watch")).unwrap();
+        host.load("test-watch", &component("test-watch")).unwrap();
         let mut port = Port {
             host,
             cache,
@@ -1035,7 +1032,7 @@ mod tests {
             deadline_ms: 60 * 60 * 1000,
             ..Config::default()
         });
-        host.load("priority", component("priority")).unwrap();
+        host.load("priority", &component("priority")).unwrap();
         let (events, rx) = channel();
         let port = std::thread::spawn(move || run(host, ("priority".into(), Vec::new()), rx));
         for (id, key) in [(0x7a1e, 5), (0x7a1f, 6)] {
@@ -1390,8 +1387,9 @@ mod tests {
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
         use ::policy::tables::COLUMNS;
         let mut loaded = Vec::new();
-        for builtin in builtins::policies() {
-            match manual().load(builtin.name, builtin.component) {
+        for name in ::policy::testing::names() {
+            let component = ::policy::testing::component(&name);
+            match manual().load(&name, &component) {
                 Ok(imports) => {
                     let writes: Vec<_> = imports
                         .iter()
@@ -1400,15 +1398,15 @@ mod tests {
                     assert!(
                         writes.iter().all(|i| SUPPORTED.contains(&i.as_str())),
                         "{}: {writes:?}",
-                        builtin.name
+                        name
                     );
-                    loaded.push(builtin.name);
+                    loaded.push(name.clone());
                 }
                 Err(why) => {
                     assert!(
                         why.contains("which this host cannot enact"),
                         "{}: {why}",
-                        builtin.name
+                        name
                     );
                     let mut columns = COLUMNS.map(String::from).to_vec();
                     columns.retain(|c| !SUPPORTED.contains(&c.as_str()));
@@ -1418,24 +1416,24 @@ mod tests {
                         ..Config::default()
                     });
                     cluster
-                        .load(builtin.name, builtin.component)
-                        .unwrap_or_else(|why| panic!("{}: {why}", builtin.name));
+                        .load(&name, &component)
+                        .unwrap_or_else(|why| panic!("{}: {why}", name));
                 }
             }
         }
         for worker in ["default", "noop"] {
             assert!(
-                loaded.contains(&worker),
+                loaded.iter().any(|n| n == worker),
                 "{worker} is a worker's: {loaded:?}"
             );
         }
-        assert!(!loaded.contains(&"default-cluster"), "{loaded:?}");
+        assert!(!loaded.iter().any(|n| n == "default-cluster"), "{loaded:?}");
     }
 
     #[test]
     fn a_trap_discards_the_call_and_the_program_runs_again() {
         let host = manual();
-        host.load("test-trap", component("test-trap")).unwrap();
+        host.load("test-trap", &component("test-trap")).unwrap();
         for calls in 1..=2 {
             host.run(true);
             let stats = host.stats();
@@ -1448,7 +1446,7 @@ mod tests {
     #[test]
     fn an_overrun_is_cut_off_at_the_deadline() {
         let host = manual();
-        host.load("test-spin", component("test-spin")).unwrap();
+        host.load("test-spin", &component("test-spin")).unwrap();
         let deadline = Duration::from_millis(Config::default().deadline_ms);
         for calls in 1..=2 {
             let started = std::time::Instant::now();

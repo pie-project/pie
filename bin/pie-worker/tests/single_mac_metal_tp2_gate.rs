@@ -155,13 +155,13 @@ fn serve_cmd(zt: &Path, home: &Path, controller: SocketAddr) -> Command {
     cmd.args([
         "-c",
         &cfg_path.display().to_string(),
-        &zt.display().to_string(),
         "--engine",
         "metal",
         "--no-measure",
         "--controller",
         &controller.to_string(),
     ]);
+    cmd.args(common::served_by(&zt));
     cmd
 }
 

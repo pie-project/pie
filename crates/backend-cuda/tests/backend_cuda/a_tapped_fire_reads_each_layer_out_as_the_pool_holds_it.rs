@@ -74,7 +74,7 @@ fn a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "qwen3-a3b-micro",
+        "qwen35(size=a3b_micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

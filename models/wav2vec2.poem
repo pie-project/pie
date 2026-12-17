@@ -1,136 +1,21 @@
-# Wav2Vec2 & WavLM (`facebook/wav2vec2-base-960h`,
-# `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`): 7-layer strided
-# Conv1d raw-waveform feature extractor (group-norm on layer 0 or per-layer
-# LayerNorm) + feature projection + 16-group k=128 weight-normed convolutional
-# positional embedding + bidirectional post-LN / pre-LN Transformer encoder
-# (with T5-style relative bucket bias for WavLM) + optional CTC head.
+# Wav2Vec2 and WavLM (`facebook/wav2vec2-base-960h`,
+# `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`) as one family:
+# `def model(size, ...)` is the program its arguments name
+# (`-a size=wavlm_large`), `wav2vec2(c)` the model of dimensions `c`, read
+# onto by `importers/wav2vec2.star`. A strided Conv1d
+# raw-waveform feature extractor (a GroupNorm on its first layer, or a
+# LayerNorm on each), a feature projection, a grouped convolutional position
+# embedding, a bidirectional post-LN or (`c.stable_ln`) pre-LN Transformer
+# encoder (WavLM's with a T5-style relative bucket bias, `c.rel_buckets`),
+# and, where `c.has_ctc_head`, a CTC head. Two readings: `audio.conv` over a
+# clip's samples and `encode`.
+#
+# The encoder's projections are the group `proj`; the feature projection and
+# the CTC head `dense`, which an import to a quantized target keeps at the
+# compute dtype.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
-
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
-
-SPECS = [
-    spec(
-        "wav2vec2-base-960h",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "wav2vec2",
-        layers = 12,
-        vocab = 32,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 768,
-        heads = 12,
-        head_dim = 64,
-        ffn = 3072,
-        conv_dims = [512, 512, 512, 512, 512, 512, 512],
-        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
-        conv_strides = [5, 2, 2, 2, 2, 2, 2],
-        conv_bias = False,
-        feat_norm = "group",
-        conv_pos_kernel = 128,
-        conv_pos_groups = 16,
-        stable_ln = False,
-        rel_buckets = 0,
-        max_rel_dist = 0.0,
-        max_rel_pos = 0,
-        has_ctc_head = True,
-        eps = 1e-5,
-    ),
-    spec(
-        "wav2vec2-large-xlsr-53",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "wav2vec2",
-        layers = 24,
-        vocab = 32,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 1024,
-        heads = 16,
-        head_dim = 64,
-        ffn = 4096,
-        conv_dims = [512, 512, 512, 512, 512, 512, 512],
-        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
-        conv_strides = [5, 2, 2, 2, 2, 2, 2],
-        conv_bias = True,
-        feat_norm = "layer",
-        conv_pos_kernel = 128,
-        conv_pos_groups = 16,
-        stable_ln = True,
-        rel_buckets = 0,
-        max_rel_dist = 0.0,
-        max_rel_pos = 0,
-        has_ctc_head = False,
-        eps = 1e-5,
-    ),
-    spec(
-        "wavlm-large",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "wav2vec2",
-        layers = 24,
-        vocab = 32,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 1024,
-        heads = 16,
-        head_dim = 64,
-        ffn = 4096,
-        conv_dims = [512, 512, 512, 512, 512, 512, 512],
-        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
-        conv_strides = [5, 2, 2, 2, 2, 2, 2],
-        conv_bias = False,
-        feat_norm = "layer",
-        conv_pos_kernel = 128,
-        conv_pos_groups = 16,
-        stable_ln = True,
-        rel_buckets = 320,
-        max_rel_dist = 800.0,
-        max_rel_pos = 1500,
-        has_ctc_head = False,
-        eps = 1e-5,
-    ),
-    spec(
-        "wav2vec2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "wav2vec2",
-        layers = 2,
-        vocab = 32,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        ffn = 512,
-        conv_dims = [64, 64, 64],
-        conv_kernels = [10, 3, 2],
-        conv_strides = [5, 2, 2],
-        conv_bias = False,
-        feat_norm = "group",
-        conv_pos_kernel = 16,
-        conv_pos_groups = 4,
-        stable_ln = False,
-        rel_buckets = 0,
-        max_rel_dist = 0.0,
-        max_rel_pos = 0,
-        has_ctc_head = True,
-        eps = 1e-5,
-    ),
-]
-
-# Submodules: 7-layer raw-audio Conv1d feature extractor + feature projection +
-# grouped convolutional positional embedding (Voxel), and bidirectional post-LN
-# or pre-LN Transformer encoder with optional relative bucket bias & CTC head
-# (Token).
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "conv3d", "layernorm")
 
 def grouped_pos_conv(dim, groups, kernel):
     g_ch = dim // groups
@@ -138,7 +23,7 @@ def grouped_pos_conv(dim, groups, kernel):
     pad_b = kernel - 1 - pad_f
     shape_c = conv([kernel, 1, 1], [1, 1, 1], [pad_f, 0, 0], pad_back = [pad_b, 0, 0])
     s = struct(
-        convs = [conv3d(g_ch, g_ch, kernel, dtype.bf16, bias = dtype.f32) for _ in range(groups)],
+        convs = [conv3d(g_ch, g_ch, kernel, bias = dtype.f32) for _ in range(groups)],
     )
 
     def forward(s, x, grid):
@@ -160,9 +45,9 @@ def feature_frontend(c):
     in_ch = 1
     bias_dt = dtype.f32 if c.conv_bias else False
     for i, (out_ch, k) in enumerate(zip(c.conv_dims, c.conv_kernels)):
-        convs.append(conv3d(in_ch, out_ch, k, dtype.bf16, bias = bias_dt))
+        convs.append(conv3d(in_ch, out_ch, k, bias = bias_dt))
         if c.feat_norm == "layer":
-            lns.append(layernorm(out_ch, dtype.bf16, eps = c.eps))
+            lns.append(layernorm(out_ch, eps = c.eps))
         elif i == 0:
             gn0_w = weight([out_ch], dtype.f32)
             gn0_b = weight([out_ch], dtype.f32)
@@ -173,8 +58,8 @@ def feature_frontend(c):
         lns = lns,
         gn0_w = gn0_w,
         gn0_b = gn0_b,
-        feat_norm = layernorm(c.conv_dims[-1], dtype.bf16, eps = c.eps),
-        feat_proj = linear(c.conv_dims[-1], c.hidden, dtype.bf16, bias = True),
+        feat_norm = layernorm(c.conv_dims[-1], eps = c.eps),
+        feat_proj = linear(c.conv_dims[-1], c.hidden, bias = True, group = "dense"),
         pos_conv = grouped_pos_conv(c.hidden, c.conv_pos_groups, c.conv_pos_kernel),
     )
 
@@ -195,19 +80,19 @@ def feature_frontend(c):
 
     return module(s, forward)
 
-def encoder_layer(c, dt):
+def encoder_layer(c):
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
-        q = linear(dim, dim, dt, bias = True),
-        k = linear(dim, dim, dt, bias = True),
-        v = linear(dim, dim, dt, bias = True),
-        out = linear(dim, dim, dt, bias = True),
-        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
-        fc1 = linear(dim, c.ffn, dt, bias = True),
-        fc2 = linear(c.ffn, dim, dt, bias = True),
+        ln1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        ln2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
+        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
     )
 
     def forward(s, y, g, rel_table):
@@ -242,12 +127,12 @@ def encoder_layer(c, dt):
 
     return module(s, forward)
 
-def speech_encoder(c, dt):
+def speech_encoder(c):
     s = struct(
-        enc_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        rel_bias = weight([c.rel_buckets, c.heads], dtype.bf16) if c.rel_buckets > 0 else None,
-        layers = [encoder_layer(c, dt) for _ in range(c.layers)],
-        ctc_head = linear(c.hidden, c.vocab, dtype.bf16, bias = True) if c.has_ctc_head else None,
+        enc_norm = layernorm(c.hidden, eps = c.eps),
+        rel_bias = weight([c.rel_buckets, c.heads]) if c.rel_buckets > 0 else None,
+        layers = [encoder_layer(c) for _ in range(c.layers)],
+        ctc_head = linear(c.hidden, c.vocab, bias = True, group = "dense") if c.has_ctc_head else None,
     )
 
     def forward(s, arm):
@@ -272,13 +157,12 @@ def speech_encoder(c, dt):
 
     return module(s, forward)
 
-# Root model: Wav2Vec2 / WavLM.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def wav2vec2(c):
+    """The Wav2Vec2 / WavLM model of dimensions `c`. A CTC head's character
+    vocabulary (`vocab.json`) is no tokenizer kind a spec states yet."""
     s = struct(
         frontend = feature_frontend(c),
-        encoder = speech_encoder(c, dt),
+        encoder = speech_encoder(c),
     )
 
     def forward(s, inputs):
@@ -287,95 +171,112 @@ def model(c, deploy):
         s.frontend(reading("audio.conv"))
         s.encoder(reading("encode"))
 
-    return module(s, forward)
+    def precisions(target):
+        return {"dense": compute(target)}
 
-def checkpoints(m):
-    c = m.spec
+    return program(s, forward, precisions = precisions, dims = c)
 
-    def prefix():
-        if has("wav2vec2.feature_projection.projection.weight"):
-            return "wav2vec2."
-        if has("wavlm.feature_projection.projection.weight"):
-            return "wavlm."
-        return ""
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Wav2Vec2 base, fine-tuned on 960 h of LibriSpeech (`facebook/wav2vec2-base-960h`), its CTC head kept.
+    "base_960h": struct(
+        layers = 12,
+        vocab = 32,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        ffn = 3072,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = False,
+        feat_norm = "group",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = False,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = True,
+        eps = 1e-5,
+    ),
+    # Wav2Vec2 large XLSR-53 (`facebook/wav2vec2-large-xlsr-53`): pre-LN, no CTC head.
+    "large_xlsr_53": struct(
+        layers = 24,
+        vocab = 32,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        ffn = 4096,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = True,
+        feat_norm = "layer",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = True,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = False,
+        eps = 1e-5,
+    ),
+    # WavLM large (`microsoft/wavlm-large`): pre-LN, a relative bucket bias, no CTC head.
+    "wavlm_large": struct(
+        layers = 24,
+        vocab = 32,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        ffn = 4096,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = False,
+        feat_norm = "layer",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = True,
+        rel_buckets = 320,
+        max_rel_dist = 800.0,
+        max_rel_pos = 1500,
+        has_ctc_head = False,
+        eps = 1e-5,
+    ),
+    # A miniature: no release, three convolutions, two layers.
+    "mini": struct(
+        layers = 2,
+        vocab = 32,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        ffn = 512,
+        conv_dims = [64, 64, 64],
+        conv_kernels = [10, 3, 2],
+        conv_strides = [5, 2, 2],
+        conv_bias = False,
+        feat_norm = "group",
+        conv_pos_kernel = 16,
+        conv_pos_groups = 4,
+        stable_ln = False,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = True,
+        eps = 1e-5,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_conv(reads, cv, stem, biased):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        if biased:
-            reads.read(cv.bias, stem + ".bias")
-
-    def read(reads, m):
-        p = prefix()
-        fe = m.frontend
-        for i, cv in enumerate(fe.convs):
-            cp = "{}feature_extractor.conv_layers.{}.".format(p, i)
-            read_conv(reads, cv, cp + "conv", c.conv_bias)
-            if c.feat_norm == "layer":
-                read_ln(reads, fe.lns[i], cp + "layer_norm")
-            elif i == 0:
-                reads.read(fe.gn0_w, cp + "layer_norm.weight")
-                reads.read(fe.gn0_b, cp + "layer_norm.bias")
-
-        read_ln(reads, fe.feat_norm, p + "feature_projection.layer_norm")
-        read_b(reads, fe.feat_proj, p + "feature_projection.projection")
-
-        pos_stem = p + "encoder.pos_conv_embed.conv"
-        pos_w = (
-            pos_stem + ".weight"
-            if has(pos_stem + ".weight")
-            else (
-                pos_stem + ".weight_v"
-                if has(pos_stem + ".weight_v")
-                else pos_stem + ".parametrizations.weight.original1"
-            )
-        )
-        pos_b = pos_stem + ".bias"
-        g_ch = c.hidden // c.conv_pos_groups
-        for i, cv in enumerate(fe.pos_conv.convs):
-            reads.read_expr(cv.w, src(pos_w).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_w)))
-            reads.read_expr(cv.bias, src(pos_b).slice(0, i * g_ch, g_ch))
-
-        enc = m.encoder
-        read_ln(reads, enc.enc_norm, p + "encoder.layer_norm")
-        if enc.rel_bias != None:
-            reads.read(enc.rel_bias, p + "encoder.layers.0.attention.rel_attn_embed.weight")
-        for l, layer in enumerate(enc.layers):
-            lp = "{}encoder.layers.{}.".format(p, l)
-            read_ln(reads, layer.ln1, lp + "layer_norm")
-            read_b(reads, layer.q, lp + "attention.q_proj")
-            read_b(reads, layer.k, lp + "attention.k_proj")
-            read_b(reads, layer.v, lp + "attention.v_proj")
-            read_b(reads, layer.out, lp + "attention.out_proj")
-            read_ln(reads, layer.ln2, lp + "final_layer_norm")
-            read_b(reads, layer.fc1, lp + "feed_forward.intermediate_dense")
-            read_b(reads, layer.fc2, lp + "feed_forward.output_dense")
-        if enc.ctc_head != None:
-            read_b(reads, enc.ctc_head, "lm_head")
-
-    def recognizes(chk):
-        p = prefix()
-        has_core = has(p + "feature_projection.projection.weight") and has(p + "encoder.pos_conv_embed.conv.bias")
-        has_rel = has(p + "encoder.layers.0.attention.rel_attn_embed.weight")
-        return has_core and (has("lm_head.weight") == c.has_ctc_head) and (has_rel == (c.rel_buckets > 0))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = recognizes,
-            states = {
-                "hidden_size": c.hidden,
-                "num_hidden_layers": c.layers,
-                "num_attention_heads": c.heads,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "base_960h"):
+    """Wav2Vec2 or WavLM of the size `size` names (`SIZES`)."""
+    if size not in SIZES:
+        fail("Wav2Vec2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    return wav2vec2(c)

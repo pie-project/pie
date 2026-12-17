@@ -1,0 +1,211 @@
+# ModernBERT as a program: `def model(size, ...)` is the program its arguments
+# name (`-a size=modernbert_base`), `modernbert(c)` the model of dimensions
+# `c`. A pre-LayerNorm (bias-free) bidirectional encoder: global RoPE attention
+# every `c.global_every` layers, local sliding-window attention between, each
+# over its rows kept at the deployment's kv dtype; a packed GeGLU MLP; layer
+# 0's attention norm the embedding norm before it. It emits `"embeddings"`
+# (each lane's rows pooled as `c.pooling` states, then L2-normalized) and,
+# where the part `mlm` is served (its masked-LM head, `head`), the masked-token
+# `"logits"` at the rows read out.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection of the encoder; `table` the token table and
+# `head` the MLM head's dense, both at the compute dtype whatever an import's
+# target.
+
+load("./lib/attn.poem", "two_sided")
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/nn.poem", "layernorm")
+load("./lib/pool.poem", "pooled_embedding")
+
+# ModernBERT's byte-level BPE (OLMo's, NFC first): 50368 ids, its markers
+# where the release pins them.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 50368,
+    nfc = True,
+    specials = {
+        "<|padding|>": 1,
+        "<|endoftext|>": 50279,
+        "[UNK]": 50280,
+        "[CLS]": 50281,
+        "[SEP]": 50282,
+        "[PAD]": 50283,
+        "[MASK]": 50284,
+    },
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "[CLS]", "eos": "[SEP]"},
+)
+
+def modernbert_mlp(hidden, inter):
+    """ModernBERT GeGLU MLP (`Wi` projects to `[input | gate]`, exact GELU)."""
+    s = struct(
+        wi = linear(hidden, 2 * inter, group = "proj"),
+        wo = linear(inter, hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        inp, gate = ops.gather.split_cols(s.wi(x), inter)
+        gated = (ops.elemwise.gelu(inp, False).cast(dtype.f32) * gate.cast(dtype.f32)).cast(inp.dtype)
+        return s.wo(gated)
+
+    return module(s, forward)
+
+def modernbert_attention(c, is_global):
+    """Bidirectional packed-QKV self-attention with global or local sliding-window RoPE."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    theta = c.global_theta if is_global else c.local_theta
+    window, ahead = (None, None) if is_global else two_sided(c.local_window)
+    s = struct(
+        wqkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
+        wo = linear(c.hidden, c.hidden, group = "proj"),
+        kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
+    )
+
+    def forward(s, x, inputs, positions):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, window)
+        q, k, v = ops.gather.split_qkv(s.wqkv(x), c.hidden, c.hidden)
+        q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), window, hd, c.heads, sm_scale, causal = False, ahead = ahead)
+        return s.wo(a)
+
+    return module(s, forward)
+
+def encoder_layer(c, idx):
+    """Pre-LN ModernBERT block (layer 0 omits `attn_norm` because `emb_norm` precedes it)."""
+    is_global = (idx % c.global_every) == 0
+    s = struct(
+        attn_norm = None if idx == 0 else layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        attn = modernbert_attention(c, is_global),
+        mlp_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        mlp = modernbert_mlp(c.hidden, c.inter),
+    )
+
+    def forward(s, y, inputs, positions):
+        h = y if s.attn_norm == None else s.attn_norm(y)
+        y = residual_add(s.attn(h, inputs, positions), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def mlm_head(c):
+    """ModernBERT masked-LM prediction head (`head.dense -> gelu -> head.norm -> tied decoder + bias`)."""
+    s = struct(
+        dense = linear(c.hidden, c.hidden, group = "head"),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        decoder_bias = weight([c.vocab]),
+    )
+
+    def forward(s, x, tok_embed):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.decoder_bias, ops.linear.lm_head(h, tok_embed))
+
+    return module(s, forward)
+
+def modernbert(c, layers = None):
+    """The ModernBERT encoder of dimensions `c`, `layers` deep (`c.layers` if
+    none), its MLM head the part `mlm`."""
+    layers = layers or c.layers
+    s = struct(
+        tok_embed = embed(c.vocab, c.hidden, group = "table"),
+        emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        layers = [encoder_layer(c, i) for i in range(layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        head = mlm_head(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.emb_norm(s.tok_embed(inputs.tokens()))
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        y = s.final_norm(y)
+        if s.head != None:
+            # (masked-token logits at the rows the guest asks: a row output, not a pooling)
+            output("logits", s.head(ops.gather.rows(y, inputs.readout_rows()), s.tok_embed))
+        output("embeddings", pooled_embedding(y, inputs, c.pooling))
+
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"mlm": "head"},
+        precisions = precisions,
+        # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
+    )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ModernBERT base (`answerdotai/ModernBERT-base`): 22 layers at 768 wide, its
+    # rows mean-pooled, its masked-LM head a part.
+    "modernbert_base": struct(
+        layers = 22,
+        vocab = 50368,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 1152,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+    # ModernBERT large (`answerdotai/ModernBERT-large`): 28 layers at 1024 wide,
+    # its rows mean-pooled, its masked-LM head a part.
+    "modernbert_large": struct(
+        layers = 28,
+        vocab = 50368,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 2624,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+    # ModernBERT at a test fixture's miniature width: four layers, a 4096-id
+    # table.
+    "mini": struct(
+        layers = 4,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+}
+
+def model(size = "modernbert_base", layers = None, kv_dtype = None):
+    """ModernBERT of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("ModernBERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return modernbert(c, layers = layers)

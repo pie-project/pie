@@ -495,11 +495,12 @@ mod tests {
     #[test]
     fn a_block_is_one_every_grid_rule_maps() {
         let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        for (entry, block) in [
-            ("parakeet_mini.poem", [1, 128, 8]),
-            ("nemotron35_asr_mini.poem", [1, 122, 1]),
+        for (entry, args, block) in [
+            ("parakeet.poem", &["size=mini"][..], [1, 128, 8]),
+            ("nemotron_asr.poem", &["size=mini"][..], [1, 122, 1]),
         ] {
-            let trace = Program::open(&Source::dir(&models), entry)
+            let args = poem::Args::parse(args.iter().copied()).unwrap();
+            let trace = Program::open_with_args(&Source::dir(&models), entry, &args)
                 .unwrap()
                 .trace(entry, poem::Platform::Cuda, &Knobs::default())
                 .unwrap();

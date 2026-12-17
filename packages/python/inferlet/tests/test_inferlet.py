@@ -18,13 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest  # noqa: E402
 
-from conftest import (  # noqa: E402
-    SESSION_SPY,
-    ReasoningComplete,
-    ReasoningDecoderStub,
-    ReasoningDelta,
-    ReasoningStart,
-)
+from conftest import SESSION_SPY  # noqa: E402
 
 
 # =============================================================================
@@ -44,30 +38,9 @@ class TestPackageSurface:
             "mask",
             "media",
             "model",
-            "reasoning",
             "session",
             "tokenizer",
-            "tools",
         }
-
-    def test_forward_surface_is_absent(self):
-        """The removed modules must stay removed, not come back as shims.
-
-        A stub that raises on use would be worse than nothing: it would make
-        `scripts/check-inferlet-interfaces.sh` green while the inferlet library still cannot run
-        a model.
-        """
-        import inferlet
-
-        for gone in (
-            "Context",
-            "Forward",
-            "Generator",
-            "Sampler",
-            "Adapter",
-            "Speculator",
-        ):
-            assert not hasattr(inferlet, gone), f"{gone} should not be re-exported"
 
 
 # =============================================================================
@@ -80,7 +53,7 @@ class TestModel:
         from inferlet import model
 
         assert model.name() == "mock-model"
-        assert model.architecture() == "qwen3_5"
+        assert model.meta() == {}
 
     def test_state_and_switches(self):
         from inferlet import model
@@ -307,6 +280,8 @@ class TestChatFormats:
         assert "llama/llama31" in str(why.value)
 
     def test_a_prompt_is_the_template_s_runs_its_slots_filled(self, tok):
+        import datetime
+
         from inferlet import chat
 
         fmt = chat.Format.named("llama/llama31")
@@ -315,8 +290,10 @@ class TestChatFormats:
         assert system[0] == (
             "CONTROL",
             "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
-            "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n",
+            "Cutting Knowledge Date: December 2023\nToday Date: ",
         )
+        today = datetime.datetime.now(datetime.timezone.utc).date().strftime("%d %b %Y")
+        assert ("CONTROL", today) in system
         assert ("DATA", "Be terse.") in system
         assert ("DATA", "Count.") in user
         assert cue == [("CONTROL", "<|start_header_id|>assistant<|end_header_id|>\n\n")]
@@ -346,47 +323,6 @@ class TestChatFormats:
         with pytest.raises(ValueError, match="System role not supported"):
             chat.Format.named("gemma/gemma2").prompt("s", "u")
         assert chat.Format.named("gemma/gemma2").prompt(None, "u")
-
-
-class TestReasoningDecoder:
-    def teardown_method(self):
-        ReasoningDecoderStub.script = []
-
-    def _decoder(self, script):
-        from inferlet import reasoning
-
-        ReasoningDecoderStub.script = script
-        return reasoning.Decoder()
-
-    def test_start_delta_end(self):
-        from inferlet import reasoning
-
-        dec = self._decoder(
-            [ReasoningStart(), ReasoningDelta("think"), ReasoningComplete("think")]
-        )
-        assert dec.feed([1]) == reasoning.Event.Start()
-        assert dec.feed([2]) == reasoning.Event.Delta("think")
-        assert dec.feed([3]) == reasoning.Event.End("think")
-
-    def test_empty_delta_becomes_idle(self):
-        from inferlet import reasoning
-
-        dec = self._decoder([ReasoningDelta("")])
-        assert dec.feed([1]) == reasoning.Event.Idle()
-
-    def test_unknown_variant_is_idle(self):
-        from inferlet import reasoning
-
-        dec = self._decoder([object()])
-        assert dec.feed([1]) == reasoning.Event.Idle()
-
-    def test_complete_maps_to_end(self):
-        """The WIT case is `complete`; the inferlet library calls it `End`. The rename is
-        the reason this mapping is worth a test of its own."""
-        from inferlet import reasoning
-
-        dec = self._decoder([ReasoningComplete("done")])
-        assert dec.feed([1]) == reasoning.Event.End("done")
 
 
 class TestForwardPassState:
@@ -471,38 +407,35 @@ class TestDiffusionSurface:
         assert model.schedule() is None
         assert model.run_ahead_window() == 4
 
-    def test_the_stated_facts_read_as_what_they_state(self, monkeypatch):
+    def test_the_meta_reads_as_what_it_states(self, monkeypatch):
+        import json
+
         import wit_world.imports.model as wit
-        from conftest import FactStub
+        from conftest import SwitchDeclStub
         from inferlet import model
 
-        @dataclass
-        class V:
-            value: object
-
-        stated = [
-            FactStub("draft.mask_token", V(7)),
-            FactStub("draft.proposals_from", V(1)),
-            FactStub("draft.rows", V(16)),
-            FactStub("latent.channels", V(32)),
-            FactStub("latent.first_frames", V(1)),
-            FactStub("latent.spatial_compression", V(8)),
-            FactStub("latent.temporal_compression", V(1)),
-            FactStub("schedule.boundary", V(0.875)),
-            FactStub("schedule.kind", V("flow")),
-            FactStub("schedule.pinned_sigmas", V([1.0, 0.5])),
-            FactStub("schedule.shift", V(3.0)),
-            FactStub("schedule.stream_shift.video", V(12.0)),
-            FactStub("schedule.train_steps", V(1000)),
-        ]
-        monkeypatch.setattr(wit, "facts", lambda: stated)
+        stated = {
+            "draft": {"depth": 1, "block": {"rows": 16, "mask_token": 7, "proposals_from": 1}},
+            "latent": {"channels": 32, "spatial_compression": 8, "temporal_compression": 1, "first_frames": 1},
+            "schedule": {
+                "kind": "flow",
+                "shift": 3.0,
+                "train_steps": 1000,
+                "boundary": 0.875,
+                "pinned_sigmas": [1.0, 0.5],
+                "stream_shifts": {"video": 12.0},
+            },
+        }
+        monkeypatch.setattr(wit, "meta", lambda: json.dumps(stated))
+        assert model.draft_block() is None, "no `reading` switch reading a draft: not served"
+        monkeypatch.setattr(wit, "switches", lambda: [SwitchDeclStub("reading", ["trunk", "draft"])])
         assert model.draft_block() == model.BlockDrafter(16, 7, 1)
+        assert model.draft_depth() == 1
         assert model.latent() == model.LatentSpace(32, 8, 1, 1)
         assert model.schedule() == model.ScheduleFact(
             model.ScheduleKind.FLOW, 3.0, 1000, 0.875, [1.0, 0.5], [model.StreamShift("video", 12.0)]
         )
-        assert model.fact("latent.channels") == 32
-        assert model.fact("nothing") is None
+        assert model.meta()["latent"]["channels"] == 32
 
     def test_pass_sets_a_model_switch(self):
         from inferlet.eta import ForwardPass

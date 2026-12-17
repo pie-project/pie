@@ -24,11 +24,22 @@ pub(super) fn expect_voxels(what: &str, x: &Value) {
     );
 }
 
+/// `rows` scaled by `num / den`, the product reduced before it is held: a
+/// stem's share times a deep stage's windows' outgrows a `u32` unreduced.
 fn scaled(rows: Dim, (num, den): (u32, u32)) -> Dim {
     let (n, d) = rows
         .voxel_scale()
         .unwrap_or_else(|| panic!("{rows:?} is not a voxel row count"));
-    Dim::voxels_scaled(n * num, d * den)
+    let (n, d) = (u64::from(n) * u64::from(num), u64::from(d) * u64::from(den));
+    let (mut a, mut b) = (n, d);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let held = |v: u64| {
+        u32::try_from(v / a)
+            .unwrap_or_else(|_| panic!("a voxel scale of {n}/{d} outgrows its reduction"))
+    };
+    Dim::voxels_scaled(held(n), held(d))
 }
 
 fn volume(r: [u32; 3]) -> u32 {

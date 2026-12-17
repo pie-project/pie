@@ -27,7 +27,9 @@ fn a_load_walks_every_quantized_row_count_it_serves() {
     }
     // DeepSeek-V4.1-Flash's miniature, its first layer: u4g64 dense
     // projections and MXFP4 experts, as the release serves them.
-    let fixture = deployed_fixture("deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16-l1");
+    let fixture = deployed_fixture(
+        "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16-l1@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+    );
     // Timing nothing: the route is the device profile's.
     let mut shell: Shell = Load {
         context: CONTEXT,

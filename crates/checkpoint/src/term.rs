@@ -229,8 +229,6 @@ pub fn spec_of_term(f: &Fmt<'_>) -> Option<QuantSpec> {
     })
 }
 
-pub const MMA_TILED: &str = "pie.mma_tiled/1";
-
 #[must_use]
 pub fn gguf_type_of(layout: &str) -> Option<&str> {
     layout
@@ -359,7 +357,7 @@ pub fn blob_planes(
     nbytes: u64,
 ) -> Result<Vec<Plane>, Error> {
     match (layout, term) {
-        (None | Some(MMA_TILED), Some(term)) => term.planes(shape).map_err(Error::from),
+        (None, Some(term)) => term.planes(shape).map_err(Error::from),
         (Some(_), _) => Ok(vec![Plane {
             path: "data".into(),
             leaf: Leaf::U8,

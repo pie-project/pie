@@ -697,15 +697,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
-name = "builtins"
-version = "0.6.0"
-dependencies = [
- "builtins",
- "policy",
- "wit-component 0.251.0",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -830,19 +821,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "chat-template"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokenizer",
- "web-std",
-]
-
-[[package]]
 name = "checkpoint"
 version = "0.6.0"
 dependencies = [
+ "checkpoint",
  "dirs",
  "half",
  "libc",
@@ -1060,7 +1042,6 @@ name = "controller"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
  "daemon",
  "fabric",
  "futures",
@@ -2403,16 +2384,14 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.23.1",
  "blake3",
- "builtins",
  "bytes",
  "controller",
  "fabric",
  "futures",
  "ids",
- "multer",
  "pie-client",
+ "policy",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -3043,14 +3022,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferlet-wire"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3561,23 +3532,6 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
-]
-
-[[package]]
-name = "multer"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
-dependencies = [
- "bytes",
- "encoding_rs",
- "futures-util",
- "http",
- "httparse",
- "memchr",
- "mime",
- "spin",
- "version_check",
 ]
 
 [[package]]
@@ -4205,6 +4159,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-artifact"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "daemon",
+ "pie-poem",
+ "pie-poem-compiler",
+ "serde_json",
+ "tempfile",
+ "tokenizer",
+ "toml",
+ "tracing",
+ "ztensor",
+]
+
+[[package]]
 name = "pie-browser"
 version = "0.6.0"
 dependencies = [
@@ -4286,7 +4257,6 @@ name = "pie-doctor"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
  "checkpoint",
  "clap",
  "daemon",
@@ -4381,7 +4351,6 @@ name = "pie-poem-compiler"
 version = "0.6.0"
 dependencies = [
  "blake3",
- "chat-template",
  "checkpoint",
  "daemon",
  "pie-poem",
@@ -4548,7 +4517,6 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "backend-cpu",
- "builtins",
  "checkpoint",
  "clap",
  "comm",
@@ -4670,10 +4638,12 @@ name = "policy"
 version = "0.2.0"
 dependencies = [
  "imbl",
+ "policy",
  "serde",
  "serde_json",
  "wasmtime",
  "wit-bindgen 0.58.0",
+ "wit-component 0.251.0",
 ]
 
 [[package]]
@@ -5344,9 +5314,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "boxcar",
- "builtins",
  "bytes",
- "chat-template",
  "checkpoint",
  "crossbeam",
  "daemon",
@@ -5369,6 +5337,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
+ "pie-artifact",
  "pie-client",
  "pie-eta-dsl",
  "pie-eta-ir",
@@ -5823,7 +5792,7 @@ dependencies = [
  "backend-wgpu",
  "backend-xla",
  "blake3",
- "builtins",
+ "bytes",
  "checkpoint",
  "comm",
  "daemon",
@@ -5840,6 +5809,7 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
+ "policy",
  "pool",
  "reqwest",
  "rmp-serde",

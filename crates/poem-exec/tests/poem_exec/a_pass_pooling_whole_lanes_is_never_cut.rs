@@ -10,9 +10,13 @@ use poem_compiler::{Budget, Budgets, DeviceProfile, compile_axes};
 #[test]
 fn a_pass_pooling_whole_lanes_is_never_cut() {
     for (name, output, tail) in [
-        ("bert_embed_mini-bf16-kv-bf16", "embeddings", u32::MAX),
-        ("nomic_embed_mini-bf16-kv-bf16", "embeddings", u32::MAX),
-        ("qwen3_embed_mini-bf16-kv-bf16", "embeddings", 0),
+        ("bert(size=mini)-bf16-kv-bf16", "embeddings", u32::MAX),
+        (
+            "nomic_embed(size=mini)-bf16-kv-bf16",
+            "embeddings",
+            u32::MAX,
+        ),
+        ("qwen3_embed(size=mini)-bf16-kv-bf16", "embeddings", 0),
     ] {
         let row = poem_compiler::catalog::deployment(name)
             .unwrap_or_else(|| panic!("the catalog lists `{name}`"));

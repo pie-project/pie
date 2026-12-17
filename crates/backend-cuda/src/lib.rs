@@ -197,13 +197,13 @@ mod tests {
     /// has it.
     #[cfg(feature = "device")]
     const ROWS: &[&str] = &[
-        "qwen35_d9b-u4g64-kv-bf16-tp2",
-        "qwen35_d9b-vision-u4g64-kv-bf16",
-        "qwen35_d9b-mtp-u4g64-kv-bf16",
-        "qwen35_d9b-dflash-u4g64-kv-bf16",
-        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
-        "qwen38_27b-dspark-u4g64-kv-bf16",
+        "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
     ];
 
     /// Every table this backend keys by op name names an op, and every fusion
@@ -252,21 +252,7 @@ mod tests {
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_site_a_retired_rule_fused_folds_into_a_region`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
-        every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployments()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -401,21 +387,7 @@ mod tests {
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_unconditional_pack_cover_has_a_variant_for_its_dtypes`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
-        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::every()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -472,8 +444,7 @@ mod tests {
                         else {
                             return None;
                         };
-                        let takes = cfg.builtin_fallback
-                            || cfg.variants.is_empty()
+                        let takes = cfg.variants.is_empty()
                             || cfg.variants.iter().any(|variant| {
                                 variant.when.iter().all(|(key, want)| {
                                     match (key.strip_suffix(".dtype"), want) {
@@ -504,21 +475,7 @@ mod tests {
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_fused_op_its_rules_form_is_one_dispatch_fires`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
-        every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::every()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -558,8 +515,8 @@ mod tests {
     fn rocm_qwen3_decode_fusions_annotate_and_configure() {
         let catalog = poem_compiler::kernels::builtin_catalog("rocm");
         let empty = std::collections::BTreeMap::new();
-        let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b-bf16-kv-bf16");
+        let row = poem_compiler::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b)-bf16-kv-bf16");
         let trace = row.trace(poem_ir::Platform::Cuda);
         let trace = crate::split_arm::split_into_arms(trace);
         // Mirror `serve/load.rs` ROCm annotation order: Pre -> PostAnchor (unconditional)
@@ -628,10 +585,10 @@ mod tests {
             ..Default::default()
         };
         let deployments = [
-            "qwen3-0.6b-bf16-kv-bf16",
-            "qwen3-micro-text-bf16-kv-bf16",
-            "qwen35_tiny-bf16-kv-bf16",
-            "nemotron_h_nano_mini-bf16-kv-bf16",
+            "qwen3(size=0p6b)-bf16-kv-bf16",
+            "qwen35(size=micro)-bf16-kv-bf16",
+            "qwen35(size=tiny)-bf16-kv-bf16",
+            "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
             "mimo26-flash-mini-bf16-kv-bf16",
         ];
         for name in deployments {
@@ -705,7 +662,7 @@ mod tests {
                     }
                 }
             }
-            if name == "qwen3-0.6b-bf16-kv-bf16" {
+            if name == "qwen3(size=0p6b)-bf16-kv-bf16" {
                 assert!(
                     qkv_configured >= 28,
                     "Qwen3-0.6B on ROCm must configure >= 28 qkv_fused covers (got {qkv_configured})"
@@ -736,9 +693,8 @@ mod tests {
         let mut uncovered = Vec::new();
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
-        for row in poem_compiler::catalog::deployments()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS))
+        for row in
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
         {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
@@ -812,21 +768,7 @@ mod tests {
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`no_region_of_a_catalog_deployment_lands_over_its_inputs`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
-        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployments()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 

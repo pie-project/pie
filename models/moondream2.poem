@@ -1,99 +1,61 @@
-# Moondream 2 (`vikhyatk/moondream2`): 27-layer SigLIP-SO400M vision encoder
-# with 2-layer GELU projection MLP feeding a 24-layer Phi-1.5 parallel-block
-# decoder with partial RoPE (32/64 dims), fused QKV, and biased LM head.
+# Moondream 2 (`vikhyatk/moondream2`) as a family: `def model(size, ...)` is
+# the program its arguments name (`-a size=2b`), `moondream2(c)` the model
+# of dimensions `c`. A SigLIP vision encoder with a 2-layer GELU projection
+# MLP (the part `vision`) feeds a Phi-1.5 parallel-block decoder with
+# partial RoPE, fused QKV and a biased LM head. Its weights state no dtype:
+# the deployment's precisions hold them; imported to a target, the table,
+# the head and the tower stay at the compute dtype. Its kv rows are kept at
+# the `kv_dtype` it is given, else at the deployment's kv dtype. A release
+# is read onto it by `importers/moondream2.star`.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gelu_tanh")
-load("//lib/nn.poem", "layernorm")
-load("//lib/reads.poem", "flattened")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "add_bias", "residual_add")
+load("./lib/mlp.poem", "gelu_tanh")
+load("./lib/nn.poem", "layernorm")
+load("./lib/peft.poem", "residual_lora")
 
-TEMPLATE = template("raw", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
+# The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
+# BPE, its split left unchecked. Its end is 0, and the tokens the release
+# frames a prompt with are 1 to 6: the text's opening, the question's, the
+# answer's and the reasoning's, then a coordinate and a size. The release's own
+# `tokenizer.json` is an earlier release's (50,295 ids, the end at 50256),
+# which these ids refuse.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 51200,
+    specials = {
+        "<|endoftext|>": 0,
+        "<|md_reserved_0|>": 1,
+        "<|md_reserved_1|>": 2,
+        "<|md_reserved_2|>": 3,
+        "<|md_reserved_3|>": 4,
+        "<|md_reserved_4|>": 5,
+        "<|md_reserved_5|>": 6,
+    },
+)
 
-SPECS = [
-    spec(
-        "moondream2",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "moondream2",
-        parts = ["vision"],
-        layers = 24,
-        vocab = 51200,
-        hidden = 2048,
-        q_heads = 32,
-        kv_heads = 32,
-        head_dim = 64,
-        rotary_dim = 32,
-        inter = 8192,
-        theta = 10000.0,
-        eps = 1e-5,
-        vision = struct(
-            depth = 27,
-            hidden = 1152,
-            heads = 16,
-            inter = 4304,
-            patch = 14,
-            grid_side = 27,
-            proj_inner = 8192,
-            eps = 1e-5,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16, parts = ["vision"]),
-        ],
-    ),
-    spec(
-        "moondream2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "moondream2",
-        parts = ["vision"],
-        layers = 4,
-        vocab = 16384,
-        hidden = 512,
-        q_heads = 8,
-        kv_heads = 8,
-        head_dim = 64,
-        rotary_dim = 32,
-        inter = 1024,
-        theta = 10000.0,
-        eps = 1e-5,
-        vision = struct(
-            depth = 2,
-            hidden = 256,
-            heads = 4,
-            inter = 512,
-            patch = 14,
-            grid_side = 16,
-            proj_inner = 512,
-            eps = 1e-5,
-        ),
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-]
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
 
-# Submodules: SigLIP vision block & projection MLP, and Phi-1.5 parallel
-# attention + MLP decoder layer with partial RoPE.
+def image(v):
+    """How a still is cut: into `v.patch`-pixel patches, a token each."""
+    return media.image(
+        patch = v.patch,
+        block = 1,
+        mrope = False,
+        mean = MEAN,
+        std = STD,
+    )
 
-def vision_block(th, ti, heads, eps, dt):
+def vision_block(th, ti, heads, eps):
     hd = th // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ln1 = layernorm(th, dt, eps = eps),
-        qkv = linear(th, 3 * th, dt, bias = dt),
-        proj = linear(th, th, dt, bias = dt),
-        ln2 = layernorm(th, dt, eps = eps),
-        fc1 = linear(th, ti, dt, bias = dt),
-        fc2 = linear(ti, th, dt, bias = dt),
+        ln1 = layernorm(th, eps = eps),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        ln2 = layernorm(th, eps = eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
     )
 
     def forward(s, y, segments):
@@ -104,21 +66,21 @@ def vision_block(th, ti, heads, eps, dt):
 
     return module(s, forward)
 
-def vision_tower(v, out_dim, dt):
+def vision_tower(v, out_dim):
     th = v.hidden
     patch_w = 3 * v.patch * v.patch
     positions = v.grid_side * v.grid_side
     s = struct(
-        patch_emb = linear(patch_w, th, dt, bias = dt),
-        pos_emb = weight([positions, th], dt),
-        blocks = [vision_block(th, v.inter, v.heads, v.eps, dt) for _ in range(v.depth)],
-        post_ln = layernorm(th, dt, eps = v.eps),
-        proj_fc1 = linear(2 * th, v.proj_inner, dt, bias = dt),
-        proj_fc2 = linear(v.proj_inner, out_dim, dt, bias = dt),
+        patch_emb = linear(patch_w, th, bias = True, group = "tower"),
+        pos_emb = weight([positions, th]),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        post_ln = layernorm(th, eps = v.eps),
+        proj_fc1 = linear(2 * th, v.proj_inner, bias = True, group = "tower"),
+        proj_fc2 = linear(v.proj_inner, out_dim, bias = True, group = "tower"),
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        x = ops.gather.pixels(inputs.pixels(patch_w), MEAN, STD, "chw", 1)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_emb(x)
@@ -131,15 +93,15 @@ def vision_tower(v, out_dim, dt):
 
     return module(s, forward)
 
-def phi_attention(c, proj_dt, dense_dt, kv_dt):
+def phi_attention(c):
     hd = c.head_dim
     q_w = c.q_heads * hd
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qkv = linear(c.hidden, q_w + 2 * kv_w, proj_dt, bias = dense_dt),
-        proj = linear(q_w, c.hidden, proj_dt, bias = dense_dt),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        qkv = linear(c.hidden, q_w + 2 * kv_w, bias = True),
+        proj = linear(q_w, c.hidden, bias = True),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -152,12 +114,12 @@ def phi_attention(c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-def phi_layer(c, proj_dt, dense_dt, kv_dt):
+def phi_layer(c):
     s = struct(
-        ln = layernorm(c.hidden, dense_dt, eps = c.eps),
-        attn = phi_attention(c, proj_dt, dense_dt, kv_dt),
-        fc1 = linear(c.hidden, c.inter, proj_dt, bias = dense_dt),
-        fc2 = linear(c.inter, c.hidden, proj_dt, bias = dense_dt),
+        ln = layernorm(c.hidden, eps = c.eps),
+        attn = phi_attention(c),
+        fc1 = linear(c.hidden, c.inter, bias = True),
+        fc2 = linear(c.inter, c.hidden, bias = True),
         lora = residual_lora(c.hidden),
     )
 
@@ -169,20 +131,17 @@ def phi_layer(c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-# Root model: Moondream 2.
-
-def model(c, deploy):
-    proj_dt = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj_dt)
-    n_layers = deploy.layers or c.layers
-    build_tower = ("vision" in deploy.parts) and c.vision != None
-
+def moondream2(c, layers = None):
+    """The Moondream 2 model of dimensions `c`, `layers` deep (`c.layers` if
+    none), its vision tower the part `vision`."""
+    layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        layers = [phi_layer(c, proj_dt, dense_dt, deploy.kv) for _ in range(n_layers)],
-        post_ln = layernorm(c.hidden, dense_dt, eps = c.eps),
-        head = linear(c.hidden, c.vocab, dense_dt, bias = dense_dt),
-        tower = vision_tower(c.vision, c.hidden, dense_dt) if build_tower else None,
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [phi_layer(c) for _ in range(layers)],
+        post_ln = layernorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, bias = True, group = "head"),
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -197,73 +156,65 @@ def model(c, deploy):
         x = ops.gather.rows(s.post_ln(y), inputs.readout_rows())
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
 
-    return module(s, forward)
+    # Imported to `target`: the decoder's projections at the target; the
+    # table, the head and the tower at the compute dtype.
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target), "tower": compute(target)}
 
-# Domain metadata: vision framing and resize bounds.
+    return program(
+        s,
+        forward,
+        dims = c,
+        parts = {"vision": "tower"},
+        media = {"vision": image(c.vision)},
+        precisions = precisions,
+    )
 
-def media(c, deploy):
-    if "vision" not in deploy.parts or c.vision == None:
-        return None
-    patch = c.vision.patch
-    side = c.vision.grid_side * patch
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Moondream 2 (`vikhyatk/moondream2`), its vision tower a part a deployment may serve without.
+    #
+    # The weights are the 2025-06-21 release's (the repository's `main`). They
+    # speak another repository's tokenizer: fetch `tokenizer.json` from
+    # https://huggingface.co/moondream/starmie-v1 and set it beside the weights as
+    # `starmie-v1.json`. The `tokenizer.json` beside the weights already is an
+    # earlier release's and is not read.
+    "2b": struct(
+        vocab = 51200,
+        hidden = 2048,
+        layers = 24,
+        q_heads = 32,
+        kv_heads = 32,
+        head_dim = 64,
+        rotary_dim = 32,
+        inter = 8192,
+        theta = 10000.0,
+        eps = 1e-5,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, grid_side = 27, proj_inner = 8192, eps = 1e-5),
+    ),
+    # Moondream 2's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
+    "mini": struct(
+        vocab = 16384,
+        hidden = 512,
+        layers = 4,
+        q_heads = 8,
+        kv_heads = 8,
+        head_dim = 64,
+        rotary_dim = 32,
+        inter = 1024,
+        theta = 10000.0,
+        eps = 1e-5,
+        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 14, grid_side = 16, proj_inner = 512, eps = 1e-5),
+    ),
+}
 
-    def moondream_frame(h, w, budget):
-        if h <= 0 or w <= 0:
-            fail("a {} x {} image is empty".format(h, w))
-        return (side, side)
-
-    return struct(image = struct(
-        patch = patch,
-        block = 1,
-        mrope = False,
-        prefix = "",
-        placeholder = "<|endoftext|>",
-        suffix = "",
-        frame = moondream_frame,
-    ))
-
-# How a Moondream 2 checkpoint is laid out (`vikhyatk/moondream2`).
-
-def checkpoints(m):
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        reads.read(m.embed, "model.text.wte")
-        read_ln(reads, m.post_ln, "model.text.post_ln")
-        read_b(reads, m.head, "model.text.lm_head")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.text.blocks.{}.{}".format(l, leaf)
-            read_ln(reads, w.ln, n("ln"))
-            read_b(reads, w.attn.qkv, n("attn.qkv"))
-            read_b(reads, w.attn.proj, n("attn.proj"))
-            read_b(reads, w.fc1, n("mlp.fc1"))
-            read_b(reads, w.fc2, n("mlp.fc2"))
-        if m.tower != None:
-            t = m.tower
-            read_b(reads, t.patch_emb, "model.vision.patch_emb")
-            reads.read_expr(t.pos_emb, flattened("model.vision.pos_emb", t.pos_emb.shape))
-            for i, b in enumerate(t.blocks):
-                bn = lambda leaf: "model.vision.blocks.{}.{}".format(i, leaf)
-                read_ln(reads, b.ln1, bn("ln1"))
-                read_b(reads, b.qkv, bn("attn.qkv"))
-                read_b(reads, b.proj, bn("attn.proj"))
-                read_ln(reads, b.ln2, bn("ln2"))
-                read_b(reads, b.fc1, bn("mlp.fc1"))
-                read_b(reads, b.fc2, bn("mlp.fc2"))
-            read_ln(reads, t.post_ln, "model.vision.post_ln")
-            read_b(reads, t.proj_fc1, "model.vision.proj_mlp.fc1")
-            read_b(reads, t.proj_fc2, "model.vision.proj_mlp.fc2")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.text.wte") and has("model.vision.proj_mlp.fc1.weight"),
-            extra = read,
-        ),
-    ]
+def model(size = "2b", layers = None, kv_dtype = None):
+    """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first ones), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Moondream 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
+    return moondream2(c, layers = layers)

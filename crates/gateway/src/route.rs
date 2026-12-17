@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use fabric::control::{EpGroupId, Health, Role, RoutingTable};
@@ -7,6 +7,8 @@ use ids::WorkerId;
 use tokio::sync::watch;
 
 use crate::admission::{AdmissionDecision, admit};
+
+pub mod model;
 
 pub trait WorkerDispatch {
     type Err: std::fmt::Display;
@@ -86,6 +88,24 @@ impl RoutingHandle {
     /// The eligible workers matching `want_model` (if specified), in the table's order.
     pub fn select_worker_for(&self, want_model: Option<&str>) -> Vec<WorkerId> {
         select_candidates(&self.routing.borrow(), &self.connected.borrow(), want_model)
+    }
+
+    /// The pools a request can reach now, each with the path prefixes its
+    /// workers mount: the models of the workers [`Self::select_worker`]
+    /// would dispatch to. Empty until one such worker is linked.
+    pub fn routable_pools(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let table = self.routing.borrow();
+        let eligible: HashSet<WorkerId> = select_candidates(&table, &self.connected.borrow(), None)
+            .into_iter()
+            .collect();
+        let mut pools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for worker in table.workers.iter().filter(|w| eligible.contains(&w.id)) {
+            pools
+                .entry(worker.model.clone())
+                .or_default()
+                .extend(worker.routes.iter().cloned());
+        }
+        pools
     }
 
     /// Healthy `Role::Prefill` executors matching `want_model` (stripping `-tpN`,
@@ -253,6 +273,7 @@ mod tests {
                 ..WorkerStatus::default()
             },
             ep_group: None,
+            routes: Vec::new(),
         }
     }
 
@@ -266,6 +287,36 @@ mod tests {
 
     fn connset(ids: &[u64]) -> HashSet<WorkerId> {
         ids.iter().map(|&i| WorkerId(i)).collect()
+    }
+
+    #[test]
+    fn a_pool_is_routable_once_a_healthy_linked_decode_worker_serves_it() {
+        let mut down = worker(1, "down", Health::Unreachable, 0, 0);
+        down.routes = vec!["/".into()];
+        let mut unlinked = worker(2, "unlinked", Health::Healthy, 0, 0);
+        unlinked.routes = vec!["/".into()];
+        let mut prefill = worker(3, "prefill", Health::Healthy, 0, 0);
+        prefill.role = Role::Prefill;
+        let mut a = worker(4, "m", Health::Healthy, 0, 0);
+        a.routes = vec!["/".into()];
+        let mut b = worker(5, "m", Health::Healthy, 0, 0);
+        b.routes = vec!["/v1/embeddings".into()];
+        let bare = worker(6, "bare", Health::Healthy, 0, 0);
+
+        assert!(handle_with(table(vec![]), &[]).routable_pools().is_empty());
+        let pools = handle_with(
+            table(vec![down, unlinked, prefill, a, b, bare]),
+            &[1, 3, 4, 5, 6],
+        )
+        .routable_pools();
+        let prefixes = |p: &[&str]| p.iter().map(|s| (*s).to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(
+            pools,
+            BTreeMap::from([
+                ("bare".to_string(), prefixes(&[])),
+                ("m".to_string(), prefixes(&["/", "/v1/embeddings"])),
+            ])
+        );
     }
 
     #[test]

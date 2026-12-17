@@ -1151,13 +1151,13 @@ mod tests {
     #[test]
     fn the_decode_programs_pass_the_check() {
         let models = [
-            "qwen35_d0p8b-bf16-kv-bf16",
-            "qwen35_d9b-bf16-kv-bf16",
-            "llama31-8b-bf16-kv-bf16",
-            "gpt_oss_20b-bf16-mxfp4-kv-bf16",
+            "qwen35(size=d0p8b)-bf16-kv-bf16",
+            "qwen35(size=d9b)-bf16-kv-bf16",
+            "llama3(size=8b)-bf16-kv-bf16",
+            "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             // one unit on the band
-            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
-            "gemma4-e2b-bf16-kv-bf16",
+            "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "gemma4(size=e2b)-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();
         for m in models {
@@ -1219,7 +1219,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{m} parses"))
                 .trace(poem_ir::Platform::Cerebras)
         };
-        let mini = trace("flux2-mini-bf16-kv-bf16");
+        let mini = trace("flux2(size=mini)-bf16-kv-bf16");
         keep();
         // compile on load's text and denoise, the stream regime's denoise, the VAE's grid and
         // tiled programs
@@ -1256,7 +1256,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&out);
         // klein at 1024²: its program in memory (its tapes' files are not the check's)
-        let klein = trace("flux2-klein-4b-bf16-kv-bf16");
+        let klein = trace("flux2(size=klein_4b)-bf16-kv-bf16");
         let rows = [("context".to_string(), 512), ("latents".to_string(), 4096)];
         let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
         let mut ko = o("denoise");

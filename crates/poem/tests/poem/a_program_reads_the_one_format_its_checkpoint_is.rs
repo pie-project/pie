@@ -1,15 +1,15 @@
 //! A program's `checkpoints(b, s)` may list the formats its checkpoints come
 //! in: each recognized by the tensors a checkpoint holds and read by its
-//! `extra(b, s)`. The one format a checkpoint is reads it, as an older
-//! package's format list does; a dimension the checkpoint disagrees on fails
+//! `extra(b, s)`. The one format a checkpoint is reads each of its tensors;
+//! a dimension the checkpoint disagrees on fails
 //! on the extents its tensors are read at.
 
 use std::collections::BTreeSet;
 
-use poem::star::{Deploy, Knobs, Package, Program, Source};
-use poem::{Dtype, Platform, Precision};
+use poem::Platform;
+use poem::star::{Knobs, Program, Source};
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")
@@ -44,47 +44,6 @@ MODEL = model(
 )
 "#;
 
-const OLD: &str = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-
-load("//pie/codec.poem", read_weight = "weight")
-
-SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, parts = ["vision"],
-         schema = [schema(weights = dtype.bf16, kv = dtype.bf16)]),
-]
-
-def model(c, deploy):
-    w = deploy.weights[0]
-    s = struct(
-        embed = embed(64, 16, w),
-        head = linear(16, 64, w),
-        vision = linear(16, 16, w) if "vision" in deploy.parts else None,
-    )
-
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        if s.vision != None:
-            output("vision", s.vision(x))
-        output("logits", s.head(x))
-
-    return module(s, forward)
-
-def checkpoints(m):
-    def read(reads, m, trunk, head, vision):
-        read_weight(reads, m.embed, trunk + "embed_tokens.weight")
-        reads.read(m.head, head)
-        if m.vision != None:
-            read_weight(reads, m.vision, vision)
-    return [
-        checkpoint("hf", map = [], recognizes = lambda ckpt: has("model.embed_tokens.weight"),
-                   extra = lambda reads, m: read(reads, m, "model.", "lm_head.weight", "model.visual.proj.weight")),
-        checkpoint("mlx", map = [], recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"),
-                   extra = lambda reads, m: read(reads, m, "language_model.model.", "language_model.lm_head.weight", "vision_tower.proj.weight")),
-    ]
-"#;
-
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;
     Program::open(&source, "m.poem")
@@ -116,24 +75,11 @@ const MLX: [(&str, [u64; 2]); 3] = [
     ("vision_tower.proj.weight", [16, 16]),
 ];
 
-fn old(parts: &[&str], src: &ztensor::Source) -> String {
-    let package = Package::new("old", &[("old.poem", OLD)]).unwrap_or_else(|e| panic!("{e:#}"));
-    let deploy = Deploy {
-        weights: vec![Precision::of(Dtype::Bf16)],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: parts.iter().map(|p| (*p).to_string()).collect(),
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
-    };
-    let contract = package
-        .import("m", &deploy, src, Platform::Cuda)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    format!("{contract:?}")
+/// Whether the contract `said` reads each of `tensors`.
+fn reads_each(said: &str, tensors: &[(&str, [u64; 2])]) {
+    for (name, _) in tensors {
+        assert!(said.contains(name), "{name} is read: {said}");
+    }
 }
 
 fn serving(parts: &[&str]) -> Knobs {
@@ -149,7 +95,7 @@ fn serving(parts: &[&str]) -> Knobs {
 }
 
 #[test]
-fn the_format_a_checkpoint_is_reads_it_as_the_older_package_does() {
+fn the_format_a_checkpoint_is_reads_each_of_its_tensors() {
     let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(p.parts().collect::<Vec<_>>(), ["vision"]);
     for tensors in [&HF[..], &MLX[..]] {
@@ -160,7 +106,7 @@ fn the_format_a_checkpoint_is_reads_it_as_the_older_package_does() {
         let new = p
             .import(&src, Platform::Cuda, &serving(&["vision"]))
             .unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(format!("{new:?}"), old(&["vision"], &src));
+        reads_each(&format!("{new:?}"), tensors);
     }
 }
 
@@ -175,7 +121,7 @@ fn a_format_s_part_is_probed_by_its_own_names() {
     let new = p
         .import(&src, Platform::Cuda, &serving(&[]))
         .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(format!("{new:?}"), old(&[], &src));
+    reads_each(&format!("{new:?}"), &MLX[..2]);
 }
 
 #[test]

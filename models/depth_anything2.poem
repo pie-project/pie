@@ -1,116 +1,17 @@
-# Depth Anything V2 (`depth-anything/Depth-Anything-V2-{Small,Base,Large}-hf`):
-# 4-tap DINOv2 ViT backbone (`backbone.*`, CLS token + learned 2D positions +
-# LayerScale) feeding a DPT Neck (1x1 reassemble projections, exact 4x/2x
-# pixel-shuffle ConvTranspose2d + 0.5x strided Conv2d resizers, biasless 3x3
-# scratch convs, 4-stage Pre-ReLU ResConvUnit Feature Fusion) and 3-conv depth
-# estimation head emitting non-negative `"depth"`.
+# Depth Anything V2 as a program: `model(size)` is the family at one of its
+# `SIZES`. A DINOv2 backbone tapped at `c.out_indices` feeding a DPT neck (1x1
+# reassemble projections, pixel-shuffle ConvTranspose2d and strided Conv2d
+# resizers, 3x3 scratch convolutions, four ResConvUnit fusion stages) and a
+# 3-conv head emitting non-negative `depth`, read from Hugging Face
+# `DepthAnythingForDepthEstimation` safetensors.
+#
+# Its weights state no dtype but the stem's, the LayerScales' and the neck's
+# and head's (bf16 convolutions beside f32 biases): the deployment's
+# precisions hold the backbone's, its projections the group `proj`. It is
+# given pixels; it states no media.
 
-load("//lib/elemwise.poem", "add_bias", "relu", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
-load("//lib/reads.poem", "flattened")
-
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["</s>"]])
-
-SPECS = [
-    spec(
-        "depth-anything-v2-large",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "depth_anything2",
-        layers = 24,
-        vocab = 0,
-        hidden = 1024,
-        heads = 16,
-        head_dim = 64,
-        inter = 4096,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        out_indices = [5, 12, 18, 24],
-        neck_hidden = [256, 512, 1024, 1024],
-        fusion_hidden = 256,
-        head_hidden = 32,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "depth-anything-v2-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "depth_anything2",
-        layers = 12,
-        vocab = 0,
-        hidden = 768,
-        heads = 12,
-        head_dim = 64,
-        inter = 3072,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        out_indices = [3, 6, 9, 12],
-        neck_hidden = [96, 192, 384, 768],
-        fusion_hidden = 128,
-        head_hidden = 32,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "depth-anything-v2-small",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "depth_anything2",
-        layers = 12,
-        vocab = 0,
-        hidden = 384,
-        heads = 6,
-        head_dim = 64,
-        inter = 1536,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        out_indices = [3, 6, 9, 12],
-        neck_hidden = [48, 96, 192, 384],
-        fusion_hidden = 64,
-        head_hidden = 32,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "depth-anything2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "depth_anything2",
-        layers = 4,
-        vocab = 0,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        patch = 14,
-        image_size = 112,
-        grid_side = 8,
-        out_indices = [1, 2, 3, 4],
-        neck_hidden = [64, 64, 128, 128],
-        fusion_hidden = 64,
-        head_hidden = 32,
-        eps = 1e-6,
-    ),
-]
-
-# Submodules: exact ConvTranspose2d via pixel_shuffle, DPT Pre-ReLU ResConvUnit
-# & FeatureFusionLayer, DPT neck + depth head, Conv2d patch stem, and 4-tap
-# DINOv2 ViT backbone.
+load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
+load("./lib/nn.poem", "conv3d", "layernorm")
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     """Exact non-overlapping ConvTranspose2d (`k == stride == factor`) via linear + pixel_shuffle."""
@@ -220,20 +121,20 @@ def patch_stem(c):
 
     return module(s, forward)
 
-def dinov2_layer(c, proj, dense_dt):
+def dinov2_layer(c):
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm1 = layernorm(dim, dense_dt, eps = c.eps),
-        q = linear(dim, dim, proj, bias = True),
-        k = linear(dim, dim, proj, bias = True),
-        v = linear(dim, dim, proj, bias = True),
-        o = linear(dim, dim, proj, bias = True),
+        norm1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
         ls1 = weight([dim], dtype.f32),
-        norm2 = layernorm(dim, dense_dt, eps = c.eps),
-        fc1 = linear(dim, c.inter, proj, bias = True),
-        fc2 = linear(c.inter, dim, proj, bias = True),
+        norm2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, dim, bias = True, group = "proj"),
         ls2 = weight([dim], dtype.f32),
     )
 
@@ -256,13 +157,13 @@ def dinov2_layer(c, proj, dense_dt):
 
     return module(s, forward)
 
-def dinov2_backbone(c, n_layers, proj, dense_dt):
+def dinov2_backbone(c, n_layers):
     max_pos = 1 + c.grid_side * c.grid_side
     s = struct(
-        cls_token = weight([c.hidden], dense_dt),
-        pos_embed = weight([max_pos, c.hidden], dense_dt),
-        layers = [dinov2_layer(c, proj, dense_dt) for _ in range(n_layers)],
-        layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        cls_token = weight([c.hidden]),
+        pos_embed = weight([max_pos, c.hidden]),
+        layers = [dinov2_layer(c) for _ in range(n_layers)],
+        layernorm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, arm):
@@ -287,18 +188,15 @@ def dinov2_backbone(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-# Root model: Depth Anything V2 (DINOv2 backbone + DPT neck & depth head).
-
-def model(c, deploy):
+def depth_anything2(c, layers = None):
+    """The Depth Anything V2 of dimensions `c`, its backbone `layers` deep
+    (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
         fail("Depth Anything V2: heads * head_dim must equal hidden")
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    n_layers = deploy.layers or c.layers
     s = struct(
         stem = patch_stem(c),
         dpt = dpt_neck_and_head(c),
-        encoder = dinov2_backbone(c, n_layers, proj, dense_dt),
+        encoder = dinov2_backbone(c, layers or c.layers),
     )
 
     def forward(s, inputs):
@@ -308,99 +206,84 @@ def model(c, deploy):
         s.dpt(reading("dpt"))
         s.encoder(reading("encode"))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+        dims = c,
+    )
 
-# Checkpoints: Hugging Face DepthAnythingForDepthEstimation
-# (`backbone.*`, `neck.reassemble_stage.*`, `neck.convs.*`,
-# `neck.fusion_stage.*`, `head.conv{1,2,3}.*`).
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # depth-anything-v2-small: the release's dimensions.
+    "small": struct(
+        layers = 12,
+        hidden = 384,
+        heads = 6,
+        head_dim = 64,
+        inter = 1536,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        out_indices = [3, 6, 9, 12],
+        neck_hidden = [48, 96, 192, 384],
+        fusion_hidden = 64,
+        head_hidden = 32,
+        eps = 1e-6,
+    ),
+    # depth-anything-v2-base: the release's dimensions.
+    "base": struct(
+        layers = 12,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        out_indices = [3, 6, 9, 12],
+        neck_hidden = [96, 192, 384, 768],
+        fusion_hidden = 128,
+        head_hidden = 32,
+        eps = 1e-6,
+    ),
+    # depth-anything-v2-large: the release's dimensions.
+    "large": struct(
+        layers = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        out_indices = [5, 12, 18, 24],
+        neck_hidden = [256, 512, 1024, 1024],
+        fusion_hidden = 256,
+        head_hidden = 32,
+        eps = 1e-6,
+    ),
+    # depth-anything2-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 4,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        patch = 14,
+        image_size = 112,
+        grid_side = 8,
+        out_indices = [1, 2, 3, 4],
+        neck_hidden = [64, 64, 128, 128],
+        fusion_hidden = 64,
+        head_hidden = 32,
+        eps = 1e-6,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    max_pos = 1 + c.grid_side * c.grid_side
-    states = [
-        config("backbone_config.hidden_size", c.hidden),
-        config("backbone_config.num_hidden_layers", len(m.encoder.layers), or_deeper = True),
-        config("backbone_config.num_attention_heads", c.heads),
-        config("backbone_config.patch_size", c.patch),
-        config("fusion_hidden_size", c.fusion_hidden),
-        config("head_hidden_size", c.head_hidden),
-    ]
-
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read_conv(reads, cv, stem):
-        w = stem + ".weight"
-        reads.read_expr(cv.w, src(w).transmute(cv.w.shape, stored(w)))
-        if cv.bias != None:
-            reads.read(cv.bias, stem + ".bias")
-
-    def read_deconv(reads, ct, stem, in_ch, out_ch, factor):
-        w = stem + ".weight"
-        reads.read_expr(
-            ct.proj,
-            src(w).permute([in_ch, out_ch, factor, factor], [1, 2, 3, 0], stored(w)).transmute([out_ch * factor * factor, in_ch], stored(w)),
-        )
-        reads.read(ct.bias, stem + ".bias")
-
-    def read_res_unit(reads, ru, stem):
-        read_conv(reads, ru.conv1, stem + ".convolution1")
-        read_conv(reads, ru.conv2, stem + ".convolution2")
-
-    def read(reads, m):
-        read_conv(reads, m.stem.proj, "backbone.embeddings.patch_embeddings.projection")
-
-        enc = m.encoder
-        reads.read_expr(enc.cls_token, flattened("backbone.embeddings.cls_token", [c.hidden]))
-        reads.read_expr(enc.pos_embed, flattened("backbone.embeddings.position_embeddings", [max_pos, c.hidden]))
-        for l, w in enumerate(enc.layers):
-            n = lambda leaf: "backbone.encoder.layer.{}.{}".format(l, leaf)
-            read_ln(reads, w.norm1, n("norm1"))
-            read_b(reads, w.q, n("attention.attention.query"))
-            read_b(reads, w.k, n("attention.attention.key"))
-            read_b(reads, w.v, n("attention.attention.value"))
-            read_b(reads, w.o, n("attention.output.dense"))
-            reads.read(w.ls1, n("layer_scale1.lambda1"))
-            read_ln(reads, w.norm2, n("norm2"))
-            read_b(reads, w.fc1, n("mlp.fc1"))
-            read_b(reads, w.fc2, n("mlp.fc2"))
-            reads.read(w.ls2, n("layer_scale2.lambda1"))
-        read_ln(reads, enc.layernorm, "backbone.layernorm")
-
-        d = m.dpt
-        nh = c.neck_hidden
-        for i in range(4):
-            read_conv(reads, d.reassemble_proj[i], "neck.reassemble_stage.layers.{}.projection".format(i))
-            read_conv(reads, d.convs[i], "neck.convs.{}".format(i))
-        read_deconv(reads, d.resize0, "neck.reassemble_stage.layers.0.resize", nh[0], nh[0], 4)
-        read_deconv(reads, d.resize1, "neck.reassemble_stage.layers.1.resize", nh[1], nh[1], 2)
-        read_conv(reads, d.resize3, "neck.reassemble_stage.layers.3.resize")
-
-        for i, fl in enumerate(d.fusion):
-            fp = "neck.fusion_stage.layers.{}.".format(i)
-            if fl.res1 != None:
-                read_res_unit(reads, fl.res1, fp + "residual_layer1")
-            read_res_unit(reads, fl.res2, fp + "residual_layer2")
-            read_conv(reads, fl.proj, fp + "projection")
-
-        read_conv(reads, d.head_conv1, "head.conv1")
-        read_conv(reads, d.head_conv2, "head.conv2")
-        read_conv(reads, d.head_conv3, "head.conv3")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: (
-                has("backbone.embeddings.patch_embeddings.projection.weight")
-                and has("neck.reassemble_stage.layers.0.projection.weight")
-                and has("head.conv1.weight")
-            ),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "small", layers = None):
+    """The depth_anything2 model at the size `size` names (`small`, `base`,
+    `large`, `mini`), `layers` deep where it is given (a miniature reading
+    its checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("depth_anything2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return depth_anything2(SIZES[size], layers)

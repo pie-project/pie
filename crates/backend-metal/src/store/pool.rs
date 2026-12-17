@@ -517,25 +517,24 @@ impl Pool {
     }
 
     /// Holds the top's heaps under the bottom's first `chunks` chunks mapped
-    /// for it, zeroing those from `fresh` on (newly committed).
+    /// for it.
     ///
     /// # Safety
     ///
-    /// No frame reads the chunks zeroed or given back.
+    /// No frame reads the chunks given back.
     #[cfg(target_vendor = "apple")]
-    unsafe fn hold_seam(&mut self, chunks: u32, fresh: u32) -> Result<()> {
+    unsafe fn hold_seam(&mut self, chunks: u32) -> Result<()> {
         if self.act == 0 {
             return Ok(());
         }
         let start = self.last_start();
         let end = (u64::from(chunks) * self.chunk_bytes).saturating_sub(start);
-        let fresh = (u64::from(fresh) * self.chunk_bytes).saturating_sub(start);
         let part = self
             .parts
             .last_mut()
             .expect("a pool has one buffer at least");
         // SAFETY: the caller's contract above.
-        unsafe { part.store.hold_low(end, fresh) }
+        unsafe { part.store.hold_low(end) }
     }
 
     /// Where the backed top starts in bytes ([`pinned_from`]); the range's
@@ -937,8 +936,8 @@ impl Pool {
         #[cfg(target_vendor = "apple")]
         {
             let chunks = self.chunks_of(segments);
-            let bytes = (u64::from(chunks) * self.chunk_bytes).min(self.pinned_from());
-            let shares = self.shares(bytes);
+            let bytes = u64::from(chunks) * self.chunk_bytes;
+            let shares = self.shares(bytes.min(self.pinned_from()));
             let mut targets: Vec<elastic::Target<'_>> = self
                 .parts
                 .iter_mut()
@@ -948,22 +947,18 @@ impl Pool {
                     bytes,
                 })
                 .collect();
-            let grown = elastic::grow_all(&mut targets)?;
-            // Test builds: the kv pool's new bytes are poisoned, not zeroed. A kv cell is
-            // written before any kernel reads it, and a kernel that reads one past a
-            // lane's keys (a tile's tail, under a zero weight) gets NaN, not zero.
+            elastic::map_all(&mut targets)?;
+            // SAFETY: these chunks are no frame's yet. Defer clearing the seam
+            // until all mappings succeed, then fill from the pool's old end.
+            unsafe { self.hold_seam(chunks)? };
+            let from = u64::from(self.committed_chunks()) * self.chunk_bytes;
+            #[cfg(not(feature = "test-slot-fill"))]
+            self.zero(from, bytes - from)?;
             #[cfg(feature = "test-slot-fill")]
-            for (target, range) in targets.iter().zip(&grown) {
-                if let Some((from, to)) = *range {
-                    // SAFETY: mapped and zeroed by `grow_all` just now; no frame
-                    // has been encoded against these bytes yet.
-                    unsafe { target.buffer.poison(from, to - from)? };
-                }
-            }
-            let _ = grown;
-            let fresh = self.committed_chunks();
-            // SAFETY: the chunks newly committed are no frame's yet.
-            unsafe { self.hold_seam(chunks, fresh)? };
+            // SAFETY: only the newly admitted bytes are filled.
+            unsafe {
+                self.poison(from, bytes - from)?
+            };
         }
         self.committed = segments;
         Ok(())
@@ -982,9 +977,9 @@ impl Pool {
         #[cfg(target_vendor = "apple")]
         {
             let chunks = self.chunks_of(segments);
-            // SAFETY: the caller's contract below: the chunks given back are
+            // SAFETY: the caller's contract above: the chunks given back are
             // no frame's.
-            unsafe { self.hold_seam(chunks, u32::MAX)? };
+            unsafe { self.hold_seam(chunks)? };
             let bytes = (u64::from(chunks) * self.chunk_bytes).min(self.pinned_from());
             let shares = self.shares(bytes);
             let mut targets: Vec<elastic::Target<'_>> = self
@@ -1228,7 +1223,7 @@ impl Pool {
 
 #[cfg(all(test, target_vendor = "apple"))]
 mod tests {
-    use super::Pool;
+    use super::{Pool, elastic};
     use crate::device::Context;
 
     const CHUNK: u64 = 16 << 20;
@@ -1276,7 +1271,7 @@ mod tests {
     /// lowest heap, which the bottom never maps itself: that heap stays
     /// mapped for them through any unmap of the top (a lowered rung, a
     /// released span), so their bytes still read back, as a slot file's
-    /// copy reads them, and a chunk newly committed there reads zeros. An
+    /// copy reads them, and a chunk newly committed there is cleared. An
     /// unmap gave that heap back before, under live state: the copy was
     /// refused ("mapped bytes of an elastic buffer's top") and a fire
     /// reading it read a tile with no memory behind it.
@@ -1299,7 +1294,7 @@ mod tests {
         let mut seen = [7u8; 64];
         pool.read(5 * small + (6 << 20), &mut seen)
             .expect("a chunk newly committed past the seam");
-        assert_eq!(seen, [0u8; 64], "reads zeros");
+        assert_eq!(seen, [FRESH_FILL; 64]);
         let (across, past) = (5 * small + (4 << 20) - 32, 5 * small + (6 << 20));
         pool.write(across, &[6u8; 64]).expect("across the seam");
         pool.write(past, &[8u8; 64]).expect("past the seam");
@@ -1325,10 +1320,9 @@ mod tests {
         unsafe { pool.release_segments(1) }.expect("the bottom shrinks");
         assert!(pool.admit(5).is_err(), "chunk 5 is no one's now");
         assert!(pool.held_bytes() < held, "and its heaps went back");
-        // Committed again: zeros, not what it held.
         pool.commit_segments(2).expect("the bottom again");
         pool.read(past, &mut seen).expect("backed again");
-        assert_eq!(seen, [0u8; 64], "a newly committed chunk reads zeros");
+        assert_eq!(seen, [FRESH_FILL; 64]);
     }
 
     /// A carve past the activation span is refused by name and backs
@@ -1351,5 +1345,31 @@ mod tests {
         assert_eq!(pool.covered(), CHUNK, "the refused carve backs nothing");
         pool.cover(span).expect("the whole span is a carve");
         assert_eq!(pool.covered(), span);
+    }
+
+    #[cfg(not(feature = "test-slot-fill"))]
+    const FRESH_FILL: u8 = 0;
+    #[cfg(feature = "test-slot-fill")]
+    const FRESH_FILL: u8 = 0xff;
+
+    #[test]
+    fn a_smaller_commit_clears_only_the_newly_admitted_bytes() {
+        let device = Context::bind().expect("a device");
+        let mut pool = Pool::reserve(&device, CHUNK, 4, 1, 0, 2 * CHUNK).expect("a pool");
+        pool.commit_segments(1).unwrap();
+        elastic::map_all(&mut [elastic::Target {
+            buffer: &mut pool.parts[1].store,
+            bytes: 2 * CHUNK,
+        }])
+        .unwrap();
+        for chunk in [0, 2, 3] {
+            pool.write(chunk * CHUNK, &[0xa5]).unwrap();
+        }
+        pool.commit_segments(3).unwrap();
+        let mut byte = [0];
+        for (chunk, expected) in [(2, FRESH_FILL), (0, 0xa5), (3, 0xa5)] {
+            pool.read(chunk * CHUNK, &mut byte).unwrap();
+            assert_eq!(byte[0], expected, "chunk {chunk}");
+        }
     }
 }

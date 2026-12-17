@@ -1,27 +1,26 @@
 //! The seam between the two halves of `pie.tokenizer/1`.
 //!
 //! `runtime/tokenizer` proves a tokenizer survives serialization, and
-//! `checkpoint` proves a metadata object survives an artifact. Neither proves
-//! the join: that the objects `to_canonical` produces, written under
-//! `__meta__/` and read back out of a `.zt` file by name, rebuild the same
-//! tokenizer. That join is the whole load path a served artifact uses, and it
+//! `checkpoint` proves a profiled object survives an artifact. Neither
+//! proves the join: that the objects `to_canonical` produces, written as
+//! objects the tokenizer profile names and read back out of a `.zt` file by
+//! name, rebuild the same tokenizer. That join is the whole load path a served artifact uses, and it
 //! is where an off-by-one in an offset or a name that disagrees between writer
 //! and reader would land.
 
 use std::collections::HashMap;
 use tokenizer::Specials;
 
-use checkpoint::file::meta;
 use checkpoint::file::read;
 use checkpoint::file::write::Writer;
 use checkpoint::types::{DType, Encoding, TensorDecl, TensorId, Visibility};
 use tokenizer::Tokenizer;
 use tokenizer::canonical::CanonicalTokenizer;
 // The object the checkpoint's own `config.json` is carried under, from the
-// party that reads it back — see the note beside `pie model import`'s copy of
+// party that reads it back — see the note beside `ztensor import`'s copy of
 // this import.
 
-/// Pulls every `__meta__/tokenizer/*` object out of an artifact and rebuilds
+/// Pulls every tokenizer object out of an artifact and rebuilds
 /// the tokenizer — the read path a served artifact runs.
 fn read_tokenizer(artifact: &std::path::Path) -> anyhow::Result<Tokenizer> {
     let metadata = parse_metadata(artifact)?;
@@ -33,7 +32,7 @@ fn parse_metadata(artifact: &std::path::Path) -> anyhow::Result<HashMap<String, 
     let checkpoint = read::parse_metadata(artifact)
         .map_err(|err| anyhow::anyhow!("reading {}: {err}", artifact.display()))?;
     let mut objects = HashMap::new();
-    for object in checkpoint.meta_objects() {
+    for object in checkpoint.profiled() {
         let file = checkpoint
             .files
             .iter()
@@ -42,11 +41,7 @@ fn parse_metadata(artifact: &std::path::Path) -> anyhow::Result<HashMap<String, 
         let bytes = std::fs::read(&file.path)?;
         let at = object.file_offset as usize;
         let end = at + object.span_bytes as usize;
-        let path = object
-            .name
-            .strip_prefix(meta::META_PREFIX)
-            .expect("meta_objects yields prefixed names")
-            .to_string();
+        let path = object.name.clone();
         objects.insert(path, bytes[at..end].to_vec());
     }
     Ok(objects)
@@ -66,12 +61,8 @@ fn a_tokenizer_survives_the_artifact() {
     let original = Tokenizer::from_vocab(&vocab);
     let canonical = original.to_canonical().unwrap();
 
-    // Weights and metadata go in together, in one ascending name order —
-    // `__meta__/` (0x5F) sorts before a lowercase weight name.
+    // Weights and the tokenizer's objects go in together, in name order.
     let mut writer = Writer::create(&artifact, &Default::default()).unwrap();
-    for (path, bytes) in canonical.objects() {
-        writer.add_meta(path, bytes).unwrap();
-    }
     writer
         .add_tensor(
             &TensorDecl {
@@ -85,6 +76,11 @@ fn a_tokenizer_survives_the_artifact() {
             &[1u8, 2, 3, 4],
         )
         .unwrap();
+    for (path, bytes) in canonical.objects() {
+        writer
+            .add_profiled(ztensor::vocab::TOKENIZER, path, bytes)
+            .unwrap();
+    }
     writer.finish().unwrap();
 
     let rebuilt = read_tokenizer(&artifact).unwrap();
@@ -102,7 +98,7 @@ fn a_tokenizer_survives_the_artifact() {
     let checkpoint = read::parse_metadata(&artifact).unwrap();
     let weights: Vec<&str> = checkpoint.weights().map(|t| t.name.as_str()).collect();
     assert_eq!(weights, ["model.embed.weight"]);
-    assert_eq!(checkpoint.meta_objects().count(), 5);
+    assert_eq!(checkpoint.profiled().count(), 5);
 }
 
 /// An artifact missing one of its tokenizer objects is refused by name rather
@@ -120,7 +116,9 @@ fn an_incomplete_tokenizer_is_refused_by_name() {
         if path == tokenizer::canonical::MERGE_TABLE {
             continue;
         }
-        writer.add_meta(path, bytes).unwrap();
+        writer
+            .add_profiled(ztensor::vocab::TOKENIZER, path, bytes)
+            .unwrap();
     }
     writer.finish().unwrap();
 

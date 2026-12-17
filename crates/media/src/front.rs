@@ -1,6 +1,6 @@
-//! What a still becomes before a tower reads it: framed to the size the
-//! model's package states, then cut into patches of raw RGB bytes in block
-//! order. Every model-specific choice is the package's; this is the cut.
+//! What a still becomes before a tower reads it: cut, at the size it
+//! arrives, into patches of raw RGB bytes in block order. Sizing it is its
+//! sender's; this is the cut.
 
 use std::fmt;
 
@@ -20,23 +20,6 @@ impl Grid {
     #[must_use]
     pub const fn cells(&self) -> u32 {
         self.t * self.h * self.w
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Budget {
-    #[default]
-    Still,
-    VideoFrame,
-}
-
-impl Budget {
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            Budget::Still => "still",
-            Budget::VideoFrame => "video",
-        }
     }
 }
 
@@ -65,11 +48,8 @@ impl Rgb8 {
     }
 }
 
-pub type Resample = fn(&Rgb8, u32, u32) -> Rgb8;
-
 /// A still as the tower reads it: `rows` patches of `payload` bytes each
-/// `3 · patch²` long, their `(row, col)` grid `positions`, and how it is
-/// spelled among the tokens.
+/// `3 · patch²` long, and their `(row, col)` grid `positions`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodedSpan {
     pub token_count: u32,
@@ -80,9 +60,6 @@ pub struct EncodedSpan {
     pub payload: Vec<u8>,
     pub rows: u32,
     pub positions: Vec<u32>,
-    pub prefix: Vec<u32>,
-    pub placeholder: u32,
-    pub suffix: Vec<u32>,
     /// The tokens closing each of the `grid.h` rows of blocks, and the
     /// still: rows the tower reads no patch for, the model's own rows.
     pub row_end: u32,
@@ -137,25 +114,6 @@ impl EncodedSpan {
     pub fn is_marked(&self) -> bool {
         self.row_end > 0 || self.end > 0
     }
-
-    #[must_use]
-    pub fn tokens(&self) -> Vec<u32> {
-        let mut out =
-            Vec::with_capacity(self.prefix.len() + self.token_count as usize + self.suffix.len());
-        out.extend_from_slice(&self.prefix);
-        out.extend(std::iter::repeat_n(
-            self.placeholder,
-            self.token_count as usize,
-        ));
-        out.extend_from_slice(&self.suffix);
-        out
-    }
-
-    pub fn spell_with(&mut self, prefix: Vec<u32>, placeholder: u32, suffix: Vec<u32>) {
-        self.prefix = prefix;
-        self.placeholder = placeholder;
-        self.suffix = suffix;
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,7 +158,7 @@ impl std::error::Error for Fault {}
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
-/// How a model cuts a framed still: `patch` × `patch` pixel patches, taken
+/// How a model cuts a still: `patch` × `patch` pixel patches, taken
 /// in `block` × `block` blocks so the tower's row folds land on them, each
 /// block one token; `mrope` places the tokens on the merged grid;
 /// `row_end` tokens close each row of blocks and `end` the still.
@@ -214,38 +172,24 @@ pub struct Image {
 }
 
 impl Image {
-    /// `src` resampled to `framed` and cut: each patch row is its pixels
-    /// in row-major order, three bytes each.
-    pub fn encode(
-        &self,
-        src: &Rgb8,
-        framed: (u32, u32),
-        resample: Resample,
-    ) -> Result<EncodedSpan> {
+    /// `src` cut as it is: each patch row is its pixels in row-major
+    /// order, three bytes each. A still that is no whole number of blocks
+    /// is refused; sizing it so is its sender's.
+    pub fn cut(&self, src: &Rgb8) -> Result<EncodedSpan> {
         let (p, b) = (self.patch, self.block);
-        let (fh, fw) = framed;
+        let (fh, fw) = (src.h, src.w);
         if fh == 0 || fw == 0 || !fh.is_multiple_of(p * b) || !fw.is_multiple_of(p * b) {
             return Err(Fault::Frame(format!(
-                "a {} x {} image framed to {fh} x {fw}, which is not a whole number of {} x {} \
-                 blocks of {p} x {p} patches",
-                src.h,
-                src.w,
+                "a {fh} x {fw} image is not a whole number of {} x {} blocks of {p} x {p} \
+                 patches",
                 p * b,
                 p * b
             )));
         }
         let (gh, gw) = (fh / p, fw / p);
         let (bh, bw) = (gh / b, gw / b);
-        if bh * bw == 0 {
-            return Err(Fault::Empty(format!(
-                "a {} x {} image framed to a {gh} x {gw} patch grid, fewer than one {b} x {b} \
-                 block, so it occupies no token rows",
-                src.h, src.w
-            )));
-        }
         let token_count = bh * (bw + self.row_end) + self.end;
-        let resized = resample(src, fh, fw);
-        let (payload, positions) = cut(&resized.data, fw, p, b, gh, gw);
+        let (payload, positions) = cut(&src.data, fw, p, b, gh, gw);
         Ok(EncodedSpan {
             token_count,
             position_span: if self.mrope { bh.max(bw) } else { token_count },
@@ -255,9 +199,6 @@ impl Image {
             payload,
             rows: gh * gw,
             positions,
-            prefix: Vec::new(),
-            placeholder: 0,
-            suffix: Vec::new(),
             row_end: self.row_end,
             end: self.end,
         })
@@ -324,9 +265,7 @@ mod tests {
             row_end: 1,
             end: 1,
         };
-        let span = image
-            .encode(&pixels(1024, 1024), (1024, 1024), |s, _, _| s.clone())
-            .expect("encodes");
+        let span = image.cut(&pixels(1024, 1024)).expect("encodes");
         assert_eq!(span.token_count, 16 * (16 + 1) + 1);
         assert_eq!(span.token_count, 273);
         assert_eq!(span.blocks(), 256);
@@ -360,9 +299,7 @@ mod tests {
             mrope: false,
             ..Image::default()
         };
-        let span = image
-            .encode(&pixels(8, 8), (8, 8), |s, _, _| s.clone())
-            .expect("encodes");
+        let span = image.cut(&pixels(8, 8)).expect("encodes");
         assert_eq!((span.token_count, span.blocks()), (4, 4));
         assert!(!span.is_marked());
         assert_eq!(span.marks(), vec![0; 4]);
@@ -377,9 +314,7 @@ mod tests {
             ..Image::default()
         };
         let src = pixels(4, 8);
-        let span = image
-            .encode(&src, (4, 8), |s, _, _| s.clone())
-            .expect("encodes");
+        let span = image.cut(&src).expect("encodes");
         assert_eq!((span.rows, span.token_count), (8, 2));
         assert_eq!(span.grid, Grid::still(1, 2));
         assert_eq!(span.position_span, 2);
@@ -405,7 +340,7 @@ mod tests {
             ..Image::default()
         };
         let why = image
-            .encode(&pixels(4, 4), (4, 6), |s, _, _| s.clone())
+            .cut(&pixels(4, 6))
             .expect_err("six is no multiple of four");
         assert_eq!(why.name(), "Frame");
     }

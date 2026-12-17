@@ -1,6 +1,6 @@
 //! The SDK's standard sampler: the stage bodies the built-in inferlets'
 //! generation loop runs (`inferlet::sampler`), here so a host can trace the
-//! same programs. The OpenAI penalties over a vocabulary histogram carried
+//! same programs. The presence and frequency penalties over a vocabulary histogram carried
 //! on the device, an optional grammar mask, temperature, then min-p, top-k
 //! and top-p truncation and a Gumbel-max draw; temperature zero is exact
 //! greedy. Asked for logprobs, a step also lands the sampled token's

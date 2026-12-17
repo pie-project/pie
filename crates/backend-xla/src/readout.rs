@@ -115,7 +115,7 @@ impl Drop for Plane {
 
 /// Host buffers of planes dropped, kept for the next copy out: a fresh
 /// buffer of a wide plane is pages the kernel zeroes on first touch (v6e
-/// qwen35_d0p8b decode of 256 lanes: a 254 MB logits plane a readout).
+/// qwen35(size=d0p8b) decode of 256 lanes: a 254 MB logits plane a readout).
 static SPARE: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
 
 /// The most spare host buffers kept.

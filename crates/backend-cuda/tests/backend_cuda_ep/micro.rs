@@ -11,7 +11,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
 use poem_ir::Trace;
 
-pub const MICRO: &str = "qwen3-a3b-micro";
+pub const MICRO: &str = "qwen35(size=a3b_micro)";
 
 /// The group's ranks: `PIE_EP_RANKS` (2, 4 or 8), two by default.
 pub fn ranks() -> u32 {
@@ -211,6 +211,7 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
         ordinal: -1,
         frames_in_flight: 1,
         steps: Default::default(),
+        contract: None,
     }
 }
 

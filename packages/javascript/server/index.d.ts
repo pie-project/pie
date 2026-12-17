@@ -10,7 +10,7 @@ export function shareDir(): string | null;
 export type Config = string | Record<string, unknown>;
 
 export interface StartOptions {
-  /** Path to a `.zt` artifact or checkpoint directory. In the browser: the artifact's URL. */
+  /** Path to the `.zt` artifact (`[model] weights`). In the browser: the artifact's URL. */
   model: string;
   /** The rest of the config (server, engine, runtime, sandbox, …), as an object. */
   config?: Record<string, unknown>;

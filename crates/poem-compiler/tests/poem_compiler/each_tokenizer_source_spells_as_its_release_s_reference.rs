@@ -115,16 +115,31 @@ fn sources() -> PathBuf {
     PathBuf::from(home).join(".cache/pie-e2e/sources")
 }
 
+/// The directory of the release named `name`, whoever publishes it: the
+/// sources are kept as `<owner>--<name>`.
+fn release(name: &str) -> PathBuf {
+    let suffix = format!("--{name}");
+    std::fs::read_dir(sources())
+        .unwrap_or_else(|e| panic!("{}: {e}", sources().display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|f| f.to_string_lossy().ends_with(&suffix))
+        })
+        .unwrap_or_else(|| panic!("no source of `{name}` in {}", sources().display()))
+}
+
 /// The pair `release` ships, read through the candidate's spelling.
-fn pair(release: &str) -> Tokenizer {
+fn pair(name: &str) -> Tokenizer {
     let Candidate::VocabMerges { vocab, merges } =
         Candidate::parse("vocab.json+merges.txt").unwrap()
     else {
         panic!("`vocab.json+merges.txt` is a pair candidate");
     };
-    let dir = sources().join(release);
+    let dir = release(name);
     Tokenizer::from_spec_pair(&clip(), &dir.join(vocab), &dir.join(merges))
-        .unwrap_or_else(|e| panic!("{release}: {e:#}"))
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"))
 }
 
 const TEXTS: &[&str] = &[
@@ -142,15 +157,11 @@ const TEXTS: &[&str] = &[
 #[ignore = "reads the releases' tokenizers from the end-to-end suite's sources"]
 fn a_vocabulary_and_merges_pair_spells_as_the_tokenizer_json_beside_it() {
     let json =
-        Tokenizer::from_file(&sources().join("openai--clip-vit-base-patch32/tokenizer.json"))
-            .unwrap();
-    for release in [
-        "openai--clip-vit-base-patch32",
-        "google--owlv2-base-patch16-ensemble",
-    ] {
-        let tok = pair(release);
+        Tokenizer::from_file(&release("clip-vit-base-patch32").join("tokenizer.json")).unwrap();
+    for name in ["clip-vit-base-patch32", "owlv2-base-patch16-ensemble"] {
+        let tok = pair(name);
         for text in TEXTS {
-            assert_eq!(tok.encode(text), json.encode(text), "{release}: {text:?}");
+            assert_eq!(tok.encode(text), json.encode(text), "{name}: {text:?}");
         }
     }
 }

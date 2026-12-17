@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use runtime::inferlet::driver::Driver;
+use runtime::inferlet::routes::Routed;
 
 use crate::backend::ModelEngines;
 use crate::config;
@@ -14,7 +14,7 @@ pub fn build(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     engines: ModelEngines,
     metadata: runtime::model::ModelMetadata,
-    driver: Option<Driver>,
+    routes: Vec<Routed>,
 ) -> Result<runtime::bootstrap::Config> {
     if engines.groups.is_empty() {
         anyhow::bail!(
@@ -24,17 +24,17 @@ pub fn build(
         );
     }
     let model = build_model(user, engines, metadata)?;
-    runtime_config(user, builtins, model, driver)
+    runtime_config(user, builtins, model, routes)
 }
 
-/// A runtime with no engine over `artifact`, keyed by its stamped `deployment`.
+/// A runtime with no engine over `artifact`, keyed by the `deployment` its spec serves it as.
 pub fn build_without_engine(
     user: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     artifact: &Path,
     deployment: &str,
     metadata: runtime::model::ModelMetadata,
-    driver: Option<Driver>,
+    routes: Vec<Routed>,
 ) -> Result<runtime::bootstrap::Config> {
     let model = runtime::bootstrap::ModelConfig {
         memory_yield: user.engine.memory.yields()?,
@@ -47,44 +47,73 @@ pub fn build_without_engine(
         scheduler: scheduler(&user.runtime, 0),
         media_device: media_device(&user.engine),
     };
-    runtime_config(user, builtins, model, driver)
+    runtime_config(user, builtins, model, routes)
 }
 
-/// The driver `[model] driver` binds, where it names one.
+/// The drivers the configuration's `[routes]` mount, each read once
+/// however many routes name it.
 ///
 /// # Errors
 ///
-/// There is no such driver, or what it names is no component; or
-/// `driver_args` is stated with no driver to read it, but in the browser,
-/// whose page installs the program they are for.
-pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> {
-    let Some(name) = &model.driver else {
-        anyhow::ensure!(
-            cfg!(target_arch = "wasm32") || model.driver_args.is_none(),
-            "model.driver_args: knobs of no driver; name it by `[model] driver` or `--driver`"
+/// A route names no driver there is, or what it names is no component, or
+/// its args have no JSON spelling.
+pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
+    let mut read: Vec<(String, (&'static [u8], &'static str))> = Vec::new();
+    let mut routes = Vec::new();
+    for (prefix, route) in &user.routes {
+        let spec = route.driver().trim();
+        let held = match read.iter().find(|(named, _)| named == spec) {
+            Some((_, held)) => *held,
+            None => {
+                let held = driver(spec)?;
+                tracing::info!(driver = spec, route = %prefix, "a driver is mounted");
+                read.push((spec.to_string(), held));
+                held
+            }
+        };
+        routes.push(Routed {
+            prefix: prefix.clone(),
+            driver: spec.to_string(),
+            component: held.0,
+            source: held.1,
+            args: route.args_json(&format!("routes.{prefix:?}.args"))?,
+        });
+    }
+    if routes.is_empty() {
+        tracing::info!(
+            "no `[routes]` mounts a driver: the HTTP API answers 404 but for `/_pie/*` \
+             (`--driver <file>.wasm` mounts one at `/`)"
         );
-        return Ok(None);
-    };
-    driver(name, model.driver_args_json()?).map(Some)
+    }
+    Ok(routes)
 }
 
-/// The driver `spec` names with `args` as its knobs: a path's component, or a
-/// name's, from where pie's drivers lie ([`daemon::paths::driver_component`]).
+/// The name a stock driver `spec` is looked up by among the install's
+/// drivers: `spec`, without its `.wasm` where it states one.
+fn stock_name(spec: &str) -> &str {
+    spec.strip_suffix(".wasm").unwrap_or(spec)
+}
+
+/// Whether `spec` names a driver by its path: it has a `/` or a `\`.
+fn is_path(spec: &str) -> bool {
+    spec.contains('/') || spec.contains('\\')
+}
+
+/// The driver `spec` names: a path's component, or a stock driver's, from
+/// where pie's drivers lie ([`daemon::paths::driver_component`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
-    let (path, component) = daemon::paths::driver_component(spec)?;
-    let (component, source) = held(spec, component, &path.display())?;
-    tracing::info!(driver = spec, path = %path.display(), "the driver of the HTTP API routes");
-    Ok(Driver {
-        name: spec.to_string(),
-        component,
-        source,
-        args,
-    })
+fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
+    let lookup = if is_path(spec) {
+        spec
+    } else {
+        stock_name(spec)
+    };
+    let (path, component) = daemon::paths::driver_component(lookup)?;
+    held(spec, component, &path.display())
 }
 
 /// `component`, read from `from` for the driver `spec`, held for the process
-/// with its digest: a process binds one driver.
+/// with its digest.
 fn held(
     spec: &str,
     component: Vec<u8>,
@@ -113,69 +142,92 @@ pub fn ship_drivers(names: Vec<String>, fetch: fn(&str) -> Result<Vec<u8>, Strin
     *SHIPPED.lock().expect("the drivers' lock is poisoned") = Some((names, fetch));
 }
 
-/// The driver the bundle ships by the name `spec`, fetched the first time a
-/// boot binds it.
+/// The driver the bundle ships as the file `spec`, fetched the first time a
+/// boot mounts it.
 #[cfg(target_arch = "wasm32")]
-fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
+fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     type Fetched = std::collections::BTreeMap<String, (&'static [u8], &'static str)>;
     static FETCHED: std::sync::Mutex<Fetched> = std::sync::Mutex::new(Fetched::new());
+    let name = stock_name(spec);
     let (names, fetch) = SHIPPED
         .lock()
         .expect("the drivers' lock is poisoned")
         .clone()
         .ok_or_else(|| anyhow::anyhow!("driver `{spec}`: the page ships no drivers"))?;
     anyhow::ensure!(
-        names.iter().any(|name| name == spec),
+        names.iter().any(|shipped| shipped == name),
         "driver `{spec}`: no such driver; the page ships {}",
         names.join(", ")
     );
     let known = FETCHED
         .lock()
         .expect("the drivers' lock is poisoned")
-        .get(spec)
+        .get(name)
         .copied();
-    let (component, source) = match known {
-        Some(held) => held,
+    match known {
+        Some(held) => Ok(held),
         None => {
-            let component = fetch(spec).map_err(|why| anyhow::anyhow!("driver `{spec}`: {why}"))?;
-            let fetched = held(spec, component, &format_args!("{spec}.wasm"))?;
+            let component = fetch(name).map_err(|why| anyhow::anyhow!("driver `{spec}`: {why}"))?;
+            let fetched = held(spec, component, &format_args!("{spec}"))?;
             FETCHED
                 .lock()
                 .expect("the drivers' lock is poisoned")
-                .insert(spec.to_string(), fetched);
-            fetched
+                .insert(name.to_string(), fetched);
+            Ok(fetched)
         }
-    };
-    tracing::info!(driver = spec, "the driver of the API routes");
-    Ok(Driver {
-        name: spec.to_string(),
-        component,
-        source,
-        args,
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn program_of(builtin: &builtins::Builtin) -> runtime::bootstrap::BuiltinProgram {
-    runtime::bootstrap::BuiltinProgram {
-        name: builtin.name,
-        component: builtin.component,
-        source: builtin.source,
     }
 }
 
-/// Every built-in inferlet, as `pie serve` registers them. The browser
+/// The files the runtime's own inferlets (`inferlets/<name>`) are shipped
+/// as, `share/pie/inferlets/<name>.wasm`, and the names the runtime launches
+/// each by: `prefill`, which runs a pass another worker offloads, and
+/// `warm`, which times the host cover before ready.
+#[cfg(not(target_arch = "wasm32"))]
+pub const RUNTIME_INFERLETS: [(&str, &str); 2] = [
+    ("prefill", runtime::offload::prefill::PROGRAM),
+    ("warm", runtime::bootstrap::WARM_PROGRAM),
+];
+
+/// Every built-in inferlet, as `pie serve` registers them: the runtime's own
+/// ([`RUNTIME_INFERLETS`]), each read once a process where
+/// [`daemon::paths::share_dirs`] finds it, and none where it is not (without
+/// `prefill` a worker runs no pass another offloads to it; without `warm`
+/// the host cover is the estimate; `pie doctor` says so). The browser
 /// registers none, so a wasm32 build carries none.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    builtins::all().iter().map(program_of).collect()
+    static BUILTINS: std::sync::OnceLock<Vec<runtime::bootstrap::BuiltinProgram>> =
+        std::sync::OnceLock::new();
+    BUILTINS
+        .get_or_init(|| {
+            RUNTIME_INFERLETS
+                .iter()
+                .filter_map(|&(file, name)| {
+                    let read = daemon::paths::inferlet_component(file)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|(path, component)| held(file, component, &path.display()));
+                    match read {
+                        Ok((component, source)) => Some(runtime::bootstrap::BuiltinProgram {
+                            name,
+                            component,
+                            source,
+                        }),
+                        Err(error) => {
+                            tracing::warn!(%error, inferlet = file, "a runtime inferlet is not installed");
+                            None
+                        }
+                    }
+                })
+                .collect()
+        })
+        .clone()
 }
 
 fn runtime_config(
     user: &config::Config,
     builtin_programs: Vec<runtime::bootstrap::BuiltinProgram>,
     model: runtime::bootstrap::ModelConfig,
-    driver: Option<Driver>,
+    routes: Vec<Routed>,
 ) -> Result<runtime::bootstrap::Config> {
     #[cfg(not(target_arch = "wasm32"))]
     let policy = {
@@ -186,23 +238,7 @@ fn runtime_config(
     #[cfg(target_arch = "wasm32")]
     let policy = None;
 
-    // The API routes run the driver configured, and nothing else for a
-    // model a program describes.
-    let served = runtime::catalog::served_program();
-    let program = served.as_ref().is_some_and(|d| d.program().is_some());
-    if driver.is_none() && program {
-        tracing::info!(
-            "no `[model] driver` is configured: the HTTP API routes answer 404; \
-             drivers/README.md lists each model's"
-        );
-    }
-    let builtin_programs =
-        runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program);
-    let driver_args = match driver {
-        Some(driver) => Some(driver.args),
-        None if user.model.driver_args.is_some() => Some(user.model.driver_args_json()?),
-        None => None,
-    };
+    let (builtin_programs, routes) = runtime::inferlet::routes::install(builtin_programs, &routes);
 
     let cache_dir = user.effective_cache_dir();
     #[cfg(not(target_arch = "wasm32"))]
@@ -223,7 +259,7 @@ fn runtime_config(
             .as_ref()
             .map(|dir| (dir.clone(), user.runtime.snapshot_budget.as_bytes())),
         builtin_programs,
-        driver_args,
+        routes,
         verbose: user.server.verbose,
         log_dir: None,
         telemetry: runtime::bootstrap::TelemetryConfig {
@@ -232,7 +268,6 @@ fn runtime_config(
             service_name: user.telemetry.service_name.clone(),
         },
         runtime: runtime::bootstrap::RuntimeConfig {
-            worker_threads: user.server.worker_threads,
             wasm_max_instances: user.sandbox.max_instances,
             wasm_max_memory_mb: user.sandbox.max_memory.as_mib() as usize,
             wasm_warm_memory_mb: user.sandbox.warm_memory.as_mib() as usize,
@@ -294,9 +329,6 @@ fn build_model(
                 chunks: g.caps.chunks.clone(),
                 windowed_state: g.caps.windowed_state,
                 disk_kept,
-                draft_block: g.caps.draft_block,
-                draft_mask_token: g.caps.draft_mask_token,
-                draft_proposals_from: g.caps.draft_proposals_from,
                 has_attn_page_mask: g.caps.has_attn_page_mask,
                 pages_per_lane: g.caps.pages_per_lane,
                 hold_for_arrivals: g.caps.hold_for_arrivals,
@@ -323,6 +355,7 @@ fn build_model(
                     max_patch_rows: g.caps.limits.max_patch_rows as usize,
                     max_clips: g.caps.limits.max_clips as usize,
                     max_voxel_rows: g.caps.limits.max_voxel_rows as usize,
+                    max_mask_bits: usize::try_from(g.caps.limits.mask_bits).unwrap_or(usize::MAX),
                     shapes: None,
                     readout_store: 0,
                 },
@@ -391,71 +424,73 @@ fn kept_disk(
 mod tests {
     use super::*;
 
-    fn config(model: &str) -> config::Config {
+    fn config(routes: &str) -> config::Config {
         config::Config::parse(&format!(
-            "[model]\nname = \"m\"\nsource = \"/no/such/weights.zt\"\n{model}\n\
-             [engine]\ntype = \"cpu\"\ndevice = [\"cpu:0\"]\n"
+            "[model]\nname = \"m\"\nweights = \"/no/such/weights.zt\"\n\
+             [engine]\ntype = \"cpu\"\ndevice = [\"cpu:0\"]\n[routes]\n{routes}\n"
         ))
         .unwrap_or_else(|e| panic!("{e:#}"))
     }
 
-    fn bound(model: &str) -> Result<Option<Driver>> {
-        configured_driver(&config(model).model)
+    fn mounted(routes: &str) -> Result<Vec<Routed>> {
+        configured_routes(&config(routes))
     }
 
     #[test]
-    fn a_driver_is_bound_by_name_or_by_path_with_its_args_as_stated() {
-        assert!(bound("").unwrap().is_none());
-        let named = bound("driver = \"chatml\"").unwrap().expect("bound");
-        assert!(named.component.starts_with(b"\0asm"));
-        assert_eq!(named.args, serde_json::json!({}));
+    fn a_route_mounts_a_driver_by_its_file_or_its_path_with_its_args() {
+        assert!(mounted("").unwrap().is_empty());
+        let named = mounted("\"/\" = \"chatml.wasm\"").unwrap();
+        assert_eq!(named[0].prefix, "/");
+        assert!(named[0].component.starts_with(b"\0asm"));
+        assert_eq!(named[0].args, serde_json::json!({}));
 
         let dir = tempfile::tempdir().unwrap();
         let mine = dir.path().join("mine.wasm");
         std::fs::write(&mine, b"\0asm\x0d\0\x01\0").unwrap();
-        let args = "driver_args = { thinks = false, tools = \"xml\", depth = { of = [1, 2.5] } }";
-        let own = bound(&format!("driver = {mine:?}\n{args}"))
-            .unwrap()
-            .expect("bound");
-        assert_eq!(own.component, b"\0asm\x0d\0\x01\0");
-        assert_eq!(
-            own.args,
-            serde_json::json!({"thinks": false, "tools": "xml", "depth": {"of": [1, 2.5]}})
+        let routes = format!(
+            "\"/custom/rerank\" = {{ driver = {mine:?}, args = {{ thinks = false, depth = {{ of = [1, 2.5] }} }} }}\n\
+             \"/v1/rerank\" = {mine:?}"
         );
-        // What is no component is refused, as are knobs with no driver.
+        let own = mounted(&routes).unwrap();
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].component, b"\0asm\x0d\0\x01\0");
+        // One file, read once, whatever routes mount it.
+        assert_eq!(own[0].component.as_ptr(), own[1].component.as_ptr());
+        assert_eq!(
+            own[0].args,
+            serde_json::json!({"thinks": false, "depth": {"of": [1, 2.5]}})
+        );
+        // What is no component is refused.
         std::fs::write(&mine, b"(module)").unwrap();
-        let why = bound(&format!("driver = {mine:?}")).unwrap_err();
+        let why = mounted(&format!("\"/\" = {mine:?}")).unwrap_err();
         assert!(
             why.to_string().contains("not a WebAssembly component"),
             "{why}"
         );
-        let why = bound(args).unwrap_err().to_string();
-        assert!(why.contains("knobs of no driver"), "{why}");
+    }
+
+    #[test]
+    fn a_stock_driver_is_named_with_or_without_its_extension() {
+        let routes = mounted("\"/\" = \"chatml\"\n\"/v1\" = \"chatml.wasm\"").unwrap();
+        assert_eq!(routes[0].component, routes[1].component);
     }
 
     #[test]
     fn a_missing_driver_is_refused_before_the_weights_are_looked_for() {
         for (driver, looked) in [
-            ("no_such", "share/pie/drivers/no_such.wasm"),
-            (
-                "no_such",
-                "drivers/target/wasm32-wasip3/release/no_such.wasm",
-            ),
-            ("no_such", "scripts/build-drivers.sh"),
+            ("no_such.wasm", "share/pie/drivers/no_such.wasm"),
+            ("no_such.wasm", "scripts/build-drivers.sh"),
             ("/no/such.wasm", "/no/such.wasm"),
         ] {
             let why = crate::boot::Embedded::load(
-                &config(&format!("driver = {driver:?}")),
+                &config(&format!("\"/\" = {driver:?}")),
                 crate::boot::Engine::None,
                 Vec::new(),
             )
             .err()
             .expect("refused");
             let why = format!("{why:#}");
-            assert!(
-                why.contains(&format!("no driver `{driver}`")) && why.contains(looked),
-                "{why}"
-            );
+            assert!(why.contains(looked), "{why}");
         }
     }
 }

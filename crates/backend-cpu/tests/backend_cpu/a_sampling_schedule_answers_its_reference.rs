@@ -6,8 +6,8 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::star::Package;
-use poem_ir::{Dtype, Platform};
+use poem::star::{Knobs, Program, Source};
+use poem_ir::Platform;
 use std::f64::consts::PI;
 
 /// The width of each schedule's row: Stable Audio's 256 (its releases
@@ -17,48 +17,39 @@ fn width(name: &str) -> usize {
 }
 
 const PROGRAM: &str = r#"
-load("lib/audio_schedules.poem", "cosine_times", "epss_sway_times", "exponential_sigmas", "falling_sway_times")
+load("./lib/audio_schedules.poem", "cosine_times", "epss_sway_times", "exponential_sigmas", "falling_sway_times")
 
-SPECS = [
-    spec("epss", template = template("raw"), tokenizer = tokenizer(), which = "epss"),
-    spec("falling", template = template("raw"), tokenizer = tokenizer(), which = "falling"),
-    spec("cosine", template = template("raw"), tokenizer = tokenizer(), which = "cosine"),
-    spec("exponential", template = template("raw"), tokenizer = tokenizer(), which = "exponential"),
-]
-
-def model(c, deploy):
+def model(which = "epss"):
     def forward(s, inputs):
-        if c.which == "epss":
+        if which == "epss":
             epss_sway_times(inputs, 64)
-        elif c.which == "falling":
+        elif which == "falling":
             falling_sway_times(inputs, 64)
-        elif c.which == "cosine":
+        elif which == "cosine":
             cosine_times(inputs, 64)
         else:
             exponential_sigmas(inputs, 256, 0.3, 500.0)
 
-    return module(struct(), forward)
+    return program(struct(), forward)
 "#;
 
-fn package() -> Package {
-    Package::new(
-        "schedules",
-        &[
-            ("schedules.poem", PROGRAM),
-            (
-                "lib/audio_schedules.poem",
-                include_str!("../../../../models/lib/audio_schedules.poem"),
-            ),
-        ],
-    )
-    .expect("the schedules package loads")
+fn source() -> Source {
+    Source::files([
+        ("schedules.poem", PROGRAM),
+        (
+            "lib/audio_schedules.poem",
+            include_str!("../../../../models/lib/audio_schedules.poem"),
+        ),
+    ])
+    .unwrap()
 }
 
 /// Each output of `name`'s lane, one row bound to `inputs`.
-fn fire(pkg: &Package, name: &str, inputs: Vec<(&'static str, f32)>) -> Vec<(String, Vec<f32>)> {
-    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
-    let trace = pkg
-        .trace(name, &deploy, name, Platform::Cuda)
+fn fire(source: &Source, name: &str, inputs: Vec<(&'static str, f32)>) -> Vec<(String, Vec<f32>)> {
+    let args =
+        poem::Args::parse([format!("which={name}").as_str()]).unwrap_or_else(|e| panic!("{e:#}"));
+    let trace = Program::open_with_args(source, "schedules.poem", &args)
+        .and_then(|p| p.trace(name, Platform::Cuda, &Knobs::default()))
         .unwrap_or_else(|e| panic!("{name}: {e:#}"));
     let mut fwd = Forward::new(trace.clone(), None, &|_: &str, _: usize| Vec::new())
         .expect("the host forward builds");
@@ -118,7 +109,7 @@ const EPSS: [(usize, &[u32]); 6] = [
 
 #[test]
 fn f5_tts_s_times_are_its_epss_and_sway() {
-    let pkg = package();
+    let pkg = source();
     for (n, coef) in [
         (32usize, -1.0f64),
         (16, -1.0),
@@ -142,7 +133,7 @@ fn f5_tts_s_times_are_its_epss_and_sway() {
 
 #[test]
 fn voxcpm_s_times_fall_from_one_swayed() {
-    let pkg = package();
+    let pkg = source();
     for (n, coef) in [(10usize, 1.0f64), (4, 0.0), (25, 1.0)] {
         let outs = fire(
             &pkg,
@@ -158,7 +149,7 @@ fn voxcpm_s_times_fall_from_one_swayed() {
 
 #[test]
 fn s3gen_s_times_are_cosine() {
-    let pkg = package();
+    let pkg = source();
     for n in [10usize, 2, 50] {
         let outs = fire(&pkg, "cosine", vec![("steps", n as f32)]);
         let want: Vec<f64> = (0..=n)
@@ -170,7 +161,7 @@ fn s3gen_s_times_are_cosine() {
 
 #[test]
 fn stable_audio_s_sigmas_are_exponential_and_its_timesteps_their_atan() {
-    let pkg = package();
+    let pkg = source();
     let (lo, hi) = (0.3f64.ln(), 500f64.ln());
     for n in [200usize, 100, 8, 1] {
         let outs = fire(&pkg, "exponential", vec![("steps", n as f32)]);

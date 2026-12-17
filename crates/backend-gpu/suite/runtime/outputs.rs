@@ -7,7 +7,7 @@ use std::path::Path;
 
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::channel::ChannelRegistration;
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
@@ -103,10 +103,15 @@ pub(super) fn write(path: &Path, planes: &BTreeMap<String, (Vec<u64>, Vec<f32>)>
         .iter()
         .map(|(name, shape, raw)| Object::leaf(name, shape.clone(), ztensor::Leaf::BF16, raw))
         .collect();
-    let stamp = Stamp::of(backend::NAME, NAME);
-    emit::write(path, &stamp, &BTreeMap::new(), 4096, &objects, |o, p, _| {
-        panic!("{o}/{p} is not streamed here")
-    })
+    let records = Records::canonical();
+    emit::write(
+        path,
+        &records,
+        &BTreeMap::new(),
+        4096,
+        &objects,
+        |o, p, _| panic!("{o}/{p} is not streamed here"),
+    )
     .expect("the artifact writes");
 }
 
@@ -346,6 +351,7 @@ pub(super) fn loaded_flight(
             ordinal: 0,
             frames_in_flight: frames,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     Some(Loaded {

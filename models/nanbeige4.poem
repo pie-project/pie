@@ -1,0 +1,130 @@
+# Nanbeige 4.3 as a program: `model(size)` is Nanbeige 4.3 of a size
+# (`SIZES`), `nanbeige4(c)` the model of dimensions `c`. A looped dense
+# transformer: its whole stack (pre-norm layers of full grouped-query
+# attention, rotated in full, and a SwiGLU MLP) runs `c.passes` times over
+# shared weights, each pass with keys and values of its own, and the final
+# norm closes each pass: the second pass reads the first's normed output,
+# the head the last's. Its weights state no dtype: the deployment's
+# precisions hold them; its kv rows are kept at the `kv_dtype` it is given,
+# else at the deployment's kv dtype. Read from Transformers' safetensors by
+# `importers/nanbeige4.star`; a miniature (`layers`) reads the first layers of
+# the whole model's checkpoint.
+
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
+
+# Nanbeige 4.3's tokenizer: SentencePiece-style BPE (byte fallback, a
+# leading space marker on the first segment), its 166100 pieces then 7
+# added tokens, each pinned where the release spells it.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 166107,
+    prepend = "first",
+    unk_id = 0,
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "<|im_start|>": 166100,
+        "<|im_end|>": 166101,
+        "<|endoftext|>": 166102,
+        "<think>": 166103,
+        "</think>": 166104,
+        "<tool_call>": 166105,
+        "</tool_call>": 166106,
+    },
+    # What the release opens every encoding with.
+    roles = {"bos": "<|im_start|>"},
+)
+
+# Grouped-query attention whose keys and values are a pass's own: `kv[p]`.
+
+def attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        # A pass's keys and values, two planes of its kv heads a token.
+        kv = [state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)) for _ in range(c.passes)],
+    )
+
+    def forward(s, x, inputs, positions, p):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv[p])
+        o = attend(q, inputs, s.kv[p], c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o(o)
+
+    return module(s, forward)
+
+def layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+    )
+
+    def forward(s, y, inputs, positions, p):
+        o = s.attn(s.attn_norm(y), inputs, positions, p)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def nanbeige4(c, layers = None):
+    """The Nanbeige 4 model of dimensions `c`, `layers` deep (`c.layers` if
+    none: a miniature reads its checkpoint's first layers); the head untied."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [layer(c) for _ in range(layers or c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for p in range(c.passes):
+            if p > 0:
+                y = s.final_norm(y)
+            for blk in s.layers:
+                y = blk(y, inputs, positions, p)
+        # The last pass's norm is a row's own: only the rows read out need it.
+        x = s.final_norm(ops.gather.rows(y, inputs.readout_rows()))
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    return program(
+        s,
+        forward,
+        dims = c,
+    )
+
+# The sizes: Nanbeige 4.3 3B (`Nanbeige/Nanbeige4.3-3B`), 22 layers looped
+# twice.
+SIZES = {
+    "3b": struct(
+        vocab = 166144,
+        hidden = 3072,
+        layers = 22,
+        passes = 2,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 10752,
+        theta = 120000000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "3b", layers = None, kv_dtype = None):
+    """Nanbeige 4.3 of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers, still looped
+    `passes` times), its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return nanbeige4(sized("Nanbeige 4.3", SIZES, size, layers = layers, kv_dtype = kv_dtype))

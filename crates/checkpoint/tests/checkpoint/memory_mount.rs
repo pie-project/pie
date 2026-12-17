@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
-use checkpoint::file::read::{parse_metadata, read_meta, verify_declared_files};
+use checkpoint::file::read::{parse_metadata, read_object, verify_declared_files};
 use checkpoint::file::zt;
 use checkpoint::plan::StorageTarget;
 use checkpoint::types::{DType, Encoding};
@@ -26,14 +26,6 @@ fn write_zt(path: &Path, wide: usize) -> (Vec<u8>, Vec<u8>) {
     let b = f32_bytes(&[9.0; 8]);
     let mut writer = ztensor::Writer::create(path).unwrap();
     writer
-        .add(
-            "__meta__/model/descriptor",
-            vec![DESCRIPTOR.len() as u64],
-            ztensor::Leaf::U8,
-            DESCRIPTOR,
-        )
-        .unwrap();
-    writer
         .add("a.weight", vec![2, 3], ztensor::Leaf::F32, &a)
         .unwrap();
     writer
@@ -50,6 +42,19 @@ fn write_zt(path: &Path, wide: usize) -> (Vec<u8>, Vec<u8>) {
             )
             .unwrap();
     }
+    // A canonical file takes its names in order: the configuration sorts
+    // after every weight here.
+    writer
+        .object("model/config", |o| {
+            o.shape(vec![DESCRIPTOR.len() as u64])
+                .term(ztensor::Leaf::U8)
+                .attributes(ztensor::format::cbor::Value::Map(vec![(
+                    ztensor::format::cbor::Value::Text(ztensor::vocab::PROFILE.to_string()),
+                    ztensor::format::cbor::Value::Text(ztensor::vocab::CONFIG.to_string()),
+                )]))
+                .bytes(DESCRIPTOR)
+        })
+        .unwrap();
     writer.finish().unwrap();
     (a, b)
 }
@@ -144,13 +149,11 @@ fn a_lazy_mount_reads_like_the_file() {
         assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
         assert_eq!(from_mount.tensors, from_file.tensors);
         assert_eq!(
-            read_meta(&from_mount, "model/descriptor").unwrap(),
-            read_meta(&from_file, "model/descriptor").unwrap()
+            read_object(&from_mount, "model/config").unwrap(),
+            read_object(&from_file, "model/config").unwrap()
         );
         assert_eq!(
-            read_meta(&from_mount, "model/descriptor")
-                .unwrap()
-                .as_deref(),
+            read_object(&from_mount, "model/config").unwrap().as_deref(),
             Some(DESCRIPTOR)
         );
         assert_eq!(zt::verify(fake).unwrap(), 3 + WIDE);
@@ -227,9 +230,7 @@ fn a_single_chunk_mount_reads_like_the_file() {
     assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
     assert_eq!(from_mount.tensors, from_file.tensors);
     assert_eq!(
-        read_meta(&from_mount, "model/descriptor")
-            .unwrap()
-            .as_deref(),
+        read_object(&from_mount, "model/config").unwrap().as_deref(),
         Some(DESCRIPTOR)
     );
     assert_eq!(zt::verify(fake).unwrap(), 3);
@@ -298,13 +299,11 @@ fn a_chunked_mount_reads_like_the_file() {
     assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
     assert_eq!(from_mount.tensors, from_file.tensors);
     assert_eq!(
-        read_meta(&from_mount, "model/descriptor").unwrap(),
-        read_meta(&from_file, "model/descriptor").unwrap()
+        read_object(&from_mount, "model/config").unwrap(),
+        read_object(&from_file, "model/config").unwrap()
     );
     assert_eq!(
-        read_meta(&from_mount, "model/descriptor")
-            .unwrap()
-            .as_deref(),
+        read_object(&from_mount, "model/config").unwrap().as_deref(),
         Some(DESCRIPTOR)
     );
     assert_eq!(zt::verify(fake).unwrap(), zt::verify(&real).unwrap());

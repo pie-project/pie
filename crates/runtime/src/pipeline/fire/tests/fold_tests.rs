@@ -212,13 +212,10 @@ fn a_fire_carrying_a_span_leaves_its_lag() {
         payload: Vec::new(),
         rows: 80,
         positions: Vec::new(),
-        prefix: Vec::new(),
-        placeholder: 0,
-        suffix: Vec::new(),
         row_end: 0,
         end: 0,
     });
-    let run = crate::pipeline::media::MatchedRun {
+    let run = crate::pipeline::media::BoundRun {
         lane: 0,
         anchor: 3,
         rows: 20,

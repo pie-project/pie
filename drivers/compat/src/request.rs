@@ -1,0 +1,622 @@
+//! The normalized chat request every protocol parses its wire format into.
+
+use crate::reply::Finish;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    /// A tool's result, replayed after the assistant turn that called it.
+    Tool,
+}
+
+/// One tool call, as the model emitted it or as the client replays it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The wire-level id: [`crate::call_id`] for a call the model made,
+    /// whatever the client sent for a replayed one.
+    pub id: String,
+    pub name: String,
+    /// The arguments as a JSON document.
+    pub arguments: String,
+}
+
+/// One part of a message's content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A picture: its index in [`Message::images`].
+    Image(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    /// The content as the client sent it: its texts and pictures, in order.
+    /// `content` and `images` say the same without the order between them;
+    /// [`Message::push_text`] and [`Message::push_image`] keep all three.
+    pub parts: Vec<Part>,
+    /// The texts of `parts`, joined.
+    pub content: String,
+    /// The reasoning an assistant turn carried (`reasoning_content`), which a
+    /// template that replays reasoning writes back inside its thinking block.
+    pub reasoning: String,
+    /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
+    pub images: Vec<Vec<u8>>,
+    /// Tool calls an assistant turn made (empty for every other role).
+    pub tool_calls: Vec<ToolCall>,
+    /// For a [`Role::Tool`] message: the name of the tool that answered.
+    pub tool_name: Option<String>,
+    /// For a [`Role::Tool`] message: the id of the call it answers, as the
+    /// client sent it. None where it sent none, or the API has none (Gemini).
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    /// A message with no content yet.
+    pub fn new(role: Role) -> Self {
+        Self {
+            role,
+            parts: Vec::new(),
+            content: String::new(),
+            reasoning: String::new(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_name: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// A message of one text.
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        let mut message = Self::new(role);
+        message.push_text(content);
+        message
+    }
+
+    /// Appends a text part.
+    pub fn push_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.content.push_str(&text);
+        self.parts.push(Part::Text(text));
+    }
+
+    /// Appends an encoded picture.
+    pub fn push_image(&mut self, bytes: Vec<u8>) {
+        self.parts.push(Part::Image(self.images.len()));
+        self.images.push(bytes);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    /// The model decides (the default when tools are given).
+    #[default]
+    Auto,
+    /// Tools are described but the model must not call one.
+    None,
+    /// The model must call some tool (grammar-forced).
+    Required,
+    /// The model must call this tool (grammar-forced).
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ResponseFormat {
+    #[default]
+    Text,
+    /// Any JSON object (grammar-forced).
+    JsonObject,
+    /// A JSON document matching this JSON Schema (grammar-forced).
+    JsonSchema(String),
+    /// Free text whose structures are grammar-forced once a trigger opens
+    /// them ([`crate::trigger`]).
+    StructuralTag(StructuralTag),
+}
+
+/// One structure of a [`StructuralTag`]: `begin`, a document `schema`
+/// admits, then `end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Structure {
+    pub begin: String,
+    /// A JSON Schema document.
+    pub schema: String,
+    pub end: String,
+}
+
+/// Structures the output may hold anywhere in free text, each opened by
+/// the first trigger its `begin` starts with: vLLM's and SGLang's
+/// `structural_tag`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralTag {
+    pub structures: Vec<Structure>,
+    pub triggers: Vec<String>,
+}
+
+impl StructuralTag {
+    /// Every trigger opens something, and every structure is opened by a
+    /// trigger.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.triggers.is_empty() || self.triggers.iter().any(String::is_empty) {
+            return Err("a structural tag needs non-empty triggers".into());
+        }
+        if let Some(lone) = self.structures.iter().find(|s| {
+            !self
+                .triggers
+                .iter()
+                .any(|t| s.begin.starts_with(t.as_str()))
+        }) {
+            return Err(format!(
+                "structure `{}` begins with none of the triggers",
+                lone.begin
+            ));
+        }
+        if let Some(idle) = self.triggers.iter().find(|t| {
+            !self
+                .structures
+                .iter()
+                .any(|s| s.begin.starts_with(t.as_str()))
+        }) {
+            return Err(format!("trigger `{idle}` begins no structure"));
+        }
+        Ok(())
+    }
+}
+
+/// How hard a thinking request asks the model to think; a template that
+/// states an instruction for it writes that into the system turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Xhigh,
+    High,
+    Medium,
+    Low,
+}
+
+/// Model reasoning ("thinking") for a request: on, off, or whatever the
+/// model does on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Thinking {
+    #[default]
+    ModelDefault,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatRequest {
+    pub messages: Vec<Message>,
+    /// A raw completion prompt: the text is tokenized as-is after the
+    /// model's prefix, with no chat template, and `messages` and `tools`
+    /// are empty.
+    pub raw_prompt: Option<String>,
+    /// A completion prompt given as token ids: used as they are, as vLLM
+    /// and SGLang do, with no prefix added.
+    pub prompt_tokens: Option<Vec<u32>>,
+    /// Tool definitions as JSON documents in the OpenAI function shape
+    /// (`{"type":"function","function":{"name":…,"parameters":…}}`), which
+    /// is what the chat templates embed verbatim.
+    pub tools: Vec<String>,
+    pub tool_choice: ToolChoice,
+    pub response_format: ResponseFormat,
+    pub sampling: Sampling,
+    pub max_tokens: usize,
+    /// Tokens generated before a stop token may end the generation; a stop
+    /// token sampled earlier is dropped and generation goes on.
+    pub min_tokens: usize,
+    /// Stop tokens never end the generation (they are dropped), so it runs
+    /// to `max_tokens` or a stop sequence.
+    pub ignore_eos: bool,
+    /// Stop sequences: generation ends when the content ends with one, and
+    /// it is cut from the content unless `include_stop_str_in_output`.
+    pub stop: Vec<String>,
+    pub stop_token_ids: Vec<u32>,
+    pub include_stop_str_in_output: bool,
+    pub thinking: Thinking,
+    /// None where the request states none: the model's own default.
+    pub effort: Option<Effort>,
+    /// The request states its effort as `none`, which switched
+    /// [`ChatRequest::thinking`] off unless the request also asked for
+    /// thinking by name: the two conflict, and a driver whose release refuses
+    /// the conflict reads it here.
+    pub effort_none: bool,
+    /// Whether the history's reasoning is replayed to the model
+    /// (`chat_template_kwargs.preserve_thinking`); None where the request
+    /// does not say: the template's own default. For a driver whose release
+    /// template reads it.
+    pub preserve_thinking: Option<bool>,
+    pub stream: bool,
+    pub return_token_ids: bool,
+    /// Which of a request's choices this is, 0 for the first: it keeps the
+    /// choices' tool-call ids apart.
+    pub choice: u32,
+    /// What the wire asks of the reply rather than of the generation.
+    pub options: Options,
+}
+
+/// What a request asks of its reply's shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// How many choices (OpenAI's `n`), each its own generation. A driver
+    /// does not continue a request of several: their tokens would
+    /// interleave in what its frames name.
+    pub n: u32,
+    /// A streamed reply ends with a usage chunk (`stream_options`).
+    pub include_usage: bool,
+    /// Logprob entries name tokens as `token_id:<id>`
+    /// (`return_tokens_as_token_ids`).
+    pub tokens_as_ids: bool,
+    /// A completion's text starts with its prompt.
+    pub echo: bool,
+    /// How many alternatives a completion's legacy `logprobs` lists carry.
+    pub legacy_logprobs: Option<u32>,
+    /// How many alternatives vLLM's `prompt_logprobs` carries, as asked
+    /// (a completion's sampling may score the prompt wider for its echo).
+    pub prompt_logprobs: Option<u32>,
+    /// A completion's prompt text, for its echo.
+    pub prompt: String,
+    /// Thought parts are returned (Gemini's `includeThoughts`).
+    pub include_thoughts: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            n: 1,
+            include_usage: false,
+            tokens_as_ids: false,
+            echo: false,
+            legacy_logprobs: None,
+            prompt_logprobs: None,
+            prompt: String::new(),
+            include_thoughts: false,
+        }
+    }
+}
+
+/// The cap when a request names none. OpenAI's default is "up to the
+/// context window"; an offline single-model server picks something finite
+/// so a runaway generation does not hold the KV pool forever.
+const DEFAULT_MAX_TOKENS: usize = 1024;
+
+impl ChatRequest {
+    pub fn new(messages: Vec<Message>) -> Self {
+        Self {
+            messages,
+            raw_prompt: None,
+            prompt_tokens: None,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            response_format: ResponseFormat::Text,
+            sampling: Sampling::default(),
+            max_tokens: DEFAULT_MAX_TOKENS,
+            min_tokens: 0,
+            ignore_eos: false,
+            stop: Vec::new(),
+            stop_token_ids: Vec::new(),
+            include_stop_str_in_output: false,
+            thinking: Thinking::ModelDefault,
+            effort: None,
+            effort_none: false,
+            preserve_thinking: None,
+            stream: false,
+            return_token_ids: false,
+            choice: 0,
+            options: Options::default(),
+        }
+    }
+
+    /// Whether the turn's `nth` token (from 1), `id`, ends it: how, and the
+    /// stop token the request asked for if that did. `stops` are the model's
+    /// own; `read` reads the token's text and answers whether a stop
+    /// sequence was in it.
+    pub fn read_token(
+        &self,
+        stops: &[u32],
+        id: u32,
+        nth: usize,
+        read: impl FnOnce() -> bool,
+    ) -> Option<(Finish, Option<u32>)> {
+        if stops.contains(&id) {
+            return (!self.ignore_eos && nth > self.min_tokens).then_some((Finish::Stop, None));
+        }
+        let asked = self.stop_token_ids.contains(&id) && nth > self.min_tokens;
+        if (!asked || self.include_stop_str_in_output) && read() {
+            return Some((Finish::StopSequence, None));
+        }
+        asked.then_some((Finish::StopSequence, Some(id)))
+    }
+
+    /// The request of the `index`-th choice: its own random stream. The
+    /// prompt is the same for every choice, so unstreamed only the first
+    /// scores it and the reply gives its scores to all. A request with no
+    /// seed keeps none: the driver draws each choice's.
+    pub fn choice_request(&self, index: u32) -> Self {
+        let mut req = self.clone();
+        req.sampling.seed = req
+            .sampling
+            .seed
+            .map(|seed| seed.wrapping_add(index.wrapping_mul(0x9e37_79b9)));
+        if index > 0 && !req.stream {
+            req.sampling.prompt_logprobs = None;
+        }
+        req.choice = index;
+        req
+    }
+
+    /// The tools the model may call: all of them, one of them, or none.
+    pub fn callable_tools(&self) -> Vec<String> {
+        match &self.tool_choice {
+            ToolChoice::None => Vec::new(),
+            ToolChoice::Named(name) => self
+                .tools
+                .iter()
+                .filter(|tool| tool_name(tool).as_deref() == Some(name.as_str()))
+                .cloned()
+                .collect(),
+            ToolChoice::Auto | ToolChoice::Required => self.tools.clone(),
+        }
+    }
+
+    pub fn forces_tool_call(&self) -> bool {
+        matches!(
+            self.tool_choice,
+            ToolChoice::Required | ToolChoice::Named(_)
+        )
+    }
+}
+
+/// The `function.name` (or top-level `name`) of a tool definition.
+fn tool_name(tool: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(tool).ok()?;
+    parsed
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| parsed.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string)
+}
+
+/// What a step's logprobs score (vLLM's `logprobs_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogprobsMode {
+    #[default]
+    RawLogprobs,
+    RawLogits,
+    ProcessedLogprobs,
+    ProcessedLogits,
+}
+
+impl LogprobsMode {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "raw_logprobs" => Self::RawLogprobs,
+            "raw_logits" => Self::RawLogits,
+            "processed_logprobs" => Self::ProcessedLogprobs,
+            "processed_logits" => Self::ProcessedLogits,
+            _ => return None,
+        })
+    }
+
+    /// Scores the row the draw was made from, not the model's.
+    #[must_use]
+    pub fn processed(self) -> bool {
+        matches!(self, Self::ProcessedLogprobs | Self::ProcessedLogits)
+    }
+
+    /// Lands the values themselves, not their log-softmax.
+    #[must_use]
+    pub fn logits(self) -> bool {
+        matches!(self, Self::RawLogits | Self::ProcessedLogits)
+    }
+}
+
+/// The most alternatives a step reports, as OpenAI caps `top_logprobs`.
+pub const MAX_TOP_LOGPROBS: u32 = 20;
+
+/// How each token is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sampling {
+    /// Draft with the model's drafter where it pays; on unless the request
+    /// turns it off.
+    pub speculative: bool,
+    /// Draft above temperature zero too; off unless the request asks for
+    /// speculation outright.
+    pub speculative_sampled: bool,
+    pub temperature: f32,
+    pub top_p: f32,
+    /// 0 means off.
+    pub top_k: u32,
+    /// `None`: the request names none, and the driver draws one fresh.
+    pub seed: Option<u32>,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    /// 1.0 means off.
+    pub repetition_penalty: f32,
+    /// Keep tokens at least this fraction as likely as the likeliest after
+    /// temperature; 0 means off.
+    pub min_p: f32,
+    /// Land each sampled token's logprob and this many likeliest
+    /// alternatives' (`Some(0)`: the sampled token's alone).
+    pub logprobs: Option<u32>,
+    pub logprobs_mode: LogprobsMode,
+    /// Score every prompt token after the first under the rows before it,
+    /// with its rank and this many likeliest alternatives (vLLM's
+    /// `prompt_logprobs`); a text prompt only.
+    pub prompt_logprobs: Option<u32>,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            speculative: true,
+            speculative_sampled: false,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: None,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            min_p: 0.0,
+            logprobs: None,
+            logprobs_mode: LogprobsMode::RawLogprobs,
+            prompt_logprobs: None,
+        }
+    }
+}
+
+impl Sampling {
+    /// A request's seed, folded to the sampler's 32 bits.
+    pub fn set_seed(&mut self, seed: i64) {
+        self.seed = Some((seed as u64 as u32) ^ ((seed as u64 >> 32) as u32));
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err("temperature must be a finite number >= 0".into());
+        }
+        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+            return Err("top_p must be in (0, 1]".into());
+        }
+        if !self.presence_penalty.is_finite() || !self.frequency_penalty.is_finite() {
+            return Err("penalties must be finite".into());
+        }
+        if !(self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0) {
+            return Err("repetition_penalty must be > 0".into());
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return Err("min_p must be in [0, 1]".into());
+        }
+        if [self.logprobs, self.prompt_logprobs]
+            .iter()
+            .any(|k| k.is_some_and(|k| k > MAX_TOP_LOGPROBS))
+        {
+            return Err(format!(
+                "logprobs are at most {MAX_TOP_LOGPROBS} alternatives a token"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callable_tools_follow_tool_choice() {
+        let a = r#"{"type":"function","function":{"name":"a"}}"#.to_string();
+        let b = r#"{"type":"function","function":{"name":"b"}}"#.to_string();
+        let mut req = ChatRequest::new(vec![]);
+        req.tools = vec![a.clone(), b.clone()];
+        assert_eq!(req.callable_tools(), vec![a.clone(), b.clone()]);
+        req.tool_choice = ToolChoice::Named("b".into());
+        assert_eq!(req.callable_tools(), vec![b.clone()]);
+        req.tool_choice = ToolChoice::None;
+        assert!(req.callable_tools().is_empty());
+        assert_eq!(tool_name(&a).as_deref(), Some("a"));
+        assert_eq!(tool_name(r#"{"name":"x"}"#).as_deref(), Some("x"));
+        assert_eq!(tool_name("not json"), None);
+    }
+
+    #[test]
+    fn logprobs_modes_go_by_vllms_names() {
+        assert_eq!(LogprobsMode::default(), LogprobsMode::RawLogprobs);
+        for (name, processed, logits) in [
+            ("raw_logprobs", false, false),
+            ("raw_logits", false, true),
+            ("processed_logprobs", true, false),
+            ("processed_logits", true, true),
+        ] {
+            let mode = LogprobsMode::from_name(name).unwrap();
+            assert_eq!(
+                (mode.processed(), mode.logits()),
+                (processed, logits),
+                "{name}"
+            );
+        }
+        assert_eq!(LogprobsMode::from_name("processed"), None);
+    }
+
+    #[test]
+    fn prompt_logprobs_past_the_cap_are_refused() {
+        let sampling = Sampling {
+            prompt_logprobs: Some(MAX_TOP_LOGPROBS + 1),
+            ..Sampling::default()
+        };
+        assert!(sampling.validate().is_err());
+    }
+
+    #[test]
+    fn a_turn_ends_at_the_models_stop_the_one_asked_for_or_a_stop_sequence() {
+        const STOP: u32 = 2;
+        const ASKED: u32 = 7;
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![ASKED];
+        let unread = || panic!("no part of the content");
+        assert_eq!(
+            req.read_token(&[STOP], STOP, 1, unread),
+            Some((Finish::Stop, None))
+        );
+        assert_eq!(
+            req.read_token(&[STOP], ASKED, 1, unread),
+            Some((Finish::StopSequence, Some(ASKED)))
+        );
+        assert_eq!(req.read_token(&[STOP], 5, 1, || false), None);
+        assert_eq!(
+            req.read_token(&[STOP], 5, 1, || true),
+            Some((Finish::StopSequence, None))
+        );
+
+        // Asked to be in the output, it is read first.
+        req.include_stop_str_in_output = true;
+        let mut read = 0;
+        let ended = req.read_token(&[STOP], ASKED, 1, || {
+            read += 1;
+            false
+        });
+        assert_eq!(
+            (ended, read),
+            (Some((Finish::StopSequence, Some(ASKED))), 1)
+        );
+    }
+
+    #[test]
+    fn a_stop_token_ends_nothing_short_of_the_tokens_asked_for() {
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![7];
+        req.min_tokens = 3;
+        for nth in 1..=3 {
+            assert_eq!(
+                req.read_token(&[2], 2, nth, || panic!("a stop's text")),
+                None
+            );
+            assert_eq!(req.read_token(&[2], 7, nth, || false), None);
+        }
+        assert!(req.read_token(&[2], 2, 4, || false).is_some());
+        assert!(req.read_token(&[2], 7, 4, || false).is_some());
+        req.ignore_eos = true;
+        assert_eq!(req.read_token(&[2], 2, 4, || false), None);
+    }
+
+    #[test]
+    fn a_seed_folds_and_each_choice_turns_it() {
+        let mut sampling = Sampling::default();
+        assert_eq!(sampling.seed, None);
+        sampling.set_seed(0x1_0000_0002);
+        assert_eq!(sampling.seed, Some(3));
+        let mut req = ChatRequest::new(vec![]);
+        req.sampling = sampling;
+        assert_eq!(req.choice_request(0).sampling.seed, Some(3));
+        assert_eq!(
+            req.choice_request(1).sampling.seed,
+            Some(3u32.wrapping_add(0x9e37_79b9))
+        );
+        assert_eq!(req.choice_request(2).choice, 2);
+        let unseeded = ChatRequest::new(vec![]);
+        assert_eq!(unseeded.choice_request(1).sampling.seed, None);
+    }
+}

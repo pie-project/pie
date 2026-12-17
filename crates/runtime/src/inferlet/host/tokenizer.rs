@@ -8,8 +8,11 @@ use wasmtime_wasi::WasiView;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use crate::model;
-use crate::model::tokenizers::{Handle, Named};
+use crate::model::tokenizers::Named;
 use pie::inferlet::tokenizer as wit;
+
+/// A guest's hold on one of the model's tokenizers.
+pub struct Handle(pub(crate) Arc<Named>);
 
 fn token_table<'a>(tokens: impl Iterator<Item = (u32, &'a [u8])>) -> Vec<wit::Token> {
     tokens

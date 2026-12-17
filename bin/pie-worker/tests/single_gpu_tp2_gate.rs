@@ -65,7 +65,6 @@ fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
     tp_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
-        &cuda_zt.display().to_string(),
         "--engine",
         "cuda",
         "--device",
@@ -84,6 +83,7 @@ fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
         "--controller",
         &cluster.controller_addr.to_string(),
     ]);
+    tp_cmd.args(common::served_by(&cuda_zt));
     let mut tp_proc = ProcessGuard::spawn_and_wait(
         &mut tp_cmd,
         "Cluster runtime ready",
