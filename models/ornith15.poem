@@ -56,7 +56,7 @@ SIZES = {
     ),
 }
 
-def model(size = "397b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
+def model(size = "397b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
     """Ornith 1.5 of the size `size` names (`SIZES`); the rest as Qwen 3.5's
     `sized_model` takes them."""
-    return sized_model("Ornith 1.5", SIZES, size, drafter, layers, experts, vision, kv_dtype)
+    return sized_model("Ornith 1.5", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype)
