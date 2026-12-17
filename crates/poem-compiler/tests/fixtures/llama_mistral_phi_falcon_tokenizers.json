@@ -149,7 +149,7 @@
  {
   "source": "microsoft/phi-4 tokenizer.json",
   "entries": [
-   "phi4_14b.poem"
+   "phi4(size=14b).poem"
   ],
   "vocab": 100352,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -165,7 +165,7 @@
  {
   "source": "microsoft/Phi-4-mini-instruct tokenizer.json",
   "entries": [
-   "phi4_mini_3p8b.poem"
+   "phi4(size=mini_3p8b).poem"
   ],
   "vocab": 200029,
   "split": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",

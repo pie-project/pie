@@ -262,9 +262,7 @@ template of its own.
 | `paddleocr_vl_1p8` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `paddleocr_vl_mini` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `phi4_14b` | `driver = "turns"` | `driver_args = { format = "phi4" }` |
-| `phi4_mini_3p8b` | `driver = "turns"` | `driver_args = { format = "phi4_mini" }` |
-| `phi4_mini_sim` | `driver = "turns"` | `driver_args = { format = "phi4_mini" }` |
+| `phi4` | `driver = "turns"` | `driver_args = { format = "phi4" }` |
 | `qwen25_0p5b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25_14b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25_1p5b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
