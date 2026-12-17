@@ -428,6 +428,7 @@ impl Run<'_> {
                     MropeForm::Interleaved => elemwise::rope::interleaved,
                     MropeForm::Blocked => elemwise::rope::blocked,
                     MropeForm::Split => elemwise::rope::split,
+                    MropeForm::Sections => elemwise::rope::sections,
                 };
                 let k_out_id = k_out.unwrap_or(*k);
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
@@ -439,6 +440,7 @@ impl Run<'_> {
                         MropeForm::Interleaved => "mrope_interleaved",
                         MropeForm::Blocked => "mrope_blocked",
                         MropeForm::Split => "mrope_split",
+                        MropeForm::Sections => "mrope_sections",
                     };
                     if self.try_elemwise_rope(
                         *q_out,

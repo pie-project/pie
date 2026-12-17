@@ -711,6 +711,62 @@ impl<B: GpuApi> Run<'_, B> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
+                        form: MropeForm::Sections,
+                        rotary_dim,
+                        ..
+                    },
+                ..
+            } => {
+                let ([q_t, k_t], window) = self.windowed([*q, *k]);
+                let (positions_t, pos0, _) = self.rowed(*positions);
+                if window.row0 == 0
+                    && pos0 == 0
+                    && self.try_elemwise_rope(
+                        *q,
+                        Some(*k),
+                        *positions,
+                        "mrope_sections",
+                        *head_dim,
+                        *rotary_dim,
+                        *rotary_dim / 2,
+                        *theta,
+                        false,
+                        false,
+                        *sections,
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                    )?
+                {
+                    return Ok(());
+                }
+                crate::kernels_slang::elemwise::rope::mrope_sections(
+                    self.ctx,
+                    q_t,
+                    k_t,
+                    positions_t,
+                    window,
+                    pos0,
+                    *sections,
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                )
+            }
+
+            Elemwise::Rope {
+                q,
+                k: Some(k),
+                positions,
+                head_dim,
+                theta,
+                freqs: None,
+                q_out: _,
+                k_out: _,
+                turn:
+                    poem_ir::Turn::Mrope {
+                        sections,
                         form: MropeForm::Blocked,
                         rotary_dim,
                         ..

@@ -1121,7 +1121,7 @@ def _floor_dtype_tag(dt):
         return 5
     return -1
 
-# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, last, yarn)
+# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _rocm_elemwise_rope(call, dev):
     if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
         return None
@@ -1227,7 +1227,7 @@ def _rocm_elemwise_rope(call, dev):
             ],
         )
 
-    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
         if not has_k or call.dtype("k") != dtype.bf16:
             return None
         k_width = call.cols("k")
@@ -1249,7 +1249,11 @@ def _rocm_elemwise_rope(call, dev):
         entry = (
             "::pie::elemwise::rope_mrope"
             if mode == "mrope_interleaved"
-            else ("::pie::elemwise::rope_mrope_blocked" if mode == "mrope_blocked" else "::pie::elemwise::rope_mrope_split")
+            else (
+                "::pie::elemwise::rope_mrope_blocked"
+                if mode == "mrope_blocked"
+                else ("::pie::elemwise::rope_mrope_sections" if mode == "mrope_sections" else "::pie::elemwise::rope_mrope_split")
+            )
         )
         return launch(
             source = "rocm/elemwise/rope_mrope.hip",
