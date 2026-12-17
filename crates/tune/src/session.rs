@@ -18,6 +18,9 @@ pub struct SessionOptions {
     pub dissect: Vec<u32>,
     pub rates: bool,
     pub mix: Option<String>,
+    /// The architecture serving the check models, and its arguments.
+    pub arch: Option<String>,
+    pub args: Vec<String>,
 }
 
 fn short_path(path: &Path) -> String {
@@ -74,6 +77,14 @@ pub fn run_session(
         Some(text) => Mix::parse(text)?,
         None => Mix::default(),
     };
+    let arch = match &opts.arch {
+        Some(file) => Some(runtime::arch::Arch::new(
+            file,
+            runtime::arch::parse_args(&opts.args)?,
+        )),
+        None if opts.args.is_empty() => None,
+        None => return Err("`-a` states arguments of no `--arch`".to_string()),
+    };
     let mut check = opts.check.clone();
     check.extend(opts.check_estimate.iter().flatten().cloned());
     let req = TuneRequest {
@@ -85,6 +96,7 @@ pub fn run_session(
         dissect: &opts.dissect,
         rates: opts.rates,
         mix,
+        arch: arch.as_ref(),
         ..TuneRequest::at(target_profiles, cache_dir, &cache)
     };
     if req.check_estimate {

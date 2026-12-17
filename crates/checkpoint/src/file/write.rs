@@ -55,7 +55,6 @@ pub struct Writer {
     open: Option<Open>,
     groups: BTreeMap<String, Group>,
     member_of: BTreeMap<String, String>,
-    plane_of: BTreeMap<String, ztensor::format::plane_of::PlaneOf>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
     serving: Option<Records>,
@@ -63,6 +62,10 @@ pub struct Writer {
 
 struct Group {
     planes: Vec<String>,
+    /// The object's term where its codes' own type does not state it: a
+    /// format whose codes are plain elements, its scales a plane beside
+    /// them (block FP8).
+    term: Option<ztensor::Term>,
 }
 
 struct Open {
@@ -164,9 +167,7 @@ impl Writer {
             let source = ztensor::Source::open(path).map_err(Error::from)?;
             if let Some(Value::Map(entries)) = source.attributes() {
                 for (key, value) in entries {
-                    if let (Value::Text(key), Value::Text(value)) = (key, value)
-                        && !crate::layout::is_record_key(key)
-                    {
+                    if let (Value::Text(key), Value::Text(value)) = (key, value) {
                         carried.insert(key.clone(), value.clone());
                     }
                 }
@@ -191,7 +192,6 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
-            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: carried,
@@ -222,7 +222,6 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
-            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
@@ -251,7 +250,6 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
-            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             metadata: metadata.clone(),
             serving: None,
@@ -267,20 +265,21 @@ impl Writer {
         })
     }
 
-    /// States what the object `name` stands for in the weight it is a
-    /// plane of (`ztensor::format::plane_of`), beside what its type states.
-    pub fn plane_of(
-        &mut self,
-        name: impl Into<String>,
-        plane_of: ztensor::format::plane_of::PlaneOf,
-    ) {
-        self.plane_of.insert(name.into(), plane_of);
-    }
-
     pub fn group(
         &mut self,
         object: impl Into<String>,
         planes: impl IntoIterator<Item = String>,
+    ) -> Result<(), Error> {
+        self.group_as(object, planes, None)
+    }
+
+    /// [`Writer::group`], the object typed `term` where its codes' type
+    /// does not state its format.
+    pub fn group_as(
+        &mut self,
+        object: impl Into<String>,
+        planes: impl IntoIterator<Item = String>,
+        term: Option<ztensor::Term>,
     ) -> Result<(), Error> {
         let object = object.into();
         let planes: Vec<String> = planes.into_iter().collect();
@@ -304,7 +303,7 @@ impl Writer {
             }
             self.member_of.insert(plane.clone(), object.clone());
         }
-        self.groups.insert(object, Group { planes });
+        self.groups.insert(object, Group { planes, term });
         Ok(())
     }
 
@@ -379,8 +378,8 @@ impl Writer {
             None => vec![decl.name.clone()],
         };
         let mut described = object_of(decl)?;
-        if let Some(plane_of) = self.plane_of.get(&decl.name) {
-            described.attributes = Some(plane_of.with(described.attributes.take()));
+        if let Some(term) = self.groups.get(&decl.name).and_then(|g| g.term.clone()) {
+            described.term = Some(term);
         }
         let shape: Vec<u64> = decl
             .shape
@@ -568,8 +567,8 @@ impl Writer {
             .canonical(false)
             .publish(&sharding.root)
             .map_err(Error::from)?;
-        if let Some(records) = self.serving.take() {
-            root.set_attributes(serving_attributes(&records, &sharding.attributes)?);
+        if self.serving.take().is_some() {
+            root.set_attributes(serving_attributes(&sharding.attributes));
         } else if !sharding.attributes.is_empty() {
             root.set_attributes(text_map(&sharding.attributes));
         }
@@ -603,8 +602,8 @@ impl Writer {
         let serving = self.serving.take();
         let metadata = std::mem::take(&mut self.metadata);
         let mut writer = self.writer.take().expect("writer present");
-        if let Some(records) = serving {
-            writer.set_attributes(serving_attributes(&records, &metadata)?);
+        if serving.is_some() {
+            writer.set_attributes(serving_attributes(&metadata));
         }
         writer.finish().map_err(Error::from)?;
         Ok(())
@@ -630,23 +629,14 @@ pub(crate) fn pad_to(
     Ok(())
 }
 
-/// The attributes of a serving artifact: its `records`, and beside them
-/// the provenance `metadata`, none of it under a record's key.
-pub(crate) fn serving_attributes(
-    records: &Records,
-    metadata: &BTreeMap<String, String>,
-) -> Result<Value, Error> {
-    let mut entries = records.encode();
-    for (key, value) in metadata {
-        if crate::layout::is_record_key(key) {
-            return Err(Error::Checkpoint(format!(
-                "the provenance key {key:?} is a key a serving artifact's records are \
-                 written under, so this artifact would carry two answers for it"
-            )));
-        }
-        entries.push((Value::Text(key.clone()), Value::Text(value.clone())));
-    }
-    Ok(Value::Map(entries))
+/// The attributes of a serving artifact: its provenance `metadata`.
+pub(crate) fn serving_attributes(metadata: &BTreeMap<String, String>) -> Value {
+    Value::Map(
+        metadata
+            .iter()
+            .map(|(key, value)| (Value::Text(key.clone()), Value::Text(value.clone())))
+            .collect(),
+    )
 }
 
 pub fn write_zt(

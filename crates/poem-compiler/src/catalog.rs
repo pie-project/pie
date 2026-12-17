@@ -71,12 +71,6 @@ impl Deployment {
     ) -> Result<Deployment, Refused> {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
-        if artifact_formats(src).map_err(|e| said(&e))?.is_some() {
-            return Err(said(
-                &"this checkpoint is an artifact, laid out at load for the platform it serves \
-                  on (`Deployment::of_canonical`)",
-            ));
-        }
         let parts = program
             .serving_parts(src, None, drafter)
             .map_err(|e| said(&e))?;
@@ -165,7 +159,6 @@ impl Deployment {
         };
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
-        let objects: BTreeSet<&str> = formats.keys().map(String::as_str).collect();
         let mut tried = Vec::new();
         for candidate in candidates {
             let mut serving = parts.clone();
@@ -224,24 +217,8 @@ impl Deployment {
             Arc::get_mut(&mut served.served)
                 .expect("one owner yet")
                 .stored = Stored::Canonical;
-            // What the served weights read, by their canonical names.
-            let s = served.program();
-            let read: BTreeSet<String> = s
-                .program
-                .declared_weights(&s.knobs)
-                .map_err(|e| said(&e))?
-                .into_iter()
-                .map(|w| w.name)
-                .collect();
-            let unread: Vec<&str> = objects
-                .iter()
-                .filter(|o| !read.contains(**o))
-                .copied()
-                .collect();
-            if !unread.is_empty() {
-                tried.push(format!("{candidate:?}: reads none of {unread:?}"));
-                continue;
-            }
+            // Its tensors bound by name: one it reads and the file lacks is
+            // refused by name; one it reads none of is left on disk.
             match served.contract(src, platform) {
                 Ok(_) => return Ok(served),
                 Err(why) => tried.push(format!("{candidate:?}: {why}")),
@@ -743,18 +720,8 @@ pub const RANKS: [u32; 3] = [2, 4, 8];
 /// The contract `trace`'s params land from `checkpoint`, a raw checkpoint,
 /// by: the import contract of the program target `trace` names.
 pub fn contract_for(trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-    let said = |error: &dyn std::fmt::Display| format!("{error:#}");
     let source = checkpoint::file::snapshot::open(checkpoint)
         .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-    if checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| said(&e))?
-        .is_some()
-    {
-        return Err(format!(
-            "{checkpoint:?} is an artifact `ztensor import` wrote, which serves by the \
-             program entry it was imported for, not by this build's catalog"
-        ));
-    }
     let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
     let deployment = parse(base_name).ok_or_else(|| {
         format!(

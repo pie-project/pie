@@ -440,19 +440,17 @@ fn importers() -> Vec<PathBuf> {
 }
 
 /// Serves the architecture `arch` names under its arguments over the
-/// checkpoint at `checkpoint` (an artifact `ztensor import` wrote), as the
-/// checkpoint stores it, its kv at `args.kv_dtype`, else the model's own:
-/// the deployment every lookup by its name finds from now on. An artifact
-/// is laid out for `platform` at load; one imported for another architecture or other arguments is refused by
-/// name, and one imported from an edited program serves with a warning.
+/// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
+/// own: the deployment every lookup by its name finds from now on. A `.zt`
+/// is a container of tensors the program binds by name, each laid out for
+/// `platform` at load: arguments that read fewer of them (fewer layers)
+/// serve, and a tensor the program reads and the file lacks is refused by
+/// name. A release is read through the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
-    let said = &arch.file;
-    let source = checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     let kv = arch.kv()?;
     let program = arch.open()?;
     // Named by its entry and its arguments, as an import spells it.
@@ -461,43 +459,21 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
-    let recorded = arch.recorded_args();
-    if let Some(source) = &source {
-        source
-            .check(arch.file_name(), &recorded, "")
-            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    }
     let src = checkpoint::file::snapshot::open(checkpoint)
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
-    let formats = checkpoint::file::formats::artifact_formats(&src)
-        .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    let deployment = match formats {
-        // A canonical artifact states no layout: each platform lays its
-        // weights out, and each rank cuts its share, at load.
-        // One that records no architecture it was imported for is imported
-        // again: it is served by the one it names.
-        Some(_) if source.is_none() => {
-            return Err(Refused(format!(
-                "{checkpoint:?} states no architecture it was imported for; import it again \
-                 with `ztensor import --arch <file.poem>`"
-            )));
-        }
-        Some(formats) => {
-            let platform = platform.ok_or_else(|| {
-                Refused(format!(
-                    "{checkpoint:?} is an artifact, laid out for the platform it is served \
-                     on, and the boot names none"
-                ))
-            })?;
-            Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
-        }
-        None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
+    let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
+        let formats = checkpoint::file::formats::artifact_formats(&src)
+            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
+        let platform = platform.ok_or_else(|| {
+            Refused(format!(
+                "{checkpoint:?} is laid out at load for the platform it is served on, and \
+                 the boot names none"
+            ))
+        })?;
+        Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+    } else {
+        Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };
-    if let Some(source) = &source
-        && let Ok(Some(warning)) = source.check(arch.file_name(), &recorded, &deployment.digest())
-    {
-        tracing::warn!(?checkpoint, "{warning}");
-    }
     serve(deployment.clone());
     Ok(deployment)
 }

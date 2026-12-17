@@ -49,7 +49,7 @@ pub struct Settings {
     /// such as Android where OS cache detection has no `$HOME`).
     pub cache_dir: Option<PathBuf>,
     /// See [`crate::config::ModelConfig::arch`]: the architecture serving the
-    /// artifact (`qwen35.poem`), as it was imported for.
+    /// artifact (`qwen35.poem`).
     pub arch: Option<String>,
     /// See [`crate::config::ModelConfig::args`]: its arguments
     /// (`{"size": "d0p8b"}`).
