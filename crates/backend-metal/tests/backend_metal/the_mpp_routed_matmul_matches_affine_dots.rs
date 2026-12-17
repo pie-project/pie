@@ -129,6 +129,7 @@ moe.tile_rows = [
             };
             let bank = Bank {
                 mpp_codes: None,
+                gains: None,
                 codes: at(0, columns, k, Dtype::U4g64),
                 scales: at(1, columns, groups, Dtype::Bf16),
                 biases: Some(at(2, columns, groups, Dtype::Bf16)),

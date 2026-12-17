@@ -38,6 +38,7 @@ SPECS = [
             schema(weights = dtype.bf16, kv = dtype.bf16),
             # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
             schema(weights = dtype.bf16, kv = dtype.e4m3),
+            schema(weights = dtype.u4g64, kv = dtype.bf16),
             # compressed-tensors per-channel FP8 (RedHatAI/Qwen3-*-FP8-dynamic): a
             # factor a row against e4m3 activations in 1x128 blocks (finer than the
             # release's per-token), keys and values e4m3 as vLLM serves it on B200.

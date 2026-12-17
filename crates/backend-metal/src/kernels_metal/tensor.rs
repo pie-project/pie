@@ -255,6 +255,11 @@ pub struct Bank {
 
     pub biases: Option<Tensor>,
 
+    /// An NVFP4 bank's tensor scales: one f32 a row of codes, under every
+    /// e4m3 scale of that row (a bank's experts keep their own). `None` for
+    /// every other bank.
+    pub gains: Option<Tensor>,
+
     pub group: u32,
 
     pub bits: u32,
@@ -265,9 +270,39 @@ pub struct Bank {
     pub ld: u32,
 }
 
+/// How a quantized bank's codes read: each format's code, block and scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankFormat {
+    /// Unsigned codes times a bf16 scale plus a bf16 zero point a group.
+    Affine,
+    /// OCP MXFP4: e2m1 codes, two a byte, under an e8m0 exponent a 32.
+    Mxfp4,
+    /// NVFP4: e2m1 codes, two a byte, under an e4m3 scale a 16, each scale
+    /// under its row's f32 tensor scale ([`Bank::gains`]).
+    Nvfp4,
+    /// OCP MXFP8: e4m3 codes, one a byte, under an e8m0 exponent a 32.
+    Mxfp8,
+}
+
 impl Bank {
     #[must_use]
     pub const fn affine(&self) -> bool {
         self.biases.is_some()
+    }
+
+    /// The format of this bank's codes, by its planes: zero points make it
+    /// affine, tensor scales NVFP4; e8m0 exponents a 32 make it MXFP4 at four
+    /// bits and MXFP8 at eight. `None` for a bank of no format the routed
+    /// kernels read.
+    #[must_use]
+    pub fn format(&self) -> Option<BankFormat> {
+        let exponents = matches!(self.scales.dtype, Dtype::E8m0 | Dtype::U8);
+        match (self.biases, self.gains, self.group, self.bits) {
+            (Some(_), None, _, _) => Some(BankFormat::Affine),
+            (None, Some(_), 16, 4) if self.scales.dtype == Dtype::E4m3 => Some(BankFormat::Nvfp4),
+            (None, None, 32, 4) if exponents => Some(BankFormat::Mxfp4),
+            (None, None, 32, 8) if exponents => Some(BankFormat::Mxfp8),
+            _ => None,
+        }
     }
 }
