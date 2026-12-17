@@ -1,7 +1,7 @@
 # Golden harness
 
 How `../*.expected.json` were made. `scenarios.py` writes the scenarios;
-it is not compiled with `inferlet-wire`.
+it is not compiled with the driver.
 
 The expected values are not hand-written. They are what the compat
 inferlets (`compat`, `compat-openai`, `compat-anthropic`, `compat-gemini`,
