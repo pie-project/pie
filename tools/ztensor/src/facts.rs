@@ -1,66 +1,22 @@
 use std::path::Path;
 
+/// What a served program states of itself beyond its weights: what it
+/// publishes to its guests (`model(..., meta = ...)`), and the inputs and
+/// switches its trace binds.
 #[derive(serde::Serialize)]
-pub struct GenerativeFacts {
-    pub latent: Option<Latent>,
-    pub schedule: Option<Schedule>,
-    /// What a program states by name for its guests (`model(..., facts =
-    /// ...)`), `name = value` each.
-    pub facts: Vec<String>,
+pub struct ServedFacts {
+    /// Its meta, as JSON.
+    pub meta: serde_json::Value,
     /// `inputs` and `switches` are traced by `ztensor info`.
     pub inputs: Vec<String>,
     pub switches: Vec<String>,
 }
 
-#[derive(serde::Serialize)]
-pub struct Latent {
-    pub channels: u32,
-    pub spatial_compression: u32,
-    pub temporal_compression: u32,
-}
-
-#[derive(serde::Serialize)]
-pub struct Schedule {
-    pub kind: String,
-    pub shift: f32,
-    pub train_steps: u32,
-    pub boundary: Option<f32>,
-    pub pinned_sigmas: Vec<f32>,
-}
-
-fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<GenerativeFacts> {
-    let Some(generative) = deployment.try_generative().ok()? else {
-        let facts = deployment.facts().ok()?;
-        return (!facts.is_empty()).then(|| GenerativeFacts {
-            latent: None,
-            schedule: None,
-            facts: facts
-                .iter()
-                .map(|(name, value)| format!("{name} = {}", told(value)))
-                .collect(),
-            inputs: Vec::new(),
-            switches: Vec::new(),
-        });
-    };
-    Some(GenerativeFacts {
-        latent: generative.latent.map(|l| Latent {
-            channels: l.channels,
-            spatial_compression: l.spatial_compression,
-            temporal_compression: l.temporal_compression,
-        }),
-        schedule: generative.schedule.as_ref().map(|s| Schedule {
-            kind: match s.kind {
-                poem::generative::ScheduleKind::Flow => "flow",
-                poem::generative::ScheduleKind::Epsilon => "epsilon",
-                poem::generative::ScheduleKind::V => "v-prediction",
-            }
-            .to_string(),
-            shift: s.shift,
-            train_steps: s.train_steps,
-            boundary: s.boundary,
-            pinned_sigmas: s.pinned_sigmas.clone(),
-        }),
-        facts: Vec::new(),
+fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<ServedFacts> {
+    let meta: serde_json::Value = serde_json::from_str(&deployment.meta()).ok()?;
+    let stated = meta.as_object().is_some_and(|m| !m.is_empty());
+    stated.then(|| ServedFacts {
+        meta,
         inputs: Vec::new(),
         switches: Vec::new(),
     })
@@ -72,7 +28,7 @@ pub fn of_artifact(
     artifact: &Path,
     entry: Option<&str>,
     platform: poem::Platform,
-) -> Option<GenerativeFacts> {
+) -> Option<ServedFacts> {
     let served = runtime::catalog::serve_program(entry?, artifact, None, Some(platform));
     runtime::catalog::clear_program();
     let served = served.ok()?;
@@ -85,7 +41,7 @@ pub fn of_artifact(
 }
 
 #[cfg(test)]
-pub fn of(deployment: Option<&str>) -> Option<GenerativeFacts> {
+pub fn of(deployment: Option<&str>) -> Option<ServedFacts> {
     let deployment = poem_compiler::catalog::parse(deployment?)?;
     from_deployment(&deployment)
 }
@@ -94,20 +50,6 @@ pub fn of(deployment: Option<&str>) -> Option<GenerativeFacts> {
 pub fn traced(deployment: &str) -> Option<poem::Trace> {
     let deployment = poem_compiler::catalog::parse(deployment)?;
     deployment.try_trace(poem::Platform::Cuda).ok()
-}
-
-/// A stated fact's value as a program writes it.
-fn told(value: &poem::facts::FactValue) -> String {
-    use poem::facts::FactValue;
-    let list = |items: Vec<String>| format!("[{}]", items.join(", "));
-    match value {
-        FactValue::Flag(b) => if *b { "True" } else { "False" }.to_string(),
-        FactValue::Int(i) => i.to_string(),
-        FactValue::Float(f) => format!("{f:?}"),
-        FactValue::Text(t) => format!("{t:?}"),
-        FactValue::Ints(is) => list(is.iter().map(ToString::to_string).collect()),
-        FactValue::Floats(fs) => list(fs.iter().map(|f| format!("{f:?}")).collect()),
-    }
 }
 
 /// `name = value|value|...`, the first value the default.
@@ -137,7 +79,7 @@ pub fn inputs(trace: &poem::Trace) -> Vec<String> {
         .collect()
 }
 
-impl GenerativeFacts {
+impl ServedFacts {
     /// Whether it binds the `latents` and `timestep` inputs `text-to-media` drives.
     #[cfg(test)]
     pub fn text_to_image(&self) -> bool {
@@ -145,32 +87,15 @@ impl GenerativeFacts {
             .iter()
             .all(|name| self.inputs.iter().any(|input| input.starts_with(name)))
     }
-}
 
-impl Latent {
-    pub fn line(&self) -> String {
-        let temporal = if self.temporal_compression > 1 {
-            format!(", /{} frames", self.temporal_compression)
-        } else {
-            String::new()
-        };
-        format!(
-            "{} ch, /{} px{temporal}",
-            self.channels, self.spatial_compression
-        )
-    }
-}
-
-impl Schedule {
-    pub fn line(&self) -> String {
-        let mut line = format!("{}, shift {:.2}", self.kind, self.shift);
-        if !self.pinned_sigmas.is_empty() {
-            line.push_str(&format!(", {} pinned sigmas", self.pinned_sigmas.len()));
-        }
-        if let Some(boundary) = self.boundary {
-            line.push_str(&format!(", handover at sigma {boundary:.3}"));
-        }
-        line
+    /// Its meta's top-level entries, `key = value` each, a value as JSON.
+    pub fn meta_lines(&self) -> Vec<String> {
+        self.meta
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| format!("{key} = {value}"))
+            .collect()
     }
 }
 
@@ -199,21 +124,14 @@ mod tests {
             "{:?}",
             facts.switches
         );
-        // A program states its latent space as named facts, and computes its
-        // schedule in its `schedule` reading, stating none.
-        assert!(facts.latent.is_none() && facts.schedule.is_none());
-        assert!(
-            facts
-                .facts
-                .contains(&"latent.spatial_compression = 8".to_string()),
-            "{:?}",
-            facts.facts
+        // A program publishes its latent space in its meta, and computes its
+        // schedule in its `schedule` reading, publishing none.
+        assert_eq!(
+            facts.meta["latent"]["spatial_compression"], 8,
+            "{}",
+            facts.meta
         );
-        assert!(
-            !facts.facts.iter().any(|f| f.starts_with("schedule.")),
-            "{:?}",
-            facts.facts
-        );
+        assert!(facts.meta.get("schedule").is_none(), "{}", facts.meta);
         assert!(
             facts.inputs.contains(&"latents[voxel, 32]".to_string()),
             "{:?}",
@@ -224,8 +142,8 @@ mod tests {
     fn a_text_row_reports_nothing_here() {
         let text = runtime::catalog::deployments()
             .into_iter()
-            .find(|deployment| deployment.try_generative().ok().flatten().is_none())
-            .expect("the catalog ships text rows");
+            .find(|deployment| deployment.meta() == "{}")
+            .expect("the catalog ships rows publishing nothing");
         assert!(of(Some(&text.name)).is_none());
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());

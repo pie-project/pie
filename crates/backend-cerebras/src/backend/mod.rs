@@ -543,9 +543,6 @@ impl Engine for CerebrasEngine {
             // (a lane missing a ring's launch waits it out)
             hold_for_arrivals: self.ring.is_some(),
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 1,
             // One sequence a cache runs causal attention only: no mask port.
             ports: PortMask::DEVICE_GEOMETRY,
             geometry: GeometryClass::DeviceGeometry,

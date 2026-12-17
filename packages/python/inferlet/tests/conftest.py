@@ -52,27 +52,20 @@ def _make_model() -> types.ModuleType:
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
     m.RowCount = RowCountExactStub | RowCountMultipleStub
-    m.Fact = FactStub
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
-    m.architecture = lambda: "qwen3_5"
+    m.meta = lambda: "{}"
     m.output_vocab_size = lambda: 151936
     m.kv_page_size = lambda: 16
     m.frame_size = lambda: 1
     m.channel_capacity = lambda: 8
     m.rs_state_size = lambda: 4096
     m.run_ahead_window = lambda: 4
-    m.facts = lambda: []
-    m.draft_depth = lambda: 0
     m.switches = lambda: [SwitchDeclStub("mode", ["encode", "denoise"])]
     m.lane = _lane
     return m
 
 
-@dataclass
-class FactStub:
-    name: str
-    value: object
 
 
 @dataclass

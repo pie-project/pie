@@ -18,6 +18,14 @@ load("./schedules.poem", "pinned_flow_sigmas")
 load("./staged.poem", "via")
 load("./text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 
+def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
+    """A prompt as the text reading `reading` writes it, for a guest to
+    make a denoiser input of (`meta["conditions"]`): tokenized by the
+    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
+    ids, its `output` read out: every row, or the row of its last token
+    (`rows = "end"`), where a CLIP pools."""
+    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
+
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep or pooled CLIP conditioning."""
     s = struct(
@@ -816,33 +824,40 @@ def sd35(c):
     # T5's width, then T5's rows; and the two CLIPs' projected rows at their
     # end of text, side by side. Each is read in its own tokenizer, so a
     # miniature, which has none, states none.
-    clip = lambda reading, tokenizer, output, rows: encoded(
+    clip = lambda reading, tokenizer, output, rows: encoding(
         reading,
-        tokenizer = tokenizer,
-        tokens = c.clip1_max_pos,
+        tokenizer,
+        c.clip1_max_pos,
         output = output,
         rows = rows,
     )
     reads_text = s.tokenizer != None and s.tokenizer_2 != None and s.tokenizer_3 != None
-    conditions = {
-        "context": condition(
-            [
-                [clip("text", "tokenizer", "penultimate", "all"), clip("text_2", "tokenizer_2", "penultimate", "all")],
-                [encoded("text_3", tokenizer = "tokenizer_3", tokens = c.prompt_tokens)],
-            ],
-            width = c.context_in,
-        ),
-        "pooled": condition([[clip("text", "tokenizer", "projected", "end"), clip("text_2", "tokenizer_2", "projected", "end")]]),
+    meta = {
+        "latent": {
+            "channels": c.latent_ch,
+            "spatial_compression": 8,
+            "temporal_compression": 1,
+            "first_frames": 1,
+        },
     }
+    if reads_text:
+        meta["conditions"] = [
+            {
+                "input": "context",
+                "blocks": [
+                    [clip("text", "tokenizer", "penultimate", "all"), clip("text_2", "tokenizer_2", "penultimate", "all")],
+                    [encoding("text_3", "tokenizer_3", c.prompt_tokens)],
+                ],
+                "width": c.context_in,
+            },
+            {
+                "input": "pooled",
+                "blocks": [[clip("text", "tokenizer", "projected", "end"), clip("text_2", "tokenizer_2", "projected", "end")]],
+            },
+        ]
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        facts = {
-            "latent.channels": c.latent_ch,
-            "latent.spatial_compression": 8,
-            "latent.temporal_compression": 1,
-            "latent.first_frames": 1,
-        },
-        conditions = conditions if reads_text else None,
+        meta = meta,
     )

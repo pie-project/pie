@@ -730,10 +730,12 @@ def z_image(c, tap = ""):
         checkpoints = checkpoints,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
-        facts = {
-            "latent.channels": c.channels,
-            "latent.spatial_compression": c.spatial_compression,
-            "latent.temporal_compression": 1,
-            "latent.first_frames": 1,
+        meta = {
+            "latent": {
+                "channels": c.channels,
+                "spatial_compression": c.spatial_compression,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
         },
     )

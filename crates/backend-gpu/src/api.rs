@@ -1298,9 +1298,6 @@ where
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
 
             ports: B::ports(),
             geometry: GeometryClass::DeviceGeometry,

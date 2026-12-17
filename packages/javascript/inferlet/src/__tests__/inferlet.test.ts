@@ -42,7 +42,7 @@ describe('package surface', () => {
 describe('model', () => {
   it('reports identity', () => {
     expect(model.name()).toBe('mock-model');
-    expect(model.architecture()).toBe('qwen3_5');
+    expect(model.meta()).toEqual({});
   });
 
   it('reports recurrent state and declared switches', () => {
@@ -66,27 +66,29 @@ describe('model', () => {
     expect(model.runAheadWindow()).toBe(4);
   });
 
-  it('reads the stated facts as what they state', () => {
-    const int = (val: number) => ({ tag: 'int', val: BigInt(val) });
-    const float = (val: number) => ({ tag: 'float', val });
-    const stated = [
-      { name: 'draft.mask_token', value: int(7) },
-      { name: 'draft.proposals_from', value: int(1) },
-      { name: 'draft.rows', value: int(16) },
-      { name: 'latent.channels', value: int(32) },
-      { name: 'latent.first_frames', value: int(1) },
-      { name: 'latent.spatial_compression', value: int(8) },
-      { name: 'latent.temporal_compression', value: int(1) },
-      { name: 'schedule.boundary', value: float(0.875) },
-      { name: 'schedule.kind', value: { tag: 'text', val: 'flow' } },
-      { name: 'schedule.pinned_sigmas', value: { tag: 'floats', val: Float64Array.from([1, 0.5]) } },
-      { name: 'schedule.shift', value: float(3) },
-      { name: 'schedule.stream_shift.video', value: float(12) },
-      { name: 'schedule.train_steps', value: int(1000) },
-    ];
-    const facts = vi.spyOn(modelStub, 'facts').mockReturnValue(stated);
+  it('reads the meta as what it states', () => {
+    const stated = {
+      draft: { depth: 1, block: { rows: 16, mask_token: 7, proposals_from: 1 } },
+      latent: { channels: 32, spatial_compression: 8, temporal_compression: 1, first_frames: 1 },
+      schedule: {
+        kind: 'flow',
+        shift: 3,
+        train_steps: 1000,
+        boundary: 0.875,
+        pinned_sigmas: [1, 0.5],
+        stream_shifts: { video: 12 },
+      },
+    };
+    const meta = vi.spyOn(modelStub, 'meta').mockReturnValue(JSON.stringify(stated));
     try {
-      expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      expect(model.draftBlock()).toBeUndefined();
+      const switches = vi.spyOn(modelStub, 'switches').mockReturnValue([{ name: 'block_draft', values: ['off', 'on'] }]);
+      try {
+        expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      } finally {
+        switches.mockRestore();
+      }
+      expect(model.draftDepth()).toBe(1);
       expect(model.latent()).toEqual({ channels: 32, spatialCompression: 8, temporalCompression: 1, firstFrames: 1 });
       expect(model.schedule()).toEqual({
         kind: 'flow',
@@ -97,7 +99,7 @@ describe('model', () => {
         streamShifts: [{ lane: 'video', shift: 12 }],
       });
     } finally {
-      facts.mockRestore();
+      meta.mockRestore();
     }
   });
 

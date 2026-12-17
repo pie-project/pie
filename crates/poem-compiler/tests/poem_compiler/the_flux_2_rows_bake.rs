@@ -408,20 +408,21 @@ fn every_rope_turns_four_axes_of_the_whole_head_interleaved() {
     );
 }
 
-/// The whole number the deployment's facts state under `name`.
-fn fact(facts: &poem::facts::Facts, name: &str) -> u32 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => u32::try_from(*v).expect("a small number"),
-        other => panic!("`{name}` is no stated whole number: {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn fact(meta: &serde_json::Value, name: &str) -> u32 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    u32::try_from(v).expect("a small number")
 }
 
 fn the_schedule_is_the_goldens_and_the_mu_fit_reproduces_it() {
-    let facts = row(KLEIN).facts().expect("facts");
+    let facts: serde_json::Value = serde_json::from_str(&row(KLEIN).meta()).expect("meta is JSON");
     // The program runs its flow schedule as its `schedule` reading, shifted
     // empirically by the image's tokens (four latent cells a token), and
     // states none as a fact.
-    assert!(!facts.iter().any(|(n, _)| n.starts_with("schedule.")));
+    assert!(facts.get("schedule").is_none());
     let lib = std::fs::read_to_string(poem_compiler::catalog::models_dir().join("lib/flux2.poem"))
         .expect("the library reads");
     let schedule = format!("64, 4, {})", model::TRAIN_STEPS);

@@ -981,9 +981,6 @@ impl Engine for Cuda {
         let weights_from_cache = shell.weights_from_cache();
         let weights_resident = shell.weights_resident();
         let paging = shell.paging();
-        let trace = shell.trace();
-        let drafter = trace.drafter;
-
         let caps = Capabilities {
             device: DeviceFacts {
                 backend: "cuda".to_string(),
@@ -1038,9 +1035,6 @@ impl Engine for Cuda {
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: drafter.map_or(0, |d| d.rows),
-            draft_mask_token: drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)

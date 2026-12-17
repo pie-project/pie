@@ -333,7 +333,7 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
 fn both_fact_columns_state_what_the_trace_does() {
     for deployment in ROWS {
         let catalog = row(deployment);
-        let facts = catalog.facts().expect("stated facts");
+        let facts: serde_json::Value = serde_json::from_str(&catalog.meta()).expect("meta is JSON");
         let names = catalog
             .trace(Platform::Cuda)
             .facts
@@ -363,10 +363,7 @@ fn both_fact_columns_state_what_the_trace_does() {
         // The program runs its flow schedule as its `schedule` reading, its
         // sigmas shifted by the constants its entry binds, and states none
         // as a fact.
-        assert!(
-            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
-            "{deployment}"
-        );
+        assert!(facts.get("schedule").is_none(), "{deployment}");
         let entry = if deployment == MINI {
             "hunyuanimage3_mini.poem"
         } else {
@@ -426,10 +423,11 @@ fn a_sharded_row_reduces_once_per_cut_projection() {
     }
 }
 
-/// The whole number `facts` states as `name`.
-fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => *v,
-        other => panic!("`{name}` is stated as {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn int(meta: &serde_json::Value, name: &str) -> i64 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    v
 }

@@ -8,7 +8,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use checkpoint::contract::ModelContract;
 pub use checkpoint::file::formats::artifact_formats;
-use poem::generative::Generative;
 use poem::star::{Deploy, Knobs, Model, Package, Program, Published};
 use poem::{Dtype, Platform, Trace};
 
@@ -698,46 +697,14 @@ impl Deployment {
         }
     }
 
-    /// What an older package states of itself as a generative model
-    /// (`generation(...)`); none for a program, which states its facts by
-    /// name ([`Deployment::facts`]).
-    pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
-        match &self.origin {
-            Origin::Package(p) => p
-                .generative(&self.model.id, &self.deploy)
-                .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(_) => Ok(None),
-        }
-    }
-
-    /// Each denoiser input a prompt makes, by the input's name: a program's
-    /// `model(..., conditions = ...)`; none for an older package.
+    /// What the model publishes of itself to its guests, as JSON: a
+    /// program's `model(..., meta = ...)`; `{}` for an older package.
     #[must_use]
-    pub fn conditions(&self) -> Vec<(String, poem::generative::Condition)> {
+    pub fn meta(&self) -> String {
         match &self.origin {
-            Origin::Package(_) => Vec::new(),
-            Origin::Program(p) => p.program.conditions(),
+            Origin::Package(_) => "{}".to_string(),
+            Origin::Program(p) => p.program.meta(),
         }
-    }
-
-    /// The facts it states by name for its guests, in name order: a
-    /// program's `model(..., facts = ...)`, an older package's generative
-    /// facts by the names a program states them by.
-    pub fn facts(&self) -> Result<poem::facts::Facts, Refused> {
-        match &self.origin {
-            Origin::Package(_) => Ok(self
-                .try_generative()?
-                .map(|g| g.facts())
-                .unwrap_or_default()),
-            Origin::Program(p) => Ok(p.program.stated_facts()),
-        }
-    }
-
-    /// [`Deployment::try_generative`], panicking: for a listed deployment.
-    #[must_use]
-    pub fn generative(&self) -> Option<Generative> {
-        self.try_generative()
-            .unwrap_or_else(|why| panic!("`{}` states no generative facts: {why}", self.name))
     }
 
     /// This miniature at the depth and routed expert count `src`'s
