@@ -243,9 +243,9 @@ template of its own.
 | `mixtral_8x7b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mixtral_8x7b_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `mixtral_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `modernbert_base` | `driver = "embed"` | |
-| `modernbert_large` | `driver = "embed"` | |
-| `modernbert_mini` | `driver = "embed"` | |
+| `modernbert(size=modernbert_base)` | `driver = "embed"` | |
+| `modernbert(size=modernbert_large)` | `driver = "embed"` | |
+| `modernbert(size=mini)` | `driver = "embed"` | |
 | `multilingual_e5_large` | `driver = "embed"` | |
 | `nanbeige43_3b` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nanbeige43_3b_mini` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
