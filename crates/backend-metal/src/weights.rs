@@ -1531,15 +1531,30 @@ fn warm(
     let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
-        let object = locate(&param.name)
-            .map(|found| (param.name.as_str(), found))
-            .or_else(|| {
-                verbatim
-                    .get(param.name.as_str())
-                    .and_then(|from| locate(from).map(|found| (*from, found)))
-            });
+        // A plane the contract derives or re-encodes lands through it: only
+        // one it reads as stored is mapped out of the file.
+        let object = contract
+            .reads_as_stored(&param.name)
+            .then(|| {
+                locate(&param.name)
+                    .map(|found| (param.name.as_str(), found))
+                    .or_else(|| {
+                        verbatim
+                            .get(param.name.as_str())
+                            .and_then(|from| locate(from).map(|found| (*from, found)))
+                    })
+            })
+            .flatten();
         let Some(object) = object else {
             let Some(residue_of) = residue_of(contract, &param.name) else {
+                if !contract.reads_as_stored(&param.name) {
+                    return Err(Some(format!(
+                        "`{}` is not stored as this load reads it, so the load lands it \
+                         through the contract",
+                        param.name,
+                    ))
+                    .into());
+                }
                 return Err(Some(format!(
                     "it carries no plane `{}` and this contract declares none — the \
                      artifact and the trace were not written from each other",

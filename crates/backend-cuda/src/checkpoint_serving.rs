@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use checkpoint::contract::ModelContract;
 use checkpoint::file::serve::Artifact;
 use checkpoint::stream::Digesting;
 use poem_ir::Trace;
@@ -12,7 +13,9 @@ use ztensor::DigestAlgorithm;
 #[derive(Clone)]
 pub struct Serving {
     artifact: Arc<Artifact>,
-    names: Arc<[String]>,
+    /// Each param's stored plane, where the load reads it as stored: none
+    /// for one the contract derives or re-encodes, which lands through it.
+    names: Arc<[Option<String>]>,
     path: PathBuf,
 }
 
@@ -27,14 +30,14 @@ impl std::fmt::Debug for Serving {
 
 impl Serving {
     #[must_use]
-    pub fn open(path: &Path, trace: &Trace) -> Option<Serving> {
+    pub fn open(path: &Path, trace: &Trace, contract: &ModelContract) -> Option<Serving> {
         let artifact = Artifact::open(path).ok()?;
         Some(Serving {
             artifact: Arc::new(artifact),
             names: trace
                 .params
                 .iter()
-                .map(|param| param.name.clone())
+                .map(|param| contract.stored_plane(&param.name).map(str::to_string))
                 .collect(),
             path: path.to_path_buf(),
         })
@@ -47,7 +50,7 @@ impl Serving {
 
     #[must_use]
     pub fn plane(&self, id: u32) -> Option<&[u8]> {
-        let name = self.names.get(id as usize)?;
+        let name = self.name(id)?;
         self.artifact.plane(name).ok()
     }
 
@@ -66,7 +69,7 @@ impl Serving {
 
     #[must_use]
     pub fn name(&self, id: u32) -> Option<&str> {
-        self.names.get(id as usize).map(String::as_str)
+        self.names.get(id as usize)?.as_deref()
     }
 
     pub fn verify_planes(&self, params: &[u32]) -> Result<(), String> {
@@ -448,7 +451,8 @@ mod tests {
         .unwrap();
 
         let trace = trace(&["embed", "norm", "head"]);
-        let serving = Serving::open(&path, &trace).expect("a serving artifact opens");
+        let serving = Serving::open(&path, &trace, &ModelContract::default())
+            .expect("a serving artifact opens");
         assert_eq!(serving.plane(0), Some(&planes[2].1[..]));
         assert_eq!(serving.plane(1), Some(&planes[1].1[..]));
         assert_eq!(serving.plane(2), Some(&planes[0].1[..]));
@@ -483,7 +487,8 @@ mod tests {
         )
         .unwrap();
         let trace = trace(&["w", "w.scales", "w.biases"]);
-        let serving = Serving::open(&path, &trace).expect("a serving artifact opens");
+        let serving = Serving::open(&path, &trace, &ModelContract::default())
+            .expect("a serving artifact opens");
         assert_eq!(serving.plane(1), Some(&scales[..]));
         serving.verify_planes(&[0, 1, 2]).unwrap();
 
@@ -536,7 +541,7 @@ mod tests {
         };
         writer.add_tensor(&decl, &[0u8; 16]).unwrap();
         writer.finish().unwrap();
-        assert!(Serving::open(&path, &trace(&["embed"])).is_none());
+        assert!(Serving::open(&path, &trace(&["embed"]), &ModelContract::default()).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
