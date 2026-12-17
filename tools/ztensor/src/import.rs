@@ -60,6 +60,16 @@ pub trait Observer {
     fn on_convert_finish(&mut self) {}
 }
 
+/// The tensors a source checkpoint (a snapshot directory) or a `.zt` holds.
+pub(crate) fn checkpoint_metadata(path: &Path) -> Result<checkpoint::file::Metadata> {
+    let read = if path.is_dir() {
+        checkpoint::file::read::parse_metadata(path)
+    } else {
+        checkpoint::file::zt::parse(path)
+    };
+    read.map_err(|error| anyhow!("reading {path:?}: {error}"))
+}
+
 #[cfg(test)]
 pub struct NoopObserver;
 
@@ -1157,7 +1167,7 @@ fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) ->
     let target = runtime::engine::load::deployment(deployment)?;
     let src = checkpoint::file::snapshot::open(artifact)
         .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
-    let metadata = runtime::engine::load::checkpoint_metadata(artifact)?;
+    let metadata = crate::import::checkpoint_metadata(artifact)?;
     let formats = poem_compiler::catalog::artifact_formats(&src).map_err(|why| anyhow!("{why}"))?;
     for platform in PROVEN_ON {
         let program = arch.open().map_err(|why| anyhow!("{}", why.0))?;
@@ -2128,7 +2138,7 @@ mod tests {
             writer.add(name, shape, leaf, &vec![0u8; bytes]).unwrap();
         }
         writer.finish().unwrap();
-        let metadata = runtime::engine::load::checkpoint_metadata(&path).unwrap();
+        let metadata = crate::import::checkpoint_metadata(&path).unwrap();
         let bf16 = Encoding::Raw(DType::Bf16);
         let between = TensorContract::new(
             "between",

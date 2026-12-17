@@ -313,7 +313,7 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
         None => return unsupported(checked, "it states no `config.json`"),
     };
     let opened = runtime::engine::load::open_source(dir)
-        .and_then(|source| Ok((source, runtime::engine::load::checkpoint_metadata(dir)?)));
+        .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
     // A model entry reads it as it is stored, or several alike: one is then
     // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {
