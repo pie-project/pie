@@ -807,14 +807,6 @@ impl ResidencyPlanner {
                  flight (a planner bug: no step found)"
             );
         }
-        // A debug build stops on this by name. The simulation's progress
-        // invariant fails a run on it instead.
-        if cfg!(all(debug_assertions, not(test))) {
-            panic!(
-                "planner bug: the queue's head {pid} ({kind}) fits the pool alone and is \
-                 unserved with nothing in flight, no step found: {plan}"
-            );
-        }
         // The progress invariant: a settled pass leaves every waiting head
         // served or something in flight that moves the generation. Broken,
         // tests fail by name; served, the next pass plans the head's need

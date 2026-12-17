@@ -317,14 +317,25 @@ async fn a_deadline_ends_the_head_beside_a_saved_chat() {
     let (holder, _saved) = kv_holder(&planner, model, u64::from(4 * LIST));
     planner.register_holder(holder, None);
     let (pid, _residency) = process(&planner);
+    let (other, _other_residency) = process(&planner);
+    let fire = planner.fire_in_flight(other);
+    planner.arm_drain_task();
     test_clock::start();
-    let mut waiting = ask(&planner, pid, one_record());
+    let mut waiting = ask(&planner, pid, pages(6 * LIST));
+    test_clock::advance(std::time::Duration::from_secs(5));
+    assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
+    drop(fire);
+    planner.unregister(other);
     test_clock::advance(Duration::from_secs(19));
     assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
     test_clock::advance(Duration::from_secs(1));
     let ended = beat(&planner, &mut waiting, PASSES).await;
     test_clock::stop();
-    assert!(matches!(ended, Some(Err(PlannerError::Starved { .. }))));
+    assert!(
+        matches!(ended, Some(Err(PlannerError::Starved { .. }))),
+        "{:?}",
+        ended.as_ref().map(said)
+    );
     assert_eq!(planner.holder_resident(holder), Some(true));
 }
 
@@ -539,7 +550,24 @@ async fn a_budget_shrunk_under_a_fire_in_flight_waits_on_it_and_recovers() {
         "{}",
         said(&served)
     );
+    drop(served);
     drop(fire);
+    planner.unregister(head);
+    tracker.on_capacity(stated(1));
+    let mut mixed = one_record();
+    mixed.kv_pages = LIST;
+    let mut premature = Vec::new();
+    for demand in [pages(2 * LIST), mixed, pages(LIST)] {
+        let mut waiting: Ask<'_> = Box::pin(planner.acquire(firing, firing, demand));
+        if let Some(result) = beat(&planner, &mut waiting, PASSES).await {
+            premature.push((demand, result.err().map(|e| e.lead(e.to_string()))));
+            continue;
+        }
+        tracker.on_capacity(stated(8));
+        assert_eq!(said(&waiting.now_or_never().unwrap()), "granted");
+        tracker.on_capacity(stated(1));
+    }
+    assert!(premature.is_empty(), "{premature:#?}");
 }
 
 /// The stopped request: its process ends (the client's stop terminates it:
