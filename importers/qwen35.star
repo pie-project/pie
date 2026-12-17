@@ -88,7 +88,8 @@ def dflash_variants(c):
 def held_variant(variants):
     """The variant of `variants` whose head the checkpoint holds, told by
     what its blocks and readout store: a convolution, a candidate selector,
-    a Markov head. The first where none is held."""
+    a Markov head. The first where none is held; refused where another
+    kind's is."""
     conv = has("aux.layers.0.attention_conv.base_kernel") or has("aux.layers.0.mlp_conv.base_kernel")
     selector = has("aux.candidate_selector.predecessor_codebook")
     markov = has("aux.markov_head.markov_w1.weight")
@@ -100,6 +101,9 @@ def held_variant(variants):
     fitting = [v for v in variants if fits(v.config)]
     if len(fitting) > 1:
         fail("the block drafters {} store alike; a checkpoint tells none apart".format([v.name for v in fitting]))
+    # A head of another block drafter's kind is none of these.
+    if not fitting and (conv or selector or markov):
+        fail("the checkpoint holds a block drafter other than {}".format([v.name for v in variants]))
     return fitting[0] if fitting else variants[0]
 
 def read_dflash(b, s, hidden, variants):

@@ -457,7 +457,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-mtp-bf16-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=mtp).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -487,7 +487,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-dflash2-u4g64-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=dflash2).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -526,7 +526,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-vision-dflash2-u4g64-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=dflash2).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -565,7 +565,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-dspark-u4g64-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=dspark).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -604,7 +604,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-mtp-u4g64-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=mtp).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -784,7 +784,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen38-27b-vision-mtp-bf16-kv-bf16",
-        entry: "qwen38_27b.poem",
+        entry: "qwen38_27b(drafter=mtp).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1603,7 +1603,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen36-35b-a3b-dflash-u4g64-kv-bf16",
-        entry: "qwen36_35b_a3b.poem",
+        entry: "qwen36_35b_a3b(drafter=dflash).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1642,7 +1642,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen36-35b-a3b-dflash2-u4g64-kv-bf16",
-        entry: "qwen36_35b_a3b.poem",
+        entry: "qwen36_35b_a3b(drafter=dflash2).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1681,7 +1681,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen36-35b-a3b-mtp-u4g64-kv-bf16",
-        entry: "qwen36_35b_a3b.poem",
+        entry: "qwen36_35b_a3b(drafter=mtp).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,

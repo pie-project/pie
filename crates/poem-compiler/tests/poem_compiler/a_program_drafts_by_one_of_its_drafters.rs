@@ -154,7 +154,7 @@ fn a_size_whose_mtp_head_drafts_over_text_alone_refuses_vision_beside_it() {
         parts: Some(["vision", "mtp"].map(str::to_string).into_iter().collect()),
         ..poem::star::Knobs::default()
     };
-    let why = program("qwen36_35b_a3b.poem")
+    let why = program("qwen36_35b_a3b(drafter=mtp).poem")
         .trace("m", poem::Platform::Cuda, &knobs)
         .expect_err("vision beside MTP is refused");
     assert!(
