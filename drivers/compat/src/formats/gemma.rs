@@ -31,7 +31,7 @@ pub enum Format {
     Gemma4,
 }
 
-/// The template as `driver_args` state it: `{ format, thought_cue }`.
+/// The template as `args` state it: `{ format, thought_cue }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
@@ -40,7 +40,7 @@ pub struct Variant {
     pub thought_cue: bool,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
     ("gemma2", Variant::of(Format::Gemma2, false)),
     ("gemma3", Variant::of(Format::Gemma3, false)),
@@ -57,7 +57,7 @@ impl Variant {
         }
     }
 
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Gemma", args)?;
@@ -68,7 +68,7 @@ impl Variant {
         args.take("image_size");
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
-            return Err("`driver_args.thought_cue`: this `format` has no thought channel".into());
+            return Err("`args.thought_cue`: this `format` has no thought channel".into());
         }
         Ok(variant)
     }
@@ -370,12 +370,12 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         assert!(variant("gemma4").thought_cue && !variant("gemma4_e").thought_cue);
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(Value::Null).contains("driver_args.format"));
+        assert!(refused(Value::Null).contains("args.format"));
         assert!(refused(json!([1])).contains("table"));
-        assert!(refused(json!({})).contains("driver_args.format"));
+        assert!(refused(json!({})).contains("args.format"));
         assert!(refused(json!({"format": "gemma5"})).contains("\"gemma5\""));
         assert!(refused(json!({"format": "gemma4", "thought_cue": 1})).contains("thought_cue"));
         assert!(refused(json!({"format": "gemma3", "thought_cue": true})).contains("thought_cue"));

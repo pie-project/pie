@@ -7,8 +7,7 @@
 #
 # Its routed banks state no dtype: they are the group `experts`, held at
 # the deployment's precision (the release's compressed-tensors MXFP4, or
-# bf16). Every other weight is bf16 whatever it deploys, as the older
-# package refused any other. Its latent rows and indexer keys are kept at
+# bf16). Every other weight is bf16 whatever it deploys. Its latent rows and indexer keys are kept at
 # the deployment's kv dtype.
 #
 # `def model(size, ...)` is the program its arguments name (`-a

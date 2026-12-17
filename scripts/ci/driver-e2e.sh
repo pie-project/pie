@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# A driver (drivers/<name>) on a real GPU, end to end: the compat API suite
-# (tests/builtins/test_compat.py) run against the driver, which replaced the
-# built-in compat inferlets.
+# A driver (drivers/<name>) on a real GPU, end to end: the API suite
+# (tests/builtins/test_compat.py) run against the driver.
 #
 # The worker serves the driver at the route `/` (`[routes]`), with the
 # route's args PIE_DRIVER_ARGS (a TOML inline table, default the format of

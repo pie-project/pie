@@ -1,6 +1,6 @@
 //! The Nemotron driver: Nemotron 3 chat over the OpenAI, Anthropic and Gemini
 //! APIs. The releases share one template but for how a past turn closes its
-//! reasoning, which the deployment's `driver_args` say ([`template::Variant`]).
+//! reasoning, which the route's `args` say ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -40,15 +40,12 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, inferlet::tokenizer::token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, inferlet::tokenizer::token_id)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(
-        driver_args: &serde_json::Value,
-        id: impl Fn(&str) -> Option<u32>,
-    ) -> Result<Self, String> {
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -57,7 +54,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(driver_args)?;
+        let variant = Variant::of_args(args)?;
         let (open, close) = (form::THINK_OPEN, form::THINK_CLOSE);
         Ok(Self {
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,

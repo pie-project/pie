@@ -6,7 +6,7 @@
 # -> tied decoder + bias`). It emits the head's `"logits"` and the final hidden
 # `"embeddings"` at the rows read out. Where the release states
 # `token_dropout`, its embeddings are rescaled by each lane's masked share
-# (`drop_masked`); the older package leaves them as they are.
+# (`drop_masked`).
 #
 # It runs on CUDA and the CPU alone: that share is a `gather.segment_pool`,
 # which Metal, wgpu, Vulkan, XLA and ROCm refuse by name, having no kernel.

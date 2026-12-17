@@ -13,8 +13,8 @@ path prefix; a request goes to the route of its path's longest prefix:
 
 A driver is a file among the install's (`share/pie/drivers/`) or a path to a
 component of your own (one with a `/`); `--driver chatml.wasm` mounts one at
-`/`. With no route, every path but the gateway's own `/_pie/*` answers 404 and
-`pie run` works as ever.
+`/`. With no route, every path but the gateway's own `/_pie/*` answers 404;
+`pie run` needs none.
 
 A route's `args` are its driver's own, handed to it with each request. A driver that writes more than one release's
 template is told which by `format`, and refuses a request where it is missing or
@@ -89,166 +89,173 @@ template of its own.
 
 | Model | | |
 |---|---|---|
-| `bert(size=all_minilm_l6_v2)` | `driver = "embed"` | |
-| `bert(size=all_mpnet_base_v2)` | `driver = "embed"` | |
-| `bert(size=bge_base_en_v1p5)` | `driver = "embed"` | |
-| `bert(size=bge_large_en_v1p5)` | `driver = "embed"` | |
-| `bert(size=bge_small_en_v1p5)` | `driver = "embed"` | |
-| `bert(size=mini)` | `driver = "embed"` | |
-| `deepseek3(size=r1)` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
-| `deepseek3(size=v3)` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
-| `deepseek3(size=v3p2)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v41_flash)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v41_flash_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v41_flash_trunc8)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v4_flash)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v4_flash_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v4_pro)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek4(size=v4_pro_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `dots3_note(experts=16,layers=6)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
-| `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
-| `ergo` | `driver = "ergo"` | |
-| `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
-| `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
-| `florence2` | `driver = "florence"` | |
-| `flux(size=dev)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `flux(size=schnell)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |
-| `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
-| `flux2(size=klein_4b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
-| `flux2(size=klein_9b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
-| `flux2(size=mini)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
-| `flux2(size=mini_gqa)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
-| `gemma2` | `driver = "gemma"` | `driver_args = { format = "gemma2" }` |
-| `gemma3` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
-| `gemma4(size=12b)` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
-| `gemma4(size=26b_a4b)` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
-| `gemma4(size=31b)` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
-| `gemma4(size=e2b)` | `driver = "gemma"` | `driver_args = { format = "gemma4_e" }` |
-| `gemma4(size=e4b)` | `driver = "gemma"` | `driver_args = { format = "gemma4_e" }` |
-| `gemma4(size=sim)` | `driver = "gemma"` | `driver_args = { format = "gemma4_e" }` |
-| `gigachat4(size=37b_a4b)` | `driver = "invoke"` | `driver_args = { format = "gigachat" }` |
-| `gigachat4(size=708b_a41b)` | `driver = "invoke"` | `driver_args = { format = "gigachat" }` |
-| `glm4(experts=16,layers=4,size=v45_air)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
-| `glm4(experts=16,layers=5,size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
-| `glm4(size=v45)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
-| `glm4(size=v45_air)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
-| `glm4(size=v46)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
-| `glm4(size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
-| `glm5(experts=8,layers=7,size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
-| `glm5(size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
-| `glm5_next(size=v53_flash)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
-| `glm5_next(size=v53_flash_mini)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
-| `gpt2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_oss` | `driver = "harmony"` | |
-| `granite_docling` | `driver = "turns"` | `driver_args = { format = "granite_docling" }` |
-| `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
-| `hunyuan4(size=preview)` | `driver = "hunyuan"` | |
-| `infix` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
-| `nomic_embed(size=gte_multilingual_base)` | `driver = "embed"` | `driver_args = { format = "gte" }` |
-| `inkling` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling2` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `kimi_k3(size=k31_pro)` | `driver = "kimi"` | |
-| `kimi_k3(size=k31_pro_mini)` | `driver = "kimi"` | |
-| `kimi_k3(size=k3_2p8t)` | `driver = "kimi"` | |
-| `kimi_k3(size=k3_l4)` | `driver = "kimi"` | |
-| `kimi_k3(size=k3_mini)` | `driver = "kimi"` | |
-| `krea2(size=12b)` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `krea2(size=mini)` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
-| `lfm2_moe(size=24b_a2b)` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
-| `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
-| `llama` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama(size=2_13b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama(size=2_70b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama(size=2_7b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama(size=mistral_7b_v0p1_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
-| `llama(size=mistral_7b_v0p3_instruct)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
-| `llama(size=mixtral_8x22b)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
-| `llama(size=mixtral_8x7b_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
-| `llama3` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
-| `llama3(size=1b)` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
-| `llama3(size=3b)` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
-| `llama4` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
-| `mimo2(layers=6,size=flash)` | `driver = "mimo"` | |
-| `mimo2(size=flash)` | `driver = "mimo"` | |
-| `mimo2(size=flash_mini)` | `driver = "mimo"` | |
-| `mimo2(size=pro)` | `driver = "mimo"` | |
-| `mimo2(size=pro_mini)` | `driver = "mimo"` | |
-| `minicpm5` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
-| `minimax_m2(experts=16,layers=4,size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
-| `minimax_m2(size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
-| `minimax_m2(size=m27)` | `driver = "minimax"` | `driver_args = { format = "m27" }` |
-| `minimax_m3(experts=8,layers=6,size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
-| `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `minimax_m3(size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
-| `minimax_m3(size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
-| `modernbert(size=mini)` | `driver = "embed"` | |
-| `modernbert(size=modernbert_base)` | `driver = "embed"` | |
-| `modernbert(size=modernbert_large)` | `driver = "embed"` | |
-| `nanbeige4` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
-| `nemotron_h(size=nano)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h(size=nano_4b)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h(size=nano_4b_mini)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h(size=super)` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
-| `nemotron_h(size=ultra)` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
-| `nomic_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
-| `nomic_embed(size=nomic_embed_text_v1p5)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
-| `ornith15` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
-| `p_image(size=mini)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `p_image(size=oss)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed"` | |
-| `paddleocr_vl` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
-| `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `phi4` | `driver = "turns"` | `driver_args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
-| `qwen25(size=0p5b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=14b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=1p5b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=32b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=3b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=72b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=7b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=mini)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25(size=r1_distill_1p5b)` | `driver = "deepseek"` | `driver_args = { format = "r1_distill" }` |
-| `qwen25(size=sim)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
-| `qwen25_vl` | `driver = "chatml"` | `driver_args = { format = "qwen25_vl" }` |
-| `qwen35` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen36` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
-| `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
-| `qwen38(size=max)` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
-| `qwen38_flash_next` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
-| `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
-| `qwen3(size=0p6b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=14b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=1p7b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=32b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=4b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=4b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
-| `qwen3(size=8b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=sim)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3(size=sim4)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embed(size=qwen3_embedding_0p6b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embed(size=qwen3_embedding_4b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embed(size=qwen3_embedding_8b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=235b_a22b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
-| `qwen3_moe(size=30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
-| `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
-| `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
-| `qwen3_next` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
-| `qwen3_vl` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
-| `qwen4(size=35b_a3b)` | `driver = "qwen4"` | |
-| `qwen4(size=35b_a3b_mini)` | `driver = "qwen4"` | |
-| `qwen_image(size=2p1)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
-| `qwen_image(size=2p1_mini)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
-| `unlimited_ocr` | `driver = "turns"` | `driver_args = { format = "unlimited_ocr" }` |
-| `xlm_roberta(size=mini)` | `driver = "embed"` | |
-| `z_image(size=turbo)` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
+| `bert(size=all_minilm_l6_v2)` | `driver = "embed.wasm"` | |
+| `bert(size=all_mpnet_base_v2)` | `driver = "embed.wasm"` | |
+| `bert(size=bge_base_en_v1p5)` | `driver = "embed.wasm"` | |
+| `bert(size=bge_large_en_v1p5)` | `driver = "embed.wasm"` | |
+| `bert(size=bge_small_en_v1p5)` | `driver = "embed.wasm"` | |
+| `bert(size=mini)` | `driver = "embed.wasm"` | |
+| `deepseek3(size=r1)` | `driver = "deepseek.wasm"` | `args = { format = "r1" }` |
+| `deepseek3(size=v3)` | `driver = "deepseek.wasm"` | `args = { format = "v3" }` |
+| `deepseek3(size=v3p2)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v41_flash)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v41_flash_mini)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v41_flash_trunc8)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v4_flash)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v4_flash_mini)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v4_pro)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `deepseek4(size=v4_pro_mini)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
+| `dots3_note(experts=16,layers=6)` | `driver = "invoke.wasm"` | `args = { format = "dots" }` |
+| `dots3_note(size=prev)` | `driver = "invoke.wasm"` | `args = { format = "dots" }` |
+| `ergo` | `driver = "ergo.wasm"` | |
+| `ernie5` | `driver = "invoke.wasm"` | `args = { format = "ernie" }` |
+| `falcon` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `args = { format = "falcon" }` |
+| `florence2` | `driver = "florence.wasm"` | |
+| `flux(size=dev)` | `driver = "latent.wasm"` | `args = { format = "plain" }` |
+| `flux(size=schnell)` | `driver = "latent.wasm"` | `args = { format = "plain" }` |
+| `flux2(size=dev)` | `driver = "latent.wasm"` | `args = { format = "flux2" }` |
+| `flux2(size=klein_4b)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
+| `flux2(size=klein_9b)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
+| `flux2(size=mini)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
+| `flux2(size=mini_gqa)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
+| `gemma2` | `driver = "gemma.wasm"` | `args = { format = "gemma2" }` |
+| `gemma3` | `driver = "gemma.wasm"` | `args = { format = "gemma3" }` |
+| `gemma4(size=12b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4" }` |
+| `gemma4(size=26b_a4b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4" }` |
+| `gemma4(size=31b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4" }` |
+| `gemma4(size=e2b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4_e" }` |
+| `gemma4(size=e4b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4_e" }` |
+| `gemma4(size=sim)` | `driver = "gemma.wasm"` | `args = { format = "gemma4_e" }` |
+| `gigachat4(size=37b_a4b)` | `driver = "invoke.wasm"` | `args = { format = "gigachat" }` |
+| `gigachat4(size=708b_a41b)` | `driver = "invoke.wasm"` | `args = { format = "gigachat" }` |
+| `glm4(experts=16,layers=4,size=v45_air)` | `driver = "glm.wasm"` | `args = { format = "glm45" }` |
+| `glm4(experts=16,layers=5,size=v47)` | `driver = "glm.wasm"` | `args = { format = "glm47" }` |
+| `glm4(size=v45)` | `driver = "glm.wasm"` | `args = { format = "glm45" }` |
+| `glm4(size=v45_air)` | `driver = "glm.wasm"` | `args = { format = "glm45" }` |
+| `glm4(size=v46)` | `driver = "glm.wasm"` | `args = { format = "glm45" }` |
+| `glm4(size=v47)` | `driver = "glm.wasm"` | `args = { format = "glm47" }` |
+| `glm5(experts=8,layers=7,size=v53)` | `driver = "glm.wasm"` | `args = { format = "glm53" }` |
+| `glm5(size=v53)` | `driver = "glm.wasm"` | `args = { format = "glm53" }` |
+| `glm5_next(size=v53_flash)` | `driver = "glm.wasm"` | `args = { format = "glm53_flash" }` |
+| `glm5_next(size=v53_flash_mini)` | `driver = "glm.wasm"` | `args = { format = "glm53_flash" }` |
+| `gpt2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `gpt_oss` | `driver = "harmony.wasm"` | |
+| `granite_docling` | `driver = "turns.wasm"` | `args = { format = "granite_docling" }` |
+| `hunyuan4(size=mini)` | `driver = "hunyuan.wasm"` | |
+| `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
+| `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
+| `inkling` | `driver = "inkling.wasm"` | `args = { format = "inkling" }` |
+| `inkling2` | `driver = "inkling.wasm"` | `args = { format = "inkling2" }` |
+| `kimi_k3(size=k31_pro)` | `driver = "kimi.wasm"` | |
+| `kimi_k3(size=k31_pro_mini)` | `driver = "kimi.wasm"` | |
+| `kimi_k3(size=k3_2p8t)` | `driver = "kimi.wasm"` | |
+| `kimi_k3(size=k3_l4)` | `driver = "kimi.wasm"` | |
+| `kimi_k3(size=k3_mini)` | `driver = "kimi.wasm"` | |
+| `krea2(size=12b)` | `driver = "latent.wasm"` | `args = { format = "krea2" }` |
+| `krea2(size=mini)` | `driver = "latent.wasm"` | `args = { format = "krea2" }` |
+| `lfm2_moe(size=24b_a2b)` | `driver = "lfm.wasm"` | `args = { format = "lfm25" }` |
+| `lfm2_moe(size=8b_a1b)` | `driver = "lfm.wasm"` | `args = { format = "lfm2" }` |
+| `lfm3` | `driver = "lfm.wasm"` | `args = { format = "lfm3" }` |
+| `llama` | `driver = "turns.wasm"` | `args = { stop = "</s>" }` |
+| `llama(size=2_13b_instruct)` | `driver = "inst.wasm"` | `args = { format = "sys" }` |
+| `llama(size=2_70b_instruct)` | `driver = "inst.wasm"` | `args = { format = "sys" }` |
+| `llama(size=2_7b_instruct)` | `driver = "inst.wasm"` | `args = { format = "sys" }` |
+| `llama(size=mistral_7b_v0p1_instruct)` | `driver = "inst.wasm"` | `args = { format = "v1" }` |
+| `llama(size=mistral_7b_v0p3_instruct)` | `driver = "inst.wasm"` | `args = { format = "v3" }` |
+| `llama(size=mixtral_8x22b)` | `driver = "inst.wasm"` | `args = { format = "v3" }` |
+| `llama(size=mixtral_8x7b_instruct)` | `driver = "inst.wasm"` | `args = { format = "v1" }` |
+| `llama3` | `driver = "llama.wasm"` | `args = { format = "llama31" }` |
+| `llama3(size=1b)` | `driver = "llama.wasm"` | `args = { format = "llama32" }` |
+| `llama3(size=3b)` | `driver = "llama.wasm"` | `args = { format = "llama32" }` |
+| `llama4` | `driver = "llama.wasm"` | `args = { format = "llama4" }` |
+| `mimo2(layers=6,size=flash)` | `driver = "mimo.wasm"` | |
+| `mimo2(size=flash)` | `driver = "mimo.wasm"` | |
+| `mimo2(size=flash_mini)` | `driver = "mimo.wasm"` | |
+| `mimo2(size=pro)` | `driver = "mimo.wasm"` | |
+| `mimo2(size=pro_mini)` | `driver = "mimo.wasm"` | |
+| `minicpm5` | `driver = "invoke.wasm"` | `args = { format = "minicpm" }` |
+| `minimax_m2(experts=16,layers=4,size=m25)` | `driver = "minimax.wasm"` | `args = { format = "m25" }` |
+| `minimax_m2(size=m25)` | `driver = "minimax.wasm"` | `args = { format = "m25" }` |
+| `minimax_m2(size=m27)` | `driver = "minimax.wasm"` | `args = { format = "m27" }` |
+| `minimax_m3(experts=8,layers=6,size=m3)` | `driver = "minimax.wasm"` | `args = { format = "m3" }` |
+| `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax.wasm"` | `args = { format = "m3p1" }` |
+| `minimax_m3(size=m3)` | `driver = "minimax.wasm"` | `args = { format = "m3" }` |
+| `minimax_m3(size=m31_flash)` | `driver = "minimax.wasm"` | `args = { format = "m3p1" }` |
+| `mistral3` | `driver = "inst.wasm"` | `args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
+| `mistral3(size=devstral_small_24b)` | `driver = "inst.wasm"` | `args = { format = "devstral" }` |
+| `mistral3(size=mini)` | `driver = "inst.wasm"` | `args = { format = "v7" }` |
+| `mistral3(size=ministral_8b)` | `driver = "inst.wasm"` | `args = { format = "v3_tight" }` |
+| `mistral3(size=small_3p1_24b)` | `driver = "inst.wasm"` | `args = { format = "mistral_small_3p1" }` |
+| `modernbert(size=mini)` | `driver = "embed.wasm"` | |
+| `modernbert(size=modernbert_base)` | `driver = "embed.wasm"` | |
+| `modernbert(size=modernbert_large)` | `driver = "embed.wasm"` | |
+| `nanbeige4` | `driver = "chatml.wasm"` | `args = { format = "nanbeige43" }` |
+| `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
+| `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
+| `nemotron_h(size=nano_4b_mini)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
+| `nemotron_h(size=super)` | `driver = "nemotron.wasm"` | `args = { format = "super" }` |
+| `nemotron_h(size=ultra)` | `driver = "nemotron.wasm"` | `args = { format = "ultra" }` |
+| `nomic_embed(size=gte_multilingual_base)` | `driver = "embed.wasm"` | `args = { format = "gte" }` |
+| `nomic_embed(size=mini)` | `driver = "embed.wasm"` | `args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=nomic_embed_text_v1p5)` | `driver = "embed.wasm"` | `args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed.wasm"` | `args = { format = "arctic_v2" }` |
+| `ornith15` | `driver = "chatml.wasm"` | `args = { format = "qwen38_max" }` |
+| `p_image(size=mini)` | `driver = "latent.wasm"` | `args = { format = "plain" }` |
+| `p_image(size=oss)` | `driver = "latent.wasm"` | `args = { format = "plain" }` |
+| `paddleocr_vl` | `driver = "turns.wasm"` | `args = { format = "paddleocr_vl" }` |
+| `phi2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `phi4` | `driver = "turns.wasm"` | `args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
+| `phi4(size=14b)` | `driver = "turns.wasm"` | `args = { format = "phi4" }` |
+| `phi4(size=mini_3p8b)` | `driver = "turns.wasm"` | `args = { format = "phi4_mini" }` |
+| `phi4(size=mini_sim)` | `driver = "turns.wasm"` | `args = { format = "phi4_mini" }` |
+| `qwen25(size=0p5b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=14b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=1p5b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=32b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=3b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=72b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=7b)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=mini)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25(size=r1_distill_1p5b)` | `driver = "deepseek.wasm"` | `args = { format = "r1_distill" }` |
+| `qwen25(size=sim)` | `driver = "chatml.wasm"` | `args = { format = "qwen25" }` |
+| `qwen25_vl` | `driver = "chatml.wasm"` | `args = { format = "qwen25_vl" }` |
+| `qwen3(size=0p6b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=14b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=1p7b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=32b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=4b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=4b_2507)` | `driver = "chatml.wasm"` | `args = { format = "qwen3_instruct" }` |
+| `qwen3(size=8b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=sim)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3(size=sim4)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen35` | `driver = "chatml.wasm"` | `args = { format = "qwen35" }` |
+| `qwen36` | `driver = "chatml.wasm"` | `args = { format = "qwen35" }` |
+| `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml.wasm"` | `args = { format = "qwen38" }` |
+| `qwen38` | `driver = "chatml.wasm"` | `args = { format = "qwen38" }` |
+| `qwen38(size=max)` | `driver = "chatml.wasm"` | `args = { format = "qwen38_max" }` |
+| `qwen38_flash_next` | `driver = "chatml.wasm"` | `args = { format = "qwen38" }` |
+| `qwen3_embed(size=mini)` | `driver = "embed.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_0p6b)` | `driver = "embed.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_4b)` | `driver = "embed.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_8b)` | `driver = "embed.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_moe(size=235b_a22b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml.wasm"` | `args = { format = "qwen3_instruct" }` |
+| `qwen3_moe(size=30b_a3b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3" }` |
+| `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml.wasm"` | `args = { format = "qwen3_instruct" }` |
+| `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3_coder" }` |
+| `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml.wasm"` | `args = { format = "qwen3_coder" }` |
+| `qwen3_next` | `driver = "chatml.wasm"` | `args = { format = "qwen3_next" }` |
+| `qwen3_vl` | `driver = "chatml.wasm"` | `args = { format = "qwen3_vl" }` |
+| `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
+| `qwen4(size=35b_a3b_mini)` | `driver = "qwen4.wasm"` | |
+| `qwen_image(size=2p1)` | `driver = "latent.wasm"` | `args = { format = "qwen_image" }` |
+| `qwen_image(size=2p1_mini)` | `driver = "latent.wasm"` | `args = { format = "qwen_image" }` |
+| `unlimited_ocr` | `driver = "turns.wasm"` | `args = { format = "unlimited_ocr" }` |
+| `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
+| `xlm_roberta(size=mini)` | `driver = "embed.wasm"` | |
+| `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
+| `z_image(size=turbo)` | `driver = "latent.wasm"` | `args = { format = "z_image" }` |
 
 Where a release could not be held to its template:
 
@@ -263,4 +270,5 @@ Where a release could not be held to its template:
   and their template opens a thinking block this format does not.
 
 `haru` is a speech model whose release has no text chat, so it has no line
-here; `driver = "chatml"` with `format = "qwen35"` talks to it as text.
+here; `driver = "chatml.wasm"` with `args = { format = "qwen35" }` talks to it as
+text.

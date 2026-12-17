@@ -1,7 +1,7 @@
 //! The chat templates of four releases whose calls are elements that name a
 //! tool around elements that name its arguments ([`calls`]). Each
-//! writes its turns its own way, in a module of its own; a model's
-//! `driver_args` say which is its ([`Format`]).
+//! writes its turns its own way, in a module of its own; a route's
+//! `args` say which is its ([`Format`]).
 
 pub use crate::tools::xml as calls;
 pub mod dots;
@@ -30,7 +30,7 @@ pub enum Format {
     MiniCpm,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Format)] = &[
     ("dots", Format::Dots),
     ("ernie", Format::Ernie),
@@ -39,7 +39,7 @@ const FORMATS: &[(&str, Format)] = &[
 ];
 
 impl Format {
-    /// The form `driver_args.format` names; what this driver does not read is
+    /// The form `args.format` names; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("invoke", args)?;
@@ -204,11 +204,11 @@ mod tests {
     ];
 
     #[test]
-    fn a_format_is_read_from_driver_args_and_refused_by_name() {
+    fn a_format_is_read_from_args_and_refused_by_name() {
         let of = |args: Value| Format::of_args(&args);
         assert_eq!(of(json!({"format": "ernie"})), Ok(Format::Ernie));
         for none in [json!({}), Value::Null] {
-            assert!(of(none).unwrap_err().contains("needs `driver_args.format`"));
+            assert!(of(none).unwrap_err().contains("needs `args.format`"));
         }
         assert!(of(json!({"format": "m2"})).unwrap_err().contains("\"m2\""));
         assert!(

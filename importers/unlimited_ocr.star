@@ -120,7 +120,7 @@ def read_hf(b, s, c):
             experts = f.gate.shape[0]
             for bank, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
                 # Each expert's leg joined on the rows, read at the stored
-                # encoding and laid as the bank: as the older package reads it.
+                # encoding and laid as the bank.
                 names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(experts)]
                 read_expr(b, bank, names, lambda: concat(0, [src(k) for k in names]).transmute(list(bank.shape), stored(names[0])))
             read_weight(b, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))

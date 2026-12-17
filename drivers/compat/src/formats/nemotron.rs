@@ -34,7 +34,7 @@ pub enum EffortSwitch {
     Medium,
 }
 
-/// Where the releases differ, as a model's `driver_args` state it:
+/// Where the releases differ, as a route's `args` state it:
 /// `{ tight_reasoning, effort_switch }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
@@ -45,7 +45,7 @@ pub struct Variant {
     pub effort_switch: Option<EffortSwitch>,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
     (
         "nano",
@@ -71,7 +71,7 @@ const FORMATS: &[(&str, Variant)] = &[
 ];
 
 impl Variant {
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Nemotron", args)?;
@@ -83,7 +83,7 @@ impl Variant {
                 "medium" => EffortSwitch::Medium,
                 _ => {
                     return Err(format!(
-                        "`driver_args.effort_switch` is \"low\" or \"medium\", not {switch:?}"
+                        "`args.effort_switch` is \"low\" or \"medium\", not {switch:?}"
                     ));
                 }
             });
@@ -469,7 +469,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         let of = |format: &str| Variant::of_args(&json!({ "format": format })).unwrap();
         assert_eq!(of("nano").effort_switch, None);
         assert_eq!(of("super").effort_switch, Some(EffortSwitch::Low));
@@ -477,7 +477,7 @@ mod tests {
         let over = json!({"format": "nano", "tight_reasoning": true, "effort_switch": "medium"});
         assert_eq!(Variant::of_args(&over), Ok(of("ultra")));
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(Value::Null).contains("needs `driver_args.format`"));
+        assert!(refused(Value::Null).contains("needs `args.format`"));
         for (key, value) in [
             ("effort_switch", json!("high")),
             ("tight_reasoning", json!(1)),

@@ -69,9 +69,11 @@ pub const NAMES: &[&str] = &[
     "nemotron/super",
     "nemotron/ultra",
     "turns/falcon",
+    "turns/granite_docling",
     "turns/paddleocr_vl",
     "turns/phi4",
     "turns/phi4_mini",
+    "turns/unlimited_ocr",
 ];
 
 /// The full name `name` stands for: itself, or the one full name a bare

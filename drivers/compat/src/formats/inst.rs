@@ -1,7 +1,7 @@
 //! The templates that put a user's message between `[INST]` and `[/INST]`,
 //! as the releases write them. They are one lineage and differ in ways that
 //! do not vary apart, so a deployment names the whole form ([`Format`]) in
-//! its `driver_args`, never the model.
+//! its `args`, never the model.
 
 pub mod ids;
 pub mod system;
@@ -63,7 +63,7 @@ impl Format {
     }
 }
 
-/// The template as `driver_args` state it: `{ format, default_system, tools }`.
+/// The template as `args` state it: `{ format, default_system, tools }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
@@ -87,7 +87,7 @@ struct Turn<'a> {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[Named] = &[
     ("sys", || Variant::of(Format::Sys)),
     ("v1", || Variant::of(Format::V1)),
@@ -114,7 +114,7 @@ impl Variant {
         }
     }
 
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("`[INST]`", args)?;
@@ -125,7 +125,7 @@ impl Variant {
         args.flag("tools", &mut variant.tools)?;
         args.finish()?;
         if variant.tools && !variant.format.calls_tools() {
-            return Err("`driver_args.tools`: this `format` writes no tools".into());
+            return Err("`args.tools`: this `format` writes no tools".into());
         }
         Ok(variant)
     }
@@ -582,15 +582,15 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         assert!(variant("v3").tools);
         assert!(!variant("v1").tools);
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(json!({})).contains("driver_args.format"));
-        assert!(refused(Value::Null).contains("driver_args.format"));
-        assert!(refused(json!({"format": "v2"})).contains("driver_args.format"));
-        assert!(refused(json!({"format": "v1", "tools": true})).contains("driver_args.tools"));
-        assert!(refused(json!({"format": "v7", "tools": 1})).contains("driver_args.tools"));
+        assert!(refused(json!({})).contains("args.format"));
+        assert!(refused(Value::Null).contains("args.format"));
+        assert!(refused(json!({"format": "v2"})).contains("args.format"));
+        assert!(refused(json!({"format": "v1", "tools": true})).contains("args.tools"));
+        assert!(refused(json!({"format": "v7", "tools": 1})).contains("args.tools"));
         assert!(refused(json!({"format": "v7", "default_system": 1})).contains("default_system"));
         assert!(refused(json!({"format": "v7", "bos": "x"})).contains("`bos`"));
     }

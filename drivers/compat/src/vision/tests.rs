@@ -199,8 +199,8 @@ const GEMMA4: Frame = Frame::Budget {
     max_pixels: 280 * 9 * 256,
 };
 
-/// The older package's `budget_resize`, step by step in floats as its
-/// Starlark computed it.
+/// Gemma 4's still budget worked step by step in floats, the reference
+/// `Frame::Budget` is held to.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -246,7 +246,7 @@ fn a_still_is_framed_within_gemma_4_s_budget() {
     assert_eq!(GEMMA4.size(100, 30000).unwrap(), (48, 13440));
     assert_eq!(GEMMA4.size(1, 100_000).unwrap(), (48, 13440));
     assert_eq!(GEMMA4.size(1000, 3000).unwrap(), (432, 1344));
-    // An empty still is refused, as the older division by zero was.
+    // An empty still is refused.
     assert!(GEMMA4.size(0, 10).is_err());
     assert!(GEMMA4.size(10, 0).is_err());
     // Both sides to nothing: only below one factor's square of budget.

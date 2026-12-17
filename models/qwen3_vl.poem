@@ -225,11 +225,11 @@ def qwen3_vl(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # trunk's projections and the experts at the target; the router and the
-    # tower at the compute dtype. The table and the head take the 4-bit
-    # codes, as mlx_lm stores (and reads) them: widened to bf16 they would be
-    # the largest read of a decode step. A block FP8 release keeps them bf16.
+    # Imported to `target`: the trunk's projections and the experts at the
+    # target; the router and the tower at the compute dtype. The table and the
+    # head take the 4-bit codes, as mlx_lm stores (and reads) them: widened to
+    # bf16 they would be the largest read of a decode step. A block FP8
+    # release keeps them bf16.
     def precisions(target):
         table = target if target == dtype.u4g64 else compute(target)
         held = {"table": table, "tower": compute(target)}

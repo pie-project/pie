@@ -64,15 +64,25 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /** The architecture's arguments (`{"size": "d0p8b"}`), as `-a` states each. */
         @SerialName("args") public var args: JsonObject? = null
         /**
-         * The driver mounted at `/`: a name (`chatml`, shipped in
-         * [unpackShare]'s `drivers`) or a path.
+         * The drivers that answer the HTTP API, each at a path prefix
+         * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie serve`'s
+         * `[routes]`. null mounts none: only `/_pie/*` answers.
          */
-        @SerialName("driver") public var driver: String? = null
-        /** The driver's knobs, carried to it as they are. */
-        @SerialName("driver_args") public var driverArgs: JsonObject? = null
+        @SerialName("routes") public var routes: Map<String, Route>? = null
         /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */
         @SerialName("share_dir") internal var shareDir: String? = null
     }
+
+    /**
+     * A route's driver: its file among [unpackShare]'s `drivers`
+     * (`chatml.wasm`) or a path, and the options handed to it with each
+     * request.
+     */
+    @Serializable
+    public class Route(
+        @SerialName("driver") public val driver: String,
+        @SerialName("args") public val args: JsonObject? = null,
+    )
 
     /**
      * A language script inferlets (`x.py`, `x.js`) run in: the component that
@@ -93,7 +103,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         }
 
         /**
-         * Boots [model] (a `.vulkan.zt` from `ztensor import`) with [languages]
+         * Boots [model] (a `.zt` from `ztensor import`) with [languages]
          * installed; [cacheDir] (such as `File(context.cacheDir, "pie")` on Android)
          * optionally overrides the OS derived-cache directory, and is where the
          * runtime's own files are unpacked. One server per process.

@@ -1,4 +1,4 @@
-//! How the model's text encoder reads a prompt, as its `driver_args` state
+//! How the model's text encoder reads a prompt, as its `args` state
 //! it: a `format`, the release's, or `prompt`, a pattern with one `{}` where
 //! the prompt goes, and `drop`, how many leading rows of the encoder's output
 //! are the template's own and cut (none).
@@ -7,7 +7,7 @@ use crate::args::{Args, TABLE, one_of};
 use inferlet::latent::PromptTemplate;
 use serde_json::Value;
 
-/// What `driver_args.format` names: the release's `prompt` and its `drop`.
+/// What `args.format` names: the release's `prompt` and its `drop`.
 const FORMATS: &[(&str, (&str, u32))] = &[
     (
         "flux2",
@@ -44,7 +44,7 @@ const FORMATS: &[(&str, (&str, u32))] = &[
     ("plain", ("{}", 0)),
 ];
 
-/// The template `driver_args` state: a `format`, or a `prompt` of the
+/// The template `args` state: a `format`, or a `prompt` of the
 /// deployment's own. What this driver does not read is refused by name.
 pub fn of_args(args: &Value) -> Result<PromptTemplate, String> {
     let mut args = Args::of("latent", args)?;
@@ -52,7 +52,7 @@ pub fn of_args(args: &Value) -> Result<PromptTemplate, String> {
     let stated = args.text("prompt")?;
     let Some(prompt) = stated.as_deref().or(format.map(|(prompt, _)| prompt)) else {
         return Err(format!(
-            "the latent driver needs `driver_args.format`, {}, or a `prompt` of the model's own; \
+            "the latent driver needs `args.format`, {}, or a `prompt` of the model's own; \
              {TABLE}",
             one_of(FORMATS)
         ));
@@ -62,10 +62,10 @@ pub fn of_args(args: &Value) -> Result<PromptTemplate, String> {
         Some(value) => value
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| format!("`driver_args.drop` is a count of rows, not {value}"))?,
+            .ok_or_else(|| format!("`args.drop` is a count of rows, not {value}"))?,
     };
     args.finish()?;
-    PromptTemplate::new(prompt, drop).map_err(|why| format!("`driver_args.prompt`: {why}"))
+    PromptTemplate::new(prompt, drop).map_err(|why| format!("`args.prompt`: {why}"))
 }
 
 #[cfg(test)]
@@ -99,14 +99,11 @@ mod tests {
     fn a_key_or_a_value_it_does_not_read_is_refused_by_name() {
         for (args, named) in [
             (json!({"format": "plain", "promt": "{}"}), "`promt`"),
-            (json!({"format": "flux"}), "`driver_args.format`"),
-            (json!({"prompt": 1}), "`driver_args.prompt`"),
-            (json!({"prompt": "nowhere"}), "`driver_args.prompt`"),
-            (json!({"format": "plain", "drop": -1}), "`driver_args.drop`"),
-            (
-                json!({"format": "plain", "drop": "34"}),
-                "`driver_args.drop`",
-            ),
+            (json!({"format": "flux"}), "`args.format`"),
+            (json!({"prompt": 1}), "`args.prompt`"),
+            (json!({"prompt": "nowhere"}), "`args.prompt`"),
+            (json!({"format": "plain", "drop": -1}), "`args.drop`"),
+            (json!({"format": "plain", "drop": "34"}), "`args.drop`"),
             (json!(["{}"]), "a table"),
         ] {
             let why = of_args(&args).unwrap_err();

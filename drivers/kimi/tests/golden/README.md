@@ -1,7 +1,7 @@
 # Kimi goldens
 
 What the releases' own encoder writes, at a pinned commit, so the driver is
-held to the release and not to what pie served before it.
+held to the release.
 
 | release | repo |
 |---|---|
@@ -31,17 +31,13 @@ To record, from the repo's root:
 No golden covers what a model answers: how its tags are read is held by unit
 tests alone.
 
-## What changes from the template pie served
+## What the driver writes
 
-Intended: the host's template was not the releases'.
-
-- The model thinks first unless asked not to. The host's cue always opened
-  `response`.
+- The model thinks first unless asked not to.
 - The thinking-effort message, the tools, past calls, their results and the
-  `tool_choice` and `response_format` messages are written. The host dropped
-  them.
+  `tool_choice` and `response_format` messages.
 - A past answer carries its `think` element, empty where it had no reasoning.
-- The tags the model closes its answer with are no longer content.
+- The tags the model closes its answer with are not content.
 
 ## Where the releases leave a choice
 

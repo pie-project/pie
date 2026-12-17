@@ -1,6 +1,6 @@
 //! The MiniMax driver: MiniMax-M2 to M3.1 chat over the OpenAI, Anthropic and
 //! Gemini APIs. The releases' templates are three forms, and each tells its
-//! model what it is; the deployment's `driver_args` say both
+//! model what it is; the route's `args` say both
 //! ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
@@ -41,15 +41,12 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, inferlet::tokenizer::token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, inferlet::tokenizer::token_id)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(
-        driver_args: &serde_json::Value,
-        id: impl Fn(&str) -> Option<u32>,
-    ) -> Result<Self, String> {
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -58,7 +55,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(driver_args)?;
+        let variant = Variant::of_args(args)?;
         let (open, close) = variant.think();
         Ok(Self {
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,

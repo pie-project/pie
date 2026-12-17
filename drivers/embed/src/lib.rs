@@ -8,7 +8,7 @@
 //! pass of one lane, so one program serves them all, and the passes a fire
 //! can carry go out together. Each pass's row comes back as its vector, cut
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
-//! its `driver_args`).
+//! its `args`).
 
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
 use compat::{ApiError, Incoming, emit_error};
@@ -64,7 +64,7 @@ const FORMATS: &[Format] = &[
     },
 ];
 
-/// The cut the deployment's `driver_args` name, as `{"format": "qwen3"}`.
+/// The cut the route's `args` name, as `{"format": "qwen3"}`.
 /// With none named a vector is only served whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Cut {
@@ -79,10 +79,10 @@ impl Cut {
         }
         let args = args
             .as_object()
-            .ok_or_else(|| format!("the embed driver's `driver_args` is a table, not {args}"))?;
+            .ok_or_else(|| format!("the embed driver's `args` is a table, not {args}"))?;
         if let Some(other) = args.keys().find(|key| *key != "format") {
             return Err(format!(
-                "the embed driver reads `format` from `driver_args`, not `{other}`"
+                "the embed driver reads `format` from `args`, not `{other}`"
             ));
         }
         let Some(stated) = args.get("format") else {
@@ -91,7 +91,7 @@ impl Cut {
         let format = FORMATS.iter().find(|f| stated == f.name).ok_or_else(|| {
             let names: Vec<&str> = FORMATS.iter().map(|f| f.name).collect();
             format!(
-                "the embed driver's `driver_args.format` is one of {}, not {stated}",
+                "the embed driver's `args.format` is one of {}, not {stated}",
                 names.join(", ")
             )
         })?;

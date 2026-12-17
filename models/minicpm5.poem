@@ -143,8 +143,7 @@ def minicpm5(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: under
-    # 4-bit codes the router at the compute dtype.
+    # Imported to `target`: under 4-bit codes the router at the compute dtype.
     def precisions(target):
         return {"router": compute(target) if target == dtype.u4g64 else target}
 

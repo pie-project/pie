@@ -209,9 +209,8 @@ def inkling(c):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.unembed))
 
-    # Imported to `target`, as the older package lays the family out: 4-bit
-    # codes on the MLPs (dense, routed and shared) alone; attention, the
-    # router and the tables at the compute dtype.
+    # Imported to `target`: 4-bit codes on the MLPs (dense, routed and shared)
+    # alone; attention, the router and the tables at the compute dtype.
     def precisions(target):
         if target in [dtype.u4g64]:
             held = compute(target)

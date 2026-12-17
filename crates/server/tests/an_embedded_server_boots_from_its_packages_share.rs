@@ -96,7 +96,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     // there and served once it is.
     let settings = Settings::parse(&format!(
         r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "arch": "tiny_lm.poem",
-            "driver": "chatml", "driver_args": {{"thinks": false}}}}"#,
+            "routes": {{"/": {{"driver": "chatml.wasm", "args": {{"thinks": false}}}}}}}}"#,
         home.path().join("cache")
     ))?;
     let Err(why) = Server::embed(&artifact, &settings) else {

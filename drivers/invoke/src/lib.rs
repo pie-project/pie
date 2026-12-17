@@ -1,8 +1,8 @@
 //! The invoke driver: dots3, ERNIE 5.5, GigaChat 4 and MiniCPM5 chat over the
 //! OpenAI, Anthropic and Gemini APIs. The releases share how a call is
 //! spelled, an element that names the tool around one for each argument
-//! ([`calls`]); each writes its prompt its own way, and the deployment's
-//! `driver_args` say whose ([`template::Format`]).
+//! ([`calls`]); each writes its prompt its own way, and the route's
+//! `args` say whose ([`template::Format`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -54,15 +54,12 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, inferlet::tokenizer::token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, inferlet::tokenizer::token_id)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(
-        driver_args: &serde_json::Value,
-        id: impl Fn(&str) -> Option<u32>,
-    ) -> Result<Self, String> {
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -71,7 +68,7 @@ impl Model {
                 )
             })
         };
-        let format = Format::of_args(driver_args)?;
+        let format = Format::of_args(args)?;
         let (open, close) = format.think();
         Ok(Self {
             stops: format

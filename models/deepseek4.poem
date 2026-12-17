@@ -14,8 +14,8 @@
 # - "v4_base" (the small V4 base): bf16 throughout, its pools uncompressed,
 #   its blocks dense or routed without a shared expert.
 #
-# But for the base's, its weights state no dtype where the older package's
-# followed the deployment, each in a group: the projections an attention
+# But for the base's, its weights state no dtype: each follows the
+# deployment, in a group: the projections an attention
 # quantizes and the shared experts `proj`; V4-Flash's table, head, pools'
 # compressors and indexers' scorers, and every attention's grouped
 # down-projection, `dense`; the routed banks `experts`; Engram's hashed
@@ -1196,10 +1196,9 @@ def deepseek4(c, kv_dtype = None):
                 s.mtp(s.embed, s.head, rows, streams, logits)
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the family out: the
-    # projections and banks at `target`; the routers, V4.1's table, head,
-    # pools' compressors and indexers' scorers (`held`) and Engram's tables
-    # at the compute dtype.
+    # Imported to `target`: the projections and banks at `target`; the
+    # routers, V4.1's table, head, pools' compressors and indexers' scorers
+    # (`held`) and Engram's tables at the compute dtype.
     def precisions(target):
         if base:
             # The base states its dtypes: bf16 throughout.

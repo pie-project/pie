@@ -342,7 +342,7 @@ def hunyuan4(c, kv_dtype = None):
             s.mtp(inputs, x, positions, logits, s.embed, s.head)
         output("logits", logits)
 
-    # Imported to `target`, each the older package's recipe of it: the
+    # Imported to `target`, each by its recipe: the
     # router and the draft head's input projections at the compute dtype;
     # under MXFP8 (the FP8 release as it ships) the `dense` group too; the
     # routed experts at what `c.experts_under` states for the target, if it

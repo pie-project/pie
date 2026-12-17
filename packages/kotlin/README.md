@@ -10,7 +10,7 @@ import org.pieproject.server.PieServer
 @Serializable data class Prompt(val prompt: String)
 
 val server = PieServer.start(
-    model = File(context.filesDir, "qwen.vulkan.zt"),
+    model = File(context.filesDir, "qwen.zt"),
     home = File(context.cacheDir, "pie"),
     languages = listOf(PieServer.Language.python),
 )

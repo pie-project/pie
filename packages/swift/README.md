@@ -59,14 +59,14 @@ A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `Handl
 
 ## Models & build
 
-Import a `.metal.zt` artifact on macOS, Qwen3.5 0.8B at 4-bit weights:
+Import Qwen3.5 0.8B at 4-bit weights:
 
 ```bash
-ztensor import --arch qwen35.poem -a size=d0p8b -a precision=u4g64 /path/to/Qwen3.5-0.8B --platform metal
+ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a dtype=u4g64 -o qwen35-0.8b-u4.zt
 ```
 
 and serve it by the same architecture and arguments (`Configuration.arch =
-"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "precision": "u4g64"]`), as stored.
+"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "dtype": "u4g64"]`), as stored.
 
 ```bash
 ./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework, share/pie → Resources

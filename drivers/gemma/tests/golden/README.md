@@ -1,7 +1,7 @@
 # Gemma goldens
 
 What each release's own `chat_template` writes, at a pinned commit, so the
-driver is held to the release and not to what pie served before it.
+driver is held to the release.
 
 | release | repo | `driver_args` |
 |---|---|---|
@@ -38,18 +38,11 @@ there, Gemma 3's between blank lines, and so does the driver.
 No golden covers what a model answers: how calls and thoughts are read is
 held by unit tests alone.
 
-## What changes from the templates pie served
+## What the driver writes
 
-Intended: the host's templates were not the releases'.
-
-- Gemma 2 and 3 were `User: …` and `Assistant:` lines. They are now turns
-  between `<start_of_turn>` and `<end_of_turn>`.
-- Gemma 4's tools, calls and results were dropped, and its thoughts and calls
-  streamed out as content. Each is now written and read.
-- Gemma 4 also stops on `<|tool_response>`, as its `generation_config.json`
-  has it.
-
-Gemma 4 without tools or thinking is otherwise unchanged.
+- Gemma 2 and 3: turns between `<start_of_turn>` and `<end_of_turn>`.
+- Gemma 4: its tools, calls and results, read back as calls and thoughts. It
+  also stops on `<|tool_response>`, as its `generation_config.json` has it.
 
 ## Where the releases leave a choice
 

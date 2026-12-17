@@ -91,8 +91,8 @@ def phi4(c, layers = None):
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the family out: the
-    # table and the head at the target's compute dtype.
+    # Imported to `target`: the table and the head at the target's compute
+    # dtype.
     def precisions(target):
         held = {"table": compute(target)}
         if not c.tied:

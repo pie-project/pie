@@ -183,10 +183,9 @@ def minimax_m3(c, layers = None, experts = None, kv_dtype = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: under
-    # 4-bit codes the table, the head and the projections 8-bit, the
-    # indexers at the compute dtype; else the table and the head at the
-    # compute dtype; the router always at it.
+    # Imported to `target`: under 4-bit codes the table, the head and the
+    # projections 8-bit, the indexers at the compute dtype; else the table and
+    # the head at the compute dtype; the router always at it.
     def precisions(target):
         if target == dtype.u4g64:
             return {

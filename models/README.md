@@ -1,32 +1,20 @@
 # Models
 
-Each `.poem` file (or directory of `.poem` files) here is a model package,
-written in Starlark against [`crates/poem`](../crates/poem). Shared helpers
-live in [`lib/`](lib) and are loaded as `//lib/…`.
+Each `.poem` file here is a model family, written in Starlark against
+[`crates/poem`](../crates/poem). Shared helpers live in [`lib/`](lib) and are
+loaded as `./lib/<name>.poem`. How a release's checkpoint is read onto a
+family's program is [`importers/<family>.star`](../importers)'s.
 
-| Entry | Purpose |
+| Name | Purpose |
 |---|---|
-| `MODELS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters, declarative `schema(...)` serving recipes), and published draft heads |
-| `declare(id, deploy)` | Weights (`linear`, `embed`, `expert_bank`, `weight`), composable `module(s, forward)` blocks, and `state(shape, dtype)` declarations; each field's path (`layers.3.attn.q`, `layers.3.attn.kv`) names its parameter/state in the trace |
-| `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
-| `forward(m, inputs)` | The traced forward pass; calls declared `module`s and hands each `state(...)` handle to the ops that read and write it |
-
-Deployments follow the naming convention
-`{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-yarn{f}][-tap.{key}][-tp{n}]`.
-How a release's checkpoint is read onto a model is no model's concern: each
-family's importer, `importers/<family>.star`, maps it, and the quantized
-formats (block FP8, per-channel FP8, MXFP8, NVFP4) are decoded by
-`importers/lib/codec.star`.
-
-## Tokenizers and media
+| `def model(size = ..., ...)` | The program its arguments name (`ztensor import --arch qwen3.poem -a size=8b`, `[model] arch` and `args`): its weights, state and traced forward pass, as `program(...)` returns them |
+| `SIZES` | Each size's dimensions, by the name `-a size=` gives it |
+| `TOKENIZER` | The tokenizer, with the special tokens it pins |
+| `media.image(...)` | How the host resizes and cuts pictures into patch rows, for a vision model |
+| `precisions(target)` | How an import to `target` lays the weights' dtypes out, by group |
 
 No Rust code names a model family, and a model states no chat format: the
-driver serving it assembles its turns.
-
-- `tokenizer(markers, pinned, parts)` declares required vocabulary markers and
-  pinned token IDs.
-- `media(id, deploy)` declares how the host resizes and cuts images into RGB
-  patch rows before the forward pass normalizes and positions them.
+driver serving it writes its turns (see [`drivers/README.md`](../drivers/README.md)).
 
 ## Runtime catalog
 
@@ -43,8 +31,8 @@ directory override or extend the shipped catalog without rebuilding Pie.
    declarations (`parts`, `generative`, etc.). Only `lib/` is a subdirectory
    under `models/`.
 2. **Topology over marketing**: A package name identifies a shared
-   architecture lineage (`model`/`checkpoints`), not a model size or release
-   edition (which live in `SPECS` `id`s). Treat package names as stable keys
+   architecture lineage (`model` and its importer), not a model size or
+   release edition (which live in `SIZES`, named by `-a size=`). Treat package names as stable keys
    used by `.zt` artifact stamps and `[runtime] models_dir` overlays.
 3. **Grammar — `{family}{gen}[_{qualifier}].poem`** (lowercase `a-z`, `0-9`,
    `_` only):

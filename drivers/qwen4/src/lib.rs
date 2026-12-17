@@ -1,6 +1,6 @@
 //! The Qwen 4 driver: chat in Qwen 4's own turn protocol over the OpenAI,
 //! Anthropic and Gemini APIs. The protocol is the release's
-//! `encoding_qwen4.py`, and it has no variants: `driver_args` states nothing.
+//! `encoding_qwen4.py`, and it has no variants: `args` states nothing.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is written as the release's encoder writes it ([`template`],
@@ -34,14 +34,12 @@ async fn serve(
     Ok(reply.await)
 }
 
-/// Refuses `driver_args` that state anything: this driver reads none.
+/// Refuses `args` that state anything: this driver reads none.
 fn no_args(args: &Value) -> Result<(), String> {
     match args.as_object() {
         None if args.is_null() => Ok(()),
         Some(args) if args.is_empty() => Ok(()),
-        _ => Err(format!(
-            "the Qwen 4 driver reads no `driver_args`, not {args}"
-        )),
+        _ => Err(format!("the Qwen 4 driver reads no `args`, not {args}")),
     }
 }
 

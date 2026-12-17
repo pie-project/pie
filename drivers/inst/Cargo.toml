@@ -2,7 +2,7 @@
 name = "inst"
 version = "0.1.0"
 edition = "2024"
-description = "The [INST] driver: Llama 2 chat and the Mistral releases, their template named by driver_args, with [TOOL_CALLS] calls, over OpenAI, Anthropic and Gemini."
+description = "The [INST] driver: Llama 2 chat and the Mistral releases, their template named by args, with [TOOL_CALLS] calls, over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]

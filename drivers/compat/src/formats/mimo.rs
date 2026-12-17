@@ -19,7 +19,7 @@ pub const STOPS: [&str; 3] = ["<|im_end|>", "<|endoftext|>", "<|mimo_audio_eod|>
 const TURN: &str = "<|im_start|>";
 const TURN_END: &str = "<|im_end|>";
 
-/// The releases share one form: `driver_args` are none.
+/// The releases share one form: `args` are none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant;
 
@@ -29,11 +29,9 @@ impl Variant {
             Value::Null => Ok(Self),
             Value::Object(args) => match args.keys().next() {
                 None => Ok(Self),
-                Some(key) => Err(format!("the MiMo driver reads no `driver_args.{key}`")),
+                Some(key) => Err(format!("the MiMo driver reads no `args.{key}`")),
             },
-            other => Err(format!(
-                "the MiMo driver's `driver_args` is a table, not {other}"
-            )),
+            other => Err(format!("the MiMo driver's `args` is a table, not {other}")),
         }
     }
 
@@ -222,7 +220,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn driver_args_are_none_and_refused_by_name() {
+    fn args_are_none_and_refused_by_name() {
         assert!(Variant::of_args(&Value::Null).is_ok());
         assert!(Variant::of_args(&json!({})).is_ok());
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();

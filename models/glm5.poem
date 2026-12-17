@@ -337,8 +337,8 @@ SIZES = {
         norm_weights = True,
         norm_eps = 1e-5,
         # Not stated: the release's file could not be read (its repository answers
-        # 401), and neither GLM-4.5's nor GLM-5's holds the ChatML markers the
-        # older deployments stop at.
+        # 401), and neither GLM-4.5's nor GLM-5's holds the ChatML markers a
+        # chat stops at.
         tokenizer = None,
     ),
 }

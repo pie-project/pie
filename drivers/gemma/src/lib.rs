@@ -1,6 +1,6 @@
 //! The Gemma driver: Gemma 2, 3 and 4 chat over the OpenAI, Anthropic and
-//! Gemini APIs. Which of their templates a model's is, the deployment's
-//! `driver_args` say ([`template::Variant`]).
+//! Gemini APIs. Which of their templates a model's is, the route's
+//! `args` say ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -48,7 +48,7 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
         let id = |literal: &str| {
             inferlet::tokenizer::token_id(literal).ok_or_else(|| {
                 format!(
@@ -57,7 +57,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(driver_args)?;
+        let variant = Variant::of_args(args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         let (channel, stand_ins) = if variant.has_channels() {
             let special = Variant::stood_in()
@@ -77,7 +77,7 @@ impl Model {
             channel,
             stand_ins,
             variant,
-            vision: compat::vision::Vision::of(driver_args)?,
+            vision: compat::vision::Vision::of(args)?,
         })
     }
 }

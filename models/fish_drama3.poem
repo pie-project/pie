@@ -104,8 +104,7 @@ def decoder_layer(l, c):
             group = "experts",
             router_group = "dense",
         ),
-        # A request's adapter, held only where the audio part is cut, as
-        # the older package serves it.
+        # A request's adapter, held only where the audio part is cut.
         lora = unless_part("audio", residual_lora(c.hidden)),
     )
 
@@ -204,8 +203,8 @@ def fish_drama3(c):
         x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: under
-    # 4-bit or FP8 codes the dense group stays at the compute dtype.
+    # Imported to `target`: under 4-bit or FP8 codes the dense group stays at
+    # the compute dtype.
     def precisions(target):
         quantized = target in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128]
         return {"dense": compute(target) if quantized else target}

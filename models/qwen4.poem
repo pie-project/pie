@@ -482,14 +482,14 @@ def qwen4(c, layers = None, experts = None, yarn = None):
 
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays it out: mlx-community's
-    # 4-bit release (`u4g32`) every projection, the hyper-connections' and
-    # the beta/alpha ones, the embedding, head and n-gram table at it;
-    # otherwise the projections, embedding and head 8-bit under 4-bit
-    # experts (at the compute dtype else), the n-gram table 4-bit in 32s,
-    # the injections and the beta/alpha projections at the compute dtype.
-    # The router, the shared expert's gate, the MTP head's input projections
-    # and the tower always at the compute dtype.
+    # Imported to `target`: mlx-community's 4-bit release (`u4g32`) every
+    # projection, the hyper-connections' and the beta/alpha ones, the
+    # embedding, head and n-gram table at it; otherwise the projections,
+    # embedding and head 8-bit under 4-bit experts (at the compute dtype
+    # else), the n-gram table 4-bit in 32s, the injections and the beta/alpha
+    # projections at the compute dtype. The router, the shared expert's gate,
+    # the MTP head's input projections and the tower always at the compute
+    # dtype.
     def precisions(target):
         dense = compute(target)
         if target == dtype.u4g32:

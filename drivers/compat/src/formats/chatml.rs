@@ -2,7 +2,7 @@
 //! token for token: turns `<|im_start|>{role}\n{body}<|im_end|>\n`, tools
 //! described in the system turn, calls written in `<tool_call>`s and results
 //! as `<tool_response>`s in a user turn. Where the releases differ, a
-//! [`Variant`] (the deployment's `driver_args`, never the model) says which:
+//! [`Variant`] (the route's `args`, never the model) says which:
 //! Qwen3-Coder's XML calls or Hermes JSON ones, whether past reasoning is
 //! replayed, Qwen3.8's reasoning-effort instruction, and whether a thinking
 //! request's cue ends inside an open `<think>\n`.
@@ -66,7 +66,7 @@ impl ToolSyntax {
             Some("hermes_xml") => Ok(Self::HermesXml),
             Some("none") => Ok(Self::None),
             _ => Err(format!(
-                "`driver_args.tools` is \"json\", \"xml\", \"coder\", \"hermes_xml\" or \
+                "`args.tools` is \"json\", \"xml\", \"coder\", \"hermes_xml\" or \
                  \"none\", not {value}"
             )),
         }
@@ -78,7 +78,7 @@ impl ToolSyntax {
     }
 }
 
-/// Where the ChatML releases differ, as a deployment's `driver_args` state
+/// Where the ChatML releases differ, as a route's `args` state
 /// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
 /// default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ const NANBEIGE_TOOLS: &str = "你是一位工具函数调用专家，你会得�
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[Named] = &[
     ("qwen25", || Variant {
         default_system: Some(QWEN.into()),
@@ -203,7 +203,7 @@ fn qwen3_instruct() -> Variant {
 }
 
 impl Variant {
-    /// The variant `driver_args` states. Refused by name: what this driver
+    /// The variant `args` states. Refused by name: what this driver
     /// does not read, and a block cued or preserved by a template that knows
     /// none.
     pub fn of_args(args: &Value) -> Result<Self, String> {
@@ -234,7 +234,7 @@ impl Variant {
         ] {
             if stated && !variant.thinks {
                 return Err(format!(
-                    "`driver_args.{key}` is of a thinking block, and `thinks` is false: the \
+                    "`args.{key}` is of a thinking block, and `thinks` is false: the \
                      template knows none"
                 ));
             }
@@ -994,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         use serde_json::json;
         assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(qwen35()));
         let over =
@@ -1008,7 +1008,7 @@ mod tests {
         assert!(!none.think_cue && !none.preserve_thinking);
         for args in [Value::Null, json!({}), json!({"tools": "json"})] {
             let why = Variant::of_args(&args).unwrap_err();
-            assert!(why.contains("needs `driver_args.format`"), "{why}");
+            assert!(why.contains("needs `args.format`"), "{why}");
         }
         for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
             let mut args = json!({"format": "qwen35"});
@@ -1018,10 +1018,7 @@ mod tests {
         }
         for tools in [serde_json::json!("yaml"), true.into()] {
             let why = Variant::of_args(&json!({"format": "qwen35", "tools": tools})).unwrap_err();
-            assert!(
-                why.contains("driver_args.tools") && why.contains("coder"),
-                "{why}"
-            );
+            assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
         }
         assert!(Variant::of_args(&serde_json::json!([1])).is_err());
     }
@@ -1267,7 +1264,7 @@ mod tests {
         let why = stated(held, serde_json::json!({"trims": "no"}))
             .err()
             .unwrap();
-        assert!(why.contains("driver_args.trims"), "{why}");
+        assert!(why.contains("args.trims"), "{why}");
     }
 
     #[test]

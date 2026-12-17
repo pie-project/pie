@@ -1,6 +1,6 @@
 //! A template that writes every message by its role's pattern: text with one
-//! `{}` where the message goes. The patterns are the deployment's
-//! `driver_args`; a deployment that states none has no chat template and
+//! `{}` where the message goes. The patterns are the route's
+//! `args`; a route that states none has no chat template and
 //! serves completions alone.
 //!
 //! Where an output's thinking or tool calls would be read, there is
@@ -26,7 +26,7 @@ impl Pattern {
                 after: after.into(),
             }),
             _ => Err(format!(
-                "`driver_args.{knob}` is a pattern with one `{{}}` where the message goes, not \
+                "`args.{knob}` is a pattern with one `{{}}` where the message goes, not \
                  {text:?}"
             )),
         }
@@ -54,7 +54,7 @@ pub struct Chat {
     pub pictures: bool,
 }
 
-/// The template as `driver_args` state it.
+/// The template as `args` state it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     /// `None` for a model with no chat template.
@@ -66,7 +66,7 @@ pub struct Template {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Value);
 
-/// What `driver_args.format` names: the knobs a chat release states.
+/// What `args.format` names: the knobs a chat release states.
 const FORMATS: &[Named] = &[
     ("phi4", || {
         json!({
@@ -146,7 +146,7 @@ impl Template {
         let mut text = |key| match knob(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text)),
-            Some(value) => Err(format!("`driver_args.{key}` is a string, not {value}")),
+            Some(value) => Err(format!("`args.{key}` is a string, not {value}")),
         };
         let (open, cue) = (text("open")?, text("cue")?);
         let (stop, end) = (text("stop")?, text("end")?);
@@ -156,21 +156,21 @@ impl Template {
         let mut flag = |key| match knob(key) {
             None => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(flag)),
-            Some(value) => Err(format!("`driver_args.{key}` is a boolean, not {value}")),
+            Some(value) => Err(format!("`args.{key}` is a boolean, not {value}")),
         };
         let (strip, squeeze) = (flag("strip")?, flag("squeeze")?);
         let pictures = match knob("pictures") {
             None => None,
             Some(value) if value == "first" => Some(true),
             Some(value) => {
-                return Err(format!("`driver_args.pictures` is \"first\", not {value}"));
+                return Err(format!("`args.pictures` is \"first\", not {value}"));
             }
         };
         args.finish()?;
         let stop = stop.ok_or_else(|| {
             format!(
-                "the turns driver needs `driver_args.format`, {}, or for a model with no chat \
-                 template `driver_args.stop`, the token that ends its text; {TABLE}",
+                "the turns driver needs `args.format`, {}, or for a model with no chat \
+                 template `args.stop`, the token that ends its text; {TABLE}",
                 one_of(FORMATS)
             )
         })?;
@@ -196,7 +196,7 @@ impl Template {
             }
             _ => {
                 return Err(
-                    "the turns driver writes a chat by `driver_args`' `user`, `assistant` and \
+                    "the turns driver writes a chat by `args`' `user`, `assistant` and \
                      `cue`: state all three, or none of the chat's knobs for a model with no \
                      chat template"
                         .into(),
@@ -215,7 +215,7 @@ impl Template {
             .iter()
             .map(|literal| {
                 id(literal).ok_or_else(|| {
-                    format!("this tokenizer has no `{literal}`, which `driver_args` names a stop")
+                    format!("this tokenizer has no `{literal}`, which `args` names a stop")
                 })
             })
             .collect()
@@ -385,21 +385,21 @@ mod tests {
     }
 
     #[test]
-    fn driver_args_are_refused_by_name() {
+    fn args_are_refused_by_name() {
         let refused = |args: Value| Template::of_args(&args).unwrap_err();
-        assert!(refused(json!({})).contains("driver_args.stop"));
+        assert!(refused(json!({})).contains("args.stop"));
         assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
-        assert!(refused(json!({"stop": "s", "strip": "x"})).contains("driver_args.strip"));
+        assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
         assert!(refused(json!({"stop": "s", "strip": true})).contains("all three"));
         assert!(refused(json!({"stop": "s", "user": "{}"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "user": "{} {}"})).contains("driver_args.user"));
-        assert!(refused(json!({"stop": "s", "user": "x"})).contains("driver_args.user"));
+        assert!(refused(json!({"stop": "s", "user": "{} {}"})).contains("args.user"));
+        assert!(refused(json!({"stop": "s", "user": "x"})).contains("args.user"));
         assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
-        assert!(refused(json!({"stop": "s", "pictures": true})).contains("driver_args.pictures"));
+        assert!(refused(json!({"stop": "s", "pictures": true})).contains("args.pictures"));
         assert!(refused(json!([1])).contains("table"));
         let t = Template::of_args(&json!({"stop": "a", "end": "b"})).unwrap();
         assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
-            Err("this tokenizer has no `b`, which `driver_args` names a stop".into())
+            Err("this tokenizer has no `b`, which `args` names a stop".into())
         });
     }
 }

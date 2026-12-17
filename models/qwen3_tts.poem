@@ -351,10 +351,9 @@ def qwen3_tts(c):
         output("hidden", said)
         return said
 
-    # Imported to `target`, as the older package lays the family out: the
-    # predictor at it, the codec table and the talker's head at the compute
-    # dtype, and under 4-bit codes the talker at 8 (it runs once a frame,
-    # the predictor fifteen times).
+    # Imported to `target`: the predictor at it, the codec table and the
+    # talker's head at the compute dtype, and under 4-bit codes the talker at
+    # 8 (it runs once a frame, the predictor fifteen times).
     def precisions(target):
         if target == dtype.u4g64:
             return {"dense": compute(target), "talker": dtype.u8g64}

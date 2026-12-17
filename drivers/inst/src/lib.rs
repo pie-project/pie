@@ -1,6 +1,6 @@
 //! The `[INST]` driver: Llama 2 chat and the Mistral releases over the
 //! OpenAI, Anthropic and Gemini APIs. Which of their templates a model's is,
-//! the deployment's `driver_args` say ([`template::Variant`]).
+//! the route's `args` say ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -44,7 +44,7 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value, time: u64) -> Result<Self, String> {
+    fn of(args: &serde_json::Value, time: u64) -> Result<Self, String> {
         let id = |literal: &str| {
             inferlet::tokenizer::token_id(literal).ok_or_else(|| {
                 format!(
@@ -53,7 +53,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(driver_args)?;
+        let variant = Variant::of_args(args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,

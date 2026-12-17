@@ -23,16 +23,16 @@ const CHANNEL: &str = "<|channel|>";
 /// Where the request's tools live, and so how a call addresses one.
 pub const NAMESPACE: &str = "functions.";
 
-/// This driver serves one form: its `driver_args` are none.
+/// This driver serves one form: its `args` are none.
 pub fn read_args(args: &Value) -> Result<(), String> {
     match args {
         Value::Null => Ok(()),
         Value::Object(args) => match args.keys().next() {
             None => Ok(()),
-            Some(key) => Err(format!("the harmony driver reads no `driver_args.{key}`")),
+            Some(key) => Err(format!("the harmony driver reads no `args.{key}`")),
         },
         other => Err(format!(
-            "the harmony driver's `driver_args` is a table, not {other}"
+            "the harmony driver's `args` is a table, not {other}"
         )),
     }
 }
@@ -401,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_args_are_none_and_refused_by_name() {
+    fn args_are_none_and_refused_by_name() {
         assert!(read_args(&Value::Null).is_ok());
         assert!(read_args(&json!({})).is_ok());
         assert!(

@@ -1,7 +1,7 @@
 //! The latent driver: OpenAI's `/v1/images/generations` over a model that
 //! states a latent space and its schedule: its `schedule` reading, or the
-//! fact where it has none. Its text encoder reads a prompt as the model's
-//! `driver_args` write it ([`template`]).
+//! fact where it has none. Its text encoder reads a prompt as the route's
+//! `args` write it ([`template`]).
 //!
 //! `main` reads the request ([`compat::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text

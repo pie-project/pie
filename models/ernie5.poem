@@ -11,7 +11,7 @@
 # and the rest (`dense`: tables, router, the compressor's and the indexer's
 # keys). The latent up-projection and the grouped output state bf16: no
 # product of theirs reads a release's block FP8.
-# Each import target lays out one of the older package's recipes:
+# Each import target lays out one recipe:
 #
 # - `bf16`: every weight bf16;
 # - `mxfp4`: the experts MXFP4, the rest at the compute dtype;
@@ -401,7 +401,7 @@ def ernie5(c):
             logits = multimax(logits, s.multimax_ranges, s.multimax_ts)
         output("logits", logits)
 
-    # Imported to `target`, each the older package's recipe of it (above):
+    # Imported to `target`, each by its recipe (above):
     # what is not `dense` (and, under MXFP4, the projections too) at the
     # compute dtype, the experts MXFP4 under an FP8 target (what quantizes
     # its activations is the deployment's `act`, by group).

@@ -1,7 +1,7 @@
 # turns goldens
 
 What each release's own `chat_template` writes, at a pinned commit, so the
-driver is held to the release and not to what pie served before it.
+driver is held to the release.
 
 | release | repo | `driver_args` |
 |---|---|---|
@@ -34,20 +34,13 @@ From the repo's root; it downloads the releases into `DIR`:
 Record only from the release's own repo, or from a mirror whose template is
 known to be the release's: mirrors edit templates.
 
-## What changes from the templates pie served
+## What the driver writes
 
-Intended: the host's templates were not the releases'.
-
-- phi-4 was ChatML: a newline where the release writes `<|im_sep|>`, and one
-  after each turn; messages were trimmed, and the release trims none.
-- Phi-4-mini was `User: …` and `Assistant:` lines after a `<|endoftext|>`.
-- Falcon-Instruct was the messages' bare text, with nothing between them.
-- A base model's chat was its messages' bare text. It is now refused: such a
-  model has no chat template.
+- A base model's chat is refused: such a model has no chat template.
 - A base model's completion opens on its tokenizer's `bos`, where the model
-  states that role, as the release's tokenizer opens it. It had none.
-- `tools` were dropped in silence, and past calls written in ChatML's form.
-  Both are refused by name; `tools` under `tool_choice: none` are not.
+  states that role, as the release's tokenizer opens it.
+- `tools` and past calls are refused by name; `tools` under
+  `tool_choice: none` are not.
 
 ## Where the driver is looser than a template
 

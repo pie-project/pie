@@ -83,9 +83,9 @@ def qwen3_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # table and the head at `target`, or at the compute dtype under a
-    # release's own quantization; the router at the compute dtype.
+    # Imported to `target`: the table and the head at `target`, or at the
+    # compute dtype under a release's own quantization; the router at the
+    # compute dtype.
     def precisions(target):
         table = compute(target) if target in RELEASED else target
         return {"table": table, "head": table, "router": compute(target)}

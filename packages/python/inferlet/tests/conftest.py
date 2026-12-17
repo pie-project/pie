@@ -19,8 +19,7 @@ REAL world is proven by actually building a component --
         -p . -p packages/python/inferlet/src -p packages/python/inferlet/src/inferlet/bindings app
 
 -- which is the check `release-pypi.yml` notes it cannot run. A stub can be
-made to agree with a world that no longer exists; that is how the previous
-version of this file kept passing against `pie:core/inference`.
+made to agree with a world that does not exist.
 """
 
 from __future__ import annotations

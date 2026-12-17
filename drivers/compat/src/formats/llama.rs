@@ -4,7 +4,7 @@
 //! described in the first user turn and called with a JSON object, results
 //! in `ipython` turns. Llama 4 renames the markers, writes no dates,
 //! describes tools in the system turn and calls them as Python
-//! ([`Variant`], the deployment's `driver_args`, never the model).
+//! ([`Variant`], the route's `args`, never the model).
 
 pub use crate::tools::pythonic;
 
@@ -81,7 +81,7 @@ const HEADER_START: Markers = Markers {
     trims: false,
 };
 
-/// Where the releases differ, as `driver_args` state it:
+/// Where the releases differ, as `args` state it:
 /// `{ headers, date, pythonic_tools }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
@@ -101,7 +101,7 @@ pub struct Variant {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[Named] = &[
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
     // request's is written, as 3.2's writes it.
@@ -123,7 +123,7 @@ const FORMATS: &[Named] = &[
 ];
 
 impl Variant {
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Llama", args)?;
@@ -134,7 +134,7 @@ impl Variant {
             Some("header_start") => variant.markers = HEADER_START,
             Some(other) => {
                 return Err(format!(
-                    "`driver_args.headers` is \"start_header_id\" or \"header_start\", not \
+                    "`args.headers` is \"start_header_id\" or \"header_start\", not \
                      {other:?}"
                 ));
             }
@@ -469,14 +469,14 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         assert_eq!(variant("llama4").markers, HEADER_START);
         assert_eq!(variant("llama31"), variant("llama32"));
         let pinned = json!({"format": "llama31", "date": "26 Jul 2024"});
         assert_eq!(Variant::of_args(&pinned).unwrap().date, "26 Jul 2024");
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         for none in [json!({}), Value::Null, json!({"date": "today"})] {
-            assert!(refused(none).contains("needs `driver_args.format`"));
+            assert!(refused(none).contains("needs `args.format`"));
         }
         for (key, value) in [
             ("format", json!("llama5")),
@@ -486,7 +486,7 @@ mod tests {
         ] {
             let mut args = json!({"format": "llama31"});
             args[key] = value;
-            assert!(refused(args).contains(&format!("driver_args.{key}")));
+            assert!(refused(args).contains(&format!("args.{key}")));
         }
         assert!(refused(json!({"format": "llama31", "tools": true})).contains("`tools`"));
         assert!(refused(json!([1])).contains("table"));

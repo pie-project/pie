@@ -3,7 +3,7 @@
 //! model what it is where no message does, calls as `<invoke>` elements in
 //! one block, results in one `tool` turn. M3 says it is thinking by a system
 //! turn of its own, ahead of the request's, and writes a call's arguments as
-//! elements under a marker ([`Format`], a model's `driver_args`).
+//! elements under a marker ([`Format`], a route's `args`).
 
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
@@ -46,7 +46,7 @@ pub enum Format {
     M3p1,
 }
 
-/// Where the releases differ, as a model's `driver_args` state it:
+/// Where the releases differ, as a route's `args` state it:
 /// `{ format, identity }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
@@ -59,7 +59,7 @@ pub struct Variant {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[Named] = &[
     ("m25", || m2("MiniMax-M2.5")),
     ("m27", || m2("MiniMax-M2.7")),
@@ -88,7 +88,7 @@ fn m3(format: Format, name: &str) -> Variant {
 }
 
 impl Variant {
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("MiniMax", args)?;
@@ -591,13 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         assert_eq!(variant("m3").format, Format::M3);
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(json!({})).contains("needs `driver_args.format`"));
-        assert!(refused(Value::Null).contains("needs `driver_args.format`"));
-        assert!(refused(json!({"format": "m4"})).contains("driver_args.format"));
-        assert!(refused(json!({"format": "m25", "identity": 1})).contains("driver_args.identity"));
+        assert!(refused(json!({})).contains("needs `args.format`"));
+        assert!(refused(Value::Null).contains("needs `args.format`"));
+        assert!(refused(json!({"format": "m4"})).contains("args.format"));
+        assert!(refused(json!({"format": "m25", "identity": 1})).contains("args.identity"));
         assert!(refused(json!({"format": "m25", "think": 1})).contains("`think`"));
         assert!(refused(json!([1])).contains("table"));
     }

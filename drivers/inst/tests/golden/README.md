@@ -1,7 +1,7 @@
 # [INST] goldens
 
 What each release's own `chat_template` writes, at a pinned commit, so the
-driver is held to the release and not to what pie served before it.
+driver is held to the release.
 
 | release | repo | `format` | besides |
 |---|---|---|---|
@@ -49,16 +49,10 @@ tests alone.
 it out, gives none. A request's own system message, an empty one too, takes
 its place.
 
-## What changes from the templates pie served
+## What the driver writes
 
-Intended: the host's templates were not the releases'.
-
-- Llama 2, Mistral 7B and Mixtral were the messages' bare text, with no bos
-  and no markers.
-- Ministral, Mistral Small and Devstral were `User: …` and `Assistant:` lines.
-- Tools and their results were dropped, and past calls written in ChatML's
-  form. They are written as the release writes them, or refused by name.
-- Mistral Small and Devstral get their release's default system message.
+- Tools and their results as the release writes them, or refused by name.
+- Mistral Small and Devstral open on their release's default system message.
 
 ## What the templates do that may surprise
 

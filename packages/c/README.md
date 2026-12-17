@@ -7,7 +7,7 @@ In-process C ABI (`include/pie.h`) wrapping `worker::Server`.
 
 pie_server *server = NULL;
 char *error = NULL;
-if (pie_server_start("qwen.vulkan.zt", NULL, &server, &error) != PIE_OK) {
+if (pie_server_start("qwen.zt", NULL, &server, &error) != PIE_OK) {
     fprintf(stderr, "%s\n", error);
     pie_string_free(error);
     return 1;

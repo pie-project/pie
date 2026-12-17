@@ -215,10 +215,13 @@ describe('chat formats', () => {
   });
 
   it("writes the template's runs, its slots filled", () => {
+    const now = new Date();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const today = `${String(now.getUTCDate()).padStart(2, '0')} ${months[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
     const prompt = chat.Format.named('llama/llama31').prompt('  Be terse. ', 'Count.\n');
     expect(text(prompt)).toBe(
       '<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n' +
-        'Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n' +
+        `Cutting Knowledge Date: December 2023\nToday Date: ${today}\n\n` +
         'Be terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nCount.<|eot_id|>' +
         '<|start_header_id|>assistant<|end_header_id|>\n\n',
     );
