@@ -110,7 +110,7 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
-| `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
+| `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
 | `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
