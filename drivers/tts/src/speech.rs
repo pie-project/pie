@@ -1,26 +1,24 @@
-//! Qwen3-TTS's talker and code predictor, as `examples/qwen3-tts` drives
-//! them: the talker speaks a frame's first codebook from projected text and
-//! codec rows, the predictor fills in the other fifteen, and the frame's
-//! codes, embedded and summed, are the talker's next row. The codec's
-//! readings then turn the frames into 24 kHz audio, handed on a piece at a
-//! time as the frames come, each piece as long as the device's pace allows.
-//! The codec's control codes are the model's to state (its meta's `codec`);
-//! its books' sizes and its speakers are Qwen3-TTS's, stated here.
+//! A talker and code predictor speaking codec frames, as
+//! `examples/qwen3-tts` drives Qwen3-TTS: the talker speaks a frame's first
+//! codebook from projected text and codec rows, the predictor fills in the
+//! others, and the frame's codes, embedded and summed, are the talker's next
+//! row. The codec's readings then turn the frames into audio, handed on a
+//! piece at a time as the frames come, each piece as long as the device's
+//! pace allows. The books' geometry is read off the model's lanes; its
+//! control codes, speakers, languages, turn and pacing are its meta's
+//! ([`Meta`]).
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
-use inferlet::pieces::{Pieces, encode_marked};
+use inferlet::pieces::{Mark, Pieces, encode_marked};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const TALKER_CODES: u32 = 3072;
-/// The codec table's zero row, a seed row's token.
-const ZERO: u32 = TALKER_CODES + 15 * BOOK;
-const BOOK: u32 = 2048;
-const BOOKS: usize = 16;
-
-/// The codec's control codes, as the model states them (its meta's
-/// `codec`: the release's `talker_config.codec_*_id`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The codec's control codes (the release's `talker_config.codec_*_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Codec {
     pub pad: u32,
     pub bos: u32,
@@ -31,53 +29,171 @@ pub struct Codec {
     pub think_eos: u32,
 }
 
-impl Codec {
-    /// The codes `meta` states, refused by the one it lacks.
+/// How a stream is paced, in frames: the frames already decoded a decode
+/// reads ahead of its new ones (the decoder's causal reach), and a stream's
+/// first piece and its shortest after that (shorter pieces spend more on the
+/// frames they decode again than the audio they add).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pacing {
+    pub context: usize,
+    pub first: usize,
+    pub least: usize,
+}
+
+/// A speaker: its codec id, and the dialect it speaks its language in.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Speaker {
+    pub id: u32,
+    #[serde(default)]
+    pub dialect: Option<Dialect>,
+}
+
+/// A dialect's codec id, spoken when its language (by its meta key) is asked
+/// or left to the model.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Dialect {
+    pub language: String,
+    pub id: u32,
+}
+
+/// A language the model is told: its English name and codec id.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Language {
+    pub name: String,
+    pub id: u32,
+}
+
+/// The turn the talker reads, `open` and `close` around the text, and the
+/// markers its prefill spells.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Prompt {
+    pub open: String,
+    pub close: String,
+    pub pad: String,
+    pub text_bos: String,
+    pub text_eos: String,
+}
+
+/// How a code is drawn off its logits.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Sampling {
+    /// The temperature of a draw; 0 takes the argmax.
+    pub temperature: f32,
+    /// The likeliest codes a draw is among.
+    pub top_k: u32,
+    /// The talker's penalty on a first code said before (1: none).
+    pub repetition_penalty: f32,
+}
+
+/// What the model states of its speech ([`model::meta`]): its codec's
+/// control codes, the audio's `rate` and a frame's samples, the pacing, its
+/// speakers and languages by meta key, the speaker an unnamed voice speaks
+/// in, its turn, and its own sampling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meta {
+    pub codec: Codec,
+    pub rate: u32,
+    pub frame_samples: u32,
+    pub pacing: Pacing,
+    pub speakers: BTreeMap<String, Speaker>,
+    pub default_speaker: String,
+    pub languages: BTreeMap<String, Language>,
+    pub prompt: Prompt,
+    pub sampling: Sampling,
+}
+
+fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
+    let v = meta
+        .get(key)
+        .ok_or_else(|| format!("this model's meta states no `{key}`"))?;
+    T::deserialize(v).map_err(|why| format!("this model's meta `{key}`: {why}"))
+}
+
+impl Meta {
+    /// The speech `meta` states, refused by the key it lacks.
     ///
     /// # Errors
     ///
-    /// A code `meta.codec` does not state, or one past the talker's codes.
-    pub fn of(meta: &serde_json::Value) -> Result<Codec> {
-        let code = |name: &str| -> Result<u32> {
-            meta.pointer(&format!("/codec/{name}"))
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|id| u32::try_from(id).ok())
-                .filter(|&id| id < TALKER_CODES)
-                .ok_or_else(|| {
-                    format!(
-                        "this model's meta states no codec `{name}` code among its {TALKER_CODES}: \
-                         its program is not Qwen3-TTS's"
-                    )
-                })
-        };
-        Ok(Codec {
-            pad: code("pad")?,
-            bos: code("bos")?,
-            eos: code("eos")?,
-            think: code("think")?,
-            no_think: code("no_think")?,
-            think_bos: code("think_bos")?,
-            think_eos: code("think_eos")?,
+    /// A key `meta` does not state, or states unreadably.
+    pub fn of(meta: &Value) -> Result<Meta> {
+        Ok(Meta {
+            codec: stated(meta, "codec")?,
+            rate: stated(meta, "rate")?,
+            frame_samples: stated(meta, "frame_samples")?,
+            pacing: stated(meta, "pacing")?,
+            speakers: stated(meta, "speakers")?,
+            default_speaker: stated(meta, "default_speaker")?,
+            languages: stated(meta, "languages")?,
+            prompt: stated(meta, "prompt")?,
+            sampling: stated(meta, "sampling")?,
         })
+    }
+
+    /// The bound model's.
+    ///
+    /// # Errors
+    ///
+    /// As [`Meta::of`].
+    pub fn bound() -> Result<Meta> {
+        Meta::of(&inferlet::meta::meta_value())
+    }
+
+    /// The speaker `name`, if the model has one by that name.
+    pub fn speaker(&self, name: &str) -> Option<&Speaker> {
+        self.speakers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, s)| s)
+    }
+
+    /// The meta key of language `name` (a key or an English name);
+    /// `Some(None)` for `auto`, none for a language the model is not told.
+    pub fn language(&self, name: &str) -> Option<Option<&str>> {
+        if name.eq_ignore_ascii_case("auto") {
+            return Some(None);
+        }
+        self.languages
+            .iter()
+            .find(|(key, l)| key.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name))
+            .map(|(key, _)| Some(key.as_str()))
+    }
+
+    /// The language id `speaker` speaks `language` (a meta key, none for
+    /// the model to find) by: its dialect's where that is the language, or
+    /// the language is left to the model.
+    pub fn spoken(&self, speaker: &Speaker, language: Option<&str>) -> Option<u32> {
+        match &speaker.dialect {
+            Some(d) if language.is_none_or(|l| l == d.language) => Some(d.id),
+            _ => language.and_then(|l| self.languages.get(l)).map(|l| l.id),
+        }
     }
 }
 
-/// The rate the codec speaks at.
-pub const RATE: u32 = 24_000;
-const LATENT: usize = 512;
+/// The books' geometry, read off the lanes: the talker's codes (a frame's
+/// first, the control codes among them), the books a frame has, a later
+/// book's codes, and the codec's latent width and conv taps.
+#[derive(Clone, Copy, Debug)]
+struct Books {
+    codes: u32,
+    books: usize,
+    book: u32,
+    latent: usize,
+    taps: usize,
+}
 
-/// Frames already decoded that a decode reads ahead of its new ones: the
-/// reach of the decoder's causal convs, 18009 samples.
-const CONTEXT: usize = 10;
-/// A stream's first piece, in frames, and its shortest after that: shorter
-/// pieces spend more on the frames they decode again than the audio they add.
-const FIRST: usize = 18;
-const LEAST: usize = 20;
+impl Books {
+    /// The codec table's zero row, a seed row's token.
+    fn zero(self) -> u32 {
+        self.codes + (self.books as u32 - 1) * self.book
+    }
+}
 
-/// When a stream's next piece is due: the first once `FIRST` frames are in,
-/// each later one only when what was sent is about to run out, so every
-/// piece is as long as the device's pace allows.
+/// When a stream's next piece is due: the first once `pacing.first` frames
+/// are in, each later one only when what was sent is about to run out, so
+/// every piece is as long as the device's pace allows.
 struct Pace {
+    pacing: Pacing,
+    rate: u32,
     runs_out: Option<Instant>,
     /// A frame's decode and a frame's generation, as last seen.
     decode: Duration,
@@ -86,9 +202,11 @@ struct Pace {
 }
 
 impl Pace {
-    fn new(ahead: f32) -> Pace {
+    fn new(pacing: Pacing, rate: u32, ahead: f32) -> Pace {
         let now = Instant::now();
         Pace {
+            pacing,
+            rate,
             runs_out: (ahead > 0.0).then(|| now + Duration::from_secs_f32(ahead)),
             // Until a piece is timed, a frame's decode at a phone's pace.
             decode: Duration::from_millis(20),
@@ -101,10 +219,14 @@ impl Pace {
         let now = Instant::now();
         self.frame = now - self.last;
         self.last = now;
-        let least = if first { FIRST } else { LEAST };
+        let least = if first {
+            self.pacing.first
+        } else {
+            self.pacing.least
+        };
         pending >= least
             && self.runs_out.is_none_or(|end| {
-                let need = self.decode * (pending + CONTEXT) as u32
+                let need = self.decode * (pending + self.pacing.context) as u32
                     + self.frame
                     + Duration::from_millis(150);
                 end.saturating_duration_since(now) < need
@@ -114,7 +236,7 @@ impl Pace {
     fn sent(&mut self, decoded: usize, took: Duration, samples: usize) {
         self.decode = took / decoded.max(1) as u32;
         let now = Instant::now();
-        let heard = Duration::from_secs_f64(samples as f64 / f64::from(RATE));
+        let heard = Duration::from_secs_f64(samples as f64 / f64::from(self.rate));
         self.runs_out = Some(self.runs_out.map_or(now, |end| end.max(now)) + heard);
         self.last = now;
     }
@@ -122,8 +244,11 @@ impl Pace {
 
 /// The codec turning frames into audio as they come: each frame's latent and
 /// prenet row once, then the decoder over the frames not yet heard behind
-/// `CONTEXT` already decoded.
+/// `context` already decoded.
 struct Voice {
+    books: Books,
+    context: usize,
+    frame_samples: u32,
     quantize: Lane,
     prenet: Kv,
     decode: Lane,
@@ -134,10 +259,13 @@ struct Voice {
 }
 
 impl Voice {
-    fn new() -> Result<Voice> {
+    fn new(books: Books, context: usize, frame_samples: u32) -> Result<Voice> {
         let decode = Lane::of("codec.decode")?;
         let width = decode.input("frames")?.width;
         Ok(Voice {
+            books,
+            context,
+            frame_samples,
             quantize: Lane::of("codec.quantize")?,
             prenet: Kv::new(Lane::of("codec.prenet")?, 0)?,
             decode,
@@ -149,53 +277,57 @@ impl Voice {
     }
 
     fn frames(&self) -> usize {
-        self.latents.len() / LATENT
+        self.latents.len() / self.books.latent
     }
 
-    /// The prenet's rows for `frames`, the next after those taken.
-    async fn take(&mut self, frames: &[[u32; BOOKS]], pipe: &Pipeline) -> Result<()> {
+    /// The prenet's rows for `frames` (a frame's codes after another's), the
+    /// next after those taken.
+    async fn take(&mut self, frames: &[u32], pipe: &Pipeline) -> Result<()> {
+        let Books {
+            books,
+            book,
+            latent: lat,
+            taps: n_taps,
+            ..
+        } = self.books;
         if frames.is_empty() {
             return Ok(());
         }
         let from = self.frames();
-        let t = frames.len();
+        let t = frames.len() / books;
         // A fire reads out a few hundred rows at most; 32 frames is 512.
         let width = self.quantize.width("hidden")? as usize;
-        let mut rows = Vec::with_capacity(t * BOOKS * width);
-        for part in frames.chunks(32) {
+        let mut rows = Vec::with_capacity(t * books * width);
+        for part in frames.chunks(32 * books) {
             let codes: Vec<u32> = part
-                .iter()
-                .flat_map(|f| f.iter().enumerate().map(|(k, &c)| k as u32 * BOOK + c))
+                .chunks(books)
+                .flat_map(|f| f.iter().enumerate().map(|(k, &c)| k as u32 * book + c))
                 .collect();
             rows.extend(embed(&self.quantize, &codes, pipe).await?);
         }
-        let mut latents = vec![0f32; t * LATENT];
-        for (f, latent) in latents.as_chunks_mut::<LATENT>().0.iter_mut().enumerate() {
-            for k in 0..BOOKS {
-                let row = &rows[(f * BOOKS + k) * width..][..width];
-                let half = if k == 0 {
-                    &row[..LATENT]
-                } else {
-                    &row[LATENT..]
-                };
+        let mut latents = vec![0f32; t * lat];
+        for (f, latent) in latents.chunks_mut(lat).enumerate() {
+            for k in 0..books {
+                let row = &rows[(f * books + k) * width..][..width];
+                let half = if k == 0 { &row[..lat] } else { &row[lat..] };
                 for (l, x) in latent.iter_mut().zip(half) {
                     *l += x;
                 }
             }
         }
         self.latents.extend(latents);
-        // Each frame beside the two before it: the causal conv's three taps.
-        let mut taps = vec![0f32; t * 3 * LATENT];
+        // Each frame beside those before it: the causal conv's taps.
+        let mut taps = vec![0f32; t * n_taps * lat];
         for f in 0..t {
-            for j in 0..3 {
-                if let Some(src) = (from + f + j).checked_sub(2) {
-                    taps[(f * 3 + j) * LATENT..][..LATENT]
-                        .copy_from_slice(&self.latents[src * LATENT..][..LATENT]);
+            for j in 0..n_taps {
+                if let Some(src) = (from + f + j).checked_sub(n_taps - 1) {
+                    taps[(f * n_taps + j) * lat..][..lat]
+                        .copy_from_slice(&self.latents[src * lat..][..lat]);
                 }
             }
         }
         self.prenet.grow((from + t) as u32)?;
-        let taps = Channel::from_shaped([t as u32, (3 * LATENT) as u32], taps.as_slice());
+        let taps = Channel::from_shaped([t as u32, (n_taps * lat) as u32], taps.as_slice());
         let hidden = self
             .prenet
             .fire(&vec![0; t], from as u32, &[("taps", &taps)], pipe)?
@@ -211,10 +343,10 @@ impl Voice {
         if to == self.heard {
             return Ok(Vec::new());
         }
-        let from = self.heard.saturating_sub(CONTEXT);
+        let from = self.heard.saturating_sub(self.context);
         let t = (to - from) as u32;
         let w = self.width as usize;
-        let samples = t * 1920;
+        let samples = t * self.frame_samples;
         let pass = self.decode.pass()?;
         pass.input(
             0,
@@ -236,58 +368,10 @@ impl Voice {
         });
         pass.submit(pipe).context("the codec decode")?;
         let wave: Vec<f32> = out.take_host::<Vec<f32>>().await?;
-        let skip = (self.heard - from) * 1920;
+        let skip = (self.heard - from) * self.frame_samples as usize;
         self.heard = to;
         Ok(wave[skip..].iter().map(|x| x.clamp(-1.0, 1.0)).collect())
     }
-}
-
-/// Qwen3-TTS's speakers: the codec token of each, and the dialect token
-/// it speaks Chinese in, where it has one.
-pub const SPEAKERS: &[(&str, u32, Option<u32>)] = &[
-    ("serena", 3066, None),
-    ("vivian", 3065, None),
-    ("uncle_fu", 3010, None),
-    ("ryan", 3061, None),
-    ("aiden", 2861, None),
-    ("ono_anna", 2873, None),
-    ("sohee", 2864, None),
-    ("eric", 2875, Some(2062)),
-    ("dylan", 2878, Some(2074)),
-];
-
-/// The speaker `name`, if Qwen3-TTS has one by that name.
-pub fn speaker(name: &str) -> Option<(u32, Option<u32>)> {
-    SPEAKERS
-        .iter()
-        .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-        .map(|&(_, token, dialect)| (token, dialect))
-}
-
-/// The languages Qwen3-TTS is told, by ISO-639-1 code and their tokens.
-const LANGUAGES: &[(&str, &str, u32)] = &[
-    ("zh", "chinese", 2055),
-    ("en", "english", 2050),
-    ("de", "german", 2053),
-    ("it", "italian", 2070),
-    ("pt", "portuguese", 2071),
-    ("es", "spanish", 2054),
-    ("ja", "japanese", 2058),
-    ("ko", "korean", 2064),
-    ("fr", "french", 2061),
-    ("ru", "russian", 2069),
-];
-
-/// The language token of `name` (a code or an English name); `Some(None)`
-/// for `auto`, none for a language Qwen3-TTS is not told.
-pub fn language(name: &str) -> Option<Option<u32>> {
-    if name.eq_ignore_ascii_case("auto") {
-        return Some(None);
-    }
-    LANGUAGES
-        .iter()
-        .find(|(code, full, _)| code.eq_ignore_ascii_case(name) || full.eq_ignore_ascii_case(name))
-        .map(|&(_, _, token)| Some(token))
 }
 
 /// A lane of reading `reading`.
@@ -444,28 +528,6 @@ async fn embed(lane: &Lane, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> 
     out.take_host::<Vec<f32>>().await
 }
 
-/// How a code is drawn off its logits: Qwen3-TTS's own sampling unless the
-/// route states otherwise.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
-    /// The temperature of a draw; 0 takes the argmax.
-    pub temperature: f32,
-    /// The likeliest codes a draw is among.
-    pub top_k: u32,
-    /// The talker's penalty on a first code said before (1: none).
-    pub repetition_penalty: f32,
-}
-
-impl Default for Sampling {
-    fn default() -> Sampling {
-        Sampling {
-            temperature: 0.9,
-            top_k: 50,
-            repetition_penalty: 1.05,
-        }
-    }
-}
-
 /// A code off `logits`: their argmax at temperature 0, else a draw from the
 /// `top_k` likeliest at the temperature, on the device.
 fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
@@ -493,7 +555,7 @@ struct Links {
     /// The frame's codes as rows of the codec table: the talker's next row
     /// is their sum.
     joined: Channel,
-    /// The first code, and the other fifteen.
+    /// The first code, and the later books'.
     first: Channel,
     rest: Channel,
     /// The KV the frame's predictor passes write, held until they land.
@@ -501,26 +563,26 @@ struct Links {
 }
 
 impl Links {
-    fn new(hidden: u32) -> Links {
+    fn new(hidden: u32, books: u32) -> Links {
         Links {
             token: Channel::new([1], dtype::i32).queued(),
             seed: Channel::new([1, hidden], dtype::f32).queued(),
-            joined: Channel::new([1, BOOKS as u32], dtype::i32).queued(),
+            joined: Channel::new([1, books], dtype::i32).queued(),
             first: Channel::new([1], dtype::i32),
-            rest: Channel::new([1], dtype::i32).capacity(BOOKS as u32),
+            rest: Channel::new([1], dtype::i32).capacity(books),
             predicted: None,
         }
     }
 
-    /// The frame's codes, or none at the end of speech (`eos`).
-    async fn collect(&self, eos: u32) -> Result<Option<[u32; BOOKS]>> {
+    /// The frame's `books` codes, or none at the end of speech (`eos`).
+    async fn collect(&self, eos: u32, books: usize) -> Result<Option<Vec<u32>>> {
         let first = *self
             .first
             .take_host::<Vec<i32>>()
             .await?
             .first()
             .unwrap_or(&0) as u32;
-        let mut frame = [0u32; BOOKS];
+        let mut frame = vec![0u32; books];
         frame[0] = first;
         for code in frame[1..].iter_mut() {
             *code = *self
@@ -541,6 +603,7 @@ impl Links {
 struct Talk {
     /// The code that ends speech.
     eos: u32,
+    books: Books,
     width: u32,
     hidden: u32,
     by: Sampling,
@@ -553,16 +616,20 @@ impl Talk {
     /// starts the penalty and the random stream the later ones carry on.
     fn draw(&self, pass: &ForwardPass, rows: u32, frame: usize, links: &Links, fresh: Option<u32>) {
         let (width, hidden, by, eos) = (self.width, self.hidden, self.by, self.eos);
+        let Books {
+            codes, books, book, ..
+        } = self.books;
+        let books = books as u32;
         let penalty = by.repetition_penalty;
         let (seen, rng) = (self.seen, self.rng);
         let (token, seed, joined, first) = (links.token, links.seed, links.joined, links.first);
         pass.epilogue(move || {
             let all = reshape(intrinsics::output(0, "hidden"), [rows * width]);
             let last = gather(&all, iota(width) + (rows - 1) * width);
-            let logits = gather(&last, iota(TALKER_CODES));
-            let state = gather(&last, iota(hidden) + TALKER_CODES);
+            let logits = gather(&last, iota(codes));
+            let state = gather(&last, iota(hidden) + codes);
             let said = match fresh {
-                Some(_) => broadcast(0.0f32, [TALKER_CODES]),
+                Some(_) => broadcast(0.0f32, [codes]),
                 None => seen.take(),
             };
             let penalized = select(
@@ -570,8 +637,8 @@ impl Talk {
                 select(lt(&logits, 0.0f32), &logits * penalty, &logits / penalty),
                 &logits,
             );
-            let index = iota(TALKER_CODES);
-            let speech = lt(&index, BOOK);
+            let index = iota(codes);
+            let speech = lt(&index, book);
             let allowed = if frame >= 2 {
                 or(speech, eq(&index, eos))
             } else {
@@ -597,8 +664,8 @@ impl Talk {
             token.put(&code);
             first.put(&code);
             joined.put(reshape(
-                scatter_set(broadcast(0i32, [BOOKS as u32]), broadcast(0u32, [1]), &code),
-                [1, BOOKS as u32],
+                scatter_set(broadcast(0i32, [books]), broadcast(0u32, [1]), &code),
+                [1, books],
             ));
             seed.put(reshape(state, [1, hidden]));
         });
@@ -606,18 +673,25 @@ impl Talk {
 }
 
 /// A frame's predictor passes over a KV of the frame's own, drawing its
-/// other fifteen books on the device: one seeds the KV with the talker's
-/// hidden, the other runs fifteen times, each epilogue drawing the next code
+/// other books on the device: one seeds the KV with the talker's hidden,
+/// the other runs once a later book, each epilogue drawing the next code
 /// from its book's logits and feeding it straight back as the next row's
 /// token.
 fn draw_books(
     kv: &Kv,
     links: &Links,
+    geometry: Books,
     by: Sampling,
     seed: u32,
 ) -> Result<(ForwardPass, ForwardPass)> {
+    let Books {
+        codes: talker_codes,
+        book,
+        ..
+    } = geometry;
+    let n_books = geometry.books as u32;
     let first = kv.pass(
-        &Channel::from([ZERO as i32]),
+        &Channel::from([geometry.zero() as i32]),
         1,
         0,
         &[("seed", &links.seed)],
@@ -658,21 +732,21 @@ fn draw_books(
         let at = base.take();
         let r = rng.take();
         let here = pos.take();
-        let codes = reshape(joined.take(), [BOOKS as u32]);
-        let book = reshape(intrinsics::output_rows(0, "logits", 1), [books]);
-        let drawn = draw(&book, by, &r);
+        let codes = reshape(joined.take(), [n_books]);
+        let logits = reshape(intrinsics::output_rows(0, "logits", 1), [books]);
+        let drawn = draw(&logits, by, &r);
         let drawn = reshape(drawn, [1]);
         out.put(&drawn);
-        let row = &drawn + cast(&at, dtype::i32) + TALKER_CODES as i32;
+        let row = &drawn + cast(&at, dtype::i32) + talker_codes as i32;
         tok_in.put(&row);
         joined.put(reshape(
-            scatter_set(&codes, &at / BOOK + 1u32, &row),
-            [1, BOOKS as u32],
+            scatter_set(&codes, &at / book + 1u32, &row),
+            [1, n_books],
         ));
         let next = &here + 1u32;
         pos.put(&next);
         kv_len.put(&next + 1u32);
-        base.put(&at + BOOK);
+        base.put(&at + book);
         rng.put(&r + iota(2));
     });
     Ok((first, pass))
@@ -694,67 +768,153 @@ impl Sampler {
 
 /// What to say, and how.
 pub struct Speech<'a> {
-    /// The text's turn, as [`turn`] encodes it.
-    pub turn: &'a [u32],
-    /// The speaker's codec token, and its dialect's.
-    pub speaker: (u32, Option<u32>),
-    /// The language token, none for the model to find.
+    /// The text's turn, as [`Talker::turn`] encodes it.
+    pub turn: &'a Turn,
+    /// The speaker's codec id.
+    pub speaker: u32,
+    /// The language id, none for the model to find.
     pub language: Option<u32>,
-    /// Whether Chinese is asked for (or the language left to the model): a
-    /// speaker with a dialect then speaks it.
-    pub chinese: bool,
     pub max_frames: usize,
     pub seed: u64,
     pub sampling: Sampling,
 }
 
-/// The rows a turn of `turn` tokens prefills, at most: the turn's, beside
-/// the codec's prefix of up to six rows less the three it leaves out.
-pub const fn rows(turn: usize) -> usize {
-    turn + 3
+/// A turn's tokens: the role's that open it, and the text's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub role: Vec<u32>,
+    pub text: Vec<u32>,
 }
 
-/// `text` as the assistant's turn the talker reads, every character of it
-/// text: a request spelling a marker (`<|im_end|>`, `<tts_pad>`) says it,
-/// and never steers the model by it.
-///
-/// # Errors
-///
-/// A model of no one tokenizer.
-pub fn turn(text: &str) -> Result<Vec<u32>> {
-    let mut turn = Pieces::new();
-    turn.control("<|im_start|>assistant\n")
-        .data(text)
-        .control("<|im_end|>\n<|im_start|>assistant\n");
-    Ok(turn.try_encode(encode_marked)?.tokens)
+impl Turn {
+    /// The rows it prefills, at most: the role's and the text's, beside the
+    /// codec's prefix of up to six rows and the text's two markers.
+    pub const fn rows(&self) -> usize {
+        self.role.len() + self.text.len() + 8
+    }
 }
 
-/// Qwen3-TTS, as the model bound states it.
-pub struct Qwen3Tts {
+/// The talker, its code predictor and codec, as the model bound states them.
+pub struct Talker {
     talker: Lane,
     predictor: Lane,
+    books: Books,
+    /// `pad`, `text_bos`, `text_eos`.
     markers: [u32; 3],
+    prompt: Prompt,
     codec: Codec,
+    pacing: Pacing,
+    rate: u32,
+    frame_samples: u32,
 }
 
-impl Qwen3Tts {
-    /// The model's Qwen3-TTS program: its readings and its markers.
-    pub fn bind() -> Result<Qwen3Tts> {
-        Voice::new()?;
-        Ok(Qwen3Tts {
-            talker: Lane::of("talker")?,
-            predictor: Lane::of("predictor")?,
-            markers: [
-                one("<tts_pad>")?,
-                one("<tts_text_bos>")?,
-                one("<tts_text_eod>")?,
-            ],
-            codec: Codec::of(&inferlet::meta::meta_value())?,
+impl Talker {
+    /// The model's speech program: its readings, the books' geometry they
+    /// read, and `meta`'s markers and codes.
+    ///
+    /// # Errors
+    ///
+    /// A reading the model lacks, a geometry its lanes do not hold, or a
+    /// marker or code of `meta` the model does not have.
+    pub fn bind(meta: &Meta) -> Result<Talker> {
+        let talker = Lane::of("talker")?;
+        let predictor = Lane::of("predictor")?;
+        let quantize = Lane::of("codec.quantize")?;
+        let prenet = Lane::of("codec.prenet")?;
+        // The talker reads out its codes' logits beside the predictor's seed.
+        let hidden = predictor.input("seed")?.width;
+        let codes = talker
+            .width("hidden")?
+            .checked_sub(hidden)
+            .filter(|&c| c > 0)
+            .ok_or("the talker reads out no codes beside its hidden")?;
+        // A frame's latent: the first book's half of a code's row, then the
+        // others'.
+        let latent = quantize.width("hidden")? as usize / 2;
+        let taps = prenet.input("taps")?.width as usize;
+        if latent == 0 || !taps.is_multiple_of(latent) {
+            return Err(format!(
+                "the codec's prenet taps {taps} columns, not whole latents of {latent}"
+            ));
+        }
+        let books = Books {
+            codes,
+            books: talker.input("codes")?.width as usize,
+            book: predictor.width("logits")?,
+            latent,
+            taps: taps / latent,
+        };
+        if books.books < 2 || books.book == 0 {
+            return Err(format!(
+                "a frame of {} books of {}",
+                books.books, books.book
+            ));
+        }
+        let c = meta.codec;
+        for (name, code) in [
+            ("pad", c.pad),
+            ("bos", c.bos),
+            ("eos", c.eos),
+            ("think", c.think),
+            ("no_think", c.no_think),
+            ("think_bos", c.think_bos),
+            ("think_eos", c.think_eos),
+        ] {
+            if code >= codes {
+                return Err(format!(
+                    "this model's meta states codec `{name}` {code}, past the talker's {codes} codes"
+                ));
+            }
+        }
+        Voice::new(books, meta.pacing.context, meta.frame_samples)?;
+        let p = &meta.prompt;
+        Ok(Talker {
+            talker,
+            predictor,
+            books,
+            markers: [one(&p.pad)?, one(&p.text_bos)?, one(&p.text_eos)?],
+            prompt: p.clone(),
+            codec: c,
+            pacing: meta.pacing,
+            rate: meta.rate,
+            frame_samples: meta.frame_samples,
+        })
+    }
+
+    /// The rate it speaks at.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// `text` as the turn the talker reads, every character of it text: a
+    /// request spelling a marker says it, and never steers the model by it.
+    ///
+    /// # Errors
+    ///
+    /// A model of no one tokenizer, or nothing to say.
+    pub fn turn(&self, text: &str) -> Result<Turn> {
+        let control = |s: &str| encode_marked(&[(Mark::Control, s)]);
+        let (role, tail) = (
+            control(&self.prompt.open)?.len(),
+            control(&self.prompt.close)?.len(),
+        );
+        let mut turn = Pieces::new();
+        turn.control(&self.prompt.open)
+            .data(text)
+            .control(&self.prompt.close);
+        let ids = turn.try_encode(encode_marked)?.tokens;
+        if ids.len() <= role + tail {
+            return Err("nothing to say".into());
+        }
+        Ok(Turn {
+            role: ids[..role].to_vec(),
+            text: ids[role..ids.len() - tail].to_vec(),
         })
     }
 
     /// `speech` spoken, its audio handed to `sink` a piece at a time as it
-    /// is decoded, each a run of 24 kHz mono samples in [-1, 1]. Answers
+    /// is decoded, each a run of mono samples at [`Talker::rate`] in
+    /// [-1, 1]. Answers
     /// the frames spoken.
     pub async fn speak(
         &self,
@@ -762,18 +922,12 @@ impl Qwen3Tts {
         sink: &mut dyn FnMut(&[f32]) -> Result<()>,
     ) -> Result<usize> {
         let pipe = Pipeline::new();
-        let (spk, dialect) = speech.speaker;
-        let lang = match dialect {
-            Some(d) if speech.chinese => Some(d),
-            _ => speech.language,
-        };
-        let ids = speech.turn;
-        if ids.len() < 9 {
-            return Err("nothing to say".into());
-        }
-        let (role, text) = (&ids[..3], &ids[3..ids.len() - 5]);
+        let (spk, lang) = (speech.speaker, speech.language);
+        let (role, text) = (&speech.turn.role, &speech.turn.text);
         let [tts_pad, tts_bos, tts_eos] = self.markers;
         let c = self.codec;
+        let g = self.books;
+        let n_books = g.books;
 
         // The prefill: the role's text alone, then the codec prefix under
         // pads, tts_bos, the text, tts_eos, each beside codec_pad, and
@@ -783,7 +937,7 @@ impl Qwen3Tts {
             None => vec![c.no_think, c.think_bos, c.think_eos],
         };
         prefix.extend([spk, c.pad]);
-        let mut tokens: Vec<u32> = role.to_vec();
+        let mut tokens: Vec<u32> = role.clone();
         let mut codec: Vec<Option<u32>> = vec![None; role.len()];
         tokens.extend(std::iter::repeat_n(tts_pad, prefix.len() - 1));
         tokens.push(tts_bos);
@@ -795,37 +949,39 @@ impl Qwen3Tts {
         codec.push(Some(c.bos));
 
         // A row's codec part: its one code, or none.
-        let mut codes = vec![0i32; tokens.len() * BOOKS];
-        let mut weights = vec![0f32; tokens.len() * BOOKS];
+        let mut codes = vec![0i32; tokens.len() * n_books];
+        let mut weights = vec![0f32; tokens.len() * n_books];
         for (row, code) in codec.iter().enumerate() {
             if let Some(code) = code {
-                codes[row * BOOKS] = *code as i32;
-                weights[row * BOOKS] = 1.0;
+                codes[row * n_books] = *code as i32;
+                weights[row * n_books] = 1.0;
             }
         }
 
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.talker.clone(), n)?;
-        let mut voice = Voice::new()?;
-        let mut pace = Pace::new(0.0);
+        let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
+        let mut pace = Pace::new(self.pacing, self.rate, 0.0);
         let mut sampler = Sampler {
             state: speech.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
         };
-        let mut frames: Vec<[u32; BOOKS]> = Vec::new();
+        // Each frame's codes, one after another.
+        let mut frames: Vec<u32> = Vec::new();
 
         // Every frame's passes go in back to back, each reading what the
         // one before it left on the device; the host only collects the
         // codes, a few frames behind, and stops at the end of speech.
         let talk_out = Talk {
             eos: c.eos,
+            books: g,
             width: talk.lane.width("hidden")?,
             hidden: self.predictor.input("seed")?.width,
             by: speech.sampling,
-            seen: Channel::new([TALKER_CODES], dtype::f32).queued(),
+            seen: Channel::new([g.codes], dtype::f32).queued(),
             rng: Channel::new([2], dtype::u32).queued(),
         };
-        let mut links = Links::new(talk_out.hidden);
-        let books = BOOKS as u32;
+        let books = n_books as u32;
+        let mut links = Links::new(talk_out.hidden, books);
         let prefill = talk.pass(
             &Channel::from_iter(tokens.iter().map(|&t| t as i32)),
             n,
@@ -838,8 +994,8 @@ impl Qwen3Tts {
                 ),
             ],
         )?;
-        // A frame's row sums all sixteen of its codes.
-        let summed = Channel::from_shaped([1, books], [1f32; BOOKS].as_slice());
+        // A frame's row sums all its codes.
+        let summed = Channel::from_shaped([1, books], vec![1f32; n_books].as_slice());
         talk_out.draw(
             &prefill,
             n,
@@ -851,14 +1007,15 @@ impl Qwen3Tts {
         let mut inflight: std::collections::VecDeque<Links> = std::collections::VecDeque::new();
         let mut ended = false;
         for (f, at) in (0..speech.max_frames).zip(n..) {
-            let predict = Kv::new(self.predictor.clone(), BOOKS as u32 + 1)?;
+            let predict = Kv::new(self.predictor.clone(), books + 1)?;
             let (seed, chain) = draw_books(
                 &predict,
                 &links,
+                g,
                 speech.sampling,
                 sampler.next().to_bits() as u32,
             )?;
-            let next = Links::new(talk_out.hidden);
+            let next = Links::new(talk_out.hidden, books);
             talk.grow(at + 1)?;
             let step = talk.pass(
                 &Channel::from([tts_pad as i32]),
@@ -868,9 +1025,9 @@ impl Qwen3Tts {
             )?;
             talk_out.draw(&step, 1, f + 1, &next, None);
             // The frame's passes in order, as many to a submitted frame as
-            // the runtime takes: the seed, the fifteen draws, the talker.
+            // the runtime takes: the seed, a draw a later book, the talker.
             let passes: Vec<Option<&ForwardPass>> = std::iter::once(&seed)
-                .chain(std::iter::repeat_n(&chain, BOOKS - 1))
+                .chain(std::iter::repeat_n(&chain, n_books - 1))
                 .chain([&step])
                 .map(Some)
                 .collect();
@@ -882,16 +1039,16 @@ impl Qwen3Tts {
             while inflight.len() > LOOKAHEAD || (f + 1 == speech.max_frames && !inflight.is_empty())
             {
                 let done = inflight.pop_front().expect("a frame in flight");
-                let Some(frame) = done.collect(c.eos).await? else {
+                let Some(frame) = done.collect(c.eos, n_books).await? else {
                     ended = true;
                     break;
                 };
-                frames.push(frame);
-                let taken = voice.frames();
-                if pace.due(frames.len() - taken, taken == 0) {
+                frames.extend(frame);
+                let (said, taken) = (frames.len() / n_books, voice.frames());
+                if pace.due(said - taken, taken == 0) {
                     let clock = Instant::now();
-                    let decoded = frames.len() - taken + voice.heard.min(CONTEXT);
-                    voice.take(&frames[taken..], &pipe).await?;
+                    let decoded = said - taken + voice.heard.min(self.pacing.context);
+                    voice.take(&frames[taken * n_books..], &pipe).await?;
                     let piece = voice.hear(&pipe).await?;
                     pace.sent(decoded, clock.elapsed(), piece.len());
                     sink(&piece)?;
@@ -901,12 +1058,76 @@ impl Qwen3Tts {
                 break;
             }
         }
-        voice.take(&frames[voice.frames()..], &pipe).await?;
+        voice
+            .take(&frames[voice.frames() * n_books..], &pipe)
+            .await?;
         let piece = voice.hear(&pipe).await?;
         pipe.close();
         if !piece.is_empty() {
             sink(&piece)?;
         }
-        Ok(frames.len())
+        Ok(frames.len() / n_books)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// `models/qwen3_tts.poem`'s meta.
+    pub(crate) const QWEN3_TTS: &str = r#"{
+        "codec": {"pad": 2148, "bos": 2149, "eos": 2150, "think": 2154, "no_think": 2155,
+            "think_bos": 2156, "think_eos": 2157},
+        "rate": 24000,
+        "frame_samples": 1920,
+        "pacing": {"context": 10, "first": 18, "least": 20},
+        "speakers": {
+            "serena": {"id": 3066}, "vivian": {"id": 3065}, "uncle_fu": {"id": 3010},
+            "ryan": {"id": 3061}, "aiden": {"id": 2861}, "ono_anna": {"id": 2873},
+            "sohee": {"id": 2864},
+            "eric": {"id": 2875, "dialect": {"language": "zh", "id": 2062}},
+            "dylan": {"id": 2878, "dialect": {"language": "zh", "id": 2074}}},
+        "default_speaker": "ryan",
+        "languages": {
+            "zh": {"name": "chinese", "id": 2055}, "en": {"name": "english", "id": 2050},
+            "de": {"name": "german", "id": 2053}, "it": {"name": "italian", "id": 2070},
+            "pt": {"name": "portuguese", "id": 2071}, "es": {"name": "spanish", "id": 2054},
+            "ja": {"name": "japanese", "id": 2058}, "ko": {"name": "korean", "id": 2064},
+            "fr": {"name": "french", "id": 2061}, "ru": {"name": "russian", "id": 2069}},
+        "prompt": {"open": "<|im_start|>assistant\n", "close": "<|im_end|>\n<|im_start|>assistant\n",
+            "pad": "<tts_pad>", "text_bos": "<tts_text_bos>", "text_eos": "<tts_text_eod>"},
+        "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05}
+    }"#;
+
+    pub(crate) fn qwen3_tts() -> Meta {
+        Meta::of(&serde_json::from_str(QWEN3_TTS).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_meta_states_every_key_or_is_refused_by_the_one_it_lacks() {
+        let meta = qwen3_tts();
+        assert_eq!(meta.codec.eos, 2150);
+        assert_eq!((meta.rate, meta.pacing.first), (24_000, 18));
+        let mut lacking: Value = serde_json::from_str(QWEN3_TTS).unwrap();
+        lacking.as_object_mut().unwrap().remove("pacing");
+        let why = Meta::of(&lacking).unwrap_err();
+        assert!(why.contains("`pacing`"), "{why}");
+        let why = Meta::of(&serde_json::json!({"codec": {"pad": 1}})).unwrap_err();
+        assert!(why.contains("`codec`") && why.contains("bos"), "{why}");
+    }
+
+    #[test]
+    fn a_speaker_speaks_its_dialect_in_its_language_or_when_left_to_the_model() {
+        let meta = qwen3_tts();
+        let eric = meta.speaker("Eric").unwrap();
+        let ryan = meta.speaker("ryan").unwrap();
+        assert_eq!(meta.language("Chinese"), Some(Some("zh")));
+        assert_eq!(meta.language("auto"), Some(None));
+        assert_eq!(meta.language("xx"), None);
+        assert_eq!(meta.spoken(eric, None), Some(2062));
+        assert_eq!(meta.spoken(eric, Some("zh")), Some(2062));
+        assert_eq!(meta.spoken(eric, Some("en")), Some(2050));
+        assert_eq!(meta.spoken(ryan, Some("zh")), Some(2055));
+        assert_eq!(meta.spoken(ryan, None), None);
     }
 }

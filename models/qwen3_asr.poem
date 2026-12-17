@@ -37,6 +37,42 @@ TOKENIZER = tokenizer.byte_bpe(
     specials = SPECIALS,
 )
 
+# The languages Qwen3-ASR names, by ISO-639-1 code (Cantonese `yue`,
+# Filipino `fil` and `tl`, as the model card has them).
+LANGUAGES = {
+    "zh": "Chinese",
+    "en": "English",
+    "yue": "Cantonese",
+    "ar": "Arabic",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "pt": "Portuguese",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ko": "Korean",
+    "ru": "Russian",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "ja": "Japanese",
+    "tr": "Turkish",
+    "hi": "Hindi",
+    "ms": "Malay",
+    "nl": "Dutch",
+    "sv": "Swedish",
+    "da": "Danish",
+    "fi": "Finnish",
+    "pl": "Polish",
+    "cs": "Czech",
+    "fil": "Filipino",
+    "tl": "Filipino",
+    "fa": "Persian",
+    "el": "Greek",
+    "ro": "Romanian",
+    "hu": "Hungarian",
+    "mk": "Macedonian",
+}
+
 def strided_conv(c_out, c_in):
     s = struct(
         w = weight([c_out, c_in * 9]),
@@ -222,7 +258,31 @@ def qwen3_asr(c):
     def precisions(target):
         return {"tower": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
+    # What the asr driver hears a clip by and spells a transcription with:
+    # Whisper's log-mel (the host computes it from `audio`), the encoder's
+    # chunks and attention windows, and the chat turn a clip sits in, its
+    # `{context}` the request's prompt and `{language}` the language said.
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "mels": c.audio_mels,
+            "n_fft": 400,
+            "hop": 160,
+            "chunk": c.audio_chunk,
+            "window": c.audio_window,
+            "convs": 3,
+        },
+        "transcribe": {
+            "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
+            "pad": "<|audio_pad|>",
+            "tail": "<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
+            "answer": "language {language}<asr_text>",
+            "unknown_language": "None",
+            "stops": ["<|im_end|>", "<|endoftext|>"],
+            "languages": LANGUAGES,
+        },
+    }
+    return program(s, forward, precisions = precisions, dims = c, meta = meta)
 
 def amended(c, **fields):
     """`c`, `fields` stated over what it states."""

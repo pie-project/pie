@@ -1,24 +1,26 @@
 //! The asr driver: OpenAI's `/v1/audio/transcriptions` and
 //! `/v1/audio/translations` over a speech-recognition model.
 //!
-//! The request is read from its form ([`request`]), its WAV file to 16 kHz
-//! mono ([`audio`]), heard by the model's program ([`qwen3`], Qwen3-ASR,
-//! found by its readings and markers) and answered in the request's
-//! `response_format` ([`format`]), or streamed as `transcript.text.delta`
-//! events where it asks. `serve` only moves these between the request and
-//! the response.
+//! The request is read from its form where the body is ([`request`]); its
+//! file stays a slice of the body's blob, which the host decodes and hears
+//! as the model states (`audio.decode`). The model's program
+//! ([`transcriber`], found by its readings and its `meta`) writes the
+//! transcript, answered in the request's `response_format` ([`format`]),
+//! or streamed as `transcript.text.delta` events where it asks. `serve`
+//! only moves these between the request and the response.
 //!
 //! The route's args: `max_tokens`, the most a transcript writes (by default
-//! 32, and 16 a second of audio).
+//! 32, and 16 a second of audio); `chunks_a_pass`, the log-mel chunks one
+//! convolution pass takes (by default 2: the engine's voxel rung holds
+//! them).
 
-pub mod audio;
 pub mod format;
-pub mod mel;
-pub mod qwen3;
 pub mod request;
+pub mod transcriber;
 
 use compat::ApiError;
 use format::Transcript;
+use inferlet::media::Audio;
 use inferlet::serve::Method;
 use inferlet::{Request, Response};
 use request::{Task, Transcription};
@@ -29,10 +31,11 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields)]
 pub struct Args {
     pub max_tokens: Option<usize>,
+    pub chunks_a_pass: Option<usize>,
 }
 
-/// The most bytes of a form this driver copies in to read: OpenAI's own
-/// limit on an audio upload, 25 MB.
+/// The most bytes of a form this driver takes: OpenAI's own limit on an
+/// audio upload, 25 MB.
 pub const MAX_BODY: u64 = 25 * 1000 * 1000;
 
 /// The task a request's `path` asks for.
@@ -64,24 +67,29 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     let size = req.body.len();
     if size > MAX_BODY {
         return Err(ApiError::openai(
-            format!("the form is {size} bytes, past the {MAX_BODY} this driver reads"),
+            format!("the form is {size} bytes, past the {MAX_BODY} this driver takes"),
             Some("file"),
         )
         .with_status(413));
     }
-    let body = req.bytes();
     let content_type = req.header("content-type").unwrap_or_default();
-    let ask = request::parse(task, content_type, &body)?;
-    answer(&ask, &args).await
+    let ask = request::parse(task, content_type, &req.body)?;
+    let file = ask.file.blob(&req.body)?;
+    answer(&ask, &file, &args).await
 }
 
-async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiError> {
-    let samples = audio::wav(ask.file, mel::RATE)?;
-    let program = qwen3::Qwen3Asr::bind().map_err(|why| {
-        ApiError::openai_server(format!(
-            "this model has no speech program the asr driver reads (Qwen3-ASR's): {why}"
-        ))
-    })?;
+async fn answer(
+    ask: &Transcription,
+    file: &inferlet::serve::Blob,
+    args: &Args,
+) -> Result<Response, ApiError> {
+    let program =
+        transcriber::Transcriber::bind(args.chunks_a_pass.unwrap_or(2)).map_err(|why| {
+            ApiError::openai_server(format!(
+                "this model has no speech program the asr driver reads: {why}"
+            ))
+        })?;
+    let clip = Audio::decode(file).map_err(|why| ApiError::openai(why, Some("file")))?;
     if ask.task == Task::Translate {
         return Err(ApiError::openai(
             "this model transcribes, and does not translate: send it to /v1/audio/transcriptions",
@@ -90,22 +98,22 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiErr
     }
     let language = match &ask.language {
         None => None,
-        Some(code) => Some(qwen3::language(code).ok_or_else(|| {
+        Some(code) => Some(program.meta.transcribe.language(code).ok_or_else(|| {
             ApiError::openai(
                 format!("this model does not know the language `{code}`"),
                 Some("language"),
             )
         })?),
     };
-    let duration = samples.len() as f64 / f64::from(mel::RATE);
-    let sampling = qwen3::Sampling {
+    let duration = clip.seconds();
+    let sampling = transcriber::Sampling {
         temperature: ask.temperature,
         max_tokens: max_tokens(args, duration),
         seed: seed(),
     };
     let context = ask.prompt.as_deref().unwrap_or_default();
 
-    let transcript = |heard: qwen3::Heard| Transcript {
+    let transcript = |heard: transcriber::Heard| Transcript {
         text: heard.text,
         language: heard.language,
         duration,
@@ -116,7 +124,7 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiErr
         let mut sse =
             Response::sse().map_err(|_| ApiError::openai_server("the host opens no stream"))?;
         let heard = program
-            .transcribe(&samples, language, context, sampling, &mut |piece| {
+            .transcribe(&clip, language, context, sampling, &mut |piece| {
                 sse.send_json(None, &format::delta(piece));
             })
             .await
@@ -125,7 +133,7 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiErr
         return Ok(sse.finish());
     }
     let heard = program
-        .transcribe(&samples, language, context, sampling, &mut |_| {})
+        .transcribe(&clip, language, context, sampling, &mut |_| {})
         .await
         .map_err(ApiError::openai_server)?;
     let (content_type, body) = format::body(ask.task, ask.format, &transcript(heard));

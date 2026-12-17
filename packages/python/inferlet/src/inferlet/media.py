@@ -49,6 +49,8 @@ class _Span:
     def digest(self) -> bytes:
         return bytes(self._inner.digest())
 
+
+class Image(_Span):
     def token_count(self) -> int:
         """The rows of the span's run."""
         return self._inner.token_count()
@@ -56,8 +58,6 @@ class _Span:
     def position_span(self) -> int:
         return self._inner.position_span()
 
-
-class Image(_Span):
     @classmethod
     def from_frames(cls, frames) -> "Image":
         """One still, cut as it is: a size the bound model's patches and
@@ -82,3 +82,15 @@ class Audio(_Span):
             return cls(_media.Audio.decode(data))
         except _WitErr as e:
             raise MediaError(f"audio: {e.value}") from None
+
+    def mels(self) -> int:
+        """Its log-mel bands."""
+        return self._inner.mels()
+
+    def frames(self) -> int:
+        """Its log-mel frames, one a hop."""
+        return self._inner.frames()
+
+    def seconds(self) -> float:
+        """Its length in seconds."""
+        return self._inner.seconds()

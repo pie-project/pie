@@ -90,8 +90,9 @@ runs the same stop filter and call naming as a served reply.
 - `latent`: OpenAI's `/v1/images/generations` over a diffusion model.
 - `florence`: Florence-2's tasks over the OpenAI chat API.
 - `asr`: OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations`
-  over Qwen3-ASR (`qwen3_asr`).
-- `tts`: OpenAI's `/v1/audio/speech` over Qwen3-TTS (`qwen3_tts`).
+  over a Whisper-encoder speech model whose meta states its hearing and turn
+  (`qwen3_asr`); the upload stays a blob the host decodes.
+- `tts`: OpenAI's `/v1/audio/speech` over a speech model whose meta states its speakers, languages and turn (`qwen3_tts`).
 
 ```toml
 [routes]

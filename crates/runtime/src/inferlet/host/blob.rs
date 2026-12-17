@@ -43,6 +43,19 @@ impl Blob {
         ))
     }
 
+    /// Where `needle` first starts at or after `start`.
+    #[must_use]
+    pub fn find(&self, needle: &[u8], start: u64) -> Option<u64> {
+        let start = usize::try_from(start).ok()?;
+        if needle.is_empty() || start > self.data.len() {
+            return None;
+        }
+        self.data[start..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|at| (start + at) as u64)
+    }
+
     /// At most `max_len` bytes at `offset`; none past the end.
     #[must_use]
     pub fn window(&self, offset: u64, max_len: u32) -> &[u8] {
@@ -94,6 +107,15 @@ impl pie::inferlet::blob::HostBlob for ProcessCtx {
             .to_vec())
     }
 
+    async fn find(
+        &mut self,
+        this: Resource<Blob>,
+        needle: Vec<u8>,
+        start: u64,
+    ) -> Result<Option<u64>> {
+        Ok(self.ctx().table.get(&this)?.find(&needle, start))
+    }
+
     async fn bytes(&mut self, this: Resource<Blob>) -> Result<Vec<u8>> {
         Ok(self.ctx().table.get(&this)?.data.to_vec())
     }
@@ -132,6 +154,15 @@ mod tests {
             "a slice of 5 bytes at 4 runs past the blob's 8 bytes"
         );
         assert!(blob.slice(u64::MAX, 2, String::new()).is_err());
+    }
+
+    #[test]
+    fn a_needle_is_found_from_where_it_is_asked() {
+        let blob = Blob::new(b"--b\r\nx\r\n--b--".to_vec(), "");
+        assert_eq!(blob.find(b"--b", 0), Some(0));
+        assert_eq!(blob.find(b"\r\n--b", 1), Some(6));
+        assert_eq!(blob.find(b"--b", 99), None);
+        assert_eq!(blob.find(b"zz", 0), None);
     }
 
     #[test]

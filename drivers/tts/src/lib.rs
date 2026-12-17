@@ -2,33 +2,33 @@
 //! model.
 //!
 //! The request is read from its JSON ([`request`]), its voice found among
-//! the model's speakers ([`voice`]), spoken by the model's program
-//! ([`qwen3`], Qwen3-TTS, found by its readings and markers) and streamed
-//! as it is decoded, chunked, in the asked encoding ([`encode`]). The
-//! response opens with the first piece of audio, so a failure before it is
-//! answered whole with its status. `serve` only moves these between the
-//! request and the response.
+//! the speakers the model's meta states ([`voice`], [`speech::Meta`]),
+//! spoken by the model's program ([`speech`], found by its readings and
+//! markers) and streamed as it is decoded, chunked, in the asked encoding
+//! ([`encode`]). The response opens with the first piece of audio, so a
+//! failure before it is answered whole with its status. `serve` only moves
+//! these between the request and the response.
 //!
 //! The route's args:
 //! - `voices`: OpenAI voice names (or any) to the model's speakers, as
 //!   `{"alloy": "serena"}`;
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
-//!   speaks in (by default `ryan`);
-//! - `max_frames`: the most frames (12.5 a second) a request speaks (by
-//!   default 100, and 4 a character);
+//!   speaks in (by default the meta's `default_speaker`);
+//! - `max_frames`: the most frames a request speaks (by default 100, and 4
+//!   a character);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
-//!   (by default Qwen3-TTS's 0.9, 50 and 1.05; temperature 0 takes the
-//!   argmax).
+//!   (by default the meta's `sampling`; temperature 0 takes the argmax).
 
 pub mod encode;
-pub mod qwen3;
 pub mod request;
+pub mod speech;
 
 use compat::ApiError;
 use inferlet::serve::{BodyStream, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
 use serde::Deserialize;
+use speech::{Meta, Sampling, Speaker};
 use std::collections::BTreeMap;
 
 /// The route's args.
@@ -50,15 +50,15 @@ const OPENAI_VOICES: &[&str] = &[
 ];
 
 /// The speaker `voice` names, by the route's map, the model's own names,
-/// or (for one of OpenAI's) the route's default.
-pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), ApiError> {
+/// or (for one of OpenAI's) the route's default over the model's.
+pub fn voice<'m>(voice: &str, args: &Args, meta: &'m Meta) -> Result<&'m Speaker, ApiError> {
     let unknown = |name: &str| {
         ApiError::openai(
             format!(
                 "this model has no voice `{name}`: it speaks as {}",
-                qwen3::SPEAKERS
-                    .iter()
-                    .map(|(n, _, _)| *n)
+                meta.speakers
+                    .keys()
+                    .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -67,33 +67,31 @@ pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), ApiError> {
     };
     let name = match args.voices.get(voice) {
         Some(mapped) => mapped.as_str(),
-        None if qwen3::speaker(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
-            args.default_voice.as_deref().unwrap_or("ryan")
-        }
+        None if meta.speaker(voice).is_some() => voice,
+        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => args
+            .default_voice
+            .as_deref()
+            .unwrap_or(&meta.default_speaker),
         None => return Err(unknown(voice)),
     };
-    qwen3::speaker(name).ok_or_else(|| unknown(name))
+    meta.speaker(name).ok_or_else(|| unknown(name))
 }
 
-/// The language token the request says, `Some(None)` for the model to find,
-/// and whether it is Chinese (or found).
-pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), ApiError> {
+/// The meta key of the language the request says, none for the model to
+/// find.
+pub fn language<'m>(ask: &SpeechRequest, meta: &'m Meta) -> Result<Option<&'m str>, ApiError> {
     let name = ask.language.as_deref().unwrap_or("auto");
-    let token = qwen3::language(name).ok_or_else(|| {
+    meta.language(name).ok_or_else(|| {
         ApiError::openai(
             format!("this model is not told the language `{name}`"),
             Some("language"),
         )
-    })?;
-    let chinese = token.is_none() || qwen3::language("zh") == Some(token);
-    Ok((token, chinese))
+    })
 }
 
-/// How the route draws each code: its args over the model's own sampling.
-pub fn sampling(args: &Args) -> Result<qwen3::Sampling, ApiError> {
-    let own = qwen3::Sampling::default();
-    let by = qwen3::Sampling {
+/// How the route draws each code: its args over the model's `own`.
+pub fn sampling(args: &Args, own: Sampling) -> Result<Sampling, ApiError> {
+    let by = Sampling {
         temperature: args.temperature.unwrap_or(own.temperature),
         top_k: args.top_k.unwrap_or(own.top_k),
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
@@ -167,26 +165,27 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         .with_status(404));
     }
     let ask = request::parse(&req.bytes())?;
-    let speaker = voice(&ask.voice, &args)?;
-    let (language, chinese) = language(&ask)?;
-    let by = sampling(&args)?;
-    let program = qwen3::Qwen3Tts::bind().map_err(|why| {
+    let unread = |why: String| {
         ApiError::openai_server(format!(
-            "this model has no speech program the tts driver reads (Qwen3-TTS's): {why}"
+            "this model has no speech program the tts driver reads: {why}"
         ))
-    })?;
-    let turn = qwen3::turn(&ask.input).map_err(ApiError::openai_server)?;
+    };
+    let meta = Meta::bound().map_err(unread)?;
+    let speaker = voice(&ask.voice, &args, &meta)?;
+    let language = language(&ask, &meta)?;
+    let by = sampling(&args, meta.sampling)?;
+    let program = speech::Talker::bind(&meta).map_err(unread)?;
+    let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
     let max_frames = fits(
-        qwen3::rows(turn.len()),
+        turn.rows(),
         max_frames(&args, &ask.input),
         inferlet::model::max_pass_rows() as usize,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
-    let speech = qwen3::Speech {
+    let speech = speech::Speech {
         turn: &turn,
-        speaker,
-        language,
-        chinese,
+        speaker: speaker.id,
+        language: meta.spoken(speaker, language),
         max_frames,
         seed: seed(),
         sampling: by,
@@ -205,7 +204,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             None => {
                 let body = Response::stream(200, &headers)
                     .map_err(|_| "the host opens no stream".to_string())?;
-                body.write(&encode::stream_head(ask.encoding, qwen3::RATE));
+                body.write(&encode::stream_head(ask.encoding, program.rate()));
                 stream.insert(body)
             }
         };
@@ -222,7 +221,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         None => Response::bytes(
             200,
             &headers,
-            &encode::whole(ask.encoding, qwen3::RATE, &[]),
+            &encode::whole(ask.encoding, program.rate(), &[]),
         ),
     })
 }
@@ -251,23 +250,21 @@ mod tests {
 
     #[test]
     fn a_voice_is_the_routes_the_models_or_the_default() {
+        let meta = speech::tests::qwen3_tts();
         let none = Args::default();
-        assert_eq!(voice("Serena", &none).unwrap(), (3066, None));
-        assert_eq!(
-            voice("alloy", &none).unwrap(),
-            qwen3::speaker("ryan").unwrap()
-        );
+        assert_eq!(voice("Serena", &none, &meta).unwrap().id, 3066);
+        assert_eq!(voice("alloy", &none, &meta).unwrap().id, 3061);
         let args: Args = serde_json::from_str(
             r#"{"voices": {"alloy": "vivian", "bad": "nobody"}, "default_voice": "eric"}"#,
         )
         .unwrap();
-        assert_eq!(voice("alloy", &args).unwrap(), (3065, None));
-        assert_eq!(voice("echo", &args).unwrap(), (2875, Some(2062)));
-        let unknown = voice("zork", &none).unwrap_err();
+        assert_eq!(voice("alloy", &args, &meta).unwrap().id, 3065);
+        assert_eq!(voice("echo", &args, &meta).unwrap().id, 2875);
+        let unknown = voice("zork", &none, &meta).unwrap_err();
         assert_eq!(unknown.param(), Some("voice"));
         assert!(unknown.message().contains("serena"));
         assert!(
-            voice("bad", &args)
+            voice("bad", &args, &meta)
                 .unwrap_err()
                 .message()
                 .contains("nobody")
@@ -276,11 +273,12 @@ mod tests {
 
     #[test]
     fn a_language_is_told_or_found() {
-        assert_eq!(language(&ask(None)).unwrap(), (None, true));
-        assert_eq!(language(&ask(Some("en"))).unwrap(), (Some(2050), false));
-        assert_eq!(language(&ask(Some("Chinese"))).unwrap(), (Some(2055), true));
+        let meta = speech::tests::qwen3_tts();
+        assert_eq!(language(&ask(None), &meta).unwrap(), None);
+        assert_eq!(language(&ask(Some("en")), &meta).unwrap(), Some("en"));
+        assert_eq!(language(&ask(Some("Chinese")), &meta).unwrap(), Some("zh"));
         assert_eq!(
-            language(&ask(Some("xx"))).unwrap_err().param(),
+            language(&ask(Some("xx")), &meta).unwrap_err().param(),
             Some("language")
         );
     }
@@ -295,16 +293,14 @@ mod tests {
 
     #[test]
     fn a_code_is_drawn_as_the_model_does_unless_the_route_says() {
-        assert_eq!(
-            sampling(&Args::default()).unwrap(),
-            qwen3::Sampling::default()
-        );
+        let own = speech::tests::qwen3_tts().sampling;
+        assert_eq!(sampling(&Args::default(), own).unwrap(), own);
         let args: Args =
             serde_json::from_str(r#"{"temperature": 0, "top_k": 10, "repetition_penalty": 1}"#)
                 .unwrap();
         assert_eq!(
-            sampling(&args).unwrap(),
-            qwen3::Sampling {
+            sampling(&args, own).unwrap(),
+            Sampling {
                 temperature: 0.0,
                 top_k: 10,
                 repetition_penalty: 1.0
@@ -316,7 +312,7 @@ mod tests {
             r#"{"repetition_penalty": 0}"#,
         ] {
             let args: Args = serde_json::from_str(bad).unwrap();
-            assert_eq!(sampling(&args).unwrap_err().status, 500, "{bad}");
+            assert_eq!(sampling(&args, own).unwrap_err().status, 500, "{bad}");
         }
     }
 

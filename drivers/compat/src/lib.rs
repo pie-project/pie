@@ -1,6 +1,7 @@
 //! What every driver shares: the HTTP API codecs, each family's chat
 //! formats, and the leaf helpers a driver's turn is made of. Plain data and
-//! functions; the codecs make no host calls.
+//! functions; the codecs make no host calls. A picture given by URL is
+//! fetched by [`fetch`], over `wasi:http`, once [`turn::serve`] begins.
 //!
 //! - [`Incoming`]: the route's request, read once into plain values.
 //! - [`parse_chat`]: an OpenAI chat completion, completion or response, an
@@ -37,6 +38,7 @@ mod chat;
 pub mod demux;
 pub mod embeddings;
 pub mod error;
+pub mod fetch;
 pub mod formats;
 mod gemini;
 pub mod guide;

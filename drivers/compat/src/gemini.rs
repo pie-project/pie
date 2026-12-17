@@ -8,7 +8,8 @@
 //! the API defines it, returned whole.
 //!
 //! Supported: `contents` with `text`, `inlineData` (an image's base64
-//! bytes and its `mimeType`, on a user turn), `functionCall` and
+//! bytes and its `mimeType`, on a user turn), `fileData` (an image by http(s)
+//! `fileUri`, fetched), `functionCall` and
 //! `functionResponse` parts, `systemInstruction`, `tools[].functionDeclarations`,
 //! `toolConfig.functionCallingConfig` (`AUTO`/`ANY`/`NONE` and
 //! `allowedFunctionNames`), and in `generationConfig`: `temperature`,
@@ -19,13 +20,14 @@
 //! it).
 //!
 //! Refused with 400: an image on a model turn, media that is no image,
-//! `fileData` (a file the server would fetch), built-in tools, and
+//! `fileData` by another URI (`gs://`, a Files API name), built-in tools, and
 //! `candidateCount > 1`.
 
 use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
+use crate::image::Picture;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
 use crate::sse::SseEvent;
@@ -68,24 +70,46 @@ fn push_texts(message: &mut Message, content: &Value, what: &str) -> Result<(), 
     Ok(())
 }
 
-/// The bytes of an `inlineData` part, an image's, on a turn of `role`.
-fn image_of(data: &Value, role: Role, pictures: Pictures, what: &str) -> Result<Vec<u8>, ApiError> {
-    let mime = field(data, "mimeType", "mime_type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !mime.starts_with("image/") {
+/// The picture of an `inlineData` part, its base64 bytes, or of a
+/// `fileData` part, its http(s) `fileUri` fetched, on a turn of `role`.
+fn image_of(
+    data: &Value,
+    inline: bool,
+    role: Role,
+    pictures: Pictures,
+    what: &str,
+) -> Result<Picture, ApiError> {
+    let mime = field(data, "mimeType", "mime_type").and_then(Value::as_str);
+    let kind = if inline { "inline data" } else { "file data" };
+    // A file's type may go unstated: the fetched bytes say it.
+    if !mime
+        .unwrap_or(if inline { "" } else { "image/" })
+        .starts_with("image/")
+    {
         return Err(invalid(format!(
-            "{what}: inline data of type `{mime}` is not supported; only images are"
+            "{what}: {kind} of type `{}` is not supported; only images are",
+            mime.unwrap_or("")
         )));
     }
     if let Some(why) = pictures.refuse(role) {
         return Err(invalid(format!("{what}: {why}")));
+    }
+    if !inline {
+        let uri = field(data, "fileUri", "file_uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid(format!("{what}: file data needs its `fileUri`")))?;
+        return crate::image::remote(uri).map_err(|e| {
+            invalid(format!(
+                "{what}: `fileData` is fetched by http(s) only, {e}; send the file's bytes as `inlineData`"
+            ))
+        });
     }
     let payload = data
         .get("data")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid(format!("{what}: inline data needs its base64 `data`")))?;
     crate::image::base64(payload)
+        .map(Picture::Bytes)
         .map_err(|_| invalid(format!("{what}: the inline data is not valid base64")))
 }
 
@@ -144,11 +168,9 @@ pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, Api
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 message.push_text(t);
             } else if let Some(data) = field(part, "inlineData", "inline_data") {
-                message.push_image(image_of(data, role, pictures, &what)?);
-            } else if field(part, "fileData", "file_data").is_some() {
-                return Err(invalid(format!(
-                    "{what}: `fileData` is not supported; send the file's bytes as `inlineData`"
-                )));
+                message.push_picture(image_of(data, true, role, pictures, &what)?);
+            } else if let Some(data) = field(part, "fileData", "file_data") {
+                message.push_picture(image_of(data, false, role, pictures, &what)?);
             } else if let Some(call) = field(part, "functionCall", "function_call") {
                 message.tool_calls.push(ToolCall {
                     id: String::new(),
@@ -558,5 +580,28 @@ mod tests {
         );
         let file = json!([{"parts": [{"fileData": {"mimeType": "image/png", "fileUri": "gs://a/b.png"}}]}]);
         refused(&contents(file, Pictures::User).unwrap_err(), "`fileData`");
+    }
+
+    #[test]
+    fn file_data_by_http_url_is_fetched() {
+        let req = contents(
+            json!([{"parts": [
+                {"text": "What is this?"},
+                {"file_data": {"file_uri": "https://example.com/a.png"}},
+            ]}]),
+            Pictures::User,
+        )
+        .expect("an http(s) fileUri parses");
+        let user = req.messages.last().unwrap();
+        assert_eq!(user.remote, [(0, "https://example.com/a.png".to_string())]);
+        assert_eq!(
+            user.parts,
+            [Part::Text("What is this?".into()), Part::Image(0)]
+        );
+        let video = json!([{"parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "https://example.com/a.mp4"}}]}]);
+        refused(
+            &contents(video, Pictures::User).unwrap_err(),
+            "`video/mp4` is not supported",
+        );
     }
 }

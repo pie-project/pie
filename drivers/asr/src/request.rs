@@ -5,7 +5,7 @@
 //! this driver cannot honour is refused by name, never ignored.
 
 use compat::ApiError;
-use compat::multipart::Form;
+use compat::multipart::{Form, Part, Source};
 
 /// What the audio is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +57,10 @@ impl Format {
 
 /// A transcription or translation request.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Transcription<'a> {
+pub struct Transcription {
     pub task: Task,
-    /// The audio file's bytes, a slice of the request's body.
-    pub file: &'a [u8],
-    pub filename: Option<String>,
+    /// The audio file: where it sits in the request's body, never read in.
+    pub file: Part,
     pub model: Option<String>,
     /// The spoken language as sent (ISO-639-1, as OpenAI asks, or a name).
     pub language: Option<String>,
@@ -73,25 +72,24 @@ pub struct Transcription<'a> {
 }
 
 /// The request of `task` in `body`, a form of `content_type`.
-pub fn parse<'a>(
+pub fn parse<S: Source + ?Sized>(
     task: Task,
     content_type: &str,
-    body: &'a [u8],
-) -> Result<Transcription<'a>, ApiError> {
+    body: &S,
+) -> Result<Transcription, ApiError> {
     let form = Form::parse(content_type, body)?;
     let text = |name: &'static str| -> Result<Option<String>, ApiError> {
         Ok(form
             .text(name)
             .map_err(|e| ApiError::openai(e.0, Some(name)))?
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string))
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()))
     };
 
     let file = form
         .part("file")
         .ok_or_else(|| ApiError::openai("the form sends no `file`", Some("file")))?;
-    if file.data.is_empty() {
+    if file.len == 0 {
         return Err(ApiError::openai("the `file` is empty", Some("file")));
     }
     let format = match text("response_format")? {
@@ -130,11 +128,10 @@ pub fn parse<'a>(
         .all("timestamp_granularities[]")
         .chain(form.all("timestamp_granularities"))
     {
-        let name = granularity
-            .text()
-            .map_err(|e| ApiError::openai(e.0, Some("timestamp_granularities")))?
-            .trim();
-        match name {
+        let name = form
+            .text_of(granularity)
+            .map_err(|e| ApiError::openai(e.0, Some("timestamp_granularities")))?;
+        match name.trim() {
             "segment" if format == Format::VerboseJson => {}
             "segment" | "word" if format != Format::VerboseJson => {
                 return Err(ApiError::openai(
@@ -158,8 +155,7 @@ pub fn parse<'a>(
     }
     Ok(Transcription {
         task,
-        file: file.data,
-        filename: file.filename.clone(),
+        file: file.clone(),
         model: text("model")?,
         // A translation's language is English: what is spoken is found.
         language: match task {
@@ -207,9 +203,10 @@ mod tests {
             ("temperature", "0.2"),
             ("timestamp_granularities[]", "segment"),
         ]);
-        let req = parse(Task::Transcribe, TYPE, &body).unwrap();
-        assert_eq!(req.file, b"RIFF");
-        assert_eq!(req.filename.as_deref(), Some("a.wav"));
+        let req = parse(Task::Transcribe, TYPE, body.as_slice()).unwrap();
+        let file = &body[req.file.offset as usize..][..req.file.len as usize];
+        assert_eq!(file, b"RIFF");
+        assert_eq!(req.file.filename.as_deref(), Some("a.wav"));
         assert_eq!(req.model.as_deref(), Some("qwen3-asr"));
         assert_eq!(req.language.as_deref(), Some("en"));
         assert_eq!(req.prompt.as_deref(), Some("Pie, Inkling"));
@@ -221,7 +218,7 @@ mod tests {
     #[test]
     fn the_defaults_are_openais() {
         let body = form(&[("file", "x")]);
-        let req = parse(Task::Transcribe, TYPE, &body).unwrap();
+        let req = parse(Task::Transcribe, TYPE, body.as_slice()).unwrap();
         assert_eq!(req.format, Format::Json);
         assert_eq!(req.temperature, 0.0);
         assert_eq!((req.language, req.prompt, req.model), (None, None, None));
@@ -234,7 +231,7 @@ mod tests {
             ("language", "fr"),
             ("response_format", "text"),
         ]);
-        let req = parse(Task::Translate, TYPE, &body).unwrap();
+        let req = parse(Task::Translate, TYPE, body.as_slice()).unwrap();
         assert_eq!(req.task, Task::Translate);
         assert_eq!(req.language, None);
         assert_eq!(req.format, Format::Text);
@@ -242,8 +239,9 @@ mod tests {
 
     #[test]
     fn what_cannot_be_honoured_is_refused_by_name() {
-        let refused =
-            |fields: &[(&str, &str)]| parse(Task::Transcribe, TYPE, &form(fields)).unwrap_err();
+        let refused = |fields: &[(&str, &str)]| {
+            parse(Task::Transcribe, TYPE, form(fields).as_slice()).unwrap_err()
+        };
         assert_eq!(refused(&[("model", "m")]).param(), Some("file"));
         assert_eq!(refused(&[("file", "")]).param(), Some("file"));
         assert_eq!(
@@ -273,7 +271,7 @@ mod tests {
             .param(),
             Some("stream")
         );
-        let not_a_form = parse(Task::Transcribe, "application/json", b"{}").unwrap_err();
+        let not_a_form = parse(Task::Transcribe, "application/json", &b"{}"[..]).unwrap_err();
         assert_eq!(not_a_form.status, 400);
     }
 
@@ -284,6 +282,10 @@ mod tests {
             ("stream", "true"),
             ("response_format", "text"),
         ]);
-        assert!(parse(Task::Transcribe, TYPE, &body).unwrap().stream);
+        assert!(
+            parse(Task::Transcribe, TYPE, body.as_slice())
+                .unwrap()
+                .stream
+        );
     }
 }

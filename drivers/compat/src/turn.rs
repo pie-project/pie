@@ -91,10 +91,11 @@ pub fn open<M>(
     Ok((call, model))
 }
 
-/// `call` served: each choice opened by `open` and generated until a token
-/// of `stops` (or the request's own ends), the reply out in the request's
-/// protocol, streamed where it asks. A choice `open` refuses, or one the
-/// host fails, answers the request in its protocol's error shape.
+/// `call` served: its pictures given by URL fetched, each choice opened by
+/// `open` and generated until a token of `stops` (or the request's own
+/// ends), the reply out in the request's protocol, streamed where it asks.
+/// A picture that cannot be fetched, a choice `open` refuses, or one the
+/// host fails answers the request in its protocol's error shape.
 pub async fn serve<R: Read>(
     call: Call,
     stops: &[u32],
@@ -103,9 +104,12 @@ pub async fn serve<R: Read>(
     let Call {
         incoming,
         protocol,
-        req,
+        mut req,
         short_id,
     } = call;
+    if let Err(why) = crate::fetch::pictures(&mut req).await {
+        return protocol.invalid(why).into();
+    }
     let mut host = Host {
         short_id,
         created: incoming.time,
