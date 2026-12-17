@@ -111,6 +111,7 @@ template of its own.
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
+| `florence2` | `driver = "florence"` | |
 | `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |

@@ -46,7 +46,6 @@ const NO_TEXT: &[&str] = &[
     "flan_t5_large",
     "flan_t5_xl",
     "flan_t5_xxl",
-    "florence2",
     "flux1_mini",
     "flux3_klein",
     "flux3_klein_mini",
