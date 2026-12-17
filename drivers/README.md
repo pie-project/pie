@@ -244,8 +244,7 @@ template of its own.
 | `modernbert_large` | `driver = "embed"` | |
 | `modernbert_mini` | `driver = "embed"` | |
 | `multilingual_e5_large` | `driver = "embed"` | |
-| `nanbeige43_3b` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
-| `nanbeige43_3b_mini` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
+| `nanbeige4` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nemotron_h_nano` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
 | `nemotron_h_nano_4b` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
 | `nemotron_h_nano_4b_mini` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
