@@ -30,8 +30,6 @@ const NO_TEXT: &[&str] = &[
     "convnext_mini",
     "convnext_small",
     "convnext_tiny",
-    "csm_1b",
-    "csm_mini",
     "depth_anything2_mini",
     "depth_anything_v2_base",
     "depth_anything_v2_large",

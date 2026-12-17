@@ -28,7 +28,7 @@
  {
   "source": "unsloth/csm-1b tokenizer.json",
   "entries": [
-   "csm_1b.poem"
+   "csm(size=1b)"
   ],
   "vocab": 128256,
   "kind": {
