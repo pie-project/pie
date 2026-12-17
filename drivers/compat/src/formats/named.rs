@@ -516,6 +516,7 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let driver = line.split("driver = \"").nth(1)?.split('"').next()?;
+                let driver = driver.trim_end_matches(".wasm");
                 let format = line.split("format = \"").nth(1)?.split('"').next()?;
                 Some(format!("{driver}/{format}"))
             })
