@@ -20,7 +20,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{Output, Values};
 use poem_ir::{Platform, Request, Trace};
 
-const MINI: &str = "inkling2-mini-l12-e16-bf16-kv-bf16";
+const MINI: &str = "inkling2(size=mini_l12_e16)-bf16-kv-bf16";
 
 fn logits(outs: &[Output]) -> Vec<f32> {
     match outs.iter().find(|o| o.name == "logits") {

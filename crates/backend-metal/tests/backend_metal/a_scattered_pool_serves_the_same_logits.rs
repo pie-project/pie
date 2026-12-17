@@ -53,7 +53,7 @@ pub(super) fn write_serving(path: &Path, trace: &Trace) {
         .collect();
     emit::write(
         path,
-        &checkpoint::layout::Records::of(trace.platform.backend()),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         16384,
         &objects,
@@ -205,17 +205,10 @@ pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
     drop(source);
     let container = dir.join(format!("{name}.serving.zt"));
     if !container.exists() {
-        let tiled: Vec<&str> = trace
-            .params
-            .iter()
-            .filter(|param| param.dtype == Dtype::U4g64tiled)
-            .map(|param| param.name.as_str())
-            .collect();
         checkpoint::testkit::artifact::import(
             &floats,
             &imported,
-            &checkpoint::layout::Records::of(trace.platform.backend()),
-            &tiled,
+            &checkpoint::layout::Records::canonical(),
             &container,
         )
         .unwrap_or_else(|why| panic!("{name} imports: {why}"));
@@ -1069,8 +1062,8 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
     for (model, hybrid) in [
         ("qwen3-micro-text", false),
         ("qwen35-tiny", true),
-        ("lfm2_moe_24b_a2b_mini", true),
-        ("nemotron_h_nano_mini", true),
+        ("lfm2_moe(layers=5,size=24b_a2b)", true),
+        ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
         for buffers in [2, 4] {
             check_placed(

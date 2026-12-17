@@ -49,7 +49,7 @@ pub struct Schedule {
 impl Schedule {
     pub fn of(entry: &str) -> Schedule {
         let trace = poem_compiler::catalog::open_spelled(&Source::dir(models()), entry)
-            .expect("the entry opens")
+            .unwrap_or_else(|why| panic!("{entry}: {}", why.0))
             .trace(entry, Platform::Cerebras, &Knobs::default())
             .expect("the entry traces");
         let word = (trace.facts).word(&Request::new(1, false).switched("reading", "schedule"));

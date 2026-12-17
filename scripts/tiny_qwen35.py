@@ -9,10 +9,10 @@ The weights are small random bf16 values, so the model serves any prompt and say
 nothing in particular; the tokenizer beside it is the real Qwen3.5 one, fetched from
 Hugging Face when no `--tokenizer` directory is given. Then:
 
-    ztensor import --arch qwen35.poem -a size=tiny -a precision=bf16 <out-dir> -o tiny.zt
+    ztensor import --arch qwen35.poem -a size=tiny <out-dir> -o tiny.zt
 
 and serve the artifact by the same architecture and arguments
-(`pie-server --arch qwen35.poem -a size=tiny -a precision=bf16 --weights tiny.zt`).
+(`pie-server --arch qwen35.poem -a size=tiny --weights tiny.zt`).
 """
 import argparse
 import json

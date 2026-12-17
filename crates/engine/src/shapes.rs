@@ -38,6 +38,11 @@ pub struct StepRules {
     /// replayed, a decode lane's under run-ahead or a beam's, beside prompts
     /// or alone). A load without an rs list folds only.
     pub treatments: Vec<Treatment>,
+    /// The drafts a drafting lane carries past its token, as deep as the
+    /// model drafts (its meta's `draft.depth`): a verify lane is `1 +` this
+    /// many rows, every one read out. Zero for a model that drafts none.
+    #[serde(default)]
+    pub draft_depth: u32,
 }
 
 impl StepRules {
@@ -49,6 +54,7 @@ impl StepRules {
         StepRules {
             kinds: vec![StepKind::Decode, StepKind::Mixed, StepKind::Prefill],
             treatments: vec![Treatment::Folds, Treatment::Buffers],
+            draft_depth: 0,
         }
     }
 }

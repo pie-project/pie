@@ -105,8 +105,8 @@ mod tests {
         "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
         "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
         "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
-        "qwen38_27b(drafter=dspark)-dspark-u4g64-kv-bf16",
+        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
     ];
 
     /// Every cover symbol this backend's catalog forms on a catalog deployment is
@@ -141,7 +141,7 @@ mod tests {
     }
 
     /// Regression checks for the Metal regressions:
-    /// 1. `deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16` must compile cleanly without
+    /// 1. `deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16` must compile cleanly without
     ///    `HeterogeneousCover` across multi-output covers.
     /// 2. `qwen3-0.6b-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
     ///    must alias `y_out` in-place onto `y` (0 copies per layer).
@@ -156,7 +156,7 @@ mod tests {
         };
         let profile = poem_compiler::DeviceProfile::default();
         let dsv41 = poem_compiler::testing::deployment(
-            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         );
         let trace = dsv41.trace(poem_ir::Platform::Metal);
         let covered = poem_compiler::fuse::select::annotate_specs(
@@ -165,7 +165,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile).expect(
-            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
+            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
         );
         // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
         // (including dead outputs like `x = v212` or `post`/`comb`) must receive
@@ -183,7 +183,7 @@ mod tests {
             .collect();
         assert!(
             !hc_gates_covers.is_empty(),
-            "expected fused.hc_gates covers on deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16"
+            "expected fused.hc_gates covers on deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16"
         );
         for cover in &hc_gates_covers {
             for cand in &cover.candidates {

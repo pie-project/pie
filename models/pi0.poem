@@ -1,19 +1,17 @@
-# TRANSITION ONLY: the Pi0 family sits under `lib/` (the shared helpers' place) while `../pi0.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/pi0.poem`.
-#
-# Pi0 (`lerobot/pi0_base`) as a program: `pi0(c)` is the model a size's entry
-# binds, `c` its dimensions. A PaliGemma backbone (a SigLIP vision encoder
+# The Pi0 family: `def model(size, ...)` is the program its arguments name
+# (`-a size=base`), `pi0(c)` the model of dimensions `c`. A PaliGemma backbone (a SigLIP vision encoder
 # with a linear projector, the part `vision`, feeding a Gemma decoder) and a
 # Gemma flow-matching action expert, layer by layer, attend jointly over one
 # paged KV cache to denoise action chunks. Its weights state no dtype: the
 # deployment's precisions hold them; imported to a target, the backbone's and
 # the expert's projections take it, and the table, the tower and the
-# policy's projections stay at the compute dtype.
+# policy's projections stay at the compute dtype. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by `importers/pi0.star`.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm")
-load("./lib/reads.poem", "flattened")
 
 # PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
 # and segmentation tokens, its ends and image placeholder pinned where
@@ -123,7 +121,7 @@ def joint_layer(c):
         exp_o = linear(q_w, eh),
         exp_mlp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
         exp_mlp = geglu(eh, c.expert_inter),
-        kv = state([tokens, 2, c.kv_heads, hd]),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, y_vlm, y_act, inputs, positions, is_act):
@@ -144,98 +142,6 @@ def joint_layer(c):
         return (y_vlm, y_act)
 
     return module(s, forward)
-
-def pick(m, f):
-    return getattr(m, f) if m != None else None
-
-def read_tower(b, t):
-    """The tower `t` (None where the part is cut), from PaliGemma's
-    `vision_tower.vision_model.` and its projector."""
-    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
-    weight = lambda w, name: read_weight(b, w, name, part = "vision")
-    vp = lambda leaf: "paligemma_with_expert.paligemma.model.vision_tower.vision_model." + leaf
-
-    def ln(m, stem):
-        tensor(pick(m, "w"), stem + ".weight")
-        tensor(pick(m, "bias"), stem + ".bias")
-
-    def biased(m, stem):
-        weight(pick(m, "w"), stem + ".weight")
-        tensor(pick(m, "bias"), stem + ".bias")
-
-    patch = pick(pick(t, "patch_embed"), "w")
-    pkey = vp("embeddings.patch_embedding.weight")
-    read_expr(b, patch, pkey, lambda: flattened(pkey, patch.shape), part = "vision")
-    tensor(pick(pick(t, "patch_embed"), "bias"), vp("embeddings.patch_embedding.bias"))
-    tensor(pick(t, "pos_embed"), vp("embeddings.position_embedding.weight"))
-    ln(pick(t, "post_norm"), vp("post_layernorm"))
-    biased(pick(t, "mm_proj"), "paligemma_with_expert.paligemma.model.multi_modal_projector.linear")
-    for l, blk in enumerate(t.blocks if t != None else []):
-        bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
-        ln(blk.norm1, bn("layer_norm1"))
-        biased(blk.q_proj, bn("self_attn.q_proj"))
-        biased(blk.k_proj, bn("self_attn.k_proj"))
-        biased(blk.v_proj, bn("self_attn.v_proj"))
-        biased(blk.out_proj, bn("self_attn.out_proj"))
-        ln(blk.norm2, bn("layer_norm2"))
-        biased(blk.fc1, bn("mlp.fc1"))
-        biased(blk.fc2, bn("mlp.fc2"))
-
-def read_hf(b, s):
-    """LeRobot's release: `paligemma_with_expert.*` and the policy's
-    projections beside. Its `lm_head` is the table, tied; where the table
-    itself is left out of the safetensors, the head holds it. The expert's
-    `lm_head`, an artifact of Gemma's instantiation, is not read."""
-    def biased(m, stem):
-        read_weight(b, m.w, stem + ".weight")
-        b.read(m.bias, stem + ".bias")
-
-    table = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
-    head = "paligemma_with_expert.paligemma.lm_head.weight"
-    read_expr(b, s.embed, [table, head], lambda: src(table if has(table) else head))
-    biased(s.state_proj, "state_proj")
-    biased(s.action_in_proj, "action_in_proj")
-    biased(s.action_time_mlp_in, "action_time_mlp_in")
-    biased(s.action_time_mlp_out, "action_time_mlp_out")
-    biased(s.action_out_proj, "action_out_proj")
-
-    v_pfx = "paligemma_with_expert.paligemma.model.language_model."
-    e_pfx = "paligemma_with_expert.gemma_expert.model."
-    b.read(s.vlm_norm.w, v_pfx + "norm.weight")
-    b.read(s.exp_norm.w, e_pfx + "norm.weight")
-    for l, layer in enumerate(s.layers):
-        vn = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
-        b.read(layer.vlm_attn_norm.w, vn("input_layernorm.weight"))
-        read_weight(b, layer.vlm_q, vn("self_attn.q_proj.weight"))
-        read_weight(b, layer.vlm_k, vn("self_attn.k_proj.weight"))
-        read_weight(b, layer.vlm_v, vn("self_attn.v_proj.weight"))
-        read_weight(b, layer.vlm_o, vn("self_attn.o_proj.weight"))
-        b.read(layer.vlm_mlp_norm.w, vn("post_attention_layernorm.weight"))
-        read_weight(b, layer.vlm_mlp.gate, vn("mlp.gate_proj.weight"))
-        read_weight(b, layer.vlm_mlp.up, vn("mlp.up_proj.weight"))
-        read_weight(b, layer.vlm_mlp.down, vn("mlp.down_proj.weight"))
-
-        en = lambda leaf: "{}layers.{}.{}".format(e_pfx, l, leaf)
-        b.read(layer.exp_attn_norm.w, en("input_layernorm.weight"))
-        read_weight(b, layer.exp_q, en("self_attn.q_proj.weight"))
-        read_weight(b, layer.exp_k, en("self_attn.k_proj.weight"))
-        read_weight(b, layer.exp_v, en("self_attn.v_proj.weight"))
-        read_weight(b, layer.exp_o, en("self_attn.o_proj.weight"))
-        b.read(layer.exp_mlp_norm.w, en("post_attention_layernorm.weight"))
-        read_weight(b, layer.exp_mlp.gate, en("mlp.gate_proj.weight"))
-        read_weight(b, layer.exp_mlp.up, en("mlp.up_proj.weight"))
-        read_weight(b, layer.exp_mlp.down, en("mlp.down_proj.weight"))
-    read_tower(b, s.tower)
-
-def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("action_in_proj.weight"),
-            extra = read_hf,
-        ),
-    ]
 
 def pi0(c, layers = None):
     """The Pi0 policy of dimensions `c`, `layers` deep (`c.layers` if none),
@@ -298,11 +204,68 @@ def pi0(c, layers = None):
         dense = compute(target)
         return {"table": dense, "tower": dense, "policy": dense}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Pi0 (`lerobot/pi0_base`), its vision tower a part a deployment may serve without.
+    "base": struct(
+        vocab = 257152,
+        hidden = 2048,
+        layers = 18,
+        q_heads = 8,
+        kv_heads = 1,
+        head_dim = 256,
+        inter = 16384,
+        expert_hidden = 1024,
+        expert_inter = 4096,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 50,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 10000.0,
+        eps = 1e-6,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, image_size = 224, norm_eps = 1e-6),
+    ),
+    # Pi0's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
+    "mini": struct(
+        vocab = 16384,
+        hidden = 512,
+        layers = 2,
+        q_heads = 4,
+        kv_heads = 1,
+        head_dim = 128,
+        inter = 1024,
+        expert_hidden = 256,
+        expert_inter = 512,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 16,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 10000.0,
+        eps = 1e-6,
+        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 14, image_size = 112, norm_eps = 1e-6),
+    ),
+}
+
+def model(size = "base", layers = None, kv_dtype = None):
+    """Pi0 of the size `size` names (`SIZES`), `layers` deep where it is
+    given (a miniature reading its checkpoint's first layers), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Pi0 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
+    return pi0(c, layers = layers)

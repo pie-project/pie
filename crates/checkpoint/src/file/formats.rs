@@ -14,10 +14,13 @@ pub fn artifact_formats(src: &ztensor::Source) -> Result<Option<BTreeMap<String,
     use ztensor::format::plane_of::{PlaneOf, Role};
     let mut formats = BTreeMap::new();
     let mut unstated = Vec::new();
-    for name in src.names().filter(|n| !n.starts_with("__meta__/")) {
+    for name in src.names() {
         let tensor = src
             .tensor(name)
             .map_err(|e| format!("read `{name}`: {e}"))?;
+        if ztensor::vocab::profile_in(tensor.attributes()).is_some() {
+            continue;
+        }
         match PlaneOf::of(tensor.attributes()).map_err(|e| format!("`{name}`: {e}"))? {
             None => unstated.push(name.to_string()),
             Some(PlaneOf { role, .. }) if role != Role::Codes => {}
