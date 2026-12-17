@@ -115,16 +115,16 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The deployment a backend's loads of `artifact` read it by: the program
+/// The deployment `backend`'s loads of `artifact` read it by: the program
 /// `spec` names (else the entry the artifact's record says it was imported
-/// for) serving it as stored, spelled `<entry>-<deploy>`, as the compiler's
-/// catalog reads a target.
+/// for) serving it as stored on that backend, spelled `<entry>-<deploy>`,
+/// as the compiler's catalog reads a target.
 ///
 /// # Errors
 ///
 /// An artifact that states no entry where `spec` names none, or one the
 /// entry does not serve.
-pub fn served_as(artifact: &Path, spec: Option<&str>) -> Result<String, String> {
+pub fn served_as(artifact: &Path, spec: Option<&str>, backend: &str) -> Result<String, String> {
     let entry = match spec {
         Some(spec) => spec.to_string(),
         None => checkpoint::file::serve::source_of(artifact)
@@ -144,10 +144,27 @@ pub fn served_as(artifact: &Path, spec: Option<&str>) -> Result<String, String> 
                 )
             })?,
     };
+    let platform = platform_of(backend)?;
     runtime::catalog::clear_program();
-    let served =
-        runtime::catalog::serve_program(&entry, artifact, None, None).map_err(|why| why.0)?;
+    let served = runtime::catalog::serve_program(&entry, artifact, None, Some(platform))
+        .map_err(|why| why.0)?;
     Ok(format!("{}-{}", served.name, served.deploy))
+}
+
+/// The platform `backend` (`cuda`, `metal`, ...) compiles for.
+fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String> {
+    use runtime::engine::load::Platform;
+    [
+        Platform::Cuda,
+        Platform::Metal,
+        Platform::Wgpu,
+        Platform::Vulkan,
+        Platform::Xla,
+        Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|platform| platform.backend() == backend)
+    .ok_or_else(|| format!("no platform is the backend `{backend}`"))
 }
 
 /// Whether `artifact` is laid out for `backend`.
@@ -188,7 +205,10 @@ fn pick_models(
                      `ztensor import <source> --spec <entry> -o <out.zt>`"
                 ));
             }
-            picked.push((candidate.to_path_buf(), served_as(candidate, None)?));
+            picked.push((
+                candidate.to_path_buf(),
+                served_as(candidate, None, backend)?,
+            ));
             continue;
         }
         if candidate.is_dir() {
@@ -232,7 +252,7 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
         {
             return;
         }
-        let Ok(deployment) = served_as(&path, None) else {
+        let Ok(deployment) = served_as(&path, None, backend) else {
             return;
         };
         let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
@@ -982,6 +1002,34 @@ pub fn teacher_forced_logits(
             dump_logits,
         );
         Err("`pie-doctor logits` requires building `pie-doctor` with `--features cuda` or `--features rocm`".into())
+    }
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    /// A canonical artifact, laid out for no backend, is one each backend
+    /// tunes on, each serving it by its own platform.
+    #[test]
+    fn a_canonical_artifact_is_laid_out_for_each_backend() {
+        let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.zt");
+        let records = checkpoint::layout::Records::canonical().with_source("tiny", "digest");
+        checkpoint::file::write::Writer::create_serving(
+            &path,
+            &std::collections::BTreeMap::new(),
+            records,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        for backend in ["cuda", "metal", "vulkan"] {
+            assert!(laid_out_for(&path, backend).unwrap(), "{backend}");
+            assert_eq!(platform_of(backend).unwrap().backend(), backend);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

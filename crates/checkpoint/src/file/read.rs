@@ -205,10 +205,12 @@ fn specialized_zt_files(snapshot_dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-pub fn read_meta(metadata: &Metadata, path: &str) -> Result<Option<Vec<u8>>, Error> {
+/// The bytes of the object a profile names, of `name`; none where the
+/// checkpoint holds no such object.
+pub fn read_object(metadata: &Metadata, name: &str) -> Result<Option<Vec<u8>>, Error> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let Some(object) = metadata.meta_object(path) else {
+    let Some(object) = metadata.profiled_object(name) else {
         return Ok(None);
     };
     let file = metadata

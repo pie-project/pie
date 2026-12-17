@@ -6,9 +6,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContract, TensorType};
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
-use checkpoint::file::meta::CONFIG_OBJECT;
-use checkpoint::file::meta::{SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY, meta_name};
 use checkpoint::file::read::{parse_attributes, parse_metadata};
+use checkpoint::file::serve::{CONFIG_OBJECT, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY};
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
@@ -383,20 +382,20 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     let copy_bytes: u64 = split.copies.iter().map(|copy| copy.raw.span_bytes).sum();
 
-    let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut meta: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
     for (name, canonical) in &tokenizers {
         for (path, bytes) in canonical.objects_under(name) {
-            meta.push((meta_name(&path), bytes));
+            meta.push((path, ztensor::vocab::TOKENIZER, bytes));
         }
     }
-    meta.push((meta_name(CONFIG_OBJECT), config));
+    meta.push((CONFIG_OBJECT.to_string(), ztensor::vocab::CONFIG, config));
     for (folder, bytes) in carry_component_configs(&source)? {
         let object = component_config_object(&folder);
         eprintln!(
             "convert: carrying the {folder} component's config.json ({} bytes) as {object}",
             bytes.len()
         );
-        meta.push((meta_name(&object), bytes));
+        meta.push((object, ztensor::vocab::CONFIG, bytes));
     }
 
     let started = std::time::Instant::now();
@@ -1659,7 +1658,7 @@ fn entry_stem(entry: &str) -> String {
 enum From<'a> {
     Decoded(&'a TensorDecl),
     Copy(&'a Copy<'a>),
-    Meta(&'a [u8]),
+    Profiled(&'static str, &'a [u8]),
 }
 
 struct Group {
@@ -1740,7 +1739,7 @@ fn publish_order(plan: &LoadPlan) -> Vec<&str> {
 fn merge_order<'a>(
     plan: Option<&'a LoadPlan>,
     copies: &'a [Copy<'a>],
-    meta: &'a [(String, Vec<u8>)],
+    meta: &'a [(String, &'static str, Vec<u8>)],
     ranked: Option<&[String]>,
     groups: &[Group],
 ) -> Vec<(&'a str, From<'a>)> {
@@ -1757,8 +1756,8 @@ fn merge_order<'a>(
     for copy in copies {
         entries.push((&copy.decl.name, From::Copy(copy)));
     }
-    for (name, bytes) in meta {
-        entries.push((name.as_str(), From::Meta(bytes)));
+    for (name, profile, bytes) in meta {
+        entries.push((name.as_str(), From::Profiled(profile, bytes)));
     }
     let rank: BTreeMap<&str, usize> = ranked
         .into_iter()
@@ -1893,12 +1892,9 @@ fn merge_entries(
                     finalized: Some(name),
                 });
             }
-            From::Meta(bytes) => {
-                let path = name
-                    .strip_prefix(checkpoint::file::meta::META_PREFIX)
-                    .expect("metadata entries carry the namespace prefix");
+            From::Profiled(profile, bytes) => {
                 writer
-                    .add_meta(path, bytes)
+                    .add_profiled(profile, name, bytes)
                     .map_err(|err| anyhow!("cannot write '{name}': {err}"))?;
                 written_bytes += bytes.len() as u64;
             }
@@ -2602,8 +2598,8 @@ MODEL = model(
             };
             run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
             let written = checkpoint::file::read::parse_metadata(&artifact).expect("artifact");
-            (written.meta_objects())
-                .filter(|object| object.name.contains("/tokenizer/"))
+            (written.profiled())
+                .filter(|object| object.profile.as_deref() == Some(ztensor::vocab::TOKENIZER))
                 .count()
         };
 
@@ -2689,6 +2685,16 @@ MODEL = model(
                 checkpoint::file::serve::layout_of(&artifact).expect("layout"),
                 None,
                 "a canonical artifact is laid out for no backend"
+            );
+            // Its configuration is the object the config profile names.
+            let written = checkpoint::file::read::parse_metadata(&artifact).expect("metadata");
+            let config = written
+                .profiled_object(CONFIG_OBJECT)
+                .expect("a configuration");
+            assert_eq!(config.profile.as_deref(), Some(ztensor::vocab::CONFIG));
+            assert_eq!(
+                checkpoint::file::read::read_object(&written, CONFIG_OBJECT).expect("read"),
+                Some(b"{}".to_vec())
             );
             let source = checkpoint::file::serve::source_of(&artifact)
                 .expect("source")

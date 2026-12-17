@@ -308,12 +308,15 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         manifest_hasher.update(tb.as_bytes());
     }
 
-    // 1. Copy canonical `__meta__/*` sidecar objects first (sorted by name) so
+    // 1. Copy the objects a profile names first (sorted by name) so
     //    the materialized rank `.zt` preserves model config/tokenizer metadata
     //    while keeping all serving tensors in one contiguous run after metadata.
     let mut meta_names: Vec<String> = src
         .names()
-        .filter(|name| crate::file::meta::is_meta(name))
+        .filter(|name| {
+            src.tensor(name)
+                .is_ok_and(|t| ztensor::vocab::profile_in(t.attributes()).is_some())
+        })
         .map(str::to_string)
         .collect();
     meta_names.sort();
@@ -1137,7 +1140,7 @@ mod tests {
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
         provenance.insert(
-            crate::file::meta::SOURCE_KEY.to_string(),
+            crate::file::serve::SOURCE_KEY.to_string(),
             "Qwen/Qwen3-0.6B".to_string(),
         );
 
@@ -1147,10 +1150,9 @@ mod tests {
             &provenance,
             4096,
             &[
-                crate::file::emit::Object::leaf(
-                    &crate::file::meta::meta_name("config.json"),
-                    vec![meta_cfg.len() as u64],
-                    ztensor::Leaf::U8,
+                crate::file::emit::Object::profiled(
+                    ztensor::vocab::CONFIG,
+                    crate::file::serve::CONFIG_OBJECT,
                     meta_cfg,
                 ),
                 crate::file::emit::Object::leaf(
@@ -1202,14 +1204,12 @@ mod tests {
         assert_eq!(source.entry, "qwen3");
         assert_eq!(source.digest, "sha256:abc123");
 
-        // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.
+        // 2. Opens as `Artifact` with block digests, its configuration intact, and zero tiling faults.
         let artifact = crate::file::serve::Artifact::open(&mat.path).expect("Artifact::open");
         assert!(crate::serving::tiling_fault(&artifact.spans(), artifact.alignment()).is_none());
         assert!(artifact.blocks("layers.0.qkv").is_ok());
         assert_eq!(
-            artifact
-                .object(&crate::file::meta::meta_name("config.json"))
-                .unwrap(),
+            artifact.object(crate::file::serve::CONFIG_OBJECT).unwrap(),
             meta_cfg
         );
         assert_eq!(artifact.plane("layers.0.qkv").unwrap(), layer_w.as_slice());

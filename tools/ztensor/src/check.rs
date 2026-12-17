@@ -371,14 +371,19 @@ fn matched(
     let mut convert = None;
     let mut activations = None;
     for deployment in runtime::catalog::catalog().candidates_of(source, platform) {
-        let Ok((name, contract)) = runtime::engine::load::conversion_contract_named(
-            source,
-            metadata,
-            platform,
-            &deployment.name,
-        ) else {
+        // The deployment reads the checkpoint, and lands on it as an
+        // import tiles it.
+        let Ok(contract) = deployment.contract(source, platform) else {
             continue;
         };
+        let target = checkpoint::plan::StorageTarget {
+            tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+            ..checkpoint::plan::StorageTarget::default()
+        };
+        if checkpoint::plan::compile(metadata, &contract, target).is_err() {
+            continue;
+        }
+        let name = deployment.name.clone();
         if platform == runtime::engine::load::Platform::Metal
             && deployment.deploy.weights.iter().any(|w| w.act.is_some())
         {

@@ -25,6 +25,7 @@ fn planes(dir: &std::path::Path, planes: &[(&str, Vec<i64>, Vec<f32>)]) -> Metad
             span_bytes: bytes.len() as u64 - at,
             shape: shape.clone(),
             encoding: Encoding::Raw(DType::F32),
+            profile: None,
         });
     }
     std::fs::create_dir_all(dir).unwrap();

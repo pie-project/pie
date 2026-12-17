@@ -73,7 +73,7 @@ pub struct Overrides {
 /// The config.json an artifact carries, if any.
 fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
     let metadata = parse_metadata(artifact).ok()?;
-    checkpoint::file::read::read_meta(&metadata, checkpoint::file::meta::CONFIG_OBJECT)
+    checkpoint::file::read::read_object(&metadata, checkpoint::file::serve::CONFIG_OBJECT)
         .ok()
         .flatten()
 }
@@ -443,25 +443,6 @@ fn convert_target() -> checkpoint::plan::StorageTarget {
     }
 }
 
-pub fn conversion_contract_named(
-    source: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-    name: &str,
-) -> Result<(String, ModelContract)> {
-    let deployment = deployment(name)?;
-    let contract = deployment
-        .contract(source, platform)
-        .map_err(|why| anyhow!("`{}` does not read this checkpoint: {why}", deployment.name))?;
-    checkpoint::plan::compile(metadata, &contract, convert_target()).map_err(|why| {
-        anyhow!(
-            "`{}` reads this checkpoint but does not land on it: {why}",
-            deployment.name
-        )
-    })?;
-    Ok((deployment.name, contract))
-}
-
 pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     if checkpoint.is_dir() {
         parse_metadata(checkpoint).map_err(|error| anyhow!("reading {checkpoint:?}: {error}"))
@@ -724,57 +705,8 @@ mod tests {
 
     #[test]
     fn load_every_case() {
-        an_unknown_row_name_is_refused_with_the_catalog();
-        a_row_that_does_not_read_the_checkpoint_refuses_by_name();
         the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads();
         the_rows_first_fits_wins_hides_are_reachable_by_name();
-    }
-
-    fn an_unknown_row_name_is_refused_with_the_catalog() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        let why = conversion_contract_named(&source, &metadata, Platform::Cuda, "gemma4-vision")
-            .expect_err("a name no row carries cannot resolve to a row")
-            .to_string();
-        assert!(
-            why.contains("gemma4-vision"),
-            "the refusal names what was asked for: {why}"
-        );
-        let cat = catalog();
-        let ships = cat
-            .deployments()
-            .next()
-            .expect("a catalog of at least one row");
-        assert!(
-            why.contains(ships.name.as_str()),
-            "and lists the rows this build ships: {why}"
-        );
-    }
-
-    fn a_row_that_does_not_read_the_checkpoint_refuses_by_name() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        let cat = catalog();
-        let row = cat.deployments().next().expect("a one-rank row");
-        let why = conversion_contract_named(&source, &metadata, Platform::Cuda, &row.name)
-            .expect_err("no row reads a checkpoint of one stranger")
-            .to_string();
-        assert!(
-            why.contains(row.name.as_str()),
-            "the refusal names the row that was asked for: {why}"
-        );
-        assert!(
-            why.contains("does not read this checkpoint") || why.contains("does not land on it"),
-            "and says which half of the reading failed: {why}"
-        );
     }
 
     fn the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads() {

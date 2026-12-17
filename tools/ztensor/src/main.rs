@@ -13,8 +13,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use checkpoint::executor::Progress;
-use checkpoint::file::meta::{SOURCE_KEY, VERSION_KEY};
-use checkpoint::file::read::{parse_metadata, read_meta};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve::{SOURCE_KEY, VERSION_KEY};
 use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
@@ -351,8 +351,9 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
     let tensors = metadata.weights().count();
     let backend = checkpoint::file::serve::layout_of(&root)?.map(|layout| layout.backend);
     let entry = checkpoint::file::serve::source_of(&root)?.map(|source| source.entry);
-    let written_by = read_meta(&metadata, VERSION_KEY)?.and_then(|b| String::from_utf8(b).ok());
-    let source = read_meta(&metadata, SOURCE_KEY)?.and_then(|b| String::from_utf8(b).ok());
+    let attributes = checkpoint::file::zt::read_attributes(&root)?;
+    let written_by = attributes.get(VERSION_KEY).cloned();
+    let source = attributes.get(SOURCE_KEY).cloned();
     let trace_platform = backend
         .as_deref()
         .and_then(|b| import::parse_platform(b).ok())

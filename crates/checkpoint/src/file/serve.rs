@@ -11,6 +11,19 @@ use crate::term::{blob_planes, plane_of};
 
 pub const READERS: usize = 8;
 
+/// The artifact attribute naming the pie that wrote it.
+pub const VERSION_KEY: &str = "pie_version";
+
+/// The artifact attribute naming the release it was imported from.
+pub const SOURCE_KEY: &str = "pie_source";
+
+/// The artifact attribute naming how that release stored its weights.
+pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
+
+/// The object an artifact carries its release's configuration under
+/// (`ztensor::vocab::CONFIG`).
+pub const CONFIG_OBJECT: &str = "model/config";
+
 pub struct Artifact {
     path: PathBuf,
     layout: Layout,
@@ -186,9 +199,10 @@ impl Artifact {
     pub fn verify(&self, objects: &[&str]) -> Result<(), Error> {
         let mut blobs = Vec::with_capacity(objects.len());
         for object in objects {
-            if !serving::is_serving(object) {
+            let entry = self.manifest().object(object).map_err(Error::from)?;
+            if !serving::is_serving(entry) {
                 return Err(Error::Checkpoint(format!(
-                    "{object:?} is a metadata object, which is not served"
+                    "{object:?} is an object a profile names, which is not served"
                 )));
             }
             blobs.push(self.object_bytes(object)?);

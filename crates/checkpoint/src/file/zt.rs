@@ -226,6 +226,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 tensor.name()
             ))
         })?;
+        let profile = ztensor::vocab::profile_in(tensor.attributes()).map(str::to_string);
         for plane in planes_of(&tensor)? {
             let id = TensorId(u32::try_from(tensors.len()).map_err(|_| {
                 Error::Checkpoint("checkpoint has more tensors than a tensor id holds".into())
@@ -238,6 +239,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 span_bytes: plane.len,
                 shape: plane.shape,
                 encoding: plane.encoding,
+                profile: profile.clone(),
             });
         }
     }

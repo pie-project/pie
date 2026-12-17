@@ -60,6 +60,19 @@ impl<'a> Object<'a> {
             planes: vec![Payload::Whole(bytes)],
         }
     }
+
+    /// The object `name` of `bytes`, which `profile` names
+    /// (`ztensor::vocab::TOKENIZER`, `CONFIG`): no tensor of the model's.
+    #[must_use]
+    pub fn profiled(profile: &str, name: &'a str, bytes: &'a [u8]) -> Object<'a> {
+        Object {
+            attributes: Some(Value::Map(vec![(
+                Value::Text(ztensor::vocab::PROFILE.to_string()),
+                Value::Text(profile.to_string()),
+            )])),
+            ..Object::leaf(name, vec![bytes.len() as u64], ztensor::Leaf::U8, bytes)
+        }
+    }
 }
 
 pub fn write(
@@ -108,8 +121,9 @@ fn emit(
         .create(target)
         .map_err(Error::from)?;
 
-    let metadata = objects.iter().filter(|it| !serving::is_serving(it.name));
-    let served = objects.iter().filter(|it| serving::is_serving(it.name));
+    let profiled = |it: &&Object<'_>| ztensor::vocab::profile_in(it.attributes.as_ref()).is_some();
+    let metadata = objects.iter().filter(profiled);
+    let served = objects.iter().filter(|it| !profiled(it));
     for object in metadata.chain(served) {
         if let Err(why) = add(&mut writer, object, &mut fill) {
             writer.abandon();

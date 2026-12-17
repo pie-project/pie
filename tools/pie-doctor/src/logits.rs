@@ -62,7 +62,8 @@ fn resolve_artifact_and_deployment(model: &Path, spec: &str) -> Result<(PathBuf,
             path.display()
         ),
     };
-    let deployment = tune::served_as(&artifact, Some(spec)).map_err(|why| anyhow!("{why}"))?;
+    let deployment =
+        tune::served_as(&artifact, Some(spec), "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 

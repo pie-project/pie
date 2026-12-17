@@ -3,11 +3,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use runtime::model::ModelMetadata;
 
-use checkpoint::file::read::{parse_metadata, read_meta};
+use checkpoint::file::read::{parse_metadata, read_object};
 
-use checkpoint::file::meta::META_PREFIX;
-
-pub use checkpoint::file::meta::CONFIG_OBJECT;
+pub use checkpoint::file::serve::CONFIG_OBJECT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Model {
@@ -32,7 +30,7 @@ impl Model {
         let checkpoint =
             parse_metadata(path).map_err(|err| anyhow!("cannot read {}: {err}", path.display()))?;
 
-        let config = read_meta(&checkpoint, CONFIG_OBJECT)?.ok_or_else(|| {
+        let config = read_object(&checkpoint, CONFIG_OBJECT)?.ok_or_else(|| {
             anyhow!(
                 "artifact {} carries no {}; it was written when an artifact \
                      carried a resolved `pie.model/1` document instead of the \
@@ -45,15 +43,17 @@ impl Model {
         // Each tokenizer it carries whole, by the name its objects go under.
         let descriptor = tokenizer::canonical::under("", tokenizer::canonical::DESCRIPTOR);
         let mut tokenizer = Vec::new();
-        for object in checkpoint.meta_objects() {
-            let path = object.name.trim_start_matches(META_PREFIX);
-            let Some(prefix) = path.strip_suffix(descriptor.as_str()) else {
+        for object in checkpoint.profiled() {
+            if object.profile.as_deref() != Some(ztensor::vocab::TOKENIZER) {
+                continue;
+            }
+            let Some(prefix) = object.name.strip_suffix(descriptor.as_str()) else {
                 continue;
             };
             let mut read = Vec::new();
             for name in tokenizer::canonical::OBJECTS {
                 let name = tokenizer::canonical::under(prefix, name);
-                let Some(bytes) = read_meta(&checkpoint, &name)? else {
+                let Some(bytes) = read_object(&checkpoint, &name)? else {
                     read.clear();
                     break;
                 };
@@ -64,7 +64,7 @@ impl Model {
             }
             for name in tokenizer::canonical::OPTIONAL_OBJECTS {
                 let name = tokenizer::canonical::under(prefix, name);
-                if let Some(bytes) = read_meta(&checkpoint, &name)? {
+                if let Some(bytes) = read_object(&checkpoint, &name)? {
                     read.push((name, bytes));
                 }
             }
@@ -643,15 +643,21 @@ mod tests {
             .to_canonical()
             .unwrap();
         let mut writer = Writer::create(&path, &Default::default()).unwrap();
-        writer.add_meta(CONFIG_OBJECT, config).unwrap();
+        writer
+            .add_profiled(ztensor::vocab::CONFIG, CONFIG_OBJECT, config)
+            .unwrap();
         for (name, bytes) in canonical.objects() {
             if !whole_tokenizer && name == tokenizer::canonical::MERGE_TABLE {
                 continue;
             }
-            writer.add_meta(name, bytes).unwrap();
+            writer
+                .add_profiled(ztensor::vocab::TOKENIZER, name, bytes)
+                .unwrap();
         }
         for (name, bytes) in canonical.objects_under("tokenizer_2") {
-            writer.add_meta(&name, &bytes).unwrap();
+            writer
+                .add_profiled(ztensor::vocab::TOKENIZER, &name, &bytes)
+                .unwrap();
         }
         writer
             .add_tensor(
