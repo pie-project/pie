@@ -616,12 +616,19 @@ impl Weights {
         let mut store = Buffer::zeroed(usize::try_from(total).unwrap_or(usize::MAX))?;
         let serving = crate::checkpoint_serving::Serving::open(path, trace, contract);
         // A serving artifact lays out every expert: a rank holding some
-        // of a bank's slots reads its own from the checkpoint.
+        // of a bank's slots reads its own from the checkpoint. Restored, a
+        // load holds every plane it places as served; one the contract
+        // derives or re-encodes lands through the contract, and so does
+        // the whole load.
         let restorable = target.tp_size == 1
             && trace.params.iter().all(|param| param.experts.is_none())
-            && serving
-                .as_ref()
-                .is_some_and(|serving| serving.covers(&plan.host_layout()).is_ok());
+            && serving.as_ref().is_some_and(|serving| {
+                serving.covers(&plan.host_layout()).is_ok()
+                    && places.iter().enumerate().all(|(param, place)| {
+                        place.reserved == 0
+                            || u32::try_from(param).is_ok_and(|id| serving.name(id).is_some())
+                    })
+            });
         let source = match plan.spill_demand() > 0 {
             true => serving.clone().map(crate::experts::Spill),
             false => None,
