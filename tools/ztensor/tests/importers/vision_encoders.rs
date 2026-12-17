@@ -102,3 +102,37 @@ fn dino3() {
     t.norm("norm", h);
     reads_whole("dino3.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn convnext() {
+    // `convnext(size=mini)` as Transformers' `ConvNextForImageClassification`.
+    let (depths, d, classes) = ([1, 1, 2, 1], [64, 128, 128, 256], 1000);
+    let mut t = tensors();
+    let p = "convnext.";
+    conv(
+        &mut t,
+        &format!("{p}embeddings.patch_embeddings"),
+        &[d[0], 3, 4, 4],
+        true,
+    );
+    t.norm(format!("{p}embeddings.layernorm"), d[0]);
+    for s in 0..4 {
+        let dim = d[s];
+        if s > 0 {
+            let down = |i: usize| format!("{p}encoder.stages.{s}.downsampling_layer.{i}");
+            t.norm(down(0), d[s - 1]);
+            conv(&mut t, &down(1), &[dim, d[s - 1], 2, 2], true);
+        }
+        for b in 0..depths[s] {
+            let n = |leaf: &str| format!("{p}encoder.stages.{s}.layers.{b}.{leaf}");
+            conv(&mut t, &n("dwconv"), &[dim, 1, 7, 7], true);
+            t.norm(n("layernorm"), dim);
+            t.biased(n("pwconv1"), 4 * dim, dim);
+            t.biased(n("pwconv2"), dim, 4 * dim);
+            t.put(n("layer_scale_parameter"), &[dim]);
+        }
+    }
+    t.norm(format!("{p}layernorm"), d[3]);
+    t.biased("classifier", classes, d[3]);
+    reads_whole("convnext.poem", &["size=mini"], &t.release());
+}

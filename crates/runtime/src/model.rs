@@ -659,7 +659,7 @@ mod absent_tokenizer_tests {
         let nowhere = Path::new("/nonexistent/weights");
         for entry in [
             "vit(size=mini)",
-            "convnext_mini",
+            "convnext(size=mini)",
             "dino2(size=mini)",
             "sam2_mini",
             "chronos_mini",
