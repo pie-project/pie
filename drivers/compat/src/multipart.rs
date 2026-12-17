@@ -4,6 +4,8 @@
 //!
 //! [`parse`] takes the request's `Content-Type` (for its `boundary`) and its
 //! body, and answers the parts in order; [`Form`] looks them up by name.
+//! [`Part::blob`] hands a part on as a slice of the request's body blob,
+//! the host's bytes, so a file a host decodes never crosses into the guest.
 //! A part's headers are read for `Content-Disposition` (`name`, `filename`,
 //! `filename*`) and `Content-Type`; any other is skipped. Lines end in CRLF,
 //! as the RFC says and every client sends; a bare LF is taken too.
@@ -21,6 +23,8 @@ pub struct Part<'a> {
     pub content_type: Option<String>,
     /// The part's bytes, a slice of the body.
     pub data: &'a [u8],
+    /// Where `data` starts in the body.
+    pub offset: usize,
 }
 
 impl Part<'_> {
@@ -28,6 +32,21 @@ impl Part<'_> {
     pub fn text(&self) -> Result<&str, MultipartError> {
         std::str::from_utf8(self.data)
             .map_err(|_| MultipartError(format!("the field `{}` is not UTF-8 text", self.name)))
+    }
+
+    /// The part as a slice of `body`, the blob of the body it was read from:
+    /// the same host bytes, not a copy. Its content type is the part's own,
+    /// `application/octet-stream` where it sent none.
+    pub fn blob(
+        &self,
+        body: &inferlet::serve::Blob,
+    ) -> Result<inferlet::serve::Blob, MultipartError> {
+        let content_type = self
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        body.slice(self.offset as u64, self.data.len() as u64, content_type)
+            .map_err(|e| MultipartError(format!("the part `{}`: {e:?}", self.name)))
     }
 }
 
@@ -215,6 +234,7 @@ pub fn parse<'a>(content_type: &str, body: &'a [u8]) -> Result<Vec<Part<'a>>, Mu
             filename: filename_star.or(filename),
             content_type: part_type,
             data: &body[at..data_end],
+            offset: at,
         });
         at = delim_at;
     }
@@ -328,6 +348,24 @@ mod tests {
         assert_eq!(file.content_type.as_deref(), Some("audio/wav"));
         assert_eq!(file.data, b"RIFF\r\n\0\x7f");
         assert_eq!(form.text("language").unwrap(), None);
+    }
+
+    /// A part's offset is where its bytes sit in the body: the slice a
+    /// [`Part::blob`] cuts from the body's blob.
+    #[test]
+    fn each_part_s_offset_finds_its_bytes_in_the_body() {
+        let body = body(&[
+            "Content-Disposition: form-data; name=\"model\"\r\n\r\nm",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"a\"\r\n\r\nRIFF\r\n\0",
+        ]);
+        let form = Form::parse(TYPE, &body).unwrap();
+        for part in &form.parts {
+            assert_eq!(&body[part.offset..part.offset + part.data.len()], part.data);
+        }
+        assert_eq!(
+            form.part("file").unwrap().offset,
+            body.len() - b"RIFF\r\n\0\r\n--XyZ--\r\n".len()
+        );
     }
 
     #[test]
