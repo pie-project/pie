@@ -1,16 +1,13 @@
-# TRANSITION ONLY: the ZONOS3 family sits under `lib/` (the shared helpers' place) while `../zonos3.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/zonos3.poem`.
-#
-# ZONOS3 as a program: `zonos3(c)` is the model a size's entry binds
-# (`MODEL = zonos3(SIZE)`), `c` its dimensions. A hybrid GDN / gated GQA
-# trunk with full attention residuals (AttnRes) and latent MoE layers, and
-# its audio front end (codebook, speaker and conditioning embeddings), the
-# part `audio`, which a deployment may serve without. The mixers'
-# projections are the group `proj`, the routed banks `experts`, the rest
-# `dense`: under 4-bit targets the dense group stays at the compute dtype.
+# ZONOS3 as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A hybrid GDN / gated GQA trunk with full attention residuals
+# (AttnRes) and latent MoE layers, and its audio front end (codebook, speaker
+# and conditioning embeddings), the part `audio`, which a deployment may serve
+# without. The mixers' projections are the group `proj`, the routed banks
+# `experts`, the rest `dense`: under 4-bit targets the dense group stays at
+# the compute dtype.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
-load("./lib/checkpoints.poem", "read_expr", "read_tensor")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
@@ -119,7 +116,7 @@ def gated_gqa(c):
         temp = weight([c.q_heads], dtype.f32),
         gate = linear(c.hidden, c.q_heads, group = "dense"),
         o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
-        kv = state([tokens, 2, c.kv_heads, phd]),
+        kv = state([tokens, 2, c.kv_heads, phd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -196,73 +193,6 @@ def decoder_layer(l, c, n_experts, top_k):
 
     return module(s, forward)
 
-# How a ZONOS3 checkpoint is laid out: a GGUF (`general.architecture=zonos3`),
-# its attention-residual queries one tensor of rows.
-
-def read_q(b, w, row):
-    read_expr(b, w, "attnres_q.weight", lambda: src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
-
-def read_gguf(b, s):
-    t = lambda w, name: read_tensor(b, w, name)
-    t(s.embed, "text_embd.weight")
-    t(s.final_norm.w, "output_norm.weight")
-    t(s.head, "output.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "blk.{}.{}".format(l, leaf)
-        read_q(b, w.attn_q, 2 * l)
-        read_q(b, w.mlp_q, 2 * l + 1)
-        t(w.attn_norm.w, n("attn_norm.weight"))
-        t(w.mlp_norm.w, n("ffn_norm.weight"))
-        mx = w.mixer
-        if hasattr(mx, "q_proj"):
-            t(mx.q_proj, n("attn_q.weight"))
-            t(mx.k_proj, n("attn_k.weight"))
-            t(mx.v_proj, n("attn_v.weight"))
-            t(mx.temp, n("attn_temp"))
-            t(mx.gate, n("attn_gate.weight"))
-            t(mx.o_proj, n("attn_output.weight"))
-        else:
-            t(mx.gdn_in, n("gdn_in.weight"))
-            t(mx.conv.w, n("gdn_conv.weight"))
-            t(mx.dt_bias, n("gdn_dt_bias"))
-            t(mx.a_log, n("gdn_A_log"))
-            t(mx.norm, n("gdn_norm.weight"))
-            t(mx.out_proj, n("attn_output.weight"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            t(f.gate, n("ffn_gate.weight"))
-            t(f.up, n("ffn_up.weight"))
-            t(f.down, n("ffn_down.weight"))
-        else:
-            t(f.router_norm.w, n("router_norm.weight"))
-            t(f.router, n("router.weight"))
-            t(f.bias, n("router_bias"))
-            t(f.latent_down, n("ffn_latent_down.weight"))
-            t(f.latent_up, n("ffn_latent_up.weight"))
-            t(f.gate, n("ffn_gate_exps.weight"))
-            t(f.up, n("ffn_up_exps.weight"))
-            t(f.down, n("ffn_down_exps.weight"))
-    read_q(b, s.final_q, 2 * len(s.layers))
-    ai = s.audio_in
-    if ai != None:
-        a = lambda w, name: read_tensor(b, w, name, part = "audio")
-        for i, ae in enumerate(ai.audio_embd):
-            a(ae, "audio_embd.{}.weight".format(i))
-        a(ai.speaker_proj.w, "speaker_proj.weight")
-        a(ai.speaker_proj.bias, "speaker_proj.bias")
-        for i, ce in enumerate(ai.cond_embd):
-            a(ce, "cond_embd.{}.weight".format(i))
-
-def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json"])
-    return [
-        checkpoint(
-            "gguf",
-            recognizes = lambda ckpt: has("text_embd.weight") and has("attnres_q.weight"),
-            extra = read_gguf,
-        ),
-    ]
-
 def zonos3(c):
     """The ZONOS3 model of dimensions `c`."""
     n_experts = c.experts
@@ -298,10 +228,92 @@ def zonos3(c):
     def precisions(target):
         return {"dense": compute(target) if target == dtype.u4g64 else target}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         parts = {"audio": "audio_in"},
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): a hybrid GDN / gated GQA trunk with
+    # attention residuals and latent MoE, and its audio front end, the part
+    # `audio`.
+    "mini": struct(
+        layers = 11,
+        vocab = 8197,
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 64,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 1536,
+        out_vocab = 40980,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
+    ),
+    # A miniature: few layers and experts at narrow widths, for tests.
+    "sim": struct(
+        layers = 4,
+        vocab = 8197,
+        hidden = 1024,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 32,
+        pad_head_dim = 64,
+        gdn_heads = 4,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 2048,
+        experts = 16,
+        top_k = 2,
+        moe_latent = 256,
+        moe_inter = 512,
+        out_vocab = 8197,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        audio = struct(
+            n_codebooks = 10,
+            audio_vocab = 4098,
+            speaker_dim = 192,
+            cond_buckets = [11, 11, 31],
+        ),
+    ),
+}
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+def model(size = "mini", kv_dtype = None):
+    """ZONOS3 of the size `size` names (`SIZES`), its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("ZONOS3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return zonos3(c)
