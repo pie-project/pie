@@ -203,7 +203,11 @@ impl Encode for Sink<'_> {
                 self.dispatch(&encoder, &pipeline, fire)?;
             }
             let left = self.flush_in.get();
-            if left > 0 {
+            // The head waits on for the memory mapped for the fire, its
+            // backing landing behind the encode: committed now it would
+            // hold the encode until it lands, which the launches encoded
+            // meanwhile hide (the GPU could not start before it either).
+            if left > 1 || (left == 1 && self.frame.settled()) {
                 self.flush_in.set(left - 1);
                 if left == 1 {
                     self.frame

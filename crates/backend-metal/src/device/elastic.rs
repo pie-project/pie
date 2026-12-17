@@ -69,7 +69,7 @@ use objc2::runtime::ProtocolObject;
 #[cfg(target_vendor = "apple")]
 use objc2_metal::{
     MTLBuffer, MTLDevice, MTLHazardTrackingMode, MTLHeap, MTLHeapDescriptor, MTLHeapType,
-    MTLPurgeableState, MTLResidencySet, MTLResourceOptions, MTLSharedEvent, MTLSparsePageSize,
+    MTLResidencySet, MTLResourceOptions, MTLSharedEvent, MTLSparsePageSize,
     MTLSparseTextureMappingMode, MTLStorageMode,
 };
 
@@ -272,34 +272,19 @@ struct Chunk {
     /// In the mapping side's residency set. A heap kept spare is not: every
     /// heap in the set is backed whole by the first frame committed.
     resident: bool,
+    /// The mapping side's heap set it is named in ([`Sparse::heap_set`]).
+    set: usize,
 }
 
 #[cfg(target_vendor = "apple")]
 impl Chunk {
-    /// Keeps what the heap holds, or lets the system drop it. A heap kept
-    /// again may have lost it (the system then says empty): its reader
-    /// zeroes it first, as it does one whose contents stood.
-    fn hold(&self, kept: bool) {
-        let state = if kept {
-            MTLPurgeableState::NonVolatile
-        } else {
-            MTLPurgeableState::Volatile
-        };
-        self.heap.setPurgeableState(state);
-    }
-
     /// Names the heap in the residency set (`resident`) or takes it out; the
     /// caller commits the set. Answers whether it changed.
     fn reside(&mut self, sparse: &Sparse, resident: bool) -> bool {
         if self.resident == resident {
             return false;
         }
-        let heap = ProtocolObject::from_ref(&*self.heap);
-        if resident {
-            sparse.residency().addAllocation(heap);
-        } else {
-            sparse.residency().removeAllocation(heap);
-        }
+        sparse.reside_heap(self.set, &self.heap, resident);
         self.resident = resident;
         true
     }
@@ -373,18 +358,18 @@ impl State {
     /// below it are dropped; the rest stay, because a heap freed while a
     /// kernel still holds the mapping is a fault rather than a leak, and a
     /// leak is the safe half of a bad situation.
-    fn collect(&mut self, signalled: u64, residency: &ProtocolObject<dyn MTLResidencySet>) {
+    fn collect(&mut self, signalled: u64, sparse: &Sparse) {
         let mut freed = false;
         self.pending.retain(|entry| {
             if entry.through > signalled {
                 return true;
             }
-            residency.removeAllocation(ProtocolObject::from_ref(&*entry.chunk.heap));
+            sparse.reside_heap(entry.chunk.set, &entry.chunk.heap, false);
             freed = true;
             false
         });
         if freed {
-            residency.commit();
+            sparse.commit_heaps();
         }
     }
 }
@@ -451,8 +436,8 @@ impl Arena {
 
     /// Release every heap the GPU has been observed past.
     #[cfg(target_vendor = "apple")]
-    pub(crate) fn collect(&self, signalled: u64, residency: &ProtocolObject<dyn MTLResidencySet>) {
-        self.lock().collect(signalled, residency);
+    pub(crate) fn collect(&self, signalled: u64, sparse: &Sparse) {
+        self.lock().collect(signalled, sparse);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -496,11 +481,10 @@ pub struct Elastic {
     /// committed bottom chunks past `top_from` lie in them, so no unmap of
     /// the top gives them back.
     held_low: usize,
-    /// The top's heaps no slot maps: made at load ([`Elastic::back_whole_top`])
-    /// or given back by an unmap, each with the timeline value its unmap
-    /// lands at. A map takes one before it makes a heap, so the top, backed
-    /// whole at load, makes none after: a raise, a lower, a lend and a span
-    /// commit within it move the same heaps.
+    /// The top's heaps an unmap gave back, each with the timeline value
+    /// the unmap lands at: freed once it has ([`Elastic::rest_spare`]), as a
+    /// heap counts in the footprint while it exists. A map takes one whose
+    /// unmap landed before it makes a heap.
     spare: Vec<Pending>,
     owner: Weak<Mutex<State>>,
     /// The mapping side this buffer was created on: the device that makes
@@ -563,9 +547,8 @@ impl Elastic {
         self.top.iter().flatten().map(|chunk| chunk.bytes).sum()
     }
 
-    /// The bytes of the heaps kept spare for the top (`back_whole_top`, and
-    /// those a narrowing emptied): made, so the device holds them, but
-    /// mapped under no tile until the top's next map takes them back.
+    /// The bytes of the heaps an unmap of the top gave back whose unmap has
+    /// yet to land: made, so the device holds them, until they are freed.
     #[must_use]
     pub fn spare_held(&self) -> u64 {
         self.spare.iter().map(|spare| spare.chunk.bytes).sum()
@@ -681,50 +664,96 @@ impl Elastic {
         self.map_slots(first, self.top.len())
     }
 
-    /// Makes a heap for every slot of the top, kept spare: the load backs
-    /// the whole top (the ledger's fire class reserved its bytes), so no
-    /// map of it after makes one. A heap the system refuses is
-    /// [`Fault::Refused`], like any growth.
-    ///
-    /// # Errors
-    ///
-    /// As [`place_chunk`].
-    pub fn back_whole_top(&mut self) -> Result<()> {
-        let (from, end) = (self.top_from, self.virtual_bytes);
-        for slot in 0..self.top.len() {
-            if self.top[slot].is_some() {
-                continue;
-            }
-            let bytes = CHUNK.min(end - (from + slot as u64 * CHUNK));
-            let chunk = place_chunk(&self.sparse, bytes)?;
-            self.spare.push(Pending { through: 0, chunk });
+    /// Frees the spare heaps whose unmap has landed, out of the residency
+    /// set first: a heap counts in the process's footprint for as long as
+    /// it exists, mapped or not, volatile or not, so one no slot maps is not
+    /// kept. A map makes one afresh, zeroed.
+    fn rest_spare(&mut self) {
+        if self.unreside_spare() {
+            self.sparse.commit_heaps();
         }
-        Ok(())
+        // A spare stays in its set until its unmap has landed.
+        self.spare.retain(|spare| spare.chunk.resident);
     }
 
-    /// Takes the spare heaps whose unmap has landed out of the residency
-    /// set and lets the system drop what they hold (volatile): no fire reads
-    /// it. They stay allocated, so a map of the top makes none.
-    fn rest_spare(&mut self) {
+    /// Takes the spare heaps whose unmap has landed out of their residency
+    /// sets, uncommitted; answers whether any was.
+    fn unreside_spare(&mut self) -> bool {
         let signalled = self.sparse.signalled();
         let mut changed = false;
         for spare in &mut self.spare {
             if spare.through <= signalled && spare.chunk.reside(&self.sparse, false) {
                 changed = true;
-                spare.chunk.hold(false);
             }
         }
-        if changed {
-            self.sparse.residency().commit();
+        changed
+    }
+
+    /// Maps the top's slots under `[offset, offset + len)` (bytes from the
+    /// buffer's start) that are not mapped, one mapping batch for all of
+    /// them: what a fire touches of the top, backed as it first touches it.
+    /// Answers whether any slot was mapped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Elastic::map_top`].
+    pub fn map_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
+        if self.top.is_empty() {
+            return Ok(false);
         }
+        let mut slots: Vec<usize> = Vec::new();
+        for &(offset, len) in ranges {
+            let end = offset.saturating_add(len).min(self.virtual_bytes);
+            let from = offset.max(self.top_from);
+            if len == 0 || end <= from {
+                continue;
+            }
+            let first = usize_of((from - self.top_from) / CHUNK);
+            let last = (usize_of((end - 1 - self.top_from) / CHUNK) + 1).min(self.top.len());
+            slots.extend((first..last).filter(|&slot| self.top[slot].is_none()));
+        }
+        slots.sort_unstable();
+        slots.dedup();
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        self.map_these(&slots)?;
+        Ok(true)
+    }
+
+    /// Gives back every mapped slot of the top wholly at or past `at`
+    /// (bytes from the buffer's start), held until the unmap has landed,
+    /// and the accounting; the heaps the bottom holds stay.
+    ///
+    /// # Safety
+    ///
+    /// As [`Elastic::unmap_top`].
+    pub unsafe fn unmap_above(&mut self, at: u64) -> Result<()> {
+        if self.top.is_empty() {
+            return Ok(());
+        }
+        let first = usize_of(at.saturating_sub(self.top_from).div_ceil(CHUNK))
+            .max(self.held_low)
+            .min(self.top.len());
+        // SAFETY: the caller's contract above.
+        unsafe { self.unmap_slots(first, self.top.len()) }
     }
 
     /// Maps the top's slots `first..last` that are not mapped, charged to
     /// the arena like any growth; what is mapped already stands.
     fn map_slots(&mut self, first: usize, last: usize) -> Result<()> {
+        let slots: Vec<usize> = (first..last).collect();
+        self.map_these(&slots)
+    }
+
+    /// Maps the top's `slots` (ascending) that are not mapped, as
+    /// [`Elastic::map_slots`].
+    fn map_these(&mut self, slots: &[usize]) -> Result<()> {
         let size = |slot: usize, from: u64, end: u64| CHUNK.min(end - (from + slot as u64 * CHUNK));
         let (from, end) = (self.top_from, self.virtual_bytes);
-        let bytes: u64 = (first..last)
+        let bytes: u64 = slots
+            .iter()
+            .copied()
             .filter(|&slot| self.top[slot].is_none())
             .map(|slot| size(slot, from, end))
             .sum();
@@ -751,8 +780,7 @@ impl Elastic {
         let target_buffer = self.buffer.clone();
         let mut mapped = 0;
         let mut fault = None;
-        let mut named = false;
-        for slot in (first..last).rev() {
+        for &slot in slots.iter().rev() {
             if self.top[slot].is_some() {
                 continue;
             }
@@ -765,14 +793,9 @@ impl Elastic {
                 .map(|at| self.spare.swap_remove(at).chunk);
             let made = match reused {
                 Some(chunk) => {
-                    // Kept again before it is zeroed: the system may have
-                    // dropped what it held, or drops it now.
-                    chunk.hold(true);
                     // A heap given back holds what its last owner wrote; a
                     // made one comes zeroed, and so does this. Its unmap has
-                    // landed, so no GPU work touches it. One never mapped is
-                    // as it was made, and takes no memory until written: the
-                    // zeroing would be what backs it.
+                    // landed, so no GPU work touches it.
                     if chunk.mapped > 0 {
                         // SAFETY: the alias spans the heap's `bytes`,
                         // host-visible.
@@ -790,7 +813,8 @@ impl Elastic {
             };
             match made {
                 Ok(mut chunk) => {
-                    named |= chunk.reside(&self.sparse, true);
+                    // Named in its set now, backed when the landing commits it.
+                    chunk.reside(&self.sparse, true);
                     self.sparse.issue(
                         &target_buffer,
                         Some(&chunk.heap),
@@ -809,18 +833,20 @@ impl Elastic {
                 }
             }
         }
-        if named {
-            self.sparse.residency().commit();
-        }
         {
             let mut state = arena.lock();
             state.budget.reserved = state.budget.reserved.saturating_sub(bytes - mapped);
             state.budget.committed += mapped;
             state.budget.high_water = state.budget.high_water.max(state.budget.committed);
         }
-        let through = self.sparse.flush()?;
+        // The heaps' backing (their sets' commits) and the remaps happen
+        // behind the fire's encoding ([`Sparse::land_behind`]); the frame
+        // settles them before it reaches the GPU. Spares whose unmap landed
+        // leave their sets in the same commits.
+        self.unreside_spare();
+        self.spare.retain(|spare| spare.chunk.resident);
+        let through = self.sparse.land_behind();
         self.fence_at(through);
-        self.rest_spare();
         fault.map_or(Ok(()), Err)
     }
 
@@ -1274,9 +1300,10 @@ impl Drop for Elastic {
                 .chain(self.spare.iter().map(|spare| &spare.chunk))
                 .filter(|chunk| chunk.resident)
             {
-                residency.removeAllocation(ProtocolObject::from_ref(&*chunk.heap));
+                self.sparse.reside_heap(chunk.set, &chunk.heap, false);
             }
             residency.commit();
+            self.sparse.commit_heaps();
         } else {
             // The timeline stopped moving, so nothing will ever prove the
             // mapping landed. Leak the buffer and every heap rather than
@@ -1422,6 +1449,7 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
         bytes,
         mapped: 0,
         resident: false,
+        set: sparse.heap_set(),
     })
 }
 
@@ -1535,7 +1563,7 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
                 }
                 Err(error) => {
                     if resided {
-                        sparse.residency().commit();
+                        sparse.commit_heaps();
                     }
                     // Un-charge only what has not been mapped. The tiles that
                     // did land are real and still owed for.
@@ -1567,7 +1595,7 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
         state.budget.high_water = state.budget.high_water.max(state.budget.committed);
     }
     if resided {
-        sparse.residency().commit();
+        sparse.commit_heaps();
     }
     Ok(Some((from, buffer.committed)))
 }
@@ -1781,7 +1809,7 @@ pub unsafe fn shrink_all(targets: &mut [Target<'_>]) -> Result<()> {
             .lock()
             .pending
             .extend(chunks.into_iter().map(|chunk| Pending { through, chunk }));
-        arena.collect(sparse.signalled(), sparse.residency());
+        arena.collect(sparse.signalled(), &sparse);
     }
     Ok(())
 }

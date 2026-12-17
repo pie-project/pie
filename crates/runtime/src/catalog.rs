@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 
 use poem::star::Package;
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
@@ -21,10 +21,13 @@ struct ActiveOverlay {
 
 static OVERLAID: RwLock<Option<ActiveOverlay>> = RwLock::new(None);
 
-/// Every embedded package, loaded once the first time something asks for the
-/// whole un-overlaid catalog: a boot asks only for the package it serves
-/// ([`package`]).
-static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
+/// Every embedded package, loaded when something asks for the whole
+/// un-overlaid catalog and held only while one of its handles lives: a boot
+/// that identifies a raw checkpoint tries every deployment, then keeps the
+/// package it serves alone (a [`Deployment`] holds its package), so the
+/// rest is given back rather than held for the process's life. Asked for
+/// again, it loads again.
+static CATALOG: Mutex<Weak<Catalog>> = Mutex::new(Weak::new());
 
 /// The packages [`package`] loaded on their own from [`embedded_tree`], before
 /// the whole catalog was: each by name, `None` for one that does not load.
@@ -179,7 +182,8 @@ fn on_disk(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
 /// with the `//lib/` files it loads, so a boot does not load every package to
 /// serve one.
 pub fn package(name: &str) -> Option<Arc<Package>> {
-    if let Some(catalog) = active_overlay().or_else(|| CATALOG.get().cloned()) {
+    let loaded = || CATALOG.lock().expect("the catalog lock poisoned").upgrade();
+    if let Some(catalog) = active_overlay().or_else(loaded) {
         return catalog.package(name).cloned();
     }
     let mut served = SERVED.lock().expect("the served catalog lock poisoned");
@@ -217,7 +221,14 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
 }
 
 pub fn catalog() -> Arc<Catalog> {
-    active_overlay().unwrap_or_else(|| Arc::clone(CATALOG.get_or_init(|| Arc::new(embedded()))))
+    active_overlay().unwrap_or_else(|| {
+        let mut held = CATALOG.lock().expect("the catalog lock poisoned");
+        held.upgrade().unwrap_or_else(|| {
+            let catalog = Arc::new(embedded());
+            *held = Arc::downgrade(&catalog);
+            catalog
+        })
+    })
 }
 
 #[must_use]

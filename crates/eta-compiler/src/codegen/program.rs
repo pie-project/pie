@@ -177,6 +177,37 @@ fn push_metal(
     ));
 }
 
+/// Each fused region's streamed kernel and its step table, `rows` read
+/// where they lie.
+fn emit_metal_streamed(
+    stage: &CompiledStage,
+    entry: &str,
+    rows: &crate::codegen::metal::Rows,
+) -> Vec<(Result<String, EmitError>, Vec<u32>)> {
+    stage
+        .fused
+        .regions
+        .iter()
+        .map(|region| {
+            let answer = match grouped_library(stage, region) {
+                Some(LibraryOp::TopK) => {
+                    crate::codegen::metal::emit_streamed_topk(entry, stage, region, rows)
+                }
+                Some(LibraryOp::NucleusSample) | None => {
+                    crate::codegen::metal::emit_streamed_region(entry, stage, region, rows)
+                }
+                Some(_) => Err(crate::codegen::error::EmitError::LibraryRegionAbiInvalid(
+                    crate::codegen::error::RegionForm::GroupedFused,
+                )),
+            };
+            match answer {
+                Ok((source, steps)) => (Ok(source), steps),
+                Err(error) => (Err(error), Vec::new()),
+            }
+        })
+        .collect()
+}
+
 fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<EmittedKernel>) {
     let entry = METAL_UNNAMED;
 
@@ -221,22 +252,23 @@ fn emit_metal_stage(stage: &CompiledStage, stage_index: usize, out: &mut Vec<Emi
         );
     }
 
-    for (region_index, region) in stage.fused.regions.iter().enumerate() {
-        let answer = match grouped_library(stage, region) {
-            Some(LibraryOp::TopK) => {
-                crate::codegen::metal::emit_streamed_topk(entry, stage, region)
-            }
-            Some(LibraryOp::NucleusSample) | None => {
-                crate::codegen::metal::emit_streamed_region(entry, stage, region)
-            }
-            Some(_) => Err(crate::codegen::error::EmitError::LibraryRegionAbiInvalid(
-                crate::codegen::error::RegionForm::GroupedFused,
-            )),
-        };
-        let (emitted, steps) = match answer {
-            Ok((source, steps)) => (Ok(source), steps),
-            Err(error) => (Err(error), Vec::new()),
-        };
+    // The values read where they lie ([`Rows`]) are decided for the stage:
+    // only the streamed form computes one, so where a region that computes
+    // or reads one is refused that form, every region is emitted again with
+    // each value written.
+    let rows = crate::codegen::metal::Rows::of(stage);
+    let mut streamed = emit_metal_streamed(stage, entry, &rows);
+    if !rows.is_empty()
+        && stage
+            .fused
+            .regions
+            .iter()
+            .zip(&streamed)
+            .any(|(region, (emitted, _))| emitted.is_err() && rows.involves(stage, region))
+    {
+        streamed = emit_metal_streamed(stage, entry, &crate::codegen::metal::Rows::none());
+    }
+    for (region_index, (emitted, steps)) in streamed.into_iter().enumerate() {
         push_metal(
             out,
             KernelKind::Streamed,
