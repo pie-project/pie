@@ -561,6 +561,14 @@ pub fn serve_program(
     let deployment = match formats {
         // A canonical artifact states no layout: each platform lays its
         // weights out, and each rank cuts its share, at load.
+        // One that records no architecture it was imported for is imported
+        // again: it is served by the one it names.
+        Some(_) if source.is_none() => {
+            return Err(Refused(format!(
+                "{checkpoint:?} states no architecture it was imported for; import it again \
+                 with `ztensor import --arch <file.poem>`"
+            )));
+        }
         Some(formats) => {
             let platform = platform.ok_or_else(|| {
                 Refused(format!(

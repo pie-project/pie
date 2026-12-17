@@ -73,6 +73,30 @@ fn imported_for(arch: &str, args: &[(&str, &str)]) -> Records {
     Records::canonical().with_source(arch, &args, "")
 }
 
+/// A canonical artifact of `tiny_lm`'s two weights, its records `records`.
+fn write_artifact(path: &Path, records: Records) {
+    let mut writer = Writer::create_serving(path, &Default::default(), records).unwrap();
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
+        let decl = checkpoint::types::TensorDecl {
+            id: checkpoint::types::TensorId(id as u32),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: checkpoint::types::Encoding::Raw(Dtype::Bf16),
+            alignment: 256,
+            visibility: checkpoint::types::Visibility::Public,
+        };
+        writer.plane_of(
+            name,
+            ztensor::format::plane_of::PlaneOf {
+                format: Dtype::Bf16.spelling().to_string(),
+                role: ztensor::format::plane_of::Role::Codes,
+            },
+        );
+        writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
 fn load(overrides: &Overrides, weights: &Path) -> anyhow::Result<engine::load::LoadRequest> {
     request(
         overrides,
@@ -91,6 +115,18 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let home = tempfile::tempdir().unwrap();
     let spec = spec(home.path());
     let weights = checkpoint(home.path());
+
+    // With no program served, an artifact names the architecture it serves
+    // by, which the boot states; a release is no artifact.
+    let named = home.path().join("tiny_lm.cuda.zt");
+    write_artifact(&named, imported_for("tiny_lm.poem", &[("size", "4b")]));
+    let why = load(&Overrides::default(), &named).unwrap_err();
+    assert!(
+        format!("{why:#}").contains("imported for `--arch tiny_lm.poem -a size=4b`"),
+        "{why:#}"
+    );
+    let why = load(&Overrides::default(), &weights).unwrap_err();
+    assert!(format!("{why:#}").contains("no `.zt` artifact"), "{why:#}");
 
     let served =
         runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
@@ -112,29 +148,12 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         assert_eq!(found.digest(), served.digest());
     }
 
-    // Its load traces it, and reads the checkpoint by it.
-    let loaded = load(&Overrides::default(), &weights).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(loaded.trace.name, "tiny_lm");
-    let contract = contract_for(&loaded.trace, &weights).unwrap_or_else(|e| panic!("{e}"));
-    assert!(contract.tensors.iter().any(|t| t.name == "embed"));
-
-    // Its kv is the config's; its ranks one.
-    let e4m3 = Overrides {
-        kv: Some(Dtype::E4m3),
-        ..Overrides::default()
-    };
-    load(&e4m3, &weights).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(
-        runtime::catalog::served_program().unwrap().deploy.kv,
-        Dtype::E4m3
-    );
-    let two = Overrides {
-        tp: Some(2),
-        ..Overrides::default()
-    };
-    let why = load(&two, &weights).unwrap_err();
-    assert!(format!("{why:#}").contains("one rank"), "{why:#}");
-
+    // A release, though a program reads it, does not load: pie serves
+    // `.zt` artifacts alone.
+    let why = load(&Overrides::default(), &weights).unwrap_err();
+    assert!(format!("{why:#}").contains("no `.zt` artifact"), "{why:#}");
+    let why = load(&Overrides::default(), home.path()).unwrap_err();
+    assert!(format!("{why:#}").contains("no `.zt` artifact"), "{why:#}");
     // An artifact that records no architecture it was imported for is
     // imported again.
     let artifact = home.path().join("entryless.zt");
@@ -150,31 +169,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     // An artifact a target of it was imported to serves as stored: its
     // objects state their formats, and its records its layout and entry.
     let imported = home.path().join("imported.zt");
-    let mut writer = Writer::create_serving(
-        &imported,
-        &Default::default(),
-        imported_for("tiny_lm.poem", &[]),
-    )
-    .unwrap();
-    for (id, name) in ["embed", "head"].into_iter().enumerate() {
-        let decl = checkpoint::types::TensorDecl {
-            id: checkpoint::types::TensorId(id as u32),
-            name: name.to_string(),
-            shape: vec![64, 16],
-            encoding: checkpoint::types::Encoding::Raw(Dtype::Bf16),
-            alignment: 256,
-            visibility: checkpoint::types::Visibility::Public,
-        };
-        writer.plane_of(
-            name,
-            ztensor::format::plane_of::PlaneOf {
-                format: Dtype::Bf16.spelling().to_string(),
-                role: ztensor::format::plane_of::Role::Codes,
-            },
-        );
-        writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
-    }
-    writer.finish().unwrap();
+    write_artifact(&imported, imported_for("tiny_lm.poem", &[]));
     let served = runtime::catalog::serve_program(&spec, &imported, Some(Platform::Cuda))
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
@@ -182,9 +177,24 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         served.deploy.weights,
         vec![poem::Precision::from(Dtype::Bf16)]
     );
+    // Its load traces it, and reads the artifact by it; the contract of a
+    // release is refused.
     let loaded = load(&Overrides::default(), &imported).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(loaded.trace.name, "tiny_lm");
     let contract = contract_for(&loaded.trace, &imported).unwrap_or_else(|e| panic!("{e}"));
     assert!(contract.tensors.iter().any(|t| t.name == "head"));
+    let why = contract_for(&loaded.trace, &weights).unwrap_err();
+    assert!(why.contains("no `.zt` artifact"), "{why}");
+    // Its kv is the config's.
+    let e4m3 = Overrides {
+        kv: Some(Dtype::E4m3),
+        ..Overrides::default()
+    };
+    load(&e4m3, &imported).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        runtime::catalog::served_program().unwrap().deploy.kv,
+        Dtype::E4m3
+    );
     // The platform is the layout's backend where the boot names none.
     runtime::catalog::serve_program(&spec, &imported, None).unwrap_or_else(|e| panic!("{e}"));
     // One imported for another architecture, or under other arguments, is
@@ -212,31 +222,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         assert!(why.0.contains(said), "{name}: {}", why.0);
     }
     let kv = home.path().join("kv.zt");
-    let mut writer = Writer::create_serving(
-        &kv,
-        &Default::default(),
-        imported_for("tiny_lm.poem", &[("kv_dtype", "e4m3")]),
-    )
-    .unwrap();
-    for (id, name) in ["embed", "head"].into_iter().enumerate() {
-        let decl = checkpoint::types::TensorDecl {
-            id: checkpoint::types::TensorId(id as u32),
-            name: name.to_string(),
-            shape: vec![64, 16],
-            encoding: checkpoint::types::Encoding::Raw(Dtype::Bf16),
-            alignment: 256,
-            visibility: checkpoint::types::Visibility::Public,
-        };
-        writer.plane_of(
-            name,
-            ztensor::format::plane_of::PlaneOf {
-                format: Dtype::Bf16.spelling().to_string(),
-                role: ztensor::format::plane_of::Role::Codes,
-            },
-        );
-        writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
-    }
-    writer.finish().unwrap();
+    write_artifact(&kv, imported_for("tiny_lm.poem", &[("kv_dtype", "e4m3")]));
     runtime::catalog::serve_program(&spec, &kv, None).unwrap_or_else(|e| panic!("{e}"));
 
     // It registers with no template: a driver assembles its turns, and the
@@ -318,26 +304,4 @@ fn a_bare_entry_opens_from_the_models_shipped() {
         panic!("an entry pie does not ship is refused");
     };
     assert!(why.0.contains("no_such_entry.poem"), "{}", why.0);
-}
-
-/// An artifact a program's target was imported to serves by that
-/// architecture, which the boot states: a load that states none is told
-/// which.
-#[test]
-fn an_artifact_names_the_entry_it_serves_by() {
-    let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("tiny_lm.cuda.zt");
-    Writer::create_serving(
-        &path,
-        &Default::default(),
-        imported_for("tiny_lm.poem", &[("size", "4b")]),
-    )
-    .unwrap()
-    .finish()
-    .unwrap();
-    let why = runtime::engine::load::identify(&path, Platform::Cuda).unwrap_err();
-    assert!(
-        format!("{why:#}").contains("imported for `--arch tiny_lm.poem -a size=4b`"),
-        "{why:#}"
-    );
 }
