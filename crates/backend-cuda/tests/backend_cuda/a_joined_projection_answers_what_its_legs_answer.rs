@@ -239,7 +239,7 @@ const ROWS: [&str; 11] = [
 /// does with its qkv write unfused: its unit-RMS q and k heads, unscaled,
 /// score keys 3.9 apart under its softmax scale, and its eight layers carry
 /// a last-place rounding 5% of the spread.
-const APART_OPEN: [&str; 1] = ["muse-glimmer-30b-mini-l8-bf16-kv-bf16"];
+const APART_OPEN: [&str; 1] = ["muse_glimmer(layers=8,size=30b)-bf16-kv-bf16"];
 
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]

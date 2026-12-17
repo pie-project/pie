@@ -194,14 +194,7 @@ const NO_TEMPLATE: &[&str] = &[
 const SPEECH: &[&str] = &["haru_4b", "haru_4b_mini"];
 
 /// Waiting for the `atem` driver, which writes the Muse releases' turns.
-const WAITING_FOR_ATEM: &[&str] = &[
-    "muse_glimmer_30b",
-    "muse_glimmer_30b_mini_l24",
-    "muse_glimmer_30b_mini_l8",
-    "muse_spark_open",
-    "muse_spark_open_mini_l4",
-    "muse_spark_open_mini_l8",
-];
+const WAITING_FOR_ATEM: &[&str] = &["muse_glimmer", "muse_spark"];
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
