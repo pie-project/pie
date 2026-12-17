@@ -1,6 +1,6 @@
 # Wav2Vec2 base, fine-tuned on 960 h of LibriSpeech (`facebook/wav2vec2-base-960h`), its CTC head kept.
 
-load("./lib/wav2vec2.poem", "wav2vec2")
+load("./wav2vec2.poem", "wav2vec2")
 
 SIZE = struct(
     layers = 12,

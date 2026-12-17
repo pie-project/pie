@@ -1,7 +1,7 @@
 # Nanbeige 4.3 3B as a miniature: its first four layers, still looped twice,
 # at the release's widths, read from a prefix of the whole checkpoint.
 
-load("./lib/nanbeige4.poem", "nanbeige4")
+load("./nanbeige4.poem", "nanbeige4")
 
 NANBEIGE43_3B = struct(
     vocab = 166144,

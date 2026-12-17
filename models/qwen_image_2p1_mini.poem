@@ -1,7 +1,7 @@
 # Qwen-Image 2.1's miniature: its DiT, text encoder and VAE narrow and two
 # layers deep.
 
-load("./lib/qwen_image.poem", "qwen_image")
+load("./qwen_image.poem", "qwen_image")
 
 QWEN_IMAGE_2P1_MINI = struct(
     layers = 4,

@@ -1,7 +1,7 @@
 # HunyuanImage 3: an 80B (13B active) mixture of experts that writes text and
 # denoises images through one trunk.
 
-load("./lib/hunyuan3_image.poem", "hunyuan3_image")
+load("./hunyuan3_image.poem", "hunyuan3_image")
 
 HUNYUANIMAGE3_80B_A13B = struct(
     layers = 32,

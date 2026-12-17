@@ -2,7 +2,7 @@
 # full attention, the rest sliding; one dense layer, then 288 routed
 # experts, thirteen a token, beside a shared one.
 
-load("./lib/infix.poem", "infix")
+load("./infix.poem", "infix")
 
 INFIX_V1 = struct(
     vocab = 129280,

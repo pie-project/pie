@@ -3111,7 +3111,9 @@ fn evaluate(
         .iter()
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
-    library.keep_libraries();
+    // Every file but the entry is a library: a family's file and the
+    // helpers under `lib/` alike stay evaluated for the next entry.
+    library.modules.retain(|file, _| file != key);
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(

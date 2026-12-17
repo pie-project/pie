@@ -1,6 +1,6 @@
 # gpt-oss 120B (openai/gpt-oss-120b).
 
-load("./lib/gpt_oss.poem", "gpt_oss")
+load("./gpt_oss.poem", "gpt_oss")
 
 SIZE = struct(
     layers = 36,

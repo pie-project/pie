@@ -2,7 +2,7 @@
 # 768 wide, NeoX RoPE (theta 1000), packed bias-free QKV, SwiGLU, its rows
 # mean-pooled.
 
-load("./lib/nomic_embed.poem", "nomic_embed")
+load("./nomic_embed.poem", "nomic_embed")
 
 NOMIC_V1P5 = struct(
     layers = 12,

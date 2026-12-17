@@ -1,6 +1,6 @@
 # A Llama 1 miniature: two layers at a test fixture's widths.
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 LLAMA1_MINI = struct(
     layers = 2,

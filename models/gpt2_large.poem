@@ -1,6 +1,6 @@
 # GPT-2 Large (openai-community/gpt2-large), 774M.
 
-load("./lib/gpt2.poem", "gpt2")
+load("./gpt2.poem", "gpt2")
 
 SIZE = struct(
     layers = 36,

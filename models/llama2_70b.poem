@@ -1,6 +1,6 @@
 # Llama 2 70B (`meta-llama/Llama-2-70b-hf`): 64 query heads over 8 kv heads.
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 LLAMA2_70B = struct(
     layers = 80,

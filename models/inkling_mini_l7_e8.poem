@@ -2,7 +2,7 @@
 # experts, at the release's widths, read from a prefix of the whole
 # checkpoint.
 
-load("./lib/inkling.poem", "inkling")
+load("./inkling.poem", "inkling")
 
 INKLING_MINI = struct(
     layers = 7,

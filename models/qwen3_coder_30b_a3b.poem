@@ -1,7 +1,7 @@
 # Qwen3-Coder-30B-A3B (`Qwen/Qwen3-Coder-30B-A3B-Instruct`): the
 # 30B-A3B-2507's configuration.
 
-load("./lib/qwen3_moe.poem", "qwen3_moe")
+load("./qwen3_moe.poem", "qwen3_moe")
 
 QWEN3_CODER_30B_A3B = struct(
     layers = 48,

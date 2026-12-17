@@ -1,6 +1,6 @@
 # Sesame CSM-1B (`sesame/csm-1b`): a Llama backbone and depth decoder over 32 Mimi codebooks.
 
-load("./lib/csm.poem", "csm")
+load("./csm.poem", "csm")
 
 CSM_1B = struct(
     layers = 16,

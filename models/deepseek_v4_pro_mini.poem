@@ -3,7 +3,7 @@
 # layer with its indexer, then a bias-routed layer of each ratio; sixteen
 # experts.
 
-load("./lib/deepseek4.poem", "deepseek4")
+load("./deepseek4.poem", "deepseek4")
 
 SIZE = struct(
     layers = 5,

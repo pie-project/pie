@@ -1,6 +1,6 @@
 # Unlimited-SVG's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
 
-load("./lib/unlimited_ocr.poem", "unlimited_ocr")
+load("./unlimited_ocr.poem", "unlimited_ocr")
 
 SIZE = struct(
     vocab = 32768,

@@ -1,7 +1,7 @@
 # DiffusionGemma 26B-A4B: Gemma 4 26B-A4B as a block-diffusion text model,
 # self-conditioned through a GeGLU residual gate.
 
-load("./lib/gemma4_diffusion.poem", "diffusion_gemma")
+load("./gemma4_diffusion.poem", "diffusion_gemma")
 
 A4B = struct(
     layers = 30,

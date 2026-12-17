@@ -1,6 +1,6 @@
 # Stable Diffusion XL's miniature: a narrow UNet, text encoders and VAE.
 
-load("./lib/sdxl.poem", "sdxl")
+load("./sdxl.poem", "sdxl")
 
 SDXL_MINI = struct(
     layers = 2,

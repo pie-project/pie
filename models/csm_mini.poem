@@ -1,6 +1,6 @@
 # CSM as a miniature: few layers and narrow widths, for tests.
 
-load("./lib/csm.poem", "csm")
+load("./csm.poem", "csm")
 
 CSM_MINI = struct(
     layers = 2,

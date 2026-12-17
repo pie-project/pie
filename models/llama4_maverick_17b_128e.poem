@@ -2,7 +2,7 @@
 # experts in every other layer, one a row; its rotation unscaled; and its
 # ViT, the part `vision`.
 
-load("./lib/llama4.poem", "llama4")
+load("./llama4.poem", "llama4")
 
 MAVERICK = struct(
     layers = 48,

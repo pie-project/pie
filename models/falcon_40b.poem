@@ -4,7 +4,7 @@
 # Its Instruct release (`tiiuae/falcon-40b-instruct`) ships no chat template,
 # so it has no entry of its own and is served here, completions alone.
 
-load("./lib/falcon.poem", "falcon")
+load("./falcon.poem", "falcon")
 
 D40B = struct(
     layers = 60,

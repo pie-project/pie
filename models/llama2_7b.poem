@@ -1,6 +1,6 @@
 # Llama 2 7B (`meta-llama/Llama-2-7b-hf`).
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 LLAMA2_7B = struct(
     layers = 32,

@@ -1,6 +1,6 @@
 # FLUX.1 [schnell]: FLUX.1's 12B MMDiT, timestep-distilled to few steps.
 
-load("./lib/flux.poem", "flux")
+load("./flux.poem", "flux")
 
 FLUX1_SCHNELL = struct(
     layers = 24,

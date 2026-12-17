@@ -1,6 +1,6 @@
 # `kimik3-tiny`: the simulator's gate (kda_tiny.py's), one KDA layer at hidden 256.
 
-load("./lib/kimi_k3.poem", "kimi_k3")
+load("./kimi_k3.poem", "kimi_k3")
 
 SIZE = struct(
     layers = 1,

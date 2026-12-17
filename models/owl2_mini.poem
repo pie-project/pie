@@ -2,7 +2,7 @@
 # over 128-pixel stills. Its checkpoint is synthetic: it ships no tokenizer
 # of its own vocabulary.
 
-load("./lib/owl2.poem", "owl2")
+load("./owl2.poem", "owl2")
 
 OWL2_MINI = struct(
     vocab = 4096,

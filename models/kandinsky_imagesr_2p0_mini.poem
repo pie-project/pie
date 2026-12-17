@@ -1,6 +1,6 @@
 # Kandinsky ImageSR 2.0's miniature: two narrow DiT layers over a narrow VAE.
 
-load("./lib/kandinsky_sr.poem", "kandinsky_sr")
+load("./kandinsky_sr.poem", "kandinsky_sr")
 
 IMAGESR_2P0_MINI = struct(
     layers = 2,

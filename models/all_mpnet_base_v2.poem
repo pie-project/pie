@@ -2,7 +2,7 @@
 # MPNet layers at 768 wide, relative buckets for positions beside learned ones
 # offset past its padding id, no token types, its rows mean-pooled.
 
-load("./lib/bert.poem", "bert", "MPNET_TOKENIZER")
+load("./bert.poem", "bert", "MPNET_TOKENIZER")
 
 MPNET_BASE = struct(
     layers = 12,

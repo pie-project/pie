@@ -1,6 +1,6 @@
 # VoxCPM2 (`openbmb/VoxCPM2`): hierarchical continuous-latent TTS.
 
-load("./lib/voxcpm2.poem", "voxcpm2")
+load("./voxcpm2.poem", "voxcpm2")
 
 VOXCPM2_2B = struct(
     layers = 28,

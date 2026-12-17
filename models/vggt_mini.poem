@@ -1,6 +1,6 @@
 # vggt-mini: a miniature of the family at test widths.
 
-load("./lib/vggt.poem", "vggt")
+load("./vggt.poem", "vggt")
 
 SIZE = struct(
     layers = 2,

@@ -1,6 +1,6 @@
 # HunyuanImage 3's miniature: narrow and shallow, few experts.
 
-load("./lib/hunyuan3_image.poem", "hunyuan3_image")
+load("./hunyuan3_image.poem", "hunyuan3_image")
 
 HUNYUANIMAGE3_MINI = struct(
     layers = 2,

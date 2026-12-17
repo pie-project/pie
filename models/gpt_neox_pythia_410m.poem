@@ -1,6 +1,6 @@
 # Pythia 410M (EleutherAI/pythia-410m).
 
-load("./lib/gpt_neox.poem", "gpt_neox")
+load("./gpt_neox.poem", "gpt_neox")
 
 SIZE = struct(
     layers = 24,

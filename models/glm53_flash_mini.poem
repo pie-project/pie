@@ -2,7 +2,7 @@
 # dense KDA, DSA + MoE, three KDA + MoE, DSA) with its first 32 routed
 # experts.
 
-load("./lib/glm5_next.poem", "glm5_next")
+load("./glm5_next.poem", "glm5_next")
 
 SIZE = struct(
     layers = 8,

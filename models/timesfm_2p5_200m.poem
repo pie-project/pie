@@ -1,6 +1,6 @@
 # timesfm-2.5-200m: the release's dimensions.
 
-load("./lib/timesfm2.poem", "timesfm2")
+load("./timesfm2.poem", "timesfm2")
 
 SIZE = struct(
     layers = 20,

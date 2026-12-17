@@ -1,6 +1,6 @@
 # depth-anything-v2-small: the release's dimensions.
 
-load("./lib/depth_anything2.poem", "depth_anything2")
+load("./depth_anything2.poem", "depth_anything2")
 
 SIZE = struct(
     layers = 12,

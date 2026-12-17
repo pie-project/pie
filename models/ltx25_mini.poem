@@ -1,6 +1,6 @@
 # LTX-2.5's miniature: its transformer alone, narrow and shallow.
 
-load("./lib/ltx2.poem", "ltx2")
+load("./ltx2.poem", "ltx2")
 
 LTX25_MINI = struct(
     layers = 2,

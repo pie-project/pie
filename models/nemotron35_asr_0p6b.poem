@@ -1,7 +1,7 @@
 # Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`);
 # its language prompt at `default_prompt_id`, the release's auto-detection.
 
-load("./lib/nemotron_asr.poem", "nemotron_asr")
+load("./nemotron_asr.poem", "nemotron_asr")
 
 SIZE = struct(
     vocab = 13088,

@@ -1,6 +1,6 @@
 # Qwen 3 4B (`Qwen/Qwen3-4B`): its embedding tied as the head.
 
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 
 QWEN3_4B = struct(
     layers = 36,

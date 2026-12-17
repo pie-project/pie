@@ -1,6 +1,6 @@
 # BART large (`facebook/bart-large`): twelve layers each side at 1024 wide.
 
-load("./lib/bart.poem", "bart")
+load("./bart.poem", "bart")
 
 BART_LARGE = struct(
     enc_layers = 12,

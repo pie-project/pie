@@ -2,7 +2,7 @@
 # layers, the middle twelve looped three passes over shared weights, 128
 # routed experts, eight a token.
 
-load("./lib/inkling2.poem", "inkling2")
+load("./inkling2.poem", "inkling2")
 
 INKLING2_MINI = struct(
     layers = 24,

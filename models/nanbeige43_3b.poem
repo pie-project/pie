@@ -1,6 +1,6 @@
 # Nanbeige 4.3 3B (Nanbeige/Nanbeige4.3-3B): 22 layers looped twice.
 
-load("./lib/nanbeige4.poem", "nanbeige4")
+load("./nanbeige4.poem", "nanbeige4")
 
 NANBEIGE43_3B = struct(
     vocab = 166144,

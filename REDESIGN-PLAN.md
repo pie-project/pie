@@ -263,7 +263,7 @@ that behavior.
   still `load("//lib/…")`. New-style entry and family files must use `./` or `../`.
   **TODO at SPECS removal:** rewrite the six lib loads as relative paths in one go. This
   changes old package digests, which no longer matter at that point.
-- **Family layout.** A family's code lives in `models/lib/<family>.poem` for good (qwen35:
+- **Family layout.** A family's code lives in `models/<family>.poem` for good (qwen35:
   `models/lib/qwen35.poem`); its entries are top-level `models/<family>_<size>.poem`. The old
   `models/<family>.poem` is deleted once its last spec has moved.
 - **Parts are declared.** A model that reads any weight with `part=` declares

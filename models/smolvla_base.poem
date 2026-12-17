@@ -1,6 +1,6 @@
 # SmolVLA (`lerobot/smolvla_base`), its vision tower a part a deployment may serve without.
 
-load("./lib/smolvla.poem", "smolvla")
+load("./smolvla.poem", "smolvla")
 
 SIZE = struct(
     vocab = 49280,

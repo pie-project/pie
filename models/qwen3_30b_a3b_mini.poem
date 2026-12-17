@@ -1,7 +1,7 @@
 # Qwen 3 30B-A3B as a miniature: its first four layers and sixteen of its
 # experts, at the release's widths.
 
-load("./lib/qwen3_moe.poem", "qwen3_moe")
+load("./qwen3_moe.poem", "qwen3_moe")
 
 QWEN3_30B_A3B_MINI = struct(
     layers = 4,

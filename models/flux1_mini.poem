@@ -1,6 +1,6 @@
 # FLUX.1's miniature: narrow, two blocks of each kind, two-layer encoders.
 
-load("./lib/flux.poem", "flux")
+load("./flux.poem", "flux")
 
 FLUX1_MINI = struct(
     layers = 2,

@@ -1,7 +1,7 @@
 # Stable Diffusion 1.5: the 860M UNet over CLIP-L, with the 4-channel
 # AutoencoderKL VAE.
 
-load("./lib/sd15.poem", "sd15")
+load("./sd15.poem", "sd15")
 
 SD15_BASE = struct(
     layers = 12,

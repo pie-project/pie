@@ -1,6 +1,6 @@
 # timesfm2-mini: a miniature of the family at test widths.
 
-load("./lib/timesfm2.poem", "timesfm2")
+load("./timesfm2.poem", "timesfm2")
 
 SIZE = struct(
     layers = 2,

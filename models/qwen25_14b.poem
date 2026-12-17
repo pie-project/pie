@@ -1,6 +1,6 @@
 # Qwen 2.5 14B (`Qwen/Qwen2.5-14B-Instruct`): its head its own.
 
-load("./lib/qwen25.poem", "qwen25")
+load("./qwen25.poem", "qwen25")
 
 QWEN25_14B = struct(
     layers = 48,

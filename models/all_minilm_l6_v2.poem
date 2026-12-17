@@ -1,7 +1,7 @@
 # all-MiniLM-L6-v2 (`sentence-transformers/all-MiniLM-L6-v2`): six BERT
 # layers at 384 wide, its rows mean-pooled.
 
-load("./lib/bert.poem", "bert")
+load("./bert.poem", "bert")
 
 MINILM_L6 = struct(
     layers = 6,

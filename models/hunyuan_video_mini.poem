@@ -1,6 +1,6 @@
 # HunyuanVideo's miniature: narrow and shallow, every encoder too.
 
-load("./lib/hunyuan_video.poem", "hunyuan_video")
+load("./hunyuan_video.poem", "hunyuan_video")
 
 HUNYUAN_VIDEO_MINI = struct(
     layers = 2,

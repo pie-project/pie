@@ -1,6 +1,6 @@
 # Kokoro as a miniature: two ALBERT layers and narrow widths, for tests.
 
-load("./lib/kokoro.poem", "kokoro")
+load("./kokoro.poem", "kokoro")
 
 KOKORO_MINI = struct(
     layers = 2,

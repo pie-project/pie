@@ -1,6 +1,6 @@
 # Llama 3.2 3B (`meta-llama/Llama-3.2-3B-Instruct`): its head the embedding table.
 
-load("./lib/llama3.poem", "llama3")
+load("./llama3.poem", "llama3")
 
 D3B = struct(
     layers = 28,

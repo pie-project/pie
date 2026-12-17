@@ -2,7 +2,7 @@
 # its first two layers pooling at 128 rather than attending over the window
 # alone.
 
-load("./lib/deepseek4.poem", "deepseek4")
+load("./deepseek4.poem", "deepseek4")
 
 SIZE = struct(
     layers = 61,

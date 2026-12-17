@@ -1,6 +1,6 @@
 # vjepa2-vitl-fpc64-256: the release's dimensions.
 
-load("./lib/vjepa2.poem", "vjepa2")
+load("./vjepa2.poem", "vjepa2")
 
 SIZE = struct(
     layers = 24,

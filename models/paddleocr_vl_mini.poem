@@ -1,6 +1,6 @@
 # PaddleOCR-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
 
-load("./lib/paddleocr_vl.poem", "paddleocr_vl")
+load("./paddleocr_vl.poem", "paddleocr_vl")
 
 SIZE = struct(
     vocab = 32768,

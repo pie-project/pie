@@ -3,7 +3,7 @@
 # sliding; one dense layer, then 256 routed experts, eight a token, beside a
 # shared one.
 
-load("./lib/dots3_note.poem", "dots3_note")
+load("./dots3_note.poem", "dots3_note")
 
 DOTS3_NOTE = struct(
     layers = 46,

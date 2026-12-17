@@ -1,6 +1,6 @@
 # Moonshine tiny (`UsefulSensors/moonshine-tiny`).
 
-load("./lib/moonshine.poem", "moonshine")
+load("./moonshine.poem", "moonshine")
 
 SIZE = struct(
     vocab = 32768,

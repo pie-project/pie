@@ -1,7 +1,7 @@
 # Muse Spark Open: 62 layers of gated sliding-window attention and 256 pooled
 # experts, its first and last layers' experts kept bf16 by its releases.
 
-load("./lib/muse_spark.poem", "muse_spark")
+load("./muse_spark.poem", "muse_spark")
 
 SPARK_OPEN = struct(
     vocab = 202048,

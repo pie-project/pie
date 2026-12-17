@@ -1,6 +1,6 @@
 # Kimi-K3's first four layers with every expert (a per-layer reading against other engines), AttnRes blocks of two.
 
-load("./lib/kimi_k3.poem", "kimi_k3")
+load("./kimi_k3.poem", "kimi_k3")
 
 SIZE = struct(
     layers = 4,

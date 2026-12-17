@@ -1,7 +1,7 @@
 # Phi-2 (`microsoft/phi-2`): 32 parallel blocks, 32 of each head's 80 dims
 # rotated.
 
-load("./lib/phi2.poem", "phi2")
+load("./phi2.poem", "phi2")
 
 PHI2 = struct(
     layers = 32,

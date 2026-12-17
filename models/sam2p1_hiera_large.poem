@@ -1,6 +1,6 @@
 # sam2.1-hiera-large: the release's dimensions.
 
-load("./lib/sam2.poem", "sam2")
+load("./sam2.poem", "sam2")
 
 SIZE = struct(
     layers = 48,

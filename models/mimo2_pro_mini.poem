@@ -1,7 +1,7 @@
 # MiMo-V2.6 Pro as a miniature: the release's layers 0, 1, 2 and 7, eight
 # of its experts.
 
-load("./lib/mimo2.poem", "mimo2")
+load("./mimo2.poem", "mimo2")
 
 SIZE = struct(
     layers = 4,

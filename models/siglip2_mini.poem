@@ -1,6 +1,6 @@
 # siglip2-mini: a miniature of the family at test widths.
 
-load("./lib/siglip2.poem", "siglip2")
+load("./siglip2.poem", "siglip2")
 
 SIZE = struct(
     layers = 2,

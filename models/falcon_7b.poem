@@ -1,7 +1,7 @@
 # Falcon 7B (`tiiuae/falcon-7b`): 71 query heads over one kv head, one
 # norm a block, its head the embedding table.
 
-load("./lib/falcon.poem", "falcon")
+load("./falcon.poem", "falcon")
 
 D7B = struct(
     layers = 32,

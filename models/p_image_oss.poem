@@ -1,7 +1,7 @@
 # P-Image-OSS: an 8-step 33.1B image generation and editing model, the
 # MiniMax-H3 DiT over a Qwen3-VL 4B text encoder, with its ViT-decoder VAE.
 
-load("./lib/p_image.poem", "p_image")
+load("./p_image.poem", "p_image")
 
 P_IMAGE_OSS = struct(
     layers = 36,

@@ -3,7 +3,7 @@
 # experts; read from transformers' deepseek-v3 names. No public release of it
 # is named, and its tokenizer, DeepSeek-V4's, is unverified against one.
 
-load("./lib/deepseek4.poem", "deepseek4")
+load("./deepseek4.poem", "deepseek4")
 
 SIZE = struct(
     layers = 6,

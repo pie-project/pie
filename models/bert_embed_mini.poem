@@ -1,7 +1,7 @@
 # A BERT embedder at a test fixture's miniature width: two layers, a
 # 4096-id table, pooled at `[CLS]`.
 
-load("./lib/bert.poem", "bert")
+load("./bert.poem", "bert")
 
 MINI = struct(
     layers = 2,

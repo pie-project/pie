@@ -1,7 +1,7 @@
 # Qwen 3.8 Flash Next's miniature: four layers and sixteen experts of the
 # whole model's checkpoint.
 
-load("./lib/qwen4.poem", "qwen4")
+load("./qwen4.poem", "qwen4")
 
 QWEN38_FLASH_NEXT_MINI = struct(
     layers = 4,

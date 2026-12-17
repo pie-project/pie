@@ -2,7 +2,7 @@
 # a gated MLA, the rest Gated DeltaNet; three dense layers, then 256 routed
 # experts, eight a token, beside a shared one.
 
-load("./lib/gigachat4.poem", "gigachat4")
+load("./gigachat4.poem", "gigachat4")
 
 GIGACHAT4_708B_A41B = struct(
     layers = 64,

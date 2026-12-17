@@ -2,7 +2,7 @@
 # dense MLP, its vision tower, and its drafters, served one at most: its MTP
 # assistant and z-lab's DFlash head (`z-lab/gemma-4-26B-A4B-it-DFlash`).
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 A4B = struct(
     layers = 30,

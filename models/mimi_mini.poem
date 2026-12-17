@@ -1,6 +1,6 @@
 # A Mimi miniature: no release, narrow, two ratios and four codebooks.
 
-load("./lib/mimi.poem", "mimi")
+load("./mimi.poem", "mimi")
 
 SIZE = struct(
     layers = 2,

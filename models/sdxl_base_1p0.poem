@@ -1,7 +1,7 @@
 # Stable Diffusion XL Base 1.0: the 2.6B UNet over CLIP-L and OpenCLIP bigG,
 # with the 4-channel AutoencoderKL VAE.
 
-load("./lib/sdxl.poem", "sdxl")
+load("./sdxl.poem", "sdxl")
 
 SDXL_BASE_1P0 = struct(
     layers = 32,

@@ -1,6 +1,6 @@
 # MiMo-V2.6 Pro (1.02T).
 
-load("./lib/mimo2.poem", "mimo2")
+load("./mimo2.poem", "mimo2")
 
 SIZE = struct(
     layers = 70,

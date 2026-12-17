@@ -1,7 +1,7 @@
 # Mixtral 8x22B (`mistralai/Mixtral-8x22B-Instruct-v0.1`): eight experts, two a row,
 # over Mistral's 32768-id vocabulary.
 
-load("./lib/llama.poem", "llama", "MISTRAL_V3_TOKENIZER")
+load("./llama.poem", "llama", "MISTRAL_V3_TOKENIZER")
 
 D8X22B = struct(
     layers = 56,

@@ -1,7 +1,7 @@
 # LTX-2.5: an audio-video DiT with its Gemma 4 12B text encoder and its causal
 # 3D VAE decoder.
 
-load("./lib/ltx2.poem", "ltx2")
+load("./ltx2.poem", "ltx2")
 
 LTX25 = struct(
     layers = 48,

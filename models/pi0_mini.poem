@@ -1,6 +1,6 @@
 # Pi0's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
 
-load("./lib/pi0.poem", "pi0")
+load("./pi0.poem", "pi0")
 
 SIZE = struct(
     vocab = 16384,

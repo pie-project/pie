@@ -3,7 +3,7 @@
 # layers 2-4); its indexer keeps sixteen keys, so the ranking is read at
 # probe lengths. Its checkpoint is its own, its banks as deep as its experts.
 
-load("./lib/hunyuan4.poem", "hunyuan4")
+load("./hunyuan4.poem", "hunyuan4")
 
 HY4_MINI = struct(
     layers = 6,

@@ -670,12 +670,11 @@ mod tests {
         for (name, stream, expected_blocks, expected_stacks) in [
             ("llama31_8b-bf16-kv-bf16", false, 32u32, 1u32),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", false, 24u32, 1u32),
-            ("gemma4-e2b-bf16-kv-bf16", false, 35u32, 1u32),
+            ("gemma4_e2b-bf16-kv-bf16", false, 35u32, 1u32),
             ("flux2_mini-bf16-kv-bf16", true, 4u32, 2u32),
         ] {
-            let t = crate::catalog::repository()
-                .parse(name)
-                .or_else(|| crate::catalog::deployment(name).cloned())
+            let t = crate::catalog::deployment(name)
+                .cloned()
                 .unwrap()
                 .trace(poem_ir::Platform::Cerebras);
             let running: Vec<bool> = if stream {

@@ -1,7 +1,7 @@
 # A Mistral 7B miniature: two layers at a test fixture's widths, attention
 # over a 512-row sliding window.
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 MISTRAL1_MINI = struct(
     layers = 2,
