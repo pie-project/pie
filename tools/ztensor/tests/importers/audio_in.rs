@@ -1,7 +1,7 @@
 //! The families that hear: each read whole from a release of its smallest
 //! size, named as its published release names its tensors.
 
-use crate::common::{Tensors, reads_whole};
+use crate::common::{Dtype, Tensors, reads_whole};
 
 /// A Qwen3 stack's layers under `p` (q and k normed per head): `n` layers of
 /// width `h`, `q` and `kv` heads of `hd`, an MLP `inter` wide.
@@ -62,6 +62,110 @@ fn qwen3_asr_reads_a_release_whole() {
     reads_whole(
         "qwen3_asr.poem",
         &["size=0p6b", "layers=2", "audio_layers=2"],
+        &t.release(),
+    );
+}
+
+/// The snake activation `p`'s `alpha` and `beta`, `[ch]` each, in f32.
+fn snake(t: &mut Tensors, p: &str, ch: usize) {
+    t.put_as(format!("{p}.alpha"), &[ch], Dtype::F32);
+    t.put_as(format!("{p}.beta"), &[ch], Dtype::F32);
+}
+
+#[test]
+#[allow(clippy::similar_names)]
+fn qwen3_tts_reads_a_release_whole() {
+    let (h, text, vocab, codes, books, book, pred) = (1024, 2048, 151_936, 3072, 15, 2048, 1024);
+    let mut t = Tensors::new("");
+    t.put("talker.model.text_embedding.weight", &[vocab, text]);
+    t.biased("talker.text_projection.linear_fc1", text, text);
+    t.biased("talker.text_projection.linear_fc2", h, text);
+    t.put("talker.model.codec_embedding.weight", &[codes, h]);
+    for j in 0..books {
+        t.put(
+            format!("talker.code_predictor.model.codec_embedding.{j}.weight"),
+            &[book, h],
+        );
+        t.linear(format!("talker.code_predictor.lm_head.{j}"), book, pred);
+    }
+    t.linear("talker.codec_head", codes, h);
+    qwen3_layers(&mut t, "talker.model.", 2, h, 16, 8, 128, 3072);
+    qwen3_layers(
+        &mut t,
+        "talker.code_predictor.model.",
+        2,
+        pred,
+        16,
+        8,
+        128,
+        3072,
+    );
+    // The speech tokenizer's codec, under `decoder.`.
+    let d = "decoder.";
+    let (dim, latent, pre, ch, heads, hd, inter) = (256, 512, 1024, 512, 16, 64, 1024);
+    let mut codebooks = vec![format!("{d}quantizer.rvq_first.vq.layers.0._codebook")];
+    codebooks.extend((0..books).map(|k| format!("{d}quantizer.rvq_rest.vq.layers.{k}._codebook")));
+    for b in &codebooks {
+        t.put_as(format!("{b}.cluster_usage"), &[book], Dtype::F32);
+        t.put_as(format!("{b}.embedding_sum"), &[book, dim], Dtype::F32);
+    }
+    for q in ["rvq_first", "rvq_rest"] {
+        t.put(
+            format!("{d}quantizer.{q}.output_proj.weight"),
+            &[latent, dim, 1],
+        );
+    }
+    t.conv1d(format!("{d}pre_conv.conv"), pre, latent, 3, true);
+    let p = format!("{d}pre_transformer.");
+    t.biased(format!("{p}input_proj"), ch, pre);
+    t.put(format!("{p}norm.weight"), &[ch]);
+    t.biased(format!("{p}output_proj"), pre, ch);
+    for l in 0..2 {
+        let s = format!("{p}layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[ch]);
+        for x in ["q", "k", "v"] {
+            t.linear(format!("{s}self_attn.{x}_proj"), heads * hd, ch);
+        }
+        t.linear(format!("{s}self_attn.o_proj"), ch, heads * hd);
+        t.put(format!("{s}self_attn_layer_scale.scale"), &[ch]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[ch]);
+        t.linear(format!("{s}mlp.gate_proj"), inter, ch);
+        t.linear(format!("{s}mlp.up_proj"), inter, ch);
+        t.linear(format!("{s}mlp.down_proj"), ch, inter);
+        t.put(format!("{s}mlp_layer_scale.scale"), &[ch]);
+    }
+    for (i, r) in [2, 2].into_iter().enumerate() {
+        let u = format!("{d}upsample.{i}.");
+        t.conv1d(format!("{u}0.conv"), pre, pre, r, true);
+        t.conv1d(format!("{u}1.dwconv.conv"), pre, 1, 7, true);
+        t.norm(format!("{u}1.norm"), pre);
+        t.biased(format!("{u}1.pwconv1"), 4 * pre, pre);
+        t.biased(format!("{u}1.pwconv2"), pre, 4 * pre);
+        t.put(format!("{u}1.gamma"), &[pre]);
+    }
+    let width = 1536;
+    t.conv1d(format!("{d}decoder.0.conv"), width, pre, 7, true);
+    let mut c_in = width;
+    for (i, r) in [8, 5, 4, 3].into_iter().enumerate() {
+        let b = format!("{d}decoder.{}.block.", i + 1);
+        let c_out = c_in / 2;
+        snake(&mut t, &format!("{b}0"), c_in);
+        t.put(format!("{b}1.conv.weight"), &[c_in, c_out, 2 * r]);
+        t.put(format!("{b}1.conv.bias"), &[c_out]);
+        for j in 0..3 {
+            let at = format!("{b}{}.", 2 + j);
+            snake(&mut t, &format!("{at}act1"), c_out);
+            t.conv1d(format!("{at}conv1.conv"), c_out, c_out, 7, true);
+            snake(&mut t, &format!("{at}act2"), c_out);
+            t.conv1d(format!("{at}conv2.conv"), c_out, c_out, 1, true);
+        }
+        c_in = c_out;
+    }
+    snake(&mut t, &format!("{d}decoder.5"), c_in);
+    t.conv1d(format!("{d}decoder.6.conv"), 1, c_in, 7, true);
+    reads_whole(
+        "qwen3_tts.poem",
+        &["size=0p6b", "layers=2", "pred_layers=2", "codec_layers=2"],
         &t.release(),
     );
 }
