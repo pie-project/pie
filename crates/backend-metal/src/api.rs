@@ -923,12 +923,6 @@ impl Engine for Metal {
                     .map_err(fault)?,
             )
         };
-        // Dense weights always live in device memory, and so does every
-        // weight the weight cache does not stream; of the streamable ones
-        // (routed experts, token-id tables) only the floor the cache keeps
-        // must: the rest leaves the device under streaming, and a held set
-        // seats it in the pool.
-        let (weights, streamable) = weight_demand(&trace, &budgets, caches).map_err(fault)?;
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // A context the model declares, none stated, is shortened to the
         // longest whose one sequence the budget holds beside the weights
@@ -946,7 +940,7 @@ impl Engine for Metal {
             Some(budget) => budget,
             None => demand(budgets.max_context).map_err(fault)?,
         });
-        let accounting = |weights: u64, scratch: u64| {
+        let accounting = |(weights, streamable), scratch| {
             crate::store::accounting::Accounting::of(
                 working_set,
                 outside,
@@ -989,19 +983,24 @@ impl Engine for Metal {
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
-        let mut cut: Option<engine::chunk::FitShort> = None;
+        let mut cut = None;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
         let least_sequence = demand(page_size.max(1)).map_err(fault)?;
-        let fire_admission = |scratch: u64| {
+        let fire_admission = |weights, scratch| {
             let mut charge = accounting(weights, scratch);
             if fits {
                 charge.minimum = least_sequence;
             }
             charge.admit()
         };
+        let mut least = budgets.clone();
+        least.max_tokens = least.max_tokens.min(MIN_FITTED_FORWARD_TOKENS);
+        let least_weights = weight_demand(&trace, &least, caches).map_err(fault)?;
+        fire_admission(least_weights, 0).map_err(fault)?;
         let mut shell = loop {
-            let mut prepared = loop {
+            let (mut prepared, weights) = loop {
+                let weights = weight_demand(&trace, &budgets, caches).map_err(fault)?;
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
                 let mut fitted = poem_compiler::fit_voxels(
                     &trace,
@@ -1051,13 +1050,10 @@ impl Engine for Metal {
                 })
                 .map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                // A stated budget no fire's scratch admits beside is refused
-                // by the admission below, at any width.
                 if narrower >= budgets.max_tokens
-                    || fire_admission(prepared.arena_bytes()).is_ok()
-                    || (!fits && fire_admission(0).is_err())
+                    || fire_admission(weights, prepared.arena_bytes()).is_ok()
                 {
-                    break prepared;
+                    break (prepared, weights);
                 }
                 tracing::warn!(
                     "the arena scratch for {} forward tokens ({} bytes) does not fit beside the \
@@ -1080,7 +1076,7 @@ impl Engine for Metal {
                 }
             }
 
-            fire_admission(scratch).map_err(fault)?;
+            fire_admission(weights, scratch).map_err(fault)?;
 
             prepared.set_residency(
                 experts::Plan::default()
@@ -1104,12 +1100,16 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) => {
+                Err(short @ (Fault::FitShort(_) | Fault::DoesNotFit { .. })) => {
                     let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                     if narrower >= budgets.max_tokens {
-                        return Err(fault(Fault::FitShort(short)));
+                        return Err(fault(short));
                     }
                     cut = Some(short);
+                    if fits {
+                        budgets.max_context = declared;
+                        kv_pool.set(demand(declared).map_err(fault)?);
+                    }
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }

@@ -556,6 +556,54 @@ fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     quantized(NAME, WeightKind::Rows);
 }
 
+#[test]
+fn a_narrower_mxfp8_fire_reprices_its_rows() {
+    let _device = crate::device_alone();
+    if backend_metal::device::present() {
+        let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(DSV41);
+        use super::a_refused_lane_is_refused_alone::contract_for;
+        use super::a_scattered_pool_serves_the_same_logits::Load;
+        use backend_metal::store::{accounting::Need, streamed::Shape};
+        use engine::{Budgets, Checkpoint, Engine, LoadRequest, Residency};
+        let mut residency = Residency {
+            weights_held: true,
+            ..Default::default()
+        };
+        let trace = &fixture.trace;
+        let budgets = Budgets {
+            page_size: backend_metal::api::PAGE_SIZE,
+            max_tokens: backend_metal::api::FIRE_CEILING.tokens,
+            ..Default::default()
+        };
+        let price = |width| {
+            let recipe = backend_metal::chunks::recipe(trace, &Budget::new(1, width).into());
+            Shape::of(trace, &recipe.unwrap())
+                .iter()
+                .fold(0, |n, s| n + u64::from(s.floor) * s.slot_bytes)
+        };
+        let need = Need::of(trace, budgets.max_context, u64::MAX, 0, true).unwrap();
+        let extra = price(budgets.max_tokens) - price(512);
+        assert!(extra > 0, "the wide MXFP8 fire costs more");
+        let mut boot = Load::default().into_boot(&fixture);
+        boot.budget = Budget::new(budgets.max_lanes, 512);
+        boot.budget.readouts_per_lane = poem_compiler::arena::readouts_per_lane(trace);
+        let arena = Shell::prepare(boot).unwrap().arena_bytes();
+        residency.device.budget = Some(need.weights + need.pool + arena - extra / 2);
+        let request = LoadRequest {
+            trace: trace.clone(),
+            checkpoint: Checkpoint::Path(fixture.container.clone()),
+            budgets,
+            residency,
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+        };
+        let mut metal = backend_metal::Metal::new(Default::default(), contract_for);
+        let loaded = metal.load(request).expect("the narrower MXFP8 fire fits");
+        assert!(loaded.caps.limits.max_tokens < backend_metal::api::FIRE_CEILING.tokens);
+    }
+}
+
 /// Affine 4-bit per-layer tables, their rows a block at a time.
 #[test]
 fn quantized_per_layer_tables_serve_the_whole_logits() {

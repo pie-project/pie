@@ -442,7 +442,11 @@ impl Default for Load {
 impl Load {
     /// `fixture` loaded under these settings.
     pub(super) fn boot(self, fixture: &Fixture) -> backend_metal::Result<Shell> {
-        Shell::load(Boot {
+        Shell::load(self.into_boot(fixture))
+    }
+
+    pub(super) fn into_boot(self, fixture: &Fixture) -> Boot<'_> {
+        Boot {
             trace: fixture.trace.clone(),
             contract: &fixture.contract,
             checkpoint: &fixture.container,
@@ -461,7 +465,7 @@ impl Load {
             profiles: self.profiles,
             top: backend_metal::Top::EveryRung,
             measure: self.measure,
-        })
+        }
     }
 }
 
