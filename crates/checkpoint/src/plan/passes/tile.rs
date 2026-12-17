@@ -9,8 +9,11 @@ use crate::types::{BackendKind, BufferId, DType, Encoding, QuantScheme};
 pub const CUDA_CAST_FP32_TO_BF16: &str = "cast::cast_fp32_to";
 pub const CUDA_SCALE_ROWS_BF16: &str = "cast::scale_rows";
 
+/// CUDA lands a canonical artifact in its kernels' tiled order: the repack
+/// runs on the host at load, its result kept in the blob cache.
 pub const CUDA_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_REBLOCK
+    | TILE_MAP_REPACK
     | TILE_MAP_SCALE
     | TILE_MAP_DECODE
     | TILE_MAP_BIAS

@@ -191,12 +191,10 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
             }
             if *kind == TileMapKind::Repack {
                 return Err(Error::Unsupported(format!(
-                    "this load would relayout a weight plane on the way in ({:?}), and a \
-                     serving plan does not: a repack is paid once per weight, not once per \
-                     boot. Run `ztensor import` on the source checkpoint — the \
-                     relabelling runs there, and the artifact it writes holds the plane in \
-                     the order the kernel reads.",
-                    transform.repack.map(|repack| repack.layout)
+                    "this load would relayout a weight plane on the way in ({:?}), and the \
+                     {:?} target lands no repack",
+                    transform.repack.map(|repack| repack.layout),
+                    program.target.backend
                 )));
             }
             return Err(Error::Unsupported(format!(
