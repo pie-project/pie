@@ -125,9 +125,8 @@ detect_cuda_flavor() {
     PIE_FLAVOR_REASON="NVIDIA driver $driver supports CUDA 13"
     PIE_DETECTED_FLAVOR=cuda13.0
   else
-    # CUDA 12 builds (driver floor 525) were published through 0.4.x and are
-    # no longer: pie ships the 13 ABI only, which needs the r580 driver.
-    PIE_FLAVOR_REASON="NVIDIA driver $driver is older than 580 (CUDA 13 minimum; CUDA 12 builds are no longer published)"
+    # pie ships the CUDA 13 ABI only, which needs the r580 driver.
+    PIE_FLAVOR_REASON="NVIDIA driver $driver is below 580 (the CUDA 13 minimum)"
   fi
 }
 

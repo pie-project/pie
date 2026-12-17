@@ -8,7 +8,7 @@ transcript.
 ## Run it
 
 ```bash
-pie model import Qwen/Qwen3-ASR-0.6B --deployment qwen3-asr-0.6b-u8g64-kv-bf16
+ztensor import <checkpoint> --arch qwen3_asr.poem -a size=0p6b -o qwen3-asr-0p6b.zt
 cargo build -p qwen3-asr --release   # from examples
 pie run qwen3-asr -- --audio-b64 "$(base64 < clip.wav)"
 ```

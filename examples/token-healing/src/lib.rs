@@ -105,14 +105,9 @@ async fn main(input: Input) -> Result<Output> {
     // text: a prefix test on decoded strings would break on tokens whose bytes
     // are not valid UTF-8 on their own, which is most multi-byte tokens.
     //
-    // BOTH HALVES ARE HOST QUERIES, AND THEY USED TO BE ONE `model::vocabs()`.
-    // This asked for the whole table — 248 070 records — to read the bytes of
-    // the two tokens it rolled back and then to loop over the table once more
-    // looking for a byte prefix. That is ~115 ms of a 158 ms per-launch
-    // constant (palo build log 23), paid before a single token is generated,
-    // to compute something the host can name from a table it already holds.
-    // `token_bytes` is the size of the question and `tokens_with_prefix`
-    // returns the same set the loop below produced.
+    // Both halves are host queries: `token_bytes` reads only the rolled-back
+    // tokens, and `tokens_with_prefix` names the tokens whose bytes extend the
+    // fragment from the table the host already holds.
     let split = full.len() - input.backoff;
     let fragment: Vec<u8> = model::token_bytes(&full[split..]).concat();
     if fragment.is_empty() {
