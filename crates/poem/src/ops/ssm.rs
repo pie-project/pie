@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compat::ssm::gdn_gates;
 use super::*;
 
@@ -115,6 +116,7 @@ pub fn dyn_conv(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn gated_delta(
     qkv: &Value,
     z: &Value,
@@ -145,6 +147,7 @@ pub fn gated_delta(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn kda(
     mixed: &Value,
     f: &Value,

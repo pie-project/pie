@@ -138,6 +138,7 @@ fn bind(
             let slots = (next..next + ring.footprint.slots).collect();
             next += ring.footprint.slots;
             engine::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots,
             }

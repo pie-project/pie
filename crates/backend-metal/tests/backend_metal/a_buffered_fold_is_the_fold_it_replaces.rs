@@ -476,8 +476,7 @@ fn a_gdn_buffered_fold_is_the_fold_it_replaces() {
 /// decode or a prompt piece of another sequence), answers as it does in a
 /// fire of its own: its logits, and the state its replay folds; the folding
 /// lane answers as alone too. A beam's lanes replay their lineage beside
-/// other sequences' decodes so (as backend-gpu's suite and CUDA's
-/// golden_logits state it).
+/// other sequences' decodes so (as backend-gpu's suite states it).
 #[test]
 fn a_replaying_lane_beside_a_folding_lane_answers_as_alone() {
     let _device = crate::device_alone();

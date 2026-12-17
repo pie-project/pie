@@ -6,7 +6,7 @@
 //! layer written as `<leaf>.f32`, its bf16 or f32 values widened):
 //!
 //! ```text
-//! PIE_ERNIE5_LAYER=<dir> cargo test -p backend-cpu --test backend_cpu \
+//! PIE_RELEASE_LAYER=<dir> cargo test -p backend-cpu --test backend_cpu \
 //!     ernie5 -- --ignored
 //! ```
 
@@ -75,9 +75,9 @@ fn noise(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The release's layer tensor `leaf`, off `PIE_ERNIE5_LAYER`.
+/// The release's layer tensor `leaf`, off `PIE_RELEASE_LAYER`.
 fn released(leaf: &str) -> Vec<f32> {
-    let dir = std::env::var("PIE_ERNIE5_LAYER").expect("PIE_ERNIE5_LAYER");
+    let dir = std::env::var("PIE_RELEASE_LAYER").expect("PIE_RELEASE_LAYER");
     std::fs::read(std::path::Path::new(&dir).join(format!("{leaf}.f32")))
         .expect(leaf)
         .as_chunks::<4>()
@@ -114,7 +114,8 @@ def forward(s, inputs):
     x = inputs.input("x", dtype.f32, "row", 96)
     output("y", multimax(x, s.ranges, s.ts))
 
-MODEL = model(struct(ranges = weight([4], dtype.f32), ts = weight([4], dtype.f32)), forward)
+def model():
+    return program(struct(ranges = weight([4], dtype.f32), ts = weight([4], dtype.f32)), forward)
 "#;
     // Logits across every knee: below, between and past the four ranges.
     let x: Vec<f32> = (0..3 * WIDTH).map(|i| -12.0 + i as f32 * 0.137).collect();
@@ -170,7 +171,8 @@ def forward(s, inputs):
     output("routes", routes.cast(dtype.f32))
     output("weights", weights)
 
-MODEL = model(struct(
+def model():
+    return program(struct(
     router = linear({hidden}, {experts}),
     router_1 = linear({hidden}, {experts}),
     bias = weight([{experts}], dtype.f32),
@@ -262,7 +264,8 @@ def forward(s, inputs):
     x = inputs.input("x", dtype.bf16, "row", {width})
     output("y", vha_mix(x, s.u, s.v, {heads}, {dim}).cast(dtype.f32))
 
-MODEL = model(struct(u = weight([{heads}, {RANK}]), v = weight([{heads}, {RANK}])), forward)
+def model():
+    return program(struct(u = weight([{heads}, {RANK}]), v = weight([{heads}, {RANK}])), forward)
 "#
     );
     let x = noise(11, ROWS * width);

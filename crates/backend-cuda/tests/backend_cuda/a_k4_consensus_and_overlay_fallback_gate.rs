@@ -101,8 +101,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

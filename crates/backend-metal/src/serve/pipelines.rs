@@ -581,6 +581,11 @@ impl Shell {
                     Ok(())
                 });
                 self.frozen_ahead.clear();
+                // A dry fire is never enqueued, which rewinds a fire's
+                // handles: the next binds its own from where the load
+                // sealed them, so the walk holds one fire's handles, not
+                // every fire's.
+                self.handles.rewind();
                 fired?;
                 fires += 1;
             }
@@ -653,6 +658,11 @@ impl Shell {
                     Ok(())
                 });
                 self.frozen_ahead.clear();
+                // A dry fire is never enqueued, which rewinds a fire's
+                // handles: the next binds its own from where the load
+                // sealed them, so the walk holds one fire's handles, not
+                // every fire's.
+                self.handles.rewind();
                 fired?;
                 fires += 1;
             }

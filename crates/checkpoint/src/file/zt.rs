@@ -310,14 +310,15 @@ fn canonical(
 ) -> Result<Vec<PlaneRead>, Error> {
     let mut out = Vec::with_capacity(planes.len());
     for plane in planes {
-        let encoding = match plane.path.as_str() {
-            "code" => {
-                let mut spec = spec_of_canonical(term).ok_or_else(|| {
-                    Error::Unsupported(format!(
-                        "{name}: type `{term}` names no quantization this loader decodes \
-                         out of separate planes"
-                    ))
-                })?;
+        // A format no quantization decodes (block FP8: plain e4m3 codes,
+        // their scales beside them) is read plane by plane, each its own
+        // elements.
+        let spec = match plane.path.as_str() {
+            "code" => spec_of_canonical(term),
+            _ => None,
+        };
+        let encoding = match spec {
+            Some(mut spec) => {
                 spec.channel_axis = plane
                     .shape
                     .len()
@@ -326,7 +327,7 @@ fn canonical(
                     .map(Axis);
                 Encoding::Quant(spec)
             }
-            _ => Encoding::Raw(dtype_of_leaf(plane.leaf).ok_or_else(|| {
+            None => Encoding::Raw(dtype_of_leaf(plane.leaf).ok_or_else(|| {
                 Error::Unsupported(format!(
                     "{name}: plane {:?} holds `{}`, which has no device representation",
                     plane.path, plane.leaf
@@ -355,6 +356,29 @@ fn checkpoint_format(label: &str) -> CheckpointFormat {
         "onnx" => CheckpointFormat::Onnx,
         _ => CheckpointFormat::Unknown,
     }
+}
+
+/// The plane `name` of `src`, its encoding and shape: an object of that
+/// name, else the plane of an object its name is one of (`w.scales`, the
+/// scales of `w`); none where `src` holds neither.
+pub fn plane_in(src: &ztensor::Source, name: &str) -> Option<Result<(Encoding, Vec<i64>), Error>> {
+    let read = |object: &str| {
+        let tensor = src.get(object)?;
+        match planes_of(&tensor) {
+            Ok(planes) => planes
+                .into_iter()
+                .find(|plane| plane.name == name)
+                .map(|plane| Ok((plane.encoding, plane.shape))),
+            Err(why) => Some(Err(why)),
+        }
+    };
+    std::iter::once(name.to_string())
+        .chain(
+            crate::term::plane_of(name)
+                .into_iter()
+                .map(|(object, _)| object),
+        )
+        .find_map(|object| read(&object))
 }
 
 pub fn encoding_of(tensor: &Tensor<'_>) -> Result<Encoding, Error> {

@@ -13,7 +13,8 @@ def forward(s, inputs):
     output("nh", ops.gather.reshape(ops.linear.einsum("mhd,nh->mnd", x, s.nh), [8]))
     output("hn", ops.gather.reshape(ops.linear.einsum("mhd,hn->mnd", x, s.hn), [8]))
 
-MODEL = model(struct(nh = weight([4, 3]), hn = weight([3, 4])), forward)
+def model():
+    return program(struct(nh = weight([4, 3]), hn = weight([3, 4])), forward)
 "#;
 
 /// Two rows of three heads, two wide.

@@ -223,8 +223,7 @@ fn run_nan_padded_gpu_sanitizer_gate() {
 
 #[test]
 fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

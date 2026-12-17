@@ -9,6 +9,7 @@
 //! adds nothing and the velocity is the projection of each patch's table
 //! row, layer-normed: here worked out as diffusers works it out.
 
+use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem::star::Knobs;
@@ -35,11 +36,6 @@ fn units(salt: u64, count: usize) -> Vec<f32> {
             ((seed >> 40) as i64 - (1 << 23)) as f32 / (1u64 << 24) as f32
         })
         .collect()
-}
-
-fn bf16(x: f32) -> f32 {
-    let bits = x.to_bits();
-    f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
 }
 
 /// sd35-mini's trace, its weights and activations the deployments' bf16.

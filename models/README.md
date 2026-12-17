@@ -33,6 +33,11 @@ executable or in the package that ships it, and in a checkout from here
 `--models-dir` is passed to offline tools), `.poem` packages in that overlay
 directory override or extend the shipped catalog without rebuilding Pie.
 
+`PIE_MODELS_DIR` names a models directory to read in place of the shipped
+one, by the server and the tools alike. The tests and the tuners read this
+directory of the checkout they are built in unless `PIE_MODELS_DIR` names
+another.
+
 ## Package naming
 
 1. **Flat namespace**: Do not group packages into modality/task subdirectories

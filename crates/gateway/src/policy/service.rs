@@ -267,7 +267,8 @@ impl Cluster {
         let id = req.req_id.0;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let (props, session) = match &req.message {
-            ClientMessage::LaunchProcess { props, session, .. } => (props.clone(), session.clone()),
+            ClientMessage::LaunchProcess { props, session, .. }
+            | ClientMessage::Serve { props, session, .. } => (props.clone(), session.clone()),
             _ => Default::default(),
         };
         // The prompt goes as the blocks its text hashes to.
@@ -833,7 +834,7 @@ mod tests {
     fn programs(names: &[&str]) -> Vec<(String, Vec<u8>)> {
         names
             .iter()
-            .map(|name| (name.to_string(), ::policy::testing::component(name)))
+            .map(|name| (name.to_string(), ::policy_testing::component(name)))
             .collect()
     }
 
@@ -1173,7 +1174,7 @@ mod tests {
         broken.push(("garbled".to_string(), vec![0, 1, 2, 3]));
         assert!(rig.host.reload(broken).await.is_err());
         // Two policies may not write one column.
-        let route = ::policy::testing::component("test-route");
+        let route = ::policy_testing::component("test-route");
         assert!(
             rig.host
                 .reload(vec![("a".into(), route.clone()), ("b".into(), route)])

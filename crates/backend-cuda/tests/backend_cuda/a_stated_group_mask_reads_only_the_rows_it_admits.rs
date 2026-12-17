@@ -121,8 +121,7 @@ fn fire_and_compare(graphs: Graphs) {
 
 #[test]
 fn a_stated_group_mask_reads_only_the_rows_it_admits_every_case() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     fire_and_compare(Graphs::Shaped);
@@ -133,8 +132,7 @@ fn a_stated_group_mask_reads_only_the_rows_it_admits_every_case() {
 /// lane's mask is refused by name, and the load lays no mask stretch.
 #[test]
 fn a_mask_over_an_attention_stating_none_is_refused() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = common_encoder::unstated_trace();

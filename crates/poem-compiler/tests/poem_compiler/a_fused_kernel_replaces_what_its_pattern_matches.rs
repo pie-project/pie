@@ -401,26 +401,22 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
             let q = p.rows("q", 64 * 512);
             let cache = p.cache("kv");
             let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
-            let (o, lse) = both(attn::paged(
-                &q,
-                &plan,
-                cache,
-                Some(128),
-                512,
-                1,
-                0.04,
-                true,
-                None,
-                true,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-            ));
+            let (o, lse) = both(
+                attn::paged(
+                    &q,
+                    &plan,
+                    cache,
+                    512,
+                    1,
+                    0.04,
+                    attn::PagedOpts {
+                        window: Some(128),
+                        lse: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
             let (o, lse) = if pooled {
                 let positions = p.indices("positions");
                 let requests = p.indices("requests");
@@ -439,10 +435,12 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
                         Some(&selection),
                         Some(512),
                     )
+                    .unwrap()
                 } else {
                     attn::pool_lse(
                         &q, &positions, &requests, entries, 128, 64, 512, 0.04, None, None,
                     )
+                    .unwrap()
                 };
                 attn::merge_lse(&o, &lse, &po, &plse, 64, 512)
             } else {
@@ -484,10 +482,22 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
             let q = p.rows("q", 512);
             let cache = p.cache("kv");
             let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
-            let (o, lse) = both(attn::paged(
-                &q, &plan, cache, window, 64, 8, 0.125, true, None, true, None, None, None, false,
-                None, None, None, None,
-            ));
+            let (o, lse) = both(
+                attn::paged(
+                    &q,
+                    &plan,
+                    cache,
+                    64,
+                    8,
+                    0.125,
+                    attn::PagedOpts {
+                        window,
+                        lse: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
             let out = attn::sink(&o, &lse, &p.weight("sinks", [8]), 64);
             elemwise::silu(&out);
             if scores {
@@ -895,32 +905,29 @@ fn deepseeks_attention_lands_its_output_turned_back() {
         let q = p.rows("q", 64 * 512);
         let cache = p.cache("kv");
         let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
-        let (o, lse) = both(attn::paged(
-            &q,
-            &plan,
-            cache,
-            Some(128),
-            512,
-            1,
-            0.04,
-            true,
-            None,
-            true,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            None,
-        ));
+        let (o, lse) = both(
+            attn::paged(
+                &q,
+                &plan,
+                cache,
+                512,
+                1,
+                0.04,
+                attn::PagedOpts {
+                    window: Some(128),
+                    lse: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         let positions = p.indices("positions");
         let requests = p.indices("requests");
         let entries = p.cache("entries");
         let (po, plse) = attn::pool_lse(
             &q, &positions, &requests, entries, 128, 64, 512, 0.04, None, None,
-        );
+        )
+        .unwrap();
         let (o, lse) = attn::merge_lse(&o, &lse, &po, &plse, 64, 512);
         let out = attn::sink(&o, &lse, &p.weight("sinks", [64]), 512);
         let turned = elemwise::rope(

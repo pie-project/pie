@@ -6,7 +6,10 @@ use eta_ir::op::tags;
 
 use crate::plan::{CompiledStage, LibraryOp, Region};
 
-use super::streamed::{StepKind, kernel_head, streamed_step};
+use super::rows::Rows;
+use super::streamed::{
+    STEP_FOLD, STEP_NODE, STEP_NODES, STEP_ROWS, StepKind, kernel_head, streamed_step,
+};
 use super::topk::SELECT_MAX_K;
 use super::validate::{is_library, library_op_byte, library_region_valid, used_channel_slots};
 use crate::codegen::op_view::{OpView, result_bases};
@@ -153,7 +156,7 @@ const SMALL_BODY: &str = r#"
       const uint row_at = r * last;
       for (uint j = 0u; j < kKP; ++j) top[j] = ~ulong(0);
       for (uint i = m4_group.x * m3_threads + m3_tid; i < last; i += stride) {
-        m4_sel_keep<kKP>(top, m4_sel_entry(m1_load_f(input, row_at + i, in_dtype), i));
+        m4_sel_keep<kKP>(top, m4_sel_entry(M4_TOPK_IN(row_at + i), i));
       }
       M4_SEL_GROUP()
       if (sel_simd == 0u && sel_lane == 0u) {
@@ -174,7 +177,7 @@ const SMALL_BODY: &str = r#"
       if (sel_simd == 0u && sel_lane == 0u) {
         for (uint j = 0u; j < count_k; ++j) {
           const uint index = uint(top[j] & 0xFFFFFFFFul);
-          m1_store_fd(top_values, r * kK + j, m1_load_f(input, row_at + index, in_dtype), top_dtype);
+          m1_store_fd(top_values, r * kK + j, M4_TOPK_IN(row_at + index), top_dtype);
           top_indices[ulong(r) * kK + j] = index;
         }
       }
@@ -233,7 +236,7 @@ const BODY: &str = r#"
       float held[8];
       for (uint u = 0u; u < 8u; ++u) {
         const uint i = i0 + u * m4_gthreads;
-        held[u] = i < total ? m1_load_f(input, i, in_dtype) : 0.0f;
+        held[u] = i < total ? M4_TOPK_IN(i) : 0.0f;
       }
       for (uint u = 0u; u < 8u; ++u) {
         const uint i = i0 + u * m4_gthreads;
@@ -299,7 +302,7 @@ const BODY: &str = r#"
       float held[8];
       for (uint u = 0u; u < 8u; ++u) {
         const uint i = i0 + u * m4_gthreads;
-        held[u] = i < total ? m1_load_f(input, i, in_dtype) : 0.0f;
+        held[u] = i < total ? M4_TOPK_IN(i) : 0.0f;
       }
       for (uint u = 0u; u < 8u; ++u) {
         const uint i = i0 + u * m4_gthreads;
@@ -347,7 +350,7 @@ const BODY: &str = r#"
         uint mine = 0u;
         for (uint i = chunk_begin; i < chunk_end; ++i) {
           uint flag;
-          const uint key = m4_topk_key(m1_load_f(input, row_at + i, in_dtype), flag);
+          const uint key = m4_topk_key(M4_TOPK_IN(row_at + i), flag);
           mine += (((ulong(flag) << 32) | ulong(key)) == pivot) ? 1u : 0u;
         }
         tg_scan[m3_tid] = mine;
@@ -364,7 +367,7 @@ const BODY: &str = r#"
         uint at = tg_scan[m3_tid];
         for (uint i = chunk_begin; i < chunk_end; ++i) {
           uint flag;
-          const uint key = m4_topk_key(m1_load_f(input, row_at + i, in_dtype), flag);
+          const uint key = m4_topk_key(M4_TOPK_IN(row_at + i), flag);
           if ((((ulong(flag) << 32) | ulong(key)) == pivot)) {
             if (at < remaining) {
               tg_key[total_lt + at] = pivot;
@@ -402,7 +405,7 @@ const BODY: &str = r#"
       }
       for (uint p = m3_tid; p < count_k; p += m3_threads) {
         const uint index = tg_idx[p];
-        m1_store_fd(top_values, r * kK + p, m1_load_f(input, row_at + index, in_dtype), top_dtype);
+        m1_store_fd(top_values, r * kK + p, M4_TOPK_IN(row_at + index), top_dtype);
         top_indices[ulong(r) * kK + p] = index;
       }
       threadgroup_barrier(mem_flags::mem_device);
@@ -420,6 +423,7 @@ pub fn emit_streamed_topk(
     function_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &Rows,
 ) -> Result<(String, Vec<u32>), EmitError> {
     if !is_library(region)
         || library_op_byte(region) != LibraryOp::TopK as u8
@@ -446,6 +450,24 @@ pub fn emit_streamed_topk(
     }
     let input = topk.args[0];
     let mut source = kernel_head(function_name, stage, used_channel_slots(&ops), "");
+    // Its row's elements: as stored, or, where the input is read where it
+    // lies ([`Rows`]), its chain's at that place.
+    let chain = rows
+        .read_in_place(input)
+        .map(|_| rows.chain(stage, input))
+        .unwrap_or_default();
+    if chain.is_empty() {
+        source.push_str("#define M4_TOPK_IN(at) m1_load_f(input, (at), in_dtype)\n");
+    } else {
+        source.push_str(&rows.kernel_lines(stage, &chain));
+        let from = rows
+            .read_in_place(input)
+            .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedTopK))?;
+        let _ = writeln!(
+            source,
+            "#define M4_TOPK_IN(at) float(m4_r{from}(m4_rows, (at) / last, (at) % last))"
+        );
+    }
     let _ = writeln!(source, "  constexpr uint kInput = {input}u;");
     let _ = writeln!(source, "  constexpr uint kValues = {}u;", bases[topk_node]);
     let _ = writeln!(
@@ -466,7 +488,13 @@ pub fn emit_streamed_topk(
         );
     }
     source.push_str(if small { SMALL_BODY } else { BODY });
-    source.push_str("}\n");
+    source.push_str("#undef M4_TOPK_IN\n}\n");
+    if !chain.is_empty() {
+        let at = source
+            .find("kernel void ")
+            .ok_or(EmitError::LibraryRegionAbiInvalid(RegionForm::GroupedTopK))?;
+        source.insert_str(at, &rows.functions(stage, &chain, &[]));
+    }
     let at = source
         .find("kernel void ")
         .ok_or(EmitError::LibraryRegionAbiInvalid(RegionForm::GroupedTopK))?;
@@ -480,7 +508,7 @@ pub fn emit_streamed_topk(
             streamed_step(input, StepKind::Wide),
             streamed_step(input, StepKind::Single),
         ];
-        return Ok((source, steps));
+        return Ok((source, published(steps, topk_node, &chain)));
     }
     let steps = alloc::vec![
         streamed_step(input, StepKind::Single),
@@ -495,5 +523,23 @@ pub fn emit_streamed_topk(
         streamed_step(input, StepKind::Wide),
         streamed_step(input, StepKind::Single),
     ];
-    Ok((source, steps))
+    Ok((source, published(steps, topk_node, &chain)))
+}
+
+/// The step table: `steps` alone where the input is stored; where it is
+/// read where it lies, each step naming the top-k and standing for the
+/// chain (none of it takes bytes, and what it reads is held through every
+/// step that reads it), the chain published as read where it lies.
+fn published(mut steps: Vec<u32>, topk: usize, chain: &[usize]) -> Vec<u32> {
+    if chain.is_empty() {
+        return steps;
+    }
+    let count = steps.len();
+    for step in 0..count {
+        steps.push((u32::try_from(step).unwrap_or(u32::MAX) << 8) | STEP_NODES);
+        steps.push(((topk as u32) << 8) | STEP_NODE);
+        steps.extend(chain.iter().map(|&node| ((node as u32) << 8) | STEP_FOLD));
+    }
+    steps.extend(chain.iter().map(|&node| ((node as u32) << 8) | STEP_ROWS));
+    steps
 }

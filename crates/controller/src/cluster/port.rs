@@ -1134,7 +1134,7 @@ mod tests {
     const CALL: Duration = Duration::from_secs(60 * 60);
 
     fn component(name: &str) -> Vec<u8> {
-        ::policy::testing::component(name)
+        ::policy_testing::component(name)
     }
 
     /// A port over a host whose rounds the test runs, `policy` loaded.
@@ -1409,7 +1409,7 @@ mod tests {
         let gate = |names: &[&str]| {
             let programs = names
                 .iter()
-                .map(|n| (n.to_string(), ::policy::testing::component(n)))
+                .map(|n| (n.to_string(), ::policy_testing::component(n)))
                 .collect();
             let host = Host::start(
                 programs,

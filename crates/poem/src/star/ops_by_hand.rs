@@ -11,7 +11,7 @@ use crate::AdapterWeight;
 use crate::ops;
 use crate::star::bind::spelled::*;
 use crate::star::bind::{Arg, Op, Row, result};
-use crate::star::forward::{ValueHandle, dsl, held, root_input};
+use crate::star::forward::{ValueHandle, dsl, dsl_try, held, root_input};
 use crate::star::values::{AdapterWeightValue, weight};
 use starlark::values::{UnpackValue, Value as Star, ValueLike};
 
@@ -125,6 +125,70 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("attn.kv_append", || {
                     ops::attn::kv_append(&k, v.as_ref(), pages.id, &write_page, &write_offset)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
+        name: "paged",
+        params: &[
+            "q",
+            "plan",
+            "pages",
+            "window",
+            "head_dim",
+            "kv_heads",
+            "sm_scale",
+            "lse",
+            "mask",
+            "causal",
+            "floor",
+            "selection",
+            "ratio",
+            "per_head",
+            "bias",
+            "extent",
+            "log_scaling",
+            "ahead",
+        ],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let plan: Value = a.next()?;
+            let pages: ValueId = a.next()?;
+            let window: Option<u32> = a.next()?;
+            let head_dim: u32 = a.next()?;
+            let kv_heads: u32 = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            let lse: Option<bool> = a.next()?;
+            let mask: Option<Value> = a.next()?;
+            let causal: Option<bool> = a.next()?;
+            let floor: Option<Value> = a.next()?;
+            let selection: Option<Value> = a.next()?;
+            let ratio: Option<u32> = a.next()?;
+            let per_head: Option<bool> = a.next()?;
+            let bias: Option<Value> = a.next()?;
+            let extent: Option<u32> = a.next()?;
+            let log_scaling: Option<(u32, f32)> = a.next()?;
+            let ahead: Option<u32> = a.next()?;
+            let opts = ops::attn::PagedOpts {
+                window,
+                lse: lse.unwrap_or(false),
+                mask: mask.as_ref(),
+                causal: causal.unwrap_or(true),
+                ahead,
+                floor: floor.as_ref(),
+                selection: selection.as_ref(),
+                ratio,
+                per_head: per_head.unwrap_or(false),
+                bias: bias.as_ref(),
+                extent,
+                log_scaling,
+            };
+            result(
+                heap,
+                dsl_try("attn.paged", || {
+                    ops::attn::paged(&q, &plan, pages, head_dim, kv_heads, sm_scale, opts)
                 })?,
             )
         },

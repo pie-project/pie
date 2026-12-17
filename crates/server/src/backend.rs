@@ -355,9 +355,7 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-/// The context the model at `snapshot_dir` declares, stretched by the yarn
-/// factor a deployment turns at past the config: the one the served
-/// program publishes ([`poem::meta::CONTEXT`]), else its config's.
+/// The context the served program publishes ([`poem::meta::CONTEXT`]).
 #[cfg_attr(
     not(any(feature = "backend-cuda", feature = "net")),
     allow(
@@ -365,32 +363,18 @@ fn default_disk_kv_dir(
         reason = "with no engine and no remote stages nothing loads a model"
     )
 )]
-fn declared_context(
-    snapshot_dir: &Path,
-    overrides: &runtime::engine::load::Overrides,
-) -> Option<u32> {
-    let stretch = overrides
-        .yarn
-        .map(|factor| (f64::from(factor), overrides.yarn_original.map(f64::from)));
-    let stated = runtime::catalog::served_program()
+fn declared_context() -> Option<u32> {
+    runtime::catalog::served_program()
         .and_then(|served| poem::meta::context(&served.meta()))
-        .and_then(|stated| u32::try_from(stated).ok());
-    if let Some(stated) = stated {
-        return crate::weights::stretched(f64::from(stated), stretch);
-    }
-    let config = crate::weights::config_of(snapshot_dir).ok()?;
-    crate::weights::declared_context(&config, stretch)
+        .and_then(|stated| u32::try_from(stated).ok())
 }
 
 fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
-    if snapshot_dir.is_dir()
-        || (crate::weights::is_file(snapshot_dir) && crate::weights::is_artifact_path(snapshot_dir))
-    {
+    if crate::weights::is_file(snapshot_dir) && crate::weights::is_artifact_path(snapshot_dir) {
         return Ok(());
     }
     Err(anyhow!(
-        "model {snapshot_dir:?} is neither a .zt artifact nor a snapshot directory; \
-         `ztensor import` writes the former"
+        "model {snapshot_dir:?} is no .zt artifact; `ztensor import` writes one"
     ))
 }
 
@@ -516,7 +500,7 @@ fn open_local_engine(
                 .map_err(::anyhow::Error::msg)?;
             Ok((
                 backend,
-                cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
+                cuda_budgets(max_context, declared_context()),
                 poem_ir::Platform::Cuda,
                 "cuda",
             ))
@@ -537,11 +521,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
@@ -564,11 +544,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
@@ -588,11 +564,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
@@ -622,11 +594,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
@@ -664,11 +632,7 @@ fn open_local_engine(
             let backend =
                 backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
@@ -1438,15 +1402,10 @@ fn open_gpu_endpoints(
             let kind = shard.kind().to_string();
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
-                ("cuda", _) => cuda_budgets(
-                    ctx.max_context,
-                    declared_context(ctx.snapshot_dir, ctx.overrides),
-                ),
-                (_, Some(ceiling)) => budgets_of_ceiling(
-                    ceiling,
-                    ctx.max_context,
-                    declared_context(ctx.snapshot_dir, ctx.overrides),
-                ),
+                ("cuda", _) => cuda_budgets(ctx.max_context, declared_context()),
+                (_, Some(ceiling)) => {
+                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context())
+                }
                 _ if pp_stages > 1 => {
                     let defaults = engine::Budgets::default();
                     let page_size = engine::load::CUDA_PAGE_SIZE;
@@ -1760,9 +1719,7 @@ pub(crate) fn create_cpu_shard_group(
             .with_stage_cuts(to_compiler_stage_cut(&stage_cut))
             .with_tp_per_stage(tp_per_stage.clone());
         mesh_plan.extra_experts = ctx.overrides.expert_replicas.unwrap_or(0);
-        if let Some(n) =
-            runtime::engine::load::expected_layers(ctx.snapshot_dir, &base_request.trace.name)
-        {
+        if let Some(n) = runtime::engine::load::expected_layers(&base_request.trace.name) {
             mesh_plan = mesh_plan.with_expected_layers(n);
         }
         let projected = project_all_stages(&base_request.trace, &mesh_plan)
@@ -1922,10 +1879,7 @@ pub(crate) fn create_cpu_shard_group(
                 && let engine::load::Checkpoint::Path(path) = &req.checkpoint
                 && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
             {
-                req.contract = Some(
-                    serde_json::to_string(&contract)
-                        .map_err(|e| anyhow!("the stage {s} contract does not encode: {e}"))?,
-                );
+                req.contract = Some(contract);
             }
             shard_plans.insert(
                 shard_id,
@@ -2430,9 +2384,7 @@ pub(crate) fn create_gpu_shard_group(
                 )?;
                 let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
                 let mut stage_mesh_plan = mesh_plan.clone();
-                if let Some(n) =
-                    runtime::engine::load::expected_layers(ctx.snapshot_dir, &base_req.trace.name)
-                {
+                if let Some(n) = runtime::engine::load::expected_layers(&base_req.trace.name) {
                     stage_mesh_plan = stage_mesh_plan.with_expected_layers(n);
                 }
                 let projected = project_all_stages(&base_req.trace, &stage_mesh_plan).map_err(|e| {
@@ -2744,7 +2696,7 @@ mod tests {
     fn backend_every_case() {
         the_rungs_and_ladders_are_the_engines_to_derive();
         the_pool_budget_seats_by_state_slots_not_pages();
-        an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else();
+        an_engine_takes_an_artifact_and_nothing_else();
         an_engine_without_a_disk_tier_is_handed_no_default_dir();
     }
 
@@ -2791,7 +2743,7 @@ mod tests {
         assert_eq!(capped.context_from, engine::load::ContextFrom::Stated);
     }
 
-    fn an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else() {
+    fn an_engine_takes_an_artifact_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
 
         let artifact = tmp.path().join("model.zt");
@@ -2800,7 +2752,8 @@ mod tests {
 
         let snapshot = tmp.path().join("snap");
         std::fs::create_dir(&snapshot).unwrap();
-        validate_snapshot_dir(&snapshot).unwrap();
+        let error = validate_snapshot_dir(&snapshot).unwrap_err().to_string();
+        assert!(error.contains("no .zt artifact"), "{error}");
 
         let gguf = tmp.path().join("model.gguf");
         std::fs::write(&gguf, b"GGUF").unwrap();
@@ -2810,7 +2763,7 @@ mod tests {
         let error = validate_snapshot_dir(&tmp.path().join("nope"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("neither a .zt artifact"), "{error}");
+        assert!(error.contains("no .zt artifact"), "{error}");
     }
 }
 

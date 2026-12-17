@@ -87,8 +87,7 @@ fn readback_bf16(buf: &Buffer, len: usize) -> Vec<f32> {
 
 #[test]
 fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

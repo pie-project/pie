@@ -463,6 +463,47 @@ fn trimmed(p: &mut Pieces, mut parts: Vec<(Mark, &str)>) {
     }
 }
 
+impl crate::tagged::Family for Variant {
+    const DRIVER: &'static str = "Nemotron";
+    const STOPS: &'static [&'static str] = &STOPS;
+
+    fn of_args(args: &Value) -> Result<Self, String> {
+        Variant::of_args(args)
+    }
+
+    fn think(&self) -> Option<(&'static str, &'static str)> {
+        Some((THINK_OPEN, THINK_CLOSE))
+    }
+
+    fn cue_opens(&self, req: &ChatRequest) -> bool {
+        Variant::cue_opens(self, req)
+    }
+
+    fn write(
+        &self,
+        req: &ChatRequest,
+        _images: &mut Vec<inferlet::media::Image>,
+    ) -> Result<Pieces, String> {
+        Variant::write(self, req)
+    }
+
+    fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
+        Variant::tool_call_grammar(self, tools, one)
+    }
+
+    fn calls(&self) -> crate::tagged::CallSyntax {
+        crate::tagged::CallSyntax::Tagged {
+            open: TOOL_CALL_OPEN,
+            close: TOOL_CALL_CLOSE,
+            parse: parse_call,
+        }
+    }
+
+    fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
+        crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

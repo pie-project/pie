@@ -572,18 +572,13 @@ impl Pools {
                     let restated = facts.row(index);
                     if let Some(seat) = restated.filter(|seat| seat.kv_heads != 0) {
                         let heads = u64::from(seat.kv_heads) * u64::from(seat.head_dim);
-                        // Quantized MLA rows hold a 512-wide head in
-                        // a u8 plane of the format the trace declares: its
-                        // width (a compact pool's share of it) the format's.
+                        // A u8 plane of block-scaled rows holds a head of
+                        // the width its format codes, in the format's bytes
+                        // (a compact pool's share of them).
                         let quantized_row = *dtype == Dtype::U8
-                            && heads == 512
                             && quantized.is_some_and(|f| {
-                                matches!(
-                                    f,
-                                    poem_ir::KvRows::Fp8Mla576
-                                        | poem_ir::KvRows::Mx8
-                                        | poem_ir::KvRows::Nv4
-                                ) && keys_width != 0
+                                f.columns() == heads
+                                    && keys_width != 0
                                     && f.bytes() % keys_width == 0
                             })
                             && values_width == keys_width;

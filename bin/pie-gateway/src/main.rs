@@ -30,6 +30,11 @@ struct Cli {
     /// Upstream cluster controller address (`host:port` or `unix:/path`).
     #[arg(long)]
     controller: Option<String>,
+
+    /// The address workers reach this gateway at, where a listener binds
+    /// every interface.
+    #[arg(long)]
+    advertise: Option<std::net::IpAddr>,
 }
 
 fn main() -> ExitCode {
@@ -65,6 +70,9 @@ async fn run() -> anyhow::Result<ExitCode> {
     }
     if let Some(controller) = cli.controller {
         cfg.controller = controller;
+    }
+    if let Some(advertise) = cli.advertise {
+        cfg.advertise = Some(advertise);
     }
 
     let handle = gateway::run(cfg).await?;

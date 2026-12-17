@@ -1371,37 +1371,24 @@ fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     ))
 }
 
-/// Whether `name` holds e4m3 codes beside the block exponents (or factors)
-/// a cast straight from it reads them through: DeepSeek's `{stem}.scale`
-/// (e8m0), a `{name}_scale_inv` beside, or compressed-tensors' block factors
-/// at `{stem}.weight_scale`.
-fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
-    if stored_encoding(src, name)? != Encoding::Raw(DType::E4m3) {
-        return Ok(false);
-    }
-    let inv = src.get(&format!("{name}_scale_inv")).is_some_and(|_| {
-        stored_encoding(src, &format!("{name}_scale_inv")).ok() != Some(Encoding::Raw(DType::U8))
-    });
-    let scale = name.strip_suffix(".weight").is_some_and(|stem| {
-        stored_encoding(src, &format!("{stem}.scale")).ok() == Some(Encoding::Raw(DType::E8m0))
-            || holds_block_factors(src, name, &format!("{stem}.weight_scale"))
-    });
-    Ok(inv || scale)
+/// The block factors (or exponents) beside the e4m3 codes `name` a cast
+/// straight from it reads them through, as [`checkpoint::file::fp8_block_factors`]
+/// names them; none for any other tensor.
+fn fp8_factors(src: &ztensor::Source, name: &str) -> Result<Option<String>, Error> {
+    let stored = stored_encoding(src, name)?;
+    let shape = stored_shape(src, name).unwrap_or_default();
+    Ok(checkpoint::file::fp8_block_factors(
+        name,
+        &stored,
+        &shape,
+        |n| Some((stored_encoding(src, n).ok()?, stored_shape(src, n)?)),
+    ))
 }
 
-/// Whether `scale` holds one plain factor a 128x128 block of the codes
-/// `name` (compressed-tensors' block FP8), more than the one of a tensor
-/// scaled whole.
-fn holds_block_factors(src: &ztensor::Source, name: &str, scale: &str) -> bool {
-    let (Some(codes), Some(held)) = (stored_shape(src, name), stored_shape(src, scale)) else {
-        return false;
-    };
-    let plain = matches!(
-        stored_encoding(src, scale),
-        Ok(Encoding::Raw(DType::Bf16 | DType::F32))
-    );
-    let blocks: Vec<i64> = codes.iter().map(|n| (n + 127) / 128).collect();
-    plain && codes.len() == 2 && held == blocks && held.iter().product::<i64>() > 1
+/// Whether `name` holds e4m3 codes beside the block factors a cast straight
+/// from it reads them through.
+fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
+    Ok(fp8_factors(src, name)?.is_some())
 }
 
 /// `w`, a quantized weight read from block-scaled fp8 legs `parts`: each leg
@@ -3065,7 +3052,7 @@ fn mx_planes(
 }
 
 /// Whether `w` is read at the block-FP8 of f32 factors (`e4m3tile128`) from
-/// DeepSeek's planes: e4m3 codes beside `.scale` e8m0 exponents.
+/// e4m3 codes beside `{stem}.scale` e8m0 exponents.
 fn exponents_beside(src: &ztensor::Source, w: &Weight, parts: &[String]) -> bool {
     w.dtype == Dtype::E4m3tile128
         && parts.iter().all(|part| {
@@ -3074,7 +3061,7 @@ fn exponents_beside(src: &ztensor::Source, w: &Weight, parts: &[String]) -> bool
         })
 }
 
-/// An fp8b128 weight as DeepSeek releases it: raw e4m3 `{stem}.weight` beside
+/// An fp8b128 weight stored as raw e4m3 `{stem}.weight` beside
 /// `{stem}.scale` (one e8m0 exponent a 128x128 block), landed as stored; legs
 /// join along their rows, each a whole number of blocks. Read at
 /// `e4m3tile128`, each exponent lands as its f32 factor (`2^(e - 127)`,
@@ -3180,7 +3167,7 @@ fn fp8_block_planes(
     ])
 }
 
-/// An NVFP4 weight from modelopt's planes: `{stem}.weight` (two e2m1 codes a
+/// An NVFP4 weight from its stored planes: `{stem}.weight` (two e2m1 codes a
 /// byte), `.weight_scale` (e4m3 per 16), `.weight_scale_2` (f32 tensor scale)
 /// and `.input_scale` (static activation scale). Legs joined along rows keep
 /// their own tensor scale (it lands per row) but read one activation, so the
@@ -3618,8 +3605,8 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
         read.push((source, stored));
     }
     let Some((whose, first)) = read.first() else {
-        // A table a package spells out itself (Bonsai's sign diagonals,
-        // decoded from GGUF metadata) is stored as its own constant says.
+        // A table a package spells out itself (sign diagonals decoded from
+        // GGUF metadata) is stored as its own constant says.
         if let Expr::Const { ty, .. } = expr {
             return Ok(ty.encoding.clone());
         }
@@ -3645,12 +3632,12 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
 /// The dtype a weight `w` served as its checkpoint stores it is held at,
 /// by its leg `name`: an artifact's encoding; MLX's affine codes at their
 /// width and grouping, or at bf16 where they are six bits wide; e4m3 codes
-/// by the scales beside them (block factors or ModelOpt's one scale,
-/// 128-square tiles; one a row, per-channel; e8m0
-/// exponents, MXFP8); ModelOpt's NVFP4 pairs beside their tensor scale;
-/// MXFP4 codes beside their e8m0 exponents (mlx_lm's words, Transformers'
-/// `_blocks` bytes, a release's `.weight` pairs); and a plain tensor at its
-/// own dtype.
+/// by the scales beside them (block factors or one scale a projection,
+/// 128-square tiles; one a row, per-channel; e8m0 exponents, MXFP8); NVFP4
+/// pairs beside their tensor scale; MXFP4 codes beside their e8m0 exponents
+/// (u32 words beside `.scales`, `_blocks` bytes beside `_scales`, `.weight`
+/// or `.weight_packed` pairs beside `.weight_scale`); and a plain tensor at
+/// its own dtype. Each is told by the layout of the tensors beside it.
 pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Result<Dtype, Error> {
     let illegible = |detail: String| Error::Illegible {
         name: w.name.clone(),
@@ -3679,8 +3666,8 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
     let has = |n: &str| src.get(n).is_some();
     let beside = |leaf: &str| stem.map(|s| format!("{s}.{leaf}"));
     match raw {
-        // mlx_lm's MXFP4: u32 words beside u8 e8m0 `.scales` and no
-        // `.biases`, which affine codes would hold.
+        // MXFP4 as u32 words beside u8 e8m0 `.scales` and no `.biases`,
+        // which affine codes would hold.
         DType::U32
             if stem.is_some_and(|s| {
                 !has(&format!("{s}.biases"))
@@ -3692,8 +3679,7 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Mxfp4)
         }
-        // Transformers' MXFP4: `{stem}_blocks` bytes beside u8 e8m0
-        // `{stem}_scales`.
+        // MXFP4 as `{stem}_blocks` bytes beside u8 e8m0 `{stem}_scales`.
         DType::U8
             if name.strip_suffix("_blocks").is_some_and(|s| {
                 matches!(
@@ -3704,9 +3690,9 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Mxfp4)
         }
-        // MXFP4 as a release stores it a leg at a time (MiMo-V2): e2m1 pairs
-        // beside u8 e8m0 `.weight_scale` exponents, where NVFP4's are e4m3
-        // beside a `.weight_scale_2`.
+        // MXFP4 stored a leg at a time: e2m1 pairs beside u8 e8m0
+        // `.weight_scale` exponents, where NVFP4's are e4m3 beside a
+        // `.weight_scale_2`.
         DType::U8
             if beside("weight_scale").is_some_and(|n| {
                 matches!(stored_encoding(src, &n), Ok(Encoding::Raw(DType::U8)))
@@ -3714,43 +3700,30 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Mxfp4)
         }
-        // MXFP4 as releases otherwise spell it (Ergo's banks, ERNIE 5.5's
-        // experts): e2m1 pairs (u8 or i8) beside e8m0 exponents named
-        // `{name}_scale`, `{name}.scale` or `{name}_scale_inv`, one a 32
-        // values (a sixteenth of the codes' bytes), with no tensor scale
-        // beside them as NVFP4's e4m3 ones have.
+        // MXFP4 as e2m1 pairs (u8 or i8) beside e8m0 exponents named
+        // `{name}_scale`, `{name}.scale`, `{name}_scale_inv` or
+        // `{stem}.scale`, one a 32 values (a sixteenth of the codes' bytes),
+        // with no tensor scale beside them as NVFP4's e4m3 ones have.
         DType::U8 | DType::I8
-            if ["_scale", ".scale", "_scale_inv"].iter().any(|leaf| {
-                let scale = format!("{name}{leaf}");
-                let last = |n: &str| src.get(n).and_then(|t| t.shape().last().copied());
-                matches!(
-                    stored_encoding(src, &scale),
-                    Ok(Encoding::Raw(DType::U8 | DType::E8m0))
-                ) && last(&scale).is_some_and(|c| c > 0 && last(name) == Some(16 * c))
-                    && !has(&format!("{scale}2"))
-                    && !has(&format!("{scale}_2"))
-            }) =>
+            if ["_scale", ".scale", "_scale_inv"]
+                .iter()
+                .map(|leaf| format!("{name}{leaf}"))
+                .chain(beside("scale"))
+                .any(|scale| {
+                    let last = |n: &str| src.get(n).and_then(|t| t.shape().last().copied());
+                    matches!(
+                        stored_encoding(src, &scale),
+                        Ok(Encoding::Raw(DType::U8 | DType::E8m0))
+                    ) && last(&scale).is_some_and(|c| c > 0 && last(name) == Some(16 * c))
+                        && !has(&format!("{scale}2"))
+                        && !has(&format!("{scale}_2"))
+                }) =>
         {
             Ok(Dtype::Mxfp4)
         }
-        // DeepSeek-V4's experts: the same pairs (i8) beside `{stem}.scale`.
-        DType::U8 | DType::I8
-            if beside("scale").is_some_and(|scale| {
-                let shape = |n: &str| stored_shape(src, n).unwrap_or_default();
-                matches!(
-                    stored_encoding(src, &scale),
-                    Ok(Encoding::Raw(DType::U8 | DType::E8m0))
-                ) && matches!(
-                    (&shape(name)[..], &shape(&scale)[..]),
-                    ([rows, bytes], [n, blocks]) if rows == n && *bytes == 16 * blocks
-                )
-            }) =>
-        {
-            Ok(Dtype::Mxfp4)
-        }
-        // compressed-tensors' MXFP4: e2m1 pairs as
-        // `.weight_packed` beside u8 e8m0 `.weight_scale` exponents, and no
-        // `.weight_global_scale`, which NVFP4's pairs keep beside theirs.
+        // MXFP4 as `.weight_packed` e2m1 pairs beside u8 e8m0
+        // `.weight_scale` exponents, and no `.weight_global_scale`, which
+        // NVFP4's pairs keep beside theirs.
         DType::U8
             if name.strip_suffix(".weight_packed").is_some_and(|stem| {
                 matches!(
@@ -3774,8 +3747,8 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         DType::E4m3 => {
             let inv = format!("{name}_scale_inv");
             if has(&inv) {
-                // MXFP8 releases (MiniMax-M3's) name their e8m0 exponents
-                // `_scale_inv` too; block FP8's factors are f32 or bf16.
+                // MXFP8's e8m0 exponents may be named `_scale_inv` too;
+                // block FP8's factors are f32 or bf16.
                 if matches!(
                     stored_encoding(src, &inv)?,
                     Encoding::Raw(DType::U8 | DType::E8m0)
@@ -3795,14 +3768,14 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
                     return Ok(Dtype::Mxfp8);
                 }
                 if shape.iter().product::<i64>() == 1 {
-                    // ModelOpt's one scale a projection, read as 128-square
-                    // tiles every one of which it scales.
+                    // One scale a projection, read as 128-square tiles every
+                    // one of which it scales.
                     return Ok(Dtype::E4m3tile128);
                 }
                 if shape.len() == 2 && Some(shape[0]) == rows && shape[1] == 1 {
                     return Ok(Dtype::E4m3g128);
                 }
-                if holds_block_factors(src, name, scale) {
+                if fp8_factors(src, name)?.as_deref() == Some(scale.as_str()) {
                     return Ok(Dtype::E4m3tile128);
                 }
             }
@@ -3814,8 +3787,8 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             ) {
                 return Ok(Dtype::Mxfp8);
             }
-            // DeepSeek-V4's: e8m0 exponents at `{stem}.scale`, one a block,
-            // whose extents their count tells.
+            // E8m0 exponents at `{stem}.scale`, one a block, whose extents
+            // their count tells.
             if let Some(scale) = beside("scale").filter(|n| has(n)) {
                 let codes = stored_shape(src, name).unwrap_or_default();
                 let exponents = stored_shape(src, &scale).unwrap_or_default();
@@ -3840,8 +3813,8 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             )))
         }
         DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
-        // The same stacked a bank at a time (Muse Spark's experts), the
-        // scales under `{name}_weight_scale` and `{name}_weight_scale_2`.
+        // The same stacked a bank at a time, the scales under
+        // `{name}_weight_scale` and `{name}_weight_scale_2`.
         DType::U8
             if matches!(
                 stored_encoding(src, &format!("{name}_weight_scale")),
@@ -3850,7 +3823,7 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Nvfp4)
         }
-        // compressed-tensors' NVFP4: e2m1 pairs (`.weight_packed`) beside a
+        // NVFP4 as `.weight_packed` e2m1 pairs beside a
         // `.weight_global_scale`.
         DType::U8
             if name
@@ -3870,14 +3843,14 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
 }
 
 pub(crate) fn stored_encoding(src: &ztensor::Source, name: &str) -> Result<Encoding, Error> {
-    let Some(tensor) = src.get(name) else {
-        return Err(Error::Missing(name.to_string()));
-    };
-    let illegible = |why: &dyn std::fmt::Display| Error::Illegible {
-        name: name.to_string(),
-        detail: why.to_string(),
-    };
-    checkpoint::file::encoding_of(&tensor).map_err(|why| illegible(&why))
+    match checkpoint::file::plane_in(src, name) {
+        None => Err(Error::Missing(name.to_string())),
+        Some(Ok((encoding, _))) => Ok(encoding),
+        Some(Err(why)) => Err(Error::Illegible {
+            name: name.to_string(),
+            detail: why.to_string(),
+        }),
+    }
 }
 
 fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<Expr, Error> {
@@ -4025,14 +3998,8 @@ fn padded(
 
 /// The shape the file stores `name` in, if it holds it.
 fn stored_shape(src: &ztensor::Source, name: &str) -> Option<Vec<i64>> {
-    let tensor = src.get(name)?;
-    Some(
-        tensor
-            .shape()
-            .iter()
-            .map(|extent| i64::try_from(*extent).expect("an extent no i64 holds"))
-            .collect(),
-    )
+    let (_, shape) = checkpoint::file::plane_in(src, name)?.ok()?;
+    Some(shape)
 }
 
 pub fn extents(w: &Weight) -> Vec<i64> {
@@ -4162,7 +4129,7 @@ fn channel_axis(w: &Weight) -> u8 {
 /// the bands its ranks hold), and a replicated one's first axis, as
 /// `read_concat` states it lands its parts (a checkpoint's row shards). A
 /// replicated weight panicked here, so every load of a package that reads a
-/// whole table from row shards (Qwen4's PLE n-gram table, from any layout
+/// whole table from row shards (an n-gram embedding table, from any layout
 /// but NVFP4) was refused at import.
 fn pack_axis(w: &Weight) -> u8 {
     match &w.shard {
@@ -4383,13 +4350,13 @@ mod tests {
         the_unplaced_sibling_of_that_row_still_reads_it();
         the_mlx_road_lands_the_placed_order_and_bands_its_rows();
         a_dense_row_is_untouched_by_the_guard();
-        modelopt_nvfp4_legs_land_their_codes_scales_and_a_tensor_scale_a_row();
-        deepseek_fp8_legs_land_their_codes_and_block_exponents_as_stored();
+        nvfp4_legs_land_their_codes_scales_and_a_tensor_scale_a_row();
+        fp8_legs_land_their_codes_and_block_exponents_as_stored();
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
-        deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale();
+        planes_beside_exponents_are_told_by_the_blocks_they_scale();
         mlx_codes_no_dtype_holds_are_told_and_read_as_bf16();
         banks_of_six_bit_codes_are_joined_expert_by_expert();
         block_factors_are_told_from_exponents_under_the_same_name();
@@ -4549,7 +4516,7 @@ mod tests {
     }
 
     /// e4m3 codes beside `{stem}.weight_scale` are told by what it holds: one
-    /// plain factor a 128x128 block is block FP8 (compressed-tensors'), one a
+    /// plain factor a 128x128 block is block FP8, one a
     /// row per-channel FP8, bytes a 32 MXFP8; factors of no such block are
     /// refused, under whatever name.
     fn block_factors_are_told_from_exponents_under_the_same_name() {
@@ -4616,11 +4583,11 @@ mod tests {
         }
     }
 
-    /// DeepSeek-V4's planes beside `{stem}.scale` e8m0 exponents: e4m3 codes
+    /// Planes beside `{stem}.scale` e8m0 exponents: e4m3 codes
     /// are told by the block one exponent scales (1x32, 32x32, 128x128), i8
     /// pairs beside one a 32 as MXFP4; codes beside exponents of no such
     /// block are refused.
-    fn deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale() {
+    fn planes_beside_exponents_are_told_by_the_blocks_they_scale() {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = dir.path().join("model.zt");
         let mut writer = ztensor::Writer::create(&path).expect("the container opens");
@@ -4658,9 +4625,8 @@ mod tests {
     }
 
     /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each
-    /// spelling a checkpoint stores them in (mlx_lm's u32 words beside
-    /// `.scales`, Transformers' `_blocks` beside `_scales`, a release's
-    /// `.weight` bytes beside `.weight_scale`, compressed-tensors'
+    /// spelling a checkpoint stores them in (u32 words beside `.scales`,
+    /// `_blocks` beside `_scales`, `.weight` bytes beside `.weight_scale`,
     /// `.weight_packed` beside `.weight_scale`, bytes beside `_scale`,
     /// `.scale` or `_scale_inv` a sixteenth as wide), where affine words beside
     /// bf16 `.scales` and `.biases` keep their width and grouping and NVFP4
@@ -4835,7 +4801,7 @@ mod tests {
         }
     }
 
-    fn deepseek_fp8_legs_land_their_codes_and_block_exponents_as_stored() {
+    fn fp8_legs_land_their_codes_and_block_exponents_as_stored() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
         use checkpoint::plan::{StorageTarget, compile};
@@ -4897,7 +4863,7 @@ mod tests {
         );
     }
 
-    fn modelopt_nvfp4_legs_land_their_codes_scales_and_a_tensor_scale_a_row() {
+    fn nvfp4_legs_land_their_codes_scales_and_a_tensor_scale_a_row() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
         use checkpoint::plan::{StorageTarget, compile};
@@ -5038,7 +5004,7 @@ mod tests {
         ztensor::Source::open(&path).expect("it reads back")
     }
 
-    /// llama.cpp's qwen35 GGUFs tile the GDN v-heads; un-tiling `out_proj`
+    /// A GGUF may tile the GDN v-heads; un-tiling `out_proj`
     /// gathers 128-wide column spans, which cut a K-quant's 256-wide blocks,
     /// and its legs are of two schemes.
     fn a_gather_over_k_quants_computes_over_their_decoded_values() {

@@ -94,7 +94,7 @@ struct Encoding {
     tokenizer: String,
 }
 
-/// The program's meta (`model(..., meta = ...)`).
+/// The program's meta (`program(..., meta = ...)`).
 fn meta(program: &Program) -> serde_json::Value {
     serde_json::from_str(&program.meta()).expect("meta is JSON")
 }

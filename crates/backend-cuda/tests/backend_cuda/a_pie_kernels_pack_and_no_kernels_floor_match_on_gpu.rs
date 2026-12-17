@@ -70,8 +70,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_pie_kernels_pack_and_no_kernels_floor_match_on_gpu() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

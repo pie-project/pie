@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use poem::star::{Shelf, Source};
+pub(crate) use poem_compiler::catalog::models_dirs;
 pub use poem_compiler::catalog::{Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix};
 pub use poem_compiler::identify::Unidentified;
 
@@ -38,23 +39,6 @@ impl Shipped {
 /// The models shipped, read again only where another directory is stated
 /// (`daemon::paths::set_share_dir`) or one appears.
 static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
-
-/// Where the models shipped with pie are looked for: the directory
-/// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
-/// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
-pub(crate) fn models_dirs() -> Vec<PathBuf> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        match std::env::var_os("PIE_MODELS_DIR") {
-            Some(dir) => vec![dir.into()],
-            None => daemon::paths::share_dirs("models"),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Vec::new()
-    }
-}
 
 fn read_shipped() -> Result<Arc<Shipped>, Refused> {
     let dir = models_dirs().into_iter().find(|dir| dir.is_dir());
@@ -299,14 +283,17 @@ pub fn open_entry(
         });
     }
     let path = PathBuf::from(spec);
-    let root = path.parent().unwrap_or(Path::new("."));
+    let root = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let entry = path
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
     let source = poem::star::Source::dir(root);
     match importer {
-        Some(importer) => poem::star::Program::open_read_by(&source, entry, args, importer),
+        Some(importer) => poem::star::Program::open_with_importer(&source, entry, args, importer),
         None => poem::star::Program::open_with_args(&source, entry, args),
     }
     .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
@@ -348,7 +335,7 @@ pub fn identify_entry(
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
 ) -> Result<Deployment, Unidentified> {
-    let mut shelf = Shelf::over(held_source());
+    let mut shelf = Shelf::over(held_source()).with_importers(importers());
     let stems = entries();
     let mut shut: Vec<(String, String)> = Vec::new();
     let programs = stems.iter().filter_map(|stem| {
@@ -450,27 +437,44 @@ fn held_entry(
     let source = held_source();
     Some(
         match importer {
-            Some(importer) => poem::star::Program::open_read_by(&source, &file, args, importer),
-            None => poem::star::Program::open_with_args(&source, &file, args),
+            Some(importer) => {
+                poem::star::Program::open_with_importer(&source, &file, args, importer)
+            }
+            None => poem::star::Program::open_with_importers(&source, &file, args, &importers()),
         }
         .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
 }
 
+/// The directories of importers the held entries are read by, each the
+/// `importers/` beside a models directory: the overlay's, then the shipped
+/// one's. An entry is read by the first holding its importer.
+fn importers() -> Vec<PathBuf> {
+    let overlay = OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .and_then(|o| o.dir.clone());
+    overlay
+        .into_iter()
+        .chain(shipped().dir.clone())
+        .filter_map(|models| Some(models.parent()?.join("importers")))
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
 /// Serves the architecture `arch` names under its arguments over the
-/// checkpoint at `checkpoint` (an artifact `ztensor import` wrote), as the
-/// checkpoint stores it, its kv at `args.kv_dtype`, else the model's own:
-/// the deployment every lookup by its name finds from now on. An artifact
-/// is laid out for `platform` at load; one imported for another architecture or other arguments is refused by
-/// name, and one imported from an edited program serves with a warning.
+/// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
+/// own: the deployment every lookup by its name finds from now on. A `.zt`
+/// is a container of tensors the program binds by name, each laid out for
+/// `platform` at load: arguments that read fewer of them (fewer layers)
+/// serve, and a tensor the program reads and the file lacks is refused by
+/// name. A release is read through the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
-    let said = &arch.file;
-    let source = checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     let kv = arch.kv()?;
     let program = arch.open()?;
     // Named by its entry and its arguments, as an import spells it.
@@ -479,43 +483,21 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
-    let recorded = arch.recorded_args();
-    if let Some(source) = &source {
-        source
-            .check(arch.file_name(), &recorded, "")
-            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    }
     let src = checkpoint::file::snapshot::open(checkpoint)
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
-    let formats = checkpoint::file::formats::artifact_formats(&src)
-        .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    let deployment = match formats {
-        // A canonical artifact states no layout: each platform lays its
-        // weights out, and each rank cuts its share, at load.
-        // One that records no architecture it was imported for is imported
-        // again: it is served by the one it names.
-        Some(_) if source.is_none() => {
-            return Err(Refused(format!(
-                "{checkpoint:?} states no architecture it was imported for; import it again \
-                 with `ztensor import --arch <file.poem>`"
-            )));
-        }
-        Some(formats) => {
-            let platform = platform.ok_or_else(|| {
-                Refused(format!(
-                    "{checkpoint:?} is an artifact, laid out for the platform it is served \
-                     on, and the boot names none"
-                ))
-            })?;
-            Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
-        }
-        None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
+    let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
+        let formats = checkpoint::file::formats::artifact_formats(&src)
+            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
+        let platform = platform.ok_or_else(|| {
+            Refused(format!(
+                "{checkpoint:?} is laid out at load for the platform it is served on, and \
+                 the boot names none"
+            ))
+        })?;
+        Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+    } else {
+        Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };
-    if let Some(source) = &source
-        && let Ok(Some(warning)) = source.check(arch.file_name(), &recorded, &deployment.digest())
-    {
-        tracing::warn!(?checkpoint, "{warning}");
-    }
     serve(deployment.clone());
     Ok(deployment)
 }
@@ -604,7 +586,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(
             dir.join("mine.poem"),
-            "load(\"./lib/mine.poem\", \"graph\")\nMODEL = model(struct(), graph)\n",
+            "load(\"./lib/mine.poem\", \"graph\")\ndef model():\n    return program(struct(), graph)\n",
         )
         .unwrap();
         std::fs::write(

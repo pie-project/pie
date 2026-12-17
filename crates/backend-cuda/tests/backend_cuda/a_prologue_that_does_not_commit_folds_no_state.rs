@@ -292,8 +292,7 @@ fn serve(trace: &poem::Trace, path: &Path, graphs: Graphs) -> (f32, f32) {
 
 #[test]
 fn a_prologue_that_does_not_commit_folds_no_state() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("refused-fold-micro", &Micro, Platform::Cuda);

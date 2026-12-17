@@ -22,7 +22,8 @@ def checkpoints(b, s):
         read_weight(b, l.o, "layers.{}.o.weight".format(i))
 
 e = embed(64, 16)
-MODEL = model(
+def model():
+    return program(
     struct(
         tok = tokenizer.byte_bpe(vocab = 64),
         embed = e,

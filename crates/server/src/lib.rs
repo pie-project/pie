@@ -19,6 +19,54 @@ fn return_freed_heap() {
     unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
+/// mimalloc holding no page its blocks have left: a page is committed as
+/// it is first written and given back as soon as its last block is freed.
+/// Its defaults commit a page whole when it is made and keep a freed page a
+/// second for reuse, purged only from its own thread's later calls, so the
+/// pages of the threads that go quiet after a load (its compile and warm-up
+/// workers) stay committed through serving, where the process's footprint
+/// is what the device has left beside it. On Inkling-2-Mini that held
+/// 750 MiB of heap at ready over 285 MiB of live blocks; with these the heap
+/// is 285 MiB, and decode and prefill run as fast.
+#[cfg(feature = "net")]
+#[allow(unsafe_code)]
+fn hold_no_freed_heap() {
+    // SAFETY: `mi_option_set` takes no pointers.
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// `mimalloc.h`'s `mi_option_e` (v3) entries libmimalloc-sys names none of.
+#[cfg(feature = "net")]
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+#[cfg(feature = "net")]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+
+#[cfg(all(test, feature = "net"))]
+mod allocator_tests {
+    /// The options are the ones `mimalloc.h` numbers so: the enum ends where
+    /// libmimalloc-sys says, and each reads back as set.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_freed_heap_options_are_mimallocs() {
+        assert_eq!(libmimalloc_sys::_mi_option_last, 47);
+        super::hold_no_freed_heap();
+        // SAFETY: `mi_option_get` takes no pointers.
+        unsafe {
+            assert_eq!(
+                libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY),
+                0
+            );
+            assert_eq!(
+                libmimalloc_sys::mi_option_get(super::MI_OPTION_PAGE_COMMIT_ON_DEMAND),
+                1
+            );
+        }
+    }
+}
+
 pub mod backend;
 pub mod boot;
 #[cfg(feature = "net")]

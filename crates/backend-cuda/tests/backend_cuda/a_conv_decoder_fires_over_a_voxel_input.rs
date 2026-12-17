@@ -359,8 +359,7 @@ fn a_conv_decoder_fires_over_a_voxel_input_every_case() {
 }
 
 fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping the conv decoder gate: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let dir = scratch();
@@ -595,8 +594,7 @@ fn close(lane: &str, got: &[f32], want: &[f32]) {
 }
 
 fn a_causal_conv_carries_its_frames_across_fires_in_the_lanes_slot() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping the causal conv gate: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let dir = scratch();

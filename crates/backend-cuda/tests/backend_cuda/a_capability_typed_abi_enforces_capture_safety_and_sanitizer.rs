@@ -174,8 +174,7 @@ fn run_captured_graph_sanitizer_gate() {
 
 #[test]
 fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

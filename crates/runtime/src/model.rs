@@ -185,7 +185,7 @@ fn packaged(
     let named = if placeholder {
         BTreeMap::new()
     } else {
-        let roles = &deployment.model.tokenizer.roles;
+        let roles = &deployment.model.roles;
         let named = tokenizers::Named::new(
             tokenizer.clone(),
             roles.iter().map(|(role, token)| (role, token)),
@@ -195,8 +195,7 @@ fn packaged(
     };
     if !placeholder {
         let contract = tokenizer::contract::Contract {
-            markers: deployment.markers(),
-            pinned: deployment.model.tokenizer.pinned.clone(),
+            pinned: deployment.model.pinned.clone(),
         };
         contract
             .verify(&tokenizer)
@@ -290,7 +289,7 @@ pub struct Model {
     vocab_size: u32,
     num_layers: u32,
     /// What it publishes of itself to its guests, as JSON
-    /// (`model(..., meta = ...)`), unread.
+    /// (`program(..., meta = ...)`), unread.
     meta: String,
     identity: state::ModelIdentity,
 }
@@ -576,7 +575,7 @@ impl Model {
     }
 
     /// What it publishes of itself to its guests, as JSON: its program's
-    /// `model(..., meta = ...)`, `{}` where it states none.
+    /// `program(..., meta = ...)`, `{}` where it states none.
     pub fn meta(&self) -> &str {
         &self.meta
     }

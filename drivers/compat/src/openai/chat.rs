@@ -6,7 +6,7 @@
 //! convention the open inference servers share.
 //!
 //! Supported: `messages` (system/user/assistant/tool, text and image
-//! parts), `tools` and `tool_choice` (`none`/`auto`/`required`/named),
+//! parts, an image by `data:` URL or fetched by http(s) URL), `tools` and `tool_choice` (`none`/`auto`/`required`/named),
 //! `response_format` (`text`/`json_object`/`json_schema`, and vLLM's and
 //! SGLang's `structural_tag`), `stream` and `stream_options.include_usage`,
 //! `temperature`, `top_p`, `top_k`, the penalties, vLLM's `min_tokens` and
@@ -125,8 +125,8 @@ fn push_content(
                             .and_then(|u| u.get("url").or(Some(u)))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        message.push_image(
-                            crate::image::data_url(url).map_err(|e| invalid(e, Some(param)))?,
+                        message.push_picture(
+                            crate::image::url(url).map_err(|e| invalid(e, Some(param)))?,
                         );
                     }
                     Some(other) => {

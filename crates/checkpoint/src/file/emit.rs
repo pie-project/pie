@@ -74,9 +74,11 @@ impl<'a> Object<'a> {
     }
 }
 
+/// Writes `objects` to `path` as a serving artifact, its attributes the
+/// `provenance` alone.
 pub fn write(
     path: &Path,
-    records: &Records,
+    _records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -89,7 +91,7 @@ pub fn write(
     refuse_for_space(directory, path, objects)?;
 
     let temp = partial_path(path);
-    if let Err(why) = emit(&temp, records, provenance, align, objects, fill) {
+    if let Err(why) = emit(&temp, provenance, align, objects, fill) {
         let _ = std::fs::remove_file(&temp);
         return Err(why);
     }
@@ -106,7 +108,6 @@ pub fn write(
 
 fn emit(
     target: &Path,
-    records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -129,14 +130,7 @@ fn emit(
             return Err(why);
         }
     }
-    let attributes = match super::write::serving_attributes(records, provenance) {
-        Ok(attributes) => attributes,
-        Err(why) => {
-            writer.abandon();
-            return Err(why);
-        }
-    };
-    writer.set_attributes(attributes);
+    writer.set_attributes(super::write::serving_attributes(provenance));
     writer.finish().map_err(Error::from)?;
     // Flushing a file asks for write access on Windows; unix takes either.
     std::fs::OpenOptions::new()

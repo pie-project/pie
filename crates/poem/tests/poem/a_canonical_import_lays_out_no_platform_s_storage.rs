@@ -18,7 +18,8 @@ def checkpoints(b, s):
     b.read(s.embed, "model.embed_tokens.weight")
     read_weight(b, s.head, "lm_head.weight")
 
-MODEL = model(struct(embed = embed(64, 128), head = linear(128, 64)), forward, checkpoints = checkpoints)
+def model():
+    return program(struct(embed = embed(64, 128), head = linear(128, 64)), forward, checkpoints = checkpoints)
 "#;
 
 fn release(dir: &std::path::Path) -> ztensor::Source {
@@ -84,7 +85,8 @@ def forward(s, inputs):
 def checkpoints(b, s):
     b.read(s.head, "lm_head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         route = embed(2, 2, dtype.bf16, values = [1.0, 0.0, 0.0, 1.0]),
         head = linear(2, 2),

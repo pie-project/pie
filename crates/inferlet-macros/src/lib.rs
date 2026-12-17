@@ -72,23 +72,11 @@ pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     input_fn.sig.ident = inner_fn_name.clone();
 
+    let name_section = name_section();
     let expanded = quote! {
         #input_fn
 
-        // The name the program installs under, whatever its file is called.
-        const __PIE_NAME_TEXT: &str = env!("CARGO_PKG_NAME");
-        #[used]
-        #[unsafe(link_section = "pie.name")]
-        static __PIE_NAME: [u8; __PIE_NAME_TEXT.len()] = {
-            let text = __PIE_NAME_TEXT.as_bytes();
-            let mut bytes = [0u8; __PIE_NAME_TEXT.len()];
-            let mut i = 0;
-            while i < bytes.len() {
-                bytes[i] = text[i];
-                i += 1;
-            }
-            bytes
-        };
+        #name_section
 
         struct __PieMain;
 
@@ -171,23 +159,11 @@ pub fn driver(_attr: TokenStream, item: TokenStream) -> TokenStream {
         call
     };
 
+    let name_section = name_section();
     let expanded = quote! {
         #input_fn
 
-        // The name the program installs under, whatever its file is called.
-        const __PIE_NAME_TEXT: &str = env!("CARGO_PKG_NAME");
-        #[used]
-        #[unsafe(link_section = "pie.name")]
-        static __PIE_NAME: [u8; __PIE_NAME_TEXT.len()] = {
-            let text = __PIE_NAME_TEXT.as_bytes();
-            let mut bytes = [0u8; __PIE_NAME_TEXT.len()];
-            let mut i = 0;
-            while i < bytes.len() {
-                bytes[i] = text[i];
-                i += 1;
-            }
-            bytes
-        };
+        #name_section
 
         struct __PieDriver;
 
@@ -203,4 +179,24 @@ pub fn driver(_attr: TokenStream, item: TokenStream) -> TokenStream {
         ::inferlet::driver_world::export_driver!(__PieDriver with_types_in ::inferlet::driver_world);
     };
     expanded.into()
+}
+
+/// The `pie.name` section: the name the program installs under, whatever its
+/// file is called.
+fn name_section() -> impl quote::ToTokens {
+    quote! {
+        const __PIE_NAME_TEXT: &str = env!("CARGO_PKG_NAME");
+        #[used]
+        #[unsafe(link_section = "pie.name")]
+        static __PIE_NAME: [u8; __PIE_NAME_TEXT.len()] = {
+            let text = __PIE_NAME_TEXT.as_bytes();
+            let mut bytes = [0u8; __PIE_NAME_TEXT.len()];
+            let mut i = 0;
+            while i < bytes.len() {
+                bytes[i] = text[i];
+                i += 1;
+            }
+            bytes
+        };
+    }
 }

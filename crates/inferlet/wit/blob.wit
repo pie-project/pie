@@ -12,5 +12,9 @@ interface blob {
         /// At most `max-len` bytes from `offset`; fewer at the end.
         read: func(offset: u64, max-len: u32) -> list<u8>;
         bytes: func() -> list<u8>;
+        /// Where `needle` first starts at or after `start`, searched where
+        /// the bytes are: a guest finds a form's boundaries without reading
+        /// the parts between them.
+        find: func(needle: list<u8>, start: u64) -> option<u64>;
     }
 }

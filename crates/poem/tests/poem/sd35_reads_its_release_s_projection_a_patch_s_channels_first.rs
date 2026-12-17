@@ -24,7 +24,8 @@ def read(reads, s):
     reads.read(s.embed, "embed.weight")
     read_patch_out(reads, s.proj, "proj_out", 16, 2)
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(8, 4), proj = linear(4, 64, bias = True)),
     forward,
     checkpoints = lambda b, s: [checkpoint("hf", recognizes = lambda ckpt: has("proj_out.weight"), extra = via(read))],

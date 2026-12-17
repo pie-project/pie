@@ -1,5 +1,5 @@
 //! What a program publishes of its model to its guests
-//! (`model(..., meta = {...})`), as one JSON object the host passes on
+//! (`program(..., meta = {...})`), as one JSON object the host passes on
 //! unread, but for [`CONTEXT`], the context the model serves, which sizes
 //! its budgets.
 

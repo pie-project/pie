@@ -1,8 +1,6 @@
 #![allow(unsafe_code)]
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -27,7 +25,7 @@ use crate::serve::{Attached, Boot, Landed, Lane, Seated, Shell, StepView};
 use crate::settle::Done;
 use crate::weights::AdapterPlane;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceBoot {
@@ -875,7 +873,7 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
-            contract: _,
+            contract,
         } = request;
 
         if ordinal > 0 {
@@ -890,7 +888,10 @@ impl Engine for Metal {
                     .into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
         let (working_set, outside, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;

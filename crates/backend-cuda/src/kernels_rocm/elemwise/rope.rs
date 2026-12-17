@@ -633,8 +633,9 @@ pub fn blocked(
     )
 }
 
-/// Qwen2-VL's text form: pair `i` turns at the head's own frequency by the
-/// axis whose section holds it.
+/// Pair `i` turns at the head's own frequency, `theta^(-2i / rotary_dim)`,
+/// by the temporal position for the first `s0` pairs, the row's for the
+/// next `s1`, the column's for the next `s2`, the temporal one past them.
 #[allow(clippy::too_many_arguments)]
 pub fn sections(
     ctx: &Ctx,

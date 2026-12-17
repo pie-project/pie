@@ -1,7 +1,7 @@
 //! What the wafer does not run, refused by name at load or submit: one table, so nothing it
 //! cannot serve is silently dropped.
 
-use poem_ir::{Attn, BankKind, Dtype, Gather, Operands, Operation, Trace};
+use poem_ir::{BankKind, Dtype, Trace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -76,6 +76,13 @@ fn affine(trace: &Trace, p: &poem_ir::Param) -> bool {
         })
 }
 
+/// What a trace may ask of the wafer beyond the ops every backend runs: none. No tile pools a
+/// lane's rows to one (an alias of another row would read the wrong one), nor runs
+/// relative-position or channel attention (a plain attention over the clip would silently stand
+/// in for it), and no stage fills each token row's image mark (a zero read in its place would
+/// leave the rows a model fills itself unfilled).
+const SERVES: &[poem_exec::Feature] = &[];
+
 /// The first thing `trace` states that the wafer does not run, refused before anything compiles.
 /// An adapter bank is not: the model's own weights run without one, and an adapter a registration
 /// or a lane names is refused where it is named.
@@ -87,27 +94,8 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
-    // (a lane's rows pooled to one: no tile does it, and an alias of another row would read the
-    // wrong one; nor does one run relative-position or channel attention, which a plain attention
-    // over the clip would silently stand in for)
-    if let Some(node) = trace.nodes.iter().find(|n| {
-        matches!(
-            n.op,
-            Operation::Gather(Gather::SegmentPool { .. })
-                | Operation::Attn(Attn::RelPos { .. } | Attn::Channel { .. })
-        )
-    }) {
-        return Err(Refusal::Op(node.op.name()));
-    }
-    // (each token row's image mark: no stage fills it, and a zero read in its place would
-    // leave the rows a model fills itself unfilled)
-    if trace.values.iter().any(|decl| {
-        matches!(
-            decl.def,
-            poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
-        )
-    }) {
-        return Err(Refusal::Op("inputs.image_marks"));
+    if let Err(poem_exec::KernelError::Unsupported { op }) = poem_exec::admit(trace, SERVES) {
+        return Err(Refusal::Op(op));
     }
     match trace
         .params
@@ -150,7 +138,8 @@ mod tests {
                 None,
                 None,
                 None,
-            );
+            )
+            .unwrap();
             poem::output("o", &o, Some(&grid));
         }
     }

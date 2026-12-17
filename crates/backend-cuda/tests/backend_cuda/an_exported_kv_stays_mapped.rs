@@ -30,8 +30,7 @@ fn an_exported_kv_stays_mapped() {
         cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice,
     };
 
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(

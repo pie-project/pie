@@ -551,8 +551,8 @@ fn routed(
         }
         // Each bank is planned by its own expert count (its `BankPlan`
         // states it, and its stride is divided out of it): a drafter's banks
-        // may route over other experts than the trunk's (DeepSeek-V4.1's
-        // DSpark stages over 128, its trunk over 384).
+        // may route over another expert count than the trunk's (a drafter
+        // stage of 128 experts beside a trunk of 384).
         if dense {
             let plane = bytes[at];
             if plane == 0 || !plane.is_multiple_of(u64::from(experts)) {

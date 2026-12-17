@@ -36,7 +36,8 @@ def checkpoints(b, s):
         checkpoint("mlx", recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"), extra = read_mlx),
     ]
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), vision = linear(16, 16)),
     forward,
     checkpoints = checkpoints,

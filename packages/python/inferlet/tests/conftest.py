@@ -234,11 +234,11 @@ def _make_session(spy: SessionSpy) -> types.ModuleType:
     async def receive() -> str | None:
         return spy.to_receive.pop(0) if spy.to_receive else None
 
-    def send_file(data: bytes, name: str | None) -> None:
-        spy.sent_files.append((data, name))
+    def send_file(data, name: str | None) -> None:
+        spy.sent_files.append((data.bytes(), name))
 
-    async def receive_file() -> bytes | None:
-        return spy.files_to_receive.pop(0) if spy.files_to_receive else None
+    async def receive_file():
+        return BlobStub(spy.files_to_receive.pop(0)) if spy.files_to_receive else None
 
     m.HandleKind = enum.Enum("HandleKind", ["WORKING_SET", "MATCHER", "FRAMES", "PCM"])
     for case in ("WorkingSet", "Matcher", "Frames", "Pcm"):
@@ -544,11 +544,31 @@ class ImageStub:
         return MergedGridStub(1, 2, 3)
 
 
+class AudioStub:
+    @classmethod
+    def decode(cls, b):
+        if not b.data:
+            raise WitErr("empty audio")
+        return cls()
+
+    def digest(self):
+        return b"\x01\x02"
+
+    def mels(self):
+        return 128
+
+    def frames(self):
+        return 3
+
+    def seconds(self):
+        return 0.03
+
+
 def _make_media() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.media")
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
-    m.Audio = ImageStub
+    m.Audio = AudioStub
     return m
 
 
@@ -575,6 +595,9 @@ class BlobStub:
     @classmethod
     def from_bytes(cls, data: bytes, content_type: str):
         return cls(bytes(data))
+
+    def bytes(self) -> bytes:
+        return self.data
 
 
 # ---------------------------------------------------------------------------

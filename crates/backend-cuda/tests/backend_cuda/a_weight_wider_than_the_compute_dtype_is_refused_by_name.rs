@@ -24,8 +24,8 @@ const CEILING: u32 = 64;
 const CONTEXT: u32 = 64;
 const PAGE: u32 = 16;
 const PROMPT: &[u32] = &[0, 5, 7, 9, 2];
-/// ESM-2 35M two layers deep: an encoder of this redesign whose rows the
-/// shell reads back, so a fire's values can be looked at at all.
+/// ESM-2 35M two layers deep: an encoder whose rows the shell reads
+/// back, so a fire's values can be looked at at all.
 const ENTRY: &str = "esm2.poem";
 
 struct Scratch(PathBuf);
@@ -220,8 +220,7 @@ fn scratch(what: &str) -> (Scratch, PathBuf) {
 
 #[test]
 fn a_weight_wider_than_the_compute_dtype_is_refused_by_name() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let (scratch, ckpt) = scratch("wide");
@@ -252,8 +251,7 @@ fn a_weight_wider_than_the_compute_dtype_is_refused_by_name() {
 /// take and the host agrees with.
 #[test]
 fn a_release_s_f32_bytes_are_read_over_at_load() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let (scratch, ckpt) = scratch("read-over");

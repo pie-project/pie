@@ -67,7 +67,7 @@ impl Rig {
             ..Config::default()
         });
         let imports = host
-            .load(policy, &::policy::testing::component(policy))
+            .load(policy, &::policy_testing::component(policy))
             .unwrap();
         Self {
             host,

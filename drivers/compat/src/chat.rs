@@ -91,6 +91,19 @@ impl ChatProtocol {
         }
     }
 
+    /// A failure of the server's own (the host's, a model's load) in this
+    /// protocol's error shape: overloaded where the host had no room just
+    /// now ([`crate::error::exhausted`]).
+    pub fn server(&self, message: impl Into<String>) -> ApiError {
+        match self {
+            Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {
+                ApiError::openai_server(message)
+            }
+            Self::Anthropic => ApiError::anthropic_server(message),
+            Self::Gemini { .. } => ApiError::gemini_server(message),
+        }
+    }
+
     /// The reply is frames rather than one body.
     pub fn streams(&self, req: &ChatRequest) -> bool {
         match self {

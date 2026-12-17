@@ -102,7 +102,12 @@ fn a_routed_bank_holds_each_row_s_scale_over_its_spans() {
             value.to_le_bytes()[i % 4]
         });
     }
-    let sink = imported_as_stored("glm4(experts=16,layers=4,size=v4p5_air)", 2, &dir.0);
+    let sink = imported_as_stored(
+        "glm4(experts=16,layers=4,size=v4p5_air)",
+        2,
+        &dir.0,
+        &["layers.1.mlp.gate", "layers.1.mlp.gate.scales"],
+    );
     let (rows, cols) = (
         usize::try_from(INTER).unwrap(),
         usize::try_from(HIDDEN).unwrap(),

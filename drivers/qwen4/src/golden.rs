@@ -49,8 +49,8 @@ fn encode(text: &str) -> Vec<u32> {
 }
 
 /// A run of a prompt, its marks kept.
-fn marked(run: &[(Mark, &str)]) -> Vec<u32> {
-    golden::encode(tokenizer(), run)
+fn marked(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
+    Ok(golden::encode(tokenizer(), run))
 }
 
 /// A token's own bytes, a character it splits left split, as the model's
@@ -150,7 +150,10 @@ fn a_forced_call_is_held_to_the_protocols_syntax() {
     let s = specials();
     let takes = |name: &str, arguments: &str, cut: usize| {
         let turn = template::assistant("", [].into_iter(), &[(name, arguments)]).unwrap();
-        let tokens: Vec<u32> = turn.iter().flat_map(|piece| piece.encode(marked)).collect();
+        let tokens: Vec<u32> = turn
+            .iter()
+            .flat_map(|piece| piece.encode(marked).unwrap())
+            .collect();
         let at = |token: u32| tokens.iter().position(|&t| t == token).unwrap();
         let body = &tokens[at(s.call_open) + 1..at(s.call_close) - cut];
         let mut matcher =

@@ -62,17 +62,14 @@ pub const EXCLUSIVE: [&str; 0] = [];
 
 pub const GROUPED: [&str; 1] = ["fused.lora_shrink_expand"];
 
-/// The post-anchor kernels a load annotates whatever else it generates,
-/// and ahead of a join's branches laid side by side: each the only reader
-/// of something its span holds, so no region or primitive serves the span
-/// without it (a window held above a replay floor, which only the fused
-/// pool attention reads).
-pub const SOLE_READERS: [&str; 1] = ["fused.pool_attention_floored"];
-
-/// Whether `spec` is one of the [`SOLE_READERS`].
+/// Whether `spec` is a post-anchor kernel a load annotates whatever else it
+/// generates, and ahead of a join's branches laid side by side: one its
+/// manifest declares the only reader of something its span holds
+/// ([`poem_ir::KernelSpec::sole_reader`]), so no region or primitive serves
+/// the span without it.
 #[must_use]
 pub fn sole_reader(spec: &poem_ir::KernelSpec) -> bool {
-    spec.stage == poem_ir::KernelStage::PostAnchor && SOLE_READERS.contains(&spec.symbol.as_str())
+    spec.stage == poem_ir::KernelStage::PostAnchor && spec.sole_reader
 }
 
 /// Whether a load annotates the post-anchor `spec` after its generated
@@ -252,7 +249,7 @@ mod tests {
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -294,7 +291,7 @@ mod tests {
                 .collect();
         let empty = std::collections::BTreeMap::new();
         let swept =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 let mut found = Vec::new();
                 let covered =
                     poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
@@ -387,7 +384,7 @@ mod tests {
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -398,7 +395,7 @@ mod tests {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let unfit: Vec<String> =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -475,7 +472,7 @@ mod tests {
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -486,7 +483,7 @@ mod tests {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let refused: std::collections::BTreeSet<String> =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -693,7 +690,7 @@ mod tests {
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
         for row in
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS))
         {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
@@ -767,7 +764,7 @@ mod tests {
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -782,7 +779,7 @@ mod tests {
         let empty = std::collections::BTreeMap::new();
         // Each deployment's region reads the arena holds and those it lands
         // over, or its name where it is not planned; none where no region.
-        let swept = poem_compiler::catalog::sweep_over(
+        let swept = poem_compiler::testing::sweep_over(
             rows,
             poem_ir::Platform::Cuda,
             |row, trace| -> Option<Result<(usize, Vec<String>), String>> {

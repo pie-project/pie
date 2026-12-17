@@ -55,7 +55,8 @@ def forward(s, inputs):
         x = l.p_down(ops.elemwise.silu(l.p_ia3(x)))
     output("logits", s.head(x))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     );
     let files = [
@@ -217,8 +218,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn peft_cover_uncovered_fallback_cpu_parity_and_sixteen_concurrent_adapters() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = peft_trace();

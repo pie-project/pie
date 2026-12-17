@@ -622,6 +622,7 @@ impl Context {
                 gate: RefCell::new(None),
                 fenced: std::cell::Cell::new(false),
                 signalled: None,
+                sparse: self.sparse.get().cloned(),
             })
         }
         #[cfg(not(target_vendor = "apple"))]
@@ -677,6 +678,11 @@ pub struct Frame {
         Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
         u64,
     )>,
+    /// The mapping side, whose batches landing behind the encode
+    /// ([`super::sparse::Sparse::land_behind`]) a buffer settles before it
+    /// is committed.
+    #[cfg(target_vendor = "apple")]
+    sparse: Option<std::sync::Arc<super::sparse::Sparse>>,
 }
 
 // SAFETY: a `Frame` is created, encoded into and committed on one thread —
@@ -692,6 +698,13 @@ impl Frame {
             .borrow()
             .clone()
             .expect("the pass is open until `commit` closes it")
+    }
+
+    /// Whether committing now would not wait for a mapping batch landing
+    /// behind the encode ([`super::sparse::Sparse::land_behind`]).
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn settled(&self) -> bool {
+        self.sparse.as_ref().is_none_or(|sparse| sparse.settled())
     }
 
     /// Has `then` run once this frame's buffer is committed; a frame dropped
@@ -747,7 +760,7 @@ impl Frame {
             why: "the command buffer would not open a compute pass".to_string(),
         })?;
         declare(&encoder, &self.indirect);
-        self.commit_through_gate(&head);
+        self.commit_through_gate(&head)?;
         for then in self.committed.borrow_mut().drain(..) {
             then();
         }
@@ -762,11 +775,18 @@ impl Frame {
     /// behind where there is one, so it reaches the GPU only once the peers
     /// published (the GPU never waits on a peer that is merely slow).
     #[cfg(target_vendor = "apple")]
-    fn commit_through_gate(&self, buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>) {
+    fn commit_through_gate(
+        &self,
+        buffer: &Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) -> Result<()> {
+        if let Some(sparse) = &self.sparse {
+            sparse.settle()?;
+        }
         match self.gate.borrow_mut().take() {
             Some(gate) => gate.seal(buffer.clone()),
             None => buffer.commit(),
         }
+        Ok(())
     }
 
     /// Splits the frame at a TP exchange (see [`crate::tp`]): the GPU signals
@@ -792,7 +812,7 @@ impl Frame {
             call: "commandBuffer",
             why: "the queue would not open the buffer past a TP exchange".to_string(),
         })?;
-        self.commit_through_gate(&head);
+        self.commit_through_gate(&head)?;
         for then in self.committed.borrow_mut().drain(..) {
             then();
         }
@@ -813,14 +833,14 @@ impl Frame {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn commit_buffer(&mut self) -> Retained<ProtocolObject<dyn MTLCommandBuffer>> {
+    fn commit_buffer(&mut self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.end_pass();
         let buffer = self.buffer.get_mut().clone();
-        self.commit_through_gate(&buffer);
+        self.commit_through_gate(&buffer)?;
         for then in self.committed.get_mut().drain(..) {
             then();
         }
-        buffer
+        Ok(buffer)
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1517,7 +1537,7 @@ impl Frame {
     pub fn commit(mut self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
-            let buffer = self.commit_buffer();
+            let buffer = self.commit_buffer()?;
             buffer.waitUntilCompleted();
             for buffer in self.flushed.get_mut().iter().chain([&buffer]) {
                 if let Some(error) = buffer.error() {
@@ -1539,7 +1559,7 @@ impl Frame {
     pub fn commit_timed(mut self) -> Result<f64> {
         #[cfg(target_vendor = "apple")]
         {
-            let buffer = self.commit_buffer();
+            let buffer = self.commit_buffer()?;
             buffer.waitUntilCompleted();
             for buffer in self.flushed.get_mut().iter().chain([&buffer]) {
                 if let Some(error) = buffer.error() {
@@ -1614,7 +1634,7 @@ impl Frame {
                 }
             }
             Ok(Pending {
-                buffer: self.commit_buffer(),
+                buffer: self.commit_buffer()?,
                 flushed,
                 landing,
                 #[cfg(feature = "fault-injection")]
@@ -1634,6 +1654,11 @@ impl Drop for Frame {
         #[cfg(target_vendor = "apple")]
         {
             self.end_pass();
+            // What it may commit below reads tiles mapped for it: they land
+            // first (a batch that never lands is said by the next settle).
+            if let Some(sparse) = &self.sparse {
+                let _ = sparse.settle();
+            }
             // A buffer enqueued behind a TP exchange holds every buffer after
             // it in the queue until it is committed: a frame dropped past an
             // exchange (its step refused while encoding) still hands it to

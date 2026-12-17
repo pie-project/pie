@@ -8,14 +8,14 @@
 //!
 //! Supported: `input` as a string or as message / `function_call` /
 //! `function_call_output` items (a user message's `input_image` parts as
-//! base64 `data:` URLs), `instructions`, function `tools`,
+//! base64 `data:` URLs or http(s) URLs, fetched), `instructions`, function `tools`,
 //! `tool_choice`, `text.format` (`text`/`json_object`/`json_schema`),
 //! `reasoning.effort` (read as Chat Completions' `reasoning_effort`), `max_output_tokens`,
 //! `temperature`, `top_p`, `top_k`, `stream`.
 //!
 //! Refused with 400: `previous_response_id` (this server keeps no
 //! conversation state), input parts other than text and images, an image by
-//! `file_id` or remote URL, and built-in tool types.
+//! `file_id` or by a URL neither `data:` nor http(s), and built-in tool types.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,8 +69,8 @@ fn push_content(message: &mut Message, content: &Value, what: &str) -> Result<()
                             .and_then(|u| u.get("url").or(Some(u)))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        message.push_image(
-                            crate::image::data_url(url)
+                        message.push_picture(
+                            crate::image::url(url)
                                 .map_err(|e| invalid(format!("{what}: {e}"), Some("input")))?,
                         );
                     }
@@ -667,12 +667,19 @@ mod tests {
     }
 
     #[test]
-    fn an_image_by_file_id_or_url_or_off_a_user_turn_is_refused() {
+    fn an_http_image_is_fetched_and_one_by_file_id_or_another_url_or_off_a_user_turn_is_refused() {
+        let remote = turn(
+            "user",
+            json!([{"type": "input_image", "image_url": "https://example.com/a.png"}]),
+        )
+        .expect("an http(s) image is fetched");
+        let user = remote.messages.last().unwrap();
+        assert_eq!(user.remote, [(0, "https://example.com/a.png".to_string())]);
         for (role, part) in [
             ("user", json!({"type": "input_image", "file_id": "file-1"})),
             (
                 "user",
-                json!({"type": "input_image", "image_url": "https://example.com/a.png"}),
+                json!({"type": "input_image", "image_url": "ftp://example.com/a.png"}),
             ),
             (
                 "assistant",

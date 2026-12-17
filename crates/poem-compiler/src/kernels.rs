@@ -687,16 +687,12 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
+        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers
-                            && row.model.mini
-                            && !cur.model.mini)
-                    {
+                    if row.model.layers < cur.model.layers {
                         *cur = row;
                     }
                 })
@@ -752,16 +748,12 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
+        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers
-                            && row.model.mini
-                            && !cur.model.mini)
-                    {
+                    if row.model.layers < cur.model.layers {
                         *cur = row;
                     }
                 })

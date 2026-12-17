@@ -400,8 +400,7 @@ fn served_from(
 #[test]
 fn a_synthesized_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     for model in MODELS {
@@ -439,8 +438,7 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
 #[test]
 fn an_anchored_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
@@ -487,8 +485,7 @@ fn an_anchored_region_serves_the_logits_of_its_ops() {
 #[test]
 fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
@@ -629,8 +626,7 @@ const ANCHORED: [(&str, &[u32], bool); 4] = [
 #[test]
 fn two_models_served_at_once_answer_what_each_answers_alone() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixtures: Vec<Fixture> = MODELS[..2].iter().copied().map(fixture).collect();
@@ -665,8 +661,7 @@ fn two_models_served_at_once_answer_what_each_answers_alone() {
 #[test]
 fn a_second_load_times_no_decode_product_again() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     // One of each family: dots3's loads time none.

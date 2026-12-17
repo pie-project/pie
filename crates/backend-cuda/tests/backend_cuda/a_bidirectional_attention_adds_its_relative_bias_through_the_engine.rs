@@ -58,16 +58,14 @@ fn a_bidirectional_attention_adds_its_relative_bias_through_the_engine_every_cas
 }
 
 fn three_lanes_of_unequal_length_land_the_host_reference() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     fire_and_compare(Graphs::Shaped);
 }
 
 fn the_same_fire_lands_the_host_reference_from_an_armed_body() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     fire_and_compare(Graphs::On);

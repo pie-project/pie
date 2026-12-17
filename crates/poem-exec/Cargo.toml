@@ -24,5 +24,5 @@ poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", defa
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 
 [dev-dependencies]
-poem = { package = "pie-poem", path = "../poem" }
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["star"] }

@@ -244,7 +244,7 @@ const APART_OPEN: [&str; 1] = ["muse_glimmer(layers=8,size=30b)-bf16-kv-bf16"];
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]
 fn the_open_rows_answer_apart_what_they_answer_joined() {
-    if !backend_cuda::device::present() {
+    if !crate::common::require_device() {
         return;
     }
     for name in APART_OPEN {
@@ -254,8 +254,7 @@ fn the_open_rows_answer_apart_what_they_answer_joined() {
 
 #[test]
 fn a_joined_projection_answers_what_its_legs_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let failed: Vec<String> = ROWS

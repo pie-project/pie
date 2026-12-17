@@ -12,6 +12,8 @@ pub struct Prompt {
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
     pub thinking: bool,
+    /// How many tokens stand ahead of a completion's text.
+    pub prefix: usize,
 }
 
 /// Whether `req` asks for a thinking answer or for none, where it says.
@@ -43,6 +45,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
     let mut ends = Vec::new();
     let mut thinking = false;
+    let mut ahead = 0;
     if let Some(ids) = &req.prompt_tokens {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
@@ -51,6 +54,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         let prefix = t.prefix();
         let body = t.encode(raw);
         if !body.starts_with(&prefix) {
+            ahead = prefix.len();
             tokens.extend(prefix);
         }
         tokens.extend(body);
@@ -118,14 +122,15 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens.extend(cue);
         thinking = opens;
     }
-    // The prefill needs at least one token.
+    // The prefill needs at least one token: an empty prompt is the bos.
     if tokens.is_empty() {
-        tokens.push(0);
+        tokens.push(t.specials.bos);
     }
     Ok(Prompt {
         tokens,
         ends,
         thinking,
+        prefix: ahead,
     })
 }
 

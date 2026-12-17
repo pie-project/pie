@@ -60,6 +60,16 @@ pub trait Observer {
     fn on_convert_finish(&mut self) {}
 }
 
+/// The tensors a source checkpoint (a snapshot directory) or a `.zt` holds.
+pub(crate) fn checkpoint_metadata(path: &Path) -> Result<checkpoint::file::Metadata> {
+    let read = if path.is_dir() {
+        checkpoint::file::read::parse_metadata(path)
+    } else {
+        checkpoint::file::zt::parse(path)
+    };
+    read.map_err(|error| anyhow!("reading {path:?}: {error}"))
+}
+
 #[cfg(test)]
 pub struct NoopObserver;
 
@@ -114,7 +124,7 @@ fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<S
     let entry = &spec.arch.file;
     let program = spec
         .arch
-        .open_read_by(spec.importer.as_deref())
+        .open_with_importer(spec.importer.as_deref())
         .map_err(|why| anyhow!("--arch {}", why.0))?;
     let stem = entry_stem(program.entry());
     let deployment =
@@ -222,7 +232,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .unwrap_or_default()
     );
 
-    let records = records_of_deployment(deployment, arch)?;
+    let records = checkpoint::layout::Records::canonical();
     let final_out = entry_path(&out_file, &entry_of(deployment)?, args.out.as_deref());
 
     let clobbered: Vec<&str> = metadata
@@ -380,7 +390,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map(|raw| raw.span_bytes)
         .sum();
 
-    let groups = groups_of(&landing)?;
+    let groups = groups_of(&landing, &declared)?;
     let entries = merge_order(plan.as_ref(), &split.copies, &meta, None, &groups);
     let ordered = plan.as_ref().is_none_or(|plan| {
         let asked: Vec<&str> = entries
@@ -495,11 +505,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
-            .group(group.object.clone(), group.planes.iter().cloned())
+            .group_as(
+                group.object.clone(),
+                group.planes.iter().cloned(),
+                group.term.clone(),
+            )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
-    }
-    for (name, plane_of) in planes_of(&declared) {
-        writer.plane_of(name, plane_of);
     }
     if consume {
         eprintln!(
@@ -1092,21 +1103,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     canon(a) == canon(b)
 }
 
-/// The records an artifact of `deployment`, a program's target, is written
-/// with: canonical, laid out for no backend, and the architecture and
-/// arguments it was imported for.
-fn records_of_deployment(
-    deployment: &str,
-    arch: &runtime::arch::Arch,
-) -> Result<checkpoint::layout::Records> {
-    let row = runtime::engine::load::deployment(deployment)?;
-    Ok(checkpoint::layout::Records::canonical().with_source(
-        arch.file_name(),
-        &arch.recorded_args(),
-        &row.digest(),
-    ))
-}
-
 /// The platforms whose load contract an import proves its artifact builds.
 const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vulkan];
 
@@ -1119,10 +1115,8 @@ fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) ->
     let target = runtime::engine::load::deployment(deployment)?;
     let src = checkpoint::file::snapshot::open(artifact)
         .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
-    let metadata = runtime::engine::load::checkpoint_metadata(artifact)?;
-    let formats = poem_compiler::catalog::artifact_formats(&src)
-        .map_err(|why| anyhow!("{why}"))?
-        .ok_or_else(|| anyhow!("it states no plane's format"))?;
+    let metadata = crate::import::checkpoint_metadata(artifact)?;
+    let formats = poem_compiler::catalog::artifact_formats(&src).map_err(|why| anyhow!("{why}"))?;
     for platform in PROVEN_ON {
         let program = arch.open().map_err(|why| anyhow!("{}", why.0))?;
         let stored = runtime::catalog::Deployment::of_canonical(
@@ -1591,17 +1585,6 @@ fn staleness(
     deployment: &str,
     arch: &runtime::arch::Arch,
 ) -> Option<String> {
-    let imported = match checkpoint::file::serve::source_of(artifact) {
-        Ok(Some(imported)) => imported,
-        Ok(None) => return Some("it records no architecture it was imported for".to_string()),
-        Err(err) => return Some(format!("its architecture does not read back: {err}")),
-    };
-    let wanted = runtime::engine::load::deployment(deployment).ok()?;
-    match imported.check(arch.file_name(), &arch.recorded_args(), &wanted.digest()) {
-        Err(why) => return Some(why),
-        Ok(Some(changed)) => return Some(changed),
-        Ok(None) => {}
-    }
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
         Ok(attributes) => attributes,
         Err(err) => return Some(format!("cannot read its provenance: {err}")),
@@ -1636,38 +1619,15 @@ enum From<'a> {
 struct Group {
     object: String,
     planes: Vec<String>,
+    /// The object's type where its codes' own does not state its format.
+    term: Option<ztensor::Term>,
 }
 
-/// What each plane a canonical artifact stores stands for in its weight:
-/// the weight's format by its declared dtype's spelling, and the plane's
-/// role in it.
-fn planes_of(declared: &[poem::Weight]) -> BTreeMap<String, ztensor::format::plane_of::PlaneOf> {
-    use ztensor::format::plane_of::{PlaneOf, Role};
-    let mut planes = BTreeMap::new();
-    for weight in declared {
-        let format = weight.dtype.spelling().to_string();
-        for (name, role) in [
-            (poem::scales_name(&weight.name), Role::Scales),
-            (poem::biases_name(&weight.name), Role::Biases),
-            (poem::global_scales_name(&weight.name), Role::GlobalScales),
-            (poem::input_scales_name(&weight.name), Role::InputScales),
-            (weight.name.clone(), Role::Codes),
-        ] {
-            planes.insert(
-                name,
-                PlaneOf {
-                    format: format.clone(),
-                    role,
-                },
-            );
-        }
-    }
-    planes
-}
-
-/// Each quantized weight's planes, kept together: a canonical artifact
-/// tiles none.
-fn groups_of(plan: &LoadPlan) -> Result<Vec<Group>> {
+/// Each quantized weight's planes, kept together as one object whose type
+/// states its format: a canonical artifact tiles none. A format whose codes
+/// are plain elements, its scales a tensor beside them (block FP8), is
+/// typed by its declared format.
+fn groups_of(plan: &LoadPlan, declared: &[poem::Weight]) -> Result<Vec<Group>> {
     let name_of = |id: TensorId| {
         plan.tensors
             .get(id.0 as usize)
@@ -1688,7 +1648,33 @@ fn groups_of(plan: &LoadPlan) -> Result<Vec<Group>> {
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        groups.push(Group { object, planes });
+        groups.push(Group {
+            object,
+            planes,
+            term: None,
+        });
+    }
+    let held: BTreeSet<&str> = plan.tensors.iter().map(|decl| decl.name.as_str()).collect();
+    for weight in declared.iter().filter(|w| w.dtype.elem().is_none()) {
+        let scales = poem::scales_name(&weight.name);
+        if groups.iter().any(|group| group.object == weight.name)
+            || !held.contains(weight.name.as_str())
+            || !held.contains(scales.as_str())
+        {
+            continue;
+        }
+        let term = ztensor::Term::parse(weight.dtype.term()).map_err(|why| {
+            anyhow!(
+                "`{}`: its format `{}` is no type: {why}",
+                weight.name,
+                weight.dtype.term()
+            )
+        })?;
+        groups.push(Group {
+            object: weight.name.clone(),
+            planes: vec![weight.name.clone(), scales],
+            term: Some(term),
+        });
     }
     Ok(groups)
 }
@@ -2100,7 +2086,7 @@ mod tests {
             writer.add(name, shape, leaf, &vec![0u8; bytes]).unwrap();
         }
         writer.finish().unwrap();
-        let metadata = runtime::engine::load::checkpoint_metadata(&path).unwrap();
+        let metadata = crate::import::checkpoint_metadata(&path).unwrap();
         let bf16 = Encoding::Raw(DType::Bf16);
         let between = TensorContract::new(
             "between",
@@ -2497,7 +2483,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1, 2, 3]),
     forward,
     checkpoints = checkpoints,
@@ -2533,7 +2520,8 @@ def checkpoints(b, s):
     read_weight(b, s.head, "head.weight")
     read_stack(b, s.bank, [["experts.{}.w".format(e)] for e in range(4)])
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), bank = expert_bank(4, 8, 16)),
     forward,
     checkpoints = checkpoints,
@@ -2735,7 +2723,8 @@ def checkpoints(b, s):
     b.read(s.embed, "embed.weight")
     b.read(s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -2766,9 +2755,7 @@ MODEL = model(
         )
         .unwrap_or_else(|why| panic!("{why:#}"));
         let src = checkpoint::file::snapshot::open(&artifact).expect("open");
-        let formats = poem_compiler::catalog::artifact_formats(&src)
-            .expect("formats")
-            .expect("stated");
+        let formats = poem_compiler::catalog::artifact_formats(&src).expect("formats");
         assert_eq!(
             formats.get("head"),
             Some(&poem::Dtype::U4g64),
@@ -2825,20 +2812,12 @@ MODEL = model(
                 checkpoint::file::read::read_object(&written, CONFIG_OBJECT).expect("read"),
                 Some(b"{}".to_vec())
             );
-            let source = checkpoint::file::serve::source_of(&artifact)
-                .expect("source")
-                .expect("a source");
-            assert_eq!(source.arch, "tiny_lm.poem");
-            assert!(source.args.is_empty());
-            assert!(!source.digest.is_empty());
-            // An entry this build ships no program of is named.
-            let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda);
+            // It names no program: the one serving it is stated.
+            let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda, None);
             let reason = checked.reason.unwrap_or_default();
-            assert!(reason.contains("`--arch tiny_lm.poem`"), "{reason}");
+            assert!(reason.contains("`--arch"), "{reason}");
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
-            let formats = poem_compiler::catalog::artifact_formats(&src)
-                .expect("formats")
-                .expect("stated");
+            let formats = poem_compiler::catalog::artifact_formats(&src).expect("formats");
             assert_eq!(
                 formats.keys().map(String::as_str).collect::<Vec<_>>(),
                 ["embed", "head"]
@@ -2879,7 +2858,8 @@ def checkpoints(b, s):
     read_weight(b, s.proj, "proj.weight", quantized = "read")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -2975,9 +2955,7 @@ MODEL = model(
             .unwrap_or_else(|why| panic!("{format:?}: {why:#}"));
 
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
-            let stated = poem_compiler::catalog::artifact_formats(&src)
-                .expect("formats")
-                .expect("stated");
+            let stated = poem_compiler::catalog::artifact_formats(&src).expect("formats");
             assert_eq!(stated["proj"], format);
             let served = runtime::catalog::serve_program(
                 &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),

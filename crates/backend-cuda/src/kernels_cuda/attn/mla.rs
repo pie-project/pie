@@ -331,6 +331,26 @@ pub fn mix_heads(
     let heads_i = stated(OP, heads)?;
     let n_i = stated(OP, n)?;
     let d_i = stated(OP, d)?;
+    // The GEMM below reads `act` as `heads x d` a row, `w` as `n x heads`
+    // and writes `y` as `n x d` a row: planes of other sizes are refused
+    // before it reads past them.
+    let act_width = u64::from(heads) * u64::from(d);
+    let y_width = u64::from(n) * u64::from(d);
+    let w_len = u64::from(n) * u64::from(heads);
+    if u64::from(act.width) != act_width
+        || u64::from(w.rows) * u64::from(w.width) != w_len
+        || u64::from(y.width) != y_width
+        || y.rows != act.rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "act {}x{}, weight {}x{} and y {}x{}, not rows x {act_width}, \
+                 {w_len} elements and rows x {y_width} ({heads} heads x {d}, {n} out)",
+                act.rows, act.width, w.rows, w.width, y.rows, y.width
+            ),
+        ));
+    }
     let handle = ctx.cublas(OP)?;
     #[cfg(feature = "cuda")]
     {

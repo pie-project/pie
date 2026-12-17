@@ -343,8 +343,7 @@ fn verify_model_gate_b(
 
 #[test]
 fn a_no_kernels_floor_matches_cpu_oracle_gate_b() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let qwen3 = "qwen3(layers=2,size=0p6b)";

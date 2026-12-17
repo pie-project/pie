@@ -17,7 +17,8 @@ def read(b, s):
     b.read(s.proj.bias, "proj.bias")
     b.read(s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         proj = linear(16, 16, bias = True),

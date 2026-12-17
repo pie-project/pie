@@ -1,8 +1,8 @@
 //! A grammar over text that special tokens run through.
 //!
-//! Some releases mark the inside of a tool call with special tokens: Gemma 4
-//! quotes each string argument with `<|"|>`, Kimi K3 opens and closes each
-//! argument with `<|open|>`, `<|close|>` and `<|sep|>`. No grammar can ask
+//! Some releases mark the inside of a tool call with special tokens: one
+//! quotes each string argument with a special token, another opens, closes
+//! and separates each argument with three. No grammar can ask
 //! for one: a mask never allows a special token, and a token that is not
 //! marked special is as well spelled in ordinary ones, which the model
 //! reads as other text.
@@ -22,8 +22,8 @@
 //! grammar the client wrote (a schema's `pattern` may allow any character)
 //! takes no stand-ins: [`StandIns::barring`] keeps the markers out of it.
 //!
-//! The invoke driver's `marked` solves the same for MiniCPM5 otherwise: it
-//! holds each tag by its id and has a grammar only for the text between two.
+//! A reader can solve the same otherwise: hold each tag by its id and keep a
+//! grammar only for the text between two.
 
 /// The characters that stand in for special tokens: each is its own token
 /// in byte-level and byte-fallback vocabularies, and no longer one holds it.

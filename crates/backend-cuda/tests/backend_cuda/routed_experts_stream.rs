@@ -19,8 +19,7 @@ fn full_demand(trace: &Trace) -> u64 {
 
 #[test]
 fn routed_experts_stream_every_case() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     a_plan_opens_no_tier_at_all();

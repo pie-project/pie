@@ -19,6 +19,12 @@ pub fn install(root: Option<&Path>) {
     crate::kernels_cuda::disk::install(root);
 }
 
+/// The installed cache root.
+#[must_use]
+pub fn root() -> Option<PathBuf> {
+    ROOT.get()?.clone()
+}
+
 /// Resolves a named subdirectory inside the installed cache root.
 #[must_use]
 pub fn dir(name: &str) -> Option<PathBuf> {

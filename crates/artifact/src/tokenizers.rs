@@ -294,12 +294,7 @@ pub fn stated(
     objects: Option<&[(String, Vec<u8>)]>,
     weights: &Path,
 ) -> Result<Stated> {
-    let artifact = objects.is_some()
-        || checkpoint::file::snapshot::open(weights)
-            .ok()
-            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
-            .flatten()
-            .is_some();
+    let artifact = objects.is_some() || checkpoint::file::serve::is_artifact(weights);
     let mut stated = Stated {
         named: BTreeMap::new(),
         missing: BTreeMap::new(),
@@ -867,13 +862,13 @@ mod tests {
     }
 
     /// The Qwen 3.5 program's tokenizer, read through boot's resolution from
-    /// each directory `PIE_QWEN35_TOKENIZERS` names (`:`-separated), each
+    /// each directory `PIE_TOKENIZER_DIRS` names (`:`-separated), each
     /// holding a released tokenizer.json: the official one spells the spec's
     /// 248070 ids, a repack may append added tokens past them.
     #[test]
-    #[ignore = "reads released tokenizer.json files named by PIE_QWEN35_TOKENIZERS"]
+    #[ignore = "reads released tokenizer.json files named by PIE_TOKENIZER_DIRS"]
     fn qwen35_reads_its_released_tokenizers_and_their_repacks() {
-        let dirs = std::env::var("PIE_QWEN35_TOKENIZERS").expect("set the variable");
+        let dirs = std::env::var("PIE_TOKENIZER_DIRS").expect("set the variable");
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
         let program = poem_compiler::catalog::open_spelled(
             &poem::star::Source::dir(models),
@@ -1204,7 +1199,7 @@ mod tests {
     fn program(vocab: u32, end: u32) -> poem::star::Program {
         let entry = format!(
             "def read(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\"])\n\
-             MODEL = model(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
+             def model():\n    return program(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
              specials = {{\"<|end|>\": {end}}})), lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
@@ -1258,7 +1253,7 @@ mod tests {
              b.read_tokenizer(s.tokenizer_2, [\"tokenizer_2/tokenizer.json\"])\n\
              def tok(end):\n    return tokenizer.byte_bpe(split = {SPLIT:?}, vocab = 259, \
              specials = {{\"<|end|>\": 258}}, roles = {{\"end\": end}})\n\
-             MODEL = model(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
+             def model():\n    return program(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
              lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();

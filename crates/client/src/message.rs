@@ -270,6 +270,14 @@ pub enum ClientMessage {
         props: Props,
         #[serde(default)]
         session: Option<String>,
+        /// As [`ClientMessage::LaunchProcess`]'s: set by the worker, never
+        /// on the wire.
+        #[serde(skip)]
+        cluster_props: Props,
+        /// As [`ClientMessage::LaunchProcess`]'s: set by the worker, never
+        /// on the wire.
+        #[serde(skip)]
+        executors: Vec<String>,
     },
 }
 
@@ -305,6 +313,17 @@ impl ClientMessage {
             } => !handles.is_empty() || !returns.is_empty(),
             _ => false,
         }
+    }
+
+    /// Whether this frame starts work that takes a seat on a worker: a
+    /// launch, or a served request (whose driver is launched). Such frames
+    /// are admitted and placed by the cluster's policies.
+    #[must_use]
+    pub fn starts_work(&self) -> bool {
+        matches!(
+            self,
+            ClientMessage::LaunchProcess { .. } | ClientMessage::Serve { .. }
+        )
     }
 
     /// The handles this frame needs settled before it runs.

@@ -11,7 +11,7 @@ pub use compat::formats::chatml::demux;
 pub use compat::formats::chatml::prompt;
 
 use compat::turn::{Opened, past_thinking};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 
 use crate::demux::{Demux, Text};
@@ -23,8 +23,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = 0;
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -44,8 +43,6 @@ fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>,
 struct Model {
     t: Template,
     stops: [u32; 2],
-    /// How it reads a picture, where it does.
-    vision: Option<compat::vision::Vision>,
 }
 
 impl Model {
@@ -60,8 +57,7 @@ impl Model {
         })?;
         t.bos = inferlet::model::role("bos");
         let stops = t.specials.stops();
-        let vision = compat::vision::Vision::of(args)?;
-        Ok(Self { t, stops, vision })
+        Ok(Self { t, stops })
     }
 
     fn open(
@@ -69,13 +65,13 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Demux>, String> {
+    ) -> Result<Opened<Demux>, ApiError> {
         let t = &self.t;
         // A grammar that cannot be built and a conversation the template
         // refuses are the request's mistakes, a 400 in its protocol's shape.
-        let invalid = |e: String| emit_error(protocol.invalid(e));
+        let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self.stops, t.variant.tools.xml_calls()).map_err(invalid)?;
-        let prompt = prompt::build(req, t, self.vision.as_ref()).map_err(invalid)?;
+        let prompt = prompt::build(req, t).map_err(invalid)?;
         let close = t.think.filter(|_| prompt.thinking).map(|(_, close)| close);
         let guide = past_thinking(req, guide, close);
         let mut demux = Demux::new(
@@ -99,6 +95,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                prefix: prompt.prefix,
             },
             guide,
             read: demux,

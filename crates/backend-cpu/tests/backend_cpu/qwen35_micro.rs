@@ -32,7 +32,7 @@ SIZES["micro"] = struct(
 "#;
 
 /// The trace of `qwen35(size=micro)`, [`MICRO`] added to the family held in
-/// memory, every plane and its kv bf16.
+/// memory, every plane and its kv bf16, as one rank records it unlowered.
 pub fn trace() -> Trace {
     use poem_compiler::catalog::{Deployment, one_rank, open_spelled};
     let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
@@ -45,5 +45,6 @@ pub fn trace() -> Trace {
         open_spelled(&source, "qwen35(size=micro)").unwrap_or_else(|why| panic!("{}", why.0));
     Deployment::of_target(program, one_rank(Dtype::Bf16, Dtype::Bf16))
         .unwrap_or_else(|why| panic!("{}", why.0))
-        .trace(Platform::Cuda)
+        .recorded(Platform::Cuda)
+        .unwrap_or_else(|why| panic!("{}", why.0))
 }

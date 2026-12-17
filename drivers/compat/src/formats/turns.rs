@@ -6,7 +6,8 @@
 //! Where an output's thinking or tool calls would be read, there is
 //! nothing: these templates write neither.
 
-use crate::args::{Args, TABLE, one_of};
+use crate::args::{Args, one_of};
+use crate::vision::Vision;
 use crate::{ChatRequest, Message, Part, Role, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
@@ -61,75 +62,119 @@ pub struct Template {
     pub chat: Option<Chat>,
     /// The literals of the tokens that end the model's turn.
     pub stops: Vec<String>,
+    /// How the release reads a picture; `None` refuses one.
+    pub vision: Option<Vision>,
+}
+
+/// A release's knobs, and how it reads a picture.
+#[derive(Clone, Copy)]
+struct Release {
+    knobs: fn() -> Value,
+    vision: fn() -> Option<Vision>,
 }
 
 /// A format's name, and what it reads as.
-type Named = (&'static str, fn() -> Value);
+type Named = (&'static str, Release);
+
+/// A release that reads no pictures.
+const fn plain(knobs: fn() -> Value) -> Release {
+    Release {
+        knobs,
+        vision: || None,
+    }
+}
 
 /// What `args.format` names: the knobs a chat release states.
 const FORMATS: &[Named] = &[
-    ("phi4", || {
-        json!({
-            "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
-            "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
-            "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
-            "cue": "<|im_start|>assistant<|im_sep|>",
-            "stop": "<|im_end|>",
-            "end": "<|endoftext|>",
-        })
-    }),
-    ("phi4_mini", || {
-        json!({
-            "system": "<|system|>{}<|end|>",
-            "user": "<|user|>{}<|end|>",
-            "assistant": "<|assistant|>{}<|end|>",
-            "cue": "<|assistant|>",
-            "stop": "<|end|>",
-            "end": "<|endoftext|>",
-        })
-    }),
-    ("falcon", || {
-        json!({
-            "system": "{}",
-            "user": "\n\nUser: {}",
-            "assistant": "\n\nAssistant: {}",
-            "cue": "\n\nAssistant:",
-            "stop": "<|endoftext|>",
-            "strip": true,
-            "squeeze": true,
-        })
-    }),
-    ("paddleocr_vl", || {
-        json!({
-            "open": "<|begin_of_sentence|>",
-            "system": "{}\n",
-            "user": "User: {}\n",
-            "assistant": "Assistant:\n{}</s>",
-            "cue": "Assistant:\n",
-            "stop": "</s>",
-            "pictures": "first",
-        })
-    }),
-    ("unlimited_ocr", || {
-        json!({
-            "open": "<｜begin▁of▁sentence｜>",
-            "user": "{}",
-            "assistant": "{}<｜end▁of▁sentence｜>",
-            "cue": "",
-            "stop": "<｜end▁of▁sentence｜>",
-            "pictures": "first",
-        })
-    }),
-    ("granite_docling", || {
-        json!({
-            "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",
-            "user": "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n",
-            "assistant": "<|start_of_role|>assistant<|end_of_role|>{}<|end_of_text|>\n",
-            "cue": "<|start_of_role|>assistant<|end_of_role|>",
-            "stop": "<|end_of_text|>",
-            "pictures": "first",
-        })
-    }),
+    (
+        "phi4",
+        plain(|| {
+            json!({
+                "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
+                "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+                "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+                "cue": "<|im_start|>assistant<|im_sep|>",
+                "stop": "<|im_end|>",
+                "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    (
+        "phi4_mini",
+        plain(|| {
+            json!({
+                "system": "<|system|>{}<|end|>",
+                "user": "<|user|>{}<|end|>",
+                "assistant": "<|assistant|>{}<|end|>",
+                "cue": "<|assistant|>",
+                "stop": "<|end|>",
+                "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    (
+        "falcon",
+        plain(|| {
+            json!({
+                "system": "{}",
+                "user": "\n\nUser: {}",
+                "assistant": "\n\nAssistant: {}",
+                "cue": "\n\nAssistant:",
+                "stop": "<|endoftext|>",
+                "strip": true,
+                "squeeze": true,
+            })
+        }),
+    ),
+    (
+        "paddleocr_vl",
+        Release {
+            knobs: || {
+                json!({
+                    "open": "<|begin_of_sentence|>",
+                    "system": "{}\n",
+                    "user": "User: {}\n",
+                    "assistant": "Assistant:\n{}</s>",
+                    "cue": "Assistant:\n",
+                    "stop": "</s>",
+                    "pictures": "first",
+                })
+            },
+            vision: || Some(Vision::paddleocr()),
+        },
+    ),
+    (
+        "unlimited_ocr",
+        Release {
+            knobs: || {
+                json!({
+                    "open": "<｜begin▁of▁sentence｜>",
+                    "user": "{}",
+                    "assistant": "{}<｜end▁of▁sentence｜>",
+                    "cue": "",
+                    "stop": "<｜end▁of▁sentence｜>",
+                    "pictures": "first",
+                })
+            },
+            vision: || Some(Vision::unlimited_ocr()),
+        },
+    ),
+    (
+        "granite_docling",
+        Release {
+            knobs: || {
+                json!({
+                    "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",
+                    "user": "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n",
+                    "assistant": "<|start_of_role|>assistant<|end_of_role|>{}<|end_of_text|>\n",
+                    "cue": "<|start_of_role|>assistant<|end_of_role|>",
+                    "stop": "<|end_of_text|>",
+                    "pictures": "first",
+                })
+            },
+            vision: || Some(Vision::granite_docling()),
+        },
+    ),
 ];
 
 impl Template {
@@ -138,7 +183,9 @@ impl Template {
     /// at all; what this driver does not read is refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("turns", args)?;
-        let format = args.stated_format(FORMATS)?.map(|format| format());
+        let release = args.stated_format(FORMATS)?;
+        let vision = release.and_then(|release| (release.vision)());
+        let format = release.map(|release| (release.knobs)());
         let mut knob = |key: &'static str| {
             let of_format = || format.as_ref()?.get(key).cloned();
             args.take(key).or_else(of_format)
@@ -170,7 +217,7 @@ impl Template {
         let stop = stop.ok_or_else(|| {
             format!(
                 "the turns driver needs `args.format`, {}, or for a model with no chat \
-                 template `args.stop`, the token that ends its text; {TABLE}",
+                 template `args.stop`, the token that ends its text",
                 one_of(FORMATS)
             )
         })?;
@@ -206,6 +253,7 @@ impl Template {
         Ok(Self {
             chat,
             stops: std::iter::once(stop).chain(end).collect(),
+            vision,
         })
     }
 

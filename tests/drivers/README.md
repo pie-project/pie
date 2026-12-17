@@ -54,7 +54,7 @@ host's per-call cost swamps what is measured. A
 deployment drafts only with a block drafter (DFlash, DSpark); Qwen 3.5's
 `mtp` deployments have none, so there the two match.
 
-Each case runs in its own tenant (`x-plex-tenant: compare-<case>`): the
+Each case runs in its own tenant (`x-pie-identity: compare-<case>/compare`): the
 prefix cache is per tenant, and a reply computed over cached rows can draw
 other tokens than one computed whole, so a case must not depend on what
 ran before it.

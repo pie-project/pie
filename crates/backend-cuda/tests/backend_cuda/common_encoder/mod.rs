@@ -90,9 +90,10 @@ impl ForwardHybrid for EncoderLayer {
                 } else {
                     RaggedMask::GroupBlockDiagonal
                 },
-                |table| ops::attn::relative_bias(&table, MAX_LEN),
+                |table| ops::attn::relative_bias(&table, MAX_LEN).unwrap(),
             ),
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let y = ops::linear::matmul(&o, &w("o", WIDTH, HEADS * HEAD_DIM));
         let out = ops::elemwise::residual_add(&x, &y);

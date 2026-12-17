@@ -6,6 +6,7 @@
 //! but the final norm's bias and the projection: each final row is then the
 //! bias, and each projected row the projection of it.
 
+use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem::star::Knobs;
@@ -14,11 +15,6 @@ use poem_ir::{Request, Trace};
 
 const TOKENS: usize = 8;
 const HIDDEN: usize = 64;
-
-fn bf16(x: f32) -> f32 {
-    let bits = x.to_bits();
-    f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
-}
 
 /// sd35-mini's trace, its weights and activations the deployments' bf16.
 fn trace() -> Trace {

@@ -24,7 +24,7 @@ use crate::error::Fault;
 use crate::program::Session as ProgramSession;
 use crate::serve::{Attached, Boot, Knobs, Lane, Seated, Shell};
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct World {
@@ -241,8 +241,12 @@ impl Cuda {
         &self,
         trace: &Trace,
         path: &Path,
+        sent: Option<ModelContract>,
     ) -> EngineResult<(ModelContract, crate::experts::Plan)> {
-        let contract = (self.contract_for)(trace, path).map_err(Error::Load)?;
+        let contract = match sent {
+            Some(sent) => sent,
+            None => (self.contract_for)(trace, path).map_err(Error::Load)?,
+        };
         let prospect =
             crate::weights::prospect(trace, &contract, path, self.target()).map_err(fault)?;
         // Dense weights always live on the device. The weight cache streams
@@ -774,7 +778,7 @@ impl Engine for Cuda {
             ordinal,
             frames_in_flight,
             steps,
-            contract: _,
+            contract,
         } = request;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
@@ -798,7 +802,7 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        let (contract, plan) = self.settle_plan(&trace, &path)?;
+        let (contract, plan) = self.settle_plan(&trace, &path, contract)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
                 return Err(Error::Load(

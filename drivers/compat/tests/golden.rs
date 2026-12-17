@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use compat::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Effort, Finish, Finished, Host, Incoming,
-    Logprob, ResponseFormat, Role, SseEvent, Thinking, Token, ToolCall, ToolChoice, emit_error,
-    emit_json, parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
+    Logprob, ResponseFormat, Role, SseEvent, Thinking, Token, ToolCall, ToolChoice, emit_json,
+    parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
     sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 use serde_json::{Value, json};
@@ -214,7 +214,10 @@ fn serve(scenario: &Scenario) -> Value {
             _ => ApiError::gemini(400, "INVALID_ARGUMENT", message),
         }
     };
-    let refused = |error: ApiError| json!({"frames": [], "result": {"err": emit_error(error)}, "requests": []});
+    let refused = |error: ApiError| {
+        let err = json!({"status": error.status, "body": error.body}).to_string();
+        json!({"frames": [], "result": {"err": err}, "requests": []})
+    };
     let envelope = match Incoming::parse(&input) {
         Ok(envelope) => envelope,
         Err(why) => return refused(shape(why)),

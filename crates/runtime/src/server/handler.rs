@@ -856,8 +856,10 @@ impl Session {
 
 impl Session {
     /// An HTTP request for the driver its path's route mounts, answered as
-    /// [`ServerMessage::ServeHead`], chunks and an end; a request no route
-    /// takes, or no launch can serve, is refused with a failed response.
+    /// [`ServerMessage::ServeHead`], chunks and an end. A request no route
+    /// takes, for the gateway's `/_pie` tree, or of a method no driver
+    /// serves is answered 404 or 405 here; one no launch can serve is
+    /// refused with a failed response.
     #[allow(
         clippy::too_many_arguments,
         reason = "the serve message's fields, destructured where it is matched"
@@ -872,6 +874,8 @@ impl Session {
         body: client::ServeBody,
         mut props: client::Props,
         session: Option<String>,
+        cluster_props: client::Props,
+        executors: Vec<String>,
     ) {
         if let Err(why) = client::props::from_client(&mut props)
             .and_then(|()| client::props::check_session(session.as_deref()))
@@ -880,15 +884,30 @@ impl Session {
                 .await;
             return;
         }
+        // The gateway's cluster policy speaks for itself, under its prefix.
+        props.extend(
+            cluster_props
+                .into_iter()
+                .map(|(name, value)| (format!("{}{name}", client::props::CLUSTER_PREFIX), value)),
+        );
+        if client::route::is_reserved(&path) {
+            self.answer_serve(
+                corr_id,
+                404,
+                format!("no driver serves `{path}`: it is the gateway's"),
+            )
+            .await;
+            return;
+        }
         let Some(mount) = crate::inferlet::routes::route(&path) else {
-            self.send_response(corr_id, false, format!("no route serves `{path}`"))
+            self.answer_serve(corr_id, 404, format!("no route serves `{path}`"))
                 .await;
             return;
         };
         let Some(method) = served_method(&method) else {
-            self.send_response(
+            self.answer_serve(
                 corr_id,
-                false,
+                405,
                 format!("a driver serves no `{method}` request"),
             )
             .await;
@@ -917,7 +936,8 @@ impl Session {
             self.send_response(corr_id, false, format!("{why:#}")).await;
             return;
         }
-        let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, mut events) =
+            tokio::sync::mpsc::channel(crate::inferlet::host::serve::SERVE_EVENTS_HELD);
         let served = process::Served {
             request: process::ServedRequest {
                 method,
@@ -935,13 +955,40 @@ impl Session {
             props,
             keys_under: None,
         };
-        if let Err(why) = process::spawn_served(self.username.clone(), program, served, arrival) {
-            self.send_response(corr_id, false, why.to_string()).await;
-            return;
-        }
-        // The response goes out as the driver makes it, until its end.
+        let process_id =
+            match process::spawn_served(self.username.clone(), program, served, arrival, executors)
+            {
+                Ok(process_id) => process_id,
+                Err(why) => {
+                    self.send_response(corr_id, false, why.to_string()).await;
+                    return;
+                }
+            };
+        self.serving.lock().unwrap().insert(corr_id, process_id);
+        // The response goes out as the driver makes it, until its end; a
+        // session that can take no more of it ends the driver.
         let out = self.out_tx.clone();
+        let serving = self.serving.clone();
         tokio::spawn(async move {
+            let gone = || {
+                let ours = {
+                    let mut serving = serving.lock().unwrap();
+                    let ours = serving.get(&corr_id) == Some(&process_id);
+                    if ours {
+                        serving.remove(&corr_id);
+                    }
+                    ours
+                };
+                if ours {
+                    process::terminate(process_id, Err("client disconnected".to_string()));
+                }
+            };
+            let done = || {
+                let mut serving = serving.lock().unwrap();
+                if serving.get(&corr_id) == Some(&process_id) {
+                    serving.remove(&corr_id);
+                }
+            };
             use crate::inferlet::host::serve::ServeEvent;
             while let Some(event) = events.recv().await {
                 let (message, last) = match event {
@@ -963,6 +1010,7 @@ impl Session {
                                 data: part.to_vec(),
                             };
                             if out.send(chunk).await.is_err() {
+                                gone();
                                 return;
                             }
                         }
@@ -978,15 +1026,21 @@ impl Session {
                     ServeEvent::Abort => (
                         ServerMessage::ServeAbort {
                             corr_id,
-                            reason: "the driver dropped its body stream unfinished".into(),
+                            reason: "the driver cut its response short".into(),
                         },
                         true,
                     ),
                 };
-                if out.send(message).await.is_err() || last {
+                if out.send(message).await.is_err() {
+                    gone();
+                    return;
+                }
+                if last {
+                    done();
                     return;
                 }
             }
+            done();
             // The launch went without ending its response.
             let _ = out
                 .send(ServerMessage::ServeAbort {
@@ -995,6 +1049,32 @@ impl Session {
                 })
                 .await;
         });
+    }
+}
+
+impl Session {
+    /// Answers the served request `corr_id` itself: `status`, with `text`.
+    async fn answer_serve(&self, corr_id: u32, status: u16, mut text: String) {
+        text.push('\n');
+        for message in [
+            ServerMessage::ServeHead {
+                corr_id,
+                status,
+                headers: vec![(
+                    "content-type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )],
+            },
+            ServerMessage::ServeChunk {
+                corr_id,
+                data: text.into_bytes(),
+            },
+            ServerMessage::ServeEnd { corr_id },
+        ] {
+            if self.out_tx.send(message).await.is_err() {
+                return;
+            }
+        }
     }
 }
 

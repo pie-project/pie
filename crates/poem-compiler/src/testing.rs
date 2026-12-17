@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use poem::Precision;
 use poem::star::{Deploy, Knobs, Program, Source, precision_of};
-use poem_ir::Dtype;
+use poem_ir::{Dtype, Platform, Trace};
 
 use crate::catalog::{self, Deployment};
 
@@ -114,7 +114,7 @@ fn with_sizes(stem: &str) -> Option<Program> {
         |dir| dir.join("importers"),
     );
     Some(
-        Program::open_with_importers(&source, &entry, &args, &importers)
+        Program::open_with_importers(&source, &entry, &args, std::slice::from_ref(&importers))
             .unwrap_or_else(|why| panic!("`{stem}` does not open: {why:#}")),
     )
 }
@@ -209,4 +209,119 @@ fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -
         .unwrap_or_else(|why| panic!("`{entry}` has no digest: {why:#}"));
     Deployment::of_served(Arc::new(program), name, knobs, deploy, digest)
         .unwrap_or_else(|why| panic!("`{name}` is not served: {}", why.0))
+}
+
+/// Each of [`catalog::entries`] imported to each of `formats` (its weights' one dtype
+/// and its kv), one rank and no part, under its test spelling
+/// ([`catalog::deployment`]): what a sweep checks of the programs, which no catalog
+/// row lists. A format a program refuses is left out, its reason printed; a
+/// program that admits none of them panics, since the sweep would pass over
+/// it unseen.
+pub fn targets(formats: &[(Dtype, Dtype)]) -> impl Iterator<Item = &'static Deployment> + use<> {
+    let entries = catalog::entries();
+    let slots: Vec<std::sync::Mutex<Vec<&'static Deployment>>> = entries
+        .iter()
+        .map(|_| std::sync::Mutex::default())
+        .collect();
+    let refused = std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(entries.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(stem) = entries.get(at) else { break };
+            let mut admitted = Vec::new();
+            for &(weights, kv) in formats {
+                let deploy = catalog::one_rank(weights, kv);
+                let name = format!("{stem}-{deploy}");
+                match catalog::spelled_target(&name, stem, deploy) {
+                    Ok(d) => admitted.push(d),
+                    Err(why) => eprintln!("no target `{name}`: {}", why.0),
+                }
+            }
+            if admitted.is_empty() {
+                refused
+                    .lock()
+                    .expect("the refusals' lock is poisoned")
+                    .push(stem.as_str());
+            }
+            *slots[at].lock().expect("target slot") = admitted;
+        }
+    });
+    let refused = refused
+        .into_inner()
+        .expect("the refusals' lock is poisoned");
+    assert!(
+        refused.is_empty(),
+        "these programs admit none of {formats:?}, so a sweep passes over them: {refused:?}"
+    );
+    slots
+        .into_iter()
+        .flat_map(|slot| slot.into_inner().expect("target slot"))
+}
+
+/// The programs' targets `names` spell ([`catalog::deployment`]): a sweep's rows past
+/// its formats, as a split, a part or a drafter. A target its program
+/// refuses is left out, its reason printed; a name that spells none panics.
+pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deployment> + use<'a> {
+    names.iter().filter_map(|name| {
+        let (stem, deploy) = name
+            .split_once('-')
+            .and_then(|(stem, rest)| Some((stem, catalog::spelled_deploy(stem, rest)?)))
+            .unwrap_or_else(|| panic!("`{name}` spells no target of a program"));
+        catalog::spelled_target(name, stem, deploy)
+            .inspect_err(|why| eprintln!("no target `{name}`: {}", why.0))
+            .ok()
+    })
+}
+
+/// `work` on as many threads as `items` and the machine allow, up to 32, each
+/// taking items until none are left. On wasm32, which spawns no thread, the
+/// caller's thread takes them all.
+fn on_threads(items: usize, work: impl Fn() + Sync) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = items;
+        work();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 32)
+            .min(items.max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(&work);
+            }
+        });
+    }
+}
+
+/// `f` over each of `rows` with its trace on `platform`, where that builds:
+/// tracing each once, on up to 32 threads. The results come back in the
+/// order `rows` lists.
+pub fn sweep_over<'a, T: Send>(
+    rows: impl IntoIterator<Item = &'a Deployment>,
+    platform: Platform,
+    f: impl Fn(&Deployment, Trace) -> T + Sync,
+) -> Vec<T> {
+    let items: Vec<&Deployment> = rows.into_iter().collect();
+    let slots: Vec<std::sync::Mutex<Option<T>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(items.len(), || {
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            if let Ok(trace) = item.try_trace(platform) {
+                *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
+            }
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().expect("sweep slot"))
+        .collect()
 }

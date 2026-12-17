@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use compat::{ApiError, Incoming, emit_error, images};
+use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 
@@ -35,7 +35,7 @@ fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
     prompts: &[&str],
-    read: impl Fn(&str) -> Vec<u32>,
+    read: impl Fn(&str) -> Result<Vec<u32>>,
     drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
@@ -56,7 +56,7 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let ids = read(prompt);
+        let ids = read(prompt)?;
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -121,17 +121,55 @@ async fn serve(
     incoming.asks_for("/v1/images/generations")?;
     let req = images::parse(&incoming.body)?;
     let template = template::of_args(&args).map_err(ApiError::openai_server)?;
-    let (pngs, trace) = generate(&req, &template).await.map_err(compat::refusal)?;
+    // A model whose schedule is a reading states no fact, and no step count.
+    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
+    let steps = match req.steps {
+        Some(steps) => steps,
+        None if pinned > 0 => pinned,
+        None => return Err(images::steps_required().into()),
+    };
+    let (pngs, trace) = generate(&req, &template, steps)
+        .await
+        .map_err(|failed| match failed {
+            Failed::Refused(error) => error,
+            Failed::Broke(why) => ApiError::openai_server(why),
+        })?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
     Ok(compat::reply(&images::body(incoming.time, &pngs, trace)))
 }
 
+/// Why a generation stopped: a request the deployment cannot carry, or a
+/// failure of the model's.
+enum Failed {
+    Refused(ApiError),
+    Broke(String),
+}
+
+impl From<ApiError> for Failed {
+    fn from(error: ApiError) -> Failed {
+        Failed::Refused(error)
+    }
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed::Broke(why)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Failed {
+        Failed::Broke(why.to_string())
+    }
+}
+
 async fn generate(
     req: &images::ImageRequest,
     template: &PromptTemplate,
-) -> Result<(Vec<Vec<u8>>, Option<Trace>)> {
+    steps: u32,
+) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
     let images = req.n as usize;
     let space = model::latent().ok_or("this model states no latent space")?;
     if space.temporal_compression > 1 {
@@ -144,13 +182,6 @@ async fn generate(
     let lat = [1, lh, lw, c];
     let n = lh * lw;
 
-    // A model whose schedule is a reading states no fact, and no step count.
-    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
-    let steps = match req.steps {
-        Some(steps) => steps,
-        None if pinned > 0 => pinned,
-        None => return Err(emit_error(images::steps_required())),
-    };
     let sched = FlowMatchEuler::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
@@ -230,7 +261,7 @@ async fn generate(
             lands.put(at(&ts.read(), &Tensor::constant([1u32])));
         }
     };
-    let denoise = |reading: &str, first: bool| -> Result<ForwardPass> {
+    let denoise = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
         let pass = ForwardPass::new();
         // each picture its group: a context lane and a latents lane
         for (g, (made, x)) in conds.iter().zip(&xs).enumerate() {
@@ -251,7 +282,8 @@ async fn generate(
                         (other, _) => {
                             return Err(format!(
                                 "`denoise` reads `{other}`, which this sampler does not bind"
-                            ));
+                            )
+                            .into());
                         }
                     };
                     pass.input(at, &decl.name, ch)?;

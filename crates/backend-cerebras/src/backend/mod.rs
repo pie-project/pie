@@ -255,7 +255,7 @@ impl Engine for CerebrasEngine {
             ordinal: _,
             frames_in_flight: _,
             steps,
-            contract: _,
+            contract,
         } = request;
         // The program's cache is replayed from host tokens: there is no device pool to back with a
         // slot file or map out to another worker.
@@ -303,7 +303,10 @@ impl Engine for CerebrasEngine {
             ));
         }
         let width = readout.map(|(_, width)| width);
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
         // a stream reading's program (its host.json), or a directory of them, one a reading
         if let Some(programs) = self
             .debug

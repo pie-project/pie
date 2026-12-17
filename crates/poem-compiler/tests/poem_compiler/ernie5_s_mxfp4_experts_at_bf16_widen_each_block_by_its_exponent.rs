@@ -160,7 +160,7 @@ fn ernie5_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_exponents(&file, &format!("{leg}_scale_inv"));
     }
     let program = crate::programs::sized("ernie5.poem", NARROW, "ernie5(size=narrow)");
-    let sink = imported_of(program, poem::Dtype::Bf16, 2, &dir.0);
+    let sink = imported_of(program, poem::Dtype::Bf16, &dir.0, &["layers.1.mlp.down"]);
     let got = plane(&sink, "layers.1.mlp.down");
     let mut i = 0;
     for leg in &legs {

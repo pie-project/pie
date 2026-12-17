@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compat::attn::{attend, logit_softcap, merge_lse, sink};
 use super::conv::{expect_grid, expect_voxels};
 use super::*;
@@ -43,11 +44,15 @@ pub fn plan(
 
 /// The blocks a selection reads, `ratio` keys each, where `selection` is
 /// given; `per_head`, one run per kv head.
-fn blocks(selection: Option<&Value>, ratio: Option<u32>, per_head: bool) -> Option<Blocks> {
+fn blocks(
+    selection: Option<&Value>,
+    ratio: Option<u32>,
+    per_head: bool,
+) -> anyhow::Result<Option<Blocks>> {
     match (selection, ratio) {
-        (Some(_), Some(ratio)) => Some(Blocks { ratio, per_head }),
-        (None, None) => None,
-        _ => panic!("a selection states its block ratio, and only a selection does"),
+        (Some(_), Some(ratio)) => Ok(Some(Blocks { ratio, per_head })),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("a selection states its block ratio, and only a selection does"),
     }
 }
 
@@ -57,18 +62,18 @@ fn relative(
     bias: Option<&Value>,
     extent: Option<u32>,
     log_scaling: Option<(u32, f32)>,
-) -> Option<Relative> {
+) -> anyhow::Result<Option<Relative>> {
     match (bias, extent) {
         (Some(_), Some(extent)) => {
             let (log_floor, log_alpha) = log_scaling.unwrap_or((0, 0.0));
-            Some(Relative {
+            Ok(Some(Relative {
                 extent,
                 log_floor,
                 log_alpha,
-            })
+            }))
         }
-        (None, None) => None,
-        _ => panic!("a relative bias states its extent, and only a bias does"),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("a relative bias states its extent, and only a bias does"),
     }
 }
 
@@ -84,37 +89,84 @@ fn lse_of(q: &Value, head_dim: u32, lse: bool) -> Option<Value> {
     })
 }
 
+/// What a [`paged`] attention reads besides its query, plan and keys: each
+/// left out as [`Default`] leaves it (causal, unmasked, unwindowed, no
+/// `lse`).
+#[derive(Clone, Copy)]
+pub struct PagedOpts<'a> {
+    /// The keys behind its own a row reads, every one where None.
+    pub window: Option<u32>,
+    /// Each row's per-head log-sum-exp beside its output.
+    pub lse: bool,
+    pub mask: Option<&'a Value>,
+    /// Causal; else reading `ahead` keys past its own, every one its lane
+    /// holds where None.
+    pub causal: bool,
+    pub ahead: Option<u32>,
+    /// Bounds each row's keys below.
+    pub floor: Option<&'a Value>,
+    /// Block selection, `ratio` keys a block, one run per kv head where
+    /// `per_head`.
+    pub selection: Option<&'a Value>,
+    pub ratio: Option<u32>,
+    pub per_head: bool,
+    /// A relative bias over `extent` positions, log-bucketed past
+    /// `log_scaling`'s floor.
+    pub bias: Option<&'a Value>,
+    pub extent: Option<u32>,
+    pub log_scaling: Option<(u32, f32)>,
+}
+
+impl Default for PagedOpts<'_> {
+    fn default() -> Self {
+        Self {
+            window: None,
+            lse: false,
+            mask: None,
+            causal: true,
+            ahead: None,
+            floor: None,
+            selection: None,
+            ratio: None,
+            per_head: false,
+            bias: None,
+            extent: None,
+            log_scaling: None,
+        }
+    }
+}
+
 /// Unified paged attention: each row's query against its lane's paged keys,
-/// causal where `causal` (else reading `ahead` keys past its own, every one
-/// its lane holds where None), masked by `mask`, bounded below by `floor`, with
-/// optional block `selection`, relative `bias`, and per-row `lse`.
-#[allow(clippy::too_many_arguments)]
+/// as `opts` states ([`PagedOpts`]). Refused where `opts` contradicts itself.
 pub fn paged(
     q: &Value,
     plan: &Value,
     pages: ValueId,
-    window: Option<u32>,
     head_dim: u32,
     kv_heads: u32,
     sm_scale: f32,
-    lse: bool,
-    mask: Option<&Value>,
-    causal: bool,
-    floor: Option<&Value>,
-    selection: Option<&Value>,
-    ratio: Option<u32>,
-    per_head: bool,
-    bias: Option<&Value>,
-    extent: Option<u32>,
-    log_scaling: Option<(u32, f32)>,
-    ahead: Option<u32>,
-) -> (Value, Option<Value>) {
-    assert!(
+    opts: PagedOpts<'_>,
+) -> anyhow::Result<(Value, Option<Value>)> {
+    let PagedOpts {
+        window,
+        lse,
+        mask,
+        causal,
+        ahead,
+        floor,
+        selection,
+        ratio,
+        per_head,
+        bias,
+        extent,
+        log_scaling,
+    } = opts;
+    anyhow::ensure!(
         !(causal && ahead.is_some()),
-        "a causal row reads no key ahead of its own, so it states no `ahead`"
+        "a causal row reads no key ahead of its own, so it states no `ahead` (pass `causal = False`)"
     );
-    let selected = blocks(selection, ratio, per_head);
-    let rel = relative(bias, extent, log_scaling);
+    let selected = blocks(selection, ratio, per_head)?;
+    let rel = relative(bias, extent, log_scaling)?;
     let r = q.rec();
     let o = r.fresh(q.ty().clone());
     let lse = lse_of(q, head_dim, lse);
@@ -145,7 +197,7 @@ pub fn paged(
         },
         &ins,
     );
-    (o, lse)
+    Ok((o, lse))
 }
 
 /// Bounded replay's floor (`attn.replay_floor`): with `mark` the rows
@@ -168,9 +220,10 @@ pub fn replay_floor(positions: &Value, state: ValueId, mark: bool) -> Value {
 
 /// [`sink`] with each row's own sink logits, one a head (`[rows, heads]`)
 /// in place of a weight's one a head every row shares.
-pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> Value {
+pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> anyhow::Result<Value> {
+    anyhow::ensure!(head_dim > 0, "a head of no dims holds no sink");
     let heads = o.width() / u64::from(head_dim);
-    assert!(
+    anyhow::ensure!(
         sink.width() == heads && sink.rows() == o.rows(),
         "a row's sinks are one a head ({heads}) for each of its rows"
     );
@@ -185,8 +238,9 @@ pub fn sink_rows(o: &Value, lse: &Value, sink: &Value, head_dim: u32) -> Value {
     let r = super::elemwise::select(&finite, &sig, &one);
     let of = super::elemwise::cast(o, Dtype::F32);
     let scaled = super::elemwise::mul(&of, &r);
-    super::elemwise::cast(&scaled, o.dtype())
+    Ok(super::elemwise::cast(&scaled, o.dtype()))
 }
+
 /// Each row's key and value written to `pages` at its page and offset;
 /// without `v`, `k` is one plane the pool reads as both.
 pub fn kv_append(
@@ -227,7 +281,7 @@ pub fn kv_ends(request_of_token: &Value, pages: ValueId) -> Value {
     ends
 }
 
-/// DeepSeek's window attention with its sinks, each row reading the
+/// Window attention with its sinks, each row reading the
 /// `window` positions that end at its `positions` (`attn.window_sink`).
 #[allow(clippy::too_many_arguments)]
 pub fn window_sink(
@@ -590,10 +644,9 @@ pub fn pool_lse(
     sm_scale: f32,
     selection: Option<&Value>,
     top_k: Option<u32>,
-) -> (Value, Value) {
-    assert_eq!(
-        selection.is_some(),
-        top_k.is_some(),
+) -> anyhow::Result<(Value, Value)> {
+    anyhow::ensure!(
+        selection.is_some() == top_k.is_some(),
         "a selection states how many entries it picks, and only a selection does"
     );
     let r = q.rec();
@@ -623,9 +676,10 @@ pub fn pool_lse(
         },
         &ins,
     );
-    (o, lse)
+    Ok((o, lse))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ragged(
     q: &Value,
     k: &Value,
@@ -635,14 +689,14 @@ pub fn ragged(
     head_dim: u32,
     sm_scale: f32,
     mask: RaggedMask,
-) -> Value {
+) -> anyhow::Result<Value> {
     let r = q.rec();
-    assert!(
+    anyhow::ensure!(
         head_dim > 0 && q.width().is_multiple_of(u64::from(head_dim)),
         "q is {} wide, not a whole number of {head_dim}-wide heads",
         q.width()
     );
-    assert!(
+    anyhow::ensure!(
         k.width().is_multiple_of(u64::from(head_dim)) && k.width() == v.width(),
         "k ({}) and v ({}) are one shape of {head_dim}-wide heads",
         k.width(),
@@ -650,11 +704,11 @@ pub fn ragged(
     );
     let heads = q.width() / u64::from(head_dim);
     let kv_heads = k.width() / u64::from(head_dim);
-    assert!(
-        heads.is_multiple_of(kv_heads),
+    anyhow::ensure!(
+        kv_heads > 0 && heads.is_multiple_of(kv_heads),
         "{heads} query heads do not group over {kv_heads} kv heads"
     );
-    assert_eq!(k.rows(), v.rows(), "k and v share a row space");
+    anyhow::ensure!(k.rows() == v.rows(), "k and v share a row space");
     let o = r.fresh(q.ty().clone());
     r.push(
         Attn::Ragged {
@@ -671,36 +725,33 @@ pub fn ragged(
         },
         &[q, k, v, q_indptr, kv_indptr],
     );
-    o.under(q.cond())
+    Ok(o.under(q.cond()))
 }
 
-#[must_use]
-pub fn relative_bias(table: &Value, max_len: u32) -> RaggedMask {
-    assert!(
+pub fn relative_bias(table: &Value, max_len: u32) -> anyhow::Result<RaggedMask> {
+    anyhow::ensure!(
         max_len > 0,
         "a relative bias over no positions has no width"
     );
-    assert_eq!(
-        table.dtype(),
-        Dtype::F32,
+    anyhow::ensure!(
+        table.dtype() == Dtype::F32,
         "the relative bias table is f32, not {:?}",
         table.dtype()
     );
-    assert_eq!(
-        table.width(),
-        2 * u64::from(max_len) - 1,
+    anyhow::ensure!(
+        table.width() == 2 * u64::from(max_len) - 1,
         "the relative bias table is {} wide and max_len {max_len} reads 2 · max_len − 1",
         table.width()
     );
-    assert!(
+    anyhow::ensure!(
         matches!(table.rows(), Dim::Const(_)),
         "the relative bias table is a plan constant, `[heads, 2·max_len − 1]`, not {:?} rows",
         table.rows()
     );
-    RaggedMask::RelativeBias {
+    Ok(RaggedMask::RelativeBias {
         table: table.id(),
         max_len,
-    }
+    })
 }
 
 pub fn dense(
@@ -721,6 +772,8 @@ pub fn dense(
         && head_dim > 0
         && q.width().is_multiple_of(u64::from(head_dim))
         && k.width().is_multiple_of(u64::from(head_dim))
+        && k.width() > 0
+        && (q.width() / u64::from(head_dim)).is_multiple_of(k.width() / u64::from(head_dim))
     {
         return ragged(
             q,
@@ -731,7 +784,8 @@ pub fn dense(
             head_dim,
             sm_scale,
             RaggedMask::None,
-        );
+        )
+        .expect("the shapes the guard admits are ones `ragged` reads");
     }
     let o = r.fresh(q.ty().clone());
     r.push(
@@ -749,12 +803,16 @@ pub fn dense(
     o
 }
 
-#[must_use]
-pub fn voxel(q: &Value, k: &Value, v: &Value, grid: &Value, sm_scale: f32) -> Value {
+pub fn voxel(
+    q: &Value,
+    k: &Value,
+    v: &Value,
+    grid: &Value,
+    sm_scale: f32,
+) -> anyhow::Result<Value> {
     voxel_over(q, k, v, grid, VoxelSegment::Clip, sm_scale)
 }
 
-#[must_use]
 pub fn voxel_over(
     q: &Value,
     k: &Value,
@@ -762,18 +820,22 @@ pub fn voxel_over(
     grid: &Value,
     segment: VoxelSegment,
     sm_scale: f32,
-) -> Value {
+) -> anyhow::Result<Value> {
     expect_voxels("`attn::voxel`'s query", q);
     expect_grid("`attn::voxel`'s grid", grid);
-    assert!(
+    anyhow::ensure!(
         q.ty() == k.ty() && q.ty() == v.ty(),
         "`attn::voxel` reads q, k and v at one type; got {:?}, {:?}, {:?}",
         q.ty(),
         k.ty(),
         v.ty()
     );
-    assert_eq!(q.dtype(), Dtype::Bf16, "`attn::voxel` reads bf16 rows");
-    assert!(
+    anyhow::ensure!(
+        q.dtype() == Dtype::Bf16,
+        "`attn::voxel` reads bf16 rows, not {:?}",
+        q.dtype()
+    );
+    anyhow::ensure!(
         segment != VoxelSegment::Frames(0),
         "`attn::voxel` over `Frames(0)` is a block with no rows in it"
     );
@@ -791,7 +853,7 @@ pub fn voxel_over(
         },
         &[q, k, v, grid],
     );
-    o
+    Ok(o)
 }
 
 /// Attention over channels within each clip of `grid` (`attn.channel`): in
@@ -799,19 +861,28 @@ pub fn voxel_over(
 /// by their planes' product over the clip's rows divided by the square root
 /// of how many rows it has. `q`, `k` and `v` are bf16 `[voxels, G·head_dim]`;
 /// the scores and their softmax are f32.
-#[must_use]
-pub fn channel(q: &Value, k: &Value, v: &Value, grid: &Value, head_dim: u32) -> Value {
+pub fn channel(
+    q: &Value,
+    k: &Value,
+    v: &Value,
+    grid: &Value,
+    head_dim: u32,
+) -> anyhow::Result<Value> {
     expect_voxels("`attn::channel`'s query", q);
     expect_grid("`attn::channel`'s grid", grid);
-    assert!(
+    anyhow::ensure!(
         q.ty() == k.ty() && q.ty() == v.ty(),
         "`attn::channel` reads q, k and v at one type; got {:?}, {:?}, {:?}",
         q.ty(),
         k.ty(),
         v.ty()
     );
-    assert_eq!(q.dtype(), Dtype::Bf16, "`attn::channel` reads bf16 rows");
-    assert!(
+    anyhow::ensure!(
+        q.dtype() == Dtype::Bf16,
+        "`attn::channel` reads bf16 rows, not {:?}",
+        q.dtype()
+    );
+    anyhow::ensure!(
         head_dim > 0 && q.width().is_multiple_of(u64::from(head_dim)),
         "`attn::channel`'s rows are {} wide, not a whole number of groups of {head_dim} channels",
         q.width()
@@ -829,7 +900,7 @@ pub fn channel(q: &Value, k: &Value, v: &Value, grid: &Value, head_dim: u32) -> 
         },
         &[q, k, v, grid],
     );
-    o
+    Ok(o)
 }
 
 /// Transformer-XL relative-position attention within each clip of `grid`
@@ -841,7 +912,6 @@ pub fn channel(q: &Value, k: &Value, v: &Value, grid: &Value, head_dim: u32) -> 
 /// op's own. With `chunk`, a row reads its own `chunk` positions and the
 /// `left_chunks` chunks before them; without, its whole clip.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
 pub fn rel_pos(
     q: &Value,
     k: &Value,
@@ -854,40 +924,44 @@ pub fn rel_pos(
     chunk: Option<u32>,
     left_chunks: Option<u32>,
     base: Option<f32>,
-) -> Value {
+) -> anyhow::Result<Value> {
     expect_voxels("`attn::rel_pos`'s query", q);
     expect_grid("`attn::rel_pos`'s grid", grid);
-    assert!(
+    anyhow::ensure!(
         q.ty() == k.ty() && q.ty() == v.ty(),
         "`attn::rel_pos` reads q, k and v at one type; got {:?}, {:?}, {:?}",
         q.ty(),
         k.ty(),
         v.ty()
     );
-    assert_eq!(q.dtype(), Dtype::Bf16, "`attn::rel_pos` reads bf16 rows");
+    anyhow::ensure!(
+        q.dtype() == Dtype::Bf16,
+        "`attn::rel_pos` reads bf16 rows, not {:?}",
+        q.dtype()
+    );
     let width = q.width();
-    assert!(
+    anyhow::ensure!(
         bias_u.shape.len() == 2 && bias_u.shape == bias_v.shape,
         "`attn::rel_pos`'s biases are both `[heads, head_dim]`, not {:?} and {:?}",
         bias_u.shape,
         bias_v.shape
     );
-    assert!(
+    anyhow::ensure!(
         bias_u.dtype == Dtype::F32 && bias_v.dtype == Dtype::F32,
         "`attn::rel_pos`'s biases are f32, not {:?} and {:?}",
         bias_u.dtype,
         bias_v.dtype
     );
     let (heads, head_dim) = (bias_u.shape[0], bias_u.shape[1]);
-    assert!(
+    anyhow::ensure!(
         heads > 0 && head_dim > 0 && heads * head_dim == width,
         "`attn::rel_pos`'s rows are {width} wide, not its biases' {heads} heads of {head_dim}"
     );
-    assert!(
+    anyhow::ensure!(
         width.is_multiple_of(2),
         "`attn::rel_pos`'s sinusoids pair sin and cos: {width} columns is odd"
     );
-    assert!(
+    anyhow::ensure!(
         rel_k.shape == [width, width] && rel_k.dtype == Dtype::Bf16,
         "`attn::rel_pos`'s position projection is bf16 `[{width}, {width}]`, not {:?} {:?}",
         rel_k.dtype,
@@ -896,13 +970,13 @@ pub fn rel_pos(
     let chunks = match (chunk, left_chunks) {
         (None, None) => None,
         (Some(size), Some(left)) if size > 0 => Some(poem_ir::Chunks { size, left }),
-        _ => panic!(
+        _ => anyhow::bail!(
             "`attn::rel_pos` reads by chunks with a chunk of positions and the chunks left \
              of it, both or neither; got {chunk:?} and {left_chunks:?}"
         ),
     };
     let base = base.unwrap_or(10_000.0);
-    assert!(
+    anyhow::ensure!(
         base > 1.0,
         "`attn::rel_pos`'s sinusoid base is above 1, not {base}"
     );
@@ -925,7 +999,7 @@ pub fn rel_pos(
         },
         &[q, k, v, grid],
     );
-    o
+    Ok(o)
 }
 
 /// This layer's [`score_capture`] of `q` over `kv`, added into the row the

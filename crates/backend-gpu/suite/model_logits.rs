@@ -164,21 +164,22 @@ pub const DENSE: &str = "qwen3_dense";
 const DENSE_ENTRY: &str = r#"
 load("./qwen3.poem", "qwen3")
 
-MODEL = qwen3(
-    struct(
-        layers = 2,
-        vocab = 512,
-        hidden = 256,
-        q_heads = 2,
-        kv_heads = 1,
-        head_dim = 128,
-        inter = 256,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-    ),
-    drafters = [],
-)
+def model():
+    return qwen3(
+        struct(
+            layers = 2,
+            vocab = 512,
+            hidden = 256,
+            q_heads = 2,
+            kv_heads = 1,
+            head_dim = 128,
+            inter = 256,
+            tied = True,
+            theta = 1000000.0,
+            norm_eps = 1e-6,
+        ),
+        drafters = [],
+    )
 "#;
 
 /// [`DENSE`]'s program, its entry opened beside the shipped families.
@@ -1248,8 +1249,8 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
     scattered("gemma4(layers=1,size=e4b,vision=false)");
 }
 
-/// A record cut over several slots (a chunk smaller than it, as
-/// `PIE_GOLDEN_CHUNK` forces on CUDA): the same logits, bit for bit, as the
+/// A record cut over several slots (a chunk smaller than it, as the
+/// backend's `CHUNK` variable forces): the same logits, bit for bit, as the
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {

@@ -81,7 +81,6 @@ pub struct InstanceBinding {
     /// An instance whose tables outgrow a chunk lies in `run` adjacent
     /// chunks from logical chunk `first` instead of `instance_slots`, as a
     /// ring that does ([`RingSlots::chunks`]).
-    #[serde(default)]
     pub instance_chunks: Option<(u32, u32)>,
     /// The `Channel` slots of each ring this instance holds itself, one
     /// entry per [`ProgramFacts::rings`] entry the binding does not cover
@@ -496,7 +495,6 @@ pub struct RingSlots {
     /// A ring larger than a chunk lies in `run` adjacent chunks from
     /// logical chunk `first` instead of `slots`, as a channel's does
     /// (`ChannelRegistration::chunks`).
-    #[serde(default)]
     pub chunks: Option<(u32, u32)>,
 }
 

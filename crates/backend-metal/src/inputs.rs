@@ -314,11 +314,59 @@ pub fn group_mask_bytes(ragged: usize, tokens: u32, lanes: u32) -> u64 {
     ragged as u64 * (indptr.next_multiple_of(ALIGN) + bits.next_multiple_of(ALIGN))
 }
 
+/// What a fire stages of a field: so many bytes a token row, so many a
+/// lane, and a part neither scales; the whole field for one neither lays
+/// (a patch seat, a fixed table, two tables laid a ceiling apart).
+#[derive(Clone, Copy, Debug)]
+struct Scales {
+    row: u64,
+    lane: u64,
+    fixed: u64,
+}
+
+impl Scales {
+    const WHOLE: Scales = Scales {
+        row: 0,
+        lane: 0,
+        fixed: u64::MAX,
+    };
+
+    const fn rows(row: u64) -> Scales {
+        Scales {
+            row,
+            lane: 0,
+            fixed: 0,
+        }
+    }
+
+    const fn lanes(lane: u64) -> Scales {
+        Scales {
+            row: 0,
+            lane,
+            fixed: 0,
+        }
+    }
+
+    const fn lanes_and(lane: u64, fixed: u64) -> Scales {
+        Scales {
+            row: 0,
+            lane,
+            fixed,
+        }
+    }
+
+    fn of(self, rows: u64, lanes: u64) -> u64 {
+        rows.saturating_mul(self.row)
+            .saturating_add(lanes.saturating_mul(self.lane))
+            .saturating_add(self.fixed)
+    }
+}
+
 /// Where a fire's staged inputs or readout lie in the activation span:
 /// `bytes` from `local` of `view` as kernels bind them, written and read
 /// on the host through `host` (the bytes' host address, contiguous runs
 /// of it), which only the current rung's regions hold.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Region {
     view: Buffer,
     local: u64,
@@ -358,10 +406,17 @@ impl Region {
     /// bytes zeroed as a buffer of its own starts; empty when its rung
     /// is left, so nothing writes the heaps another rung lays there.
     pub fn rehost(&mut self, host: Vec<(u64, u64, std::ptr::NonNull<u8>)>) -> Result<()> {
-        let hosted = !host.is_empty();
         self.host_at(host);
-        if hosted {
-            self.zero_span(0, self.bytes)?;
+        for &(_, run, address) in &self.host {
+            // SAFETY: a host run is its heap's mapped bytes, written on the
+            // staging thread where no frame reads them.
+            unsafe {
+                std::ptr::write_bytes(
+                    address.as_ptr(),
+                    0,
+                    usize::try_from(run).unwrap_or(usize::MAX),
+                );
+            }
         }
         Ok(())
     }
@@ -487,6 +542,9 @@ impl Region {
 #[derive(Debug)]
 pub struct Inputs {
     store: Region,
+    /// Each field's place in the region, its bytes, and what of them a
+    /// fire's rows and lanes take ([`Inputs::touched`]).
+    laid: Vec<(u64, u64, Scales)>,
     /// The token rows and lanes the regions below are laid for: the
     /// rung's. A fire past either is refused before anything is staged, as
     /// its rows would run on into the next region (a kv write table run on
@@ -821,57 +879,67 @@ impl Inputs {
         let pages = u64::from(budget.max_lanes) * u64::from(paged.pages_per_slot);
         let window_ints = window_ints(budget, paged, page_tables, classes, gathered);
 
+        let pps = u64::from(paged.pages_per_slot);
         let mut at = 0u64;
-        let mut take = |bytes: u64| {
+        let mut laid: Vec<(u64, u64, Scales)> = Vec::new();
+        let mut take = |bytes: u64, scales: Scales| {
             let here = at;
+            laid.push((here, bytes, scales));
             at += bytes.next_multiple_of(ALIGN);
             here
         };
-        let tokens = take(rows * 4);
-        let positions = take(rows * 4);
-        let rotations = take(rows * 4);
-        let windows = take(window_ints * 4);
-        let row_valid = take(rows);
-        let slot_ids = take(lanes * width * 4);
-        let slot_of_row = take(rows * width * 4);
-        let adapter_routes = take(rows * 4);
-        let request_of_token = take(rows * 4);
-        let readout_rows = take(rows * 4);
-        let readout_positions = take(rows * 4);
-        let readout_request_of_token = take(rows * 4);
-        let readout_mask_enabled = take(rows * 4);
+        let tokens = take(rows * 4, Scales::rows(4));
+        let positions = take(rows * 4, Scales::rows(4));
+        let rotations = take(rows * 4, Scales::rows(4));
+        let windows = take(window_ints * 4, Scales::WHOLE);
+        let row_valid = take(rows, Scales::rows(1));
+        let slot_ids = take(lanes * width * 4, Scales::lanes(width * 4));
+        let slot_of_row = take(rows * width * 4, Scales::rows(width * 4));
+        let adapter_routes = take(rows * 4, Scales::rows(4));
+        let request_of_token = take(rows * 4, Scales::rows(4));
+        let readout_rows = take(rows * 4, Scales::rows(4));
+        let readout_positions = take(rows * 4, Scales::rows(4));
+        let readout_request_of_token = take(rows * 4, Scales::rows(4));
+        let readout_mask_enabled = take(rows * 4, Scales::rows(4));
         // A mask row: a bit a key of the context, whole words of them
         // (`mask::stage`).
         let context = (u64::from(paging.pages_per_slot) * u64::from(paging.page_size))
             .next_multiple_of(crate::mask::COLUMNS_A_WORD);
         let mask_stride = u32::try_from(context).unwrap_or(u32::MAX);
         let mask_plane_bytes = rows * crate::mask::row_bytes(mask_stride);
-        let mask_planes = take(mask_plane_bytes);
-        let mask_enabled = take(rows * 4);
+        let mask_planes = take(
+            mask_plane_bytes,
+            Scales::rows(crate::mask::row_bytes(mask_stride)),
+        );
+        let mask_enabled = take(rows * 4, Scales::rows(4));
         let page_tables: Vec<TableAt> = (0..page_tables)
             .map(|_| TableAt {
-                indptr: take((lanes + 1) * 4),
-                indices: take(pages * 4),
-                last_page_len: take(lanes * 4),
-                kv_len: take(lanes * 4),
-                write_page: take(rows * 4),
-                write_offset: take(rows * 4),
+                indptr: take((lanes + 1) * 4, Scales::lanes_and(4, 4)),
+                indices: take(pages * 4, Scales::lanes(pps * 4)),
+                last_page_len: take(lanes * 4, Scales::lanes(4)),
+                kv_len: take(lanes * 4, Scales::lanes(4)),
+                write_page: take(rows * 4, Scales::rows(4)),
+                write_offset: take(rows * 4, Scales::rows(4)),
             })
             .collect();
         let patch = patch.map(|seat| PatchAt {
-            payload: take(seat.rows * seat.row_bytes),
-            segments: take((seat.images + 1) * 4),
-            routes: take(seat.rows * 4),
-            positions: take(seat.rows * AXES * 4),
-            grids: take(seat.images * AXES * 4),
+            payload: take(seat.rows * seat.row_bytes, Scales::WHOLE),
+            segments: take((seat.images + 1) * 4, Scales::WHOLE),
+            routes: take(seat.rows * 4, Scales::WHOLE),
+            positions: take(seat.rows * AXES * 4, Scales::WHOLE),
+            grids: take(seat.images * AXES * 4, Scales::WHOLE),
             seat,
         });
-        let group_of_lane = if selections == 0 { 0 } else { take(lanes * 4) };
+        let group_of_lane = if selections == 0 {
+            0
+        } else {
+            take(lanes * 4, Scales::lanes(4))
+        };
         let packings: Vec<PackingAt> = (0..selections)
             .map(|_| PackingAt {
-                group_indptr: take((lanes + 1) * 4),
-                lane_indptr: take((lanes + 1) * 4),
-                permutation: take(rows * 4),
+                group_indptr: take((lanes + 1) * 4, Scales::lanes_and(4, 4)),
+                lane_indptr: take((lanes + 1) * 4, Scales::lanes_and(4, 4)),
+                permutation: take(rows * 4, Scales::rows(4)),
             })
             .collect();
         let seats: Vec<SeatAt> = seats
@@ -880,7 +948,14 @@ impl Inputs {
                 let bytes = if seat.per_lane() { lanes } else { rows } * seat.row_bytes();
                 SeatAt {
                     seat: *seat,
-                    at: take(bytes),
+                    at: take(
+                        bytes,
+                        if seat.per_lane() {
+                            Scales::lanes(seat.row_bytes())
+                        } else {
+                            Scales::rows(seat.row_bytes())
+                        },
+                    ),
                     bytes,
                 }
             })
@@ -888,32 +963,38 @@ impl Inputs {
         let voxels = voxel.map(|seat| {
             let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
             VoxelAt {
-                payload: take(seat.rows * seat.channels * element),
-                grid: take(seat.clips * 4 * 4),
+                payload: take(seat.rows * seat.channels * element, Scales::WHOLE),
+                grid: take(seat.clips * 4 * 4, Scales::WHOLE),
                 token_grid: if seat.token_patch.is_some() {
-                    take(seat.clips * 4 * 4)
+                    take(seat.clips * 4 * 4, Scales::WHOLE)
                 } else {
                     0
                 },
-                slots: take(seat.clips * 4),
+                slots: take(seat.clips * 4, Scales::WHOLE),
                 seat,
             }
         });
-        let mrope = mrope.then(|| take(rows * AXES * 4));
-        let rs_replay = take(lanes * 4);
-        let rs_ext_replay = take(lanes * 4);
-        let rs_commit = take(lanes * 4);
+        let mrope = mrope.then(|| take(rows * AXES * 4, Scales::rows(AXES * 4)));
+        let rs_replay = take(lanes * 4, Scales::lanes(4));
+        let rs_ext_replay = take(lanes * 4, Scales::lanes(4));
+        let rs_commit = take(lanes * 4, Scales::lanes(4));
         let snap_ints = u64::from(crate::kernels_metal::ssm::RS_SNAPSHOTS)
             * (bands.len().max(1) as u64 + width);
-        let rs_snaps = take(lanes * snap_ints.max(u64::from(SNAP_INTS)) * 4);
-        let rs_pages = take(lanes * u64::from(rs_page_ints) * 4);
-        let rs_folds = take((lanes + 1) * 2 * 4);
+        let rs_snaps = take(
+            lanes * snap_ints.max(u64::from(SNAP_INTS)) * 4,
+            Scales::lanes(snap_ints.max(u64::from(SNAP_INTS)) * 4),
+        );
+        let rs_pages = take(
+            lanes * u64::from(rs_page_ints) * 4,
+            Scales::lanes(u64::from(rs_page_ints) * 4),
+        );
+        let rs_folds = take((lanes + 1) * 2 * 4, Scales::lanes_and(8, 8));
         let mask_bytes = if ragged == 0 {
             0
         } else {
             group_mask_bytes(ragged, budget.max_tokens, budget.max_lanes)
         };
-        let group_masks = (take(mask_bytes), mask_bytes);
+        let group_masks = (take(mask_bytes, Scales::WHOLE), mask_bytes);
         // The beam head step: a group, a copy and a fault word at most a
         // lane; a list a lane a table; a page a lane's table holds plus
         // the pages a fire hands out and holds pending.
@@ -929,30 +1010,54 @@ impl Inputs {
             // its fires stage no rs page table (`rs::page_table`).
             let rs_entries_cap = if rs_page_ints == 0 { 0 } else { pages_cap * 16 };
             BeamAt {
-                groups: take(lanes * std::mem::size_of::<BeamStepRun>() as u64),
-                lists: take(lists_cap * std::mem::size_of::<BeamListRun>() as u64),
-                copies: take(lanes * std::mem::size_of::<PageCopyRun>() as u64),
-                planes: take(planes_cap * std::mem::size_of::<PagePlane>() as u64),
-                trans: take(pages_cap * 4),
-                bases: take(pages_cap * 8),
-                faults: take(lanes * 4),
+                groups: take(
+                    lanes * std::mem::size_of::<BeamStepRun>() as u64,
+                    Scales::lanes(std::mem::size_of::<BeamStepRun>() as u64),
+                ),
+                lists: take(
+                    lists_cap * std::mem::size_of::<BeamListRun>() as u64,
+                    Scales::lanes(
+                        page_tables.len().max(1) as u64 * std::mem::size_of::<BeamListRun>() as u64,
+                    ),
+                ),
+                copies: take(
+                    lanes * std::mem::size_of::<PageCopyRun>() as u64,
+                    Scales::lanes(std::mem::size_of::<PageCopyRun>() as u64),
+                ),
+                planes: take(
+                    planes_cap * std::mem::size_of::<PagePlane>() as u64,
+                    Scales::WHOLE,
+                ),
+                trans: take(pages_cap * 4, Scales::lanes_and((pps + 16) * 4, 64 * 4)),
+                bases: take(pages_cap * 8, Scales::lanes_and((pps + 16) * 8, 64 * 8)),
+                faults: take(lanes * 4, Scales::lanes(4)),
                 lanes,
                 lists_cap,
                 planes_cap,
                 pages_cap,
-                rs_runs: take(lanes * std::mem::size_of::<BeamRsRun>() as u64),
-                rs_bases: take(rs_entries_cap * 4),
-                rs_copies: take(lanes * std::mem::size_of::<RsCopyRun>() as u64),
+                rs_runs: take(
+                    lanes * std::mem::size_of::<BeamRsRun>() as u64,
+                    Scales::lanes(std::mem::size_of::<BeamRsRun>() as u64),
+                ),
+                rs_bases: take(
+                    rs_entries_cap * 4,
+                    Scales::lanes_and((pps + 16) * 64, 64 * 64),
+                ),
+                rs_copies: take(
+                    lanes * std::mem::size_of::<RsCopyRun>() as u64,
+                    Scales::lanes(std::mem::size_of::<RsCopyRun>() as u64),
+                ),
                 rs_entries_cap,
             }
         };
-        let captures = take(lanes * 16);
+        let captures = take(lanes * 16, Scales::WHOLE);
         let total = at;
 
         // Laid in the activation span with the fire's other staged regions
         // ([`Region::place`]); nothing of its own.
         Ok(Inputs {
             store: Region::unplaced(total, Buffer::zeroed(device, 0)?),
+            laid,
             rows: budget.max_tokens,
             lanes: budget.max_lanes,
             tokens,
@@ -1094,6 +1199,30 @@ impl Inputs {
 
     pub fn store_mut(&mut self) -> &mut Region {
         &mut self.store
+    }
+
+    /// What a fire of `rows` token rows over `lanes` lanes stages and its
+    /// kernels read of these regions: each field's bytes those rows and
+    /// lanes take, from its start, in the span's buffer, and of the mask
+    /// plane the `mask` bytes it stages (its rows at its own keys' stride,
+    /// [`crate::mask::stage`]). Only these are mapped for it
+    /// ([`crate::store::Pools::touch`]): a write past them finds no host run
+    /// and is refused by name.
+    #[must_use]
+    pub fn touched(&self, rows: u32, lanes: u32, mask: u64) -> Vec<(u64, u64)> {
+        let (rows, lanes) = (u64::from(rows), u64::from(lanes));
+        self.laid
+            .iter()
+            .map(|&(at, bytes, scales)| {
+                let taken = if at == self.mask_planes {
+                    mask
+                } else {
+                    scales.of(rows, lanes)
+                };
+                (self.store.at(at), bytes.min(taken))
+            })
+            .filter(|&(_, bytes)| bytes > 0)
+            .collect()
     }
 
     pub fn write(&mut self, handles: &crate::device::Handles, fire: &Fire<'_>) -> Result<Handles> {

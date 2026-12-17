@@ -11,8 +11,7 @@ use backend_cuda::device::alloc;
 
 #[test]
 fn a_second_load_on_a_serving_thread_lays_its_own() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&trace(), 13);

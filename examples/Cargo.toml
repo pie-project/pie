@@ -23,6 +23,7 @@ members = [
     "repetition-penalty",
     "dry-repetition-penalty",
     "gumbel-watermark",
+    "h2o-eviction",
     "synthid-tournament-sampling",
     "classifier-free-guidance",
     "diffusion-baseline",
@@ -38,8 +39,6 @@ members = [
     "token-healing",
     "top-a-sampling",
     "tova-attention",
-    "trackb-h2o",
-    "trackb-snapkv",
     "xtc-sampling",
 ]
 
