@@ -262,3 +262,28 @@ fn siglip2_reads_its_release_whole() {
     t.biased("vision_model.head.mlp.fc2", h, inter);
     reads_whole("siglip2.poem", &["size=mini"], &t.release());
 }
+
+/// `EsmForMaskedLM`, as `esm2(size=mini)`'s release names what it reads:
+/// two layers at 256 wide over 33 residue ids, its head beside.
+#[test]
+fn esm2_reads_its_release_whole() {
+    let (vocab, h, inter) = (33, 256, 512);
+    let mut t = Tensors::new("");
+    t.put("esm.embeddings.word_embeddings.weight", &[vocab, h]);
+    for l in 0..2 {
+        let n = |leaf: &str| format!("esm.encoder.layer.{l}.{leaf}");
+        t.norm(n("attention.LayerNorm"), h);
+        for x in ["query", "key", "value"] {
+            t.biased(n(&format!("attention.self.{x}")), h, h);
+        }
+        t.biased(n("attention.output.dense"), h, h);
+        t.norm(n("LayerNorm"), h);
+        t.biased(n("intermediate.dense"), inter, h);
+        t.biased(n("output.dense"), h, inter);
+    }
+    t.norm("esm.encoder.emb_layer_norm_after", h);
+    t.biased("lm_head.dense", h, h);
+    t.norm("lm_head.layer_norm", h);
+    t.put("lm_head.bias", &[vocab]);
+    reads_whole("esm2.poem", &["size=mini"], &t.release());
+}
