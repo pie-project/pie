@@ -182,7 +182,7 @@ const NO_TEMPLATE: &[&str] = &[
     "ergo_mini",
     "ernie55_flash_mini",
     "gigachat4_mini",
-    "glm5_a12b",
+    "glm5(size=a12b)",
     "infix_v1_mini",
     "kimi_k3(size=k3_fixture)",
     "kimi_k3(size=k3_tiny)",

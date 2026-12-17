@@ -94,7 +94,7 @@ fn the_masked_axis_every_row() {
     );
 }
 
-const MASKLESS_RIG: &str = "glm5_a12b-bf16-kv-bf16";
+const MASKLESS_RIG: &str = "glm5(size=a12b)-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
     const DECLARE: &[&str] = &[
@@ -121,7 +121,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen36_",
         "qwen38_",
     ];
-    const GAPPED: [&str; 3] = ["deepseek4(", "glm5_a12b-", "kimik3-"];
+    const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimik3-"];
 
     let rows: Vec<_> = rows.collect();
     let swept =
