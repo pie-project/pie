@@ -1282,6 +1282,45 @@ impl Run<'_> {
                 }
                 self.put(o, rows, out)
             }
+            // each channel of a clip over its group's channels, scored over the clip's rows
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
+                let g = clips(self.ints(grid)?.v);
+                let (c, rows, d) = (qs.width, qs.rows, (head_dim as usize).max(1));
+                let mut out = vec![0.0f32; rows * c];
+                for clip in &g {
+                    let held = clip.off..clip.off + clip.rows();
+                    if held.end > rows {
+                        return Err("a voxel row outside its clip".into());
+                    }
+                    let scale = 1.0 / (clip.rows().max(1) as f32).sqrt();
+                    for i in 0..c {
+                        let group = i / d * d..(i / d + 1) * d;
+                        let mut scores = vec![0.0f32; d];
+                        for r in held.clone() {
+                            let x = qs.row(r)[i];
+                            for (s, y) in scores.iter_mut().zip(&ks.row(r)[group.clone()]) {
+                                *s += x * y;
+                            }
+                        }
+                        let scores: Vec<f32> = scores.iter().map(|s| s * scale).collect();
+                        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                        let den: f32 = wts.iter().sum();
+                        for r in held.clone() {
+                            out[r * c + i] = dot(&wts, &vs.row(r)[group.clone()]) / den;
+                        }
+                    }
+                }
+                self.put(o, rows, out)
+            }
             // Transformer-XL relative-position attention, each head of each row over its
             // clip's keys (or its chunks'): the reference the CUDA kernel answers
             Attn::RelPos {

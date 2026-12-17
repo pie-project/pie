@@ -794,6 +794,44 @@ pub fn voxel_over(
     o
 }
 
+/// Attention over channels within each clip of `grid` (`attn.channel`): in
+/// each group of `head_dim` channels, a channel attends the group's, scored
+/// by their planes' product over the clip's rows divided by the square root
+/// of how many rows it has. `q`, `k` and `v` are bf16 `[voxels, G·head_dim]`;
+/// the scores and their softmax are f32.
+#[must_use]
+pub fn channel(q: &Value, k: &Value, v: &Value, grid: &Value, head_dim: u32) -> Value {
+    expect_voxels("`attn::channel`'s query", q);
+    expect_grid("`attn::channel`'s grid", grid);
+    assert!(
+        q.ty() == k.ty() && q.ty() == v.ty(),
+        "`attn::channel` reads q, k and v at one type; got {:?}, {:?}, {:?}",
+        q.ty(),
+        k.ty(),
+        v.ty()
+    );
+    assert_eq!(q.dtype(), Dtype::Bf16, "`attn::channel` reads bf16 rows");
+    assert!(
+        head_dim > 0 && q.width().is_multiple_of(u64::from(head_dim)),
+        "`attn::channel`'s rows are {} wide, not a whole number of groups of {head_dim} channels",
+        q.width()
+    );
+    let r = q.rec();
+    let o = r.fresh(q.ty().clone());
+    r.push(
+        Attn::Channel {
+            q: q.id(),
+            k: k.id(),
+            v: v.id(),
+            grid: grid.id(),
+            head_dim,
+            o: o.id(),
+        },
+        &[q, k, v, grid],
+    );
+    o
+}
+
 /// Transformer-XL relative-position attention within each clip of `grid`
 /// (`attn.rel_pos`), every head at once: `q`, `k` and `v` are bf16
 /// `[voxels, H·d]`, `bias_u` and `bias_v` f32 `[H, d]` (their rows give

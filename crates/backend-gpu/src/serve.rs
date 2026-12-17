@@ -1554,9 +1554,14 @@ pub struct Shell<B: Serve> {
 
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
-        // No kernel here runs relative-position attention: refused by name before anything loads.
+        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
         poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+            matches!(
+                op,
+                poem_ir::Operation::Attn(
+                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
+                )
+            )
         })?;
         // Each phase's time, said once the load stands: what a boot that
         // measures nothing still spends, by name.
