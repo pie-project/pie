@@ -96,7 +96,7 @@
  {
   "source": "PaddlePaddle/PaddleOCR-VL-1.8 tokenizer.json",
   "entries": [
-   "paddleocr_vl_1p8.poem"
+   "paddleocr_vl(size=1p8).poem"
   ],
   "vocab": 101316,
   "kind": "sentencepiece_bpe",

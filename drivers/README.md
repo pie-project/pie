@@ -263,8 +263,7 @@ template of its own.
 | `ornith15_397b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `p_image_mini` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `p_image_oss` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `paddleocr_vl_1p8` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
-| `paddleocr_vl_mini` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
+| `paddleocr_vl` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2_2p7b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `phi2_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `phi4_14b` | `driver = "turns"` | `driver_args = { format = "phi4" }` |
