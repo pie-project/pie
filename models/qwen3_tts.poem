@@ -11,7 +11,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-TTS's tokenizer, Qwen's: byte-level BPE over its `vocab.json` and
 # `merges.txt`, 151643 merged pieces, then the added tokens its

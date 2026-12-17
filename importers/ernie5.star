@@ -5,7 +5,7 @@
 # not keep them. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("./lib/codec.star", "land", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.star", "land", "mxfp4_widened", "read_expr", "read_tensor", "read_weight")
 
 def read_hc(b, hc, prefix):
     read_tensor(b, hc.base, prefix + ".bias")
@@ -50,20 +50,6 @@ def read_vha(b, a, n):
     read_tensor(b, a.compressor.wgate, cp("linear_wgate.weight"))
     read_tensor(b, a.compressor.ape, cp("ape"))
     read_tensor(b, a.compressor.norm.w, cp("norm.weight"))
-
-def mxfp4_widened(b, name, scale):
-    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
-    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
-    rows, cols = shape(name)[0], 2 * shape(name)[1]
-    e = src(scale)
-    if stored(scale) != raw(dtype.e8m0):
-        e = e.transmute([rows, cols // 32], raw(dtype.e8m0))
-    b.extend([
-        tensor(name + ".e8m0", e, raw(dtype.e8m0), internal = True),
-        tensor(name + ".exps", out(name + ".e8m0").cast(raw(dtype.f32)), raw(dtype.f32), internal = True),
-        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), raw(dtype.bf16), internal = True),
-    ])
-    return out(name + ".bf16")
 
 def read_experts(b, bank, n, leaf, count):
     """A routed bank from each expert's leg `leaf`: MXFP4 codes and

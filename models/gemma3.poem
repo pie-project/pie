@@ -16,7 +16,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "TEXT_TAGS", "markup")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # The tags Gemma 3 adds past Gemma 2's.
 WEB_TAGS = ["a", "html", "body", "img", "span", "bbox", "ul", "li", "div", "iframe", "footer"]

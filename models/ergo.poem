@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/tokenizers.poem", "TEXT_TAGS", "markup")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
 # marker), its 262144 pieces, of which the release's 249 added tokens are

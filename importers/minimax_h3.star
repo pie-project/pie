@@ -4,51 +4,7 @@
 # state_dict. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-# A program's reads, staged, as `lib/staged.star` stages them:
-# `reads(b)` reads as `b`'s own reads do where weights are read, and only
-# notes each weight's tensors where the reads are probed.
-
-def reads(b):
-    probing = not b.reads_weights
-
-    def note(w, names):
-        if probing and w != None and names != None:
-            b.reads_leaf(w, names)
-        return probing
-
-    def read(w, name):
-        if not note(w, name):
-            b.read(w, name)
-
-    def read_expr(w, expr, names = None):
-        if not note(w, names):
-            b.read_expr(w, expr)
-
-    def read_over(w, name, over):
-        if not note(w, name):
-            b.read_over(w, name, over)
-
-    def push(t, w = None, names = None):
-        if not note(w, names):
-            b.push(t)
-
-    def extend(ts, w = None, names = None):
-        if not note(w, names):
-            b.extend(ts)
-
-    return struct(
-        probing = probing,
-        note = note,
-        read = read,
-        read_expr = read_expr,
-        read_over = read_over,
-        push = push,
-        extend = extend,
-    )
-
-def via(read):
-    """A checkpoint's `extra`, `read(reads, s)` given the staged reads."""
-    return lambda b, s: read(reads(b), s)
+load("./lib/staged.star", "via")
 
 # How a MiniMax H3 checkpoint is laid out: a pipeline's components under
 # `dit.` and `te.`, or (for the miniature, which carries no text encoder) a

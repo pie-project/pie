@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate"
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/schedules.poem", "stream_flow_sigmas")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-VL's, the text encoder's: byte-level BPE, its 151643 merges'
 # vocabulary then 26 added tokens.

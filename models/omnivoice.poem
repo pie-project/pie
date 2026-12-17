@@ -7,7 +7,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
 # 151643 merges' vocabulary then 33 added tokens.

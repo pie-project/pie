@@ -1,17 +1,17 @@
 //! A program's tokenizers are the fields of its state that hold one: none,
 //! one or two, each with the paths `checkpoints(b, s)` reads it from; the
 //! kinds' defaults are the spec's; and the split regexes of
-//! `models/lib/tokenizers.poem` arrive byte for byte.
+//! `models/lib/text_tokenizers.poem` arrive byte for byte.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use poem::star::{Program, Source};
 use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
 
-const LIB: &str = include_str!("../../../../models/lib/tokenizers.poem");
+const LIB: &str = include_str!("../../../../models/lib/text_tokenizers.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
-    let source = Source::files([("m.poem", entry), ("lib/tokenizers.poem", LIB)])?;
+    let source = Source::files([("m.poem", entry), ("lib/text_tokenizers.poem", LIB)])?;
     Program::open(&source, "m.poem")
 }
 
@@ -36,7 +36,7 @@ fn a_model_with_no_tokenizer_names_none() {
 #[test]
 fn a_model_with_one_tokenizer_names_it_and_where_it_is_read() {
     let p = opened(&format!(
-        r#"load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+        r#"load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 {FORWARD}
 def checkpoints(b, s):
     b.read_tokenizer(s.tok, ["tokenizer.json", "tiktoken.model"])
@@ -271,7 +271,7 @@ const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N
 #[test]
 fn the_split_regexes_arrive_byte_for_byte() {
     let p = opened(&format!(
-        r#"load("./lib/tokenizers.poem", "KIMI_SPLIT_REGEX", "QWEN4_SPLIT_REGEX", "QWEN2_SPLIT_REGEX")
+        r#"load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX", "QWEN4_SPLIT_REGEX", "QWEN2_SPLIT_REGEX")
 {FORWARD}
 s = struct(
     kimi = tokenizer.byte_bpe(vocab = 1, split = KIMI_SPLIT_REGEX),

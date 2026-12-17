@@ -6,48 +6,7 @@
 # the path of its field in the model's state.
 
 load("./lib/codec.star", "product", "squeezed")
-
-# A program's reads, staged: `reads(b)` reads as `b`'s own methods do where
-# weights are read, and only notes each weight's tensors where the reads are
-# probed (`b.reads_weights` False). `note(w, names)` tells whether they are:
-# a reader that reads nothing then returns.
-def reads(b):
-    probing = not b.reads_weights
-
-    def note(w, names):
-        if probing and w != None and names != None:
-            b.reads_leaf(w, names)
-        return probing
-
-    def read(w, name):
-        if not note(w, name):
-            b.read(w, name)
-
-    def read_expr(w, expr, names = None):
-        if not note(w, names):
-            b.read_expr(w, expr)
-
-    def read_over(w, name, over):
-        if not note(w, name):
-            b.read_over(w, name, over)
-
-    def push(t, w = None, names = None):
-        if not note(w, names):
-            b.push(t)
-
-    def extend(ts, w = None, names = None):
-        if not note(w, names):
-            b.extend(ts)
-
-    return struct(
-        probing = probing,
-        note = note,
-        read = read,
-        read_expr = read_expr,
-        read_over = read_over,
-        push = push,
-        extend = extend,
-    )
+load("./lib/staged.star", "reads")
 
 def _lifted(w):
     """`w`'s shape, its cut axis left for the stack to fill."""

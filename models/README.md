@@ -9,7 +9,7 @@ is [`importers/<family>.star`](../importers)'s.
 | Name | Purpose |
 |---|---|
 | `def model(size = ..., ...)` | The program its arguments name (`ztensor import --arch qwen3.poem -a size=8b`, `[model] arch` and `args`): its weights, state and traced forward pass, as `program(...)` returns them |
-| `SIZES` | Each size's dimensions, by the name `-a size=` gives it |
+| `SIZES` | Each size's dimensions, by the name `-a size=` gives it: a size key names the release within its family, without the family's name (`base`, `0p6b`, `t12_35m`), a version or fraction with `p` for its point (`v4p1_flash`, `d0p8b`); a miniature is a size amended (`amended(SIZES["27b"], layers = 8)`), and `model` reads its size through `sized(...)` (both `lib/sizes.poem`) |
 | `TOKENIZER` | The tokenizer, with the special tokens it pins |
 | `media.image(...)` | How the host resizes and cuts pictures into patch rows, for a vision model |
 | `precisions(target)` | How an import to `target` lays the weights' dtypes out, by group |
@@ -60,9 +60,9 @@ directory override or extend the shipped catalog without rebuilding Pie.
      `qwen25_vl`, `glm5_next`).
    - **Zero-suffix default**: Omit `_dense`, `_base`, `_llm` on the default
      architecture of a generation (`qwen3`, not `qwen3_dense`). Always omit `1`
-     on first-generation packages and start numbering at `2` (`llama` →
-     `llama2`, `flux` → `flux2`, `mistral` → `mistral3`, `inkling` →
-     `inkling2`, `falcon`, `infix`, `whisper`).
+     on first-generation packages and start numbering at `2` (`flux` →
+     `flux2`, `inkling` → `inkling2`, `llama` → `llama3`; `falcon`, `infix`,
+     `whisper`).
    - **Disambiguate, don't tag**: Never add `_vl`, `_asr`, `_tts`, `_embed`,
      `_image` as category tags on standalone models (`bert`, `xlm_roberta`,
      `whisper`, `sdxl`, `gemma4`). Use them only when part of the proper name

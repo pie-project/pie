@@ -131,10 +131,6 @@ def hadamard_plain(x, block):
     """Pure blockwise Hadamard transform without a sign diagonal."""
     return hadamard(x, block, None)
 
-def hadamard_signed(x, block, signs):
-    """Randomized Hadamard `H · (S · x)` with ±1 sign diagonal weight `signs`."""
-    return hadamard(x, block, signs)
-
 def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
     """Sinusoidal timestep embedding `[rows, dim]` f32 (`cos`/`sin` halves)."""
     if t.width != 1:

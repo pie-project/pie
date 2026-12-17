@@ -7,7 +7,7 @@
 # by name. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor", landed = "land")
+load("./lib/codec.star", "mxfp4_widened", "read_expr", "read_tensor", landed = "land")
 
 # How a DeepSeek-V4 checkpoint is read. V4.1-Flash: its per-expert release
 # layout, MLX's stacked one, or an artifact DSpark's head is overlaid onto.
@@ -17,20 +17,6 @@ load("./lib/codec.star", "read_expr", "read_tensor", landed = "land")
 # them, and the part cut where it holds none.
 
 AFFINE = [dtype.u4g64, dtype.u8g64, dtype.u4g32, dtype.u2g32, dtype.u2g64, dtype.u2g128]
-
-def mxfp4_widened(b, name, scale):
-    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
-    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
-    rows, cols = shape(name)[0], 2 * shape(name)[1]
-    e = src(scale)
-    if stored(scale) != raw(dtype.e8m0):
-        e = e.transmute([rows, cols // 32], raw(dtype.e8m0))
-    b.extend([
-        tensor(name + ".e8m0", e, raw(dtype.e8m0), internal = True),
-        tensor(name + ".exps", out(name + ".e8m0").cast(raw(dtype.f32)), raw(dtype.f32), internal = True),
-        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), raw(dtype.bf16), internal = True),
-    ])
-    return out(name + ".bf16")
 
 def mxfp4_bank(b, w, parts):
     """A routed bank `[experts, rows, cols]` from one plane per expert, at

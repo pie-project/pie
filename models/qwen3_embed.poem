@@ -19,7 +19,7 @@ load("./lib/pool.poem", "pooled", "pooled_embedding")
 load("./qwen25.poem", QWEN25_SPECIALS = "SPECIALS")
 load("./qwen3.poem", "SPECIALS", "TOKENIZER")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 NATIVE = 32768
 

@@ -872,6 +872,16 @@ def read_tensor(b, w, name, part = None):
         return
     b.read(w, name)
 
+def read_wb(b, x, stem, quantized = None):
+    """The weight `x.w` from `stem.weight` and its bias `x.bias` from
+    `stem.bias`, each as stored; `x.w` through `codec.weight` where
+    `quantized` says how a quantized leg of it is read."""
+    if quantized == None:
+        read_tensor(b, x.w, stem + ".weight")
+    else:
+        read_weight(b, x.w, stem + ".weight", quantized = quantized)
+    read_tensor(b, x.bias, stem + ".bias")
+
 def read_expr(b, w, names, expr, part = None):
     """The weight `w` from the tensors `names` (one name, or several), as
     `expr()` reads them: `b.read_expr`. `expr` is called only when weights
@@ -944,3 +954,17 @@ def held(names):
     if name == None:
         shape("` or `".join(names))
     return name
+
+def mxfp4_widened(b, name, scale):
+    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
+    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
+    rows, cols = shape(name)[0], 2 * shape(name)[1]
+    e = src(scale)
+    if stored(scale) != E8M0:
+        e = e.transmute([rows, cols // 32], E8M0)
+    b.extend([
+        tensor(name + ".e8m0", e, E8M0, internal = True),
+        tensor(name + ".exps", out(name + ".e8m0").cast(F32), F32, internal = True),
+        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), BF16, internal = True),
+    ])
+    return out(name + ".bf16")

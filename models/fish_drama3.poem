@@ -12,7 +12,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
 # Fish Drama-3's tokenizer, Qwen 3.5's and its audio and speaker tokens
 # after: byte-level BPE, 248044 merges' vocabulary then 4172 added tokens

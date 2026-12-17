@@ -19,7 +19,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "KIMI_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX")
 
 # Kimi's token ids: its tiktoken ranks, then the reserved tail its
 # `tokenizer_config.json` names.

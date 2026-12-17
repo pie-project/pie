@@ -11,8 +11,8 @@
 # encoder's own projection and a prediction network's weights are in `dense`,
 # which a family keeps at the compute dtype.
 
-load("./elemwise.poem", "residual_add")
-load("./nn.poem", "conv3d", "layernorm")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
 
 # A subsampler's convolutions, by their field names: the stem, then each depthwise one and its pointwise.
 CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]

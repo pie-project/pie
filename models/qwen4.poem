@@ -21,7 +21,7 @@ load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
 load("./qwen35.poem", "IMAGE", "QWEN38_SPECIALS", "QWEN38_TOKENIZER")
 load("./lib/rope.poem", _yarn = "yarn")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
 # Qwen 4's: Qwen 3.8's ranks and added tokens read as tiktoken reads them, the
 # text not normalized and a whole token taken before any merge. Qwen 3.8 Flash

@@ -16,7 +16,7 @@ load("./lib/attn.poem", "attend_mla", "index_rope")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Dots3 NOTE's tokenizer: Qwen 2's byte-level BPE (NFC, its split), its
 # 151643 merges' vocabulary then 85 added tokens, each pinned where the

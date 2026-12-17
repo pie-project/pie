@@ -15,7 +15,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen 2.5's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 22
 # added tokens, each pinned where the release spells it.
