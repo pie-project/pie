@@ -200,3 +200,39 @@ fn bart_reads_its_release_whole() {
     }
     reads_whole("bart.poem", &["size=mini"], &t.release());
 }
+
+/// A CLIP or SigLIP tower's layers under `prefix`: `layers` of width `h`,
+/// an MLP `inter` wide, every projection biased.
+fn tower(t: &mut Tensors, prefix: &str, layers: usize, h: usize, inter: usize) {
+    for l in 0..layers {
+        let n = |leaf: &str| format!("{prefix}.encoder.layers.{l}.{leaf}");
+        t.norm(n("layer_norm1"), h);
+        for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            t.biased(n(&format!("self_attn.{proj}")), h, h);
+        }
+        t.norm(n("layer_norm2"), h);
+        t.biased(n("mlp.fc1"), inter, h);
+        t.biased(n("mlp.fc2"), h, inter);
+    }
+}
+
+/// `CLIPModel`, as `clip(size=mini)`'s release names it: two layers a tower
+/// at 256 wide, 16-pixel patches over an 8-patch side.
+#[test]
+fn clip_reads_its_release_whole() {
+    let (vocab, h, inter, proj) = (4096, 256, 512, 256);
+    let mut t = Tensors::new("");
+    t.put("text_model.embeddings.token_embedding.weight", &[vocab, h]);
+    t.put("text_model.embeddings.position_embedding.weight", &[77, h]);
+    tower(&mut t, "text_model", 2, h, inter);
+    t.norm("text_model.final_layer_norm", h);
+    t.put("text_projection.weight", &[proj, h]);
+    t.put("vision_model.embeddings.class_embedding", &[h]);
+    t.put("vision_model.embeddings.patch_embedding.weight", &[h, 3, 16, 16]);
+    t.put("vision_model.embeddings.position_embedding.weight", &[1 + 8 * 8, h]);
+    t.norm("vision_model.pre_layrnorm", h);
+    tower(&mut t, "vision_model", 2, h, inter);
+    t.norm("vision_model.post_layernorm", h);
+    t.put("visual_projection.weight", &[proj, h]);
+    reads_whole("clip.poem", &["size=mini"], &t.release());
+}
