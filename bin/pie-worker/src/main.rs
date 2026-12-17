@@ -511,6 +511,16 @@ async fn serve_join(
             if args.gateways.is_empty() {
                 cfg.cluster.gateways = welcome.gateways;
             }
+            // An EP runtime answers the paths its group's leader routes,
+            // with the same drivers: the follower mounts the leader's.
+            if args.driver.is_some() && cfg.routes != welcome.routes {
+                anyhow::bail!(
+                    "`--driver` on an EP follower: it serves the routes its leader configures \
+                     ({}), and this one differs",
+                    routes_named(&welcome.routes)
+                );
+            }
+            cfg.routes = welcome.routes;
             cfg.validate()?;
 
             let mesh = server::rendezvous::RendezvousMesh {
@@ -525,6 +535,20 @@ async fn serve_join(
             run_worker_until_exit(ctx, cfg, Some(mesh), reload_args).await
         }
     }
+}
+
+/// `routes` as an operator reads them: `"/" → chatml.wasm, ...`, or none.
+fn routes_named(
+    routes: &std::collections::BTreeMap<String, server::config::RouteConfig>,
+) -> String {
+    if routes.is_empty() {
+        return "none".to_string();
+    }
+    routes
+        .iter()
+        .map(|(prefix, route)| format!("`{prefix}` → {}", route.driver()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn run_worker_until_exit(

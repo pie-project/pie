@@ -834,9 +834,8 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
         &follower_cfg,
         "--engine",
         "cpu",
-        // Each EP runtime answers the chat route, either taking a turn.
-        "--driver",
-        "chatml.wasm",
+        // No `--driver`: the follower mounts the leader's routes, so each EP
+        // runtime answers the chat route, either taking a turn.
         "--join",
         &rdv_str,
         "--auth-token-file",
