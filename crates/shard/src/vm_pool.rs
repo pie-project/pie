@@ -1590,8 +1590,10 @@ impl VmPool {
     /// pages, pinned ones too, keep their ids and what they hold, at new
     /// slots. The copy is ordered on the engine's stream behind every fire
     /// submitted and ahead of every later one, so a fire in flight reads
-    /// and writes the old slots and the next one the new. `false`, with
-    /// nothing moved, where the others have not the room.
+    /// and writes the old slots and the next one the new. It is waited for
+    /// before the chunk is free: whoever takes the chunk next may zero it
+    /// from the host, which no stream orders. `false`, with nothing moved,
+    /// where the others have not the room.
     fn relocate_kv_chunk(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -1652,14 +1654,16 @@ impl VmPool {
             }
         }
         let copied = if taken.len() == live && live > 0 {
-            engine.copy_kv(&engine::KvCopy {
-                src: self.device_domain,
-                dst: self.device_domain,
-                src_page_ids: moved.iter().map(|&(_, _, slot)| slot).collect(),
-                dst_page_ids: taken.clone(),
-                moves: Vec::new(),
-                windowed: Vec::new(),
-            })
+            engine
+                .copy_kv(&engine::KvCopy {
+                    src: self.device_domain,
+                    dst: self.device_domain,
+                    src_page_ids: moved.iter().map(|&(_, _, slot)| slot).collect(),
+                    dst_page_ids: taken.clone(),
+                    moves: Vec::new(),
+                    windowed: Vec::new(),
+                })
+                .and_then(|()| engine.settle_copies())
         } else {
             Ok(())
         };
@@ -4835,6 +4839,9 @@ mod tests {
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
+        fail_settle: bool,
+        /// How many of `kv_copies` the pool has waited for.
+        kv_copies_settled: usize,
         rungs: Vec<(u32, u32)>,
         residencies: Vec<WeightResidency>,
         released_to: Vec<u32>,
@@ -4848,6 +4855,8 @@ mod tests {
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
+                fail_settle: false,
+                kv_copies_settled: 0,
                 rungs: Vec::new(),
                 residencies: Vec::new(),
                 released_to: Vec::new(),
@@ -4908,6 +4917,10 @@ mod tests {
             Ok(())
         }
         fn settle_copies(&mut self) -> Result<()> {
+            if self.fail_settle {
+                return Err(Error::Device("injected".into()));
+            }
+            self.kv_copies_settled = self.kv_copies.len();
             Ok(())
         }
         fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
@@ -6504,6 +6517,10 @@ mod tests {
         assert_eq!(eng.kv_copies.len(), 1);
         assert_eq!(eng.kv_copies[0].src_page_ids, vec![moved[0].0]);
         assert_eq!(eng.kv_copies[0].dst_page_ids, vec![moved[0].1]);
+        assert_eq!(
+            eng.kv_copies_settled, 1,
+            "the copy is waited for before its chunk is handed out"
+        );
         // The record's chunk is none a kv page lies in.
         let record_chunk = moved[0].0 / 2;
         assert!(after.iter().all(|slot| slot / 2 != record_chunk));
@@ -6521,16 +6538,18 @@ mod tests {
     }
 
     #[test]
-    /// A copy the engine refuses moves nothing: every page is where it was,
-    /// the slots taken for the move are free again, and the move goes
-    /// through once the engine takes it.
+    /// A copy the engine refuses, or fails once sent, moves nothing: every
+    /// page is where it was, the slots taken for the move are free again,
+    /// and the move goes through once the engine takes it.
     fn a_kv_chunk_whose_copy_fails_keeps_its_pages_where_they_were() {
         let (mut pool, mut eng, live) = pool_with_scattered_kv_slots();
         let before = slots_of(&pool, &live);
         let mut ev = Vec::new();
-        eng.fail_kv_copy = true;
-        assert!(pool.alloc_record(&mut eng, 1, &mut ev).is_err());
-        assert_eq!(slots_of(&pool, &live), before);
+        for (refused, failed) in [(true, false), (false, true)] {
+            (eng.fail_kv_copy, eng.fail_settle) = (refused, failed);
+            assert!(pool.alloc_record(&mut eng, 1, &mut ev).is_err());
+            assert_eq!(slots_of(&pool, &live), before);
+        }
         assert_eq!(pool.kv_chunks_relocated(), 0);
         assert!(pool.free_logical.is_empty());
         let free: usize = pool
@@ -6539,7 +6558,7 @@ mod tests {
             .map(|chunk| chunk.free_indices.len())
             .sum();
         assert_eq!(free, 2, "the two free slots are free again");
-        eng.fail_kv_copy = false;
+        eng.fail_settle = false;
         pool.alloc_record(&mut eng, 1, &mut ev)
             .expect("the move goes through");
         assert_eq!(pool.kv_chunks_relocated(), 1);
