@@ -84,6 +84,15 @@ pub fn should_mma(head_dim: u32, tuning: &Tuning) -> bool {
     tuning.sdpa_mma() && (head_dim == MMA_HEAD_DIM || MMA_WIDE.iter().any(|w| w.0 == head_dim))
 }
 
+/// The row counts where one request's attention may change its kernel under
+/// `tuning`: a load's walk visits each beside the matmul bands.
+pub fn row_starts(tuning: &Tuning) -> Vec<u32> {
+    let (mpp, split) = (tuning.sdpa_mpp_rows(), super::split::ROWS);
+    let tile = tuning.sdpa_tile_rows_per_request();
+    let mpp = [mpp.from, mpp.direct_from, mpp.paired_below];
+    [&[tile, split.start, split.end][..], &mpp].concat()
+}
+
 fn as_decode(plan: &PrefillPlan, mask: Tensor) -> DecodePlan {
     DecodePlan {
         positions: plan.positions,
@@ -663,6 +672,74 @@ mod tests {
             let mut cols: Vec<u32> = lanes.iter().flat_map(|&(_, c)| [c, c + 1]).collect();
             cols.sort_unstable();
             assert_eq!(cols, (0..8).collect::<Vec<_>>(), "row {fm} is not covered");
+        }
+    }
+
+    /// Every row count up to a lone rung's top attends through a kernel the
+    /// load's walk fires, under each checked-in profile.
+    #[test]
+    fn every_row_count_attends_through_a_kernel_the_walk_builds() {
+        use super::*;
+        use dtype::Dtype::{Bf16, F32, I32, U8, U32};
+        let t = |rows, width, dtype| Tensor::new(1, rows, width, dtype);
+        let chips = ["", "Apple M1 Max", "Apple M4 Pro", "Apple M5 Pro"];
+        for case in 0..384 {
+            let (family, chip) = (7 + case as u32 % 4, chips[case / 4 % 4]);
+            let (dim, q8) = ([64, 128, 256, 512][case / 16 % 4], case / 64 % 2 == 1);
+            let page_size = [16, 32, 128][case / 128];
+            let facts = crate::chip::facts(family, Some(16), 8, false);
+            let profile = crate::chip::resolve(chip, &facts, None).0;
+            let tuning = Tuning::new(profile, false, Some(16)).with_family(family);
+            let kv = t(4096, 4 * dim, Bf16);
+            let (page_indices, page_indptr) = (t(64, 1, U32), t(2, 1, U32));
+            let (seq_stride, head_stride) = (u64::from(4 * dim), u64::from(dim));
+            let pool = KvPool {
+                keys: kv,
+                values: kv,
+                page_indices,
+                page_indptr,
+                page_size,
+                seq_stride,
+                head_stride,
+                q8,
+                page_stride: [0; 2],
+            }
+            .paged_densely();
+            let kernel = |rows| {
+                let (data, i32s) = (t(rows, 8 * dim, Bf16), t(rows, 1, I32));
+                let plan = PrefillPlan {
+                    positions: i32s,
+                    last_page_len: i32s,
+                    request_of_token: i32s,
+                    mask: t(rows, 64, U8),
+                    mask_enabled: t(rows, 1, U32),
+                    mask_stride: 64,
+                };
+                let q = RaggedTensor {
+                    data,
+                    indptr: t(2, 1, I32),
+                };
+                let probe = crate::kernels_metal::probe::Probe::default();
+                let room = |rows, width| Some(t(rows, width, F32));
+                prefill_with_scratch(
+                    &probe, q, &plan, &pool, None, dim, 4, 1.0, data, 1, &tuning, &room,
+                )
+                .expect("it attends");
+                probe.fires()[0].0.entrypoint
+            };
+            let mut starts = crate::kernels_metal::linear::gemm::row_bands(&tuning);
+            starts.extend(row_starts(&tuning));
+            let tops = crate::rates::lattice_rows();
+            let kernels: Vec<_> = (1..=tops[tops.len() - 1]).map(kernel).collect();
+            for top in tops {
+                let fired = (1..=top).filter(|n| *n == top || starts.contains(n));
+                let built: Vec<_> = fired.map(|n| kernels[n as usize - 1]).collect();
+                let unbuilt = (1..=top).find(|n| !built.contains(&kernels[*n as usize - 1]));
+                assert_eq!(
+                    unbuilt, None,
+                    "{top} rows, {chip} family {family}, {dim}-wide heads, {page_size}-token pages, q8 {q8}"
+                );
+            }
         }
     }
 }
