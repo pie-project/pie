@@ -351,16 +351,10 @@ mod tests {
         assert_eq!(opened(named("qwen35.poem", &[])).entry(), "qwen35.poem");
         let why = named("qwen35.poem", &["size=0.8b"]).open().unwrap_err().0;
         assert!(why.contains("d0p8b"), "{why}");
-        // SHIM: a family not yet one program opens its per-size entry; the
-        // kv dtype is the boot's.
-        assert_eq!(
-            opened(named("qwen3.poem", &["size=0.6b", "kv_dtype=bf16"])).entry(),
-            "qwen3_0p6b.poem"
-        );
+        let program = opened(named("qwen3.poem", &["size=8b", "drafter=mtp"]));
+        assert_eq!(program.entry(), "qwen3.poem");
         let why = named("qwen3.poem", &["size=99b"]).open().unwrap_err().0;
         assert!(why.contains("0p6b"), "{why}");
-        let why = named("qwen3.poem", &[]).open().unwrap_err().0;
-        assert!(why.contains("-a size="), "{why}");
         let kv = named("qwen35.poem", &["kv_dtype=e4m3"]);
         assert_eq!(kv.kv().unwrap(), Some(poem::Dtype::E4m3));
         assert!(named("qwen35.poem", &["kv_dtype=4"]).kv().is_err());

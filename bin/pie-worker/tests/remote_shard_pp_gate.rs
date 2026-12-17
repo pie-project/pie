@@ -532,7 +532,7 @@ MODEL = qwen3(GATE)
 "#;
 
 /// The gate's entry, written under `tmp` beside a copy of the shipped
-/// `models/lib`: its path.
+/// `models/lib`, Qwen 3's family and the `importers`, read as Qwen 3's importer reads: its path.
 fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -551,6 +551,22 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib"),
         &models.join("lib"),
     );
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/qwen3.poem"),
+        models.join("qwen3.poem"),
+    )
+    .unwrap();
+    let importers = tmp.join("importers");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers"),
+        &importers,
+    );
+    std::fs::write(
+        importers.join("qwen3_gate.star"),
+        "load(\"./qwen3.star\", qwen3 = \"checkpoints\")\n\n\
+         def checkpoints(b, s, m):\n    return qwen3(b, s, m)\n",
+    )
+    .unwrap();
     let entry = models.join("qwen3_gate.poem");
     std::fs::write(&entry, GATE_ENTRY).unwrap();
     entry
