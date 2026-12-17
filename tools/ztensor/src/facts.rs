@@ -103,7 +103,7 @@ impl ServedFacts {
 mod tests {
     use super::*;
 
-    const FLUX2_KLEIN: &str = "flux2_klein_4b-bf16-kv-bf16";
+    const FLUX2_KLEIN: &str = "flux2(size=klein_4b)-bf16-kv-bf16";
 
     #[test]
     fn facts_every_case() {

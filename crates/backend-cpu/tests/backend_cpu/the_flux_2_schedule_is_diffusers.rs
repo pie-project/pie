@@ -54,7 +54,7 @@ const CASES: &[Case] = &[
 
 #[test]
 fn flux_2_shifts_by_its_image_s_tokens_and_its_steps() {
-    let mut lane = Schedule::of("flux2_klein_4b.poem");
+    let mut lane = Schedule::of("flux2(size=klein_4b).poem");
     for &(cells, steps, want) in CASES {
         let got = lane.row("sigmas", steps, cells);
         for &(i, w) in want {
