@@ -261,13 +261,20 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         && !spec.ends_with(".poem")
         && let Some((stem, args)) = poem_compiler::catalog::spelled_program(spec)
     {
-        return open_entry(stem, &args);
+        return open_entry(stem, &args, None);
     }
-    open_entry(spec, &poem::Args::new())
+    open_entry(spec, &poem::Args::new(), None)
 }
 
-/// [`open_spec`], its entry's `def model(...)` called with `args`.
-pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, Refused> {
+/// [`open_spec`], its entry's `def model(...)` called with `args`, a
+/// release read onto it by the importer at `importer` where one is given
+/// (an entry built on a family it loads, read as that family's releases
+/// are), else by the one beside its entry.
+pub fn open_entry(
+    spec: &str,
+    args: &poem::Args,
+    importer: Option<&Path>,
+) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
     if !spec.contains('/')
@@ -280,7 +287,7 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         )));
     }
     if !spec.contains('/') && !spec.ends_with(".poem") {
-        return held_entry(spec, args).unwrap_or_else(|| {
+        return held_entry(spec, args, importer).unwrap_or_else(|| {
             require()?;
             Err(Refused(match shipped().dir.as_deref() {
                 Some(dir) => format!(
@@ -297,20 +304,37 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
-    poem::star::Program::open_with_args(&poem::star::Source::dir(root), entry, args)
-        .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
+    let source = poem::star::Source::dir(root);
+    match importer {
+        Some(importer) => poem::star::Program::open_read_by(&source, entry, args, importer),
+        None => poem::star::Program::open_with_args(&source, entry, args),
+    }
+    .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
-/// The entries shipped with pie, each by its stem.
+/// The entries this process serves, each by its stem: those shipped with
+/// pie, an overlaid file of an entry's name in its place, and the overlay's
+/// own beside them.
 #[must_use]
 pub fn entries() -> Vec<String> {
-    shipped()
+    let mut stems: Vec<String> = shipped()
         .tree
         .packages
         .iter()
         .filter(|(_, files)| matches!(&files[..], [(_, text)] if poem::star::is_entry(text)))
         .map(|(name, _)| name.clone())
-        .collect()
+        .collect();
+    for (path, text) in overlay_files() {
+        if let Some(stem) = path.strip_suffix(".poem")
+            && !stem.contains('/')
+        {
+            stems.retain(|held| held != stem);
+            if poem::star::is_entry(&text) {
+                stems.push(stem.to_string());
+            }
+        }
+    }
+    stems
 }
 
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
@@ -325,17 +349,7 @@ pub fn identify_entry(
     metadata: &checkpoint::file::Metadata,
 ) -> Result<Deployment, Unidentified> {
     let mut shelf = Shelf::over(held_source());
-    let mut stems = entries();
-    for (path, text) in overlay_files() {
-        if let Some(stem) = path.strip_suffix(".poem")
-            && !stem.contains('/')
-        {
-            stems.retain(|held| held != stem);
-            if poem::star::is_entry(&text) {
-                stems.push(stem.to_string());
-            }
-        }
-    }
+    let stems = entries();
     let mut shut: Vec<(String, String)> = Vec::new();
     let programs = stems.iter().filter_map(|stem| {
         let opened = shelf.open(&format!("{stem}.poem"));
@@ -417,9 +431,13 @@ fn held_source() -> Source {
 }
 
 /// The entry `stem` the overlay holds or pie ships (`models/<stem>.poem`),
-/// opened over the libraries of both; none where neither holds a file so
-/// named.
-fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Program, Refused>> {
+/// opened over the libraries of both, read by the importer at `importer`
+/// where one is given; none where neither holds a file so named.
+fn held_entry(
+    stem: &str,
+    args: &poem::Args,
+    importer: Option<&Path>,
+) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
     let shipped = shipped();
     let ships =
@@ -429,9 +447,13 @@ fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Progra
     if !ships && !overlay_files().iter().any(|(path, _)| *path == file) {
         return None;
     }
+    let source = held_source();
     Some(
-        poem::star::Program::open_with_args(&held_source(), &file, args)
-            .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
+        match importer {
+            Some(importer) => poem::star::Program::open_read_by(&source, &file, args, importer),
+            None => poem::star::Program::open_with_args(&source, &file, args),
+        }
+        .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
 }
 

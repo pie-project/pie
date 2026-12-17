@@ -2,7 +2,7 @@
 //! (`[model] arch`, `--arch qwen35.poem`) and its arguments (`[model] args`,
 //! `-a size=4b`), which its entry's `def model(...)` is called with.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use poem::{Arg, Args};
 
@@ -139,8 +139,18 @@ impl Arch {
     /// A file without its `.poem` extension, no such model, or arguments
     /// its entry refuses.
     pub fn open(&self) -> Result<poem::star::Program, Refused> {
+        self.open_read_by(None)
+    }
+
+    /// [`Self::open`], a release read onto it by the importer at `importer`
+    /// where one is given, whatever the file is named.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_read_by(&self, importer: Option<&Path>) -> Result<poem::star::Program, Refused> {
         let (entry, args) = self.entry()?;
-        crate::catalog::open_entry(&entry, &args)
+        crate::catalog::open_entry(&entry, &args, importer)
     }
 
     /// The entry [`Self::open`] opens, a path or an installed one's stem,
@@ -165,32 +175,6 @@ impl Arch {
             self.file,
             crate::catalog::entries().join(", ")
         )))
-    }
-
-    /// The file [`Self::open`] reads, on disk, and the arguments it is
-    /// called with: what an importer reads a release onto.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::open`], or an installed entry no models directory holds
-    /// as a file.
-    pub fn entry_file(&self) -> Result<(PathBuf, Args), Refused> {
-        let (entry, args) = self.entry()?;
-        if self.is_path() {
-            return Ok((PathBuf::from(entry), args));
-        }
-        let file = format!("{entry}.poem");
-        crate::catalog::models_dirs()
-            .into_iter()
-            .map(|dir| dir.join(&file))
-            .find(|path| path.is_file())
-            .map(|path| (path, args))
-            .ok_or_else(|| {
-                Refused(format!(
-                    "--arch {}: no models directory holds `{file}` as a file",
-                    self.file
-                ))
-            })
     }
 }
 

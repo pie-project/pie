@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The engine end to end without a GPU: a random-weight miniature of Qwen3.5
+# (tests/models/tiny_qwen35.poem, over the shipped models as an overlay)
 # served by `pie` on Mesa's lavapipe (CPU Vulkan), then the inferlet library
 # corner cases, one compat API call, and — when PIE_LANGUAGES_DIR
 # holds the two pie-language-*.tar.gz — a Python and a JavaScript inferlet.
@@ -39,7 +40,7 @@ echo "== inferlets (wasm32-wasip3)"
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
-"$ztensor" import --arch qwen35.poem -a size=d0p8b -a layers=4 -a vision=false -a trunk_dtype=u4g64 "$work/snapshot" --out "$artifact"
+"$ztensor" import --models-dir tests/models --arch tiny_qwen35.poem --importer importers/qwen35.star -a trunk_dtype=u4g64 "$work/snapshot" --out "$artifact"
 
 lang_toml=""
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
@@ -65,11 +66,12 @@ cat > "$work/config.toml" <<TOML
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-arch = "qwen35.poem"
-args = { layers = 4, size = "d0p8b", trunk_dtype = "u4g64", vision = false }
+arch = "tiny_qwen35.poem"
+args = { trunk_dtype = "u4g64" }
 weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
+models_dir = "$PWD/tests/models"
 $lang_toml
 [engine]
 $engine_toml

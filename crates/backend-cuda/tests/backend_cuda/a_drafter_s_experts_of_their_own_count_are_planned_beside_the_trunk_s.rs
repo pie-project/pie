@@ -20,7 +20,7 @@ const ENTRY: &str = "deepseek4(size=v4p1_flash_mini).poem";
 /// The file of its family, whose `SIZES` the test restates.
 const FAMILY: &str = "deepseek4.poem";
 /// The miniature, a size of the tests' own read after its family's.
-const MINIATURE: &str = "../poem-compiler/tests/fixtures/sizes/deepseek4.poem";
+const MINIATURE: &str = "../poem-compiler/tests/poem_compiler/sizes/deepseek4.poem";
 /// What the test restates of the miniature: its drafter's experts, eight
 /// against the trunk's sixteen, and every expert narrowed so the checkpoint
 /// stays small.

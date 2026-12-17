@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Writes a random Qwen3.5 snapshot the `qwen35(layers=4,size=d0p8b,vision=false)` program imports.
+"""Writes a random Qwen3.5 snapshot the `tiny_qwen35` program (tests/models/tiny_qwen35.poem) imports.
 
     python3 scripts/tiny_qwen35.py <out-dir> [--tokenizer <dir-with-tokenizer.json>]
 
-The tensors follow the Transformers spelling, at Qwen3.5 0.8B's widths cut to four
-layers (three gated-delta, one attention), its vision tower left out.
+The tensors follow the Transformers spelling, at that program's dimensions.
 The weights are small random bf16 values, so the model serves any prompt and says
 nothing in particular; the tokenizer beside it is the real Qwen3.5 one, fetched from
 Hugging Face when no `--tokenizer` directory is given. Then:
 
-    ztensor import --arch qwen35.poem -a size=d0p8b -a layers=4 -a vision=false <out-dir> -o tiny.zt
+    ztensor import --models-dir tests/models --arch tiny_qwen35.poem --importer importers/qwen35.star <out-dir> -o tiny.zt
 
-and serve the artifact by the same architecture and arguments
-(`pie-server --arch qwen35.poem -a size=d0p8b -a layers=4 -a vision=false --weights tiny.zt`).
+and serve the artifact by the same architecture and arguments, over the same
+models overlay (`[runtime] models_dir = "tests/models"`, `[model] arch = "tiny_qwen35.poem"`).
 """
 import argparse
 import json
@@ -22,10 +21,10 @@ import struct
 import sys
 import urllib.request
 
-HIDDEN, LAYERS, ATTN_EVERY = 1024, 4, 4
-Q_HEADS, KV_HEADS, HEAD_DIM = 8, 2, 256
-K_HEADS, V_HEADS, K_DIM, V_DIM, CONV = 16, 16, 128, 128, 4
-INTER, VOCAB = 3584, 248_320
+HIDDEN, LAYERS, ATTN_EVERY = 256, 4, 4
+Q_HEADS, KV_HEADS, HEAD_DIM = 4, 2, 64
+K_HEADS, V_HEADS, K_DIM, V_DIM, CONV = 4, 8, 128, 128, 4
+INTER, VOCAB = 512, 248_320
 TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
 HF = "https://huggingface.co/Qwen/Qwen3.5-0.8B/resolve/main/"
 
@@ -141,7 +140,7 @@ def main():
                 "hidden_size": HIDDEN, "num_hidden_layers": LAYERS, "vocab_size": VOCAB,
                 "num_attention_heads": Q_HEADS, "num_key_value_heads": KV_HEADS, "head_dim": HEAD_DIM,
                 "intermediate_size": INTER, "tie_word_embeddings": True,
-                "note": "random weights at Qwen3.5 0.8B's widths, four layers deep; a test fixture, not a model",
+                "note": "random weights at a miniature width; a test fixture, not a model",
             },
         }, f, indent=1)
     print(f"wrote {args.out}: {os.path.getsize(os.path.join(args.out, 'model.safetensors')) >> 20} MiB of weights")

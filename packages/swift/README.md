@@ -66,7 +66,7 @@ ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a trunk_d
 ```
 
 and serve it by the same architecture and arguments (`Configuration.arch =
-"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "dtype": "u4g64"]`), as stored.
+"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "trunk_dtype": "u4g64"]`), as stored.
 
 ```bash
 ./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework, share/pie → Resources

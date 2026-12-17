@@ -172,8 +172,18 @@ pub fn contract_at(
     layers: u32,
     dir: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
+    contract_of(crate::programs::program(entry), weights, layers, dir)
+}
+
+/// [`contract_at`] of `program`.
+fn contract_of(
+    program: poem::star::Program,
+    weights: poem::Dtype,
+    layers: u32,
+    dir: &Path,
+) -> Result<checkpoint::contract::ModelContract, String> {
     let d = poem_compiler::catalog::Deployment::of_target(
-        crate::programs::program(entry),
+        program,
         poem::star::Deploy {
             weights: vec![poem::Precision::of(weights)],
             layers: Some(layers),
@@ -221,15 +231,15 @@ fn plan_of(
     checkpoint::plan::compile_streaming(&held, contract, target).map_err(|e| format!("{e:#}"))
 }
 
-/// The plan of the import of `entry` (one dtype, its first `layers` layers)
-/// over the checkpoint in `dir`, or why it has none.
-pub fn planned(
-    entry: &str,
+/// The plan of the import of `program` (one dtype, its first `layers`
+/// layers) over the checkpoint in `dir`, or why it has none.
+fn planned(
+    program: poem::star::Program,
     weights: poem::Dtype,
     layers: u32,
     dir: &Path,
 ) -> Result<checkpoint::plan::LoadPlan, String> {
-    plan_of(&contract_at(entry, weights, layers, dir)?, dir)
+    plan_of(&contract_of(program, weights, layers, dir)?, dir)
 }
 
 /// The plan of the import of `entry` (its first `layers` layers) over the
@@ -258,7 +268,18 @@ pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path) -> MemorySink {
 /// The import of `entry` (one dtype, its first `layers` layers) over the
 /// checkpoint in `dir`, run: the planes it lands.
 pub fn imported(entry: &str, weights: poem::Dtype, layers: u32, dir: &Path) -> MemorySink {
-    let plan = planned(entry, weights, layers, dir).unwrap_or_else(|e| panic!("{e}"));
+    imported_of(crate::programs::program(entry), weights, layers, dir)
+}
+
+/// [`imported`] of `program`: a family a test holds in memory
+/// ([`crate::programs::sized`]).
+pub fn imported_of(
+    program: poem::star::Program,
+    weights: poem::Dtype,
+    layers: u32,
+    dir: &Path,
+) -> MemorySink {
+    let plan = planned(program, weights, layers, dir).unwrap_or_else(|e| panic!("{e}"));
     let mut sink = MemorySink::default();
     checkpoint::executor::Execution::new(&plan, dir)
         .streaming()

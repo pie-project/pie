@@ -278,13 +278,12 @@ def csm(c, kv_dt = None):
 
     # Route codebook b (0..depth_books-1) to depth head b; last codebook and
     # the seed zero row route to head 0.
-    book_of = []
-    for b in range(c.depth_books):
-        book_of += [b] * c.vocab
-    book_of += [0] * (n_audio_codes - len(book_of))
+    # Each book's one-hot row repeated over its codes.
+    one_hot = lambda b: [0.0] * b + [1.0] + [0.0] * (c.depth_heads - b - 1)
     route_values = []
-    for b in book_of:
-        route_values += [1.0 if j == b else 0.0 for j in range(c.depth_heads)]
+    for b in range(c.depth_books):
+        route_values += one_hot(b) * c.vocab
+    route_values += one_hot(0) * (n_audio_codes - c.depth_books * c.vocab)
 
     back_rope = {
         "rope_type": "llama3",

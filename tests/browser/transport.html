@@ -7,7 +7,7 @@
 <pre id="out"></pre>
 <script type="module">
   import * as pie from "../../packages/javascript/server-web/dist/pie.mjs";
-  import { page, loadRuntime, installInferlet, connect } from "./harness.mjs";
+  import { page, loadRuntime, installInferlet, connect, packagesOf } from "./harness.mjs";
 
   const { log, params, modelUrl, finish, fail } = page();
   const N = Number(params.get("n") ?? 200);
@@ -15,13 +15,14 @@
 
   try {
     await loadRuntime(params);
-    // `arch` and `args` (JSON): the architecture the artifact was imported for.
+    // `arch` and `args` (JSON): the architecture the artifact was imported
+    // for; `packages` (JSON): the poem files it is served over.
     const arch = params.get("arch");
     const args = Object.entries(JSON.parse(params.get("args") ?? "{}"));
     const lines = ["engine = false"];
     if (arch) lines.push(`arch = ${JSON.stringify(arch)}`);
     if (args.length) lines.push(`args = { ${args.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")} }`);
-    await pie.bootLazy(modelUrl, lines.join("\n") + "\n");
+    await pie.bootLazy(modelUrl, lines.join("\n") + "\n", undefined, await packagesOf(params));
     const r = {};
 
     {

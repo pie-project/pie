@@ -38,7 +38,7 @@ use backend_metal::store::pool_demand;
 use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_compiler::catalog::{import_of, trace_of};
+use poem_compiler::catalog::{one_rank, trace_of};
 
 // ---- Qwen3.5 0.8B's widths, four layers deep (three gated-delta, one attention)
 const HIDDEN: usize = 1024;
@@ -270,14 +270,15 @@ fn load(dir: &Path, deployment: Deployment) -> Shell {
     let (id, kv) = model_of(deployment);
     // The trace the import lays its contract out for: the lowered one a load
     // serves (its projections of one activation joined), not the package's own.
-    let trace = poem_compiler::catalog::lowered(
-        trace_of(id, Dtype::Bf16, kv, Platform::Metal),
-        &poem_compiler::catalog::one_rank(Dtype::Bf16, kv),
-    )
-    .expect("the model lowers");
+    let deploy = one_rank(Dtype::Bf16, kv);
+    let trace =
+        poem_compiler::catalog::lowered(trace_of(id, Dtype::Bf16, kv, Platform::Metal), &deploy)
+            .expect("the model lowers");
     let source = ztensor_compat::index(dir.join("model.safetensors")).expect("the fixture indexes");
-    let contract =
-        import_of(id, Dtype::Bf16, kv, &source, Platform::Metal).expect("the fixture imports");
+    let contract = poem_compiler::catalog::deployment(&format!("{id}-{deploy}"))
+        .unwrap_or_else(|| panic!("no program serves `{id}`"))
+        .contract(&source, Platform::Metal)
+        .expect("the fixture imports");
     drop(source);
     Shell::load(Boot {
         kv_budget: crate::full_pool(&trace, 16, 128, 4),

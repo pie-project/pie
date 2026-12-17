@@ -22,7 +22,7 @@ use crate::catalog::{self, Deployment};
 /// The tests' own sizes of the repository's families: `<entry>.poem` here
 /// is read after the family's entry `models/<entry>.poem`, adding to its
 /// `SIZES`.
-const SIZES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sizes");
+const SIZES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/poem_compiler/sizes");
 
 /// The deployment `name` spells: a mix ([`mixed`]), else one
 /// [`catalog::deployment`] knows, else one of a size of the tests' own

@@ -862,8 +862,26 @@ impl Shelf {
 
     /// [`Program::open_with_args`].
     pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, args, None, &mut self.library)
+        Program::opened(
+            &self.source,
+            entry,
+            args,
+            ImporterAt::Beside,
+            &mut self.library,
+        )
     }
+}
+
+/// Where a program's importer is looked for.
+#[derive(Clone, Copy)]
+enum ImporterAt<'a> {
+    /// `importers/<entry's stem>.star` beside the directory of entries
+    /// ([`importer_at`]).
+    Beside,
+    /// `<entry's stem>.star` in this directory of importers.
+    In(&'a std::path::Path),
+    /// This file, whatever the entry is named.
+    File(&'a std::path::Path),
 }
 
 impl Program {
@@ -882,7 +900,7 @@ impl Program {
             source,
             entry,
             args,
-            None,
+            ImporterAt::Beside,
             &mut crate::star::package::Evaluated::default(),
         )
     }
@@ -901,19 +919,37 @@ impl Program {
             source,
             entry,
             args,
-            Some(importers),
+            ImporterAt::In(importers),
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open_with_args`], a release read onto it by the importer
+    /// at `importer`, whatever the entry is named: for an entry built on a
+    /// family it loads, read as that family's releases are.
+    pub fn open_read_by(
+        source: &Source,
+        entry: &str,
+        args: &Args,
+        importer: &std::path::Path,
+    ) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            args,
+            ImporterAt::File(importer),
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
     /// [`Program::open_with_args`], the library files `library` holds
     /// evaluated already not evaluated again, and those it lacks left in it;
-    /// its importer looked for under `importers` where that is given.
+    /// its importer looked for where `importer` says.
     fn opened(
         source: &Source,
         entry: &str,
         args: &Args,
-        importers: Option<&std::path::Path>,
+        importer: ImporterAt<'_>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
         let key = source.resolve(None, entry)?;
@@ -943,9 +979,10 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
-        let importer_file = match importers {
-            Some(dir) => importer_in(dir, &key),
-            None => importer_at(source, &key),
+        let importer_file = match importer {
+            ImporterAt::Beside => importer_at(source, &key),
+            ImporterAt::In(dir) => importer_in(dir, &key),
+            ImporterAt::File(file) => Some(file.to_path_buf()),
         };
         let importer = importer_file.as_deref().map(imported_by).transpose()?;
         let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
@@ -1209,9 +1246,20 @@ impl Program {
             .unwrap_or_default()
     }
 
-    /// The program its entry makes of `args` in place of its own.
+    /// The program its entry makes of `args` in place of its own, read by
+    /// its importer.
     pub fn with_args(&self, args: &Args) -> anyhow::Result<Program> {
-        Program::open_with_args(&self.source, &self.entry, args)
+        let importer = match &self.importer_file {
+            Some(file) => ImporterAt::File(file),
+            None => ImporterAt::Beside,
+        };
+        Program::opened(
+            &self.source,
+            &self.entry,
+            args,
+            importer,
+            &mut crate::star::package::Evaluated::default(),
+        )
     }
 
     /// The model's tokenizers: each field of its state that holds one, by the

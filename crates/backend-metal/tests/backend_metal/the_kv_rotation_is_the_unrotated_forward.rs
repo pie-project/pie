@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_compiler::catalog::{import_of, trace_of};
+use poem_compiler::catalog::{deployment, one_rank, trace_of};
 use poem_ir::{Elemwise, Operation};
 
 // ---- the shape of `MODEL`: Qwen3.5 0.8B's widths, four layers deep -----------
@@ -279,14 +279,15 @@ pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, Stri
     let id = if rotate { ROTATED } else { MODEL };
     // The trace the import lays its contract out for: the lowered one a load
     // serves (its projections of one activation joined), not the package's own.
-    let trace = poem_compiler::catalog::lowered(
-        trace_of(id, w, Dtype::Bf16, Platform::Metal),
-        &poem_compiler::catalog::one_rank(w, Dtype::Bf16),
-    )
-    .expect("the model lowers");
+    let deploy = one_rank(w, Dtype::Bf16);
+    let trace =
+        poem_compiler::catalog::lowered(trace_of(id, w, Dtype::Bf16, Platform::Metal), &deploy)
+            .expect("the model lowers");
     let source = ztensor_compat::index(dir.join("model.safetensors")).map_err(|e| e.to_string())?;
-    let contract =
-        import_of(id, w, Dtype::Bf16, &source, Platform::Metal).map_err(|e| e.to_string())?;
+    let contract = deployment(&format!("{id}-{deploy}"))
+        .ok_or_else(|| format!("no program serves `{id}`"))?
+        .contract(&source, Platform::Metal)
+        .map_err(|e| e.to_string())?;
     drop(source);
     Shell::load(Boot {
         kv_budget: crate::full_pool(&trace, 16, 128, 4),

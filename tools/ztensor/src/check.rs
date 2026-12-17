@@ -121,7 +121,7 @@ pub fn families() -> Families {
     let families = runtime::catalog::entries()
         .into_iter()
         .filter_map(|stem| {
-            let program = runtime::catalog::open_entry(&stem, &poem::Args::new()).ok()?;
+            let program = runtime::catalog::open_entry(&stem, &poem::Args::new(), None).ok()?;
             let generative = serde_json::from_str::<serde_json::Value>(&program.meta())
                 .is_ok_and(|meta| meta.get("latent").is_some());
             Some(Family {

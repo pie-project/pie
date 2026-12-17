@@ -106,21 +106,6 @@ pub struct SpecTarget {
     pub importer: Option<PathBuf>,
 }
 
-/// `args` as a TOML table, each a scalar.
-fn table_of(args: &poem::Args) -> toml::Table {
-    args.iter()
-        .map(|(key, value)| {
-            let value = match value {
-                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
-                poem::Arg::Int(i) => toml::Value::Integer(*i),
-                poem::Arg::Float(f) => toml::Value::Float(*f),
-                poem::Arg::Str(text) => toml::Value::String(text.clone()),
-            };
-            (key.to_string(), value)
-        })
-        .collect()
-}
-
 /// The program `spec` names reading `opened` as it is stored
 /// (`Deployment::of_program`), served by this process so the import finds it
 /// by its name: that name. Its drafter and kv are the program's own, as its
@@ -129,7 +114,7 @@ fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<S
     let entry = &spec.arch.file;
     let program = spec
         .arch
-        .open()
+        .open_read_by(spec.importer.as_deref())
         .map_err(|why| anyhow!("--arch {}", why.0))?;
     let stem = entry_stem(program.entry());
     let deployment =
@@ -144,7 +129,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // name, what the import's own check serves the artifact by again.
     let mut named = None;
     let mut picked = "named by --arch".to_string();
-    let importer = args.spec.as_ref().and_then(|spec| spec.importer.clone());
     // Read from the checkpoint as it is stored, once it is open.
     let as_stored = args.spec.take();
     let mut source = resolve_source(&args.source)?;
@@ -221,20 +205,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let args = args;
     let serves = runtime::engine::load::deployment(&deployment)?;
-    let contract = match &importer {
-        Some(importer) => {
-            let (file, program_args) = arch.entry_file().map_err(|why| anyhow!(why.0))?;
-            crate::importer::contract(&crate::importer::Import {
-                arch: &file,
-                args: &table_of(&program_args),
-                importer,
-                source: &opened,
-            })?
-        }
-        None => serves
-            .canonical_contract(&opened)
-            .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?,
-    };
+    let contract = serves
+        .canonical_contract(&opened)
+        .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
     let declared = serves
         .declared_weights()
         .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
