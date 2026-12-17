@@ -1183,6 +1183,33 @@ impl Program {
             .is_some_and(|m| m.names().any(|n| n.as_str() == name))
     }
 
+    /// The sizes the entry's family states: its top-level `SIZES` dict's
+    /// keys, in its order, each what `-a size=...` names; none where it binds
+    /// no such dict (an entry of one size, or none).
+    #[must_use]
+    pub fn sizes(&self) -> Vec<String> {
+        let Some(sizes) = self
+            .modules
+            .get(&self.entry)
+            .filter(|m| m.names().any(|n| n.as_str() == "SIZES"))
+            .and_then(|m| m.get("SIZES").ok())
+        else {
+            return Vec::new();
+        };
+        starlark::values::dict::DictRef::from_value(sizes.value())
+            .map(|d| {
+                d.keys()
+                    .filter_map(|k| k.unpack_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The program its entry makes of `args` in place of its own.
+    pub fn with_args(&self, args: &Args) -> anyhow::Result<Program> {
+        Program::open_with_args(&self.source, &self.entry, args)
+    }
+
     /// The model's tokenizers: each field of its state that holds one, by the
     /// field's name, with the paths `checkpoints(b, s)` reads it from (none
     /// when it states none, so the checkpoint's source must be given apart).
