@@ -1,0 +1,66 @@
+# The Qwen3-Next family as a program: `model(size, ...)` is Qwen3-Next of a size
+# (`SIZES`), built as Qwen 3.5 is (`models/qwen35.poem`), and read from its
+# releases by `importers/qwen3_next.star`.
+
+load("./qwen35.poem", "sized_model", "QWEN3_TOKENIZER")
+
+SIZES = {
+    # Qwen3-Next 80B-A3B: routed experts behind GDN and gated attention, text
+    # only, over Qwen 3's tokenizer; its release fuses each GDN's projections head
+    # by head.
+    "80b_a3b": struct(
+        layers = 48,
+        vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 512,
+        shared_inter = 512,
+        tokenizer = QWEN3_TOKENIZER,
+    ),
+    # Qwen3-Next 80B-A3B's miniature, reading the release's first layers and
+    # experts.
+    "80b_a3b_mini": struct(
+        layers = 8,
+        vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 16,
+        top_k = 10,
+        inter = 512,
+        shared_inter = 512,
+        tokenizer = QWEN3_TOKENIZER,
+    ),
+}
+
+def model(size = "80b_a3b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
+    """Qwen3-Next of the size `size` names (`SIZES`); the rest as Qwen 3.5's
+    `sized_model` takes them."""
+    return sized_model("Qwen3-Next", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype)

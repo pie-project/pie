@@ -1,10 +1,13 @@
-# Qwen 3.8 Flash Next (`qwen38-flash-next`): hyper-connected streams over
+# Qwen 3.8 Flash Next (`Qwen/Qwen3.8-Flash-Next`): Qwen 4's graph
+# (`models/qwen4.poem`) at its own widths: hyper-connected streams over
 # gated delta-net layers, routed experts, an n-gram embedding, its MTP head
-# and vision tower.
+# and vision tower. `def model(size, layers, experts, yarn)` is the program
+# its arguments name; a release is read as Qwen 4's
+# (`importers/qwen38_flash_next.star`).
 
 load("./qwen4.poem", "qwen4")
 
-QWEN38_FLASH_NEXT = struct(
+FULL = dict(
     layers = 48,
     vocab = 248320,
     hidden = 2560,
@@ -54,4 +57,19 @@ QWEN38_FLASH_NEXT = struct(
     vision_norm_eps = 1e-6,
 )
 
-MODEL = qwen4(QWEN38_FLASH_NEXT)
+# The sizes, by name.
+SIZES = {
+    "full": struct(**FULL),
+    # Its miniature: four layers and sixteen experts of the whole model's
+    # checkpoint, an n-gram table of its own widths.
+    "mini": struct(**dict(FULL, layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8)),
+}
+
+def model(size = "full", layers = None, experts = None, yarn = None):
+    """Qwen 3.8 Flash Next of the size `size` names (`SIZES`), `layers` deep
+    and `experts` routed experts wide where they are given (a miniature
+    reading its checkpoint's first layers and experts); its context
+    stretched `yarn` times where a factor is given."""
+    if size not in SIZES:
+        fail("Qwen 3.8 Flash Next is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return qwen4(SIZES[size], layers = layers, experts = experts, yarn = yarn)

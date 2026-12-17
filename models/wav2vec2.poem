@@ -1,8 +1,8 @@
-# TRANSITION ONLY: the Wav2Vec2 family sits under `lib/` (the shared helpers' place) while `../wav2vec2.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/wav2vec2.poem`.
-#
 # Wav2Vec2 and WavLM (`facebook/wav2vec2-base-960h`,
-# `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`) as a program:
-# `wav2vec2(c)` is the model a size's entry binds. A strided Conv1d
+# `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`) as one family:
+# `def model(size, ...)` is the program its arguments name
+# (`-a size=wavlm_large`), `wav2vec2(c)` the model of dimensions `c`, read
+# onto by `importers/wav2vec2.star`. A strided Conv1d
 # raw-waveform feature extractor (a GroupNorm on its first layer, or a
 # LayerNorm on each), a feature projection, a grouped convolutional position
 # embedding, a bidirectional post-LN or (`c.stable_ln`) pre-LN Transformer
@@ -14,7 +14,6 @@
 # the CTC head `dense`, which an import to a quantized target keeps at the
 # compute dtype.
 
-load("./lib/checkpoints.poem", "read_expr")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 
@@ -158,107 +157,6 @@ def speech_encoder(c):
 
     return module(s, forward)
 
-def prefix():
-    """Where a checkpoint keeps the model: under its base model's name, or at
-    the root."""
-    if has("wav2vec2.feature_projection.projection.weight"):
-        return "wav2vec2."
-    if has("wavlm.feature_projection.projection.weight"):
-        return "wavlm."
-    return ""
-
-def push_weight_norm(b, v, g, name, shape, want):
-    """Pushes `name`, the kernel `g * v / ‖v‖` of shape `shape` [out, in,
-    taps] at the encoding `want`, the norm over each tap's out x in: `v`
-    over its norm, then times `g`, each tap's factor scaling its block;
-    every step held in f32."""
-    F32 = raw(dtype.f32)
-    taps = [1, 1, shape[2]]
-    f32_of = lambda n: src(n) if stored(n) == F32 else src(n).cast(F32)
-    b.push(tensor(name + ".v32", f32_of(v), F32, shape = shape, internal = True))
-    b.push(tensor(name + ".g32", f32_of(g), F32, shape = taps, internal = True))
-    b.push(tensor(name + ".sq", out(name + ".v32").unary("square"), F32, shape = shape, internal = True))
-    b.push(tensor(name + ".ss", out(name + ".sq").sum([0, 1]), F32, shape = taps, internal = True))
-    b.push(tensor(name + ".rnorm", out(name + ".ss").unary("rsqrt"), F32, shape = taps, internal = True))
-    b.push(tensor(name + ".unit", out(name + ".v32").scale_by(out(name + ".rnorm")), F32, shape = shape, internal = True))
-    w32 = name + ".w32" if want != F32 else name
-    b.push(tensor(w32, out(name + ".unit").scale_by(out(name + ".g32")), F32, shape = shape, internal = True))
-    if want != F32:
-        b.push(tensor(name, out(w32).cast(want), want, shape = shape, internal = True))
-
-def read_hf(b, s, c):
-    def biased(proj, stem):
-        b.read(proj.w, stem + ".weight")
-        b.read(proj.bias, stem + ".bias")
-
-    def conv1d(cv, stem, with_bias):
-        name = stem + ".weight"
-        read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
-        if with_bias:
-            b.read(cv.bias, stem + ".bias")
-
-    p = prefix()
-    fe = s.frontend
-    for i, cv in enumerate(fe.convs):
-        cp = "{}feature_extractor.conv_layers.{}.".format(p, i)
-        conv1d(cv, cp + "conv", c.conv_bias)
-        if c.feat_norm == "layer":
-            biased(fe.lns[i], cp + "layer_norm")
-        elif i == 0:
-            b.read(fe.gn0_w, cp + "layer_norm.weight")
-            b.read(fe.gn0_b, cp + "layer_norm.bias")
-
-    biased(fe.feat_norm, p + "feature_projection.layer_norm")
-    biased(fe.feat_proj, p + "feature_projection.projection")
-
-    # The position convolution's kernel: stored whole (`.weight`), or as the
-    # release's weight norm left it, its direction `v` and magnitude `g`
-    # (`weight_v`/`weight_g`, or torch's parametrization `original1`/
-    # `original0`), the kernel `g * v / ‖v‖` with the norm over each tap's
-    # out x in (torch's `weight_norm(dim = 2)`); while probed, each name it
-    # may be read from.
-    pos_stem = p + "encoder.pos_conv_embed.conv"
-    pairs = [
-        (pos_stem + ".weight", None),
-        (pos_stem + ".weight_v", pos_stem + ".weight_g"),
-        (pos_stem + ".parametrizations.weight.original1", pos_stem + ".parametrizations.weight.original0"),
-    ]
-    held = [pair for pair in pairs if has(pair[0])]
-    pos_v, pos_g = held[0] if held else pairs[-1]
-    names = [n for pair in pairs for n in pair if n != None] if not b.reads_weights else [n for n in [pos_v, pos_g] if n != None]
-    pos_b = pos_stem + ".bias"
-    g_ch = c.hidden // c.conv_pos_groups
-    normed = pos_g != None and b.reads_weights
-    if normed:
-        # The kernel computed whole, then each group's rows landed as its
-        # convolution's weight.
-        kernel = "wav2vec2.pos_conv.kernel"
-        want = encoding(fe.pos_conv.convs[0].w.dtype)
-        push_weight_norm(b, pos_v, pos_g, kernel, [c.hidden, g_ch, c.conv_pos_kernel], want)
-    for i, cv in enumerate(fe.pos_conv.convs):
-        if normed:
-            b.push(tensor(cv.w.name, out(kernel).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, want), want, shape = cv.w.shape))
-        else:
-            read_expr(b, cv.w, names, lambda: src(pos_v).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_v)))
-        read_expr(b, cv.bias, pos_b, lambda: src(pos_b).slice(0, i * g_ch, g_ch))
-
-    enc = s.encoder
-    biased(enc.enc_norm, p + "encoder.layer_norm")
-    if enc.rel_bias != None:
-        b.read(enc.rel_bias, p + "encoder.layers.0.attention.rel_attn_embed.weight")
-    for l, layer in enumerate(enc.layers):
-        lp = "{}encoder.layers.{}.".format(p, l)
-        biased(layer.ln1, lp + "layer_norm")
-        biased(layer.q, lp + "attention.q_proj")
-        biased(layer.k, lp + "attention.k_proj")
-        biased(layer.v, lp + "attention.v_proj")
-        biased(layer.out, lp + "attention.out_proj")
-        biased(layer.ln2, lp + "final_layer_norm")
-        biased(layer.fc1, lp + "feed_forward.intermediate_dense")
-        biased(layer.fc2, lp + "feed_forward.output_dense")
-    if enc.ctc_head != None:
-        biased(enc.ctc_head, "lm_head")
-
 def wav2vec2(c):
     """The Wav2Vec2 / WavLM model of dimensions `c`. A CTC head's character
     vocabulary (`vocab.json`) is no tokenizer kind a spec states yet."""
@@ -273,22 +171,112 @@ def wav2vec2(c):
         s.frontend(reading("audio.conv"))
         s.encoder(reading("encode"))
 
-    def recognizes(ckpt):
-        p = prefix()
-        has_core = has(p + "feature_projection.projection.weight") and has(p + "encoder.pos_conv_embed.conv.bias")
-        has_rel = has(p + "encoder.layers.0.attention.rel_attn_embed.weight")
-        return has_core and (has("lm_head.weight") == c.has_ctc_head) and (has_rel == (c.rel_buckets > 0))
-
-    def checkpoints(b, s):
-        return [
-            checkpoint(
-                "hf",
-                recognizes = recognizes,
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return program(s, forward, precisions = precisions, dims = c)
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Wav2Vec2 base, fine-tuned on 960 h of LibriSpeech (`facebook/wav2vec2-base-960h`), its CTC head kept.
+    "base_960h": struct(
+        layers = 12,
+        vocab = 32,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        ffn = 3072,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = False,
+        feat_norm = "group",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = False,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = True,
+        eps = 1e-5,
+    ),
+    # Wav2Vec2 large XLSR-53 (`facebook/wav2vec2-large-xlsr-53`): pre-LN, no CTC head.
+    "large_xlsr_53": struct(
+        layers = 24,
+        vocab = 32,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        ffn = 4096,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = True,
+        feat_norm = "layer",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = True,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = False,
+        eps = 1e-5,
+    ),
+    # WavLM large (`microsoft/wavlm-large`): pre-LN, a relative bucket bias, no CTC head.
+    "wavlm_large": struct(
+        layers = 24,
+        vocab = 32,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        ffn = 4096,
+        conv_dims = [512, 512, 512, 512, 512, 512, 512],
+        conv_kernels = [10, 3, 3, 3, 3, 2, 2],
+        conv_strides = [5, 2, 2, 2, 2, 2, 2],
+        conv_bias = False,
+        feat_norm = "layer",
+        conv_pos_kernel = 128,
+        conv_pos_groups = 16,
+        stable_ln = True,
+        rel_buckets = 320,
+        max_rel_dist = 800.0,
+        max_rel_pos = 1500,
+        has_ctc_head = False,
+        eps = 1e-5,
+    ),
+    # A miniature: no release, three convolutions, two layers.
+    "mini": struct(
+        layers = 2,
+        vocab = 32,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        ffn = 512,
+        conv_dims = [64, 64, 64],
+        conv_kernels = [10, 3, 2],
+        conv_strides = [5, 2, 2],
+        conv_bias = False,
+        feat_norm = "group",
+        conv_pos_kernel = 16,
+        conv_pos_groups = 4,
+        stable_ln = False,
+        rel_buckets = 0,
+        max_rel_dist = 0.0,
+        max_rel_pos = 0,
+        has_ctc_head = True,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "base_960h"):
+    """Wav2Vec2 or WavLM of the size `size` names (`SIZES`)."""
+    if size not in SIZES:
+        fail("Wav2Vec2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    return wav2vec2(c)

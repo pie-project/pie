@@ -51,8 +51,8 @@ fn a_lagged_window_fold_of_small_slots_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "muse-glimmer-30b-mini-l8",
-        &fixture_of("muse-glimmer-30b-mini-l8", Some(4)),
+        "muse_glimmer(layers=8,size=30b)",
+        &fixture_of("muse_glimmer(layers=8,size=30b)", Some(4)),
         2560,
         2200,
     );
@@ -67,14 +67,14 @@ fn a_lagged_window_fold_beside_a_compressed_kv_list_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "deepseek_v4_flash_mini",
-        &fixture_of("deepseek_v4_flash_mini", None),
+        "deepseek4(size=v4_flash_mini)",
+        &fixture_of("deepseek4(size=v4_flash_mini)", None),
         1024,
         700,
     );
 }
 
-/// Two windows (a synthetic miniature, muse-glimmer-30b-mini-l8 with every
+/// Two windows (a synthetic miniature, muse_glimmer(layers=8,size=30b) with every
 /// other windowed layer's window halved, 1024 beside 2048, its catalog
 /// copied and patched for this test alone): one ring at the widest, each
 /// layer's reads bound by its own window.
@@ -88,7 +88,7 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "muse-glimmer-30b-mini-l8";
+    let model = "muse_glimmer(layers=8,size=30b)";
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let copy = std::env::temp_dir().join(format!("pie-bm-pool-{}-models", std::process::id()));
     let _ = std::fs::remove_dir_all(&copy);

@@ -1,7 +1,7 @@
-# TRANSITION ONLY: the Moonshine family sits under `lib/` (the shared helpers' place) while `../moonshine.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/moonshine.poem`.
-#
-# Moonshine (`UsefulSensors/moonshine-{base,tiny}`) as a program:
-# `moonshine(c)` is the model a size's entry binds. A 3-layer strided Conv1d
+# The Moonshine family (`UsefulSensors/moonshine-{base,tiny}`):
+# `def model(size, ...)` is the program its arguments name (`-a size=base`),
+# `moonshine(c)` the model of dimensions `c`, read onto by
+# `importers/moonshine.star`. A 3-layer strided Conv1d
 # raw-waveform stem (k=127/s=64 + tanh + GroupNorm(1) + k=7/s=3 + GELU +
 # k=3/s=2 + GELU), a bidirectional pre-LN Transformer encoder with partial
 # RoPE and a GELU FFN, and a causal pre-LN Transformer decoder with partial
@@ -13,7 +13,6 @@
 # Its projections are the group `proj`, its token table `table`.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_expr")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -117,7 +116,7 @@ def decoder_layer(c):
         self_k = linear(dim, dim, group = "proj"),
         self_v = linear(dim, dim, group = "proj"),
         self_o = linear(dim, dim, group = "proj"),
-        kv = state([tokens, 2, c.heads, hd]),
+        kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps, bias = False),
         cross_q = linear(dim, dim, group = "proj"),
         cross_k = linear(dim, dim, group = "proj"),
@@ -181,65 +180,6 @@ def moonshine_decoder(c):
 
     return module(s, forward)
 
-def read_hf(b, s):
-    """Transformers' `MoonshineForConditionalGeneration`."""
-    def biased(proj, stem):
-        b.read(proj.w, stem + ".weight")
-        b.read(proj.bias, stem + ".bias")
-
-    def conv1d(cv, stem, biased = True):
-        name = stem + ".weight"
-        read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
-        if biased:
-            b.read(cv.bias, stem + ".bias")
-
-    conv1d(s.conv.conv1, "model.encoder.conv1", biased = False)
-    b.read(s.conv.gn_w, "model.encoder.groupnorm.weight")
-    b.read(s.conv.gn_b, "model.encoder.groupnorm.bias")
-    conv1d(s.conv.conv2, "model.encoder.conv2")
-    conv1d(s.conv.conv3, "model.encoder.conv3")
-
-    for l, layer in enumerate(s.encoder.layers):
-        p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)
-        b.read(layer.ln1.w, p("input_layernorm.weight"))
-        b.read(layer.q, p("self_attn.q_proj.weight"))
-        b.read(layer.k, p("self_attn.k_proj.weight"))
-        b.read(layer.v, p("self_attn.v_proj.weight"))
-        b.read(layer.out, p("self_attn.o_proj.weight"))
-        b.read(layer.ln2.w, p("post_attention_layernorm.weight"))
-        biased(layer.fc1, p("mlp.fc1"))
-        biased(layer.fc2, p("mlp.fc2"))
-    b.read(s.encoder.final_norm.w, "model.encoder.layer_norm.weight")
-
-    b.read(s.decoder.tok_embed, "model.decoder.embed_tokens.weight")
-    for l, layer in enumerate(s.decoder.layers):
-        p = lambda leaf: "model.decoder.layers.{}.{}".format(l, leaf)
-        b.read(layer.ln1.w, p("input_layernorm.weight"))
-        b.read(layer.self_q, p("self_attn.q_proj.weight"))
-        b.read(layer.self_k, p("self_attn.k_proj.weight"))
-        b.read(layer.self_v, p("self_attn.v_proj.weight"))
-        b.read(layer.self_o, p("self_attn.o_proj.weight"))
-        b.read(layer.ln2.w, p("post_attention_layernorm.weight"))
-        b.read(layer.cross_q, p("encoder_attn.q_proj.weight"))
-        b.read(layer.cross_k, p("encoder_attn.k_proj.weight"))
-        b.read(layer.cross_v, p("encoder_attn.v_proj.weight"))
-        b.read(layer.cross_o, p("encoder_attn.o_proj.weight"))
-        b.read(layer.ln3.w, p("final_layernorm.weight"))
-        biased(layer.fc1, p("mlp.fc1"))
-        biased(layer.fc2, p("mlp.fc2"))
-    b.read(s.decoder.final_norm.w, "model.decoder.norm.weight")
-
-def checkpoints(b, s):
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
-            extra = read_hf,
-        ),
-    ]
-
 def moonshine(c):
     """The Moonshine model of dimensions `c`; its tokenizer where
     `c.tokenizer_vocab` states the release's id count."""
@@ -262,4 +202,65 @@ def moonshine(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return program(s, forward, precisions = precisions, dims = c)
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Moonshine tiny (`UsefulSensors/moonshine-tiny`).
+    "tiny": struct(
+        vocab = 32768,
+        d_model = 288,
+        heads = 8,
+        head_dim = 36,
+        rotary_dim = 32,
+        ffn = 1152,
+        enc_layers = 6,
+        dec_layers = 6,
+        theta = 10000.0,
+        eps = 1e-5,
+        tokenizer_vocab = 32768,
+    ),
+    # Moonshine base (`UsefulSensors/moonshine-base`).
+    "base": struct(
+        vocab = 32768,
+        d_model = 416,
+        heads = 8,
+        head_dim = 52,
+        rotary_dim = 32,
+        ffn = 1664,
+        enc_layers = 8,
+        dec_layers = 8,
+        theta = 10000.0,
+        eps = 1e-5,
+        tokenizer_vocab = 32768,
+    ),
+    # A miniature: no release, narrow and two layers each side, no tokenizer.
+    "mini": struct(
+        vocab = 4096,
+        d_model = 208,
+        heads = 4,
+        head_dim = 52,
+        rotary_dim = 32,
+        ffn = 416,
+        enc_layers = 2,
+        dec_layers = 2,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "tiny", kv_dtype = None):
+    """Moonshine of the size `size` names (`SIZES`); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Moonshine is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return moonshine(c)

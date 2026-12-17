@@ -707,7 +707,7 @@ pub(crate) const SHIPPING: [&str; 9] = [
     "gemma4-e2b-bf16-kv-bf16",
     "gemma4-e4b-bf16-kv-bf16",
     "gemma4-12b-bf16-kv-bf16",
-    "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+    "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
 ];
 
 /// The search's plan of catalog deployment `name`, searched once a test run.
@@ -766,7 +766,7 @@ mod tests {
             ("gemma4-e4b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
             (
-                "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 KernelSet::Experts,
             ),
             ("llama31_8b-bf16-kv-bf16", KernelSet::Own),

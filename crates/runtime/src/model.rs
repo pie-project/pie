@@ -55,8 +55,9 @@ pub(crate) fn allows_absent_tokenizer(
 ) -> bool {
     deployment.program().is_some()
         || package_allows_absent_tokenizer(deployment)
-        || checkpoint::file::serve::layout_of(tokenizer_path)
+        || checkpoint::file::snapshot::open(tokenizer_path)
             .ok()
+            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
             .flatten()
             .is_some()
 }

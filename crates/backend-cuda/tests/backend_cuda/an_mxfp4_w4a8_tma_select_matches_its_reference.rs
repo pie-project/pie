@@ -180,8 +180,7 @@ fn write_serving_artifact(path: &Path, trace: &Trace, _model_name: &str) {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract,
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         path,
     )
     .expect("mxfp4 serving artifact imports");
