@@ -174,7 +174,7 @@ template of its own.
 | `gpt_oss_120b_mini_e64` | `driver = "harmony"` | |
 | `gpt_oss_20b` | `driver = "harmony"` | |
 | `gpt_oss_20b_mini` | `driver = "harmony"` | |
-| `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
+| `nomic_embed(size=gte_multilingual_base)` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hy4_mini` | `driver = "hunyuan"` | |
 | `hy4_preview` | `driver = "hunyuan"` | |
 | `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
@@ -257,8 +257,8 @@ template of its own.
 | `nemotron_h_super_mini` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
 | `nemotron_h_ultra` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
 | `nemotron_h_ultra_mini` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
-| `nomic_embed_mini` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
-| `nomic_embed_text_v1p5` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=nomic_embed_text_v1p5)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `ornith15_397b` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `ornith15_397b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `p_image_mini` | `driver = "latent"` | `driver_args = { format = "plain" }` |
@@ -332,7 +332,7 @@ template of its own.
 | `qwen_image_2p1` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `qwen_image_2p1_mini` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `r1_distill_qwen_1p5b` | `driver = "deepseek"` | `driver_args = { format = "r1_distill" }` |
-| `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
+| `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
 | `xlm_roberta(size=mini)` | `driver = "embed"` | |
 | `z_image_turbo` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 

@@ -83,3 +83,25 @@ fn xlm_roberta_reads_its_release_whole() {
     roberta(&mut t, 4096, 256, 2, 512, 514);
     reads_whole("xlm_roberta.poem", &["size=mini"], &t.release());
 }
+
+/// `NomicBertModel`, as `nomic_embed(size=mini)`'s release names it: packed
+/// bias-free q, k and v, SwiGLU, no positions table.
+#[test]
+fn nomic_embed_reads_its_release_whole() {
+    let (vocab, h, inter) = (4096, 256, 512);
+    let mut t = Tensors::new("");
+    t.put("embeddings.word_embeddings.weight", &[vocab, h]);
+    t.put("embeddings.token_type_embeddings.weight", &[2, h]);
+    t.norm("emb_ln", h);
+    for l in 0..2 {
+        let n = |leaf: &str| format!("encoder.layers.{l}.{leaf}");
+        t.linear(n("attn.Wqkv"), 3 * h, h);
+        t.linear(n("attn.out_proj"), h, h);
+        t.norm(n("norm1"), h);
+        t.linear(n("mlp.fc11"), inter, h);
+        t.linear(n("mlp.fc12"), inter, h);
+        t.linear(n("mlp.fc2"), h, inter);
+        t.norm(n("norm2"), h);
+    }
+    reads_whole("nomic_embed.poem", &["size=mini"], &t.release());
+}
