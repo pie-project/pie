@@ -88,7 +88,7 @@ fn a_mimo_v2_flash_release_is_refused_by_name() {
             .unwrap_or_else(|e| panic!("`{stem}`: {e:#}"));
         (stem.as_str(), program)
     });
-    let why = identify_entry(programs, &src, &metadata, |_| false, Platform::Cuda)
+    let why = identify_entry(programs, &src, &metadata, |_| false)
         .map(|found| found.served.name)
         .unwrap_err();
     let Unidentified::None {

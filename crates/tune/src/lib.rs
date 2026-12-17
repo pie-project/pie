@@ -153,7 +153,8 @@ pub fn served_as(artifact: &Path, spec: Option<&str>) -> Result<String, String> 
 /// Whether `artifact` is laid out for `backend`.
 fn laid_out_for(artifact: &Path, backend: &str) -> Result<bool, String> {
     let layout = checkpoint::file::serve::layout_of(artifact).map_err(|why| why.to_string())?;
-    Ok(layout.is_some_and(|layout| layout.backend == backend))
+    // A canonical artifact is laid out for no backend: each serves it.
+    Ok(layout.is_none_or(|layout| layout.backend == backend))
 }
 
 /// The check models laid out for `backend`, each with the deployment it
@@ -184,7 +185,7 @@ fn pick_models(
             if !laid_out_for(candidate, backend)? {
                 return Err(format!(
                     "`{name}` is no `.zt` artifact laid out for `{backend}`; import it with \
-                     `ztensor import <source> --spec <entry> --platform {backend} -o <out.zt>`"
+                     `ztensor import <source> --spec <entry> -o <out.zt>`"
                 ));
             }
             picked.push((candidate.to_path_buf(), served_as(candidate, None)?));

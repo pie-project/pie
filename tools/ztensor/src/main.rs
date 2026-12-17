@@ -19,7 +19,7 @@ use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
 use check::{Checked, Families, Verdict};
-use import::{ImportOptions, Observer, Outcome, PlatformChoice};
+use import::{ImportOptions, Observer, Outcome};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -73,10 +73,6 @@ pub struct ImportArgs {
     /// Output `.zt` file or target directory (defaults to `./<specialized>.zt`).
     #[arg(long, short = 'o', value_name = "PATH")]
     pub out: Option<PathBuf>,
-
-    /// Target backend platform (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`, `xla`, `cerebras`).
-    #[arg(long, short = 'p', value_name = "PLATFORM")]
-    pub platform: Option<String>,
 
     /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
     #[arg(long, value_name = "PATH")]
@@ -400,21 +396,6 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_platform_choice(
-    explicit: Option<&str>,
-    config: Option<&Path>,
-) -> Result<PlatformChoice> {
-    match explicit {
-        Some(word) => Ok(PlatformChoice::Explicit(import::parse_platform(word)?)),
-        None => match config {
-            Some(path) => Ok(PlatformChoice::ConfigFile {
-                path: path.to_path_buf(),
-            }),
-            None => Ok(PlatformChoice::Auto),
-        },
-    }
-}
-
 fn exit_when_stdin_closes(who: &'static str) {
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
@@ -431,8 +412,6 @@ fn execute(cli: Cli) -> Result<ExitCode> {
 
     let answer = match cli.command {
         Command::Import(args) => {
-            let platform =
-                resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
@@ -449,7 +428,6 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
-                platform,
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {
@@ -460,8 +438,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Info { path } => Answer::report(inspect_artifact(&path)?),
         Command::Families => Answer::report(FamiliesReport(check::families())),
         Command::Check(args) => {
-            let choice = resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
-            let platform = import::resolve_platform(&choice)?;
+            let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
                 let checked = check::check(source, platform)?;
@@ -500,23 +477,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_import_and_pack_alias_with_platform_and_out() {
+    fn cli_parses_import_and_pack_alias_with_out() {
         let parsed = Cli::parse_from([
             "ztensor",
             "pack",
             "/models/qwen",
             "-o",
-            "/tmp/qwen.wgpu.zt",
-            "--platform",
-            "wgpu",
+            "/tmp/qwen.zt",
             "--spec",
             "gemma4_e4b",
         ]);
         match parsed.command {
             Command::Import(args) => {
                 assert_eq!(args.source, "/models/qwen");
-                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.wgpu.zt")));
-                assert_eq!(args.platform.as_deref(), Some("wgpu"));
+                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.zt")));
                 assert_eq!(args.spec.as_deref(), Some("gemma4_e4b"));
             }
             other => panic!("unexpected command: {other:?}"),

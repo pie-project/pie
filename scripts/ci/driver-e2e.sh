@@ -80,7 +80,7 @@ if [ -z "$artifact" ]; then
         # A program serves the checkpoint itself, as stored.
         artifact="$snap"
     else
-        [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
+        [ -f "$artifact" ] || "$ztensor" import "$snap" --out "$artifact"
     fi
 fi
 model_spec=""

@@ -144,6 +144,35 @@ pub fn families() -> Families {
     Families { families }
 }
 
+/// The engine a check asks about: `--platform`, else the config's
+/// `[engine] type`, else this host's.
+pub fn platform_of(explicit: Option<&str>, config: Option<&Path>) -> Result<Platform> {
+    if let Some(word) = explicit {
+        return crate::import::parse_platform(word);
+    }
+    let Some(path) = config else {
+        return Ok(crate::import::default_host_platform());
+    };
+    let doc = std::fs::read_to_string(path)
+        .map_err(|why| anyhow::anyhow!("cannot read config {}: {why}", path.display()))?;
+    Ok(configured_platform(&doc)
+        .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))?
+        .unwrap_or_else(crate::import::default_host_platform))
+}
+
+fn configured_platform(doc: &str) -> Result<Option<Platform>> {
+    let file: toml::Value =
+        toml::from_str(doc).map_err(|why| anyhow::anyhow!("the config is not TOML: {why}"))?;
+    let Some(kind) = file
+        .get("engine")
+        .and_then(|e| e.get("type"))
+        .and_then(toml::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    crate::import::parse_platform(kind).map(Some)
+}
+
 /// Checks a local checkpoint/adapter directory or packed `.zt` artifact at `source`.
 pub fn check(source: &str, platform: Platform) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -153,7 +182,7 @@ pub fn check(source: &str, platform: Platform) -> Result<Checked> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zt"))
     {
-        return Ok(of_zt_file(source, path));
+        return Ok(of_zt_file(source, path, platform));
     }
     if !path.is_dir() {
         bail!("{source}: expected a local checkpoint/adapter directory or `.zt` artifact");
@@ -161,17 +190,8 @@ pub fn check(source: &str, platform: Platform) -> Result<Checked> {
     Ok(of_folder(source, path, platform))
 }
 
-pub(crate) fn of_zt_file(source: &str, path: &Path) -> Checked {
+pub(crate) fn of_zt_file(source: &str, path: &Path, platform: Platform) -> Checked {
     let checked = blank(source, Kind::Model);
-    let layout = match checkpoint::file::serve::layout_of(path) {
-        Ok(Some(layout)) => layout,
-        Ok(None) => return unsupported(checked, "the `.zt` file states no serving layout"),
-        Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
-    };
-    let platform = match crate::import::parse_platform(&layout.backend) {
-        Ok(p) => p,
-        Err(e) => return unsupported(checked, &format!("{e:#}")),
-    };
     // One imported for an entry is served by it, as stored.
     let source = match checkpoint::file::serve::source_of(path) {
         Ok(Some(source)) => source,
@@ -199,7 +219,7 @@ pub(crate) fn of_zt_file(source: &str, path: &Path) -> Checked {
             Checked {
                 verdict: Verdict::Ready,
                 package: Some(format!("{entry}.poem")),
-                backend: Some(layout.backend),
+                backend: Some(format!("{platform:?}").to_lowercase()),
                 deployment: Some(served.name),
                 quant,
                 ..checked
@@ -242,7 +262,7 @@ fn of_folder(source: &str, dir: &Path, platform: Platform) -> Checked {
     if !dir.join("config.json").is_file() {
         let zts = checkpoint::file::read::discover_zt_files(dir);
         if let [only] = zts.as_slice() {
-            return of_zt_file(source, only);
+            return of_zt_file(source, only, platform);
         }
     }
     model(source, dir, platform)
@@ -291,7 +311,7 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             backend: Some(format!("{platform:?}").to_lowercase()),
             ..blank(source_name, Kind::Model)
         };
-        match runtime::catalog::identify_entry(dir, source, metadata, platform) {
+        match runtime::catalog::identify_entry(dir, source, metadata) {
             Ok(served) => {
                 return Checked {
                     package: Some(served.origin_name().to_string()),
@@ -302,9 +322,7 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             }
             Err(several @ Unidentified::Several { .. }) => {
                 return Checked {
-                    reason: Some(
-                        several.naming_each(|entry| crate::import::naming(dir, entry, platform)),
-                    ),
+                    reason: Some(several.naming_each(|entry| crate::import::naming(dir, entry))),
                     ..ready
                 };
             }
@@ -558,4 +576,29 @@ fn peft(source: &str, dir: &Path) -> Checked {
              as attachment points"
         ),
     )
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    /// A check asks of the engine the config boots, not this build's first.
+    #[test]
+    fn the_config_engine_names_the_engine_checked() {
+        for (kind, want) in [
+            ("vulkan", Platform::Vulkan),
+            ("wgpu", Platform::Wgpu),
+            ("cuda", Platform::Cuda),
+            ("metal", Platform::Metal),
+        ] {
+            let doc = format!("[engine]\ntype = \"{kind}\"\ndevice = [\"{kind}:0\"]\n");
+            assert_eq!(configured_platform(&doc).unwrap(), Some(want), "{kind}");
+        }
+        assert_eq!(configured_platform("").unwrap(), None);
+        assert_eq!(
+            configured_platform("[server]\nlisten = \"127.0.0.1:1\"\n").unwrap(),
+            None
+        );
+        assert!(configured_platform("[engine]\ntype = \"abacus\"\n").is_err());
+    }
 }

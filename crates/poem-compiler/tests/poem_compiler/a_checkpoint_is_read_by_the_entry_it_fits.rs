@@ -53,7 +53,7 @@ fn identified(
                 .any(|(spec, _)| spec.specials.iter().any(|(t, id)| ids.get(t) != Some(id)))
         })
     };
-    identify_entry(programs, src, &metadata, ruled_out, Platform::Cuda).map(|found| found.served)
+    identify_entry(programs, src, &metadata, ruled_out).map(|found| found.served)
 }
 
 #[test]

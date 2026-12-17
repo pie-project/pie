@@ -51,9 +51,9 @@ pub struct LogitsArgs {
     pub dump_logits: Option<PathBuf>,
 }
 
-/// The CUDA artifact `model` names, and the deployment `spec` serves it as.
+/// The artifact `model` names, and the deployment `spec` serves it as.
 fn resolve_artifact_and_deployment(model: &Path, spec: &str) -> Result<(PathBuf, String)> {
-    let named = server::weights::artifact_named(spec, "cuda");
+    let named = server::weights::artifact_named(spec);
     let artifact = match server::weights::resolve(&model.to_string_lossy(), Some(&named))? {
         server::weights::Model::Artifact(path) => path,
         server::weights::Model::Snapshot(path) => bail!(

@@ -187,7 +187,7 @@ fn served(entry: &str, dir: &Path) -> ModelContract {
             program.unwrap_or_else(|e| panic!("`{stem}`: {e:#}")),
         )
     });
-    let found = identify_entry(programs, &src, &metadata, |_| false, Platform::Cuda);
+    let found = identify_entry(programs, &src, &metadata, |_| false);
     let served = found.unwrap_or_else(|why| panic!("{why}")).served;
     assert_eq!(served.name, entry);
     served.contract(&src, Platform::Cuda).unwrap()

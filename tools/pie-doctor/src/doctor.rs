@@ -314,7 +314,6 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
     if worker.model.spec.is_none() {
         out.push((
             "spec".into(),
@@ -328,8 +327,7 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
         .model
         .spec
         .as_deref()
-        .zip(flavor.as_ref().ok())
-        .map(|(spec, flavor)| server::weights::artifact_named(spec, flavor.as_str()));
+        .map(server::weights::artifact_named);
     match server::weights::resolve(&worker.model.source, named.as_deref()) {
         Ok(resolved) => out.push((
             "weights".into(),

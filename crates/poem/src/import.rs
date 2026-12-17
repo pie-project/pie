@@ -391,10 +391,14 @@ impl<'a> Builder<'a> {
         if recorded(|| format!("read_own {w:?}")) {
             return Ok(());
         }
-        if matches!(w.dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8) {
-            // Block-fp8's codes and exponents are raw planes of their own,
-            // each claimed whole as the artifact holds it (as the release's
-            // own reading states them: a rank's band is cut at load).
+        if matches!(
+            w.dtype,
+            Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8 | Dtype::E4m3tile128 | Dtype::E4m3g128
+        ) {
+            // Block-fp8's codes and exponents (or f32 factors) are raw planes
+            // of their own, each claimed whole as the artifact holds it (as
+            // the release's own reading states them: a rank's band is cut at
+            // load).
             for plane in w.planes() {
                 let claim = Claim {
                     name: format!("{}{}", w.name, plane.suffix),

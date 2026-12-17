@@ -239,15 +239,15 @@ fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
     Ok(raw.into_bytes())
 }
 
-/// The file `ztensor import` names an artifact of `spec` for `backend`:
-/// `<entry>.<backend>.zt`, an entry by its file's stem.
+/// The file `ztensor import` names an artifact of `spec`: `<entry>.zt`,
+/// an entry by its file's stem.
 #[must_use]
-pub fn artifact_named(spec: &str, backend: &str) -> String {
+pub fn artifact_named(spec: &str) -> String {
     let entry = Path::new(spec)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(spec);
-    format!("{entry}.{backend}.zt")
+    format!("{entry}.zt")
 }
 
 /// The artifact of `found`, a directory's `.zt` files, that serves: the
@@ -290,7 +290,7 @@ fn expand_tilde(raw: &str) -> PathBuf {
 
 /// The weights `model` names: a `.zt` artifact, a checkpoint file, or a
 /// directory. A directory with a `config.json` is a checkpoint; else the one
-/// `.zt` artifact it holds, or of several the one `named` (`<entry>.<backend>.zt`,
+/// `.zt` artifact it holds, or of several the one `named` (`<entry>.zt`,
 /// as `ztensor import` names it), and no other is picked.
 ///
 /// # Errors
@@ -595,10 +595,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("deepseek");
         std::fs::create_dir_all(&model).unwrap();
-        let only = model.join("deepseek_v4.metal.zt");
+        let only = model.join("mine.zt");
         std::fs::write(&only, b"stand-in").unwrap();
         assert_eq!(
-            resolve(model.to_str().unwrap(), Some("deepseek_v4.cuda.zt")).unwrap(),
+            resolve(model.to_str().unwrap(), Some("deepseek_v4.zt")).unwrap(),
             Model::Artifact(only),
             "the one artifact a directory holds is the one it serves",
         );
@@ -608,31 +608,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("glm");
         std::fs::create_dir_all(&model).unwrap();
-        let cuda = model.join("glm53.cuda.zt");
-        let vulkan = model.join("glm53.vulkan.zt");
-        std::fs::write(&cuda, b"stand-in").unwrap();
-        std::fs::write(&vulkan, b"stand-in").unwrap();
+        let glm = model.join("glm53.zt");
+        let air = model.join("glm53_air.zt");
+        std::fs::write(&glm, b"stand-in").unwrap();
+        std::fs::write(&air, b"stand-in").unwrap();
 
-        for (named, expected) in [("glm53.cuda.zt", &cuda), ("glm53.vulkan.zt", &vulkan)] {
+        for (named, expected) in [("glm53.zt", &glm), ("glm53_air.zt", &air)] {
             assert_eq!(
                 resolve(model.to_str().unwrap(), Some(named)).unwrap(),
                 Model::Artifact(expected.clone()),
             );
         }
-        for named in [Some("glm53.metal.zt"), None] {
+        for named in [Some("glm5.zt"), None] {
             let why = resolve(model.to_str().unwrap(), named)
                 .unwrap_err()
                 .to_string();
-            assert!(why.contains("`glm53.cuda.zt`"), "{why}");
-            assert!(why.contains("`glm53.vulkan.zt`"), "{why}");
+            assert!(why.contains("`glm53.zt`"), "{why}");
+            assert!(why.contains("`glm53_air.zt`"), "{why}");
             assert!(
                 why.contains("Name the file to serve in `[model] source`"),
                 "{why}"
             );
         }
         assert_eq!(
-            resolve(vulkan.to_str().unwrap(), Some("glm53.cuda.zt")).unwrap(),
-            Model::Artifact(vulkan),
+            resolve(air.to_str().unwrap(), Some("glm53.zt")).unwrap(),
+            Model::Artifact(air),
             "a `.zt` file named in the source is the one served"
         );
     }

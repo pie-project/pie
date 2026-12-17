@@ -136,7 +136,7 @@ pub(crate) fn load_model_engines(
     let base_overrides = m.overrides()?;
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
     let spec = spec_of(m)?;
-    let resolved_model = weights::resolve(&m.source, Some(&weights::artifact_named(spec, backend)))
+    let resolved_model = weights::resolve(&m.source, Some(&weights::artifact_named(spec)))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let platform = [
         poem_ir::Platform::Cuda,

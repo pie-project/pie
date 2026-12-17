@@ -24,18 +24,6 @@ pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// How an import selects the target backend [`Platform`] to lay out and prepare for.
-#[derive(Debug, Clone, Default)]
-pub enum PlatformChoice {
-    /// Default host platform (`metal` on Apple silicon, `cuda` elsewhere).
-    #[default]
-    Auto,
-    /// Explicit target platform (`--platform`).
-    Explicit(Platform),
-    /// Read `engine.type` from an explicit TOML config file (`--config`).
-    ConfigFile { path: PathBuf },
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
     pub source: String,
@@ -49,7 +37,6 @@ pub struct ImportOptions {
     pub delete_source: bool,
     pub consume_source: bool,
     pub keep_source: bool,
-    pub platform: PlatformChoice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +221,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             source.name
         )));
     }
-    let platform = resolve_platform(&args.platform)?;
     let mut opened = runtime::engine::load::open_source(&source.path)?;
     if let Some(overlay) = &overlay {
         let head = ztensor::Source::open(&overlay.path)
@@ -251,17 +237,20 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         Some(named) => named,
         None => {
             picked = "identified by its weights; `--spec` names another".to_string();
-            identified(&source, &opened, &metadata, platform)?
+            identified(&source, &opened, &metadata)?
         }
     };
     let args = args;
-    let (_, contract) =
-        runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, &deployment)
-            .map_err(|why| anyhow!("{deployment}: {why:#}"))?;
+    let serves = runtime::engine::load::deployment(&deployment)?;
+    let contract = serves
+        .canonical_contract(&opened)
+        .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
+    let declared = serves
+        .declared_weights()
+        .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
     let deployment = deployment.as_str();
     let spec_entry = spec_entry.as_str();
     drop(opened);
-    let serves = runtime::engine::load::deployment(deployment)?;
     eprintln!(
         "{}{}",
         picked_line(&source.name, &serves, &picked),
@@ -270,13 +259,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .unwrap_or_default()
     );
 
-    let records = records_of_deployment(deployment, platform)?;
-    let final_out = specialized_path(
-        &out_file,
-        &entry_of(deployment)?,
-        platform,
-        args.out.as_deref(),
-    );
+    let records = records_of_deployment(deployment)?;
+    let final_out = entry_path(&out_file, &entry_of(deployment)?, args.out.as_deref());
 
     let clobbered: Vec<&str> = metadata
         .files
@@ -294,9 +278,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) =
-            staleness(&final_out, platform, &source.origin, deployment, spec_entry)
-        {
+        if let Some(reason) = staleness(&final_out, &source.origin, deployment, spec_entry) {
             eprintln!(
                 "{}: rebuilding {} ({reason})",
                 source.name,
@@ -435,16 +417,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map(|raw| raw.span_bytes)
         .sum();
 
-    let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = poem_compiler::prefetch::serving_sequence(&trace, platform);
-    let groups = groups_of(&landing, &trace)?;
-    let entries = merge_order(
-        plan.as_ref(),
-        &split.copies,
-        &meta,
-        ranked.as_deref(),
-        &groups,
-    );
+    let groups = groups_of(&landing)?;
+    let entries = merge_order(plan.as_ref(), &split.copies, &meta, None, &groups);
     let ordered = plan.as_ref().is_none_or(|plan| {
         let asked: Vec<&str> = entries
             .iter()
@@ -565,7 +539,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
-    for (name, plane_of) in planes_of(&trace) {
+    for (name, plane_of) in planes_of(&declared) {
         writer.plane_of(name, plane_of);
     }
     if consume {
@@ -603,7 +577,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             return Err(err);
         }
     };
-    if let Err(why) = round_trips(deployment, spec_entry, &staging_out, platform) {
+    if let Err(why) = round_trips(deployment, spec_entry, &staging_out) {
         let removed = std::fs::remove_file(&staging_out).is_ok();
         bail!(
             "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
@@ -1160,62 +1134,51 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The records an artifact of `deployment`, a program's target, is written
-/// with: its layout, and the entry it was imported for.
-fn records_of_deployment(
-    deployment: &str,
-    platform: Platform,
-) -> Result<checkpoint::layout::Records> {
+/// with: canonical, laid out for no backend, and the entry it was imported
+/// for.
+fn records_of_deployment(deployment: &str) -> Result<checkpoint::layout::Records> {
     let row = runtime::engine::load::deployment(deployment)?;
-    Ok(checkpoint::layout::Records::of(&backend_word(platform))
-        .with_source(&entry_of(deployment)?, &row.digest()))
+    Ok(checkpoint::layout::Records::canonical().with_source(&entry_of(deployment)?, &row.digest()))
 }
+
+/// The platforms whose load contract an import proves its artifact builds.
+const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vulkan];
 
 /// Whether the artifact at `artifact`, a program's target imported to
 /// `deployment`, serves as that target: the program `entry` names (as
-/// `--spec` names it) serving it as stored (`Deployment::of_artifact`)
-/// lands its planes as the target does.
-fn round_trips(deployment: &str, entry: &str, artifact: &Path, platform: Platform) -> Result<()> {
+/// `--spec` names it) serving it as stored (`Deployment::of_canonical`)
+/// builds the load contract of each platform in [`PROVEN_ON`], and the
+/// artifact holds every plane each reads.
+fn round_trips(deployment: &str, entry: &str, artifact: &Path) -> Result<()> {
     let target = runtime::engine::load::deployment(deployment)?;
-    let src = checkpoint::file::snapshot::open(artifact)
-        .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
-    let wanted = target
-        .try_trace(platform)
-        .map_err(|why| anyhow!("`{deployment}` does not build on {platform:?}: {}", why.0))?;
-    let wanted = poem::import::own_contract(&src, &wanted.params, target.deploy.tp, platform)
-        .map_err(|why| anyhow!("it does not hold every plane of `{deployment}`: {why}"))?;
-    let formats = poem_compiler::catalog::artifact_formats(&src)
-        .map_err(|why| anyhow!("{why}"))?
-        .ok_or_else(|| anyhow!("it states no plane's format"))?;
     if target.program().is_none() {
         bail!("`{deployment}` is no program's target");
     }
-    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("{}", why.0))?;
-    let stored = runtime::catalog::Deployment::of_artifact(
-        program,
-        &target.name,
-        &src,
-        &formats,
-        target.deploy.drafter.as_deref(),
-        Some(target.deploy.kv),
-        target.deploy.tp,
-        target.deploy.ep,
-        platform,
-    )
-    .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
-    let got = stored
-        .contract(&src, platform)
-        .map_err(|why| anyhow!("served as stored, it does not land: {why}"))?;
-    if got != wanted {
-        bail!(
-            "served as stored, it lands otherwise than `{deployment}` does (its parts {:?}, \
-             drafter {:?}, weights {:?}; the target's {:?}, {:?}, {:?})",
-            stored.deploy.parts,
-            stored.deploy.drafter,
-            stored.deploy.weights,
-            target.deploy.parts,
-            target.deploy.drafter,
-            target.deploy.weights
-        );
+    let src = checkpoint::file::snapshot::open(artifact)
+        .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
+    let metadata = runtime::engine::load::checkpoint_metadata(artifact)?;
+    let formats = poem_compiler::catalog::artifact_formats(&src)
+        .map_err(|why| anyhow!("{why}"))?
+        .ok_or_else(|| anyhow!("it states no plane's format"))?;
+    for platform in PROVEN_ON {
+        let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("{}", why.0))?;
+        let stored = runtime::catalog::Deployment::of_canonical(
+            program,
+            &target.name,
+            &src,
+            &formats,
+            target.deploy.drafter.as_deref(),
+            Some(target.deploy.kv),
+            target.deploy.tp,
+            target.deploy.ep,
+            platform,
+        )
+        .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
+        let contract = stored
+            .contract(&src, platform)
+            .map_err(|why| anyhow!("on {platform:?}, it does not land: {why}"))?;
+        checkpoint::plan::compile(&metadata, &contract, decode_target())
+            .map_err(|why| anyhow!("on {platform:?}, it does not hold what it reads: {why}"))?;
     }
     Ok(())
 }
@@ -1244,10 +1207,6 @@ fn no_tokenizer(source: &Source) -> String {
     )
 }
 
-fn backend_word(platform: Platform) -> String {
-    format!("{platform:?}").to_lowercase()
-}
-
 /// The entry `deployment`, a program's target, serves by: its entry file's
 /// stem, as `[model] spec` names it.
 fn entry_of(deployment: &str) -> Result<String> {
@@ -1262,15 +1221,10 @@ fn entry_of(deployment: &str) -> Result<String> {
         .to_string())
 }
 
-/// Where an import into a directory lands: `<entry>.<backend>.zt` beside
-/// what it wrote, the one artifact of that entry a backend serves there;
-/// an `--out` naming a `.zt` file lands as named.
-fn specialized_path(
-    written: &Path,
-    entry: &str,
-    platform: Platform,
-    out: Option<&Path>,
-) -> PathBuf {
+/// Where an import into a directory lands: `<entry>.zt` beside what it
+/// wrote, the one artifact of that entry there; an `--out` naming a `.zt`
+/// file lands as named.
+fn entry_path(written: &Path, entry: &str, out: Option<&Path>) -> PathBuf {
     if out.is_some_and(|out| {
         out.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("zt"))
@@ -1278,7 +1232,7 @@ fn specialized_path(
         return written.to_path_buf();
     }
     match written.parent() {
-        Some(directory) => directory.join(format!("{entry}.{}.zt", backend_word(platform))),
+        Some(directory) => directory.join(format!("{entry}.zt")),
         None => written.to_path_buf(),
     }
 }
@@ -1290,11 +1244,10 @@ fn identified(
     source: &Source,
     opened: &ztensor::Source,
     metadata: &Metadata,
-    platform: Platform,
 ) -> Result<(String, String)> {
     use runtime::catalog::Unidentified;
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
-    match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
+    match runtime::catalog::identify_entry(&source.path, opened, metadata) {
         Ok(served) => {
             let name = served.name.clone();
             runtime::catalog::serve(served);
@@ -1303,7 +1256,7 @@ fn identified(
         Err(several @ Unidentified::Several { .. }) => bail!(
             "{}: {}",
             crate::ui::short_path(&source.path),
-            several.naming_each(|entry| naming(&source.path, entry, platform))
+            several.naming_each(|entry| naming(&source.path, entry))
         ),
         Err(none) => bail!(
             "{}: {none}. An import lands the checkpoint as a model entry reads it, so with \
@@ -1417,10 +1370,9 @@ impl Widened {
     }
 }
 
-/// The command importing `checkpoint` as the entry `entry` for `platform`.
-pub(crate) fn naming(checkpoint: &Path, entry: &str, platform: Platform) -> String {
-    let platform = format!("{platform:?}").to_lowercase();
-    format!("ztensor import {checkpoint:?} --spec {entry} --platform {platform}")
+/// The command importing `checkpoint` as the entry `entry`.
+pub(crate) fn naming(checkpoint: &Path, entry: &str) -> String {
+    format!("ztensor import {checkpoint:?} --spec {entry}")
 }
 
 pub fn parse_platform(word: &str) -> Result<Platform> {
@@ -1444,33 +1396,6 @@ pub fn default_host_platform() -> Platform {
     } else {
         Platform::Cuda
     }
-}
-
-/// Resolves the backend [`Platform`] an artifact is written for according to [`PlatformChoice`].
-pub fn resolve_platform(choice: &PlatformChoice) -> Result<Platform> {
-    match choice {
-        PlatformChoice::Auto => Ok(default_host_platform()),
-        PlatformChoice::Explicit(platform) => Ok(*platform),
-        PlatformChoice::ConfigFile { path } => {
-            let doc = std::fs::read_to_string(path)
-                .map_err(|why| anyhow!("cannot read config {}: {why}", path.display()))?;
-            Ok(configured_platform(&doc)
-                .with_context(|| format!("the config at {}", path.display()))?
-                .unwrap_or_else(default_host_platform))
-        }
-    }
-}
-
-fn configured_platform(doc: &str) -> Result<Option<Platform>> {
-    let file: toml::Value = toml::from_str(doc).context("the config is not TOML")?;
-    let Some(kind) = file
-        .get("engine")
-        .and_then(|e| e.get("type"))
-        .and_then(toml::Value::as_str)
-    else {
-        return Ok(None);
-    };
-    parse_platform(kind).map(Some)
 }
 
 fn decodes_a_packed_plane(expr: &Expr, checkpoint: &Metadata, contract: &ModelContract) -> bool {
@@ -1693,23 +1618,8 @@ fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::Can
 }
 
 /// Why the artifact at `artifact` is not the one this import would write,
-/// for `platform`, from `source`, as `deployment` of the entry `entry`;
-/// none where it is.
-fn staleness(
-    artifact: &Path,
-    platform: Platform,
-    source: &str,
-    deployment: &str,
-    entry: &str,
-) -> Option<String> {
-    let layout = match checkpoint::file::serve::layout_of(artifact) {
-        Ok(Some(layout)) => layout,
-        Ok(None) => return Some("it states no serving layout".to_string()),
-        Err(err) => return Some(format!("its layout does not read back: {err}")),
-    };
-    if let Err(mismatch) = layout.check(&backend_word(platform)) {
-        return Some(mismatch.to_string());
-    }
+/// from `source`, as `deployment` of the entry `entry`; none where it is.
+fn staleness(artifact: &Path, source: &str, deployment: &str, entry: &str) -> Option<String> {
     let imported = match checkpoint::file::serve::source_of(artifact) {
         Ok(Some(imported)) => imported,
         Ok(None) => return Some("it states no entry it was imported for".to_string()),
@@ -1732,7 +1642,7 @@ fn staleness(
         }
         Some(_) => {}
     }
-    round_trips(deployment, entry, artifact, platform)
+    round_trips(deployment, entry, artifact)
         .err()
         .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
 }
@@ -1758,37 +1668,36 @@ struct Group {
     tiled: bool,
 }
 
-/// What each plane the trace reads stands for in its weight: the weight's
-/// format by its dtype's spelling, and the plane's role in it. A companion
-/// plane a trace also reads as a param of its own keeps its role.
-fn planes_of(
-    trace: &runtime::engine::load::Trace,
-) -> BTreeMap<String, ztensor::format::plane_of::PlaneOf> {
+/// What each plane a canonical artifact stores stands for in its weight:
+/// the weight's format by its declared dtype's spelling, and the plane's
+/// role in it.
+fn planes_of(declared: &[poem::Weight]) -> BTreeMap<String, ztensor::format::plane_of::PlaneOf> {
     use ztensor::format::plane_of::{PlaneOf, Role};
     let mut planes = BTreeMap::new();
-    let of = |param: &poem::Param, role| PlaneOf {
-        format: param.weight_format().spelling().to_string(),
-        role,
-    };
-    for param in &trace.params {
+    for weight in declared {
+        let format = weight.dtype.spelling().to_string();
         for (name, role) in [
-            (poem::scales_name(&param.name), Role::Scales),
-            (poem::biases_name(&param.name), Role::Biases),
-            (poem::global_scales_name(&param.name), Role::GlobalScales),
-            (poem::input_scales_name(&param.name), Role::InputScales),
+            (poem::scales_name(&weight.name), Role::Scales),
+            (poem::biases_name(&weight.name), Role::Biases),
+            (poem::global_scales_name(&weight.name), Role::GlobalScales),
+            (poem::input_scales_name(&weight.name), Role::InputScales),
+            (weight.name.clone(), Role::Codes),
         ] {
-            planes.insert(name, of(param, role));
+            planes.insert(
+                name,
+                PlaneOf {
+                    format: format.clone(),
+                    role,
+                },
+            );
         }
-    }
-    for param in &trace.params {
-        planes
-            .entry(param.name.clone())
-            .or_insert_with(|| of(param, Role::Codes));
     }
     planes
 }
 
-fn groups_of(plan: &LoadPlan, trace: &runtime::engine::load::Trace) -> Result<Vec<Group>> {
+/// Each quantized weight's planes, kept together: a canonical artifact
+/// tiles none.
+fn groups_of(plan: &LoadPlan) -> Result<Vec<Group>> {
     let name_of = |id: TensorId| {
         plan.tensors
             .get(id.0 as usize)
@@ -1809,13 +1718,10 @@ fn groups_of(plan: &LoadPlan, trace: &runtime::engine::load::Trace) -> Result<Ve
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        let tiled = trace.params.iter().any(|param| {
-            param.name == object && param.dtype == checkpoint::types::DType::U4g64tiled
-        });
         groups.push(Group {
             object,
             planes,
-            tiled,
+            tiled: false,
         });
     }
     Ok(groups)
@@ -2183,27 +2089,6 @@ impl TensorSink for Handoff<'_> {
 mod tests {
     use super::*;
 
-    /// An artifact is for the engine the config boots, not this build's
-    /// first: a wgpu deployment in a build with Vulkan too imports for wgpu.
-    #[test]
-    fn the_config_engine_names_the_artifact_backend() {
-        for (kind, want) in [
-            ("vulkan", Platform::Vulkan),
-            ("wgpu", Platform::Wgpu),
-            ("cuda", Platform::Cuda),
-            ("metal", Platform::Metal),
-        ] {
-            let doc = format!("[engine]\ntype = \"{kind}\"\ndevice = [\"{kind}:0\"]\n");
-            assert_eq!(configured_platform(&doc).unwrap(), Some(want), "{kind}");
-        }
-        assert_eq!(configured_platform("").unwrap(), None);
-        assert_eq!(
-            configured_platform("[server]\nlisten = \"127.0.0.1:1\"\n").unwrap(),
-            None
-        );
-        assert!(configured_platform("[engine]\ntype = \"abacus\"\n").is_err());
-    }
-
     #[test]
     fn import_every_case() {
         a_banks_planes_publish_in_schedule_order_not_declaration_order();
@@ -2213,7 +2098,7 @@ mod tests {
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         #[cfg(unix)]
         remove_cache_file_never_deletes_symlink_target();
-        an_import_is_named_by_its_entry_and_backend();
+        an_import_is_named_by_its_entry();
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
@@ -2495,21 +2380,14 @@ mod tests {
         assert!(!same_file(&dir.path().join("nowhere.zt"), &real));
     }
 
-    fn an_import_is_named_by_its_entry_and_backend() {
+    fn an_import_is_named_by_its_entry() {
         let written = Path::new("/data/models/google--gemma-4-E4B-it/archive.zt");
         assert_eq!(
-            specialized_path(written, "gemma4", Platform::Vulkan, None),
-            Path::new("/data/models/google--gemma-4-E4B-it/gemma4.vulkan.zt"),
-        );
-        assert_ne!(
-            specialized_path(written, "gemma4", Platform::Vulkan, None),
-            specialized_path(written, "gemma4", Platform::Cuda, None),
+            entry_path(written, "gemma4", None),
+            Path::new("/data/models/google--gemma-4-E4B-it/gemma4.zt"),
         );
         let out = Path::new("/tmp/mine.zt");
-        assert_eq!(
-            specialized_path(out, "whatever", Platform::Vulkan, Some(out)),
-            out
-        );
+        assert_eq!(entry_path(out, "whatever", Some(out)), out);
     }
 
     #[test]
@@ -2720,7 +2598,6 @@ MODEL = model(
                 }),
                 out: Some(artifact.clone()),
                 force: true,
-                platform: PlatformChoice::Explicit(Platform::Cuda),
                 ..ImportOptions::default()
             };
             run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
@@ -2800,7 +2677,6 @@ MODEL = model(
                     }),
                     out: Some(artifact.clone()),
                     force: true,
-                    platform: PlatformChoice::Explicit(Platform::Cuda),
                     ..ImportOptions::default()
                 },
                 &mut NoopObserver,
@@ -2809,17 +2685,18 @@ MODEL = model(
 
             // Its records: the layout, and the entry it was imported for
             // with the program's digest then.
-            let layout = checkpoint::file::serve::layout_of(&artifact)
-                .expect("layout")
-                .expect("a layout");
-            assert_eq!(layout, checkpoint::layout::Layout::of("cuda"));
+            assert_eq!(
+                checkpoint::file::serve::layout_of(&artifact).expect("layout"),
+                None,
+                "a canonical artifact is laid out for no backend"
+            );
             let source = checkpoint::file::serve::source_of(&artifact)
                 .expect("source")
                 .expect("a source");
             assert_eq!(source.entry, "tiny_lm");
             assert!(!source.digest.is_empty());
             // An entry this build ships no program of is named.
-            let checked = crate::check::of_zt_file("tiny.zt", &artifact);
+            let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda);
             let reason = checked.reason.unwrap_or_default();
             assert!(reason.contains("`tiny_lm`"), "{reason}");
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
@@ -2959,7 +2836,6 @@ MODEL = model(
                     }),
                     out: Some(artifact.clone()),
                     force: true,
-                    platform: PlatformChoice::Explicit(Platform::Cuda),
                     ..ImportOptions::default()
                 },
                 &mut NoopObserver,

@@ -208,6 +208,14 @@ impl Writer {
         records: Option<Records>,
     ) -> Result<Self, Error> {
         let mut writer = match &records {
+            // A canonical artifact's planes sit at the page floor: a backend
+            // maps one where it serves the plane as stored.
+            Some(records) if records.layout.is_none() => ztensor::Writer::options()
+                .canonical(false)
+                .align(ztensor::format::ALIGN_FLOOR)
+                .blocks(serving::BLOCK_BYTES)
+                .publish(path)
+                .map_err(Error::from)?,
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
                 .blocks(serving::BLOCK_BYTES)
