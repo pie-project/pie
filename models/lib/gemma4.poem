@@ -905,8 +905,8 @@ def gemma4(c):
         if tower != None and (dr != None or draft != None or assistant != None):
             fail("a drafter drafts over text alone: serve it without `vision`")
         if dr != None:
-            switch("block_draft", ["off", "on"])
-            block_draft = fact.switch("block_draft", "on")
+            switch("reading", ["trunk", "draft"])
+            block_draft = fact.switch("reading", "draft")
             trunk_inputs = inputs.on(~block_draft)
         else:
             block_draft = None

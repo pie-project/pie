@@ -442,8 +442,8 @@ class TestDiffusionSurface:
             },
         }
         monkeypatch.setattr(wit, "meta", lambda: json.dumps(stated))
-        assert model.draft_block() is None, "no `block_draft` switch: not served"
-        monkeypatch.setattr(wit, "switches", lambda: [SwitchDeclStub("block_draft", ["off", "on"])])
+        assert model.draft_block() is None, "no `reading` switch reading a draft: not served"
+        monkeypatch.setattr(wit, "switches", lambda: [SwitchDeclStub("reading", ["trunk", "draft"])])
         assert model.draft_block() == model.BlockDrafter(16, 7, 1)
         assert model.draft_depth() == 1
         assert model.latent() == model.LatentSpace(32, 8, 1, 1)

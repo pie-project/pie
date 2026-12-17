@@ -82,7 +82,7 @@ describe('model', () => {
     const meta = vi.spyOn(modelStub, 'meta').mockReturnValue(JSON.stringify(stated));
     try {
       expect(model.draftBlock()).toBeUndefined();
-      const switches = vi.spyOn(modelStub, 'switches').mockReturnValue([{ name: 'block_draft', values: ['off', 'on'] }]);
+      const switches = vi.spyOn(modelStub, 'switches').mockReturnValue([{ name: 'reading', values: ['trunk', 'draft'] }]);
       try {
         expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
       } finally {
