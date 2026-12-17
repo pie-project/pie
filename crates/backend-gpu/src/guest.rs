@@ -136,10 +136,11 @@ fn scratch_holds_the_hosts_values(package: &LaunchPackage) -> Result<(), Refused
         let Some((stage, value)) = local(global as u32) else {
             continue;
         };
-        if !steppings
-            .get(stage)
-            .is_some_and(|stepping| stepping.staged.contains(&value))
-        {
+        // An output read where it lies the host writes no bytes of: it
+        // states the output's window in the seat.
+        if !steppings.get(stage).is_some_and(|stepping| {
+            stepping.staged.contains(&value) || stepping.seated == Some(value)
+        }) {
             return Err(Refused::Scratch {
                 stage,
                 value,
@@ -222,7 +223,11 @@ pub fn plan_tables_valid(
             plan.ops.len()
         )));
     }
-    Ok(())
+    eta_compiler::codegen::wgsl_rows::check_table(
+        plan,
+        &eta_compiler::codegen::wgsl_rows::Rows::of(plan).table(plan),
+    )
+    .map_err(refused)
 }
 
 pub fn step_source(stage: usize, plan: &LaunchStagePlan) -> Result<wgsl::Stepwise, Refused> {
@@ -615,6 +620,27 @@ mod tests {
             b.build().expect("the beam decode epilogue traces")
         }
 
+        pub fn score(vocab: u32, len: u32) -> Traced {
+            let (mut b, _) = builder(vocab);
+            b.bind_port(Port::Readout, leak(Channel::seeded([len], dtype::u32)));
+            let targets = leak(Channel::seeded([len], dtype::i32));
+            let chosen_out = leak(Channel::new([len], dtype::f32));
+            let rank_out = leak(Channel::new([len], dtype::f32));
+            let tv = leak(Channel::new([len, 1], dtype::f32));
+            let ti = leak(Channel::new([len, 1], dtype::i32));
+            b.stage(Stage::Epilogue, move || {
+                let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+                let chosen = scalar_gather(&lp, targets.take());
+                let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
+                rank_out.put(reduce_sum(cast(&likelier, dtype::f32)) + 1.0f32);
+                chosen_out.put(&chosen);
+                let (v, i) = top_k(&lp, 1);
+                tv.put(&v);
+                ti.put(cast(&i, dtype::i32));
+            });
+            b.build().expect("score traces")
+        }
+
         /// Every program here, by name.
         pub fn all(vocab: u32) -> Vec<(&'static str, Traced)> {
             vec![
@@ -637,6 +663,45 @@ mod tests {
             let stages = compile_bound(&bound);
             eta_compiler::codegen::launch::build(&bound, &stages)
         }
+    }
+
+    /// A scoring epilogue (prompt logprobs: the log-softmax of the logits,
+    /// each row's chosen token's logprob and rank, its likeliest token)
+    /// reads each value of its vocabulary where it lies
+    /// (`codegen::wgsl_rows`): the logits in the seat, the rest computed from
+    /// them in each reader. At 40 rows of a 248,320 vocabulary no value of
+    /// the stage holds bytes, where a plane is 39.7 MB and the stage's
+    /// segment of the pool 64 MiB.
+    #[test]
+    fn a_scoring_epilogue_lays_no_value_of_its_vocabulary() {
+        let vocab = 248_320;
+        let len = 40u32;
+        let traced = shipped::score(vocab, len);
+        let package = shipped::package(&traced, vocab);
+        let plan = &package.plans[0];
+        let extents = Extents {
+            sampled_rows: len,
+            row_count: len,
+            token_count: len,
+            ..Extents::default()
+        };
+        let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
+        let stepping = session::Stepping::of(plan);
+        let launches = stepping.launches(&tables.descriptors);
+        let lifetimes = eta_exec::value_lifetimes(plan, &launches).expect("lifetimes");
+        // Elements of a row of the vocabulary, a byte each at the least.
+        let plane = u64::from(len) * u64::from(vocab);
+        let laid: Vec<(usize, u64)> = tables
+            .descriptors
+            .iter()
+            .enumerate()
+            .map(|(value, desc)| (value, desc.device_bytes()))
+            .filter(|&(value, bytes)| bytes >= plane && !lifetimes[value].dead)
+            .collect();
+        assert!(
+            laid.is_empty(),
+            "values laid at a plane of {len} rows of {vocab} or more, (value, bytes): {laid:?}"
+        );
     }
 
     /// Laid over the shipped programs, no two values alive together share a

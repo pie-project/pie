@@ -335,6 +335,13 @@ pub struct Library {
     /// with every segment; a dispatch picks its instance's and binds its
     /// step's record at a dynamic offset.
     groups: std::collections::HashMap<(u64, u64), wgpu::BindGroup>,
+    /// Group 1's layout, the fire's readout seat (`codegen::wgsl_rows`),
+    /// and the group a pass that seats no output binds: four zero bytes.
+    seat_layout: wgpu::BindGroupLayout,
+    no_seat: wgpu::BindGroup,
+    /// The bytes `no_seat` binds, held as long as it is.
+    #[allow(dead_code, reason = "held for the group that binds it")]
+    no_seat_bytes: Buffer,
     /// The one-segment form's ([`Mirrors`]), where the library binds it.
     mirrors: Option<Mirrors>,
     /// Where every live instance's slots and heap lie ([`Claims`]).
@@ -381,11 +388,12 @@ impl Library {
             });
         }
         let binds = bind_layout(&core, one);
+        let seat_layout = seat_layout(&core);
         let layout = core
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("pie guest"),
-                bind_group_layouts: &[Some(&binds)],
+                bind_group_layouts: &[Some(&binds), Some(&seat_layout)],
                 immediate_size: 0,
             });
         core.take_error("create_pipeline_layout")?;
@@ -424,8 +432,13 @@ impl Library {
                 }
             }
         }
+        let no_seat_bytes = Buffer::zeroed(device, 4, backend_gpu::books::owners::GUEST)?;
+        let no_seat = seat_group(&core, &seat_layout, &no_seat_bytes, 0, 4)?;
         let library = Library {
             core: core.clone(),
+            seat_layout,
+            no_seat,
+            no_seat_bytes,
             groups,
             mirrors,
             claims: Claims::default(),
@@ -581,6 +594,13 @@ struct Stage {
     /// Its heap ([`backend_gpu::guest::state`]): the side whose state it
     /// lies in, its first byte there and its bytes.
     heap: (Side, u64, u64),
+
+    /// The output it reads where it lies (`codegen::wgsl_rows`), and the seat its
+    /// next pass reads it from ([`Session::seat`]): group 1 over the
+    /// output's window, taken by that pass's dispatch, so no pass reads a
+    /// window an earlier fire's seat stated.
+    seated: Option<u32>,
+    seat: std::sync::Mutex<Option<wgpu::BindGroup>>,
 }
 
 /// What a pass read back: its span of its frame's readback buffer (its
@@ -1207,6 +1227,73 @@ impl Session {
         Ok(())
     }
 
+    /// Stage `stage`'s output read where it lies, if it reads one so.
+    #[must_use]
+    pub fn seated(&self, stage: usize) -> Option<u32> {
+        self.stages.get(stage).and_then(|stage| stage.seated)
+    }
+
+    /// Seats stage `stage`'s output read where it lies (`codegen::wgsl_rows`)
+    /// for this pass: its rows are `bytes` bytes at byte `at` of `seat`, of
+    /// `dtype`. Group 1 binds the seat over those bytes alone (from the
+    /// offset alignment below them), and the stage's config states the
+    /// window within that binding, which every read of the seat is checked
+    /// against: the seat holds every lane's readout of the fire, and this
+    /// pass reads its own rows alone.
+    pub fn seat(
+        &mut self,
+        stage: usize,
+        seat: &Buffer,
+        at: u64,
+        bytes: u64,
+        dtype: eta_ir::Dtype,
+    ) -> Result<()> {
+        let refused = |why: String| Fault::Program {
+            at: "guest::session",
+            why,
+        };
+        let limits = &self.library.core.limits;
+        let align = u64::from(limits.min_storage_buffer_offset_alignment).max(4);
+        let from = at - at % align;
+        let end = at
+            .checked_add(bytes)
+            .ok_or_else(|| refused(format!("a seated output of {bytes} bytes at {at}")))?;
+        let size = (end - from).next_multiple_of(4);
+        if from + size > seat.bytes() || size > limits.max_storage_buffer_binding_size {
+            return Err(refused(format!(
+                "a seated output's rows at bytes {at}..{end} of a {}-byte seat bind no window \
+                 of at most {} bytes",
+                seat.bytes(),
+                limits.max_storage_buffer_binding_size
+            )));
+        }
+        let wire = match dtype {
+            eta_ir::Dtype::Bf16 => u32::from(eta_ir::types::WIRE_BF16),
+            eta_ir::Dtype::F32 => 0,
+            other => return Err(refused(format!("a seated output of {other:?} rows"))),
+        };
+        let word = |value: u64| {
+            u32::try_from(value).map_err(|_| refused(format!("a seat window's byte {value}")))
+        };
+        let group = seat_group(
+            &self.library.core,
+            &self.library.seat_layout,
+            seat,
+            from,
+            size,
+        )?;
+        let stage = self
+            .stages
+            .get_mut(stage)
+            .ok_or_else(|| refused(format!("stage {stage} is past this package's")))?;
+        stage.tables[3].write(
+            eta_exec::tables::SEAT_WINDOW_BYTE,
+            &eta_exec::tables::seat_window(word(at - from)?, word(end - from)?, wire),
+        )?;
+        *stage.seat.lock().expect("seat lock poisoned") = Some(group);
+        Ok(())
+    }
+
     pub fn flush(&mut self, frame: &mut Frame, stage: usize) -> Result<()> {
         let _ = frame;
         if stage >= self.stages.len() {
@@ -1239,6 +1326,17 @@ impl Session {
                 )
             }
         };
+        let seat = stage.seat.lock().expect("seat lock poisoned").take();
+        if stage.seated.is_some() && seat.is_none() {
+            return Err(Fault::Program {
+                at: "guest::session",
+                why: format!(
+                    "stage {at} reads its output where it lies in the fire's seat, and this pass \
+                     seated none"
+                ),
+            });
+        }
+        let seat = seat.as_ref().unwrap_or(&self.library.no_seat);
         for (step, pipeline) in stage.steps.iter().enumerate() {
             // The step's record, at its own offset in the slots' segment
             // (or the records mirror).
@@ -1248,11 +1346,12 @@ impl Session {
                     why: "a step's record lies past a dynamic offset's reach".into(),
                 }
             })?;
-            frame.dispatch_at(
+            frame.dispatch_over(
                 "guest",
                 pipeline,
                 group,
                 &[offset],
+                Some(seat),
                 [stage.groups[step], 1, 1],
             )?;
         }
@@ -1390,6 +1489,48 @@ impl Session {
             .buffer()
             .write_shared(self.status.offset(), &[0u8; eta_exec::STATUS_BYTES])
     }
+}
+
+/// Group 1's layout: the seat, read only.
+fn seat_layout(core: &Core) -> wgpu::BindGroupLayout {
+    core.device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pie guest seat"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        })
+}
+
+/// Group 1 over bytes `from..from + size` of `seat`.
+fn seat_group(
+    core: &Core,
+    layout: &wgpu::BindGroupLayout,
+    seat: &Buffer,
+    from: u64,
+    size: u64,
+) -> Result<wgpu::BindGroup> {
+    let group = core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pie guest seat"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &seat.slab().buffer,
+                offset: from,
+                size: std::num::NonZeroU64::new(size),
+            }),
+        }],
+    });
+    core.take_error("create_bind_group")?;
+    Ok(group)
 }
 
 fn bind_layout(core: &Core, one: bool) -> wgpu::BindGroupLayout {
@@ -1668,6 +1809,8 @@ fn build_stage(
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Stage {
+        seated: eta_compiler::codegen::wgsl_rows::Rows::of(plan).seated(plan),
+        seat: std::sync::Mutex::new(None),
         steps,
         args,
         lowered: lowered.steps.clone(),
@@ -1874,11 +2017,12 @@ mod tests {
         let frame = device.frame().unwrap();
         for record in [a_record, b_record] {
             frame
-                .dispatch_at(
+                .dispatch_over(
                     "neighbours test",
                     &pipeline,
                     group,
                     &[u32::try_from(record).unwrap()],
+                    Some(&library.no_seat),
                     [1, 1, 1],
                 )
                 .unwrap();
@@ -1911,6 +2055,157 @@ mod tests {
                 .chain(&heaps[24..])
                 .all(|&w| w == SENTINEL),
             "nothing else written: {heaps:x?}"
+        );
+    }
+
+    /// A seated output (`codegen::wgsl_rows`), on the device: the seat
+    /// holds two lanes' readout rows, four f32 each, and a stage's config
+    /// states its own lane's window. A copies its seated output of four
+    /// elements and reads its own rows; B states the same window and copies
+    /// eight, reading past it: B faults OUT_OF_BOUNDS, and no element of the
+    /// other lane's rows lands in its heap.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_seated_output_reads_its_own_window_of_the_seat_alone() {
+        use super::{Library, seat_group};
+        use crate::device::{Buffer, Context, present};
+        use eta_compiler::codegen::steps::{Bases, StepUniform};
+        use eta_compiler::codegen::wgsl_rows::CHAIN_ENTRY_WORDS;
+        if !present() {
+            return;
+        }
+        let allowance = engine::Allowance {
+            budget: Some(1 << 30),
+        };
+        let device = Context::bind(&crate::api::DeviceBoot::default(), allowance).unwrap();
+        let owner = backend_gpu::books::owners::TEST;
+        let outbox = Buffer::with(
+            &device,
+            4096,
+            crate::device::alloc::Memory::Readback,
+            backend_gpu::books::owners::GUEST,
+        )
+        .unwrap();
+        let mut segment = Buffer::zeroed(&device, 8192, owner).unwrap();
+        let library =
+            Library::build(&device, super::Pool::new(vec![outbox]), &[&segment], None).unwrap();
+        let call = eta_compiler::codegen::wgsl::step_calls()
+            .iter()
+            .position(|text| text.contains("op_copy("))
+            .expect("a copy step");
+        let pipeline = library.pipeline(u32::try_from(call).unwrap()).unwrap();
+
+        let words =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        // The seat: lane 0's rows, then lane 1's.
+        let mine = [1.0f32, 2.0, 3.0, 4.0].map(f32::to_bits);
+        let theirs = [11.0f32, 12.0, 13.0, 14.0].map(f32::to_bits);
+        let mut seat = Buffer::zeroed(&device, 32, owner).unwrap();
+        seat.write(0, &words(&[mine, theirs].concat())).unwrap();
+        let seat = seat_group(&library.core, &library.seat_layout, &seat, 0, 32).unwrap();
+
+        const HEAP: u64 = 64;
+        const SENTINEL: u32 = 0xdead_beef;
+        let f32_tag =
+            u32::from(eta_ir::types::to_wire(eta_ir::Dtype::F32).expect("f32 has a wire tag"));
+        let desc = |len: u32| [len, 1, len, 1, f32_tag, len, 1, 1, 1];
+        let heap_words = u32::try_from(HEAP / 4).unwrap();
+        // Value 0 the seated output, read where it lies (op 1); value 1
+        // its copy (op 0), at the heap's start. The chain table past the
+        // two ops' params: value 0's program at word 2, one entry, op 1.
+        let mut lay = |at: u64, len: u32, heap_at: u64| -> u64 {
+            let mut copy = [0u32; 16];
+            copy[1] = 0;
+            copy[4] = 1;
+            let mut output = [0u32; 16];
+            output[0] = u32::from(eta_ir::op::tags::OUTPUT);
+            output[4] = 0;
+            let entry = [1, 0, u32::MAX, u32::MAX, u32::MAX];
+            assert_eq!(entry.len(), CHAIN_ENTRY_WORDS);
+            let mut chain = vec![2, 0, 1];
+            chain.extend(entry);
+            for (from, bytes) in [
+                (at, words(&[desc(len), desc(len)].concat())),
+                (at + 128, words(&[copy, output].concat())),
+                (at + 256, words(&chain)),
+                (at + 320, words(&[0, 0])),
+                (
+                    at + 384,
+                    eta_exec::tables::Cfg {
+                        value_count: 2,
+                        heap_words,
+                        op_count: 2,
+                        ..eta_exec::tables::Cfg::default()
+                    }
+                    .to_le_bytes(),
+                ),
+                (
+                    at + 384 + eta_exec::tables::SEAT_WINDOW_BYTE,
+                    eta_exec::tables::seat_window(0, 16, 0),
+                ),
+            ] {
+                segment.write(from, &bytes).unwrap();
+            }
+            let word = |byte: u64| u32::try_from(byte / 4).unwrap();
+            let bases = Bases {
+                status: word(at + 448),
+                descs: word(at),
+                params: word(at + 128),
+                offs: word(at + 320),
+                cfg: word(at + 384),
+                heap: word(heap_at),
+            };
+            segment
+                .write(at + 512, &StepUniform::default().bytes(bases))
+                .unwrap();
+            at + 512
+        };
+        let a_record = lay(0, 4, 4096);
+        let b_record = lay(1024, 8, 4096 + HEAP);
+        segment
+            .write(4096, &words(&vec![SENTINEL; 2 * HEAP as usize / 4]))
+            .unwrap();
+
+        let read = |at: u64, n: usize| -> Vec<u32> {
+            let mut bytes = vec![0u8; n * 4];
+            segment.read(at, &mut bytes).unwrap();
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect()
+        };
+        let group = library.group(&segment, &segment).unwrap();
+        let frame = device.frame().unwrap();
+        for record in [a_record, b_record] {
+            frame
+                .dispatch_over(
+                    "seat window test",
+                    &pipeline,
+                    group,
+                    &[u32::try_from(record).unwrap()],
+                    Some(&seat),
+                    [1, 1, 1],
+                )
+                .unwrap();
+        }
+        frame.commit().unwrap();
+
+        let a_status = read(448, 4);
+        let b_status = read(1024 + 448, 4);
+        assert_eq!(a_status[0], 0, "A reads its own window: {a_status:x?}");
+        assert_eq!(b_status[0], 3, "B read past its window: {b_status:x?}");
+        assert_eq!(
+            b_status[1],
+            eta_compiler::codegen::fault::OUT_OF_BOUNDS,
+            "{b_status:x?}"
+        );
+        let heaps = read(4096, 2 * HEAP as usize / 4);
+        assert_eq!(heaps[..4], mine, "A copied its rows: {heaps:x?}");
+        assert!(
+            heaps[16..].iter().all(|w| !theirs.contains(w)),
+            "no row of the other lane in B's heap: {heaps:x?}"
         );
     }
 
@@ -2028,11 +2323,12 @@ mod tests {
         let frame = device.frame().unwrap();
         for record in [0u32, 256] {
             frame
-                .dispatch_at(
+                .dispatch_over(
                     "one-segment bounds test",
                     &pipeline,
                     group,
                     &[record],
+                    Some(&library.no_seat),
                     [1, 1, 1],
                 )
                 .unwrap();

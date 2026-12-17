@@ -10,7 +10,7 @@
 //! take, fixed by the stage's value and op counts.
 
 use eta_compiler::codegen::launch::LaunchStagePlan;
-use eta_compiler::codegen::{wgsl, wgsl_analysis};
+use eta_compiler::codegen::{wgsl, wgsl_analysis, wgsl_rows};
 use eta_ir::op::tags;
 
 use crate::{
@@ -29,7 +29,12 @@ pub struct Cfg {
     pub heap_words: u32,
     pub op_count: u32,
     pub lane: u32,
-    pub pad: [u32; 4],
+    /// The seated output's window in the fire's seat (its first byte, the
+    /// byte past its last, its dtype's wire tag), which the host writes at
+    /// each pass ([`seat_window`]); zero where the stage seats none
+    /// (`eta_compiler::codegen::wgsl_rows`).
+    pub seat: [u32; 3],
+    pub pad: u32,
 }
 
 const _: () = assert!(size_of::<Cfg>() == 32);
@@ -59,12 +64,23 @@ impl Cfg {
             self.heap_words,
             self.op_count,
             self.lane,
-            self.pad[0],
-            self.pad[1],
-            self.pad[2],
-            self.pad[3],
+            self.seat[0],
+            self.seat[1],
+            self.seat[2],
+            self.pad,
         ])
     }
+}
+
+/// The byte of the config table its seat window starts at.
+pub const SEAT_WINDOW_BYTE: u64 = 4 * wgsl_rows::CFG_SEAT_AT as u64;
+
+/// The seat window's words ([`Cfg::seat`]), as the host writes them at
+/// [`SEAT_WINDOW_BYTE`] of a stage's config table at each pass: the seated
+/// output's rows lie at bytes `at..end` of the seat, of wire dtype `dtype`.
+#[must_use]
+pub fn seat_window(at: u32, end: u32, dtype: u32) -> Vec<u8> {
+    words_le(&[at, end, dtype])
 }
 
 /// How a stage runs here, which its scratch is laid over: the emitted
@@ -86,8 +102,15 @@ pub struct Stepping {
     /// What is read after the last launch: every value a boundary op reads.
     pub kept: Vec<u32>,
     /// The results of the reshapes not launched: their source's bytes
-    /// ([`alias_reshapes`]).
+    /// ([`alias_reshapes`]); and the values read where they lie
+    /// ([`wgsl_rows`]), which take none.
     pub hollow: Vec<u32>,
+    /// Each launched node's held values: the stored roots of every value
+    /// it reads where it lies, which its step reads.
+    pub held: Vec<Vec<u32>>,
+    /// The output read where it lies, if one is ([`wgsl_rows`]): the host
+    /// writes its window in the seat at each pass, and no bytes of it.
+    pub seated: Option<u32>,
 }
 
 impl Stepping {
@@ -118,6 +141,24 @@ impl Stepping {
             .aliases
             .into_iter()
             .map(|(result, _)| result)
+            .collect();
+        let rows = wgsl_rows::Rows::of(plan);
+        stepping.hollow.extend(rows.values());
+        let seated = rows.seated(plan);
+        stepping.staged.retain(|&value| Some(value) != seated);
+        stepping.seated = seated;
+        stepping.held = launched
+            .iter()
+            .map(|&node| {
+                let mut held: Vec<u32> = plan.ops[node as usize]
+                    .reads()
+                    .filter(|&value| rows.read_in_place(value).is_some())
+                    .flat_map(|value| rows.roots(plan, value))
+                    .collect();
+                held.sort_unstable();
+                held.dedup();
+                held
+            })
             .collect();
         stepping.runs = launched
             .iter()
@@ -154,7 +195,11 @@ impl Stepping {
                 .launched
                 .iter()
                 .zip(&self.runs)
-                .map(|(node, run)| Launch::of_node(node, keeps(run)))
+                .zip(&self.held)
+                .map(|((node, run), held)| Launch {
+                    held: held.clone(),
+                    ..Launch::of_node(node, keeps(run))
+                })
                 .collect(),
             idle: self.idle.clone(),
             staged: self.staged.clone(),
@@ -183,7 +228,9 @@ pub fn alias_reshapes(plan: &LaunchStagePlan, values: &mut [u64]) {
 pub fn table_sizes(plan: &LaunchStagePlan) -> [u64; 4] {
     [
         (plan.value_types.len() * DESC_WORDS * 4).max(DESC_WORDS * 4) as u64,
-        (plan.ops.len().max(1) * size_of::<OpParams>()) as u64,
+        // The op params, then the chain table ([`wgsl_rows::Rows::table`]).
+        (plan.ops.len().max(1) * size_of::<OpParams>() + wgsl_rows::Rows::table_words(plan) * 4)
+            as u64,
         (plan.value_types.len().max(1) * 4) as u64,
         size_of::<Cfg>() as u64,
     ]
@@ -248,6 +295,10 @@ pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTa
             .checked_add(u32::from(op.result_count))
             .ok_or_else(|| "a guest stage's result ids past a u32".to_string())?;
     }
+    // The chain table, past the op params where the runtime reads it from
+    // (`b_chain`: the params' base past `op_count` of them).
+    params.resize(plan.ops.len() * size_of::<OpParams>(), 0);
+    params.extend(words_le(&wgsl_rows::Rows::of(plan).table(plan)));
     // Each node's area where it keeps one ([`Stepping::launches`]), else
     // none: a node that keeps none reads no area. Its steps' records carry
     // it (`StepUniform::area`).
@@ -276,7 +327,8 @@ pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTa
         op_count: word("op count", plan.ops.len() as u64)?,
         lane: 0,
         heap_words: word("heap words", heap / 4)?,
-        pad: [0; 4],
+        seat: [0; 3],
+        pad: 0,
     };
     Ok(StageTables {
         descriptors,
