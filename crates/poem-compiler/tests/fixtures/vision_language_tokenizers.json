@@ -128,7 +128,7 @@
  {
   "source": "ibm-granite/granite-docling-v2-2b tokenizer.json",
   "entries": [
-   "granite_docling_2b.poem"
+   "granite_docling(size=2b).poem"
   ],
   "vocab": 133800,
   "kind": "byte_bpe",
