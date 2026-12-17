@@ -34,8 +34,8 @@ const SERVED: [&str; 14] = [
     "krea2(size=12b)",
     "p_image_mini.poem",
     "p_image_oss.poem",
-    "qwen_image_2p1.poem",
-    "qwen_image_2p1_mini.poem",
+    "qwen_image(size=2p1)",
+    "qwen_image(size=2p1_mini)",
     "z_image(size=turbo)",
 ];
 
@@ -64,7 +64,7 @@ const GOLDENS: [(&str, &str, &str); 7] = [
         "PrunaAI--P-Image-OSS/tokenizer",
     ),
     (
-        "qwen_image_2p1.poem",
+        "qwen_image(size=2p1)",
         "qwen-image-2.1",
         "Qwen--Qwen-Image-2.1/processor",
     ),

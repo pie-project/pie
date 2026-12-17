@@ -327,8 +327,7 @@ template of its own.
 | `qwen3_vl_mini` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
 | `qwen4_35b_a3b` | `driver = "qwen4"` | |
 | `qwen4_35b_a3b_mini` | `driver = "qwen4"` | |
-| `qwen_image_2p1` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
-| `qwen_image_2p1_mini` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
+| `qwen_image` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `r1_distill_qwen_1p5b` | `driver = "deepseek"` | `driver_args = { format = "r1_distill" }` |
 | `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
 | `xlm_roberta_embed_mini` | `driver = "embed"` | |

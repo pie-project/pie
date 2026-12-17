@@ -61,5 +61,5 @@ fn flux_1_dev_shifts_by_its_latent_s_tokens() {
 fn qwen_image_2_1_shifts_by_its_latent_s_tokens_to_its_terminal() {
     // 512², 1024², 1328² and 1664 × 928 latents (16× down, a token a cell), at 20 and 50 steps.
     let sizes = [(32 * 32, 20), (64 * 64, 50), (83 * 83, 50), (104 * 58, 20)];
-    check("qwen_image_2p1.poem", 1, &sizes);
+    check("qwen_image(size=2p1)", 1, &sizes);
 }
