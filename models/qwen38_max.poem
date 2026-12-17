@@ -1,6 +1,6 @@
 # Qwen 3.8 Max: routed experts, text only, over Qwen 3.8's tokenizer.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+load("./qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
 
 MAX = struct(
     layers = 92,

@@ -15,7 +15,7 @@ fn a_program_serves_its_checkpoint_as_it_is_stored() {
     let dir = Scratch::new("served-tiny");
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
     let served = Deployment::of_program(
-        program("qwen35_tiny.poem"),
+        program("qwen35(size=tiny).poem"),
         "default",
         &src,
         None,
@@ -39,7 +39,7 @@ fn a_program_serves_its_checkpoint_as_it_is_stored() {
         served.deploy.parts,
         served.deploy.drafter
     );
-    assert_eq!(served.model.id, "qwen35_tiny");
+    assert_eq!(served.model.id, "qwen35(size=tiny)");
     assert_eq!(served.model.layers, 4);
     // Its vocabulary the logits' width, past the ids its tokenizer spells.
     assert_eq!(served.model.vocab, 248_320);
@@ -55,7 +55,7 @@ fn a_program_serves_its_checkpoint_as_it_is_stored() {
     assert!(served.image().unwrap().is_none());
 
     // Its stamp names its entry and a digest of every file it reads.
-    assert_eq!(served.origin_name(), "qwen35_tiny.poem");
+    assert_eq!(served.origin_name(), "qwen35.poem");
     assert_eq!(
         served.digest(),
         served.program().unwrap().program.digest().unwrap()
@@ -82,7 +82,7 @@ fn a_program_whose_checkpoint_holds_a_part_partly_is_refused() {
     // The 0.8B over the tiny checkpoint: its trunk is not the tiny's.
     assert!(
         Deployment::of_program(
-            program("qwen35_d0p8b.poem"),
+            program("qwen35(size=d0p8b).poem"),
             "default",
             &src,
             None,
@@ -94,52 +94,55 @@ fn a_program_whose_checkpoint_holds_a_part_partly_is_refused() {
     );
 }
 
-/// The 0.8B of `c` served as stored.
-fn served_as(c: &crate::equivalence::Qwen35, tag: &str) -> Deployment {
+/// The 0.8B of `c`, `entry` spelling its arguments, served as stored.
+fn served_as(entry: &str, c: &crate::equivalence::Qwen35, tag: &str) -> Deployment {
     let dir = Scratch::new(tag);
     let src = qwen35_hf(dir.path(), c);
-    let served = Deployment::of_program(
-        program("qwen35_d0p8b.poem"),
-        "default",
-        &src,
-        None,
-        None,
-        1,
-        1,
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
+    let served = Deployment::of_program(program(entry), "default", &src, None, None, 1, 1)
+        .unwrap_or_else(|e| panic!("{e}"));
     loads(&served, &src).unwrap_or_else(|e| panic!("{e}"));
     served
 }
 
 #[test]
-fn a_checkpoint_shipping_a_trained_head_drafts_by_it_and_one_shipping_none_by_itself() {
+fn a_program_drafts_by_the_head_its_arguments_name_and_else_by_none() {
     use crate::a_program_reads_a_checkpoint_as_it_is_spelled::QWEN35_D0P8B;
-    // The 0.8B release, its MTP head held: served by it by default.
+    // The 0.8B release, its MTP head held: served by it where named.
     let release = crate::equivalence::Qwen35 {
         mtp: true,
         ..QWEN35_D0P8B
     };
-    let with_head = served_as(&release, "served-head");
+    let with_head = served_as("qwen35(drafter=mtp,size=d0p8b)", &release, "served-head");
     assert_eq!(with_head.deploy.drafter.as_deref(), Some("mtp"));
-    // Without a head: it drafts by itself.
-    let by_itself = served_as(&QWEN35_D0P8B, "served-self");
-    assert_eq!(by_itself.deploy.drafter, None);
+    // Naming none, the head it holds goes unread.
+    let plain = served_as("qwen35(size=d0p8b)", &release, "served-plain");
+    assert_eq!(plain.deploy.drafter, None);
+    let parts = plain.program().unwrap().knobs.parts.clone().unwrap();
+    assert!(
+        !parts.contains("mtp") && !parts.contains("self"),
+        "{parts:?}"
+    );
+    // Drafting by itself, which holds no weight.
+    let by_itself = served_as(
+        "qwen35(drafter=self,size=d0p8b)",
+        &QWEN35_D0P8B,
+        "served-self",
+    );
     let parts = by_itself.program().unwrap().knobs.parts.clone().unwrap();
     assert!(parts.contains("self"), "{parts:?}");
 }
 
 /// Where the end-to-end suite's sources are at hand: the released 0.8B,
-/// which ships its MTP head, served by default by it.
+/// which ships its MTP head, served by it where its arguments name it.
 #[test]
 #[ignore = "reads the released checkpoint from the end-to-end suite's sources"]
-fn the_released_0p8b_serves_its_mtp_head_by_default() {
+fn the_released_0p8b_serves_its_mtp_head_where_named() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     let release = std::path::Path::new(&home).join(".cache/pie-e2e/sources/Qwen--Qwen3.5-0.8B");
     let src = ztensor_compat::index(release.join("model.safetensors-00001-of-00001.safetensors"))
         .unwrap();
     let served = Deployment::of_program(
-        program("qwen35_d0p8b.poem"),
+        program("qwen35(drafter=mtp,size=d0p8b).poem"),
         "default",
         &src,
         None,
@@ -173,24 +176,23 @@ fn dtype_of(d: &Deployment, param: &str) -> poem::Dtype {
 fn a_program_imported_to_a_target_lays_its_groups_out_as_its_model_says() {
     use poem::{Dtype, Precision};
     let d = Deployment::of_target(
-        program("qwen35_d0p8b.poem"),
+        program("qwen35(size=d0p8b).poem"),
         target(&[Precision::of(Dtype::U4g64)], Dtype::Bf16),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(d.name, "qwen35_d0p8b");
-    assert_eq!(d.origin_name(), "qwen35_d0p8b.poem");
+    assert_eq!(d.name, "qwen35(size=d0p8b)");
+    assert_eq!(d.origin_name(), "qwen35.poem");
     // Its projections and its table at the target, as the family states.
     assert_eq!(dtype_of(&d, "layers.3.attn.o_proj"), Dtype::U4g64);
     assert_eq!(dtype_of(&d, "embed"), Dtype::U4g64);
-    // Naming no drafter or part: drafting by itself; no
-    // tower.
+    // Naming no drafter or part: no drafter, no tower.
     let parts = d.program().unwrap().knobs.parts.clone().unwrap();
-    assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["self"]);
+    assert!(parts.is_empty(), "{parts:?}");
     assert!(d.deploy.parts.is_empty() && d.deploy.drafter.is_none());
 
     // Its tower and MTP head, named.
     let with = Deployment::of_target(
-        program("qwen35_d0p8b.poem"),
+        program("qwen35(drafter=mtp,size=d0p8b).poem"),
         poem::star::Deploy {
             parts: vec!["vision".to_string()],
             drafter: Some("mtp".to_string()),
@@ -238,7 +240,7 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
     };
     let bf16 = || target(&[Precision::of(Dtype::Bf16)], Dtype::Bf16);
     refused(
-        "qwen35_d0p8b.poem",
+        "qwen35(size=d0p8b).poem",
         poem::star::Deploy {
             parts: vec!["audio".to_string()],
             ..bf16()
@@ -246,7 +248,7 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
         "no part `audio`",
     );
     refused(
-        "qwen35_d0p8b.poem",
+        "qwen35(size=d0p8b).poem",
         poem::star::Deploy {
             drafter: Some("dflash".to_string()),
             ..bf16()
@@ -254,7 +256,7 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
         "no drafter `dflash`",
     );
     refused(
-        "qwen35_d0p8b.poem",
+        "qwen35(size=d0p8b).poem",
         poem::star::Deploy {
             tap: Some("hidden".to_string()),
             ..bf16()
@@ -262,7 +264,7 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
         "a tap",
     );
     refused(
-        "qwen35_d0p8b.poem",
+        "qwen35(size=d0p8b).poem",
         target(
             &[Precision::of(Dtype::Bf16), Precision::of(Dtype::Nvfp4)],
             Dtype::Bf16,
@@ -274,5 +276,9 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
         .into_iter()
         .find(|p| p.dtype == Dtype::Nvfp4)
         .unwrap();
-    refused("qwen35_d0p8b.poem", target(&[w4a4], Dtype::Bf16), "at no");
+    refused(
+        "qwen35(size=d0p8b).poem",
+        target(&[w4a4], Dtype::Bf16),
+        "at no",
+    );
 }

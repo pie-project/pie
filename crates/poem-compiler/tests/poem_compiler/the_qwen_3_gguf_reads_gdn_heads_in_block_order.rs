@@ -34,18 +34,18 @@ fn read_of<'a>(log: &'a [String], weight: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no read of `{weight}`"))
 }
 
-// qwen35_tiny: 8 v-heads over 4 k-heads, two each. Block position `p` draws
+// qwen35(size=tiny): 8 v-heads over 4 k-heads, two each. Block position `p` draws
 // tiled head `(p % 2) * 4 + p / 2`.
 const BLOCK_ORDER: &str = "indices: [0, 4, 1, 5, 2, 6, 3, 7]";
 
 #[test]
 fn in_ba_concatenates_beta_first() {
     let scratch = Scratch::new("qwen3-in-ba");
-    let log = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen35")], &[]);
+    let log = reads(&scratch, "qwen35(size=tiny).poem", &[arch("qwen35")], &[]);
     assert!(read_of(&log, "layers.0.gdn.in_b").contains("blk.0.ssm_beta.weight"));
     assert!(read_of(&log, "layers.0.gdn.in_a").contains("blk.0.ssm_alpha.weight"));
     let trace = poem_compiler::catalog::trace_of(
-        "qwen35_tiny",
+        "qwen35(size=tiny)",
         Dtype::Bf16,
         Dtype::Bf16,
         poem::Platform::Metal,
@@ -65,7 +65,7 @@ fn in_ba_concatenates_beta_first() {
 #[test]
 fn a_qwen35_gguf_gathers_its_tiled_heads_into_block_order() {
     let scratch = Scratch::new("qwen3-tiled");
-    let tiled = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen35")], &[]);
+    let tiled = reads(&scratch, "qwen35(size=tiny).poem", &[arch("qwen35")], &[]);
     let read = read_of(&tiled, "layers.0.gdn.dt_bias");
     assert!(
         read.contains(BLOCK_ORDER),
@@ -82,7 +82,7 @@ fn a_v_grouped_gguf_keeps_its_folded_out_proj() {
     let scratch = Scratch::new("qwen3-v-grouped");
     let grouped = reads(
         &scratch,
-        "qwen35_tiny.poem",
+        "qwen35(size=tiny).poem",
         &[
             arch("qwen35"),
             ("prism.hadamard.gdn_v_grouped", Kv::Bool(true)),
@@ -99,7 +99,12 @@ fn a_v_grouped_gguf_keeps_its_folded_out_proj() {
 #[test]
 fn a_block_stored_gguf_is_read_as_stored() {
     let scratch = Scratch::new("qwen3-block");
-    let plain = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen3next")], &[]);
+    let plain = reads(
+        &scratch,
+        "qwen35(size=tiny).poem",
+        &[arch("qwen3next")],
+        &[],
+    );
     assert!(!read_of(&plain, "layers.0.gdn.dt_bias").contains("Gather"));
     assert!(!read_of(&plain, "layers.0.gdn.out_proj").contains("Gather"));
 }
@@ -113,7 +118,7 @@ fn a_gguf_s_fused_projections_are_taken_apart() {
         .collect();
     for name in ["qwen35", "qwen3next"] {
         let scratch = Scratch::new(&format!("qwen3-fused-{name}"));
-        let log = reads(&scratch, "qwen35_tiny.poem", &[arch(name)], &seed);
+        let log = reads(&scratch, "qwen35(size=tiny).poem", &[arch(name)], &seed);
         for (weight, from) in [
             ("in_qkv", "ssm_in.weight"),
             ("in_z", "ssm_in.weight"),
@@ -130,7 +135,12 @@ fn a_gguf_s_fused_projections_are_taken_apart() {
 fn qwen3_next_s_betas_and_alphas_are_taken_apart_head_by_head() {
     let seed: Vec<String> = (0..3).map(|l| format!("blk.{l}.ssm_ba.weight")).collect();
     let scratch = Scratch::new("qwen3-next-ba");
-    let log = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen3next")], &seed);
+    let log = reads(
+        &scratch,
+        "qwen35(size=tiny).poem",
+        &[arch("qwen3next")],
+        &seed,
+    );
     for (weight, rows) in [
         ("in_b", "indices: [0, 1, 4, 5, 8, 9, 12, 13]"),
         ("in_a", "indices: [2, 3, 6, 7, 10, 11, 14, 15]"),
@@ -186,7 +196,7 @@ fn a_published_gguf_holds_every_weight_its_entry_reads() {
     }
     let scratch = Scratch::new("qwen35-0p8b-published");
     let src = sized_stating(&scratch.0.join("0p8b.gguf"), &[arch("qwen35")], &tensors);
-    let holding = program("qwen35_d0p8b.poem").held_of(&src).unwrap();
+    let holding = program("qwen35(size=d0p8b).poem").held_of(&src).unwrap();
     let holding = holding.expect("a format reads it");
     assert_eq!(holding.missed, None);
     assert_eq!(holding.held, holding.weights);
@@ -195,7 +205,10 @@ fn a_published_gguf_holds_every_weight_its_entry_reads() {
 #[test]
 fn a_routed_gguf_is_read_whole() {
     for (name, entry) in [
-        ("qwen35moe", "qwen35_122b_a10b_mini.poem"),
+        (
+            "qwen35moe",
+            "qwen35(experts=16,layers=8,size=122b_a10b,vision=false).poem",
+        ),
         ("qwen3next", "qwen3_next_80b_a3b_mini.poem"),
     ] {
         let scratch = Scratch::new(&format!("qwen3-routed-{name}"));
@@ -210,7 +223,7 @@ fn a_routed_gguf_is_read_whole() {
 #[test]
 fn a_tower_or_mtp_head_asked_of_a_gguf_is_refused() {
     let scratch = Scratch::new("gguf-parts");
-    let program = program("qwen35_d0p8b.poem");
+    let program = program("qwen35(drafter=mtp,size=d0p8b).poem");
     let knobs = poem::star::Knobs {
         compute: Some(Dtype::Bf16),
         parts: Some(Default::default()),
@@ -239,7 +252,7 @@ fn a_tower_or_mtp_head_asked_of_a_gguf_is_refused() {
 
 #[test]
 fn a_gguf_of_another_architecture_is_not_the_family_s() {
-    let program = program("qwen35_tiny.poem");
+    let program = program("qwen35(size=tiny).poem");
     let seed = ["token_embd.weight".to_string()];
     for (name, own) in [("qwen35", true), ("qwen3", false), ("llama", false)] {
         let scratch = Scratch::new(&format!("qwen3-gguf-{name}"));

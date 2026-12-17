@@ -364,10 +364,14 @@ fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let parked: Vec<Kind> = ["qwen3-micro-text", "gemma4-e4b-mini-l1", "qwen35_tiny"]
-        .into_iter()
-        .flat_map(check)
-        .collect();
+    let parked: Vec<Kind> = [
+        "qwen3-micro-text",
+        "gemma4-e4b-mini-l1",
+        "qwen35(size=tiny)",
+    ]
+    .into_iter()
+    .flat_map(check)
+    .collect();
     for kind in [Kind::List, Kind::Window, Kind::Ring, Kind::Record] {
         assert!(parked.contains(&kind), "no model here parks {kind:?} slots");
     }

@@ -19,7 +19,7 @@ fn a_hybrid_record_snapshots_in_one_fire() {
 
     // Add a short window to a tiny model with a numbered attention layer
     // beside the recurrent layers.
-    let name = "qwen35_tiny";
+    let name = "qwen35(size=tiny)";
     let deploy = poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16);
     let mut trace =
         poem_compiler::catalog::traced(name, &deploy, name, poem::Platform::Metal).unwrap();
@@ -53,7 +53,7 @@ fn a_hybrid_record_snapshots_in_one_fire() {
             *window = Some(WINDOW);
         }
     }
-    let fixture = fixture_from(trace, "qwen35_tiny-hybrid-record");
+    let fixture = fixture_from(trace, "qwen35(size=tiny)-hybrid-record");
     const BATCH: usize = 36;
     let mut shell = Load {
         context: 1024,

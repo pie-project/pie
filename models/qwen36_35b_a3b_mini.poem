@@ -1,7 +1,7 @@
 # Qwen 3.6 35B-A3B as a miniature: its first five layers and sixteen of its
 # routed experts, each beside a shared one, at the release's widths.
 
-load("./lib/qwen35.poem", "qwen35")
+load("./qwen35.poem", "qwen35")
 
 A3B_MINI = struct(
     vocab = 248320,

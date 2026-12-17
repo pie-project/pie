@@ -38,16 +38,8 @@ pub fn contract(import: &Import) -> Result<ModelContract> {
         .ok_or_else(|| anyhow!("the architecture {:?} has no name", import.arch))?;
     let program = Program::open_with_args(&Source::dir(dir), entry, &args_of(import.args)?)
         .with_context(|| format!("open {}", import.arch.display()))?;
-    // A platform that places no dtype (`Platform::placement`): the weights
-    // land as the program declares them.
     program
-        .import_lowered_by(
-            import.source,
-            poem_ir::Platform::Metal,
-            &Knobs::default(),
-            &poem::Lowering::default(),
-            Some(import.importer),
-        )
+        .import_canonical(import.source, &Knobs::default(), Some(import.importer))
         .map_err(|why| anyhow!("{}: {why}", import.importer.display()))
 }
 
@@ -102,9 +94,10 @@ mod tests {
     fn a_release_the_importer_reads_none_of_is_refused_by_the_name_it_misses() {
         let root = root();
         let source = ztensor::Source::merge(Vec::new()).expect("an empty release opens");
+        let args: toml::Table = toml::from_str("size = \"tiny\"").expect("the table parses");
         let refused = contract(&Import {
-            arch: &root.join("models/qwen35_tiny.poem"),
-            args: &toml::Table::new(),
+            arch: &root.join("models/qwen35.poem"),
+            args: &args,
             importer: &root.join("importers/qwen35.star"),
             source: &source,
         })

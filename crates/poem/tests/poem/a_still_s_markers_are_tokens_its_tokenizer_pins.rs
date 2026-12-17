@@ -30,7 +30,12 @@ MODEL = model(
 
 #[test]
 fn a_family_s_still_markers_are_specials_of_its_tokenizer() {
-    let program = Program::open(&Source::dir(models()), "qwen35_d0p8b.poem").unwrap();
+    let program = Program::open_with_args(
+        &Source::dir(models()),
+        "qwen35.poem",
+        &poem::Args::parse(["size=d0p8b"]).unwrap(),
+    )
+    .unwrap();
     let media = program.media(&poem::star::Knobs::default());
     let Some(Media::Image(image)) = media.get("vision") else {
         panic!("the 0.8B reads stills: {media:?}");

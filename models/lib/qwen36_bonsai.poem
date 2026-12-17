@@ -19,7 +19,7 @@ load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated")
 load("./peft.poem", "residual_lora")
-load("./qwen35.poem", "TOKENIZER")
+load("../qwen35.poem", "TOKENIZER")
 load("./rope.poem", _yarn = "yarn")
 load("./ssm.poem", "gdn_gates")
 

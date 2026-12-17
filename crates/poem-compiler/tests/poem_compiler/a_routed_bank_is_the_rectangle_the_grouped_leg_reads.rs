@@ -9,11 +9,11 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
 /// A split, a part and each kind of drafter, each on a small program that
 /// has it.
 const ROWS: &[&str] = &[
-    "qwen35_d9b-u4g64-kv-bf16-tp2",
-    "qwen35_d9b-vision-u4g64-kv-bf16",
-    "qwen35_d9b-mtp-u4g64-kv-bf16",
-    "qwen35_d9b-dflash-u4g64-kv-bf16",
-    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+    "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+    "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+    "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+    "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
     "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
     "qwen38_27b-dspark-u4g64-kv-bf16",
 ];

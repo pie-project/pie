@@ -2,6 +2,7 @@
 
 mod a_biased_linear_tells_the_dtype_its_checkpoint_stores;
 mod a_bidirectional_encoder_adds_a_relative_bias_per_layer;
+mod a_canonical_import_lays_out_no_platform_s_storage;
 mod a_conv_decoder_traces_on_the_voxel_axis;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
 mod a_deployment_stretches_the_rope_its_model_states;

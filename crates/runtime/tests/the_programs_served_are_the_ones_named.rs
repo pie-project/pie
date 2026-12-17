@@ -40,7 +40,7 @@ fn run(case: &str, models: &Path, over: &Path) {
 #[test]
 fn the_programs_served_are_the_ones_named() {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let entry = std::fs::read_to_string(checkout.join("qwen35_tiny.poem")).unwrap();
+    let entry = std::fs::read_to_string(checkout.join("qwen35.poem")).unwrap();
     let home = tempfile::tempdir().unwrap();
     // A models directory of its own, holding an entry pie ships none of.
     let named = home.path().join("models");

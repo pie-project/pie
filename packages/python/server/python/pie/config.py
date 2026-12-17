@@ -128,7 +128,7 @@ class ModelConfig:
     # Path to a `.zt` artifact or a local checkpoint directory.
     source: str | os.PathLike[str] = ""
     # The model program that serves the checkpoint as stored: an entry's name
-    # ("qwen35_d0p8b") or a path to one ("./my_model.poem"). Required: the
+    # ("qwen35") or a path to one ("./my_model.poem"). Required: the
     # server serves no checkpoint whose program is unstated.
     spec: Optional[str] = None
     # The driver of the HTTP API routes, a name ("chatml") or a path

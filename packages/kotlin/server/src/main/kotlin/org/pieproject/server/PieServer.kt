@@ -57,7 +57,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /** Optional derived-cache directory override (such as `File(context.cacheDir, "pie").path` on Android). */
         @SerialName("cache_dir") public var cacheDir: String? = null
         /**
-         * The model entry (`qwen35_d0p8b`) serving the artifact as stored, where it
+         * The model entry (`qwen35`) serving the artifact as stored, where it
          * was imported with `ztensor import --spec`; null serves an artifact by its stamp.
          */
         @SerialName("spec") public var spec: String? = null

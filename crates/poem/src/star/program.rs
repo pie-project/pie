@@ -672,9 +672,11 @@ impl Declared {
                         .collect()
                 })
                 .ok_or_else(not_groups)?;
-            if members.len() < 2 {
+            // A group of one is a program's one drafter, as its arguments
+            // name it.
+            if members.is_empty() {
                 anyhow::bail!(
-                    "`model(..., exclusive = ...)`: a group holds two parts or more, not {group}"
+                    "`model(..., exclusive = ...)`: a group holds a part or more, not {group}"
                 );
             }
             for (at, member) in members.iter().enumerate() {
@@ -798,6 +800,8 @@ pub struct Program {
     /// The `checkpoints(b, s, m)` of the importer that reads a release onto
     /// it ([`importer_at`]), where there is one.
     importer: Option<OwnedFrozenValue>,
+    /// Whether its entry's `model(...)` takes a `kv_dtype`.
+    takes_kv: bool,
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
     model: OwnedFrozenValue,
@@ -934,7 +938,9 @@ impl Program {
                  not a program's entry"
             );
         }
-        let called = crate::star::package::entry_parameters(&ast).is_some();
+        let parameters = crate::star::package::entry_parameters(&ast);
+        let called = parameters.is_some();
+        let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
         match (bound.contains("MODEL"), called) {
             (false, false) => anyhow::bail!(
                 "`{key}` binds no `MODEL` and defines no `model` its arguments call: a \
@@ -1096,6 +1102,7 @@ impl Program {
             entry: key,
             args: args.clone(),
             importer,
+            takes_kv,
             modules,
             order,
             model,
@@ -1120,6 +1127,20 @@ impl Program {
     #[must_use]
     pub fn args(&self) -> &Args {
         &self.args
+    }
+
+    /// The arguments the entry is called with under `knobs`: its own, and,
+    /// where it takes a `kv_dtype` its arguments do not state, the dtype
+    /// `knobs` keep the kv at, by its word (`"e4m3"`), as a command line's
+    /// `-a kv_dtype=e4m3` states it.
+    fn args_under(&self, knobs: &Knobs) -> Args {
+        match knobs.kv {
+            Some(kv) if self.takes_kv && self.args.get(KV_DTYPE).is_none() => self
+                .args
+                .clone()
+                .with(KV_DTYPE, Arg::Str(crate::star::values::word(kv))),
+            _ => self.args.clone(),
+        }
     }
 
     /// What names the program: its entry, and its arguments where it has
@@ -1305,7 +1326,7 @@ impl Program {
         let (_, _, model) = evaluate(
             &self.source,
             &self.entry,
-            &self.args,
+            &self.args_under(&knobs),
             &knobs,
             &mut Evaluated::default(),
         )?;
@@ -1358,7 +1379,31 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
     ) -> Result<ModelContract, crate::import::Error> {
-        self.import_reading(src, platform, knobs, lowering, self.importer.clone())
+        self.import_reading(src, Some(platform), knobs, lowering, self.importer.clone())
+    }
+
+    /// The release `src` read onto the program under `knobs`, each weight by
+    /// its canonical name (the path of its field in the state) at the dtype
+    /// the program declares it: placed for no platform, joined, cut and tiled
+    /// nowhere, what a platform's lowering then lays out. Read by the
+    /// importer at `importer`, else by the entry's own ([`Program::importer`]),
+    /// else by the model's own `checkpoints(b, s)`.
+    pub fn import_canonical(
+        &self,
+        src: &ztensor::Source,
+        knobs: &Knobs,
+        importer: Option<&std::path::Path>,
+    ) -> Result<ModelContract, crate::import::Error> {
+        let importer = match importer {
+            Some(file) => Some(
+                imported_by(file).map_err(|e| crate::import::Error::Illegible {
+                    name: self.entry.clone(),
+                    detail: format!("{e:#}"),
+                })?,
+            ),
+            None => self.importer.clone(),
+        };
+        self.import_reading(src, None, knobs, &crate::Lowering::default(), importer)
     }
 
     /// The importer that reads a release onto this program, where there is
@@ -1386,13 +1431,13 @@ impl Program {
                     name: self.entry.clone(),
                     detail: format!("{e:#}"),
                 })?;
-        self.import_reading(src, platform, knobs, lowering, importer)
+        self.import_reading(src, Some(platform), knobs, lowering, importer)
     }
 
     fn import_reading(
         &self,
         src: &ztensor::Source,
-        platform: Platform,
+        platform: Option<Platform>,
         knobs: &Knobs,
         lowering: &crate::Lowering,
         importer: Option<OwnedFrozenValue>,
@@ -1424,7 +1469,7 @@ impl Program {
         let (_, _, model) = evaluate(
             &self.source,
             &self.entry,
-            &self.args,
+            &self.args_under(&knobs),
             &knobs,
             &mut Evaluated::default(),
         )
@@ -1494,7 +1539,11 @@ impl Program {
                 .state;
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
-                let mut built = crate::import::Builder::new(src, 1, platform).tiling(&tiled);
+                let mut built = match platform {
+                    Some(platform) => crate::import::Builder::new(src, 1, platform),
+                    None => crate::import::Builder::canonical(src),
+                }
+                .tiling(&tiled);
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
@@ -2169,7 +2218,7 @@ impl Program {
         let (_, _, model) = evaluate(
             &self.source,
             &self.entry,
-            &self.args,
+            &self.args_under(&knobs),
             &knobs,
             &mut Evaluated::default(),
         )?;
@@ -2233,7 +2282,7 @@ impl Program {
         let (_, _, model) = evaluate(
             &self.source,
             &self.entry,
-            &self.args,
+            &self.args_under(&knobs),
             &knobs,
             &mut Evaluated::default(),
         )?;
@@ -3048,9 +3097,7 @@ fn evaluate(
         .iter()
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
-    library
-        .modules
-        .retain(|file, _| crate::star::package::is_library(file));
+    library.keep_libraries();
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
@@ -3064,6 +3111,11 @@ fn evaluate(
 /// The name of the function an entry defines, which is called with the
 /// program's arguments.
 const ENTRY: &str = "model";
+
+/// The argument a family keeping its kv at a dtype it is given takes: the
+/// dtype's word (`"e4m3"`), which a deployment's kv knob states where its
+/// arguments do not.
+const KV_DTYPE: &str = "kv_dtype";
 
 /// The model the entry `entry` (at `key`) makes of `args`: what its
 /// `def model(...)` returns, called with them as keyword arguments, or the

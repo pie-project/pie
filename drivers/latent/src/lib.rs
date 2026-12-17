@@ -346,7 +346,8 @@ async fn generate(
             trace.passes.push("vae.decode".into());
         }
         let picture = pixels.take_frames(width, height, 1, 24.0)?;
-        pngs.push(picture.encode(ImageFormat::Png)?);
+        // The reply carries each PNG as base64 JSON, so it reads the bytes.
+        pngs.push(picture.encode(ImageFormat::Png)?.bytes());
     }
     pipe.close();
     Ok((pngs, trace))

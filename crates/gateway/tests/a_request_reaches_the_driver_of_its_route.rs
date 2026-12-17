@@ -553,6 +553,29 @@ async fn the_gateway_s_own_paths_are_under_pie() {
     );
 }
 
+/// `/_pie/health` is ready once a worker is linked: 503 before, 200 and the
+/// pools with their prefixes after.
+#[tokio::test]
+async fn health_is_ready_once_a_pool_is_routable() {
+    let empty = rig(&[]).await;
+    let reply = send(&empty, "GET", "/_pie/health", &[], b"").await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.json(), json!({"status": "waiting", "pools": {}}));
+
+    let rig = rig(&["alpha", "beta"]).await;
+    let want = json!({"status": "ok", "pools": {"alpha": ["/"], "beta": ["/"]}});
+    let mut reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
+    for _ in 0..40 {
+        if reply.status == 200 && reply.json() == want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
+    }
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json(), want);
+}
+
 /// A body past the inline limit crosses by reference to the gateway's held
 /// copy; one under it, inline.
 #[tokio::test]

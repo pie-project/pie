@@ -1256,10 +1256,14 @@ fn entry_of(deployment: &str) -> Result<String> {
         .program()
         .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
     let entry = served.program.entry();
-    Ok(Path::new(entry)
+    let stem = Path::new(entry)
         .file_stem()
-        .map_or(entry, |stem| stem.to_str().unwrap_or(entry))
-        .to_string())
+        .map_or(entry, |stem| stem.to_str().unwrap_or(entry));
+    // Its arguments too, as `[model] spec` states them to serve it.
+    Ok(poem_compiler::catalog::program_spelling(
+        stem,
+        served.program.args(),
+    ))
 }
 
 /// Where an import into a directory lands: `<entry>.<backend>.zt` beside
@@ -1737,7 +1741,7 @@ fn staleness(
         .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
 }
 
-/// The stem of the entry `entry` names: `qwen35_d0p8b` of itself, or of a
+/// The stem of the entry `entry` names: `qwen35(size=d0p8b)` of itself, or of a
 /// path to its `.poem`.
 fn entry_stem(entry: &str) -> String {
     Path::new(entry).file_stem().map_or_else(
@@ -2223,14 +2227,15 @@ mod tests {
 
     fn what_imports_a_checkpoint_is_said_in_one_line() {
         let entry = runtime::catalog::Deployment::of_target(
-            runtime::catalog::open_spec("qwen35_d0p8b").unwrap(),
+            runtime::catalog::open_spec("qwen35(size=d0p8b)").unwrap(),
             poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
         )
         .unwrap();
         let said = picked_line("qwen", &entry, "identified by its weights");
         assert!(
-            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b")
-                && said.ends_with(", identified by its weights")
+            said.starts_with(
+                "qwen: imported by the model entry `qwen35.poem` as `qwen35(size=d0p8b)`"
+            ) && said.ends_with(", identified by its weights")
                 && !said.contains('\n'),
             "{said}"
         );

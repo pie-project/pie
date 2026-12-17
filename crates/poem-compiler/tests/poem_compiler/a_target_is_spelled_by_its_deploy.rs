@@ -37,18 +37,19 @@ fn every_listed_deployment_s_name_is_its_deploy_spelled_and_parsed_back() {
 
 #[test]
 fn a_program_s_target_is_spelled_by_its_entry_and_its_deploy() {
-    let name = "qwen35_d0p8b-vision-mtp-bf16-kv-e4m3";
+    let name = "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-e4m3";
     let d = catalog::deployment(name).expect("the spelling names a target");
     assert_eq!(d.name, name);
-    assert_eq!(d.model.id, "qwen35_d0p8b");
-    assert_eq!(d.origin_name(), "qwen35_d0p8b.poem");
+    assert_eq!(d.model.id, "qwen35(drafter=mtp,size=d0p8b)");
+    assert_eq!(d.origin_name(), "qwen35.poem");
     assert_eq!(d.deploy.parts, ["vision"]);
     assert_eq!(d.deploy.drafter.as_deref(), Some("mtp"));
     assert_eq!(d.deploy.kv, Dtype::E4m3);
     // Spelled from its Deploy, and parsed back to it.
     assert_eq!(d.model.name(&d.deploy), name);
     assert_eq!(
-        catalog::spelled_deploy("qwen35_d0p8b", "vision-mtp-bf16-kv-e4m3").as_ref(),
+        catalog::spelled_deploy("qwen35(drafter=mtp,size=d0p8b)", "vision-mtp-bf16-kv-e4m3")
+            .as_ref(),
         Some(&d.deploy)
     );
     // No program's entry stem, no target.
@@ -57,7 +58,7 @@ fn a_program_s_target_is_spelled_by_its_entry_and_its_deploy() {
 
 #[test]
 fn a_target_s_layers_cut_its_model_short_and_no_further() {
-    let d = catalog::deployment("qwen35_d0p8b-bf16-kv-bf16-l1").expect("a cut to one layer");
+    let d = catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-l1").expect("a cut to one layer");
     assert_eq!(d.model.layers, 1);
     let trace = d.recorded(Platform::Cuda).unwrap();
     let held = |prefix: &str| trace.params.iter().any(|p| p.name.starts_with(prefix));
@@ -66,9 +67,9 @@ fn a_target_s_layers_cut_its_model_short_and_no_further() {
 
     let deep = |layers: u32| {
         Deployment::of_target(
-            poem::star::Program::open(
+            poem_compiler::catalog::open_spelled(
                 &poem::star::Source::dir(catalog::models_dir()),
-                "qwen35_d0p8b.poem",
+                "qwen35(size=d0p8b).poem",
             )
             .unwrap(),
             Deploy {
@@ -89,7 +90,7 @@ fn a_target_s_layers_cut_its_model_short_and_no_further() {
 fn every_program_is_an_entry_a_sweep_reaches() {
     let entries = catalog::entries();
     for (stem, is) in [
-        ("qwen35_d0p8b", true),
+        ("qwen35", true),
         // A package, and no file of the library.
         ("qwen3", false),
         ("codec", false),
@@ -111,11 +112,11 @@ fn every_program_is_an_entry_a_sweep_reaches() {
 #[test]
 fn a_sweep_s_named_rows_are_the_targets_they_spell() {
     let names = [
-        "qwen35_d9b-u4g64-kv-bf16-tp2",
-        "qwen35_d9b-vision-u4g64-kv-bf16",
-        "qwen35_d9b-mtp-u4g64-kv-bf16",
-        "qwen35_d9b-dflash-u4g64-kv-bf16",
-        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+        "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
         "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
         "qwen38_27b-dspark-u4g64-kv-bf16",
     ];
@@ -126,11 +127,14 @@ fn a_sweep_s_named_rows_are_the_targets_they_spell() {
     assert_eq!(rows[1].deploy.parts, ["vision"]);
     assert_eq!(rows[3].deploy.drafter.as_deref(), Some("dflash"));
     // A row its program refuses is left out: it cuts no model to its depth.
-    assert_eq!(catalog::rows(&["qwen35_d9b-bf16-kv-bf16-l32"]).count(), 0);
+    assert_eq!(
+        catalog::rows(&["qwen35(size=d9b)-bf16-kv-bf16-l32"]).count(),
+        0
+    );
 }
 
 #[test]
 #[should_panic(expected = "spells no target")]
 fn a_sweep_s_row_that_spells_no_target_is_a_mistake() {
-    let _ = catalog::rows(&["qwen35_d9b-dflash3-u4g64-kv-bf16"]).count();
+    let _ = catalog::rows(&["qwen35(size=d9b)-dflash3-u4g64-kv-bf16"]).count();
 }

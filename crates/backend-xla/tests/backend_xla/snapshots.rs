@@ -9,7 +9,7 @@ use engine::fire::{Lane, RsSnapshot};
 
 use crate::common_llm::{Model, Refs, Seq, bits, tokens};
 
-const MODEL: &str = "qwen35_tiny";
+const MODEL: &str = "qwen35(size=tiny)";
 const PROMPT: usize = 150;
 const ROWS: [u32; 3] = [37, 64, 100];
 

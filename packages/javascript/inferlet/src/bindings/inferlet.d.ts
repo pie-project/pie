@@ -1,4 +1,5 @@
 // world pie:inferlet/inferlet@0.3.0
+export type * as PieInferletBlob030 from './interfaces/pie-inferlet-blob.js'; // import pie:inferlet/blob@0.3.0
 export type * as PieInferletChannel030 from './interfaces/pie-inferlet-channel.js'; // import pie:inferlet/channel@0.3.0
 export type * as PieInferletForward030 from './interfaces/pie-inferlet-forward.js'; // import pie:inferlet/forward@0.3.0
 export type * as PieInferletFrames030 from './interfaces/pie-inferlet-frames.js'; // import pie:inferlet/frames@0.3.0
@@ -6,6 +7,7 @@ export type * as PieInferletGrammar030 from './interfaces/pie-inferlet-grammar.j
 export type * as PieInferletMedia030 from './interfaces/pie-inferlet-media.js'; // import pie:inferlet/media@0.3.0
 export type * as PieInferletModel030 from './interfaces/pie-inferlet-model.js'; // import pie:inferlet/model@0.3.0
 export type * as PieInferletPipeline030 from './interfaces/pie-inferlet-pipeline.js'; // import pie:inferlet/pipeline@0.3.0
+export type * as PieInferletServe030 from './interfaces/pie-inferlet-serve.js'; // import pie:inferlet/serve@0.3.0
 export type * as PieInferletSession030 from './interfaces/pie-inferlet-session.js'; // import pie:inferlet/session@0.3.0
 export type * as PieInferletSystem030 from './interfaces/pie-inferlet-system.js'; // import pie:inferlet/system@0.3.0
 export type * as PieInferletTokenizer030 from './interfaces/pie-inferlet-tokenizer.js'; // import pie:inferlet/tokenizer@0.3.0

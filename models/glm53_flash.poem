@@ -52,4 +52,5 @@ SIZE = struct(
     vision_theta = 10000.0,
 )
 
-MODEL = glm5_next(SIZE)
+def model(kv_dtype = None):
+    return glm5_next(SIZE, kv_dtype = kv_dtype)

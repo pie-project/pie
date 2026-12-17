@@ -31,7 +31,7 @@ public final class PieServer: Sendable {
         public var maxConcurrentProcesses: Int? = 4
         /// Optional derived-cache directory override; nil uses the OS cache directory.
         public var cacheDirectory: URL? = nil
-        /// The model entry (`qwen35_d0p8b`) serving the artifact as stored,
+        /// The model entry (`qwen35`) serving the artifact as stored,
         /// where it was imported with `ztensor import --spec`; nil serves an
         /// artifact by its stamp.
         public var spec: String? = nil

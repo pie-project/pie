@@ -3,7 +3,7 @@
 //! by weight (`gate`) and, where it states one dtype, imported to it as its
 //! target (`gate_by_target`); the miniatures read their checkpoints, bf16
 //! and the release's block FP8, served as stored. On an e4m3 kv the latent
-//! rows are one fp8 row a token (`state(..., by_kv = ...)`).
+//! rows are one fp8 row a token (`state(..., kv_rows.fp8)`, of `kv_dtype`).
 
 use std::collections::BTreeMap;
 
