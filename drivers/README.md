@@ -153,14 +153,7 @@ template of its own.
 | `glm5_next(size=v53_flash)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
 | `glm5_next(size=v53_flash_mini)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
 | `gpt2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_20b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_12b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_1b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_2p8b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_410m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_6p9b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_70m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
+| `gpt_neox` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony"` | |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
