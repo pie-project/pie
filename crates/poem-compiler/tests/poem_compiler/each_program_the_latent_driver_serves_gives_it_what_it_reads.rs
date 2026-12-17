@@ -80,8 +80,8 @@ const GOLDENS: [(&str, &str, &str); 7] = [
 /// encoder or tokenizer, or a canvas in the language model's own lane.
 const APART: [&str; 20] = [
     "flux(size=mini)",
-    "flux3_klein.poem",
-    "flux3_klein_mini.poem",
+    "flux3(size=klein)",
+    "flux3(size=klein_mini)",
     "hunyuan_video_13b.poem",
     "hunyuan_video_mini.poem",
     "hunyuanimage3_80b_a13b.poem",
