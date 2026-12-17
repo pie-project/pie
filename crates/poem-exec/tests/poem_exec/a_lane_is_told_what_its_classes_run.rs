@@ -114,7 +114,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "hunyuanimage3_mini-bf16-kv-bf16",
+            "hunyuan3_image(size=mini)-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden", "logits"])),
                 (
