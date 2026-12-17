@@ -224,9 +224,9 @@ template of its own.
 | `mimo2_pro_mini` | `driver = "mimo"` | |
 | `minicpm5_15b_a2p5b` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
 | `minicpm5_15b_a2p5b_mini` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
-| `minimax_m25` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
-| `minimax_m25_mini` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
-| `minimax_m27` | `driver = "minimax"` | `driver_args = { format = "m27" }` |
+| `minimax_m2(size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
+| `minimax_m2(experts=16,layers=4,size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
+| `minimax_m2(size=m27)` | `driver = "minimax"` | `driver_args = { format = "m27" }` |
 | `minimax_m31_flash` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `minimax_m31_flash_mini` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `minimax_m3_lm` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
