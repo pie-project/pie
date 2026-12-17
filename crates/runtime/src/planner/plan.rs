@@ -108,6 +108,8 @@ thread_local! {
     pub(super) static PROGRESS_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(super) const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl ResidencyPlanner {
     pub fn plan(self: &Arc<Self>) {
         if crate::policy::retention::take_idle_cache_new() {
@@ -582,6 +584,7 @@ impl ResidencyPlanner {
             });
             return;
         }
+        let room_changes = self.port.room_changes();
         let gives = self.port.room_gives();
         let stalled = self.with_inner(|inner| {
             let Some((key, waiter)) = inner.unmet_head() else {
@@ -804,10 +807,8 @@ impl ResidencyPlanner {
                  flight (a planner bug: no step found)"
             );
         }
-        // A planner bug, never the head's: it waits on the next room, rung
-        // or arrival event, never refused (only a need past the pool alone
-        // is), and a debug build stops on it by name. The simulation's
-        // progress invariant fails a run on it instead.
+        // A debug build stops on this by name. The simulation's progress
+        // invariant fails a run on it instead.
         if cfg!(all(debug_assertions, not(test))) {
             panic!(
                 "planner bug: the queue's head {pid} ({kind}) fits the pool alone and is \
@@ -847,7 +848,7 @@ impl ResidencyPlanner {
             again
         });
         if forced_here {
-            self.end_stall(pid, kv_missing);
+            self.end_stall(key, pid, kv_missing, room_changes);
             return;
         }
         self.with_inner(|inner| {
@@ -863,19 +864,20 @@ impl ResidencyPlanner {
         }
     }
 
-    /// The head is unserved with nothing in flight, and the pass forced on
-    /// this same room found no step either. Where its own process alone
-    /// holds the room (no other process holds any, no idle cache is left)
-    /// and holds some of it, no event but its own end gives that room
-    /// back: a wait on it has no bound. What the planner may let go itself
-    /// goes first, idle cache and checkpoints (the policy's answer,
-    /// [`Self::reclaim_idle_once`]), and that is progress: its room plans
-    /// again. With none left the head's process fails by name
-    /// ([`super::PlannerError::Starved`], [`super::StarveCause::SoleHolder`]:
-    /// its client reads it). Room held outside every process (a store's
-    /// own, a reader's) comes back as its holder lets it go, an event: the
-    /// head waits on that, said as a stall.
-    fn end_stall(self: &Arc<Self>, pid: ProcessId, kv_missing: u32) {
+    /// Ends the head when its stall expires. A sole holder's idle room goes first.
+    fn end_stall(
+        self: &Arc<Self>,
+        key: EntryKey,
+        pid: ProcessId,
+        kv_missing: u32,
+        room_changes: u64,
+    ) {
+        let expired = self.with_inner(|inner| {
+            inner
+                .queue
+                .get(&key)
+                .is_some_and(|head| inner.stall_expired(head))
+        });
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
             rs: true,
@@ -885,11 +887,14 @@ impl ResidencyPlanner {
         let holds = super::holdings::held_page_count(pid, model, engine) > 0
             || !super::holdings::held_rs_units(pid, model, engine).is_zero()
             || self.port.holds_device_room(pid);
-        if !holds || !self.alone_on_device(pid) {
+        if !expired && (!holds || !self.alone_on_device(pid)) {
             return;
         }
         if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
             self.poke();
+            return;
+        }
+        if !expired {
             return;
         }
         let (free, total) = self.port.device_stats();
@@ -898,8 +903,7 @@ impl ResidencyPlanner {
             .with_inner(|inner| {
                 inner
                     .queue
-                    .values()
-                    .find(|waiter| waiter.pid == pid && waiter.is_unmet())
+                    .get(&key)
                     .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
             })
             .unwrap_or_default();
@@ -911,6 +915,13 @@ impl ResidencyPlanner {
             cause,
             state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
         };
+        if self.port.room_changes() != room_changes {
+            self.poke();
+            return;
+        }
+        if !self.end_process(pid, error, Some(key)) {
+            return;
+        }
         tracing::warn!(
             %pid,
             ?cause,
@@ -922,7 +933,6 @@ impl ResidencyPlanner {
             "planner: the head is unserved with nothing in flight and no step: its process \
              fails by name, never left waiting"
         );
-        self.end_process(pid, error);
     }
 
     /// The governor's target rose past what the pool maps: a commit can
