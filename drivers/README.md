@@ -110,6 +110,7 @@ template of its own.
 | `ergo` | `driver = "ergo"` | |
 | `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
+| `florence2` | `driver = "florence"` | |
 | `flux(size=dev)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux(size=schnell)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |

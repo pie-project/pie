@@ -1870,6 +1870,56 @@ kernel(
     ],
 )
 
+# 3c. attn.channel (attention over channels within voxel clips)
+def _channel_attn(call, dev):
+    for slot in ["k", "v", "o"]:
+        if call.dtype(slot) != dtype.bf16:
+            return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    width = call.cols("q")
+    head_dim = call.attr("head_dim", 0)
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    if head_dim <= 0 or head_dim > 256 or width <= 0 or width % head_dim != 0:
+        return None
+    if q_rows <= 0 or lanes <= 0 or q_rows > 2147483647 // width:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    table_bytes = _align16(lanes * width * head_dim * 4)
+    if table_bytes > 2147483647:
+        return None
+    sizes = [i32_val(lanes), i32_val(q_rows), i32_val(width), i32_val(head_dim), GRID_BASE(0)]
+    p_score = launch(
+        source = "cuda/attn/channel.cu",
+        entry = "::pie::attn::channel::scores",
+        grid = [width, lanes, 1],
+        block = [head_dim, 1, 1],
+        args = [IN("q", offset = False), IN("k", offset = False), IN("grid", offset = False), SCRATCH] + sizes,
+    )
+    p_mix = launch(
+        source = "cuda/attn/channel.cu",
+        entry = "::pie::attn::channel::mix",
+        grid = [_cdiv(q_rows * width, 256), 1, 1],
+        block = [256, 1, 1],
+        args = [IN("v", offset = False), IN("grid", offset = False), SCRATCH, OUT("o", offset = False)] + sizes,
+    )
+    return plan(passes = [p_score, p_mix], scratch_bytes = table_bytes)
+
+kernel(
+    "attn.channel",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid"],
+    outs = ["o"],
+    attrs = ["head_dim", "q_rows", "lanes"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _channel_attn),
+    ],
+)
+
 # 4. attn.replay_floor (`kv_window.cu`)
 def _replay_floor(call, dev):
     if call.dtype("floor") != dtype.i32:

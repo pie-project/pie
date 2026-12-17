@@ -121,6 +121,28 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
 /// into (`bounds`, one more than the lanes); with neither, the lanes that
 /// bind anything of their own (`binding`), or one. A lane past the count
 /// that binds a switch, an input, a group or media is refused.
+/// What a pass reads, from what each of its lanes reads (`(reads_kv,
+/// embeds)` a lane): the kv cache and tokens where any lane reads them. A
+/// lane reading neither beside one that does (a decoder's memory beside its
+/// tokens, one attention group) rides the pass as its kind: the guest binds
+/// it a working set, geometry and embed rows (ids it never reads) like the
+/// rest. A lane that reads tokens but no kv beside one reading kv is refused:
+/// its rows would write a cache it never declared.
+fn pass_kind(lanes: &[(bool, bool)]) -> Result<(bool, bool), String> {
+    let reads_kv = lanes.iter().any(|&(kv, _)| kv);
+    let embeds = lanes.iter().any(|&(_, embeds)| embeds);
+    if let Some(at) = lanes
+        .iter()
+        .position(|&(kv, embeds)| reads_kv && embeds && !kv)
+    {
+        return Err(format!(
+            "lane {at} embeds tokens and reads no kv cache, beside a lane that reads one; a \
+             pass's lanes that embed all read kv or none"
+        ));
+    }
+    Ok((reads_kv, embeds))
+}
+
 fn lane_count(
     stated: Option<usize>,
     bounds: Option<usize>,
@@ -1097,28 +1119,15 @@ impl ProcessCtx {
                     Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
                 }
             }
-            let (reads_kv, embeds) = (decls[0].reads_kv, decls[0].embeds);
-            if let Some(at) = decls
-                .iter()
-                .position(|decl| decl.reads_kv != reads_kv || decl.embeds != embeds)
-            {
-                return Ok(Err(format!(
-                    "lane {at} {} a kv cache and {} tokens, and lane 0 {} and {}; a pass's \
-                     lanes all read kv or none, and all embed or none",
-                    if decls[at].reads_kv {
-                        "reads"
-                    } else {
-                        "reads no"
-                    },
-                    if decls[at].embeds {
-                        "embeds"
-                    } else {
-                        "embeds no"
-                    },
-                    if reads_kv { "reads one" } else { "reads none" },
-                    if embeds { "embeds" } else { "embeds none" },
-                )));
-            }
+            let (reads_kv, embeds) = match pass_kind(
+                &decls
+                    .iter()
+                    .map(|decl| (decl.reads_kv, decl.embeds))
+                    .collect::<Vec<_>>(),
+            ) {
+                Ok(kind) => kind,
+                Err(error) => return Ok(Err(error)),
+            };
             let embed = match (pass.bindings.embed, embeds) {
                 (Some(embed), true) => Some(embed),
                 (None, true) => {
@@ -1218,14 +1227,23 @@ impl ProcessCtx {
                          {ids} of them; one fire carries 1..={max_rows}"
                     )));
                 }
-                Some(FloatPass {
-                    lanes: vec![
-                        FloatLane {
+                // A lane that embeds nothing counts its rows from its inputs.
+                let mut floats = Vec::with_capacity(count);
+                for (at, lane) in lanes.iter().enumerate() {
+                    if decls[at].embeds {
+                        floats.push(FloatLane {
                             rows: 0,
                             clips: Vec::new(),
-                        };
-                        count
-                    ],
+                        });
+                        continue;
+                    }
+                    match float_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+                Some(FloatPass {
+                    lanes: floats,
                     embed: true,
                 })
             } else {
@@ -2458,6 +2476,25 @@ mod tests {
                 && err.contains("can never fit"),
             "{err}"
         );
+    }
+
+    /// A decoder's memory lane (no kv, no tokens) rides a pass whose other
+    /// lane reads kv and embeds: the pass is of that kind. Lanes alike are
+    /// as before, and a lane embedding beside a kv lane without reading kv
+    /// is refused by its lane.
+    #[test]
+    fn a_memory_lane_rides_a_decode_pass() {
+        use super::pass_kind;
+        assert_eq!(pass_kind(&[(true, true), (false, false)]), Ok((true, true)));
+        assert_eq!(pass_kind(&[(false, false), (true, true)]), Ok((true, true)));
+        assert_eq!(pass_kind(&[(true, true), (true, true)]), Ok((true, true)));
+        assert_eq!(
+            pass_kind(&[(false, true), (false, false)]),
+            Ok((false, true))
+        );
+        assert_eq!(pass_kind(&[(false, false)]), Ok((false, false)));
+        let why = pass_kind(&[(true, true), (false, true)]).unwrap_err();
+        assert!(why.starts_with("lane 1 "), "{why}");
     }
 
     #[test]

@@ -185,6 +185,45 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
                 }
             }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                const OP: &str = "attn.channel";
+                #[cfg(feature = "device")]
+                {
+                    let q_t = self.tensor(*q);
+                    let g_t = self.tensor(*grid);
+                    if q_t.rows == 0 || g_t.rows == 0 {
+                        return Ok(());
+                    }
+                    if self.try_attn_primitive(
+                        OP,
+                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(q_t.rows),
+                            poem_ir::BoundAttr::U32(g_t.rows),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            unwindowed: true,
+                            live_rows: q_t.rows,
+                            ..Default::default()
+                        },
+                    )? {
+                        return Ok(());
+                    }
+                }
+                // (only the CUDA pack's `cuda/attn/channel.cu` runs it: ROCm ships none)
+                let _ = (q, k, v, grid, head_dim, o);
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
+            }
             Attn::RelPos {
                 q,
                 k,
