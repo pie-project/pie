@@ -2859,6 +2859,7 @@ fn bind_group<'m>(
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{MTLComputeCommandEncoder, MTLResource, MTLResourceUsage};
     encoder.setComputePipelineState(region.pipeline());
+    super::streamed_bindings::Bindings::bind(region.bindings.as_ref(), encoder);
     for (slot, (buffer, offset)) in GROUP_SLOTS.into_iter().zip(tables) {
         // SAFETY: the caller retains every table; every offset lies inside its region (the kernel strides off the layout).
         unsafe { encoder.setBuffer_offset_atIndex(Some(buffer), offset as usize, slot) };

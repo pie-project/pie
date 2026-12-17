@@ -10,7 +10,7 @@ use eta_ir::{op::Op, types::Shape};
 const PINNED: &[(&str, u16, u64)] = &[
     ("cuda", 91, 0x74b3_421c_412c_2832),
     ("hip", 51, 0x8893_b738_f804_fae0),
-    ("metal", 84, 0x7c35_9d52_cbdf_e832),
+    ("metal", 85, 0x316b_c992_1bb5_0418),
 ];
 
 /// The stepwise WGSL emitter's version and the fingerprint of what it

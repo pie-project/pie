@@ -100,6 +100,68 @@ fn served() -> Served {
 }
 
 #[test]
+fn repeated_rows_share_metal_region_text() {
+    use eta_compiler::codegen::program::{Backend, KernelKind, emit_program};
+    use eta_compiler::plan::compile_bound_with;
+    use std::collections::BTreeSet;
+
+    let texts = |rows| {
+        let mut container = subject();
+        container.channels = [2, 20]
+            .map(|k| ChannelDecl {
+                shape: Shape::matrix(1, k),
+                ..rows_out(Dtype::U32)
+            })
+            .into();
+        let ops = &mut container.stages[0].ops;
+        *ops = vec![Op::Output {
+            index: 0,
+            lane: 0,
+            shape: Shape::matrix(1, VOCAB),
+            dtype: Dtype::F32,
+        }];
+        let put = |chan, value| Op::ChanPut { chan, value };
+        let top_k = |input, k| Op::TopK { input, k };
+        for row in 0..rows {
+            let base = 1 + row * 6;
+            ops.extend([
+                Op::Const(Literal::F32(row as f32 + 1.0)),
+                Op::Div(0, base),
+                top_k(base + 1, 2),
+                put(0, base + 3),
+                top_k(base + 1, 20),
+                put(1, base + 5),
+            ]);
+        }
+        let bound = served().bind(container).expect("repeated rows bind");
+        let stages = compile_bound_with(&bound, Backend::Metal.library_forms());
+        let mut total = 0;
+        let distinct: BTreeSet<_> = emit_program(Backend::Metal, &stages, &bound)
+            .into_iter()
+            .filter(|k| k.kind == KernelKind::Streamed)
+            .map(|k| {
+                assert!(!k.source.is_empty(), "{}", k.error);
+                total += 1;
+                k.source.replace(&k.entry_name, "ptir_region")
+            })
+            .collect();
+        assert_eq!(total, rows * 5);
+        eprintln!(
+            "{rows} rows: {} distinct texts for {total} regions",
+            distinct.len()
+        );
+        distinct
+    };
+    let eight = texts(8);
+    let twenty_four = texts(24);
+    assert!(
+        eight == twenty_four,
+        "distinct texts overlap in {} regions",
+        eight.intersection(&twenty_four).count()
+    );
+}
+
+#[test]
 fn the_epilogue_streams_through_registers_every_case() {
     the_row_parallel_epilogue_fuses_into_streams();
     a_reshaped_row_vector_broadcasts_through_the_stream();

@@ -187,16 +187,23 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     let input = Channel::seeded([ROWS * width], dtype::f32);
     input.note_host_put();
     let output = Channel::new([ROWS], if argmax { dtype::i32 } else { dtype::f32 });
+    let taps = [(); 2].map(|()| Channel::new([ROWS, 2], dtype::u32));
     let mut builder = Builder::new(width, 256);
     builder.stage(Stage::Epilogue, || {
         // Two leading dimensions keep the view and reduction in one region.
-        let rows = reshape(input.take(), [16, 8, width]);
+        let values = input.take();
+        let rows = reshape(&values, [16, 8, width]);
         let result = if argmax {
             reduce_argmax(rows)
         } else {
             reduce_sum(rows)
         };
         output.put(reshape(result, [ROWS]));
+        if argmax {
+            let values = reshape(values, [ROWS, width]);
+            taps[0].put(top_k(&values * 2.0f32, 2).1);
+            taps[1].put(top_k(&values * -2.0f32, 2).1);
+        }
     });
     let trace = builder.build().unwrap();
     let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
@@ -209,6 +216,17 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         .find(|region| region.steps.iter().any(|step| step.kind == kind))
         .expect("the streamed step compiles");
     let plan = &compiled.plans[0];
+    if argmax {
+        use eta_compiler::plan::{LibraryOp, RegionKind};
+        let mut top_k = compiled.stages[0].regions.iter().filter(|r| {
+            plan.fused[r.region_index as usize].kind == RegionKind::Library(LibraryOp::TopK)
+        });
+        let first = top_k.next().expect("top-k of the positive scores");
+        let second = top_k.next().expect("top-k of the negative scores");
+        assert_eq!((first.steps.len(), second.steps.len()), (2, 2));
+        assert_ne!(first.steps[0].input, second.steps[0].input);
+        assert!(std::sync::Arc::ptr_eq(&first.module, &second.module));
+    }
     let extents = Extents::default();
     let descs = eta_exec::describe_launched(plan, &extents, |_| true).unwrap();
     let steps = region.steps.iter().map(|step| (step.kind, step.input));
@@ -265,6 +283,23 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     assert_eq!(fired, Fired::Committed);
     let actual = plane.instance_mut(instance).unwrap().take(1).unwrap();
     assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+    if argmax {
+        for (tap, channel) in [2, 3].into_iter().enumerate() {
+            let expected: Vec<_> = (0..ROWS)
+                .flat_map(|row| {
+                    let peak = row % (width - 1);
+                    if tap == 0 {
+                        [peak, width - 1]
+                    } else {
+                        [u32::from(peak == 0), 1 + u32::from(peak <= 1)]
+                    }
+                })
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let actual = plane.instance_mut(instance).unwrap().take(channel).unwrap();
+            assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+        }
+    }
 }
 
 /// A prompt's scoring epilogue, as the compat inferlet writes it: each
