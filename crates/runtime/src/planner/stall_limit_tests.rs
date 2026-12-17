@@ -1,4 +1,5 @@
 use super::*;
+use crate::planner::proc::Residency;
 use crate::scheduler::worker::test_lane::TestLane;
 use std::time::Duration;
 
@@ -30,6 +31,55 @@ fn saved_chat_budget(chunks: u32) -> SavedChatBudget {
 
 fn advance(seconds: u64) {
     test_clock::advance(Duration::from_secs(seconds));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_the_first_successful_restore_without_a_fire_restarts_the_wait() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    for (repeat, failed) in [(false, false), (true, false), (false, true)] {
+        let SavedChatBudget {
+            planner, _saved, ..
+        } = saved_chat_budget(5);
+        let (neighbour, _neighbour) = kv_holder(&planner, planner.locus().0, u64::from(LIST));
+        let (pid, _request) = process(&planner);
+        let start_restore = || {
+            planner.with_inner(|inner| {
+                inner.procs.get_mut(&neighbour).unwrap().state = Residency::Restoring;
+            });
+        };
+        planner.arm_drain_task();
+        test_clock::start();
+        let mut waiting = ask(&planner, pid, one_record());
+        let before_copy = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+        assert!(before_copy.is_err());
+        start_restore();
+        advance(21);
+        let during = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+        assert!(during.is_err(), "the copy is still in progress");
+        if failed {
+            planner.restore_failed(neighbour, "test copy failure");
+        } else {
+            planner.report_restored(neighbour);
+            assert!(planner.with_inner(|inner| inner.runnable()));
+            advance(19);
+            let before_deadline = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+            assert!(
+                before_deadline.is_err(),
+                "the first copy back gives a fresh 20 seconds"
+            );
+            if repeat {
+                start_restore();
+                planner.report_restored(neighbour);
+            }
+            advance(1);
+        }
+        let ended = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
+        test_clock::stop();
+        assert!(
+            matches!(ended, Ok(Err(PlannerError::Starved { .. }))),
+            "request did not end by name: repeat={repeat}, failed={failed}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

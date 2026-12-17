@@ -253,6 +253,9 @@ impl ResidencyPlanner {
             proc.progressed = false;
             // Back for a waiting head (its own restore): no victim until it
             // has fired once; and what it was evicted for is past.
+            if !proc.unfired {
+                inner.last_landing = Some(crate::rt::Instant::now());
+            }
             proc.unfired = true;
             proc.evicted_for = None;
             proc.roles_short = None;
