@@ -105,3 +105,29 @@ fn nomic_embed_reads_its_release_whole() {
     }
     reads_whole("nomic_embed.poem", &["size=mini"], &t.release());
 }
+
+/// Qwen 3 Embedding's `Qwen3Model`, as `qwen3_embed(size=mini)`'s release
+/// names it: two layers at 256 wide, four query heads over two kv heads of
+/// 64, its head the table.
+#[test]
+fn qwen3_embed_reads_its_release_whole() {
+    let (vocab, h, q, kv, hd, inter) = (4096, 256, 4, 2, 64, 512);
+    let mut t = Tensors::new("");
+    t.put("embed_tokens.weight", &[vocab, h]);
+    for l in 0..2 {
+        let n = |leaf: &str| format!("layers.{l}.{leaf}");
+        t.put(n("input_layernorm.weight"), &[h]);
+        t.linear(n("self_attn.q_proj"), q * hd, h);
+        t.linear(n("self_attn.k_proj"), kv * hd, h);
+        t.linear(n("self_attn.v_proj"), kv * hd, h);
+        t.linear(n("self_attn.o_proj"), h, q * hd);
+        t.put(n("self_attn.q_norm.weight"), &[hd]);
+        t.put(n("self_attn.k_norm.weight"), &[hd]);
+        t.put(n("post_attention_layernorm.weight"), &[h]);
+        t.linear(n("mlp.gate_proj"), inter, h);
+        t.linear(n("mlp.up_proj"), inter, h);
+        t.linear(n("mlp.down_proj"), h, inter);
+    }
+    t.put("norm.weight", &[h]);
+    reads_whole("qwen3_embed.poem", &["size=mini"], &t.release());
+}

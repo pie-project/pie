@@ -140,12 +140,12 @@ fn an_embedding_pools_each_lane_as_its_spec_says() {
 /// sentence-transformers pooling (or its scoring head) reads it.
 const SHIPPED: &[(&str, &str, Pooling)] = &[
     ("bert(size=mini)", "embeddings", Pooling::First),
-    ("qwen3_embed_mini", "embeddings", Pooling::Last),
+    ("qwen3_embed(size=mini)", "embeddings", Pooling::Last),
     ("nomic_embed(size=mini)", "embeddings", Pooling::Mean),
     ("xlm_roberta(size=mini)", "embeddings", Pooling::First),
     ("modernbert(size=mini)", "embeddings", Pooling::Mean),
     ("xlm_roberta(size=bge_reranker_v2_m3)", "logits", Pooling::First),
-    ("qwen3_reranker_0p6b", "logits", Pooling::Last),
+    ("qwen3_embed(size=qwen3_reranker_0p6b)", "logits", Pooling::Last),
 ];
 
 #[test]

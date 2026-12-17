@@ -314,10 +314,10 @@ template of its own.
 | `qwen3_coder_30b_a3b` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
 | `qwen3_coder_480b_a35b` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
 | `qwen3_coder_480b_a35b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
-| `qwen3_embed_mini` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_0p6b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_4b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_8b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_0p6b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_4b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_8b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
 | `qwen3_next_80b_a3b` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
 | `qwen3_next_80b_a3b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
 | `qwen3_sim` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
