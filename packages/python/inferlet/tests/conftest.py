@@ -544,11 +544,31 @@ class ImageStub:
         return MergedGridStub(1, 2, 3)
 
 
+class AudioStub:
+    @classmethod
+    def decode(cls, b):
+        if not b.data:
+            raise WitErr("empty audio")
+        return cls()
+
+    def digest(self):
+        return b"\x01\x02"
+
+    def mels(self):
+        return 128
+
+    def frames(self):
+        return 3
+
+    def seconds(self):
+        return 0.03
+
+
 def _make_media() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.media")
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
-    m.Audio = ImageStub
+    m.Audio = AudioStub
     return m
 
 

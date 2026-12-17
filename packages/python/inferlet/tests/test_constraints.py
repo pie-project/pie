@@ -67,7 +67,7 @@ class TestMedia:
             media.Image.from_frames(_Still(None))
 
     def test_audio_is_decoded_from_a_blob(self):
-        assert media.Audio.decode(b"wav").token_count() == 3
+        assert media.Audio.decode(b"wav").frames() == 3
         with pytest.raises(media.MediaError):
             media.Audio.decode(b"")
 

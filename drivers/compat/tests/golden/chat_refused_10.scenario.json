@@ -29,7 +29,7 @@
       {
        "type": "image_url",
        "image_url": {
-        "url": "https://x/a.png"
+        "url": "ftp://x/a.png"
        }
       }
      ]

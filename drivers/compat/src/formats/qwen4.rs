@@ -18,7 +18,7 @@ use inferlet::pieces::Mark;
 use serde_json::Value;
 
 /// Encodes a run of text, its marks kept ([`inferlet::pieces::encode_marked`]).
-pub type Encode = fn(&[(Mark, &str)]) -> Vec<u32>;
+pub type Encode = fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>;
 
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
@@ -46,9 +46,13 @@ impl Piece {
     }
 
     /// The piece's tokens, by the model's `encode`.
-    pub fn encode(&self, encode: Encode) -> Vec<u32> {
+    ///
+    /// # Errors
+    ///
+    /// What `encode` refuses.
+    pub fn encode(&self, encode: Encode) -> Result<Vec<u32>, String> {
         match self {
-            Self::Control(text) | Self::Data(text) if text.is_empty() => Vec::new(),
+            Self::Control(text) | Self::Data(text) if text.is_empty() => Ok(Vec::new()),
             Self::Control(text) => encode(&[(Mark::Control, text)]),
             Self::Data(text) => encode(&[(Mark::Data, text)]),
         }

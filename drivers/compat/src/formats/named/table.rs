@@ -81,21 +81,21 @@ fn literal_id(literal: &str) -> Option<u32> {
 }
 
 /// Each piece of a run is a token of its own, recorded with its call.
-fn recorded(run: &[(Mark, &str)]) -> Vec<u32> {
+fn recorded(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
     let call = CALLS.replace(CALLS.get() + 1);
-    PIECES.with_borrow_mut(|pieces| {
+    Ok(PIECES.with_borrow_mut(|pieces| {
         (run.iter().filter(|(_, text)| !text.is_empty()))
             .map(|(m, text)| {
                 pieces.push((call, *m, (*text).to_string()));
                 PIECE + (pieces.len() - 1) as u32
             })
             .collect()
-    })
+    }))
 }
 
 /// A text encoded whole, unmarked: as a template's own text is read.
 fn recorded_plain(text: &str) -> Vec<u32> {
-    recorded(&[(Mark::Control, text)])
+    recorded(&[(Mark::Control, text)]).unwrap()
 }
 
 /// The runs a recorded prompt's tokens spell: each encoding call's pieces
@@ -119,7 +119,7 @@ fn spelled(tokens: &[u32]) -> Runs {
             }
             runs.last_mut().unwrap().push((Mark::Control, text));
         } else {
-            assert_eq!(tokens, [0], "a prompt of nothing is one token, 0");
+            panic!("{token} is no token a recorded text spells");
         }
     }
     runs

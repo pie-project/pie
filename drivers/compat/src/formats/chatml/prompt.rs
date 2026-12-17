@@ -8,7 +8,6 @@ use inferlet::media;
 use inferlet::pieces::{Pieces, Span};
 
 use super::{Template, ToolSyntax};
-use crate::vision::Vision;
 
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
@@ -20,6 +19,8 @@ pub struct Prompt<P = media::Image> {
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
     pub thinking: bool,
+    /// How many tokens stand ahead of a completion's text.
+    pub prefix: usize,
 }
 
 /// Whether `req` asks for a thinking answer. Whether its prompt ends inside
@@ -34,9 +35,10 @@ fn effort(req: &ChatRequest) -> Option<Effort> {
     thinks(req).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
-/// The prompt, each picture read as `vision` reads it: a model that reads
-/// none refuses one.
-pub fn build(req: &ChatRequest, t: &Template, vision: Option<&Vision>) -> Result<Prompt, String> {
+/// The prompt, each picture read as the variant's vision reads it: a model
+/// that reads none refuses one.
+pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
+    let vision = t.variant.vision.as_ref();
     build_with(req, t, |bytes| {
         vision.ok_or("this model reads no pictures")?.picture(bytes)
     })
@@ -51,10 +53,13 @@ pub fn build_with<P>(
     let mut p = Pieces::new();
     let mut images = Vec::new();
     let mut thinking = false;
+    let mut prefix = 0;
     if let Some(ids) = &req.prompt_tokens {
         p.tokens(ids.clone()).close();
     } else if let Some(raw) = &req.raw_prompt {
-        p.tokens(t.raw(raw)).close();
+        let (tokens, ahead) = t.raw(raw)?;
+        p.tokens(tokens).close();
+        prefix = ahead;
     } else {
         let messages = &req.messages;
         if t.variant.tools == ToolSyntax::HermesXml
@@ -130,17 +135,14 @@ pub fn build_with<P>(
         t.cue(&mut p, thinks(req));
         thinking = t.cue_opens(thinks(req));
     }
-    let mut encoded = t.encode(&p);
-    // The prefill needs at least one token.
-    if encoded.tokens.is_empty() {
-        encoded.tokens.push(0);
-    }
+    let encoded = crate::prompt::nonempty(t.encode(&p)?, || t.bos)?;
     Ok(Prompt {
         tokens: encoded.tokens,
         images,
         at: encoded.media,
         ends: encoded.ends,
         thinking,
+        prefix,
     })
 }
 
@@ -193,7 +195,7 @@ mod tests {
         )
         .unwrap();
         let asked = || ChatRequest::new(vec![Message::text(Role::User, "hi")]);
-        let thinking = |req: &ChatRequest| build(req, &t, None).unwrap().thinking;
+        let thinking = |req: &ChatRequest| build(req, &t).unwrap().thinking;
         assert!(thinking(&asked()), "the cue opens the block");
         let mut raw = asked();
         raw.raw_prompt = Some("1 + 1 =".into());
@@ -219,15 +221,15 @@ mod tests {
         .unwrap();
         let mut req = ChatRequest::new(Vec::new());
         req.raw_prompt = Some("ab".into());
-        assert_eq!(build(&req, &t, None).unwrap().tokens, [97, 98]);
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
         t.bos = Some(7);
-        assert_eq!(build(&req, &t, None).unwrap().tokens, [7, 97, 98]);
+        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
         t.bos = Some(97);
-        assert_eq!(build(&req, &t, None).unwrap().tokens, [97, 98]);
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
         // A prompt of tokens is the client's own.
         req.prompt_tokens = Some(vec![5]);
         t.bos = Some(7);
-        assert_eq!(build(&req, &t, None).unwrap().tokens, [5]);
+        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
     }
 
     /// Qwen 3.5's template but for `args`, over the bytes of a text.
@@ -295,7 +297,7 @@ mod tests {
         ]);
         let written = |later: bool| {
             let t = stated(serde_json::json!({"thinks": false, "later_systems": later}));
-            spelled(&build(&req, &t, None).unwrap().tokens)
+            spelled(&build(&req, &t).unwrap().tokens)
         };
         let all = written(true);
         assert!(all.contains("two") && all.contains("three"), "{all}");
@@ -311,11 +313,11 @@ mod tests {
     fn a_template_of_no_tools_refuses_tools_and_results() {
         let t = stated(serde_json::json!({"thinks": false, "tools": "none"}));
         let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
-        assert!(build(&req, &t, None).is_ok());
+        assert!(build(&req, &t).is_ok());
         req.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
-        assert!(build(&req, &t, None).is_err());
+        assert!(build(&req, &t).is_err());
         req.tools.clear();
         req.messages.push(Message::text(Role::Tool, "7"));
-        assert!(build(&req, &t, None).is_err());
+        assert!(build(&req, &t).is_err());
     }
 }

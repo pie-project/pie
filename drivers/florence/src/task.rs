@@ -5,9 +5,6 @@
 
 use serde_json::{Value, json};
 
-/// The first id past BART's vocabulary: the processor's added tokens follow.
-pub const ADDED_FROM: u32 = 50265;
-
 /// The trigram the release's generation config bans repeating
 /// (`no_repeat_ngram_size`).
 pub const NO_REPEAT: usize = 3;
@@ -104,9 +101,9 @@ pub fn prompt(text: &str) -> (String, Answer) {
     (text.to_string(), Answer::Text)
 }
 
-/// The processor's added token of id `id` (at or past [`ADDED_FROM`]), as
-/// it spells it; `None` past them.
-pub fn added(id: u32) -> Option<String> {
+/// The processor's added token of id `id`, the first of them (`<od>`)
+/// `from`, as it spells it; `None` outside them.
+pub fn added(id: u32, from: u32) -> Option<String> {
     const BEFORE: [&str; 4] = ["<od>", "</od>", "<ocr>", "</ocr>"];
     const AFTER: [&str; 20] = [
         "<cap>",
@@ -130,7 +127,7 @@ pub fn added(id: u32) -> Option<String> {
         "</poly>",
         "<and>",
     ];
-    let at = id.checked_sub(ADDED_FROM)? as usize;
+    let at = id.checked_sub(from)? as usize;
     match at {
         0..4 => Some(BEFORE[at].to_string()),
         4..1004 => Some(format!("<loc_{}>", at - 4)),
@@ -139,12 +136,13 @@ pub fn added(id: u32) -> Option<String> {
 }
 
 /// `ids` spelled: each run of BART's tokens as `decode` spells it, each
-/// added token as the processor does, special tokens kept.
-pub fn spelled(ids: &[u32], decode: impl Fn(&[u32]) -> String) -> String {
+/// added token (the first of them `from`) as the processor does, special
+/// tokens kept.
+pub fn spelled(ids: &[u32], from: u32, decode: impl Fn(&[u32]) -> String) -> String {
     let mut out = String::new();
     let mut run: Vec<u32> = Vec::new();
     for &id in ids {
-        match added(id) {
+        match added(id, from) {
             Some(name) => {
                 if !run.is_empty() {
                     out.push_str(&decode(&run));
@@ -244,6 +242,9 @@ fn phrases(text: &str) -> Vec<(String, Vec<u32>)> {
 mod tests {
     use super::*;
 
+    /// The release's: BART's vocabulary is 50265 tokens.
+    const FROM: u32 = 50265;
+
     #[test]
     fn a_task_token_is_read_as_the_processor_reads_it() {
         assert_eq!(
@@ -264,13 +265,13 @@ mod tests {
 
     #[test]
     fn the_added_tokens_are_numbered_as_the_processor_adds_them() {
-        assert_eq!(added(50264), None);
-        assert_eq!(added(50265).as_deref(), Some("<od>"));
-        assert_eq!(added(50269).as_deref(), Some("<loc_0>"));
-        assert_eq!(added(51268).as_deref(), Some("<loc_999>"));
-        assert_eq!(added(51269).as_deref(), Some("<cap>"));
-        assert_eq!(added(51288).as_deref(), Some("<and>"));
-        assert_eq!(added(51289), None);
+        assert_eq!(added(50264, FROM), None);
+        assert_eq!(added(50265, FROM).as_deref(), Some("<od>"));
+        assert_eq!(added(50269, FROM).as_deref(), Some("<loc_0>"));
+        assert_eq!(added(51268, FROM).as_deref(), Some("<loc_999>"));
+        assert_eq!(added(51269, FROM).as_deref(), Some("<cap>"));
+        assert_eq!(added(51288, FROM).as_deref(), Some("<and>"));
+        assert_eq!(added(51289, FROM), None);
     }
 
     #[test]

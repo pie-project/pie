@@ -13,7 +13,7 @@ pub use compat::formats::qwen4::prompt;
 
 use compat::turn::{Opened, past_thinking};
 
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 use serde_json::Value;
 
@@ -27,8 +27,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = 0;
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -120,11 +119,11 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Demux>, String> {
+    ) -> Result<Opened<Demux>, ApiError> {
         let specials = self.specials;
         // A grammar that cannot be built and a conversation Qwen 4's protocol
         // refuses are the request's mistakes, a 400 in its protocol's shape.
-        let invalid = |e: String| emit_error(protocol.invalid(e));
+        let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, specials).map_err(invalid)?;
         let prompt = prompt::build(req, inferlet::pieces::encode_marked).map_err(invalid)?;
         let thinking = prompt::thinks(req);
@@ -148,6 +147,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                prefix: 0,
             },
             guide,
             read: demux,

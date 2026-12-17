@@ -37,8 +37,8 @@ fn encode(text: &str) -> Vec<u32> {
 }
 
 /// A run of a prompt, its marks kept.
-fn marked(run: &[(Mark, &str)]) -> Vec<u32> {
-    golden::encode(tokenizer(), run)
+fn marked(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
+    Ok(golden::encode(tokenizer(), run))
 }
 
 /// A token's own bytes, a character it splits left split, as the model's
@@ -85,7 +85,7 @@ fn a_prompt_is_the_text_the_hosts_template_wrote_in_every_variant() {
         let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{variant}/{name}: {e:?}"));
-        let prompt = prompt::build(&req, &t, None).unwrap();
+        let prompt = prompt::build(&req, &t).unwrap();
         // The host encoded a turn in pieces; a release encodes its text whole.
         let host: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
         let text = want["text"].as_str().unwrap();
@@ -264,7 +264,7 @@ fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
             let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
                 .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
-            let Ok(prompt) = prompt::build(&req, &t, None) else {
+            let Ok(prompt) = prompt::build(&req, &t) else {
                 found.push(name);
                 continue;
             };
@@ -335,7 +335,7 @@ fn a_high_effort_and_none_stated_read_as_xhigh() {
             "messages": [{"role": "user", "content": "Hi"}]});
         let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
-        prompt::build(&req, &t, None).unwrap().tokens
+        prompt::build(&req, &t).unwrap().tokens
     };
     let xhigh = tokens(json!("xhigh"));
     assert_eq!(tokens(json!("high")), xhigh);
@@ -363,7 +363,7 @@ fn a_prompt_is_the_tokens_of_nanbeiges_template() {
     let specials = Specials::find(|literal| t.token_to_id(literal)).unwrap();
     let variant = Variant::of_args(&release["driver_args"]).unwrap();
     let template = Template::new(
-        |run| golden::encode(T.get().unwrap(), run),
+        |run| Ok(golden::encode(T.get().unwrap(), run)),
         specials,
         variant,
     )
@@ -375,7 +375,7 @@ fn a_prompt_is_the_tokens_of_nanbeiges_template() {
         let scenario = scenarios.iter().find(|s| s["name"] == *name).unwrap();
         let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
-        let prompt = prompt::build(&req, &template, None);
+        let prompt = prompt::build(&req, &template);
         if want["refused"].is_string() {
             assert!(prompt.is_err(), "{name}");
             refused += 1;

@@ -31,7 +31,7 @@
        "type": "image",
        "source": {
         "type": "url",
-        "url": "https://x/a.png"
+        "url": "ftp://x/a.png"
        }
       }
      ]

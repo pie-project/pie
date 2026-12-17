@@ -1,17 +1,40 @@
-//! The pictures a request carries inline: every API states an image as
-//! base64 bytes, in a `data:` URL (OpenAI's chat and Responses) or a bare
-//! payload beside its media type (Anthropic's `base64` source). The program
-//! cannot fetch a remote one.
+//! The pictures a request carries: base64 bytes, in a `data:` URL (OpenAI's
+//! chat and Responses) or a bare payload beside its media type (Anthropic's
+//! `base64` source, Gemini's `inlineData`), or an http(s) URL the server
+//! fetches ([`crate::fetch`]).
 
-/// The bytes of a base64 `data:` URL.
-pub fn data_url(url: &str) -> Result<Vec<u8>, String> {
+/// A picture as a request gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Picture {
+    Bytes(Vec<u8>),
+    /// An http(s) URL, fetched ahead of the generation.
+    Remote(String),
+}
+
+/// The picture an image URL names: a base64 `data:` URL's bytes, or an
+/// http(s) URL to fetch.
+pub fn url(url: &str) -> Result<Picture, String> {
+    if crate::fetch::is_remote(url) {
+        return Ok(Picture::Remote(url.into()));
+    }
     let Some((head, body)) = url.strip_prefix("data:").and_then(|u| u.split_once(',')) else {
-        return Err("an image must be a `data:` URL; this server cannot fetch a remote one".into());
+        return Err("an image URL must be a `data:` or an http(s) URL".into());
     };
     if !head.ends_with(";base64") {
         return Err("an image `data:` URL must be base64".into());
     }
-    base64(body).map_err(|_| "an image `data:` URL is not valid base64".into())
+    base64(body)
+        .map(Picture::Bytes)
+        .map_err(|_| "an image `data:` URL is not valid base64".into())
+}
+
+/// An image URL that must be fetched: http(s) only.
+pub fn remote(url: &str) -> Result<Picture, String> {
+    if crate::fetch::is_remote(url) {
+        Ok(Picture::Remote(url.into()))
+    } else {
+        Err(format!("`{url}` is no http(s) URL"))
+    }
 }
 
 /// Standard or URL-safe base64, padded or not, line breaks skipped.
@@ -75,22 +98,19 @@ mod tests {
     }
 
     #[test]
-    fn a_data_url_decodes_and_a_remote_one_is_refused() {
+    fn a_data_url_decodes_and_a_remote_one_is_fetched() {
         assert_eq!(
-            data_url("data:image/png;base64,aGVsbG8=").unwrap(),
-            b"hello"
+            url("data:image/png;base64,aGVsbG8=").unwrap(),
+            Picture::Bytes(b"hello".to_vec())
         );
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
-        assert!(
-            data_url("https://example.com/a.png")
-                .unwrap_err()
-                .contains("remote")
+        assert_eq!(
+            url("https://example.com/a.png").unwrap(),
+            Picture::Remote("https://example.com/a.png".into())
         );
-        assert!(
-            data_url("data:image/png,raw")
-                .unwrap_err()
-                .contains("base64")
-        );
-        assert!(data_url("data:image/png;base64,a*b").is_err());
+        assert!(url("ftp://example.com/a.png").is_err());
+        assert!(remote("gs://a/b.png").is_err());
+        assert!(url("data:image/png,raw").unwrap_err().contains("base64"));
+        assert!(url("data:image/png;base64,a*b").is_err());
     }
 }

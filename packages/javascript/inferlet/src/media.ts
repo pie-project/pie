@@ -69,10 +69,16 @@ export class Audio {
   digest(): Uint8Array {
     return this.handle.digest();
   }
-  tokenCount(): number {
-    return this.handle.tokenCount();
+  /** Its log-mel bands. */
+  mels(): number {
+    return this.handle.mels();
   }
-  positionSpan(): number {
-    return this.handle.positionSpan();
+  /** Its log-mel frames, one a hop. */
+  frames(): number {
+    return this.handle.frames();
+  }
+  /** Its length in seconds. */
+  seconds(): number {
+    return this.handle.seconds();
   }
 }

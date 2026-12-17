@@ -24,4 +24,10 @@ export class Blob {
   */
   read(offset: bigint, maxLen: number): Uint8Array;
   bytes(): Uint8Array;
+  /**
+  * Where `needle` first starts at or after `start`, searched where
+  * the bytes are: a guest finds a form's boundaries without reading
+  * the parts between them.
+  */
+  find(needle: Uint8Array, start: bigint): bigint | undefined;
 }
