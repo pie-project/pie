@@ -2,10 +2,10 @@
  {
   "source": "Qwen/Qwen2.5-VL-3B-Instruct, Qwen/Qwen2.5-VL-7B-Instruct, Qwen/Qwen2.5-VL-72B-Instruct, Qwen/Qwen2.5-VL-32B-Instruct tokenizer.json",
   "entries": [
-   "qwen25_vl_3b.poem",
-   "qwen25_vl_7b.poem",
-   "qwen25_vl_72b.poem",
-   "qwen25_vl_32b.poem"
+   "qwen25_vl(size=3b).poem",
+   "qwen25_vl(size=7b).poem",
+   "qwen25_vl(size=72b).poem",
+   "qwen25_vl(size=32b).poem"
   ],
   "vocab": 151665,
   "kind": "byte_bpe",
