@@ -327,6 +327,8 @@ fn lower_region(stage: &CompiledStage, region: &Region) -> LaunchRegion {
         order: crate::codegen::cuda::emitted_order(stage, region),
         splits_rows: crate::codegen::cuda::fused::splits_rows(stage, region),
         phases: crate::codegen::cuda::fused::split_phases(stage, region),
+        holds: crate::codegen::cuda::rows::Rows::of(stage).holds(stage, region),
+        folds: crate::codegen::cuda::folded_reductions(stage, region),
         kind: region.kind,
         schedule: region.schedule as u8,
         nodes: region.nodes.iter().copied().map(NodeIndex::get).collect(),
