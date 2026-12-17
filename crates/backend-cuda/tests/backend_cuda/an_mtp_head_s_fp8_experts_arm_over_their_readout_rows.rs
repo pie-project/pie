@@ -22,7 +22,7 @@ use poem_ir::Trace;
 /// GLM-5.3's is block FP8 throughout (the head's routed banks too), cut to
 /// its three dense layers and one routed one.
 const ROWS: [&str; 2] = [
-    "qwen4_35b_a3b_mini-mtp-bf16-e4m3tile128a8-kv-bf16@experts=e4m3tile128a8",
+    "qwen4(size=35b_a3b_mini)-mtp-bf16-e4m3tile128a8-kv-bf16@experts=e4m3tile128a8",
     "glm53_mini-mtp-e4m3tile128a8-kv-bf16-l4",
 ];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no

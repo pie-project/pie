@@ -1,15 +1,16 @@
-# Qwen 4 & Qwen 3.8 Flash Next as programs: `qwen4(c)` is the model a size's
-# entry binds, `c` its dimensions. Hyper-connected streams over gated
-# delta-net layers with a full attention every fourth (its keys picked by a
+# Qwen 4: `def model(size, layers, experts, yarn)` is the program its
+# arguments name (`-a size=35b_a3b`), `qwen4(c)` the model of dimensions `c`
+# (Qwen 3.8 Flash Next's too). Hyper-connected streams over gated delta-net
+# layers with a full attention every fourth (its keys picked by a
 # block-sparse indexer), routed experts beside a shared one at every layer,
 # an n-gram embedding (PLE) at one layer; a multi-token draft head (the part
 # `mtp`) and a vision tower (the part `vision`). Its weights state no dtype:
 # the deployment's precisions hold them, each group as `precisions(target)`
-# lays it out. Read from Transformers' safetensors, ModelOpt's NVFP4 export
-# of them (each expert's e2m1 planes, the n-gram table e4m3 under one
-# scale), mlx_lm's and mlx_vlm's conversions, and mlx-community's later
-# ones. The indexer's projection, four heads scored as one selection, stays
-# whole across tensor-parallel ranks.
+# lays it out. How a release is read onto it (Transformers' safetensors,
+# ModelOpt's NVFP4 export of them, mlx_lm's and mlx_vlm's conversions, and
+# mlx-community's later ones) is `importers/qwen4.star`. The indexer's
+# projection, four heads scored as one selection, stays whole across
+# tensor-parallel ranks.
 
 load("./lib/attn.poem", "attend")
 load("./lib/checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor")
@@ -779,7 +780,8 @@ def read(b, s, c, layout):
 
     read_mixer(reader(b, s, None), "mixer.", norm, trunk("hyper_connection_mixer"), c, False, probing)
 
-def checkpoints(b, s, c):
+def checkpoints(b, s, m):
+    c = m.dims
     # Qwen 4's release holds its ranks, and no `tokenizer.json` beside them.
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tiktoken.model"])
     layers = len(s.layers)
@@ -793,10 +795,13 @@ def checkpoints(b, s, c):
 
     return [format(layout) for layout in LAYOUTS]
 
-def qwen4(c, layers = None, experts = None, yarn = None):
+def qwen4(c, layers = None, experts = None, yarn = None, reads = True):
     """The Qwen 4 model of dimensions `c`, `layers` deep and `experts` wide
     (`c`'s if none: a miniature reads its checkpoint's first layers and
-    experts), its context stretched `yarn` times where a factor is given."""
+    experts), its context stretched `yarn` times where a factor is given.
+    It states how a release is read onto it where `reads`, for a family over
+    it that has no importer of its own; Qwen 4's own is
+    `importers/qwen4.star`."""
     num_layers = layers or c.layers
     num_experts = experts or c.experts
     rope_cfg = _yarn(struct(yarn = yarn), c.yarn_native)
@@ -891,10 +896,11 @@ def qwen4(c, layers = None, experts = None, yarn = None):
             "mtp_fc": dense,
         }
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        checkpoints = (lambda b, s: checkpoints(b, s, struct(dims = c))) if reads else None,
+        dims = c,
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -903,3 +909,76 @@ def qwen4(c, layers = None, experts = None, yarn = None):
         # blocks; over an NVFP4 export's, NVFP4 ones, as each config states.
         acts = {"experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
     )
+
+# Qwen 4 35B-A3B's dimensions (`Qwen/Qwen4-35B-A3B`).
+A3B = dict(
+    layers = 40,
+    vocab = 248320,
+    hidden = 2048,
+    attn_every = 4,
+    q_heads = 16,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    yarn_native = 1048576,
+    mrope_sections = [11, 11, 10],
+    k_heads = 16,
+    v_heads = 32,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    streams = 4,
+    lowrank = 256,
+    experts = 256,
+    top_k = 8,
+    inter = 512,
+    shared_inter = 512,
+    ple_layer = 1,
+    ple_heads_per_ngram = 8,
+    ple_ngram = 3,
+    ple_base_vocab = 10000000,
+    ple_divisible_by = 512,
+    ple_split_parts = 128,
+    ple_seed = 1234,
+    ple_conv_kernel = 4,
+    index_heads = 4,
+    index_head_dim = 128,
+    index_budget = 2048,
+    index_ratio = 4,
+    draft_depth = 2,
+    eos = 248044,
+    norm_eps = 1e-6,
+    vision_depth = 27,
+    vision_hidden = 1152,
+    vision_heads = 16,
+    vision_inter = 4304,
+    vision_patch = 16,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_grid_side = 48,
+    vision_theta = 10000.0,
+    vision_norm_eps = 1e-6,
+    # Its turns are its own (the release's `encoding_qwen4.py`), not Qwen
+    # 3.8's ChatML.
+    tokenizer = QWEN4_TOKENIZER,
+)
+
+# The sizes, by name.
+SIZES = {
+    # Qwen 4 35B-A3B: hyper-connected streams over gated delta-net layers,
+    # routed experts, an n-gram embedding, its MTP head and vision tower.
+    "35b_a3b": struct(**A3B),
+    # Its miniature: four layers and sixteen experts of the whole model's
+    # checkpoint, an n-gram table of its own widths, a two-block tower.
+    "35b_a3b_mini": struct(**dict(A3B, layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8, vision_depth = 2)),
+}
+
+def model(size = "35b_a3b", layers = None, experts = None, yarn = None):
+    """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`
+    routed experts wide where they are given (a miniature reading its
+    checkpoint's first layers and experts); its context stretched `yarn`
+    times where a factor is given."""
+    if size not in SIZES:
+        fail("Qwen 4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return qwen4(SIZES[size], layers = layers, experts = experts, yarn = yarn, reads = False)
