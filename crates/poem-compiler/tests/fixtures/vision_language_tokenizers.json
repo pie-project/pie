@@ -154,8 +154,8 @@
  {
   "source": "microsoft/Florence-2-base, microsoft/Florence-2-large tokenizer.json",
   "entries": [
-   "florence2_base.poem",
-   "florence2_large.poem"
+   "florence2(size=base).poem",
+   "florence2(size=large).poem"
   ],
   "vocab": 50265,
   "kind": "byte_bpe",
