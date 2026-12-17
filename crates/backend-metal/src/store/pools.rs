@@ -3085,14 +3085,15 @@ impl Pools {
     pub fn seats_every_atom(layout: &Layout, shapes: &[(u32, u32)]) -> bool {
         let segment = layout.segment_chunks.max(1);
         let above = layout.free_chunk().div_ceil(segment) * segment;
-        [above, 1 + layout.tables].into_iter().any(|mut first| {
+        [above, 1 + layout.tables].into_iter().any(|start| {
+            let mut first = start;
             for &(atoms, per_chunk) in shapes {
                 let Some(next) = first.checked_add(atoms.div_ceil(per_chunk.max(1))) else {
                     return false;
                 };
                 first = next;
             }
-            first <= layout.bottom_chunks()
+            layout.fits_held_weights(start, first)
         })
     }
 
@@ -3100,6 +3101,7 @@ impl Pools {
     /// of its own; `None` past the pool's bottom (the span's segment is the
     /// activation's).
     fn preseat_from(&self, mut first: u32) -> Option<engine::chunk::WeightResidency> {
+        let start = first;
         let mut resident = Vec::new();
         // A ring-filled shape is the engine's own: none of its atoms is seated.
         for cache in self.weight_caches.iter().filter(|cache| !cache.ringed()) {
@@ -3115,7 +3117,7 @@ impl Pools {
             );
             first = first.checked_add(cache.shape.count.div_ceil(per_chunk))?;
         }
-        (!resident.is_empty() && first <= self.layout.bottom_chunks()).then_some(
+        (!resident.is_empty() && self.layout.fits_held_weights(start, first)).then_some(
             engine::chunk::WeightResidency {
                 staging: Vec::new(),
                 resident,

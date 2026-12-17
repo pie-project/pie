@@ -1321,13 +1321,16 @@ impl PoolRoom<'_> {
         if let Some(ring) = &self.rows.ring {
             layout = layout.with_ring(ring.pieces);
         }
-        let layout = layout
+        let mut layout = layout
             .with_rs(
                 self.rows.rs.as_ref().map_or(0, |rs| rs.bytes),
                 self.rows.rs.as_ref().map_or(0, |rs| rs.tokens),
                 seated.pages_per_slot,
             )?
             .with_act(self.act)?;
+        if self.addressing == Addressing::Refs {
+            layout.state_floor = least;
+        }
         let pages = u64::from(layout.list.map_or(0, |list| list.per_chunk)) * u64::from(total);
         // The state's bytes: the span above them is the fire's, which
         // the accounting already counts.
@@ -4583,7 +4586,21 @@ impl Shell {
 
 #[cfg(test)]
 mod tables {
+    use crate::store::{Pools, layout::Layout};
+
     use super::tables_in_place;
+
+    #[test]
+    fn a_held_table_leaves_room_for_a_sequence() {
+        let chunk = 1 << 20;
+        let mut layout = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, 16)
+            .expect("a ref-addressed sequence")
+            .with_tables(2);
+        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0], 1, 16);
+        // Null, two table chunks and sixteen KV pages leave eight chunks for weights.
+        assert!(Pools::seats_every_atom(&layout, &[(8, 1)]));
+        assert!(!Pools::seats_every_atom(&layout, &[(9, 1)]));
+    }
 
     /// The per-load decision for a held load's token-id tables, a buffer
     /// of 100 chunks: read in place only where seating them is what takes
