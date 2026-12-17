@@ -290,11 +290,10 @@ fn a_head_short_of_state_beside_free_pages_is_funded_by_eviction() {
 }
 
 #[test]
-fn a_wedged_head_short_of_state_alone_still_reclaims_by_restart() {
+fn a_wedged_head_short_of_state_ends_before_the_younger_ask() {
     let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
-    // The head asks for a state slot and no pages: the pages it has
-    // do not cover it, so a stalled fleet with nothing to evict reclaims
-    // the youngest ask rather than waiting on a serve that cannot come.
+    // The head asks for a state slot and no pages: ending the younger ask
+    // frees nothing because it owns neither pages nor a state slot.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let stores = crate::store::registry::get(model, 0);
     let held = stores
@@ -331,19 +330,9 @@ fn a_wedged_head_short_of_state_alone_still_reclaims_by_restart() {
     });
     assert!(planner.is_wedged());
     planner.check_starvation(StarveCause::NoEligibleVictim);
-    planner.with_inner(|inner| {
-        assert!(matches!(
-            inner.queue[&keys[0]].kind,
-            WaitKind::Allocation { outcome: None, .. }
-        ));
-        assert!(matches!(
-            inner.queue[&keys[1]].kind,
-            WaitKind::Allocation {
-                outcome: Some(Err(PlannerError::Starved { .. })),
-                ..
-            }
-        ));
-    });
+    assert_eq!(unfailed(&planner, &keys), 2);
+    plan_after_stall(&planner);
+    head_starved(&planner, &keys);
     stores.rs.lock().unwrap().release_reservation(held);
 }
 
@@ -460,14 +449,25 @@ fn on_its_way_back(planner: &ResidencyPlanner, pid: ProcessId) -> Option<u32> {
     planner.with_inner(|inner| inner.evicting.get(&pid).map(|mark| mark.pages))
 }
 
-fn youngest_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
+fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
+    crate::rt::test_clock::start();
+    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
+    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
+    for _ in 0..2 {
+        planner.plan();
+        planner.tick();
+    }
+    crate::rt::test_clock::stop();
+}
+
+fn head_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     planner.with_inner(|inner| {
         assert!(matches!(
-            inner.queue[&keys[0]].kind,
+            inner.queue[&keys[1]].kind,
             WaitKind::Allocation { outcome: None, .. }
         ));
         assert!(matches!(
-            inner.queue[&keys[1]].kind,
+            inner.queue[&keys[0]].kind,
             WaitKind::Allocation {
                 outcome: Some(Err(PlannerError::Starved { .. })),
                 ..
@@ -476,14 +476,26 @@ fn youngest_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     });
 }
 
-#[test]
-fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
-    // The finished process has left the planner, but its working set still
-    // holds its pages until the teardown drops its resources: nothing fails
-    // while it does. Once the set is released, a stall that remains is a
-    // wedge, and the youngest ask fails as before.
+async fn release_after_stall<T>(planner: &ResidencyPlanner, keys: &[EntryKey], held: T) {
+    for _ in 0..16 {
+        crate::rt::yield_now().await;
+    }
+    assert_eq!(unfailed(planner, keys), keys.len());
+    crate::rt::test_clock::start();
+    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
+    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
+    drop(held);
+    for _ in 0..16 {
+        crate::rt::yield_now().await;
+    }
+    crate::rt::test_clock::stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    planner.arm_drain_task();
     let keys = dry_pool_two_asks(&planner);
     let (pid, ws) = terminate(&planner, leaving(&planner, model, true));
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
@@ -494,19 +506,13 @@ fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
         2,
         "an ask fails while a departure's pages come back"
     );
-    // The release itself pokes the planner, which finds the wedge: no
-    // later event is needed to fail the youngest ask.
-    drop(ws);
+    release_after_stall(&planner, &keys, ws).await;
     assert_eq!(on_its_way_back(&planner, pid), None, "its set is released");
-    youngest_starved(&planner, &keys);
+    head_starved(&planner, &keys);
 }
 
-#[test]
-fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
-    // The departed process's working set is released while a fire still
-    // leases it (a launch can take minutes): its pages come back only when
-    // the lease drops. No clock is involved: the planner waits for the
-    // release itself, so the empty asker does not fail before it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     crate::planner::init_planner(model, 0, ResidencyPlanner::new(departure_pool(model)));
     let planner = crate::planner::planner_for(model, 0).expect("the test model's planner");
@@ -516,22 +522,19 @@ fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     let (pid, ws) = terminate(&planner, gone);
     ws.release();
     drop(ws);
-    for _ in 0..100 {
-        planner.check_starvation(StarveCause::NoSwapRoom);
-    }
+    plan_after_stall(&planner);
     assert_eq!(
         unfailed(&planner, &keys),
         2,
         "an ask fails while the departure's release waits on a fire"
     );
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
-    drop(lease);
+    release_after_stall(&planner, &keys, lease).await;
     assert_eq!(
         on_its_way_back(&planner, pid),
         None,
         "the fire's end releases the working set"
     );
-    planner.check_starvation(StarveCause::NoSwapRoom);
     assert_eq!(
         unfailed(&planner, &keys),
         1,
@@ -644,7 +647,8 @@ fn pages_no_hold_watches_are_not_waited_for() {
     let keys = dry_pool_two_asks(&planner);
     let (pid, _ws) = terminate(&planner, leaving(&planner, model, false));
     assert_eq!(on_its_way_back(&planner, pid), None);
-    youngest_starved(&planner, &keys);
+    plan_after_stall(&planner);
+    head_starved(&planner, &keys);
 }
 
 #[test]
@@ -1392,7 +1396,10 @@ fn a_claimed_holder_is_no_one_s_victim_and_owes_nothing_of_its_own() {
     assert!(planner.holder_moving(holder), "the claim waits for this");
     planner.report_evicted(holder, 3, Default::default());
     assert!(!planner.holder_moving(holder));
+    let process = ProcessId::new_v4();
+    planner.register(process);
     planner.with_inner(|inner| {
+        assert!(inner.reschedule(None, |_| (1, false)));
         assert!(
             !inner.queue.values().any(|waiter| waiter.pid == holder),
             "a holder restores nothing: the process that takes the set does"
@@ -1458,7 +1465,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
     crate::inferlet::process::declare_restartable(pid);
     let keys = park_asks(&planner, pid, &[4]);
     assert!(planner.sole_holder(pid));
-    planner.check_starvation(StarveCause::NoSwapRoom);
+    plan_after_stall(&planner);
     planner.with_inner(|inner| {
         let WaitKind::Allocation {
             outcome: Some(Err(error)),
@@ -1471,14 +1478,14 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             matches!(
                 error,
                 PlannerError::Starved {
-                    cause: StarveCause::SoleHolder,
+                    cause: StarveCause::CannotFreeRoom,
                     ..
                 }
             ),
             "{error}"
         );
         assert!(
-            error.to_string().contains("this process alone holds"),
+            error.to_string().contains("There wasn't enough memory"),
             "{error}"
         );
         assert_eq!(error.code(), Some(super::STARVED));

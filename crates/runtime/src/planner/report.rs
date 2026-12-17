@@ -56,6 +56,10 @@ impl ResidencyPlanner {
     /// given; it stands among the kills in flight, which are no victims and
     /// free its pages as it ends, and the planner looks for the next one.
     pub(super) fn eviction_copy_failed(self: &Arc<Self>, pid: ProcessId, error: &str) {
+        if self.with_counts(|inner| inner.procs.get(&pid).is_some_and(|proc| proc.holder)) {
+            self.stats.eviction_faults.fetch_add(1, Ordering::Relaxed);
+            return self.eviction_failed_inner(pid, false, true);
+        }
         let signal = self.with_inner(|inner| {
             // One that left meanwhile is settled by its departure.
             if !inner.procs.contains_key(&pid) {

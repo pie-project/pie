@@ -109,6 +109,7 @@ impl ResidencyPlanner {
                     .filter(|(pid, proc)| {
                         Some(**pid) != head
                             && proc.admitted
+                            && !proc.holder
                             && holding.contains(*pid)
                             && !inner.killing.contains(*pid)
                             && (proc.state == Residency::Resident) == resident
@@ -117,6 +118,7 @@ impl ResidencyPlanner {
                     .map(|(pid, _)| *pid)
             };
             chosen
+                .filter(|pid| inner.procs.get(pid).is_some_and(|proc| !proc.holder))
                 .filter(|pid| !inner.killing.contains(pid))
                 .or_else(|| lowest(true))
                 .or_else(|| lowest(false))
@@ -134,7 +136,7 @@ impl ResidencyPlanner {
             "planner: tiers_full census: the victim's move against each tier's room"
         );
         let head = self.with_inner(|inner| inner.unmet_head().map(|(_, head)| head.pid));
-        if !self.end_process(victim, tiers) {
+        if !self.end_process(victim, tiers, None) {
             return false;
         }
         tracing::warn!(pid = %victim, head = ?head, reason = %tiers.lead(format!("planner: {tiers}")), "planner: a process fails: every tier is full");
@@ -145,8 +147,22 @@ impl ResidencyPlanner {
     /// allocation's outcome, a bind's or a restore's wait gone from the
     /// queue), and the process is terminated with the error's text, which
     /// its client reads. Whether it failed now (not one failing already).
-    pub(super) fn end_process(self: &Arc<Self>, victim: ProcessId, error: PlannerError) -> bool {
+    pub(super) fn end_process(
+        self: &Arc<Self>,
+        victim: ProcessId,
+        error: PlannerError,
+        request: Option<EntryKey>,
+    ) -> bool {
         let Some((signal, notify)) = self.with_inner(|inner| {
+            if let Some(key) = request {
+                let (head, waiter) = inner.unmet_head()?;
+                if (head.1, waiter.pid) != (key.1, victim)
+                    || !inner.no_work_in_progress()
+                    || !inner.stall_expired(waiter)
+                {
+                    return None;
+                }
+            }
             if inner.killing.contains(&victim) {
                 return None;
             }
@@ -188,7 +204,7 @@ impl ResidencyPlanner {
         }) else {
             return false;
         };
-        let reason = error.lead(format!("planner: {error}"));
+        let reason = error.lead(error.to_string());
         self.stats.starvations.fetch_add(1, Ordering::Relaxed);
         crate::scheduler::worker::notify_process_resume(victim);
         if let Some(signal) = signal {
@@ -326,7 +342,10 @@ impl ResidencyPlanner {
                     && !matches!(waiter.kind, WaitKind::Restore { .. })
             });
             let proc = inner.procs.get(&victim)?;
-            if proc.state != Residency::Resident || inner.killing.contains(&victim) {
+            if proc.state != Residency::Resident
+                || inner.killing.contains(&victim)
+                || (proc.holder && (!proc.idle || inner.prepare_blocked.contains(&victim)))
+            {
                 return None;
             }
             let wake = inner.begin_eviction(victim, expected);
@@ -481,7 +500,7 @@ impl ResidencyPlanner {
         // A victim that alone holds anything in the pool, with nothing of
         // it running, replays into the same stall: it fails, not restarts.
         let cause = match self.with_inner(|inner| inner.queue.get(&victim_key).map(|w| w.pid)) {
-            Some(victim) if self.sole_holder(victim) => StarveCause::SoleHolder,
+            Some(victim) if self.sole_holder(victim) => StarveCause::CannotFreeRoom,
             _ => cause,
         };
         // The head itself picked, short only of room others hold that no
@@ -501,7 +520,7 @@ impl ResidencyPlanner {
                 .get(&victim_key)
                 .map(|victim| victim.kv_need() <= total)
         });
-        if cause != StarveCause::SoleHolder && victim_fits_alone == Some(true) {
+        if victim_fits_alone == Some(true) {
             return;
         }
         let (rs_free, rs_total) = self.port.rs_stats();
@@ -546,7 +565,7 @@ impl ResidencyPlanner {
         });
         if let Some((notify, victim_pid)) = notify {
             self.stats.starvations.fetch_add(1, Ordering::Relaxed);
-            let restarting = cause != StarveCause::SoleHolder
+            let restarting = cause != StarveCause::CannotFreeRoom
                 && crate::inferlet::process::request_restart(victim_pid);
             if restarting {
                 self.stats
