@@ -1703,7 +1703,7 @@ mod tests {
         let cases = [
             ("gemma4_e4b_mini_l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
             (
-                "qwen38_flash_next_mini-bf16-kv-bf16",
+                "qwen38_flash_next(size=mini)-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
             ),
             (
@@ -2014,7 +2014,7 @@ mod tests {
                 "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
                 24u32,
             ),
-            ("qwen38_flash_next_mini-bf16-kv-bf16", 4u32),
+            ("qwen38_flash_next(size=mini)-bf16-kv-bf16", 4u32),
             (
                 "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,

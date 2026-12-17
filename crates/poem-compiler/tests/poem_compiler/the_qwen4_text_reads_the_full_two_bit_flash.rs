@@ -1,4 +1,4 @@
-const DEPLOYMENT: &str = "qwen38-flash-next-u4g64-u2g128-kv-bf16";
+const DEPLOYMENT: &str = "qwen38_flash_next-u4g64-kv-bf16";
 
 #[test]
 fn the_full_row_emits_the_gather_the_planner_keys_on() {
