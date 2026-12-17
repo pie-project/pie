@@ -95,16 +95,12 @@ fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-/// A program, by its architecture and arguments, imported to the target
-/// they state, or as the checkpoint is stored where they state no
-/// `weights`.
+/// A program, by its architecture and the arguments its `def model(...)`
+/// is called with, whose canonical artifact an import writes: each weight
+/// as the program declares it, for no deployment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecTarget {
     pub arch: runtime::arch::Arch,
-    pub weights: Option<String>,
-    pub kv: Option<String>,
-    pub parts: Vec<String>,
-    pub drafter: Option<String>,
     /// The importer reading the release onto the architecture
     /// (`--importer`); none named, the entry's own reads.
     pub importer: Option<PathBuf>,
@@ -125,56 +121,22 @@ fn table_of(args: &poem::Args) -> toml::Table {
         .collect()
 }
 
-/// The kv dtype `spec` states.
-fn kv_of(spec: &SpecTarget) -> Result<Option<poem::Dtype>> {
-    let Some(kv) = &spec.kv else { return Ok(None) };
-    poem::star::dtype_of(kv)
-        .map(Some)
-        .ok_or_else(|| anyhow!("-a kv_dtype={kv}: no dtype is so spelled"))
-}
-
 /// The program `spec` names reading `opened` as it is stored
-/// (`Deployment::of_program`), as one no flag names is, and served by this
-/// process so the import finds it by its name: that name.
+/// (`Deployment::of_program`), served by this process so the import finds it
+/// by its name: that name. Its drafter and kv are the program's own, as its
+/// arguments state them: an import reads no deployment's.
 fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<String> {
     let entry = &spec.arch.file;
-    let kv = kv_of(spec)?;
     let program = spec
         .arch
         .open()
         .map_err(|why| anyhow!("--arch {}", why.0))?;
     let stem = entry_stem(program.entry());
-    let drafter = spec.drafter.as_deref();
     let deployment =
-        runtime::catalog::Deployment::of_program(program, &stem, opened, drafter, kv, 1, 1)
+        runtime::catalog::Deployment::of_program(program, &stem, opened, None, None, 1, 1)
             .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
     runtime::catalog::serve(deployment);
     Ok(stem)
-}
-
-/// The program `spec` names imported to its target at `weights`
-/// (`Deployment::of_target`), served by this process so the import finds it
-/// by its name: that name.
-fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
-    let entry = &spec.arch.file;
-    let weights = poem::star::precision_of(weights)
-        .ok_or_else(|| anyhow!("-a precision={weights}: no precision is so spelled"))?;
-    let kv = kv_of(spec)?.unwrap_or(poem::Dtype::Bf16);
-    let program = spec
-        .arch
-        .open()
-        .map_err(|why| anyhow!("--arch {}", why.0))?;
-    let deploy = poem::star::Deploy {
-        weights: vec![weights],
-        parts: spec.parts.clone(),
-        drafter: spec.drafter.clone(),
-        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, kv)
-    };
-    let deployment = runtime::catalog::Deployment::of_target(program, deploy)
-        .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
-    let name = deployment.name.clone();
-    runtime::catalog::serve(deployment);
-    Ok(name)
 }
 
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
@@ -183,14 +145,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let mut named = None;
     let mut picked = "named by --arch".to_string();
     let importer = args.spec.as_ref().and_then(|spec| spec.importer.clone());
-    // One stating no weights is read from the checkpoint, once it is open.
-    let mut as_stored = None;
-    if let Some(spec) = args.spec.take() {
-        match &spec.weights {
-            Some(weights) => named = Some((serve_spec(&spec, weights)?, spec.arch)),
-            None => as_stored = Some(spec),
-        }
-    }
+    // Read from the checkpoint as it is stored, once it is open.
+    let as_stored = args.spec.take();
     let mut source = resolve_source(&args.source)?;
     if consuming_marker(&source.path).is_file() {
         bail!(
@@ -2659,10 +2615,6 @@ MODEL = model(
                 source: snapshot.to_string_lossy().into_owned(),
                 spec: Some(SpecTarget {
                     arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                    weights: None,
-                    kv: None,
-                    parts: Vec::new(),
-                    drafter: None,
                     importer: None,
                 }),
                 out: Some(artifact.clone()),
@@ -2730,10 +2682,6 @@ MODEL = model(
                 source: gguf.to_string_lossy().into_owned(),
                 spec: Some(SpecTarget {
                     arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                    weights: None,
-                    kv: None,
-                    parts: Vec::new(),
-                    drafter: None,
                     importer: None,
                 }),
                 out: Some(artifact.clone()),
@@ -2802,18 +2750,14 @@ MODEL = model(
         file.extend(std::iter::repeat_n(0u8, 4096));
         std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
 
-        // To a target, and, none stated, as the checkpoint is stored.
-        for weights in [Some("bf16"), None] {
+        // Each weight as the program declares it: no target.
+        {
             let artifact = home.path().join("tiny.zt");
             run(
                 ImportOptions {
                     source: snapshot.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
                         arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                        weights: weights.map(str::to_string),
-                        kv: None,
-                        parts: Vec::new(),
-                        drafter: None,
                         importer: None,
                     }),
                     out: Some(artifact.clone()),
@@ -2976,10 +2920,6 @@ MODEL = model(
                     source: dir.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
                         arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                        weights: None,
-                        kv: None,
-                        parts: Vec::new(),
-                        drafter: None,
                         importer: None,
                     }),
                     out: Some(artifact.clone()),
