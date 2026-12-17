@@ -1,5 +1,6 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
+mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;
 mod a_fold_and_the_next_pre_mix_land_as_one_op;
 mod a_fused_kernel_replaces_what_its_pattern_matches;

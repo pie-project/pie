@@ -189,3 +189,72 @@ fn qwen3_next_reads_its_release_whole() {
     .release();
     reads_whole("qwen3_next.poem", &["size=80b_a3b_mini"], &release);
 }
+
+/// A Llama trunk under `model.`: `n` layers of width `h`, `q` and `kv`
+/// heads of `hd`, an MLP `inter` wide, its table `vocab` rows, and its head
+/// where `head`.
+#[allow(clippy::too_many_arguments)]
+fn llama_trunk(
+    n: usize,
+    vocab: usize,
+    h: usize,
+    q: usize,
+    kv: usize,
+    hd: usize,
+    inter: usize,
+    head: bool,
+) -> Tensors {
+    let mut t = Tensors::new("");
+    t.put("model.embed_tokens.weight", &[vocab, h]);
+    t.put("model.norm.weight", &[h]);
+    if head {
+        t.linear("lm_head", vocab, h);
+    }
+    for l in 0..n {
+        let s = format!("model.layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[h]);
+        t.linear(format!("{s}self_attn.q_proj"), q * hd, h);
+        t.linear(format!("{s}self_attn.k_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.v_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.o_proj"), h, q * hd);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[h]);
+        t.linear(format!("{s}mlp.gate_proj"), inter, h);
+        t.linear(format!("{s}mlp.up_proj"), inter, h);
+        t.linear(format!("{s}mlp.down_proj"), h, inter);
+    }
+    t
+}
+
+#[test]
+fn mistral3_reads_its_release_whole() {
+    let release = llama_trunk(2, 131_072, 4096, 32, 8, 128, 12288, true).release();
+    reads_whole(
+        "mistral3.poem",
+        &["size=ministral_8b", "layers=2"],
+        &release,
+    );
+}
+
+#[test]
+fn phi4_reads_its_release_whole() {
+    let (vocab, h, q, kv, hd, inter) = (32768, 1024, 8, 2, 128, 2048);
+    let mut t = Tensors::new("");
+    t.put("model.embed_tokens.weight", &[vocab, h]);
+    t.put("model.norm.weight", &[h]);
+    for l in 0..4 {
+        let s = format!("model.layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[h]);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[h]);
+        t.linear(format!("{s}self_attn.qkv_proj"), (q + 2 * kv) * hd, h);
+        t.linear(format!("{s}self_attn.o_proj"), h, q * hd);
+        t.linear(format!("{s}mlp.gate_up_proj"), 2 * inter, h);
+        t.linear(format!("{s}mlp.down_proj"), h, inter);
+    }
+    reads_whole("phi4.poem", &["size=mini_sim"], &t.release());
+}
+
+#[test]
+fn nanbeige4_reads_its_release_whole() {
+    let release = llama_trunk(2, 166_144, 3072, 48, 8, 128, 10752, true).release();
+    reads_whole("nanbeige4.poem", &["size=3b", "layers=2"], &release);
+}

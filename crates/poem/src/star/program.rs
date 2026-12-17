@@ -1645,6 +1645,12 @@ impl Program {
                         groups: Vec::new(),
                     });
                 }
+                // A weight whose values the program states is pushed from
+                // them (above), not read again as stored.
+                reads.retain(|read| match read {
+                    formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
+                    _ => true,
+                });
                 return build(reads);
             }
             formats::READS.with(|r| r.borrow_mut().clear());
@@ -2294,16 +2300,60 @@ impl Program {
             return Ok(None);
         };
         // (a target of no groups, which the model's policy lays out as is)
-        let stated = self
-            .model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model")
-            .precisions
-            .to_value();
-        if affine_group(target).is_none() && stated.is_none() {
+        if affine_group(target).is_none() && self.frozen_model().precisions.to_value().is_none() {
             return Ok(None);
         }
+        self.first_laid(knobs, |path, leaf, dtype| {
+            if leaf.dtype.is_some() {
+                return None;
+            }
+            let group = affine_group(dtype)?;
+            let k = *leaf.kind.shape().last()?;
+            (!k.is_multiple_of(group)).then(|| {
+                format!(
+                    "`{path}` contracts over {k}, which is not a whole number of the \
+                     {group}-code groups {dtype:?} holds it in"
+                )
+            })
+        })
+    }
+
+    /// The first weight the program declares at a quantized dtype that
+    /// `knobs`' target would lay out at another quantized one (its group's
+    /// dtype as the model's `precisions(target)` states it, else the
+    /// target), named with both: the declaration holds the weight, so a
+    /// target quantizing it otherwise is refused, never silently passed
+    /// over. A weight declared at a compute dtype (`dtype.bf16`), or a
+    /// target laying it out at one, is no conflict. `None` where there is
+    /// none, or no target.
+    pub fn contradicted(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
+        if knobs.weights.is_none() {
+            return Ok(None);
+        }
+        let quantized = |dtype: Dtype| crate::compute_dtype(dtype) != Some(dtype);
+        self.first_laid(knobs, |path, leaf, laid| {
+            let declared = leaf.dtype?.dtype;
+            (quantized(declared) && quantized(laid) && declared != laid).then(|| {
+                format!(
+                    "`{path}` is declared at {declared:?}, and the target would hold it \
+                     at {laid:?}"
+                )
+            })
+        })
+    }
+
+    /// The first finding `visit` makes of a leaf weight of a part `knobs`
+    /// serves and `knobs.precisions` holds none of, given the dtype its
+    /// target lays it out at: its group's as the model's `precisions(target)`
+    /// states it, else the target. `None` with no target.
+    fn first_laid(
+        &self,
+        knobs: &Knobs,
+        mut visit: impl FnMut(&str, &crate::star::module::DeferredLeaf, Dtype) -> Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(target) = knobs.weights else {
+            return Ok(None);
+        };
         let knobs = self.resolved(knobs);
         let (_, _, model) = evaluate(
             &self.source,
@@ -2330,28 +2380,16 @@ impl Program {
         leaves(state, "", &mut found);
         for (path, leaf) in found {
             let under = |field: &&String| path == **field || path.starts_with(&format!("{field}."));
-            if leaf.dtype.is_some()
-                || knobs.precisions.contains_key(&path)
-                || unserved.iter().any(under)
-            {
+            if knobs.precisions.contains_key(&path) || unserved.iter().any(under) {
                 continue;
             }
-            let dtype = leaf
+            let laid = leaf
                 .group
                 .as_ref()
                 .and_then(|g| policy.get(g))
                 .map_or(target, |p| p.dtype);
-            let Some(group) = affine_group(dtype) else {
-                continue;
-            };
-            let shape = leaf.kind.shape();
-            if let Some(&k) = shape.last()
-                && !k.is_multiple_of(group)
-            {
-                return Ok(Some(format!(
-                    "`{path}` contracts over {k}, which is not a whole number of the \
-                     {group}-code groups {dtype:?} holds it in"
-                )));
+            if let Some(why) = visit(&path, leaf, laid) {
+                return Ok(Some(why));
             }
         }
         Ok(None)
