@@ -1,0 +1,214 @@
+[
+ {
+  "name": "system_user",
+  "template": "v7",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a terse assistant."
+   },
+   {
+    "role": "user",
+    "content": "Name the capital of France."
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[SYSTEM_PROMPT]You are a terse assistant.[/SYSTEM_PROMPT][INST]Name the capital of France.[/INST]"
+ },
+ {
+  "name": "multi_turn",
+  "template": "v7",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Answer in one word."
+   },
+   {
+    "role": "user",
+    "content": "Capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "Paris"
+   },
+   {
+    "role": "user",
+    "content": "And of Italy?"
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[SYSTEM_PROMPT]Answer in one word.[/SYSTEM_PROMPT][INST]Capital of France?[/INST]Paris</s>[INST]And of Italy?[/INST]"
+ },
+ {
+  "name": "untrimmed",
+  "template": "v7",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  Be brief. \n"
+   },
+   {
+    "role": "user",
+    "content": "  hi there \n\n"
+   },
+   {
+    "role": "assistant",
+    "content": " Hello! \n"
+   },
+   {
+    "role": "user",
+    "content": "\nbye "
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[SYSTEM_PROMPT]  Be brief. \n[/SYSTEM_PROMPT][INST]  hi there \n\n[/INST] Hello! \n</s>[INST]\nbye [/INST]"
+ },
+ {
+  "name": "system_assistant_last",
+  "template": "v7",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   }
+  ],
+  "cue": false,
+  "expected": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hi.[/INST]Hello.</s>"
+ },
+ {
+  "name": "user_only",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]What is the capital of France?[/INST]"
+ },
+ {
+  "name": "system_user",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a terse assistant."
+   },
+   {
+    "role": "user",
+    "content": "Name the capital of France."
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]You are a terse assistant.\n\nName the capital of France.[/INST]"
+ },
+ {
+  "name": "multi_turn",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Answer in one word."
+   },
+   {
+    "role": "user",
+    "content": "Capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "Paris"
+   },
+   {
+    "role": "user",
+    "content": "And of Italy?"
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]Capital of France?[/INST]Paris</s>[INST]Answer in one word.\n\nAnd of Italy?[/INST]"
+ },
+ {
+  "name": "no_system_multi",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi!"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello. How can I help?"
+   },
+   {
+    "role": "user",
+    "content": "Count to three."
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]Hi![/INST]Hello. How can I help?</s>[INST]Count to three.[/INST]"
+ },
+ {
+  "name": "untrimmed",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  Be brief. \n"
+   },
+   {
+    "role": "user",
+    "content": "  hi there \n\n"
+   },
+   {
+    "role": "assistant",
+    "content": " Hello! \n"
+   },
+   {
+    "role": "user",
+    "content": "\nbye "
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]  hi there \n\n[/INST] Hello! \n</s>[INST]  Be brief. \n\n\n\nbye [/INST]"
+ },
+ {
+  "name": "unicode",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Wie heißt die Hauptstadt von Japan? 東京 ✓"
+   }
+  ],
+  "cue": true,
+  "expected": "<s>[INST]Wie heißt die Hauptstadt von Japan? 東京 ✓[/INST]"
+ },
+ {
+  "name": "system_assistant_last",
+  "template": "v3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   }
+  ],
+  "cue": false,
+  "expected": "<s>[INST]Hi.[/INST]Hello.</s>"
+ }
+]

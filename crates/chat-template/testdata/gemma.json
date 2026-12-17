@@ -1,0 +1,174 @@
+[
+ {
+  "name": "user_only",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nWhat is the capital of France?<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "system_user",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a terse assistant."
+   },
+   {
+    "role": "user",
+    "content": "Name the capital of France."
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nYou are a terse assistant.\n\nName the capital of France.<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "multi_turn",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Answer in one word."
+   },
+   {
+    "role": "user",
+    "content": "Capital of France?"
+   },
+   {
+    "role": "assistant",
+    "content": "Paris"
+   },
+   {
+    "role": "user",
+    "content": "And of Italy?"
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nAnswer in one word.\n\nCapital of France?<end_of_turn>\n<start_of_turn>model\nParis<end_of_turn>\n<start_of_turn>user\nAnd of Italy?<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "no_system_multi",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi!"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello. How can I help?"
+   },
+   {
+    "role": "user",
+    "content": "Count to three."
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nHi!<end_of_turn>\n<start_of_turn>model\nHello. How can I help?<end_of_turn>\n<start_of_turn>user\nCount to three.<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "untrimmed",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  Be brief. \n"
+   },
+   {
+    "role": "user",
+    "content": "  hi there \n\n"
+   },
+   {
+    "role": "assistant",
+    "content": " Hello! \n"
+   },
+   {
+    "role": "user",
+    "content": "\nbye "
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\n  Be brief. \n\n\nhi there<end_of_turn>\n<start_of_turn>model\nHello!<end_of_turn>\n<start_of_turn>user\nbye<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "unicode",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Wie heißt die Hauptstadt von Japan? 東京 ✓"
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nWie heißt die Hauptstadt von Japan? 東京 ✓<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "system_assistant_last",
+  "template": "gemma3",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi."
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   }
+  ],
+  "cue": false,
+  "expected": "<bos><start_of_turn>user\nBe brief.\n\nHi.<end_of_turn>\n<start_of_turn>model\nHello.<end_of_turn>\n"
+ },
+ {
+  "name": "user_only",
+  "template": "gemma2",
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France?"
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nWhat is the capital of France?<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "no_system_multi",
+  "template": "gemma2",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi!"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello. How can I help?"
+   },
+   {
+    "role": "user",
+    "content": "Count to three."
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nHi!<end_of_turn>\n<start_of_turn>model\nHello. How can I help?<end_of_turn>\n<start_of_turn>user\nCount to three.<end_of_turn>\n<start_of_turn>model\n"
+ },
+ {
+  "name": "unicode",
+  "template": "gemma2",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Wie heißt die Hauptstadt von Japan? 東京 ✓"
+   }
+  ],
+  "cue": true,
+  "expected": "<bos><start_of_turn>user\nWie heißt die Hauptstadt von Japan? 東京 ✓<end_of_turn>\n<start_of_turn>model\n"
+ }
+]

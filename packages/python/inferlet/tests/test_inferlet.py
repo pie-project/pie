@@ -271,6 +271,18 @@ class TestChatFillers:
         assert chat.open() == [1, 0, 0]
         assert chat.system_user("s", "u") == [1, ord("s"), 0, 0, 3, ord("u")]
 
+    def test_system_user_folds_where_the_template_has_no_system_turn(self):
+        import wit_world.imports.chat as raw
+        from inferlet import chat
+
+        assert chat.place_of_system() == "turn"
+        raw.place = raw.SystemPlace.FIRST_USER
+        try:
+            assert chat.place_of_system() == "first_user"
+            assert chat.system_user("s", "u") == [0, 4, ord("s"), ord("u")]
+        finally:
+            raw.place = raw.SystemPlace.TURN
+
 
 class TestChatDecoder:
     def teardown_method(self):

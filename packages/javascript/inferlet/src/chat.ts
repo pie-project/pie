@@ -42,14 +42,37 @@ export function firstUser(message: string): Uint32Array {
   return _chat.firstUser(message);
 }
 
+/** Where the template writes a conversation's leading system message:
+ *  `'turn'` (`open` writes it), `'first-user'` or `'last-user'` (inside that
+ *  user turn, written by `userWithSystem`). */
+export type SystemPlace = _chat.SystemPlace;
+
+/** Where the model's template writes the leading system message. */
+export function placeOfSystem(): SystemPlace {
+  return _chat.placeOfSystem();
+}
+
+/** A user turn that carries the conversation's system message, as a
+ *  template that folds it into one writes them together; without the
+ *  conversation's `prefix`. */
+export function userWithSystem(system: string, message: string): Uint32Array {
+  return _chat.userWithSystem(system, message);
+}
+
 /**
  * A system message, then the first user turn: `open` with the message and
  * no tools, then `user` (or `firstUser` where the template opened with
- * nothing).
+ * nothing); where the template folds the system message into the user turn
+ * (`placeOfSystem`), `prefix` then `userWithSystem`.
  */
 export function systemUser(system: string, message: string): Uint32Array {
-  const opened = open(system);
-  const turn = opened.length ? user(message) : firstUser(message);
+  const folds = placeOfSystem() !== 'turn';
+  const opened = folds ? prefix() : open(system);
+  const turn = folds
+    ? userWithSystem(system, message)
+    : opened.length
+      ? user(message)
+      : firstUser(message);
   const tokens = new Uint32Array(opened.length + turn.length);
   tokens.set(opened);
   tokens.set(turn, opened.length);

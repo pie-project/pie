@@ -14,6 +14,7 @@ pub const FORMATS: &[&str] = &[
     "minicpm",
     "harmony",
     "gemma",
+    "gemma3",
     "gigachat",
     "deepseek",
     "dots",
@@ -31,6 +32,7 @@ pub const FORMATS: &[&str] = &[
     "minimax2",
     "hy",
     "llama",
+    "mistral",
     "qwen3_coder",
     "qwen4",
     "lines",
@@ -125,7 +127,7 @@ impl Spec {
             "raw" => &["stop"],
             "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
             | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
-            | "qwen3_coder" | "qwen4" | "gigachat" | "phi" => &[],
+            | "qwen3_coder" | "qwen4" | "gigachat" | "phi" | "gemma3" | "mistral" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",
@@ -209,6 +211,8 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
             &spec.stop,
         )?),
         "phi" => Arc::new(crate::phi::Phi::try_new(tokenizer)?),
+        "gemma3" => Arc::new(crate::gemma3::Gemma3::try_new(tokenizer)?),
+        "mistral" => Arc::new(crate::mistral::Mistral::try_new(tokenizer)?),
         "raw" => Arc::new(crate::raw::Raw::new(tokenizer, &spec.stop)),
         _ => unreachable!("checked above"),
     })

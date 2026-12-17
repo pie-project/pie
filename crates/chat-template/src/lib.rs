@@ -9,8 +9,11 @@ pub mod deepseek;
 pub mod dots;
 pub mod ergo;
 pub mod gemma;
+pub mod gemma3;
 pub mod gigachat;
 pub mod glm;
+#[cfg(test)]
+pub(crate) mod golden;
 pub mod harmony;
 pub mod hy;
 pub mod inkling;
@@ -22,6 +25,7 @@ pub mod llama;
 pub mod mimo;
 pub mod minimax;
 pub mod minimax2;
+pub mod mistral;
 pub mod phi;
 pub mod qwen3_coder;
 pub mod qwen4;
@@ -58,6 +62,22 @@ pub fn specials<S: AsRef<str>>(tokenizer: &Tokenizer, markers: &[S]) -> Result<V
         .iter()
         .map(|marker| special(tokenizer, marker.as_ref()))
         .collect()
+}
+
+/// Where a template writes a conversation's leading system message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemPlace {
+    /// In a turn of its own ([`Instruct::open`]).
+    #[default]
+    Turn,
+    /// Inside the conversation's first user turn
+    /// ([`Instruct::user_with_system`]): Gemma 2 and 3, whose templates have
+    /// no system role.
+    FirstUser,
+    /// Inside the conversation's last message when that is a user turn, and
+    /// nowhere otherwise ([`Instruct::user_with_system`]): Mistral's V3
+    /// templates, whose vocabulary has no system markers.
+    LastUser,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +147,25 @@ pub trait Instruct: Send + Sync {
     }
 
     fn assistant(&self, msg: &str) -> Vec<u32>;
+
+    /// Where the template writes a conversation's leading system message:
+    /// for [`SystemPlace::Turn`] the caller opens with it ([`Instruct::open`]);
+    /// otherwise it writes the user turn [`SystemPlace`] names with
+    /// [`Instruct::user_with_system`] and opens with none.
+    fn system_place(&self) -> SystemPlace {
+        SystemPlace::Turn
+    }
+
+    /// A user turn that carries the conversation's system message, as a
+    /// template that folds it into one writes them together
+    /// ([`Instruct::system_place`]); without the conversation's
+    /// [`Instruct::prefix`]. Where the system message has a turn of its own,
+    /// that turn then the user's.
+    fn user_with_system(&self, system: &str, msg: &str) -> Vec<u32> {
+        let mut tokens = self.system(system);
+        tokens.extend(self.user(msg));
+        tokens
+    }
 
     fn cue(&self) -> Vec<u32>;
 

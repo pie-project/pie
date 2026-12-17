@@ -39,6 +39,14 @@ class ReasoningEffort(Enum):
     MEDIUM = 1
     LOW = 2
 
+class SystemPlace(Enum):
+    """
+    Where the template writes a conversation's leading system message.
+    """
+    TURN = 0
+    FIRST_USER = 1
+    LAST_USER = 2
+
 class Decoder:
     """
     Classifies generated tokens.
@@ -91,6 +99,20 @@ def open(system: Optional[str], tools: List[str], effort: Optional[ReasoningEffo
     of a request the model answers with thinking (`none` for one it
     answers without). Some templates fold the tools, or the effort, into
     the system turn, so this is the one way to open with them.
+    """
+    raise NotImplementedError
+def place_of_system() -> SystemPlace:
+    """
+    Where the template writes the leading system message. For `turn`,
+    `open` writes it; otherwise open with none, and write the user turn
+    this names with `user-with-system`.
+    """
+    raise NotImplementedError
+def user_with_system(system: str, message: str) -> List[int]:
+    """
+    A user turn that carries the conversation's system message, as a
+    template that folds it into one writes them together; without the
+    conversation's `prefix`.
     """
     raise NotImplementedError
 def cue() -> List[int]:

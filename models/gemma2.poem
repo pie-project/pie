@@ -8,7 +8,8 @@ load("//lib/attn.poem", "attend", "logit_softcap")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "geglu", "rmsnorm")
 
-TEMPLATE = template("lines", bos = "<bos>", eos = "<end_of_turn>", stop = ["<end_of_turn>", "<eos>"])
+# Gemma 2 and 3 share their turns: `<start_of_turn>{role}` … `<end_of_turn>`.
+TEMPLATE = template("gemma3")
 TOKENIZER = tokenizer(markers = [["<eos>", "<end_of_turn>"], ["<bos>", "<start_of_turn>"]])
 
 SPECS = [
