@@ -5,14 +5,15 @@
 //! are read out unsplit.
 
 use poem::Platform;
-use poem::star::{Knobs, Program, Source};
+use poem::star::Knobs;
 
 #[test]
 fn a_miniature_cut_short_of_its_shared_tail_traces() {
-    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let source = Source::dir(&models);
-    for (entry, layers) in [("gemma4_e4b_mini_l30.poem", 24), ("gemma4_e2b.poem", 6)] {
-        let program = Program::open(&source, entry).unwrap_or_else(|why| panic!("{why:#}"));
+    for (entry, layers) in [
+        ("gemma4(layers=30,size=e4b,vision=false)", 24),
+        ("gemma4(size=e2b)", 6),
+    ] {
+        let program = crate::programs::program(entry);
         let knobs = Knobs {
             layers: Some(layers),
             ..Knobs::default()

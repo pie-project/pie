@@ -44,7 +44,7 @@ const NO_TEXT: &[&str] = &[
     "xlm_roberta(size=bge_reranker_v2_m3)",
     "florence2",
     "flux3",
-    "gemma4_diffusion_26b_a4b",
+    "gemma4_diffusion",
     "granite_docling",
     "hunyuan3_image",
     "hunyuan_video",

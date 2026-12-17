@@ -1001,7 +1001,7 @@ fn a_scattered_dense_pool_serves_the_same_logits() {
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l1", false);
+    check("gemma4(layers=1,size=e4b,vision=false)", false);
 }
 
 #[test]

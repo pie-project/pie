@@ -704,9 +704,9 @@ pub(crate) const SHIPPING: [&str; 9] = [
     "qwen35(size=d9b)-bf16-kv-bf16",
     "qwen3-8b-bf16-kv-bf16",
     "llama3(size=8b)-bf16-kv-bf16",
-    "gemma4-e2b-bf16-kv-bf16",
-    "gemma4-e4b-bf16-kv-bf16",
-    "gemma4-12b-bf16-kv-bf16",
+    "gemma4(size=e2b)-bf16-kv-bf16",
+    "gemma4(size=e4b)-bf16-kv-bf16",
+    "gemma4(size=12b)-bf16-kv-bf16",
     "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
 ];
 
@@ -745,8 +745,8 @@ mod tests {
     /// model's.
     #[test]
     fn a_vision_deployment_plans_its_language_model() {
-        let want = searched("gemma4-e4b-bf16-kv-bf16").plan;
-        let got = searched("gemma4-e4b-vision-bf16-kv-bf16").plan;
+        let want = searched("gemma4(size=e4b)-bf16-kv-bf16").plan;
+        let got = searched("gemma4(size=e4b)-vision-bf16-kv-bf16").plan;
         assert_eq!(
             serde_json::to_value(&got).unwrap(),
             serde_json::to_value(&want).unwrap()
@@ -762,9 +762,9 @@ mod tests {
             ("qwen35(size=d4b)-bf16-kv-bf16", KernelSet::Own),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", KernelSet::Own),
             ("qwen3-8b-bf16-kv-bf16", KernelSet::Own),
-            ("gemma4-e2b-bf16-kv-bf16", KernelSet::Shared),
-            ("gemma4-e4b-bf16-kv-bf16", KernelSet::Shared),
-            ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
+            ("gemma4(size=e2b)-bf16-kv-bf16", KernelSet::Shared),
+            ("gemma4(size=e4b)-bf16-kv-bf16", KernelSet::Shared),
+            ("gemma4(size=12b)-bf16-kv-bf16", KernelSet::Windows),
             (
                 "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 KernelSet::Experts,
@@ -779,7 +779,7 @@ mod tests {
                 "{name}"
             );
             // (E4B's KV of a unit count its layer kinds divide holds 3584)
-            let positions = if name.starts_with("gemma4-e4b") {
+            let positions = if name.starts_with("gemma4(size=e4b)") {
                 3584
             } else {
                 4096
@@ -865,7 +865,7 @@ mod tests {
     /// tiles alone, 128 B as linked) find no partition, and its search keeps 128 rows.
     #[test]
     fn a_shared_weight_image_counts_its_code_paths() {
-        let p = searched("gemma4-e2b-bf16-kv-bf16").plan;
+        let p = searched("gemma4(size=e2b)-bf16-kv-bf16").plan;
         assert!(
             p.partition.kv_rows.is_power_of_two(),
             "{}",
@@ -875,7 +875,7 @@ mod tests {
             set: "PY=96,NEG=43".into(),
             ..Ask::default()
         };
-        let e = plan(&trace("gemma4-e2b-bf16-kv-bf16"), &ask).unwrap_err();
+        let e = plan(&trace("gemma4(size=e2b)-bf16-kv-bf16"), &ask).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
     }
 

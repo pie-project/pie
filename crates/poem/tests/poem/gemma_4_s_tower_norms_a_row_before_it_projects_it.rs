@@ -44,7 +44,7 @@ fn normed(trace: &Trace, v: ValueId) -> bool {
 
 #[test]
 fn gemma_4_s_tower_norms_a_row_before_it_projects_it() {
-    let trace = trace("gemma4_e2b.poem");
+    let trace = trace("gemma4.poem");
     let projection = (trace.params.iter())
         .position(|p| p.name == "tower.projection")
         .unwrap_or_else(|| panic!("no `tower.projection`"));

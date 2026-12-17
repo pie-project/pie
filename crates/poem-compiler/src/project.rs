@@ -1675,17 +1675,19 @@ mod tests {
     #[test]
     fn shared_tail_cut_forbidden_keeps_shared_cache_together() {
         // Real Gemma 4 E4B model has shared_tail (layers 24..42 borrow earlier KV caches).
-        let dep = crate::catalog::deployment("gemma4_e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b-bf16-kv-bf16 in catalog");
-        let trace = dep.recorded(Platform::Cuda).expect("trace gemma4-e4b");
+        let dep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b)-bf16-kv-bf16 in catalog");
+        let trace = dep
+            .recorded(Platform::Cuda)
+            .expect("trace gemma4(size=e4b)");
 
         let forbidden = find_cut_forbidden_intervals(&trace);
         assert!(
             !forbidden.is_empty(),
-            "gemma4-e4b must detect shared_tail cut-forbidden intervals"
+            "gemma4(size=e4b) must detect shared_tail cut-forbidden intervals"
         );
 
-        let stages = partition_stages(&trace, 2).expect("partition gemma4-e4b into 2 stages");
+        let stages = partition_stages(&trace, 2).expect("partition gemma4(size=e4b) into 2 stages");
         assert_eq!(stages.len(), 2);
         let cut_layer = stages[1].layer_start;
         for &(lo, hi) in &forbidden {
@@ -1701,7 +1703,10 @@ mod tests {
         // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP),
         // DeepSeek-V4.1 (mHC + MoE + MLA).
         let cases = [
-            ("gemma4_e4b_mini_l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
+            (
+                "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+                MeshPlan::new(2, 2, 1),
+            ),
             (
                 "qwen38_flash_next(size=mini)-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
@@ -1778,7 +1783,7 @@ mod tests {
 
     #[test]
     fn stage_builder_rejects_unmapped_op_and_tracks_head_vs_tail_costs() {
-        let dep = crate::catalog::deployment("gemma4_e4b_mini_l6-bf16-kv-bf16")
+        let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
         let whole = dep.recorded(Platform::Cuda).unwrap();
         let (node_layers, total_layers) = effective_node_layers(&whole);
@@ -1811,7 +1816,7 @@ mod tests {
 
     #[test]
     fn project_filters_banks_shifts_cover_hints_and_rematches_covers() {
-        let dep = crate::catalog::deployment("gemma4_e4b_mini_l6-bf16-kv-bf16")
+        let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
         let whole_raw = dep.recorded(Platform::Cuda).unwrap();
         // Attach platform covers on the whole trace and inject a cross-stage hint
@@ -1917,8 +1922,8 @@ mod tests {
         assert!(partition_stages_weighted(&qtrace, 3, &[1, 2]).is_err());
 
         // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
-        let gdep =
-            crate::catalog::deployment("gemma4_e4b-bf16-kv-bf16").expect("gemma4-e4b in catalog");
+        let gdep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b) in catalog");
         let gtrace = gdep.recorded(Platform::Cuda).unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
         let gstages =
@@ -1936,7 +1941,7 @@ mod tests {
     fn non_uniform_tp_per_stage_projects_cleanly_with_replicated_boundaries() {
         for dep_name in [
             "qwen3(size=0p6b)-bf16-kv-bf16",
-            "gemma4_e4b_mini_l6-bf16-kv-bf16",
+            "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
         ] {
             let dep = crate::catalog::deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
@@ -2008,8 +2013,8 @@ mod tests {
         for (dep_name, expected_layers) in [
             ("qwen3(size=0p6b)-bf16-kv-bf16", 28u32),
             ("llama3(size=8b)-bf16-kv-bf16", 32u32),
-            ("gemma4_e4b-bf16-kv-bf16", 42u32),
-            ("gemma4_e4b_mini_l6-bf16-kv-bf16", 6u32),
+            ("gemma4(size=e4b)-bf16-kv-bf16", 42u32),
+            ("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16", 6u32),
             (
                 "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
                 24u32,

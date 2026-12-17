@@ -8,7 +8,7 @@ use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{CacheRow, Trace};
 
-const DEPLOYMENT: &str = "gemma4-e4b-mini-l6-bf16-kv-bf16";
+const DEPLOYMENT: &str = "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16";
 const CHUNK: u32 = 256;
 
 fn logits(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec<Vec<f32>> {

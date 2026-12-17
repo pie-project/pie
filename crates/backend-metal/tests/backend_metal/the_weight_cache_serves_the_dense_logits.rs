@@ -398,7 +398,7 @@ fn check_fixture(model: &str, fixture: &Fixture) {
 #[test]
 fn a_row_streamed_per_layer_table_serves_the_dense_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l1");
+    check("gemma4(layers=1,size=e4b,vision=false)");
 }
 
 #[test]
@@ -412,7 +412,7 @@ fn a_row_streamed_embedding_serves_the_dense_logits() {
 #[test]
 fn row_streamed_tables_gathered_alike_serve_the_dense_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l6");
+    check("gemma4(layers=6,size=e4b,vision=false)");
 }
 
 /// A mixture's dense routed banks, an expert at a time.
@@ -566,7 +566,10 @@ fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
 #[test]
 fn quantized_per_layer_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    quantized("gemma4-e4b-mini-l6-u4g64-kv-bf16", WeightKind::Rows);
+    quantized(
+        "gemma4(layers=6,size=e4b,vision=false)-u4g64-kv-bf16",
+        WeightKind::Rows,
+    );
 }
 
 /// Affine u2/128 experts (and a u4/32 n-gram table, u4/64 and u8/64 dense

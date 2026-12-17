@@ -294,11 +294,11 @@ mod tests {
     #[test]
     fn gemma4_e2b_metal_readout_tail_compiles_with_unsplit_readout_plans() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
-            .expect("gemma4-e2b-bf16-kv-bf16 in catalog");
+        let row = poem_compiler::catalog::deployment("gemma4(size=e2b)-bf16-kv-bf16")
+            .expect("gemma4(size=e2b)-bf16-kv-bf16 in catalog");
         let mut trace = row.trace(poem_ir::Platform::Metal);
         poem_compiler::regime::desugar_with_defaults(&mut trace, &[])
-            .expect("gemma4-e2b regime desugar");
+            .expect("gemma4(size=e2b) regime desugar");
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,
             &catalog,
@@ -311,7 +311,7 @@ mod tests {
         };
         let profile = poem_compiler::DeviceProfile::default();
         let compiled = poem_compiler::compile(&covered, &budget, &profile)
-            .expect("gemma4-e2b-bf16-kv-bf16 compiles on Metal");
+            .expect("gemma4(size=e2b)-bf16-kv-bf16 compiles on Metal");
         assert!(compiled.arena.bytes > 0);
         // Every readout-tail `fused.rmsnorm` / `fused.softcap` / `fused.residual_add*`
         // cover has a leading `Dim::Readouts` output whose tensor row count is
@@ -331,7 +331,7 @@ mod tests {
             .count();
         assert!(
             readout_covers > 100,
-            "expected >100 readout-row covers on gemma4-e2b Metal trace, got {readout_covers}"
+            "expected >100 readout-row covers on gemma4(size=e2b) Metal trace, got {readout_covers}"
         );
     }
 }

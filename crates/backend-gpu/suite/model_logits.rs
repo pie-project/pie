@@ -582,7 +582,7 @@ fn a_hybrid_miniature_serves_two_lanes() {
 
 #[test]
 fn a_windowed_miniature_serves_two_lanes() {
-    seats("gemma4_e4b_mini_l1", None);
+    seats("gemma4(layers=1,size=e4b,vision=false)", None);
 }
 
 /// Every fire is served from what the load built: on each family, at every
@@ -594,7 +594,11 @@ fn a_windowed_miniature_serves_two_lanes() {
 fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
-    for model in ["qwen3(size=sim)", "qwen35(size=tiny)", "gemma4_e4b_mini_l1"] {
+    for model in [
+        "qwen3(size=sim)",
+        "qwen35(size=tiny)",
+        "gemma4(layers=1,size=e4b,vision=false)",
+    ] {
         let fixture = fixture(model, None);
         let Some(mut shell) = load(&fixture, CONTEXT) else {
             return;
@@ -1200,7 +1204,7 @@ fn a_scattered_hybrid_pool_serves_the_same_logits() {
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
-    scattered("gemma4_e4b_mini_l1");
+    scattered("gemma4(layers=1,size=e4b,vision=false)");
 }
 
 /// A record cut over several slots (a chunk smaller than it, as
@@ -1351,7 +1355,7 @@ fn dense_rows(fixture: &Fixture, page: u32, prompt: &[u32], tokens: &[u32]) -> V
 /// into fires (bf16 rounding through its random weights, F77).
 #[test]
 fn a_windowed_layer_answers_what_one_dense_fire_does() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = narrowed(MODEL, None, "64 if win != None else win", "-w64");
     let prompt = windowed_prompt();
     let Some((rows, tokens)) = windowed_rows(&fixture, PAGE, None, &prompt, 16, None) else {
@@ -1397,14 +1401,20 @@ fn same_cut_check(model: &str, layers: Option<u32>, page: u32, budget: Option<u6
 /// Windowed layers beside full ones, the buffer's slot the kv page.
 #[test]
 fn windowed_layers_beside_full_ones_answer_what_plain_attention_does() {
-    same_cut_check("gemma4_e4b_mini_l6", None, 32, None, 16);
+    same_cut_check("gemma4(layers=6,size=e4b,vision=false)", None, 32, None, 16);
 }
 
 /// Gemma's shared tail: its layers write no kv and read their owner
 /// layers' rings (the 30-layer miniature: six tail layers over 24 owners).
 #[test]
 fn a_shared_tail_answers_what_plain_attention_does() {
-    same_cut_check("gemma4_e4b_mini_l30", None, PAGE, Some(20 << 30), 2);
+    same_cut_check(
+        "gemma4(layers=30,size=e4b,vision=false)",
+        None,
+        PAGE,
+        Some(20 << 30),
+        2,
+    );
 }
 
 /// `model` (cut to `layers`) with its sliding layers' windows as `rule`
@@ -1599,7 +1609,7 @@ fn ring_prefill(shell: &mut Shell, trace: &Trace, record: &[u32], prompt: &[u32]
 /// rows reached no ring place (ring places of rows its window still reads).
 #[test]
 fn a_stop_truncate_leaves_the_ring_untouched() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
@@ -1933,7 +1943,7 @@ fn poisoned_case(
 /// fed its rows alone.
 #[test]
 fn a_device_counted_fold_folds_what_its_count_says() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
