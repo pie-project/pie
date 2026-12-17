@@ -124,11 +124,7 @@ template of its own.
 | `flux2_mini` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
 | `flux2_mini_gqa` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
 | `gemma2` | `driver = "gemma"` | `driver_args = { format = "gemma2" }` |
-| `gemma3_12b` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
-| `gemma3_1b` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
-| `gemma3_27b` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
-| `gemma3_4b` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
-| `gemma3_mini` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
+| `gemma3` | `driver = "gemma"` | `driver_args = { format = "gemma3" }` |
 | `gemma4_12b` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
 | `gemma4_26b_a4b` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
 | `gemma4_26b_a4b_mini_e64` | `driver = "gemma"` | `driver_args = { format = "gemma4" }` |
