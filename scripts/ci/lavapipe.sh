@@ -7,26 +7,10 @@
 #   PIE_ENGINE          wgpu (default) or vulkan
 #   PIE_TOKENIZER_DIR   a directory with Qwen3.5's tokenizer files
 #   PIE_LANGUAGES_DIR   where pie-language-python.tar.gz and -javascript.tar.gz are
-# With no argument the script builds and serves. CI times `build` and `serve` separately.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 engine=${PIE_ENGINE:-wgpu}
-
-build() {
-  echo "== pie daemons + thin client + ztensor ($engine engine)"
-  cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
-  cargo build --release -p pie-worker --features "$engine"
-  echo "== inferlets (wasm32-wasip3)"
-  (cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
-}
-
-case "${1:-}" in
-  build) build; exit ;;
-  ""|serve) ;;
-  *) echo "usage: $0 [build|serve]" >&2; exit 2 ;;
-esac
-
 work=${PIE_LAVAPIPE_WORK:-$(mktemp -d)}
 mkdir -p "$work/cache"
 port=${PIE_LAVAPIPE_PORT:-28419}
@@ -40,12 +24,16 @@ tok=()
 if [ -n "${PIE_TOKENIZER_DIR:-}" ]; then tok=(--tokenizer "$PIE_TOKENIZER_DIR"); fi
 python3 scripts/tiny_qwen35.py "$work/snapshot" "${tok[@]}"
 
-if [[ $# == 0 ]]; then build; fi
+echo "== pie daemons + thin client + ztensor ($engine engine)"
+cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
+cargo build --release -p pie-worker --features "$engine"
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
 worker=./target/release/pie-worker
 pie=./target/release/pie
 ztensor=./target/release/ztensor
+echo "== inferlets (wasm32-wasip3)"
+(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"

@@ -13,10 +13,6 @@ NATIVE_CRATES=(pie-browser runtime backend-wgpu backend-gpu web-std wasmtime-web
 pkgs() { for c in "$@"; do printf -- '-p %s ' "$c"; done; }
 
 case "${1:-}" in
-  compile-tests)
-    cargo nextest run $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu --no-run
-    exit
-    ;;
   test)
     # The workspace already runs the Linux tests for these three crates.
     # Keep them selected for the native WebGPU feature graph.
@@ -29,7 +25,7 @@ case "${1:-}" in
     exit
     ;;
   ""|lint) ;;
-  *) echo "usage: $0 [lint|compile-tests|test|doctest]" >&2; exit 2 ;;
+  *) echo "usage: $0 [lint|test|doctest]" >&2; exit 2 ;;
 esac
 
 echo "== wasm32: feature-leak audit"
