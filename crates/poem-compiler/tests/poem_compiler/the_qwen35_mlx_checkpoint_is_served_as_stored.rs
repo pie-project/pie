@@ -69,8 +69,9 @@ fn mlx_checkpoint(gate_bits: u64) -> Vec<Named> {
 }
 
 /// The plane `entry`, serving `src` as stored, would quantize again, if any.
-fn requantized(entry: &str, src: &ztensor::Source) -> Option<String> {
-    let program = Program::open(&Source::dir(crate::programs::models()), entry)
+fn requantized((entry, args): (&str, &[&str]), src: &ztensor::Source) -> Option<String> {
+    let args = poem::Args::parse(args.iter().copied()).expect("the args parse");
+    let program = Program::open_with_args(&Source::dir(crate::programs::models()), entry, &args)
         .unwrap_or_else(|e| panic!("`{entry}` does not open: {e:#}"));
     let served = Deployment::of_program(program, entry, src, None, None, 1, 1)
         .unwrap_or_else(|why| panic!("`{entry}` does not serve the release: {}", why.0));
@@ -89,9 +90,12 @@ fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
     for gate_bits in [4, 8] {
         let dir = scratch(gate_bits);
         let src = synthetic(&dir, &mlx_checkpoint(gate_bits));
-        for entry in ["qwen35_a3b.poem", "qwen36_35b_a3b.poem"] {
+        for (entry, args) in [
+            ("qwen35.poem", &["size=a3b"][..]),
+            ("qwen36_35b_a3b.poem", &[][..]),
+        ] {
             assert_eq!(
-                requantized(entry, &src),
+                requantized((entry, args), &src),
                 None,
                 "`{entry}` lands the {gate_bits}-bit gates as stored"
             );
