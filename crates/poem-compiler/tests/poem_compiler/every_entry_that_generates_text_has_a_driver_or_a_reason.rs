@@ -23,6 +23,7 @@ const NO_TEXT: &[&str] = &[
     "clip_vit_base_patch32",
     "clip_vit_large_patch14",
     "clip_vit_large_patch14_336",
+    "cohere_transcribe",
     "convnext_base",
     "convnext_large",
     "convnext_mini",
@@ -95,6 +96,7 @@ const NO_TEXT: &[&str] = &[
     "qwen3_reranker_0p6b",
     "qwen3_reranker_4b",
     "qwen3_reranker_8b",
+    "qwen3_tts",
     "sam2_mini",
     "sam2p1_hiera_base_plus",
     "sam2p1_hiera_large",
@@ -136,6 +138,8 @@ const NO_TEXT: &[&str] = &[
     "wan22_mini_nano",
     "wan22_t2v_a14b",
     "wan22_ti2v_5b",
+    "wav2vec2",
+    "whisper",
     "z_image_mini",
     "zonos3_mini",
     "zonos3_sim",
@@ -239,8 +243,11 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
     }
     for list in [NO_TEXT, NO_TEMPLATE, SPEECH, WAITING_FOR_ATEM] {
         for entry in list {
-            assert!(entries.contains(*entry), "the list's `{entry}` is no entry");
-            assert!(said.insert(entry.to_string()), "`{entry}` is listed twice");
+            // A list names an entry, or one of a family's sizes (`glm5(size=a12b)`).
+            let stem = entry.split_once('(').map_or(*entry, |(stem, _)| stem);
+            assert!(entries.contains(stem), "the list's `{entry}` is no entry");
+            assert!(rows.insert(entry.to_string()), "`{entry}` is listed twice");
+            said.insert(stem.to_string());
         }
     }
     let unsaid: Vec<_> = entries.difference(&said).collect();
