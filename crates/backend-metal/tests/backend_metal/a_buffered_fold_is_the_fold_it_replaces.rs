@@ -20,32 +20,32 @@ fn fixture() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// The micro model of the qwen4 package: its widths are toys, its layers
-/// the real model's kinds.
+/// Qwen 4's graph at toy widths: its layers the real model's kinds.
 const MICRO: &str = "qwen38_flash_next(size=micro)";
 
-fn package() -> &'static poem::star::Package {
-    poem_compiler::catalog::package_of(MICRO).expect("the qwen4 package holds its micro model")
+/// The micro program, read by its family's importer.
+fn program() -> poem::star::Program {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    poem_compiler::catalog::open_spelled_with(
+        &poem::star::Source::dir(root.join("models")),
+        MICRO,
+        &root.join("importers"),
+    )
+    .unwrap_or_else(|why| panic!("the micro model opens: {}", why.0))
 }
 
-fn deploy() -> poem::star::Deploy {
-    poem::star::Deploy {
-        weights: vec![Dtype::Bf16.into()],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: vec![],
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+fn knobs() -> poem::star::Knobs {
+    poem::star::Knobs {
+        kv: Some(Dtype::Bf16),
+        compute: Some(Dtype::Bf16),
+        weights: Some(Dtype::Bf16),
+        ..Default::default()
     }
 }
 
 fn traced() -> poem::Trace {
-    package()
-        .trace(MICRO, &deploy(), "qwen4-micro", Platform::Metal)
+    program()
+        .trace(MICRO, Platform::Metal, &knobs())
         .unwrap_or_else(|why| panic!("the micro model traces: {why:#}"))
 }
 
@@ -97,8 +97,8 @@ fn ready() -> Option<Shell> {
     let trace = traced();
     let source =
         ztensor_compat::index(fixture.join("model.safetensors")).expect("the fixture opens");
-    let contract = package()
-        .import(MICRO, &deploy(), &source, Platform::Metal)
+    let contract = program()
+        .import(&source, Platform::Metal, &knobs())
         .expect("the micro text's import fits the fixture it was generated for");
     drop(source);
     let shell = load(trace.clone(), &contract, &fixture);
