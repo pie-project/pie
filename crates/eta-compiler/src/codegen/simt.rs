@@ -6,12 +6,13 @@ pub mod fused;
 pub mod matmul;
 pub mod order;
 pub mod region_analysis;
+pub mod rows;
 pub mod runtime;
 pub mod sampler;
 pub mod scan;
 pub mod singleton;
 mod stream;
-pub use stream::{emitted_order, spent_values};
+pub use stream::{emitted_order, folded_reductions, spent_values};
 pub mod validate;
 
 pub use fused::emit_fused_region;
