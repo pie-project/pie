@@ -132,8 +132,7 @@ fn fire(
 
 #[test]
 fn a_masked_prompt_cut_to_its_staging_answers_as_whole() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("mask-cut-micro", &Micro, Platform::Cuda);

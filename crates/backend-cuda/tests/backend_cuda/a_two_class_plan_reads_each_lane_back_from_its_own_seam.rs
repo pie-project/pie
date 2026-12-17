@@ -157,8 +157,7 @@ fn epilogue(rows: u32, output: &str, width: u32) -> TraceContainer {
 
 #[test]
 fn each_lane_reads_back_its_own_arms_seam() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let plan = plan();

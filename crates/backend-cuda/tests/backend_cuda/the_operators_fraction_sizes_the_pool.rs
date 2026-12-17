@@ -403,10 +403,7 @@ fn a_stated_budget_caps_what_the_load_takes() {
 }
 
 fn a_stated_budget_counts_the_weights_the_load_took() {
-    let check_room = !cfg!(feature = "cuda") || backend_cuda::device::present();
-    if !check_room {
-        eprintln!("skipping room_under checks: no CUDA device on this machine");
-    }
+    let check_room = !cfg!(feature = "cuda") || crate::common::require_device();
     macro_rules! assert_room {
         ($($args:tt)*) => {
             if check_room {

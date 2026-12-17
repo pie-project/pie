@@ -154,8 +154,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 // A wide class's lane stating no mask attends every key, as one stating the whole extent does.
 #[test]
 fn a_wide_class_attends_every_key_without_a_mask_every_case() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for graphs in [Graphs::Off, Graphs::On] {

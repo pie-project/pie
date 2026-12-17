@@ -107,8 +107,7 @@ fn logits(trace: &Trace, container: &Path, mega: bool, prompt: &[u32]) -> Vec<f3
 
 #[test]
 fn a_declined_mega_moe_answers_what_its_legs_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     // A backend whose fusions hold no mega-MoE (ROCm) never forms one, so

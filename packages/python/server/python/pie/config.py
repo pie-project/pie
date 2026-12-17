@@ -140,7 +140,7 @@ class Route:
     # The driver mounted at a route: a file name ("chatml.wasm", one of
     # share/pie/drivers) or a path ("./my_driver.wasm"), and the knobs
     # carried to it as they are.
-    driver: Optional[str] = None
+    driver: str
     args: Optional[dict] = None
 
 

@@ -123,8 +123,7 @@ fn epilogue(rows: u32, width: u32) -> TraceContainer {
 
 #[test]
 fn the_token_class_fires_alone() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let plan = plan();

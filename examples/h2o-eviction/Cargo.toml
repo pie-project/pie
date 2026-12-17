@@ -1,5 +1,5 @@
 [package]
-name = "trackb-h2o"
+name = "h2o-eviction"
 version = "0.1.0"
 edition = "2024"
 

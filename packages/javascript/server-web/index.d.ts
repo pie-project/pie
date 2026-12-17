@@ -51,7 +51,9 @@ export interface StartOptions extends LoadOptions {
   /**
    * The boot config: an object, or TOML text. `arch` and `args` name the
    * architecture serving the artifact (`qwen35.poem`, `{ size: "d0p8b" }`), as
-   * `[model] arch` and `args` do for `pie serve`. `routes` mounts the drivers
+   * `[model] arch` and `args` do for `pie serve`; an object in the Node
+   * host's shape (`model: { arch, args }`) is read the same, its `server`
+   * table dropped. `routes` mounts the drivers
    * at path prefixes (`{ "/": { driver: "chatml.wasm", args: { format:
    * "qwen35" } } }`), as `[routes]` does (drivers/README.md gives each
    * model's); with none, the API routes answer 404. The drivers lie beside

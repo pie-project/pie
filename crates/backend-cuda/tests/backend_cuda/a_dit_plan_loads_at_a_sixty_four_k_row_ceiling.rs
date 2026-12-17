@@ -11,8 +11,7 @@ use engine::Engine;
 
 #[test]
 fn the_plan_loads_at_the_ceiling_and_fires_below_the_first_rung() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&common_dit::trace(), 17);

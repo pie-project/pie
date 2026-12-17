@@ -1,4 +1,4 @@
-"""Acceptance tests for the API-compatible built-in inferlets.
+"""Acceptance tests for the OpenAI, Anthropic and Gemini HTTP APIs the drivers serve.
 
 These run against a live `pie serve` and speak to it the way real clients
 do: the official `openai`, `anthropic` and `google-genai` packages when they

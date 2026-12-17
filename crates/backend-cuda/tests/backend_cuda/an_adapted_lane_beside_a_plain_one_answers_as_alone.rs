@@ -178,8 +178,7 @@ fn worst(a: &[f32], b: &[f32]) -> (f32, f32) {
 
 #[test]
 fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("adapter-data-micro", &Micro, Platform::Cuda);

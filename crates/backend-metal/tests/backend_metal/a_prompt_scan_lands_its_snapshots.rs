@@ -5,6 +5,7 @@
 //! leaves: the staged, simdgroup and plain prompt scans, the committed scans
 //! of a fire whose seat buffers another lane, and the conv.
 
+use crate::common::bf16_nearest;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::ssm::{self, Committed, RS_SNAPSHOTS, Snapshots};
@@ -25,11 +26,6 @@ fn unit(at: u64) -> f32 {
     x ^= x >> 33;
     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     ((x >> 32) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0
-}
-
-fn bf16(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
 }
 
 fn f32s(v: &[f32]) -> Vec<u8> {
@@ -112,7 +108,7 @@ fn gated_delta(gpu: &Gpu, dim: u32, tuning: &backend_metal::kernels_metal::Tunin
     let slots = 9u32;
     let qkv_b = gpu.upload(
         &(0..u64::from(T * qkv_width))
-            .flat_map(|at| bf16(unit(at) * 0.5))
+            .flat_map(|at| bf16_nearest(unit(at) * 0.5))
             .collect::<Vec<u8>>(),
     );
     let gates: Vec<f32> = (0..T * 2 * V_HEADS)
@@ -256,12 +252,12 @@ fn a_prompt_scan_lands_its_snapshots() {
     let slots = 8u32;
     let x_b = gpu.upload(
         &(0..u64::from(T * CHANNELS))
-            .flat_map(|at| bf16(unit(at ^ 0x77) * 2.0))
+            .flat_map(|at| bf16_nearest(unit(at ^ 0x77) * 2.0))
             .collect::<Vec<u8>>(),
     );
     let w_b = gpu.upload(
         &(0..u64::from(CHANNELS * WIDTH))
-            .flat_map(|at| bf16(unit(at ^ 0x99) * 0.6))
+            .flat_map(|at| bf16_nearest(unit(at ^ 0x99) * 0.6))
             .collect::<Vec<u8>>(),
     );
     let carried: Vec<f32> = (0..hist * CHANNELS)

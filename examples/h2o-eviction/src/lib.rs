@@ -336,7 +336,7 @@ async fn main(input: Input) -> Result<Output> {
         })
         .collect();
     Ok(Output {
-        sampler: "trackb-h2o",
+        sampler: "h2o-eviction",
         text: model::decode(&generated)?,
         count: generated.len(),
         kv_max,

@@ -267,8 +267,7 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
 
 #[test]
 fn a_no_kernels_floor_matches_cpu_oracle_gate_b() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     verify_model_gate_b("qwen35(size=micro)", &[7, 13, 19, 29], 41, 0.9999);

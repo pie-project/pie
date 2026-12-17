@@ -57,8 +57,7 @@ fn a_segment_pool_answers_the_host_reference() {
         .find(|s| s.symbol == "gather.segment_pool")
         .expect("the CUDA catalog carries `gather.segment_pool`");
     assert!(matches!(spec.impl_, KernelImpl::PoemConfigure(_)));
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

@@ -16,6 +16,8 @@
 
 #![cfg(all(any(feature = "cuda", feature = "rocm"), unix))]
 
+#[path = "backend_cuda/common/require_device.rs"]
+mod common;
 #[path = "../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
@@ -401,8 +403,7 @@ fn ep_rebalance_child_helper() {
 
 #[test]
 fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
 
