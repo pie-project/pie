@@ -331,7 +331,7 @@ def mtp_head(c, eagle = False):
     one gated-attention layer over kv of its own."""
     norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True)
     kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_of(c))
-    return mtp(c, gated_attn(c, kv), swiglu(c.hidden, c.inter), norm, eagle = eagle)
+    return mtp(c, gated_attn(c, kv), swiglu(c.hidden, c.inter, trunk_dtype(c)), norm, eagle = eagle)
 
 # How a Qwen 3.5 checkpoint is laid out: Hugging Face safetensors (multimodal
 # or text-only) and MLX (norms stored less one).
