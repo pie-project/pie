@@ -131,7 +131,7 @@
  {
   "source": "ResembleAI/chatterbox tokenizer.json, and its EnTokenizer's `[SPACE]` for each space",
   "entries": [
-   "chatterbox_0p5b.poem"
+   "chatterbox(size=0p5b)"
   ],
   "vocab": 704,
   "kind": {
