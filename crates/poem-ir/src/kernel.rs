@@ -713,6 +713,13 @@ pub struct KernelSpec {
     #[serde(default)]
     pub may_decline: bool,
     pub forbids_aliasing: bool,
+    /// Whether this kernel is the only reader of something its span holds,
+    /// so a load annotates it ahead of generated regions and of a join's
+    /// branches: no region or primitive serves the span without it.
+    pub sole_reader: bool,
+    /// Whether this kernel reads every page of a paged cache's pool rather
+    /// than the window a step lays out.
+    pub whole_pool: bool,
     /// Canonical input slot names for primitive (non-`fused.*`) manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ins: Vec<String>,
@@ -761,6 +768,8 @@ impl KernelSpec {
             unconditional: false,
             may_decline: true,
             forbids_aliasing: false,
+            sole_reader: false,
+            whole_pool: false,
             ins: Vec::new(),
             outs: Vec::new(),
             attrs: Vec::new(),

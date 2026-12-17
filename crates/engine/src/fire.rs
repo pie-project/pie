@@ -1356,7 +1356,6 @@ pub struct StepMedia {
     /// Each token row of the lane, its image mark (`inputs.image_marks()`):
     /// 1 where a row of blocks ends, 2 where a still ends, 0 elsewhere.
     /// Empty where no span of the lane marks a row: every row 0.
-    #[serde(default)]
     pub marks: Vec<i32>,
 }
 

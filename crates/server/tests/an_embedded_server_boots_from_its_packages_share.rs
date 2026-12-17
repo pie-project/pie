@@ -88,7 +88,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let missing = share.join("policies").join("default.wasm");
     assert!(why.contains(&missing.display().to_string()), "{why}");
 
-    std::fs::write(&missing, policy::testing::component("default"))?;
+    std::fs::write(&missing, policy_testing::component("default"))?;
     let server = Server::embed(&artifact, &settings)?;
     server.open_session()?;
     server.shutdown();

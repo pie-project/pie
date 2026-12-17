@@ -62,17 +62,14 @@ pub const EXCLUSIVE: [&str; 0] = [];
 
 pub const GROUPED: [&str; 1] = ["fused.lora_shrink_expand"];
 
-/// The post-anchor kernels a load annotates whatever else it generates,
-/// and ahead of a join's branches laid side by side: each the only reader
-/// of something its span holds, so no region or primitive serves the span
-/// without it (a window held above a replay floor, which only the fused
-/// pool attention reads).
-pub const SOLE_READERS: [&str; 1] = ["fused.pool_attention_floored"];
-
-/// Whether `spec` is one of the [`SOLE_READERS`].
+/// Whether `spec` is a post-anchor kernel a load annotates whatever else it
+/// generates, and ahead of a join's branches laid side by side: one its
+/// manifest declares the only reader of something its span holds
+/// ([`poem_ir::KernelSpec::sole_reader`]), so no region or primitive serves
+/// the span without it.
 #[must_use]
 pub fn sole_reader(spec: &poem_ir::KernelSpec) -> bool {
-    spec.stage == poem_ir::KernelStage::PostAnchor && SOLE_READERS.contains(&spec.symbol.as_str())
+    spec.stage == poem_ir::KernelStage::PostAnchor && spec.sole_reader
 }
 
 /// Whether a load annotates the post-anchor `spec` after its generated

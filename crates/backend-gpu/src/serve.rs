@@ -1552,17 +1552,14 @@ pub struct Shell<B: Serve> {
     pub pixel_out: Vec<B::Buffer>,
 }
 
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
-        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
-        poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(
-                op,
-                poem_ir::Operation::Attn(
-                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
-                )
-            )
-        })?;
+        poem_exec::admit(&boot.trace, SERVES)?;
         // Each phase's time, said once the load stands: what a boot that
         // measures nothing still spends, by name.
         let started = crate::Instant::now();
@@ -1925,20 +1922,6 @@ impl<B: Serve> Shell<B> {
 
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
 
-        // No stage of this backend fills a fire's image marks: a trace that
-        // reads them is refused here, at load, not read as zeros.
-        if boot
-            .trace
-            .values
-            .iter()
-            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)))
-        {
-            return Err(Fault::Unbound {
-                what: "each token row's image mark (`inputs.image_marks()`): this backend \
-                       does not stage image marks"
-                    .to_string(),
-            });
-        }
         let voxel_seat = budgets.voxels.as_ref().map(|ladder| {
             let mut channels = 0u64;
             let mut dtype = None;

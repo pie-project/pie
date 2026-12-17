@@ -483,6 +483,11 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
     /// with has compiled, and refuses the load if the compiler refused one
@@ -713,15 +718,7 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
-        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
-        poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(
-                op,
-                poem_ir::Operation::Attn(
-                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
-                )
-            )
-        })?;
+        poem_exec::admit(&boot.trace, SERVES)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -1524,20 +1521,6 @@ impl PreparedLoad<'_> {
         });
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
 
-        // No stage of this backend fills a fire's image marks: a trace that
-        // reads them is refused here, at load, not read as zeros.
-        if boot
-            .trace
-            .values
-            .iter()
-            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)))
-        {
-            return Err(Fault::Unbound {
-                what: "each token row's image mark (`inputs.image_marks()`): this backend \
-                       does not stage image marks"
-                    .to_string(),
-            });
-        }
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
             .trace

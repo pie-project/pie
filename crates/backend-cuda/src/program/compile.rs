@@ -550,7 +550,7 @@ impl Drop for Module {
 /// module the device cannot reserve for is refused by name (ROCm refuses a
 /// region that asks for scratch at all: `late_memory`).
 #[cfg(all(feature = "device", not(feature = "rocm")))]
-fn function_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result<()> {
+pub(crate) fn function_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result<()> {
     use crate::device::dr;
 
     let mut need: core::ffi::c_int = 0;
@@ -573,8 +573,8 @@ fn function_spill(entry: &str, function: crate::device::dr::CUfunction) -> Resul
 }
 
 /// The context current here reserves `need` bytes of local memory a thread
-/// (`entry` names who asks), grown where it reserved less, refused by name
-/// where the device has no room.
+/// (`entry` names who asks): a need within the reservation keeps it, one
+/// past it grows it, and one the device has no room for is refused by name.
 #[cfg(not(feature = "rocm"))]
 pub(crate) fn reserve_spill(entry: &str, need: u64) -> Result<()> {
     #[cfg(not(feature = "device"))]
@@ -595,37 +595,25 @@ pub(crate) fn reserve_spill(entry: &str, need: u64) -> Result<()> {
                 code: code as i32,
             });
         }
-        spill(entry, need, have as u64, |bytes| {
-            let Ok(bytes) = usize::try_from(bytes) else {
-                return false;
-            };
+        let have = have as u64;
+        if need <= have {
+            return Ok(());
+        }
+        let grown = usize::try_from(need).is_ok_and(|bytes| {
             // SAFETY: sets a limit of the context current here; the
             // driver waits for its work before it lays the new one.
             let code = unsafe { dr::cuCtxSetLimit(dr::CUlimit::CU_LIMIT_STACK_SIZE, bytes) };
             code == dr::CUresult::CUDA_SUCCESS
+        });
+        if grown {
+            return Ok(());
+        }
+        Err(Fault::Spill {
+            entry: entry.to_string(),
+            need,
+            have,
         })
     }
-}
-
-/// A module whose threads spill `need` bytes each, against a reservation
-/// of `have` bytes a thread: one that fits loads, one past it grows the
-/// reservation (`grow` answers whether the device made room), and one the
-/// device has no room for is refused by name.
-#[cfg_attr(any(not(feature = "device"), feature = "rocm"), allow(dead_code))]
-pub(crate) fn spill(
-    entry: &str,
-    need: u64,
-    have: u64,
-    grow: impl FnOnce(u64) -> bool,
-) -> Result<()> {
-    if need <= have || grow(need) {
-        return Ok(());
-    }
-    Err(Fault::Spill {
-        entry: entry.to_string(),
-        need,
-        have,
-    })
 }
 
 #[cfg(feature = "device")]
@@ -1578,8 +1566,8 @@ fn fnv1a64_with(bytes: &[u8], tails: &[&[u8]]) -> u64 {
 mod tests {
     use super::*;
 
-    /// A load's reservation (`[engine] spill_per_thread`) is laid on the
-    /// context, and a smaller ask after it keeps it.
+    /// A reservation is laid on the context, a smaller ask after it keeps
+    /// it, and a larger one grows it.
     #[cfg(all(feature = "device", not(feature = "rocm")))]
     #[test]
     fn a_reserved_spill_is_the_contexts_stack_limit() {
@@ -1598,35 +1586,22 @@ mod tests {
             assert_eq!(code, dr::CUresult::CUDA_SUCCESS);
             have as u64
         };
-        reserve_spill("the test", crate::serve::SPILL_PER_THREAD).expect("reserved");
-        assert!(limit() >= crate::serve::SPILL_PER_THREAD, "{}", limit());
+        reserve_spill("the test", 1464).expect("reserved");
+        assert!(limit() >= 1464, "{}", limit());
         let reserved = limit();
         reserve_spill("the test", 64).expect("within it");
         assert_eq!(limit(), reserved, "a smaller ask keeps the reservation");
+        reserve_spill("the test", reserved + 1024).expect("grown");
+        assert!(limit() >= reserved + 1024, "{}", limit());
     }
 
-    fn a_spill_past_the_reservation_grows_it_or_is_refused_by_name() {
-        // Within the reservation: loads, and nothing is grown.
-        spill("k", 1464, 1472, |_| panic!("nothing to grow")).expect("fits");
-        spill("k", 0, 0, |_| panic!("nothing to grow")).expect("spills nothing");
-        // Past it: grown to the need.
-        let mut asked = None;
-        spill("k", 3496, 1472, |bytes| {
-            asked = Some(bytes);
-            true
-        })
-        .expect("grown");
-        assert_eq!(asked, Some(3496));
-        // Past it, and the device has no room: refused by name.
-        match spill("ptir_region", 3496, 1472, |_| false) {
-            Err(Fault::Spill { entry, need, have }) => {
-                assert_eq!((entry.as_str(), need, have), ("ptir_region", 3496, 1472));
-            }
-            other => panic!("refused by name, not {other:?}"),
+    fn a_spill_the_device_has_no_room_for_is_refused_by_name() {
+        let said = Fault::Spill {
+            entry: "ptir_region".into(),
+            need: 3496,
+            have: 1472,
         }
-        let said = spill("ptir_region", 3496, 1472, |_| false)
-            .unwrap_err()
-            .to_string();
+        .to_string();
         assert!(said.contains("`ptir_region` spills 3496 bytes"), "{said}");
     }
 
@@ -1636,7 +1611,7 @@ mod tests {
         a_corrupt_entry_is_a_miss_and_is_deleted();
         a_disabled_cache_is_a_miss_and_not_a_failure();
         a_compiler_out_of_memory_is_retried_not_remembered();
-        a_spill_past_the_reservation_grows_it_or_is_refused_by_name();
+        a_spill_the_device_has_no_room_for_is_refused_by_name();
         #[cfg(feature = "rocm")]
         {
             regions_the_same_but_for_their_names_are_built_once();

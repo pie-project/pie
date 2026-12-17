@@ -41,7 +41,6 @@ pub struct StepRules {
     /// The drafts a drafting lane carries past its token, as deep as the
     /// model drafts (its meta's `draft.depth`): a verify lane is `1 +` this
     /// many rows, every one read out. Zero for a model that drafts none.
-    #[serde(default)]
     pub draft_depth: u32,
 }
 

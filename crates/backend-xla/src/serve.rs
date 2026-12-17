@@ -559,6 +559,11 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
 /// device_kv_budget` stated.
 const FILL_PAGES: u64 = 65536;
 
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+
 impl Shell {
     #[must_use]
     pub fn tpu(&self) -> crate::chip::Tpu {
@@ -672,15 +677,7 @@ impl Shell {
         device: Device,
         sized: bool,
     ) -> Result<Shell> {
-        // No kernel here runs relative-position or channel attention: refused by name before anything loads.
-        poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(
-                op,
-                poem_ir::Operation::Attn(
-                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
-                )
-            )
-        })?;
+        poem_exec::admit(&boot.trace, SERVES)?;
         let pass = std::time::Instant::now();
         let staging = if sized {
             Shell::staging_of(&boot, voxels.clone())?
@@ -1249,20 +1246,6 @@ impl Shell {
         });
         let states_mrope = declared_width(&boot.trace, poem_ir::RuntimeInput::MropePositions) > 0;
 
-        // No stage of this backend fills a fire's image marks: a trace that
-        // reads them is refused here, at load, not read as zeros.
-        if boot.trace.values.iter().any(|decl| {
-            matches!(
-                decl.def,
-                poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
-            )
-        }) {
-            return Err(Fault::Unbound {
-                what: "each token row's image mark (`inputs.image_marks()`): this backend \
-                       does not stage image marks"
-                    .to_string(),
-            });
-        }
         let gathers_readout = boot.trace.values.iter().any(|decl| {
             matches!(
                 &decl.def,

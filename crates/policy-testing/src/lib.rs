@@ -65,7 +65,7 @@ fn built() -> &'static Path {
 }
 
 /// The policy `name` (`default`, `test-pause`, ...) as built: a core module
-/// carrying its component type, which [`crate::runtime::Program::load`]
+/// carrying its component type, which `policy::runtime::Program::load`
 /// takes.
 ///
 /// # Panics

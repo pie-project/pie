@@ -2624,7 +2624,7 @@ fn an_exit_and_a_live_one(
 
 /// A built-in policy, run over `events` and enacted.
 fn run_policy(name: &str, events: Vec<crate::policy::Event>) {
-    let policy = ::policy::testing::component(name);
+    let policy = ::policy_testing::component(name);
     crate::policy::port::testing::enact(name, &policy, events);
 }
 
