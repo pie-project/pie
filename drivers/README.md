@@ -106,7 +106,6 @@ template of its own.
 | `deepseek_v4_flash_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek_v4_pro` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek_v4_pro_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `devstral_small_24b` | `driver = "inst"` | `driver_args = { format = "devstral" }` |
 | `dots3_note_prev` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note_prev_mini` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
@@ -231,14 +230,12 @@ template of its own.
 | `minimax_m31_flash_mini` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `minimax_m3_lm` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `minimax_m3_mini` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
-| `ministral_8b` | `driver = "inst"` | `driver_args = { format = "v3_tight" }` |
 | `mistral1_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `mistral3_mini` | `driver = "inst"` | `driver_args = { format = "v7" }` |
+| `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1" }` |
 | `mistral_7b_v0p1` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mistral_7b_v0p1_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `mistral_7b_v0p3` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mistral_7b_v0p3_instruct` | `driver = "inst"` | `driver_args = { format = "v3" }` |
-| `mistral_small_3p1_24b` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1" }` |
 | `mixtral_8x22b` | `driver = "inst"` | `driver_args = { format = "v3" }` |
 | `mixtral_8x7b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mixtral_8x7b_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
