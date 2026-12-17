@@ -26,7 +26,7 @@ const PAGE: u32 = 16;
 const PROMPT: &[u32] = &[0, 5, 7, 9, 2];
 /// ESM-2 at a fixture's width: an encoder of this redesign whose rows the
 /// shell reads back, so a fire's values can be looked at at all.
-const ENTRY: &str = "esm2_mini.poem";
+const ENTRY: &str = "esm2.poem";
 
 struct Scratch(PathBuf);
 
@@ -46,7 +46,9 @@ fn models() -> PathBuf {
 /// is read over to the compute dtype. These knobs ask for it by hand, as the
 /// layout that reaches `act_x_wt` past `gather.embed`'s own refusal.
 fn trace_at(weights: Dtype, wide: bool) -> Trace {
-    let program = Program::open(&Source::dir(models()), ENTRY).expect("the entry opens");
+    let size = poem::Args::parse(["size=mini"]).expect("the arguments parse");
+    let program =
+        Program::open_with_args(&Source::dir(models()), ENTRY, &size).expect("the entry opens");
     let mut knobs = StarKnobs {
         kv: Some(Dtype::Bf16),
         ..Default::default()

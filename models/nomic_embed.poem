@@ -1,18 +1,17 @@
 # Modern bidirectional embedders (Nomic Embed, Arctic-Embed L v2.0, GTE
-# multilingual) as a program: `nomic_embed(c)` is the model a size's entry
-# binds, `c` its dimensions. A post-LayerNorm bidirectional encoder, its
-# attention unmasked over each lane's rows kept at the deployment's kv dtype,
-# positions by NeoX RoPE (`c.rotary`, linearly scaled by `c.rope_factor`
-# where it states one) or learned ones offset past the padding id, its MLP
-# SwiGLU, packed GeGLU or exact GELU as `c.mlp_kind` states. It emits
-# `"embeddings"`: each lane's rows pooled as `c.pooling` states, then
-# L2-normalized, one row a lane.
+# multilingual) as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=nomic_embed_text_v1p5`), `nomic_embed(c)` the model
+# of dimensions `c`. A post-LayerNorm bidirectional encoder, its attention
+# unmasked over each lane's rows kept at the deployment's kv dtype, positions
+# by NeoX RoPE (`c.rotary`, linearly scaled by `c.rope_factor` where it states
+# one) or learned ones offset past the padding id, its MLP SwiGLU, packed GeGLU
+# or exact GELU as `c.mlp_kind` states. It emits `"embeddings"`: each lane's
+# rows pooled as `c.pooling` states, then L2-normalized, one row a lane.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection; `table` the token table, at the compute dtype
 # whatever an import's target.
 
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "swiglu")
 load("./lib/pool.poem", "pooled_embedding")
@@ -66,7 +65,7 @@ def gelu_mlp(hidden, inter, down_bias):
 def bidirectional_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    kv = state([tokens, 2, c.heads, c.head_dim])
+    kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None))
     if c.qkv_packed:
         s = struct(
             qkv = linear(c.hidden, 3 * c.hidden, bias = c.qkv_bias, group = "proj"),
@@ -120,91 +119,6 @@ def encoder_layer(c):
 
     return module(s, forward)
 
-def read_linear(b, w, stem):
-    read_weight(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_norm(b, w, stem):
-    read_tensor(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_token_type(b, s, c, tt):
-    """Type 0's row of `tt`, the whole of it where it holds one row (GTE's
-    and Arctic Embed's releases ship `[1, hidden]`)."""
-
-    def token_type():
-        rows = src(tt) if shape(tt)[0] == 1 else src(tt).slice(0, 0, 1)
-        return rows.transmute([c.hidden], stored(tt))
-
-    read_expr(b, s.tok_type_bias, tt, token_type)
-
-def read_nomic(b, s, c):
-    """`NomicBertModel`: `emb_ln`, `encoder.layers.{l}.attn.Wqkv`, `mlp.{fc11,fc12,fc2}`."""
-    read_weight(b, s.word_embed, "embeddings.word_embeddings.weight")
-    read_token_type(b, s, c, "embeddings.token_type_embeddings.weight")
-    read_norm(b, s.emb_norm, "emb_ln")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_weight(b, w.attn.qkv, n("attn.Wqkv.weight"))
-        read_weight(b, w.attn.o, n("attn.out_proj.weight"))
-        read_norm(b, w.attn_norm, n("norm1"))
-        read_weight(b, w.mlp.up, n("mlp.fc11.weight"))
-        read_weight(b, w.mlp.gate, n("mlp.fc12.weight"))
-        read_weight(b, w.mlp.down, n("mlp.fc2.weight"))
-        read_norm(b, w.mlp_norm, n("norm2"))
-
-def read_gte(b, s, c):
-    """Alibaba's `GteModel` (`new.`): `attention.{qkv_proj,o_proj}`, `mlp.{up_gate_proj,down_proj}`."""
-    read_weight(b, s.word_embed, "new.embeddings.word_embeddings.weight")
-    read_token_type(b, s, c, "new.embeddings.token_type_embeddings.weight")
-    read_norm(b, s.emb_norm, "new.embeddings.LayerNorm")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "new.encoder.layer.{}.{}".format(l, leaf)
-        read_linear(b, w.attn.qkv, n("attention.qkv_proj"))
-        read_linear(b, w.attn.o, n("attention.o_proj"))
-        read_norm(b, w.attn_norm, n("attn_ln"))
-        read_weight(b, w.mlp.up_gate, n("mlp.up_gate_proj.weight"))
-        read_linear(b, w.mlp.down, n("mlp.down_proj"))
-        read_norm(b, w.mlp_norm, n("mlp_ln"))
-
-def read_xlm_roberta(b, s, c):
-    """Arctic-Embed L v2.0's `XLMRobertaModel`."""
-    read_weight(b, s.word_embed, "embeddings.word_embeddings.weight")
-    pos = "embeddings.position_embeddings.weight"
-    read_expr(b, s.pos_embed, pos, lambda: src(pos).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
-    read_token_type(b, s, c, "embeddings.token_type_embeddings.weight")
-    read_norm(b, s.emb_norm, "embeddings.LayerNorm")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "encoder.layer.{}.{}".format(l, leaf)
-        read_linear(b, w.attn.q, n("attention.self.query"))
-        read_linear(b, w.attn.k, n("attention.self.key"))
-        read_linear(b, w.attn.v, n("attention.self.value"))
-        read_linear(b, w.attn.o, n("attention.output.dense"))
-        read_norm(b, w.attn_norm, n("attention.output.LayerNorm"))
-        read_linear(b, w.mlp.fc1, n("intermediate.dense"))
-        read_linear(b, w.mlp.fc2, n("output.dense"))
-        read_norm(b, w.mlp_norm, n("output.LayerNorm"))
-
-def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("emb_ln.weight") and has("encoder.layers.0.attn.Wqkv.weight"),
-            extra = lambda b, s: read_nomic(b, s, c),
-        ),
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("new.embeddings.word_embeddings.weight") and has("new.encoder.layer.0.attention.qkv_proj.weight"),
-            extra = lambda b, s: read_gte(b, s, c),
-        ),
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"),
-            extra = lambda b, s: read_xlm_roberta(b, s, c),
-        ),
-    ]
-
 def nomic_embed(c, layers = None):
     """The embedder of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
@@ -233,9 +147,121 @@ def nomic_embed(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         precisions = precisions,
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Nomic Embed Text v1.5 (`nomic-ai/nomic-embed-text-v1.5`): twelve layers at
+    # 768 wide, NeoX RoPE (theta 1000), packed bias-free QKV, SwiGLU, its rows
+    # mean-pooled.
+    "nomic_embed_text_v1p5": struct(
+        layers = 12,
+        vocab = 30528,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+    # GTE multilingual base (`Alibaba-NLP/gte-multilingual-base`): twelve layers at
+    # 768 wide, NeoX RoPE (theta 160000) linearly scaled, packed QKV, packed
+    # GeGLU, pooled at `<s>`.
+    "gte_multilingual_base": struct(
+        layers = 12,
+        vocab = 250048,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 8192,
+        pos_offset = 0,
+        rotary = True,
+        theta = 160000.0,
+        rope_factor = 1.0671404006768237,
+        qkv_packed = True,
+        qkv_bias = True,
+        mlp_kind = "geglu_packed",
+        down_bias = True,
+        eps = 1e-12,
+        pooling = "cls",
+        tokenizer = XLMR_TOKENIZER,
+    ),
+    # Snowflake Arctic-Embed L v2.0 (`Snowflake/snowflake-arctic-embed-l-v2.0`): an
+    # XLM-RoBERTa encoder, 24 layers at 1024 wide, learned positions offset past
+    # its padding id, pooled at `<s>`.
+    "snowflake_arctic_embed_l_v2p0": struct(
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        rotary = False,
+        theta = 0.0,
+        rope_factor = 0.0,
+        qkv_packed = False,
+        qkv_bias = True,
+        mlp_kind = "gelu",
+        down_bias = True,
+        eps = 1e-5,
+        pooling = "cls",
+        tokenizer = XLMR_TOKENIZER,
+    ),
+    # A Nomic-style embedder at a test fixture's miniature width: two layers, a
+    # 4096-id table, its rows mean-pooled.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 2048,
+        pos_offset = 0,
+        rotary = True,
+        theta = 1000.0,
+        rope_factor = 0.0,
+        qkv_packed = True,
+        qkv_bias = False,
+        mlp_kind = "swiglu",
+        down_bias = False,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+}
+
+def model(size = "nomic_embed_text_v1p5", layers = None, kv_dtype = None):
+    """The Nomic-style embedder of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("The Nomic-style embedder is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return nomic_embed(c, layers = layers)

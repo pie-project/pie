@@ -1,12 +1,12 @@
-# ModernBERT as a program: `modernbert(c)` is the model a size's entry binds
-# (`MODEL = modernbert(SIZE)`), `c` its dimensions. A pre-LayerNorm (bias-free)
-# bidirectional encoder: global RoPE attention every `c.global_every` layers,
-# local sliding-window attention between, each over its rows kept at the
-# deployment's kv dtype; a packed GeGLU MLP; layer 0's attention norm the
-# embedding norm before it. It emits `"embeddings"` (each lane's rows pooled as
-# `c.pooling` states, then L2-normalized) and, where the part `mlm` is served
-# (its masked-LM head, `head`), the masked-token `"logits"` at the rows read
-# out.
+# ModernBERT as a program: `def model(size, ...)` is the program its arguments
+# name (`-a size=modernbert_base`), `modernbert(c)` the model of dimensions
+# `c`. A pre-LayerNorm (bias-free) bidirectional encoder: global RoPE attention
+# every `c.global_every` layers, local sliding-window attention between, each
+# over its rows kept at the deployment's kv dtype; a packed GeGLU MLP; layer
+# 0's attention norm the embedding norm before it. It emits `"embeddings"`
+# (each lane's rows pooled as `c.pooling` states, then L2-normalized) and,
+# where the part `mlm` is served (its masked-LM head, `head`), the masked-token
+# `"logits"` at the rows read out.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection of the encoder; `table` the token table and
@@ -14,7 +14,6 @@
 # target.
 
 load("./lib/attn.poem", "two_sided")
-load("./lib/checkpoints.poem", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled_embedding")
@@ -60,7 +59,7 @@ def modernbert_attention(c, is_global):
     s = struct(
         wqkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
         wo = linear(c.hidden, c.hidden, group = "proj"),
-        kv = state([tokens, 2, c.heads, c.head_dim]),
+        kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -104,43 +103,6 @@ def mlm_head(c):
 
     return module(s, forward)
 
-def read_hf(b, s, p):
-    """A Transformers ModernBERT under the prefix `p` (`model.` for
-    `ModernBertForMaskedLM`, its head beside: the part `mlm`)."""
-    read_weight(b, s.tok_embed, p + "embeddings.tok_embeddings.weight")
-    read_tensor(b, s.emb_norm.w, p + "embeddings.norm.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(p, l, leaf)
-        if w.attn_norm != None:
-            read_tensor(b, w.attn_norm.w, n("attn_norm.weight"))
-        read_weight(b, w.attn.wqkv, n("attn.Wqkv.weight"))
-        read_weight(b, w.attn.wo, n("attn.Wo.weight"))
-        read_tensor(b, w.mlp_norm.w, n("mlp_norm.weight"))
-        read_weight(b, w.mlp.wi, n("mlp.Wi.weight"))
-        read_weight(b, w.mlp.wo, n("mlp.Wo.weight"))
-    read_tensor(b, s.final_norm.w, p + "final_norm.weight")
-    h = s.head
-    read_weight(b, h.dense if h != None else None, "head.dense.weight", part = "mlm")
-    read_tensor(b, h.norm.w if h != None else None, "head.norm.weight", part = "mlm")
-    read_tensor(b, h.decoder_bias if h != None else None, "decoder.bias", part = "mlm")
-
-def checkpoints(b, s):
-    """`ModernBertForMaskedLM` (`model.`, its head beside) or a bare
-    `ModernBertModel`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("model.embeddings.tok_embeddings.weight") and has("model.layers.0.attn.Wqkv.weight"),
-            extra = lambda b, s: read_hf(b, s, "model."),
-        ),
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embeddings.tok_embeddings.weight") and has("layers.0.attn.Wqkv.weight"),
-            extra = lambda b, s: read_hf(b, s, ""),
-        ),
-    ]
-
 def modernbert(c, layers = None):
     """The ModernBERT encoder of dimensions `c`, `layers` deep (`c.layers` if
     none), its MLM head the part `mlm`."""
@@ -168,11 +130,82 @@ def modernbert(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         parts = {"mlm": "head"},
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # ModernBERT base (`answerdotai/ModernBERT-base`): 22 layers at 768 wide, its
+    # rows mean-pooled, its masked-LM head a part.
+    "modernbert_base": struct(
+        layers = 22,
+        vocab = 50368,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 1152,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+    # ModernBERT large (`answerdotai/ModernBERT-large`): 28 layers at 1024 wide,
+    # its rows mean-pooled, its masked-LM head a part.
+    "modernbert_large": struct(
+        layers = 28,
+        vocab = 50368,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 2624,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+    # ModernBERT at a test fixture's miniature width: four layers, a 4096-id
+    # table.
+    "mini": struct(
+        layers = 4,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        global_every = 3,
+        local_window = 128,
+        global_theta = 160000.0,
+        local_theta = 10000.0,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+}
+
+def model(size = "modernbert_base", layers = None, kv_dtype = None):
+    """ModernBERT of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("ModernBERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return modernbert(c, layers = layers)

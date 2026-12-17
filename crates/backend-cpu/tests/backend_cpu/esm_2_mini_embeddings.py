@@ -1,5 +1,5 @@
 """The golden for `esm_2_mini_embeds_as_transformers`: transformers'
-`EsmModel` at esm2-mini's width (`models/esm2_mini.poem`), its weights drawn
+`EsmModel` at esm2-mini's width (`esm2(size=mini)`), its weights drawn
 by their pie names as the test draws them, over three lanes of residues (none
 masked, two masked, one masked of three rows), each lane's own rows read out
 of its `last_hidden_state`.

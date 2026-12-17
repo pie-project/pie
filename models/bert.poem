@@ -1,17 +1,17 @@
-# The BERT and MPNet sentence embedders as a program: `bert(c)` is the model a
-# size's entry binds (`MODEL = bert(SIZE)`), `c` its dimensions. A
-# post-LayerNorm bidirectional encoder with learned positions and an exact-GELU
-# FFN; its attention unmasked over each lane's rows (paged, its rows kept at the
-# deployment's kv dtype), or, where `c.rel_buckets` states MPNet's relative
-# buckets, ragged with T5-style bidirectional relative bias. It emits
-# `"embeddings"`: each lane's rows pooled as `c.pooling` states (the release's
-# sentence-transformers pooling), then L2-normalized, one row a lane.
+# The BERT and MPNet sentence embedders as a program: `def model(size, ...)` is
+# the program its arguments name (`-a size=all_minilm_l6_v2`), `bert(c)` the
+# model of dimensions `c`. A post-LayerNorm bidirectional encoder with learned
+# positions and an exact-GELU FFN; its attention unmasked over each lane's rows
+# (paged, its rows kept at the deployment's kv dtype), or, where
+# `c.rel_buckets` states MPNet's relative buckets, ragged with T5-style
+# bidirectional relative bias. It emits `"embeddings"`: each lane's rows pooled
+# as `c.pooling` states (the release's sentence-transformers pooling), then
+# L2-normalized, one row a lane.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection; the group `table` the token table, which an
 # import keeps at the compute dtype whatever its target.
 
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled_embedding")
@@ -47,7 +47,7 @@ def bidirectional_attention(c, relative):
         k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
         v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
         o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        kv = None if relative else state([tokens, 2, c.heads, c.head_dim]),
+        kv = None if relative else state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, rows, rel_table):
@@ -89,60 +89,6 @@ def encoder_layer(c, relative):
 
     return module(s, forward)
 
-def read_linear(b, w, stem):
-    read_weight(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_norm(b, w, stem):
-    read_tensor(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_hf(b, s, c, p, mpnet):
-    """A Transformers `BertModel` (`mpnet`: `MPNetModel`) under the prefix `p`."""
-    read_weight(b, s.word_embed, p + "embeddings.word_embeddings.weight")
-    pos = p + "embeddings.position_embeddings.weight"
-    if c.pos_offset > 0:
-        read_expr(b, s.pos_embed, pos, lambda: src(pos).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
-    else:
-        read_tensor(b, s.pos_embed, pos)
-    if s.tok_type_bias != None:
-        tt = p + "embeddings.token_type_embeddings.weight"
-        read_expr(b, s.tok_type_bias, tt, lambda: src(tt).slice(0, 0, 1).transmute([c.hidden], stored(tt)))
-    read_norm(b, s.emb_norm, p + "embeddings.LayerNorm")
-    if s.rel_bias != None:
-        read_tensor(b, s.rel_bias, p + "encoder.relative_attention_bias.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-        if mpnet:
-            read_linear(b, w.attn.q, n("attention.attn.q"))
-            read_linear(b, w.attn.k, n("attention.attn.k"))
-            read_linear(b, w.attn.v, n("attention.attn.v"))
-            read_linear(b, w.attn.o, n("attention.attn.o"))
-            read_norm(b, w.attn_norm, n("attention.LayerNorm"))
-        else:
-            read_linear(b, w.attn.q, n("attention.self.query"))
-            read_linear(b, w.attn.k, n("attention.self.key"))
-            read_linear(b, w.attn.v, n("attention.self.value"))
-            read_linear(b, w.attn.o, n("attention.output.dense"))
-            read_norm(b, w.attn_norm, n("attention.output.LayerNorm"))
-        read_linear(b, w.fc1, n("intermediate.dense"))
-        read_linear(b, w.fc2, n("output.dense"))
-        read_norm(b, w.ffn_norm, n("output.LayerNorm"))
-
-def checkpoints(b, s, c):
-    """A Transformers BERT or MPNet checkpoint, bare or under its model's
-    prefix (`bert.`, `mpnet.`): one format a spelling."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    formats = []
-    for p, mpnet in [("", False), ("bert.", False), ("", True), ("mpnet.", True)]:
-        first = p + ("encoder.layer.0.attention.attn.q.weight" if mpnet else "encoder.layer.0.attention.self.query.weight")
-        formats.append(checkpoint(
-            "hf",
-            recognizes = (lambda p, first: lambda ckpt: has(p + "embeddings.word_embeddings.weight") and has(first))(p, first),
-            extra = (lambda p, mpnet: lambda b, s: read_hf(b, s, c, p, mpnet))(p, mpnet),
-        ))
-    return formats
-
 def bert(c, layers = None):
     """The BERT (or, where `c.rel_buckets` states relative buckets, MPNet)
     embedder of dimensions `c`, `layers` deep (`c.layers` if none)."""
@@ -181,10 +127,121 @@ def bert(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # all-MiniLM-L6-v2 (`sentence-transformers/all-MiniLM-L6-v2`): six BERT
+    # layers at 384 wide, its rows mean-pooled.
+    "all_minilm_l6_v2": struct(
+        layers = 6,
+        vocab = 30522,
+        hidden = 384,
+        heads = 12,
+        head_dim = 32,
+        inter = 1536,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "mean",
+    ),
+    # all-mpnet-base-v2 (`sentence-transformers/all-mpnet-base-v2`): twelve
+    # MPNet layers at 768 wide, relative buckets for positions beside learned ones
+    # offset past its padding id, no token types, its rows mean-pooled.
+    "all_mpnet_base_v2": struct(
+        layers = 12,
+        vocab = 30527,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 514,
+        pos_offset = 2,
+        rel_buckets = 32,
+        token_type = False,
+        eps = 1e-5,
+        pooling = "mean",
+        tokenizer = MPNET_TOKENIZER,
+    ),
+    # BGE small en v1.5 (`BAAI/bge-small-en-v1.5`): twelve BERT layers at 384
+    # wide, pooled at `[CLS]`.
+    "bge_small_en_v1p5": struct(
+        layers = 12,
+        vocab = 30522,
+        hidden = 384,
+        heads = 12,
+        head_dim = 32,
+        inter = 1536,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # BGE base en v1.5 (`BAAI/bge-base-en-v1.5`): twelve BERT layers at 768
+    # wide, pooled at `[CLS]`.
+    "bge_base_en_v1p5": struct(
+        layers = 12,
+        vocab = 30522,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # BGE large en v1.5 (`BAAI/bge-large-en-v1.5`): 24 BERT layers at 1024
+    # wide, pooled at `[CLS]`.
+    "bge_large_en_v1p5": struct(
+        layers = 24,
+        vocab = 30522,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+    # A BERT embedder at a test fixture's miniature width: two layers, a
+    # 4096-id table, pooled at `[CLS]`.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 512,
+        pos_offset = 0,
+        eps = 1e-12,
+        pooling = "cls",
+    ),
+}
+
+def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None):
+    """BERT of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("BERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return bert(c, layers = layers)

@@ -12,5 +12,6 @@ mod gpt;
 mod llama;
 mod moe;
 mod qwen;
+mod textenc;
 mod vision_encoders;
 mod vlm;

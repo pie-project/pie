@@ -619,7 +619,7 @@ mod absent_tokenizer_tests {
             "convnext(size=mini)",
             "dino2(size=mini)",
             "sam2(size=mini)",
-            "chronos_mini",
+            "chronos(size=mini)",
         ] {
             let served = program(entry);
             assert!(

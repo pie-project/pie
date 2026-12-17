@@ -89,13 +89,12 @@ template of its own.
 
 | Model | | |
 |---|---|---|
-| `all_minilm_l6_v2` | `driver = "embed"` | |
-| `all_mpnet_base_v2` | `driver = "embed"` | |
-| `bert_embed_mini` | `driver = "embed"` | |
-| `bge_base_en_v1p5` | `driver = "embed"` | |
-| `bge_large_en_v1p5` | `driver = "embed"` | |
-| `bge_m3` | `driver = "embed"` | |
-| `bge_small_en_v1p5` | `driver = "embed"` | |
+| `bert(size=all_minilm_l6_v2)` | `driver = "embed"` | |
+| `bert(size=all_mpnet_base_v2)` | `driver = "embed"` | |
+| `bert(size=bge_base_en_v1p5)` | `driver = "embed"` | |
+| `bert(size=bge_large_en_v1p5)` | `driver = "embed"` | |
+| `bert(size=bge_small_en_v1p5)` | `driver = "embed"` | |
+| `bert(size=mini)` | `driver = "embed"` | |
 | `deepseek3(size=r1)` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
 | `deepseek3(size=v3)` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
 | `deepseek3(size=v3p2)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
@@ -108,6 +107,7 @@ template of its own.
 | `deepseek4(size=v4_pro_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `dots3_note(experts=16,layers=6)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
+| `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
@@ -156,9 +156,9 @@ template of its own.
 | `gpt_neox` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony"` | |
 | `granite_docling` | `driver = "turns"` | `driver_args = { format = "granite_docling" }` |
-| `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
 | `hunyuan4(size=preview)` | `driver = "hunyuan"` | |
+| `nomic_embed(size=gte_multilingual_base)` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `inkling2` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
@@ -199,21 +199,21 @@ template of its own.
 | `minimax_m3(size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `minimax_m3(size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
-| `modernbert_base` | `driver = "embed"` | |
-| `modernbert_large` | `driver = "embed"` | |
-| `modernbert_mini` | `driver = "embed"` | |
-| `multilingual_e5_large` | `driver = "embed"` | |
+| `modernbert(size=mini)` | `driver = "embed"` | |
+| `modernbert(size=modernbert_base)` | `driver = "embed"` | |
+| `modernbert(size=modernbert_large)` | `driver = "embed"` | |
 | `nanbeige4` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nemotron_h(size=nano)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
 | `nemotron_h(size=nano_4b_mini)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
 | `nemotron_h(size=super)` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
 | `nemotron_h(size=ultra)` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
-| `nomic_embed_mini` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
-| `nomic_embed_text_v1p5` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
+| `nomic_embed(size=nomic_embed_text_v1p5)` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `ornith15` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `p_image(size=mini)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `p_image(size=oss)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed"` | |
 | `paddleocr_vl` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `phi4` | `driver = "turns"` | `driver_args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
@@ -234,33 +234,33 @@ template of its own.
 | `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen38(size=max)` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
 | `qwen38_flash_next` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
+| `nomic_embed(size=snowflake_arctic_embed_l_v2p0)` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
 | `qwen3(size=0p6b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=14b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=1p7b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=235b_a22b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
-| `qwen3_moe(size=30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
 | `qwen3(size=32b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=4b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=4b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
 | `qwen3(size=8b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
-| `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
-| `qwen3_embed_mini` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_0p6b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_4b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_embedding_8b` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_next` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
 | `qwen3(size=sim)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3(size=sim4)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=mini)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_0p6b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_4b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_embed(size=qwen3_embedding_8b)` | `driver = "embed"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_moe(size=235b_a22b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
+| `qwen3_moe(size=30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
+| `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml"` | `driver_args = { format = "qwen3_instruct" }` |
+| `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
+| `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml"` | `driver_args = { format = "qwen3_coder" }` |
+| `qwen3_next` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
 | `qwen3_vl` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
 | `qwen4(size=35b_a3b)` | `driver = "qwen4"` | |
 | `qwen4(size=35b_a3b_mini)` | `driver = "qwen4"` | |
 | `qwen_image(size=2p1)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `qwen_image(size=2p1_mini)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
-| `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
-| `xlm_roberta_embed_mini` | `driver = "embed"` | |
+| `xlm_roberta(size=mini)` | `driver = "embed"` | |
 | `z_image(size=turbo)` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
 Where a release could not be held to its template:

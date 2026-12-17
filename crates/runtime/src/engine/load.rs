@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_deeper_checkpoint_is_not_read_as_a_shallower_entry_of_its_width() {
-        for (layers, expected) in [(12, "bge_small_en_v1p5"), (6, "all_minilm_l6_v2")] {
+        for (layers, expected) in [(12, "bert(size=bge_small_en_v1p5)"), (6, "bert(size=all_minilm_l6_v2)")] {
             let dir = tempfile::tempdir().expect("a scratch directory");
             a_bert_snapshot(dir.path(), layers);
             let source = open_source(dir.path()).expect("open the snapshot");
