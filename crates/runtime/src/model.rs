@@ -660,7 +660,7 @@ mod absent_tokenizer_tests {
         for entry in [
             "vit(size=mini)",
             "convnext_mini",
-            "dino2_mini",
+            "dino2(size=mini)",
             "sam2_mini",
             "chronos_mini",
         ] {

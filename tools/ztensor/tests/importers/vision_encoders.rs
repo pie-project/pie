@@ -45,3 +45,37 @@ fn vit() {
     t.biased("classifier", classes, h);
     reads_whole("vit.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn dino2() {
+    // `dino2(size=mini)`: four registers, a GELU MLP, under `dinov2.`.
+    let (layers, h, inter, patch, side, registers) = (2, 256, 512, 14, 8, 4);
+    let mut t = tensors();
+    let e = |leaf: &str| format!("dinov2.embeddings.{leaf}");
+    conv(
+        &mut t,
+        &e("patch_embeddings.projection"),
+        &[h, 3, patch, patch],
+        true,
+    );
+    t.put(e("cls_token"), &[1, 1, h]);
+    // (The release's `embeddings.mask_token`, for masked pretraining, is
+    // left out: no forward reads it, so no importer does.)
+    t.put(e("register_tokens"), &[1, registers, h]);
+    t.put(e("position_embeddings"), &[1, 1 + side * side, h]);
+    for l in 0..layers {
+        let n = |leaf: &str| format!("dinov2.encoder.layer.{l}.{leaf}");
+        t.norm(n("norm1"), h);
+        for qkv in ["query", "key", "value"] {
+            t.biased(n(&format!("attention.attention.{qkv}")), h, h);
+        }
+        t.biased(n("attention.output.dense"), h, h);
+        t.put(n("layer_scale1.lambda1"), &[h]);
+        t.norm(n("norm2"), h);
+        t.biased(n("mlp.fc1"), inter, h);
+        t.biased(n("mlp.fc2"), h, inter);
+        t.put(n("layer_scale2.lambda1"), &[h]);
+    }
+    t.norm("dinov2.layernorm", h);
+    reads_whole("dino2.poem", &["size=mini"], &t.release());
+}
