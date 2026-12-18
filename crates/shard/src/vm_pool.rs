@@ -1664,6 +1664,8 @@ impl VmPool {
         } else {
             Ok(())
         };
+        // Whoever takes the chunk next may zero it from the host, which no stream orders.
+        let copied = copied.and_then(|()| engine.settle_copies());
         if taken.len() != live || copied.is_err() {
             for slot in taken {
                 self.free_device_slot(kv, slot);
@@ -2457,7 +2459,8 @@ impl VmPool {
 
     /// Logical CoW page cloning (`src_logical -> dst_logical`): resolves physical
     /// backing autonomously whether `src` is device-resident or swapped to Host/Disk,
-    /// and ensures `dst` is pinned on the device before copying.
+    /// and ensures `dst` is pinned on the device before copying. Returns once the
+    /// copies have run: the caller may then free `src` to an owner that writes it.
     pub fn clone_pages(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -2561,19 +2564,16 @@ impl VmPool {
                 })?;
             }
         }
-        if !by_domain.is_empty() {
-            for (_, (src, slots)) in by_domain {
-                engine.copy_slots(&SlotCopy {
-                    shape: shape.id,
-                    src,
-                    dst: self.device_domain,
-                    slots,
-                    runs: Vec::new(),
-                })?;
-            }
-            engine.settle_copies()?;
+        for (_, (src, slots)) in by_domain {
+            engine.copy_slots(&SlotCopy {
+                shape: shape.id,
+                src,
+                dst: self.device_domain,
+                slots,
+                runs: Vec::new(),
+            })?;
         }
-        Ok(())
+        engine.settle_copies()
     }
 
     // --- Logical VM Records ---
@@ -4864,6 +4864,7 @@ mod tests {
     struct MockPoolEngine {
         table: ChunkTable,
         kv_copies: Vec<KvCopy>,
+        kv_copies_settled: usize,
         residencies: Vec<WeightResidency>,
     }
     impl MockPoolEngine {
@@ -4871,6 +4872,7 @@ mod tests {
             Self {
                 table: ChunkTable::identity(n),
                 kv_copies: Vec::new(),
+                kv_copies_settled: 0,
                 residencies: Vec::new(),
             }
         }
@@ -4909,6 +4911,7 @@ mod tests {
             Ok(())
         }
         fn settle_copies(&mut self) -> Result<()> {
+            self.kv_copies_settled = self.kv_copies.len();
             Ok(())
         }
         fn set_weight_residency(&mut self, residency: &WeightResidency) -> Result<u64> {
@@ -5341,6 +5344,7 @@ mod tests {
         assert_eq!(eng.kv_copies.len(), 1);
         assert_eq!(eng.kv_copies[0].src_page_ids, vec![moved[0].0]);
         assert_eq!(eng.kv_copies[0].dst_page_ids, vec![moved[0].1]);
+        assert_eq!(eng.kv_copies_settled, 1, "settled before reuse");
         // The record's chunk is none a kv page lies in.
         let record_chunk = moved[0].0 / 2;
         assert!(after.iter().all(|slot| slot / 2 != record_chunk));

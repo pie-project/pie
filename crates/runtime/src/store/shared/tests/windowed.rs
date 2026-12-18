@@ -11,7 +11,7 @@ use ::engine::chunk::WindowedLayer;
 
 use super::*;
 use crate::pipeline::fire::rs::{
-    GroupFold, GroupPlan, PreparedRs, RsPlan, prepare, prepare_many, settle,
+    GroupFold, GroupPlan, PreparedRs, RsPlan, demand, prepare, prepare_many, settle,
 };
 use crate::store::rs::{RsGeometry, RsStore, RsUnits, RsWorkingSetId};
 
@@ -122,6 +122,35 @@ fn warm(rs: &mut RsStore, rows: u32) -> RsWorkingSetId {
     let out = prepare(rs, ws, rows).unwrap();
     settle(rs, out.txn);
     ws
+}
+
+/// A save inside a fire is cache: the fire asks no record for it, and it is
+/// kept only where a record stands free, the write going on without it.
+#[test]
+fn a_save_inside_a_fire_asks_nothing_and_yields_when_no_record_is_free() {
+    let facts = windowed_facts();
+    let (_shared, stores) = stores_of(&facts);
+    let mut rs = stores.rs.lock().unwrap();
+    let ws = warm(&mut rs, 4);
+    let saving = |at: u32| {
+        let RsPlan::Groups(mut groups) = one(vec![0], at..at + 4, GroupFold::None);
+        groups[0].snapshots = vec![at + 4];
+        RsPlan::Groups(groups)
+    };
+    let bare = demand(&rs, &[ws], &one(vec![0], 4..8, GroupFold::None));
+    assert_eq!(demand(&rs, &[ws], &saving(4)), bare);
+    // The save at 4 is kept and idle: at 8, with no record free, it yields.
+    for (at, kept) in [(4, 1), (8, 1), (12, 0)] {
+        while at > 4 && rs.free().slots > 0 {
+            warm(&mut rs, 1);
+        }
+        let out = prepare_many(&mut rs, &[ws], &saving(at), None).unwrap();
+        assert_eq!(out.snapshots.len(), kept, "at {at}");
+        settle(&mut rs, out.txn);
+        if at == 4 {
+            rs.keep(out.snapshots[0].snapshot, [4; 32], None);
+        }
+    }
 }
 
 /// A ring at chunk starts (CONTRACT-BC 21, `SlotRole::Ring`): one slot a

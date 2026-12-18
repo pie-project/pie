@@ -385,12 +385,23 @@ fn on_its_way_back(planner: &ResidencyPlanner, pid: ProcessId) -> Option<u32> {
     planner.with_inner(|inner| inner.evicting.get(&pid).map(|mark| mark.pages))
 }
 
+fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
+    crate::rt::test_clock::start();
+    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
+    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
+    for _ in 0..2 {
+        planner.plan();
+        planner.tick();
+    }
+    crate::rt::test_clock::stop();
+}
+
 #[test]
 fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     // The departed process's working set is released while a fire still
     // leases it (a launch can take minutes): its pages come back only when
-    // the lease drops. No clock is involved: the planner waits for the
-    // release itself, so the empty asker does not fail before it.
+    // the lease drops. Past the stall limit, the empty asker still waits for
+    // the release itself.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     crate::planner::init_planner(model, 0, ResidencyPlanner::new(departure_pool(model)));
     let planner = crate::planner::planner_for(model, 0).expect("the test model's planner");
@@ -400,9 +411,7 @@ fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     let (pid, ws) = terminate(&planner, gone);
     ws.release();
     drop(ws);
-    for _ in 0..100 {
-        planner.check_starvation(StarveCause::NoSwapRoom);
-    }
+    plan_after_stall(&planner);
     assert_eq!(
         unfailed(&planner, &keys),
         2,
@@ -415,7 +424,7 @@ fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
         None,
         "the fire's end releases the working set"
     );
-    planner.check_starvation(StarveCause::NoSwapRoom);
+    plan_after_stall(&planner);
     assert_eq!(
         unfailed(&planner, &keys),
         1,
@@ -685,7 +694,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
     crate::inferlet::process::declare_restartable(pid);
     let keys = park_asks(&planner, pid, &[4]);
     assert!(planner.sole_holder(pid));
-    planner.check_starvation(StarveCause::NoSwapRoom);
+    plan_after_stall(&planner);
     planner.with_inner(|inner| {
         let WaitKind::Allocation {
             outcome: Some(Err(error)),
@@ -698,14 +707,14 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             matches!(
                 error,
                 PlannerError::Starved {
-                    cause: StarveCause::SoleHolder,
+                    cause: StarveCause::CannotFreeRoom,
                     ..
                 }
             ),
             "{error}"
         );
         assert!(
-            error.to_string().contains("this process alone holds"),
+            error.to_string().contains("There wasn't enough memory"),
             "{error}"
         );
         assert_eq!(error.code(), Some(super::STARVED));

@@ -380,6 +380,7 @@ impl Shell {
         // where the profile's `kernel.dense` changes its pick): a shape's
         // rows, and its readouts, reach every band its span holds.
         let bands = crate::kernels_metal::linear::gemm::row_bands(&self.tuning);
+        let attends = crate::kernels_metal::attn::arbiter::row_starts(&self.tuning);
         // A fire the Neural Engine shares leaves the rows past a whole
         // procedure to the GPU: their kernels turn on the tail's rows alone,
         // so one tail in each band, and at each few-rows top, builds them. A
@@ -397,6 +398,7 @@ impl Shell {
         let inside = |span: engine::shapes::Span, extra: &[u32]| -> Vec<u32> {
             let mut at: Vec<u32> = bands
                 .iter()
+                .chain(&attends)
                 .chain(extra)
                 .copied()
                 .chain([span.hi])

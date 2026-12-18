@@ -3,6 +3,7 @@ use super::*;
 pub(crate) struct TestLane {
     engine: usize,
     rx: tokio::sync::mpsc::UnboundedReceiver<SchedulerItem>,
+    pub(crate) device_busy: bool,
 }
 
 /// One copy handed to the lane, unlanded.
@@ -51,6 +52,7 @@ impl TestLane {
                 shutdown_wait: Condvar::new(),
                 shutdown_gate: Mutex::new(()),
                 program_ids: Mutex::new(HashMap::new()),
+                program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::new(SchedulerStats::default()),
                 device_domain: ::engine::MemoryDomain::Device {
@@ -61,7 +63,11 @@ impl TestLane {
             }),
         };
         crate::scheduler::set_test_handle(engine, Some(handle));
-        Self { engine, rx }
+        Self {
+            engine,
+            rx,
+            device_busy: false,
+        }
     }
 
     /// The copies submitted since the last take, in order; every pool
@@ -99,6 +105,13 @@ impl TestLane {
                     response,
                 } => {
                     let _ = response.send(rebind(change));
+                }
+                SchedulerItem::Pool {
+                    op: PoolOp::ReadMemory(answer),
+                    response,
+                } => {
+                    let _ = answer.send(self.device_busy);
+                    let _ = response.send(Ok(()));
                 }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));

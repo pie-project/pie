@@ -1418,6 +1418,7 @@ impl Lane {
                             &mut channels,
                             &broker,
                             *item,
+                            !landed_instances.is_empty(),
                         )
                     }));
                     let panicked = served.is_err();
@@ -1926,6 +1927,7 @@ impl Lane {
         channels: &mut ChannelJoin,
         broker: &crate::engine::CompletionBroker,
         item: QueuedItem,
+        device_busy: bool,
     ) -> LaneCommit {
         match item {
             QueuedItem::Launch(_) => unreachable!(),
@@ -2230,6 +2232,11 @@ impl Lane {
                             Err(::engine::Error::unsupported(engine.kind(), "chunk_table"))
                         }
                         PoolOp::Rebind(_) => Ok(()),
+                        PoolOp::ReadMemory(answer) => {
+                            engine.drain_local_events();
+                            let _ = answer.send(device_busy);
+                            Ok(())
+                        }
                         PoolOp::FlushVm => {
                             crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
                                 .map(|_| ())

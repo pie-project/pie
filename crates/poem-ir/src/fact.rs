@@ -132,6 +132,9 @@ pub struct Facts {
     pub table: Vec<Fact>,
     #[serde(default)]
     pub switches: Vec<SwitchDecl>,
+    /// The side of a square patch block merged into one picture token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_block: Option<u32>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,

@@ -255,10 +255,6 @@ async fn main(input: Input) -> Result<String> {
         let searched = run_ahead(&pipeline, &fwd, decodes, async || {
             let picked = match out.take_host::<Vec<i32>>().await {
                 Ok(picked) => picked,
-                // The beams' pool outgrew what the kv pool can hold for
-                // this process (a refusal by name: its growth could never
-                // fit, or the pool has nothing left beside what it holds):
-                // the columns searched so far are the output.
                 Err(e) if outgrown(&e) => {
                     stopped = Some(format!("@{step}: {e}"));
                     return Ok(ControlFlow::Break(()));
@@ -335,18 +331,18 @@ async fn main(input: Input) -> Result<String> {
     ))
 }
 
-/// Whether a fire's refusal says the beams' pool outgrew what the kv pool
-/// can hold for this process (by name): its growth could never fit, or the
-/// pool has nothing left beside what it holds. The columns searched before
-/// stand as the output.
 fn outgrown(why: &str) -> bool {
-    why.contains("outgrows the kv pool")
-        || why.contains("this process alone holds what the pool holds")
+    why.contains("outgrows the kv pool") || why.contains("[starved] ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_starved_fire_keeps_the_beams_found_so_far() {
+        assert!(outgrown("@7: [starved] There wasn't enough memory."));
+    }
 
     /// A key the request does not name is refused by name, not ignored: the
     /// removed `rollback_mode` and `ckpt_sync` among them.

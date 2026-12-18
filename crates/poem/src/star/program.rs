@@ -1374,7 +1374,12 @@ impl Program {
             let drafting = drafting_names(m, &drafting_of(model_in(model).drafting.to_value())?);
             let states = crate::star::state::declared(m);
             let _drafting = crate::record::Drafting::hold(drafting);
-            let traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
+            let mut traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
+            traced.facts.image_block = self
+                .media(&knobs)
+                .into_values()
+                .map(|Media::Image(image)| image.block)
+                .next();
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
         })
