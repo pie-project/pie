@@ -33,9 +33,17 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
-    let framed = m
+    let mut framed = m
         .frame(rgb.h, rgb.w, budget.word())
         .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
+    if let Ok(engine) = crate::engine::get_spec(0)
+        && engine.kind == "metal"
+        && m.splits_picture_rows()
+    {
+        let edge = spec.patch * spec.block;
+        let limit = engine.limits.max_patch_rows as u32 / (spec.block * spec.block);
+        framed = fit_frame(framed, edge, limit);
+    }
     let image = media::front::Image {
         patch: spec.patch,
         block: spec.block,
@@ -46,6 +54,25 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         .map_err(|fault| fault.to_string())?;
     spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
     Ok(span)
+}
+
+/// Reduce an already framed shape by whole merge blocks before resampling.
+fn fit_frame((h, w): (u32, u32), edge: u32, limit: u32) -> (u32, u32) {
+    let (rows, cols) = (h / edge, w / edge);
+    let blocks = u64::from(rows) * u64::from(cols);
+    if limit == 0 || blocks <= u64::from(limit) {
+        return (h, w);
+    }
+    let scale = (f64::from(limit) / blocks as f64).sqrt();
+    let short = rows.min(cols);
+    let long = rows.max(cols);
+    let short = ((f64::from(short) * scale) as u32).max(1);
+    let long = ((f64::from(long) * scale) as u32).clamp(1, limit / short);
+    if h <= w {
+        (short * edge, long * edge)
+    } else {
+        (long * edge, short * edge)
+    }
 }
 
 fn spell(
