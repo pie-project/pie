@@ -120,6 +120,7 @@ pub struct Scratch {
     routed: Option<Routed>,
     register: Option<Register>,
     index: Option<Room>,
+    index_keys: u64,
     copy: Option<CopyRoom>,
 
     spatial: Option<Room>,
@@ -160,13 +161,18 @@ fn split_partial_room(
     )
 }
 
+fn index_score_width(keys: u64, score: IndexScore, ratio: u32) -> u32 {
+    let width = match score {
+        IndexScore::Pooled | IndexScore::PooledTokens => keys.div_ceil(u64::from(ratio.max(1))),
+        // BlockMax derives its per-head block count from the full key stride.
+        IndexScore::BlockMax => keys,
+    };
+    u32::try_from(width).unwrap_or(u32::MAX)
+}
+
 fn index_room(keys: u64, ops: impl Iterator<Item = (u64, IndexScore, u32)>) -> Option<Room> {
     let (rows, width) = ops.fold((0, 0), |(rows, width), (op_rows, score, ratio)| {
-        let op_width = match score {
-            IndexScore::Pooled | IndexScore::PooledTokens => keys.div_ceil(u64::from(ratio.max(1))),
-            // BlockMax derives its block count from the full key stride.
-            IndexScore::BlockMax => keys,
-        };
+        let op_width = u64::from(index_score_width(keys, score, ratio));
         (rows.max(op_rows), width.max(op_width))
     });
     (rows > 0 && width > 0).then(|| Room::lay(&mut 0, rows, width, Dtype::F32))
@@ -386,9 +392,7 @@ impl Scratch {
         // A copy carries each gathered row's mask word and mask row where a
         // fire can stage masks (`dispatch::copy`): a row of every key, a
         // whole number of words (`mask::stage`).
-        let mask_row = stages_masks(trace).then(|| {
-            (u64::from(paging.pages_per_slot) * u64::from(paging.page_size)).next_multiple_of(4)
-        });
+        let mask_row = stages_masks(trace).then(|| keys.next_multiple_of(4));
         let copy = copy_ceiling(trace, compiled, budget, mask_row).map(|bytes| CopyRoom {
             at: union.next_multiple_of(ALIGN),
             bytes,
@@ -442,6 +446,7 @@ impl Scratch {
             routed,
             register,
             index,
+            index_keys: keys,
             copy,
             spatial,
             ple,
@@ -674,8 +679,15 @@ impl Scratch {
         Some(mint())
     }
 
-    pub fn index_scores(&self, handles: &Handles) -> Option<Result<Tensor>> {
-        Some(self.index?.bind(handles, &self.plane))
+    pub fn index_scores(
+        &self,
+        handles: &Handles,
+        score: IndexScore,
+        ratio: u32,
+    ) -> Option<Result<Tensor>> {
+        let mut room = self.index?;
+        room.width = index_score_width(self.index_keys, score, ratio);
+        Some(room.bind(handles, &self.plane))
     }
 
     pub fn ple_hash(
@@ -839,22 +851,13 @@ mod tests {
 
     #[test]
     fn index_room_fits_all_score_kinds() {
-        let keys = 1025;
-        let pooled = (16, IndexScore::Pooled, 4);
-        let tokens = (8, IndexScore::PooledTokens, 2);
-        let block_max = (4, IndexScore::BlockMax, 32);
-
-        let room = index_room(keys, [pooled].into_iter()).unwrap();
-        assert_eq!(
-            (room.rows, room.width, room.bytes()),
-            (16, 257, 16 * 257 * 4)
-        );
-
-        let room = index_room(keys, [pooled, tokens].into_iter()).unwrap();
-        assert_eq!((room.rows, room.width), (16, 513));
-
-        let room = index_room(keys, [pooled, tokens, block_max].into_iter()).unwrap();
-        assert_eq!((room.rows, room.width), (16, 1025));
+        use IndexScore::*;
+        let ops = [(16, Pooled, 4), (8, PooledTokens, 2), (4, BlockMax, 32)];
+        for (i, width) in [257, 513, 1025].into_iter().enumerate() {
+            let room = index_room(1025, ops[..=i].iter().copied()).unwrap();
+            assert_eq!((room.rows, room.width), (16, width));
+            assert_eq!(room.bytes(), 16 * u64::from(width) * 4);
+        }
     }
 
     #[test]

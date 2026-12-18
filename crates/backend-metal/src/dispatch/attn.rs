@@ -1148,11 +1148,7 @@ impl Run<'_> {
                 score: score @ (IndexScore::Pooled | IndexScore::PooledTokens),
                 selection,
             } => {
-                let Some(scores) = self.index_scores()? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.index_topk",
-                    });
-                };
+                let scores = self.index_scores(*score, *ratio)?;
                 let fire = self.bindings();
                 let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
                 let topk = if *score == IndexScore::PooledTokens {
@@ -1186,11 +1182,7 @@ impl Run<'_> {
                 score: IndexScore::BlockMax,
                 selection,
             } => {
-                let Some(scores) = self.index_scores()? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.index_topk",
-                    });
-                };
+                let scores = self.index_scores(IndexScore::BlockMax, *ratio)?;
                 let fire = self.bindings();
                 let (positions, request_of_token) = (fire.positions, fire.tables.request_of_token);
                 attn::index::topk_block_max(
