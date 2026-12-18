@@ -368,7 +368,6 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "shard",
  "state",
  "tempfile",
  "toml",
