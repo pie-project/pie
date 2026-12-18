@@ -507,6 +507,10 @@ pub struct PoemConfigureSpec {
     pub manifest_path: String,
     /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `$PIE_HOME/kernels/`).
     pub manifest_source: String,
+    /// The `//lib/*.poem` sources the manifest loads, each by the name it
+    /// loads it by: those it was evaluated against, so `configure` runs
+    /// against the same.
+    pub libraries: Vec<(String, String)>,
     /// Relative directory inside `kernels/` (e.g. `"cuda/elemwise"`) for resolving `source = "norm.cu"`.
     pub base_dir: String,
     /// Ordered `(when, configure)` variants tried at `load()` time.
@@ -878,6 +882,7 @@ mod source_key_tests {
         PoemConfigureSpec {
             manifest_path: String::new(),
             manifest_source: String::new(),
+            libraries: Vec::new(),
             base_dir: base_dir.into(),
             variants: Vec::new(),
         }

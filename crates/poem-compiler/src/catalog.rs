@@ -797,15 +797,22 @@ pub struct Tree {
 
 pub const LIBRARY: &str = "//lib/";
 
+/// The `lib/` helpers of the models directory `root`, spelled `//lib/` as a
+/// `.poem` file loads them; none where `root` holds no `lib/`.
+pub fn read_library(root: &Path) -> Result<Vec<(String, String)>, Refused> {
+    let mut library = Vec::new();
+    let lib = root.join("lib");
+    if lib.is_dir() {
+        walk(&lib, LIBRARY, &mut library)?;
+    }
+    library.sort();
+    Ok(library)
+}
+
 impl Tree {
     pub fn read(root: &Path) -> Result<Tree, Refused> {
         let io = |what: &str, why: std::io::Error| Refused(format!("{what}: {why}"));
-        let mut library = Vec::new();
-        let lib = root.join("lib");
-        if lib.is_dir() {
-            walk(&lib, LIBRARY, &mut library)?;
-        }
-        library.sort();
+        let library = read_library(root)?;
         let mut packages = Vec::new();
         let dirs = std::fs::read_dir(root).map_err(|why| io(&format!("read {root:?}"), why))?;
         for dir in dirs {
