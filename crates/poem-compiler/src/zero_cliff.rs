@@ -488,6 +488,7 @@ mod tests {
                 nodes: 0..2,
             }],
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         }
     }
