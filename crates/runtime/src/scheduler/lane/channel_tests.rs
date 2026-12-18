@@ -28,6 +28,7 @@ fn mixed_close_batch_releases_device_channel() {
         QueuedItem::CloseChannels {
             ids: vec![host, device],
         },
+        false,
     );
     assert!(released.load(Ordering::Relaxed));
     assert!(channels.is_empty());

@@ -124,7 +124,7 @@ impl SchedulerHandle {
     }
 
     /// [`SchedulerHandle::program_id`], registering by `register`.
-    pub(super) async fn program_id_with<F, Fut>(
+    pub(crate) async fn program_id_with<F, Fut>(
         &self,
         pid: ProcessId,
         program: ProgramRegistration,
@@ -178,6 +178,15 @@ impl SchedulerHandle {
                 "program 0x{hash:016x}: its registration ended unanswered"
             )),
         }
+    }
+
+    pub(crate) fn registration_busy(&self, grace: Duration) -> bool {
+        let ids = self.inner.program_ids.lock().unwrap();
+        let finished = self.inner.program_finished.lock();
+        finished.is_some_and(|at| at.elapsed() < grace)
+            || ids
+                .values()
+                .any(|(id, _)| matches!(id, Known::Registering(_)))
     }
 
     pub(crate) fn stats(&self) -> Arc<SchedulerStats> {

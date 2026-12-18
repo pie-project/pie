@@ -75,6 +75,8 @@ pub(super) struct Waiter {
     /// When it was queued: a wait past [`LONG_WAIT`] is said with what
     /// woke the pass that served it.
     pub(super) since: crate::rt::Instant,
+    /// Its turn started here. A restore going ahead does not end that turn.
+    pub(super) first_at_head: std::cell::Cell<Option<crate::rt::Instant>>,
     /// What it lacked the last time a pass ended with it the queue's head
     /// ([`super::ResidencyPlanner::publish_wants`]): said with a long
     /// wait, so a wait served by a poke names the lack the room signal

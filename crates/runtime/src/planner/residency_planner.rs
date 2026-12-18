@@ -536,7 +536,9 @@ impl ResidencyPlanner {
         for notify in past {
             notify.notify_waiters();
         }
-        self.dump_stall();
+        if !self.force_moves.load(Ordering::Acquire) {
+            self.dump_stall();
+        }
     }
 
     /// Whether the queue's head waits unserved with nothing in flight on
