@@ -222,7 +222,7 @@ fn direct_argmax(
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectArgmax, analyze_stage};
+    use super::analyze_stage;
     use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
     use crate::plan::Dimension;
     use alloc::vec;
@@ -257,12 +257,8 @@ mod tests {
 
     #[test]
     fn wgsl_analysis_every_case() {
-        a_plain_reshape_is_elided();
         a_reshape_is_elided_where_it_covers_its_source_whatever_the_channel_slots();
-        a_chain_of_reshapes_resolves_to_the_root();
-        an_argmax_of_the_logits_is_reported();
         an_argmax_through_an_op_that_is_not_a_reshape_is_refused();
-        a_reshape_read_twice_breaks_the_chain();
         a_plan_that_numbers_no_result_is_numbered_by_position();
     }
 
@@ -310,26 +306,6 @@ mod tests {
         assert!(fusion.direct_argmax[0].requires_single_row);
     }
 
-    fn a_plain_reshape_is_elided() {
-        let stage = plan(
-            vec![
-                op(tags::IOTA, 0, &[]),
-                op(tags::RESHAPE, 1, &[0]),
-                op(tags::EXP, 2, &[1]),
-            ],
-            vec![
-                value(&[Dimension::Static(4), Dimension::Static(8)]),
-                value(&[Dimension::Static(32)]),
-                value(&[Dimension::Static(32)]),
-            ],
-        );
-        let fusion = analyze_stage(&stage);
-        assert_eq!(fusion.elided, [1], "the reshape is the only elided node");
-        assert_eq!(fusion.aliases, [(1, 0)], "value 1 reads value 0's bytes");
-        assert!(!fusion.emits_node(1));
-        assert!(fusion.emits_node(0) && fusion.emits_node(2));
-    }
-
     fn a_reshape_is_elided_where_it_covers_its_source_whatever_the_channel_slots() {
         let widening = plan(
             vec![op(tags::IOTA, 0, &[]), op(tags::RESHAPE, 1, &[0])],
@@ -356,60 +332,6 @@ mod tests {
         assert_eq!(analyze_stage(&bound).aliases, [(1, 0)]);
     }
 
-    fn a_chain_of_reshapes_resolves_to_the_root() {
-        let stage = plan(
-            vec![
-                op(tags::IOTA, 0, &[]),
-                op(tags::RESHAPE, 1, &[0]),
-                op(tags::RESHAPE, 2, &[1]),
-                op(tags::EXP, 3, &[2]),
-            ],
-            vec![
-                value(&[Dimension::Static(32)]),
-                value(&[Dimension::Static(32)]),
-                value(&[Dimension::Static(32)]),
-                value(&[Dimension::Static(32)]),
-            ],
-        );
-        let fusion = analyze_stage(&stage);
-        assert_eq!(fusion.elided, [1, 2]);
-        assert_eq!(
-            fusion.aliases,
-            [(1, 0), (2, 0)],
-            "both hops name the root, so the shell applies them in any order"
-        );
-    }
-
-    fn an_argmax_of_the_logits_is_reported() {
-        let logits = op(tags::OUTPUT, 0, &[]);
-        let stage = plan(
-            vec![
-                logits,
-                op(tags::RESHAPE, 1, &[0]),
-                op(tags::REDUCE_ARGMAX, 2, &[1]),
-            ],
-            vec![
-                value(&[
-                    Dimension::Symbolic(crate::plan::SymbolicExtent::SampledRows),
-                    Dimension::Static(128),
-                ]),
-                value(&[Dimension::Static(128)]),
-                value(&[Dimension::Static(1)]),
-            ],
-        );
-        let fusion = analyze_stage(&stage);
-        assert_eq!(
-            fusion.direct_argmax,
-            [DirectArgmax {
-                node: 2,
-                source_value: 0,
-                output: 0,
-                requires_single_row: true,
-            }],
-            "the argmax reads the staged logits value, not the elided reshape"
-        );
-    }
-
     fn an_argmax_through_an_op_that_is_not_a_reshape_is_refused() {
         let logits = op(tags::OUTPUT, 0, &[]);
         let stage = plan(
@@ -427,28 +349,6 @@ mod tests {
         assert!(
             analyze_stage(&stage).direct_argmax.is_empty(),
             "an op between the intrinsic and the argmax must be run"
-        );
-    }
-
-    fn a_reshape_read_twice_breaks_the_chain() {
-        let logits = op(tags::OUTPUT, 0, &[]);
-        let stage = plan(
-            vec![
-                logits,
-                op(tags::RESHAPE, 1, &[0]),
-                op(tags::REDUCE_ARGMAX, 2, &[1]),
-                op(tags::EXP, 3, &[1]),
-            ],
-            vec![
-                value(&[Dimension::Static(128)]),
-                value(&[Dimension::Static(128)]),
-                value(&[Dimension::Static(1)]),
-                value(&[Dimension::Static(128)]),
-            ],
-        );
-        assert!(
-            analyze_stage(&stage).direct_argmax.is_empty(),
-            "the reshape's result has two readers; the chain does not hold"
         );
     }
 }

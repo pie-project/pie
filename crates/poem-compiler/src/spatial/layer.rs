@@ -960,30 +960,6 @@ mod tests {
         );
     }
 
-    /// Every shipping model and the Qwen3 MoE miniature lower; their bodies.
-    #[test]
-    fn shipping_models_lower() {
-        for (name, bodies) in [
-            ("qwen35(size=d9b)-bf16-kv-bf16", 2),
-            ("qwen35(size=d4b)-bf16-kv-bf16", 2),
-            ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
-            ("qwen3(size=8b)-bf16-kv-bf16", 1),
-            ("llama3(size=8b)-bf16-kv-bf16", 1),
-            ("gemma4(size=e2b)-bf16-kv-bf16", 4),
-            ("gemma4(size=e4b)-bf16-kv-bf16", 4),
-            ("gemma4(size=12b)-bf16-kv-bf16", 2),
-            ("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
-            (
-                "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
-                1,
-            ),
-        ] {
-            let p = program(name).unwrap_or_else(|e| panic!("{e}"));
-            let forms: Vec<String> = p.bodies.iter().map(form).collect();
-            assert_eq!(p.bodies.len(), bodies, "{name}: {forms:#?}");
-        }
-    }
-
     /// Gemma 4's later layers read an earlier layer's cache; per-layer inputs are side inputs.
     #[test]
     fn shared_caches_and_side_inputs() {

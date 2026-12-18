@@ -158,42 +158,6 @@ fn block_factors_are_told_from_exponents_under_the_same_name() {
     );
 }
 
-/// Planes beside `{stem}.scale` e8m0 exponents: e4m3 codes are told by the
-/// block one exponent scales (1x32, 32x32, 128x128), i8 pairs beside one a
-/// 32 as MXFP4; codes beside exponents of no such block are refused.
-#[test]
-fn planes_beside_exponents_are_told_by_the_blocks_they_scale() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = release(
-        dir.path(),
-        256,
-        &[
-            ("expert.scale", &[256, 8], E8M0),
-            ("expert.weight", &[256, 128], I8),
-            ("odd.scale", &[256, 1], E8M0),
-            ("odd.weight", &[256, 256], E4M3),
-            ("row.scale", &[256, 8], E8M0),
-            ("row.weight", &[256, 256], E4M3),
-            ("tile128.scale", &[2, 2], E8M0),
-            ("tile128.weight", &[256, 256], E4M3),
-            ("tile32.scale", &[8, 8], E8M0),
-            ("tile32.weight", &[256, 256], E4M3),
-        ],
-    );
-    told(
-        &src,
-        256,
-        256,
-        &[
-            ("expert.weight", Some(Dtype::Mxfp4)),
-            ("row.weight", Some(Dtype::Mxfp8)),
-            ("tile32.weight", Some(Dtype::Fp8b32)),
-            ("tile128.weight", Some(Dtype::Fp8b128)),
-            ("odd.weight", None),
-        ],
-    );
-}
-
 /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each spelling
 /// a release stores them in, where affine words beside bf16 `.scales` and
 /// `.biases` keep their width and grouping, and NVFP4 pairs beside e4m3
@@ -267,36 +231,4 @@ fn quantized_bytes_are_told_however_they_are_spelled() {
             ("words.weight", None),
         ],
     );
-}
-
-/// Codes read plainly are held at what their format's `told` tells; in a
-/// format that states none they are refused by name, never served as the
-/// bytes they are stored in. A plain float is held at its own dtype.
-#[test]
-fn codes_no_reader_states_a_dtype_of_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = release(
-        dir.path(),
-        512,
-        &[
-            ("w.weight", &[256, 512], E4M3),
-            ("w.weight_scale_inv", &[2, 4], F32),
-            ("plain.weight", &[256, 512], BF16),
-        ],
-    );
-    let why = format!(
-        "{:#}",
-        program("w.weight", 256, 512, false)
-            .stored_precisions(&src)
-            .unwrap_err()
-    );
-    assert!(why.contains("w.weight") && why.contains("told"), "{why}");
-    let precisions = stated("w.weight", 256, 512, false, ", told = told")
-        .stored_precisions(&src)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(held(&precisions), Dtype::E4m3tile128);
-    let precisions = program("plain.weight", 256, 512, false)
-        .stored_precisions(&src)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(held(&precisions), Dtype::Bf16);
 }

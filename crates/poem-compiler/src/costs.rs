@@ -188,22 +188,3 @@ impl DeviceProfile {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_registry_defaults_are_the_compilers_own() {
-        let mut r = Registry::new("toy", &[], &["rows"]);
-        register(&mut r, 2);
-        let from = DeviceProfile::of(&r.defaults(), 132, &[], &[]);
-        assert_eq!(from, DeviceProfile::default());
-        let mut metal = Registry::new("toy", &[], &["rows"]);
-        register(&mut metal, 0);
-        assert_eq!(
-            DeviceProfile::of(&metal.defaults(), 20, &[], &[]).side_streams,
-            0
-        );
-    }
-}

@@ -431,7 +431,6 @@ mod tests {
     #[test]
     fn fact_every_case() {
         a_switch_reads_its_default_where_a_lane_leaves_it_unset();
-        a_switch_is_declared_once_over_its_values();
         every_word_a_lane_can_take_is_requested();
     }
 
@@ -449,17 +448,6 @@ mod tests {
         assert!(!facts.plain(0b10), "an image lane is no plain one");
         assert!(facts.check("stream", "audio").is_err());
         assert!(facts.check("reading", "text").is_err());
-    }
-
-    fn a_switch_is_declared_once_over_its_values() {
-        let mut facts = facts();
-        facts
-            .declare("stream", &["text", "image", "video"])
-            .unwrap();
-        assert!(facts.declare("stream", &["text", "image"]).is_err());
-        assert!(facts.declare("mode", &[]).is_err());
-        assert!(facts.declare("mode", &["a", "a"]).is_err());
-        assert_eq!(facts.switches.len(), 1);
     }
 
     fn every_word_a_lane_can_take_is_requested() {

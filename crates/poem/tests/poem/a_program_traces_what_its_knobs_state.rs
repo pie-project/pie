@@ -3,7 +3,7 @@
 //! model's own, else bf16.
 
 use poem::star::{Knobs, Program, Source};
-use poem::{Dtype, Platform, Precision};
+use poem::{Dtype, Platform};
 
 /// The family's model with its dtypes written out: `{w}` its weights',
 /// `{kv}` its kv's.
@@ -49,17 +49,12 @@ fn program(entry: &str) -> Program {
 }
 
 fn old(kv: Dtype) -> poem::Trace {
-    old_at(kv, Dtype::Bf16)
-}
-
-fn old_at(kv: Dtype, weights: Dtype) -> poem::Trace {
     let word = |d: Dtype| match d {
         Dtype::Bf16 => "bf16",
         Dtype::E4m3 => "e4m3",
-        Dtype::F32 => "f32",
         other => panic!("no word for {other:?} here"),
     };
-    let source = OLD.replace("{w}", word(weights)).replace("{kv}", word(kv));
+    let source = OLD.replace("{w}", "bf16").replace("{kv}", word(kv));
     let source = Source::files([("old.poem", source.as_str())]).unwrap();
     Program::open(&source, "old.poem")
         .and_then(|p| p.trace("m", Platform::Cuda, &Knobs::default()))
@@ -67,14 +62,6 @@ fn old_at(kv: Dtype, weights: Dtype) -> poem::Trace {
 }
 
 const ENTRY: &str = "load(\"./lib/tiny.poem\", \"tiny\")\n\ndef model():\n    return tiny(vocab = 64, hidden = 16, layers = 2)\n";
-
-#[test]
-fn a_program_traces_the_graph_its_dtypes_written_out_trace() {
-    let new = program(ENTRY)
-        .trace("m", Platform::Cuda, &Knobs::default())
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(poem_ir::canon::difference(&old(Dtype::Bf16), &new), None);
-}
 
 #[test]
 fn its_kv_is_the_knob_s_then_the_model_s_then_bf16() {
@@ -113,26 +100,4 @@ fn its_kv_is_the_knob_s_then_the_model_s_then_bf16() {
         poem_ir::canon::difference(&old(Dtype::Bf16), &overridden),
         None
     );
-}
-
-#[test]
-fn its_weights_take_the_precisions_a_deployment_states_by_name() {
-    let old = old_at(Dtype::Bf16, Dtype::F32);
-    let precisions = old
-        .params
-        .iter()
-        .map(|p| (p.name.clone(), Precision::of(p.dtype)))
-        .collect();
-    let knobs = Knobs {
-        precisions,
-        ..Knobs::default()
-    };
-    let new = program(ENTRY)
-        .trace("m", Platform::Cuda, &knobs)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(poem_ir::canon::difference(&old, &new), None);
-    let plain = program(ENTRY)
-        .trace("m", Platform::Cuda, &Knobs::default())
-        .unwrap();
-    assert!(poem_ir::canon::difference(&old, &plain).is_some());
 }

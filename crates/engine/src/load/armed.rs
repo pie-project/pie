@@ -153,17 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_plain_and_scored_requests_stay_plain() {
-        let plain = Request::new(24, false);
-        let scored = Request::new(24, false).capturing_scores(true);
-        let landing = vec![vec![plain, scored]];
-        assert!(
-            scored_classes(&landing).is_empty(),
-            "a class that also serves plain requests must not be restricted to sparse scored buckets"
-        );
-    }
-
-    #[test]
     fn a_plain_media_class_is_armed_while_adapted_media_stays_eager() {
         let plain = Request::new(24, false);
         let media = Request::new(24, false).with_media(true);

@@ -2009,7 +2009,6 @@ dependencies = [
  "pie-profile",
  "rustix",
  "serde",
- "serde_json",
  "state",
  "thiserror 2.0.21",
  "tracing",
@@ -4365,7 +4364,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokenizer",
  "ztensor",
  "ztensor-compat",
 ]

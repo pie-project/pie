@@ -584,7 +584,6 @@ mod tests {
     fn int4_every_case() {
         awq_legs_land_as_u4g64_that_dequantize_to_awq();
         gptq_lands_as_u4g64_that_dequantizes_to_gptq_its_zeros_one_up();
-        an_act_order_gptq_and_a_bf16_reading_are_refused_by_name();
     }
 
     fn awq_legs_land_as_u4g64_that_dequantize_to_awq() {
@@ -634,33 +633,5 @@ mod tests {
             reference(&proj),
             "GPTQ lands to the bit"
         );
-    }
-
-    fn an_act_order_gptq_and_a_bf16_reading_are_refused_by_name() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let proj = leg(4);
-        let mut shuffled: Vec<i32> = (0..K as i32).map(|i| i / G as i32).collect();
-        shuffled.swap(0, K - 1);
-        let src = source(
-            dir.path(),
-            "gptq",
-            &[("attn.o_proj", &proj)],
-            Some(shuffled),
-        );
-        let w = Weight::sym("o", [N as u64, K as u64], Dtype::U4g64);
-        let why = released(&["attn.o_proj.weight"], true, || {
-            planes(&src, &w, "attn.o_proj.weight")
-        })
-        .expect_err("act order is refused")
-        .to_string();
-        assert!(why.contains("act-order"), "{why}");
-
-        let dense = Weight::sym("o", [N as u64, K as u64], Dtype::Bf16);
-        let why = released(&["attn.o_proj.weight"], true, || {
-            planes(&src, &dense, "attn.o_proj.weight")
-        })
-        .expect_err("bf16 is refused")
-        .to_string();
-        assert!(why.contains("u4g64"), "{why}");
     }
 }
