@@ -76,19 +76,22 @@ __global__ void split_q_gate_vec8(
         *reinterpret_cast<const uint4*>(row + head_dim);
 }
 
+// The splits below land a recorded body's window (`win`, counted in tokens)
+// over planes a token takes `fan` rows of (`TokensTimes(k)`; 1 otherwise).
 template <class T>
 __global__ void split_rows(
     const T* __restrict__ src,
     T* __restrict__ left,
     T* __restrict__ right,
     int left_dim, int right_dim,
+    u32 fan,
     const u32* __restrict__ win)
 {
     const int n = blockIdx.x;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (win != nullptr && n >= static_cast<int>(win[0] * fan)) return;
 
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1] * fan) : n;
 
     const int total = left_dim + right_dim;
     const T* row = src + (long long)plane_row * total;
@@ -109,6 +112,7 @@ __global__ void split_rows_vec8(
     T* __restrict__ left,
     T* __restrict__ right,
     int left_dim, int right_dim,
+    u32 fan,
     const u32* __restrict__ win)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
@@ -118,8 +122,8 @@ __global__ void split_rows_vec8(
     constexpr int VEC = 8;
 
     const int n = blockIdx.x;
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (win != nullptr && n >= static_cast<int>(win[0] * fan)) return;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1] * fan) : n;
 
     const int total = left_dim + right_dim;
     const int i = (blockIdx.y * blockDim.x + threadIdx.x) * VEC;
@@ -161,14 +165,15 @@ __global__ void split_qkv(
     T* __restrict__ k_out,
     T* __restrict__ v_out,
     i32 q_dim, i32 kv_dim,
+    u32 fan,
     const u32* __restrict__ win)
 {
 
     const int n = static_cast<int>(blockIdx.x);
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (win != nullptr && n >= static_cast<int>(win[0] * fan)) return;
 
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int row = win != nullptr ? n + static_cast<int>(win[1] * fan) : n;
 
     const int stride = q_dim + 2 * kv_dim;
     const T* src_row = src + static_cast<long long>(row) * stride;
@@ -198,12 +203,13 @@ __global__ void split_qkv_vec8(
     T* __restrict__ k_out,
     T* __restrict__ v_out,
     i32 q_dim, i32 kv_dim,
+    u32 fan,
     const u32* __restrict__ win)
 {
     static_assert(sizeof(T) == 2, "eight columns are one 16-byte run");
     const int n = static_cast<int>(blockIdx.x);
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
-    const int row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    if (win != nullptr && n >= static_cast<int>(win[0] * fan)) return;
+    const int row = win != nullptr ? n + static_cast<int>(win[1] * fan) : n;
 
     const int q8 = q_dim / 8;
     const int kv8 = kv_dim / 8;
