@@ -5,7 +5,7 @@ use crate::kernels_metal::linear::qmm;
 use poem_compiler::{Budget, Budgets, CompiledModel, Fallback, FireRows};
 use poem_exec::fire::fallback;
 use poem_exec::store::arena::rect;
-use poem_ir::{Attn, Def, Dim, Dtype, Gather, Linear, Operation, Trace, Ty, ValueId};
+use poem_ir::{Attn, Def, Dim, Dtype, Gather, IndexScore, Linear, Operation, Trace, Ty, ValueId};
 
 use crate::store::kv::Paging;
 
@@ -158,6 +158,18 @@ fn split_partial_room(
         width,
         Dtype::F32,
     )
+}
+
+fn index_room(keys: u64, ops: impl Iterator<Item = (u64, IndexScore, u32)>) -> Option<Room> {
+    let (rows, width) = ops.fold((0, 0), |(rows, width), (op_rows, score, ratio)| {
+        let op_width = match score {
+            IndexScore::Pooled | IndexScore::PooledTokens => keys.div_ceil(u64::from(ratio.max(1))),
+            // BlockMax derives its block count from the full key stride.
+            IndexScore::BlockMax => keys,
+        };
+        (rows.max(op_rows), width.max(op_width))
+    });
+    (rows > 0 && width > 0).then(|| Room::lay(&mut 0, rows, width, Dtype::F32))
 }
 
 impl Scratch {
@@ -334,23 +346,19 @@ impl Scratch {
             }
         });
 
-        let index = trace
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.op {
-                Operation::Attn(Attn::IndexTopk { selection, .. }) => of(*selection),
+        let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+        let index = index_room(
+            keys,
+            trace.nodes.iter().filter_map(|node| match &node.op {
+                Operation::Attn(Attn::IndexTopk {
+                    selection,
+                    score,
+                    ratio,
+                    ..
+                }) => of(*selection).map(|rect| (u64::from(rect.rows), *score, *ratio)),
                 _ => None,
-            })
-            .map(|rect| u64::from(rect.rows))
-            .max()
-            .filter(|rows| *rows > 0)
-            .and_then(|rows| {
-                let keys = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
-                (keys > 0).then(|| {
-                    let mut at = 0u64;
-                    Room::lay(&mut at, rows, keys, Dtype::F32)
-                })
-            });
+            }),
+        );
 
         let spatial = trace
             .nodes
@@ -828,6 +836,26 @@ fn routers(trace: &Trace) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_room_fits_all_score_kinds() {
+        let keys = 1025;
+        let pooled = (16, IndexScore::Pooled, 4);
+        let tokens = (8, IndexScore::PooledTokens, 2);
+        let block_max = (4, IndexScore::BlockMax, 32);
+
+        let room = index_room(keys, [pooled].into_iter()).unwrap();
+        assert_eq!(
+            (room.rows, room.width, room.bytes()),
+            (16, 257, 16 * 257 * 4)
+        );
+
+        let room = index_room(keys, [pooled, tokens].into_iter()).unwrap();
+        assert_eq!((room.rows, room.width), (16, 513));
+
+        let room = index_room(keys, [pooled, tokens, block_max].into_iter()).unwrap();
+        assert_eq!((room.rows, room.width), (16, 1025));
+    }
 
     #[test]
     fn mpp_partials_do_not_overwrite_live_input_sums() {
