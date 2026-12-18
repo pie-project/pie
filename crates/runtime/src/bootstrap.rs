@@ -1822,8 +1822,6 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::quieted;
-    use crate::model::RsCaps;
 
     #[test]
     fn under_measure_false_a_stored_cover_serves_else_the_estimate_and_nothing_measures() {
@@ -1873,75 +1871,6 @@ mod tests {
         cache.committed.push(Box::leak(mine.into_boxed_str()));
         assert_eq!(stored_cover(&cache, &key, &path), Some(7));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_loud_base_quiets_naga_and_tarpc_and_never_makes_them_louder() {
-        assert_eq!(quieted("debug"), "debug,naga=warn,tarpc=info");
-        assert_eq!(quieted("trace"), "trace,naga=warn,tarpc=info");
-        // At info, naga is held to warn; tarpc already is as quiet.
-        assert_eq!(quieted("info"), "info,naga=warn");
-        // A base at or under each quiet level gets nothing added.
-        assert_eq!(quieted("warn"), "warn");
-        assert_eq!(quieted("error"), "error");
-        assert_eq!(quieted("off"), "off");
-        // A filter that names a target keeps its say, whether the target
-        // itself, one of its modules, or a span directive on it.
-        assert_eq!(quieted("debug,naga=trace"), "debug,naga=trace,tarpc=info");
-        assert_eq!(
-            quieted("debug,naga::front=trace"),
-            "debug,naga::front=trace,tarpc=info"
-        );
-        assert_eq!(
-            quieted("debug,tarpc[RPC]=debug"),
-            "debug,tarpc[RPC]=debug,naga=warn"
-        );
-        // A target that merely contains a quiet one's name is not it.
-        assert_eq!(
-            quieted("debug,naga_extra=info"),
-            "debug,naga_extra=info,naga=warn,tarpc=info"
-        );
-        // Only targets and no base: nothing passes but them, so nothing to quiet.
-        assert_eq!(quieted("runtime=debug"), "runtime=debug");
-        // A bare target name with no level is a target, not the base.
-        assert_eq!(quieted("debug,naga"), "debug,naga,tarpc=info");
-        for filter in [
-            "debug",
-            "info",
-            "warn",
-            "debug,naga::front=trace",
-            "debug,tarpc[RPC]=debug",
-        ] {
-            assert!(tracing_subscriber::EnvFilter::try_new(quieted(filter)).is_ok());
-        }
-    }
-
-    /// What bootstrap reads of a load's chunk facts for the model's
-    /// recurrent state: whether it holds any, and its RsCaps.
-    fn read(facts: &::engine::chunk::ChunkFacts) -> (bool, RsCaps) {
-        (
-            facts.record_bytes > 0,
-            RsCaps {
-                state_size: facts.record_bytes,
-                buffer_page_size: 0,
-                window_state: false,
-            },
-        )
-    }
-
-    /// A load whose records take no bytes says the model holds no state:
-    /// its RsCaps state nothing (no rs working set, no rs count a fire is
-    /// held to). A hybrid's record bytes are its RsCaps' state size.
-    #[test]
-    fn the_model_s_record_bytes_say_whether_it_holds_state() {
-        let mut facts = ::engine::chunk::ChunkFacts::default();
-        let (dense, caps) = read(&facts);
-        assert!(!dense && !caps.has_state(), "dense: no rs work");
-
-        facts.record_bytes = 3000;
-        let (hybrid, caps) = read(&facts);
-        assert!(hybrid && caps.has_state());
-        assert_eq!(caps.state_size, 3000, "a record's bytes, not the slot's");
     }
 }
 

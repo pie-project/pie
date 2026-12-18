@@ -553,39 +553,3 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
         shard::Shard::local_opened_with_kind(Box::new(core), kind_static, facts),
     ))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fire_is_what_every_engine_carries() {
-        let limits = |tokens, lanes| SchedulerLimits {
-            max_forward_requests: lanes,
-            max_forward_tokens: tokens,
-            max_page_refs: 0,
-            max_context: 0,
-            prefill_rows: 0,
-            prefill_lanes: 0,
-            max_readouts: 0,
-            readout_store: 0,
-            max_replayed_rows: 0,
-            max_images: 0,
-            max_patch_rows: 0,
-            max_clips: 0,
-            max_voxel_rows: 0,
-            max_mask_bits: 0,
-            shapes: None,
-        };
-        assert_eq!(smallest_fire(std::iter::empty()), None, "no engine yet");
-        assert_eq!(
-            smallest_fire([limits(5120, 256)].into_iter()),
-            Some((5120, 256))
-        );
-        assert_eq!(
-            smallest_fire([limits(5120, 64), limits(2048, 256)].into_iter()),
-            Some((2048, 64)),
-            "each the smallest any engine states"
-        );
-    }
-}

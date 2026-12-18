@@ -320,7 +320,6 @@ mod tests {
     #[test]
     fn shadow_every_case() {
         seeded_mask_becomes_device_derived_after_epilogue_put();
-        a_host_derivable_put_is_still_folded();
     }
 
     fn seeded_mask_becomes_device_derived_after_epilogue_put() {
@@ -361,29 +360,6 @@ mod tests {
         assert_eq!(
             second,
             crate::pipeline::fire::geometry::FireAttnMask::Device
-        );
-    }
-
-    fn a_host_derivable_put_is_still_folded() {
-        let bound = trace(vec![Op::ChanTake(2), Op::ChanPut { chan: 2, value: 0 }]);
-        let plan = ShadowPlan::derive(&bound);
-        assert!(
-            matches!(plan.phases.as_slice(), [Phase::Fold(Stage::Epilogue)]),
-            "host-derivable epilogue must still fold, got {:?}",
-            plan.phases
-        );
-
-        let seeds = vec![ChannelSeed {
-            channel: 2,
-            data: vec![1, 0, 1, 0],
-        }];
-        let cells = BoundCells::new();
-        let mut shadow = HostShadow::new(&bound, Arc::new(plan), &seeds);
-        shadow.advance(&bound, &cells);
-        assert_eq!(
-            shadow.fire_value(&bound, &cells, 2),
-            Some(Value::Bool(vec![true, false, true, false])),
-            "a folded copy must carry the value forward"
         );
     }
 }

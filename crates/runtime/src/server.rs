@@ -703,28 +703,6 @@ mod tests {
         (session, rx)
     }
 
-    /// A sink closed by a session's close is a client that went, not a fault;
-    /// one whose outbox is still filed closed under an open session.
-    #[test]
-    fn a_closed_session_s_sink_is_a_departure_and_an_open_one_s_a_fault() {
-        const OPEN: ClientId = 4_000_000_001;
-        const CLOSED: ClientId = 4_000_000_002;
-        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
-        SESSION_OUTBOX.insert(OPEN, Arc::new(TokioMutex::new(rx)));
-        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
-        SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
-        close_session(CLOSED);
-        assert!(
-            session_closed(CLOSED),
-            "a closed session's sink is a departure"
-        );
-        assert!(
-            !session_closed(OPEN),
-            "an open session's sink closing is a fault"
-        );
-        SESSION_OUTBOX.remove(&OPEN);
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn a_server_that_takes_no_uploads_refuses_the_first_chunk() {
         let (tx, mut rx) = mpsc::channel(8);

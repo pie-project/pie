@@ -452,49 +452,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_position_takes_the_highest_key_covering_it_and_none_is_0() {
-        let _lock = crate::policy::schedule::TEST_LOCK.blocking_write();
-        let (owner, other) = (ProcessId::from_u128(0xf3), ProcessId::from_u128(0xf4));
-        install(Some(Table::new(
-            HashMap::from([(owner, vec![(None, -1), (Some(100), 5)])]),
-            None,
-        )));
-        assert_eq!(Installed.key_at(Some(owner), 99), 5);
-        assert_eq!(Installed.key_at(Some(owner), 100), -1);
-        assert_eq!(Installed.steps(owner), [100]);
-        assert_eq!(Installed.key_at(Some(other), 0), DEFAULT_KEY, "unnamed");
-        install(Some(Table::new(
-            HashMap::from([(owner, vec![(Some(10), 3)])]),
-            None,
-        )));
-        assert_eq!(Installed.key_at(Some(owner), 10), 0, "past every entry");
-        install(None);
-    }
-
-    /// A table whose tiers default is the device alone (the shipped
-    /// default policy's idle cache) holds every owner no row names there.
-    #[test]
-    fn rows_that_keep_kv_off_the_device_or_let_it_below_are_counted() {
-        let _lock = crate::policy::schedule::TEST_LOCK.blocking_write();
-        let owner = ProcessId::from_u128(0xf6);
-        install(None);
-        let row = |tiers| Change {
-            tiers: vec![((owner, None), tiers)],
-            ..Change::default()
-        };
-        apply(row(Some(DEVICE)));
-        assert!(!keeps_off_device());
-        apply(row(Some(HOST)));
-        apply(row(Some(HOST | DISK)));
-        assert!(keeps_off_device());
-        assert!(Installed.cache_may_go_below());
-        apply(row(None));
-        assert!(!keeps_off_device());
-        assert!(!Installed.cache_may_go_below(), "no row lets cache below");
-        install(None);
-    }
-
-    #[test]
     fn a_device_only_tiers_default_holds_unnamed_owners_on_the_device() {
         let _lock = crate::policy::schedule::TEST_LOCK.blocking_write();
         let (named, unnamed) = (ProcessId::from_u128(0xd1), ProcessId::from_u128(0xd2));

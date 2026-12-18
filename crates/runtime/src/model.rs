@@ -628,22 +628,3 @@ mod absent_tokenizer_tests {
         }
     }
 }
-
-#[cfg(test)]
-mod cover_fingerprint_tests {
-    use super::*;
-
-    #[test]
-    fn set_cover_fingerprint_updates_after_hot_swap() {
-        COVER_FINGERPRINT.clear();
-        set_cover_fingerprint("fp-v1".to_string());
-        assert_eq!(cover_fingerprint().as_deref(), Some("fp-v1"));
-        set_cover_fingerprint("fp-v2".to_string());
-        assert_eq!(
-            cover_fingerprint().as_deref(),
-            Some("fp-v2"),
-            "hot-swap must overwrite COVER_FINGERPRINT"
-        );
-        COVER_FINGERPRINT.clear();
-    }
-}

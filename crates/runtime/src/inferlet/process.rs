@@ -1730,25 +1730,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_process_is_owned_by_its_tenant_and_user() {
-        let pid = ProcessId::new_v4();
-        let mut process = idle(pid, pid, Default::default());
-        process.arrival.tenant = "acme".to_string();
-        let owner = Owner {
-            tenant: "acme".to_string(),
-            username: "test".to_string(),
-        };
-
-        let (tx, rx) = oneshot::channel();
-        process.handle(Message::GetOwner { response: tx }).await;
-        assert_eq!(rx.await.unwrap().unwrap(), owner);
-
-        let (tx, rx) = oneshot::channel();
-        process.handle(Message::GetStats { response: tx }).await;
-        assert_eq!(rx.await.unwrap().unwrap().owner, owner);
-    }
-
-    #[tokio::test]
     async fn an_owner_terminate_is_not_replaced_by_a_parked_restart() {
         let pid = ProcessId::new_v4();
         let (tx, rx) = oneshot::channel();

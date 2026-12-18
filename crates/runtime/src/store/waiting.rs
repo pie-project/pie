@@ -456,34 +456,3 @@ async fn refresh() {
         futures::future::select_all(told).await;
     }
 }
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    /// `pid` waits on `tokens`, looked up in `stores` (what [`arrived`]
-    /// does once it has hashed them).
-    pub(crate) fn waits(stores: &[Stores], pid: ProcessId, ask: &ShareAs, tokens: &[u32]) {
-        waiting().watches.insert(
-            pid,
-            Watch {
-                looks: HashMap::new(),
-                page_size: HashMap::new(),
-                cached: None,
-            },
-        );
-        WATCHED.store(true, Ordering::Relaxed);
-        let keys = stores
-            .iter()
-            .map(|stores| (store_id(stores), page_keys(stores, ask, tokens)))
-            .collect();
-        watch(stores, pid, keys);
-    }
-
-    /// What `stores`' changes since the last call look up again: how many
-    /// lookups, and what is now found cached for `pid`, while it waits.
-    pub(crate) fn found(stores: &[Stores], pid: ProcessId) -> (usize, Option<u64>) {
-        let looked = refresh_stores(stores);
-        (looked, waiting().watches.get(&pid).and_then(|w| w.cached))
-    }
-}

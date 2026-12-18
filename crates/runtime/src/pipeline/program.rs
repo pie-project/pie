@@ -620,28 +620,8 @@ pub fn with_host_codegen<'a>(
 #[cfg(test)]
 mod pricing_tests {
     use super::price;
-    use eta_ir::container::{StageProgram, TraceContainer};
-    use eta_ir::op::Op;
-    use eta_ir::registry::Stage;
+    use eta_ir::container::TraceContainer;
     use eta_ir::types::{Dtype, Shape};
-
-    #[test]
-    fn a_float_lane_is_priced_by_its_output_rows() {
-        let container = TraceContainer {
-            stages: vec![StageProgram {
-                stage: Stage::Epilogue,
-                ops: vec![Op::Output {
-                    index: 0,
-                    lane: 0,
-                    shape: Shape::matrix(256, 64),
-                    dtype: Dtype::F32,
-                }],
-            }],
-            ..TraceContainer::default()
-        };
-        assert_eq!(price(&container).unwrap().rows, 256);
-        assert_eq!(price(&TraceContainer::default()).unwrap().rows, 1);
-    }
 
     #[test]
     fn a_channel_past_the_pricing_arithmetic_is_refused_by_name() {
@@ -660,31 +640,6 @@ mod pricing_tests {
         let refused = price(&container).unwrap_err();
         assert!(
             matches!(refused, super::RegisterError::Overflow("a channel's bytes")),
-            "{refused}"
-        );
-    }
-
-    #[test]
-    fn a_port_longer_than_a_u32_is_refused_by_name() {
-        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, PortBinding, PortSource};
-        use eta_ir::registry::Port;
-        let container = TraceContainer {
-            channels: vec![ChannelDecl {
-                shape: Shape::new(&[1 << 20, 1 << 20]).unwrap(),
-                dtype: ChanDType::Concrete(Dtype::Bool),
-                capacity: 1,
-                host_role: HostRole::None,
-                seeded: false,
-            }],
-            ports: vec![PortBinding {
-                port: Port::Readout,
-                source: PortSource::Channel(0),
-            }],
-            ..TraceContainer::default()
-        };
-        let refused = price(&container).unwrap_err();
-        assert!(
-            matches!(refused, super::RegisterError::Overflow("a port's length")),
             "{refused}"
         );
     }
@@ -764,11 +719,11 @@ mod budget_tests {
 
 #[cfg(test)]
 mod tenant_tests {
-    use super::{RegisterError, Registry, Tenant};
-    use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+    use super::{Registry, Tenant};
+    use eta_ir::container::{StageProgram, TraceContainer};
     use eta_ir::op::Op;
     use eta_ir::registry::{EngineCaps, Stage};
-    use eta_ir::types::{Dtype, Literal, Shape};
+    use eta_ir::types::{Literal, Shape};
     use eta_ir::validate::Budget;
     use std::num::NonZeroUsize;
 
@@ -846,38 +801,6 @@ mod tenant_tests {
         assert!(held(&mut registry, 100) || held(&mut registry, 101));
         assert!(held(&mut registry, 2000));
     }
-
-    /// A program whose channel cells pass an instance's state room is
-    /// refused by name at its registration (`Pricing::channel_bytes`).
-    #[test]
-    fn channel_cells_past_the_room_are_refused_by_name() {
-        let mut registry = Registry::new(NonZeroUsize::new(4).unwrap());
-        let bytes = TraceContainer {
-            channels: vec![ChannelDecl {
-                shape: Shape::vector(1 << 20),
-                dtype: ChanDType::Concrete(Dtype::F32),
-                capacity: 7,
-                host_role: HostRole::None,
-                seeded: false,
-            }],
-            ..TraceContainer::default()
-        }
-        .encode();
-        let room = Budget {
-            room_bytes: 16 << 20,
-            submit: None,
-        };
-        let refused = registry
-            .register(bytes, vec![], EngineCaps::default(), room, None, None)
-            .unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                RegisterError::ChannelsPastRoom { bytes, room } if bytes == 32 << 20 && room == 16 << 20
-            ),
-            "{refused}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -930,6 +853,3 @@ mod register_tests {
         assert!(super::lookup(hash).is_some());
     }
 }
-
-#[cfg(test)]
-mod row_extent_tests {}

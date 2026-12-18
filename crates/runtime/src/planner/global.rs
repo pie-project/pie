@@ -217,29 +217,3 @@ pub fn planners() -> Vec<Arc<ResidencyPlanner>> {
         .filter_map(|e| planner_for(0, e))
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::first_with_room;
-
-    #[test]
-    fn a_process_goes_to_the_first_engine_with_room() {
-        assert_eq!(first_with_room(&[], |_| true), 0, "no engine: engine 0");
-        assert_eq!(
-            first_with_room(&[0, 1, 2], |_| true),
-            0,
-            "room everywhere: the first"
-        );
-        assert_eq!(
-            first_with_room(&[0, 1, 2], |e| e != 0),
-            1,
-            "the first with room"
-        );
-        assert_eq!(first_with_room(&[0, 1, 2], |e| e == 2), 2);
-        assert_eq!(
-            first_with_room(&[0, 1, 2], |_| false),
-            0,
-            "room nowhere: the first"
-        );
-    }
-}

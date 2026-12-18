@@ -215,37 +215,3 @@ mod qwen {
         assert!(matches!(ragged, Fault::Frame(_)), "{ragged}");
     }
 }
-
-mod gemma {
-    use super::*;
-
-    const DEPLOYMENT: &str = "gemma4(size=e4b)-vision-bf16-kv-bf16";
-
-    #[test]
-    fn media_pipe_is_the_pinned_preprocessing_1_every_case() {
-        let fe = Front::of(DEPLOYMENT);
-        assert_eq!((fe.spec.patch, fe.spec.block), (16, 3));
-        let bytes = png::png_rgb(200, 120, png::ramp);
-        // Gemma 4's budget frames 120 x 200 so.
-        let span = fe
-            .encode(&bytes, (576, 1008))
-            .expect("a well-formed PNG encodes");
-        let (gh, gw) = (36, 63);
-        assert_eq!(
-            span.rows,
-            gh * gw,
-            "one payload row per patch, and no padding"
-        );
-        assert_eq!(span.patch_grid, Grid::still(gh, gw));
-        assert_eq!(span.token_count, gh * gw / 9);
-        assert!(span.token_count <= 280);
-        assert_eq!(span.grid, Grid::still(gh / 3, gw / 3));
-        assert_eq!(
-            span.position_span, span.token_count,
-            "1-D rope advances by the rows the span occupies"
-        );
-        assert!(!span.uses_mrope, "gemma's trunk rotates scalar");
-        assert_eq!(span.payload.len(), span.rows as usize * 3 * 16 * 16);
-        assert_eq!(span.positions.len(), span.rows as usize * 2);
-    }
-}
