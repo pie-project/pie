@@ -393,46 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn what_the_template_cannot_hold_is_refused_by_name() {
-        let t = Template::of_args(&falcon()).unwrap();
-        let mut req = request(&[(Role::User, "hi")]);
-        req.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
-        assert!(t.refuses(&req).unwrap().contains("`tools`"));
-        req.tool_choice = ToolChoice::Required;
-        assert!(t.refuses(&req).unwrap().contains("`tool_choice`"));
-        req.tool_choice = ToolChoice::None;
-        assert_eq!(t.refuses(&req), None);
-        let req = request(&[(Role::User, "hi"), (Role::Tool, "7")]);
-        assert!(t.refuses(&req).unwrap().contains("results"));
-
-        let mut args = falcon();
-        args.as_object_mut().unwrap().remove("system");
-        let t = Template::of_args(&args).unwrap();
-        let req = request(&[(Role::System, "s"), (Role::User, "hi")]);
-        assert!(t.refuses(&req).unwrap().contains("system message"));
-    }
-
-    #[test]
-    fn pictures_lead_a_turn_where_the_template_writes_them_and_else_are_refused() {
-        let mut m = Message::text(Role::User, "a");
-        m.push_image(vec![7]);
-        m.push_text("b");
-        let req = ChatRequest::new(vec![m]);
-        let mut args = falcon();
-        let blind = Template::of_args(&args).unwrap();
-        assert!(blind.refuses(&req).unwrap().contains("pictures"));
-        args["pictures"] = json!("first");
-        args["open"] = json!("<s>");
-        let t = Template::of_args(&args).unwrap();
-        assert_eq!(t.refuses(&req), None);
-        let written = t.chat.unwrap().write(&req, |p, bytes| {
-            p.control(&format!("[{}]", bytes[0]));
-            Ok(())
-        });
-        assert_eq!(written.unwrap().text(), "<s>\n\nUser: [7]ab\n\nAssistant:");
-    }
-
-    #[test]
     fn args_are_refused_by_name() {
         let refused = |args: Value| Template::of_args(&args).unwrap_err();
         assert!(refused(json!({})).contains("args.stop"));

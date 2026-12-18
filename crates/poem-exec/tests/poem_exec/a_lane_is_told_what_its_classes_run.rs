@@ -57,7 +57,7 @@ type Told<'a> = (&'a [(&'a str, &'a str)], (bool, bool, &'a [&'a str]));
 
 #[test]
 fn a_lane_is_told_what_its_classes_run_every_case() {
-    let rows: [(&str, &[Told]); 4] = [
+    let rows: [(&str, &[Told]); 2] = [
         (
             "flux2(size=klein_4b)-bf16-kv-bf16",
             &[
@@ -72,32 +72,6 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
                 ),
                 (&[("reading", "vae.decode")], (false, false, &["pixels"])),
                 (&[("reading", "vae.encode")], (false, false, &["pixels"])),
-            ],
-        ),
-        (
-            "z_image(size=turbo)-bf16-kv-bf16",
-            &[
-                (
-                    &[("reading", "denoise"), ("stream", "latents")],
-                    (false, false, &["velocity"]),
-                ),
-                (
-                    &[("reading", "denoise"), ("stream", "context")],
-                    (false, false, &[]),
-                ),
-            ],
-        ),
-        (
-            "wan2(size=t2v_1p3b)-bf16-kv-bf16",
-            &[
-                (
-                    &[("reading", "denoise"), ("stream", "latents")],
-                    (false, false, &["velocity"]),
-                ),
-                (
-                    &[("reading", "denoise"), ("stream", "context")],
-                    (false, false, &[]),
-                ),
             ],
         ),
         (

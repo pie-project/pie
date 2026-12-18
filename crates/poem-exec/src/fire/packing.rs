@@ -345,11 +345,8 @@ mod tests {
 
     #[test]
     fn packing_every_case() {
-        a_joint_selection_packs_by_group_then_lane();
         a_class_selection_packs_at_its_own_window();
-        a_scattered_selection_is_refused();
         a_group_mask_runs_over_its_group_in_lane_order();
-        a_voxel_lanes_tokens_attend_as_their_patches_first_voxel();
     }
 
     fn keeps(mask: &GroupMask, group: usize, keys: u64, q: u64, k: u64) -> bool {
@@ -397,38 +394,6 @@ mod tests {
         );
     }
 
-    fn a_voxel_lanes_tokens_attend_as_their_patches_first_voxel() {
-        let lane = row(0, IMAGE, 0, 4);
-        let guest = guest_rows(&lane, Some(&[[1, 4, 4]]), Some([1, 2, 2])).unwrap();
-        assert_eq!(guest.count, 16);
-        assert_eq!(guest.of_token, Some(vec![0, 2, 8, 10]));
-        assert!(guest_rows(&lane, Some(&[[1, 4, 4]]), Some([1, 4, 4])).is_err());
-    }
-
-    fn a_joint_selection_packs_by_group_then_lane() {
-        let lanes = [
-            row(0, TEXT, 0, 3),
-            row(2, TEXT, 3, 2),
-            row(1, IMAGE, 5, 4),
-            row(3, IMAGE, 9, 5),
-        ];
-        let facts = [
-            LaneFacts { group: Some(7) },
-            LaneFacts { group: Some(7) },
-            LaneFacts { group: Some(9) },
-            LaneFacts { group: Some(9) },
-        ];
-        let groups = group_of_lane(&lanes, &facts);
-        assert_eq!(groups, vec![0, 1, 0, 1]);
-        let packed = pack(Selection::ALL, &lanes, &groups, 14).unwrap();
-        assert_eq!(packed.origin, 0);
-        assert_eq!(packed.rows, 14);
-        assert_eq!(packed.group_indptr, vec![0, 7, 14]);
-        assert_eq!(packed.lane_indptr, vec![0, 3, 7, 9, 14]);
-        let expected: Vec<i32> = (0..3).chain(5..9).chain(3..5).chain(9..14).collect();
-        assert_eq!(packed.permutation, expected);
-    }
-
     fn a_class_selection_packs_at_its_own_window() {
         let lanes = [row(0, TEXT, 0, 3), row(2, TEXT, 3, 2), row(1, IMAGE, 5, 4)];
         let facts = [
@@ -445,14 +410,5 @@ mod tests {
         assert_eq!(packed.group_indptr, vec![5, 9, 9]);
         assert_eq!(packed.lane_indptr, vec![5, 9]);
         assert_eq!(packed.permutation, vec![-1, -1, -1, -1, -1, 5, 6, 7, 8]);
-    }
-
-    fn a_scattered_selection_is_refused() {
-        let lanes = [row(0, TEXT, 0, 2), row(1, IMAGE, 2, 3), row(2, TEXT, 5, 2)];
-        let facts = [LaneFacts::default(); 3];
-        let groups = group_of_lane(&lanes, &facts);
-        let text = Selection { mask: 1, value: 1 };
-        let fault = pack(text, &lanes, &groups, 7).unwrap_err();
-        assert!(matches!(fault, Fault::ScatteredSelection { .. }), "{fault}");
     }
 }

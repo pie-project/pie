@@ -49,7 +49,6 @@ pub struct ProcessCtx {
     files: Arc<client::Files>,
     /// What this launch was lent, and what it has given back.
     handles: Option<crate::handle::Bag>,
-    bind_admitted: bool,
     execution_seated: bool,
     execution_admitted: bool,
     admission_wait_us: u64,
@@ -88,7 +87,6 @@ impl Drop for ProcessCtx {
         let mut seat = super::take_permits(self.id);
         let bind_permit = seat.as_mut().and_then(|seat| seat.bind.take());
         self.execution_admitted = false;
-        self.bind_admitted = false;
         let terminate_fences =
             seated.then(|| crate::scheduler::worker::post_process_terminate_fenced(self.id));
         if seat.as_ref().is_some_and(|seat| seat.exec.is_some()) {
@@ -280,7 +278,6 @@ impl ProcessCtx {
             props: client::Props::new(),
             files: Arc::default(),
             handles: None,
-            bind_admitted: false,
             execution_seated: false,
             execution_admitted: false,
             admission_wait_us: 0,
@@ -410,21 +407,12 @@ impl ProcessCtx {
         self.props = props;
     }
 
-    pub(crate) fn release_prewarm_permit(&mut self) {
-        self.prewarm_permit = None;
+    pub(crate) fn take_prewarm_permit(&mut self) -> Option<OrderedPermit> {
+        self.prewarm_permit.take()
     }
 
     pub(crate) fn execution_admitted(&self) -> bool {
         self.execution_admitted
-    }
-
-    pub(crate) fn bind_admitted(&self) -> bool {
-        self.bind_admitted
-    }
-
-    pub(crate) fn admit_bind(&mut self) {
-        self.bind_admitted = true;
-        self.prewarm_permit = None;
     }
 
     pub(crate) fn admit_execution(&mut self, seated: bool, wait_us: u64) {

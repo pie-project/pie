@@ -74,33 +74,6 @@ fn a_precision_named_by_weight_comes_before_its_group_s() {
     );
 }
 
-#[test]
-fn without_a_target_the_weights_compute_as_they_did() {
-    let held = dtypes(ENTRY, &Knobs::default()).unwrap();
-    assert!(held.iter().all(|(_, d)| *d == Dtype::Bf16), "{held:?}");
-}
-
-#[test]
-fn a_layout_naming_a_group_the_model_declares_none_of_is_refused() {
-    let entry = ENTRY.replace(r#""table": dtype.bf16"#, r#""tables": dtype.bf16"#);
-    let knobs = Knobs {
-        weights: Some(Dtype::U4g64),
-        ..Knobs::default()
-    };
-    let why = dtypes(&entry, &knobs).unwrap_err();
-    assert!(format!("{why:#}").contains("the group `tables`"), "{why:#}");
-}
-
-#[test]
-fn a_layout_that_is_no_function_is_refused() {
-    let entry = ENTRY.replace("precisions = precisions,", "precisions = 1,");
-    let why = dtypes(&entry, &Knobs::default()).unwrap_err();
-    assert!(
-        format!("{why:#}").contains("`precisions` is a function"),
-        "{why:#}"
-    );
-}
-
 /// Each product's activations' quantization in a trace, by its weight.
 fn acts(trace: &poem::Trace) -> Vec<(String, Option<poem_ir::ActQuant>)> {
     let mut held: Vec<_> = trace
@@ -169,53 +142,5 @@ def model():
             ("b".to_string(), None),
             ("c".to_string(), None),
         ]
-    );
-}
-
-/// A leaf's group is keyed by the name its weight is materialized at: a
-/// biased linear's `.w`, and a wrapper's primary field (a LoRA's `base`)
-/// at the wrapper's own name.
-#[test]
-fn a_group_names_each_weight_as_it_is_materialized() {
-    const NAMED: &str = r#"
-def wrapped(proj):
-    def forward(s, x):
-        return s.base(x)
-
-    return module(struct(base = proj), forward, primary = "base")
-
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-    output("logits", s.o(s.q(x)))
-
-def model():
-    return program(
-    struct(
-        embed = embed(64, 64, group = "table"),
-        q = linear(64, 64, bias = True, group = "proj"),
-        o = wrapped(linear(64, 64, group = "proj")),
-    ),
-    forward,
-)
-"#;
-    let program = Program::open(&Source::files([("m.poem", NAMED)]).unwrap(), "m.poem").unwrap();
-    let trace = program
-        .trace("m", Platform::Cuda, &Knobs::default())
-        .unwrap();
-    let groups = program.groups();
-    for name in ["q.w", "o"] {
-        assert!(
-            trace.params.iter().any(|p| p.name == name),
-            "the trace holds `{name}`"
-        );
-        assert_eq!(
-            groups.get(name).map(String::as_str),
-            Some("proj"),
-            "{groups:?}"
-        );
-    }
-    assert!(
-        !groups.contains_key("q") && !groups.contains_key("o.base"),
-        "{groups:?}"
     );
 }

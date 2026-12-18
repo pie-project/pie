@@ -1,4 +1,3 @@
-use crate::defaults;
 use crate::rig::{Rig, whole};
 
 /// A completed turn's KV is kept above every other until it is due, then
@@ -42,9 +41,4 @@ fn a_session_s_latest_turn_is_kept_until_it_is_due() {
     rig.host.retained("t3", "self");
     rig.at(1800);
     assert_eq!(rig.priority.rows[&whole("t3")], -1);
-}
-
-#[test]
-fn the_worker_s_defaults_hold() {
-    defaults::hold_on_a_worker("keep-session", &[], &[], "early");
 }

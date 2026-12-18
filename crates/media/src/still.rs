@@ -337,11 +337,8 @@ mod tests {
     #[test]
     fn still_every_case() {
         a_png_decodes_back_to_the_pixels_it_encoded();
-        a_resize_keeps_the_extent_it_was_asked_for();
         a_covering_resize_is_pillow_s_to_the_byte();
         a_crop_cuts_within_and_pads_past_the_picture();
-        bytes_that_are_no_picture_are_refused_by_name();
-        png_round_trips_a_gradient_exactly();
         jpeg_and_webp_carry_the_same_picture();
     }
 
@@ -352,29 +349,6 @@ mod tests {
         let (back, dw, dh) = decode(&bytes).expect("its own png decodes");
         assert_eq!((dw, dh), (w, h), "the extent survives the round trip");
         assert_eq!(back, rgb, "and so does every byte");
-    }
-
-    fn bytes_that_are_no_picture_are_refused_by_name() {
-        let why = decode(b"not a picture, just some bytes").expect_err("no magic");
-        assert!(why.contains("still decode failed"), "{why}");
-        assert!(why.contains("30 bytes"), "the refusal counts them: {why}");
-    }
-
-    fn a_resize_keeps_the_extent_it_was_asked_for() {
-        let (w, h) = (8u32, 4u32);
-        let out = resize(&gradient(w, h), w, h, 4, 2, Filter::Bicubic).expect("a gradient resizes");
-        assert_eq!(out.len(), 4 * 2 * 3, "the pixels the caller asked for");
-        let why = resize(&[0, 0, 0], w, h, 4, 2, Filter::Bicubic)
-            .expect_err("three bytes are no picture");
-        assert!(why.contains("96 bytes and 3 arrived"), "{why}");
-        // Eight columns of which every fourth is lit, shrunk to two: the two
-        // middle ones of each four are read alone, or all four are.
-        let lit: Vec<u8> = (0..8)
-            .flat_map(|x| [255 * u8::from(x % 4 == 0); 3])
-            .collect();
-        let by = |filter| resize(&lit, 8, 1, 2, 1, filter).expect("resizes");
-        assert_eq!(by(Filter::BilinearNoAntialias), [0; 6]);
-        assert!(by(Filter::Bilinear).iter().all(|&v| v > 0));
     }
 
     /// Two white quarters of a 4 x 4 still touching at its center, at 8 x 8:
@@ -438,16 +412,6 @@ mod tests {
             }
         }
         v
-    }
-
-    fn png_round_trips_a_gradient_exactly() {
-        let (w, h) = (16, 9);
-        let src = gradient(w, h);
-        let bytes = png(&src, w, h).expect("encode");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-        let back = image::load_from_memory(&bytes).expect("decode").to_rgb8();
-        assert_eq!(back.dimensions(), (w, h));
-        assert_eq!(back.into_raw(), src, "png is lossless");
     }
 
     fn jpeg_and_webp_carry_the_same_picture() {

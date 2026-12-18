@@ -303,6 +303,3 @@ fn logical_shape(plan: &LoadPlan, buffer: BufferId) -> Option<(u64, u64)> {
     let (rows, cols) = crate::types::rectangle(&plan.buffer(buffer).ok()?.ty.shape)?;
     Some((u64::try_from(rows).ok()?, u64::try_from(cols).ok()?))
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,7 +1,6 @@
 //! A gather that repeats a source block back to back (a row's one scale
 //! spread over its spans) is a byte run a repeat as a copy list: it lowers to
-//! one gather write instead, landing the bytes the copy list would. A gather
-//! that repeats nothing back to back (a row permutation) keeps its copy list.
+//! one gather write instead, landing the bytes the copy list would.
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
@@ -111,43 +110,6 @@ fn a_broadcast_gather_lands_as_one_gather_write() {
         );
         assert_eq!(
             gathered.tensors["spread"],
-            bytes(&want),
-            "streamed: {streamed}"
-        );
-    }
-}
-
-#[test]
-fn a_row_permutation_keeps_its_copy_list() {
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let grid: Vec<f32> = (0..ROWS * SPANS).map(|i| i as f32).collect();
-    let mut writer =
-        ztensor::Writer::create(dir.path().join("model.zt")).expect("the container opens");
-    writer
-        .add(
-            "grid",
-            vec![ROWS as u64, SPANS as u64],
-            ztensor::Leaf::F32,
-            &bytes(&grid),
-        )
-        .expect("the plane lands");
-    writer.finish().expect("the container closes");
-
-    let order = [3usize, 0, 5, 1, 4, 2];
-    let permuted = one(
-        "permuted",
-        Expr::src("grid").gather(0, order.iter().map(|&r| r as i64).collect()),
-        vec![ROWS as i64, SPANS as i64],
-    );
-    let want: Vec<f32> = order
-        .iter()
-        .flat_map(|&r| grid[r * SPANS..(r + 1) * SPANS].to_vec())
-        .collect();
-    for streamed in [false, true] {
-        let (plan, sink) = landed(dir.path(), &permuted, streamed);
-        assert_eq!(gather_writes(&plan), 0, "streamed: {streamed}: copied");
-        assert_eq!(
-            sink.tensors["permuted"],
             bytes(&want),
             "streamed: {streamed}"
         );

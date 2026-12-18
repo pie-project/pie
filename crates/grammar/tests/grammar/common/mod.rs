@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use ::grammar::grammar::Grammar;
 use ::grammar::matcher::GrammarMatcher;
-use ::grammar::regex::regex_to_grammar;
 use tokenizer::Tokenizer;
 
 pub fn grammar_accepts(grammar: impl Borrow<Grammar>, input: &str) -> bool {
@@ -15,18 +14,6 @@ pub fn grammar_accepts(grammar: impl Borrow<Grammar>, input: &str) -> bool {
         10,
     );
     (input.is_empty() || matcher.accept_string(input)) && matcher.can_terminate()
-}
-
-pub fn ebnf_accepts(source: &str, input: &str) -> bool {
-    Grammar::from_ebnf(source, "root")
-        .map(|grammar| grammar_accepts(grammar, input))
-        .unwrap_or(false)
-}
-
-pub fn regex_accepts(pattern: &str, input: &str) -> bool {
-    regex_to_grammar(pattern)
-        .map(|grammar| grammar_accepts(grammar, input))
-        .unwrap_or(false)
 }
 
 pub fn matcher_from_ebnf(ebnf: &str, root: &str, vocab: &[&str]) -> GrammarMatcher {

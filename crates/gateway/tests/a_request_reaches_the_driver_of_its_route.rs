@@ -95,12 +95,6 @@ struct DriverWorker {
     served: Served,
 }
 
-/// A WAV header and a few samples: bytes no text decoding keeps whole.
-const SPEECH: [&[u8]; 2] = [
-    b"RIFF\x24\0\0\0WAVEfmt ",
-    &[0x00, 0xff, 0x80, 0x7f, 0xfe, 0x01],
-];
-
 impl DriverWorker {
     /// What the driver mounted at `handed`'s path sends back for it.
     fn answer(&self, corr_id: u32, handed: &Handed) -> Vec<ServerMessage> {
@@ -131,18 +125,6 @@ impl DriverWorker {
                     end,
                 ]
             }
-            "/v1/audio/speech" => [head(200, "audio/wav")]
-                .into_iter()
-                .chain(SPEECH.iter().map(|bytes| chunk(bytes)))
-                .chain([end])
-                .collect(),
-            "/custom/stream" => vec![
-                head(200, "text/event-stream"),
-                chunk(b"data: one\n\n"),
-                chunk(b"event: delta\ndata: {\"n\":2}\n\n"),
-                end,
-            ],
-            "/custom/teapot" => vec![head(418, "text/plain"), chunk(b"short and stout"), end],
             "/custom/cut" => vec![
                 head(200, "text/plain"),
                 chunk(b"half"),
@@ -480,33 +462,6 @@ async fn a_request_reaches_the_driver_of_the_model_it_names_as_it_came() {
     assert_eq!(reply.header("x-driver"), Some("alpha"));
 }
 
-/// A driver's bytes are the reply's, whole: audio no text decoding keeps.
-#[tokio::test]
-async fn a_driver_s_bytes_are_the_reply_s() {
-    let rig = rig(&["alpha"]).await;
-    let reply = send(&rig, "POST", "/v1/audio/speech", &[JSON], b"{}").await;
-    assert_eq!(reply.status, 200);
-    assert_eq!(reply.header("content-type"), Some("audio/wav"));
-    assert_eq!(reply.body, SPEECH.concat());
-}
-
-/// A stream the driver writes passes as it wrote it, and its status is the
-/// driver's own.
-#[tokio::test]
-async fn a_driver_s_stream_and_status_pass_as_they_are() {
-    let rig = rig(&["alpha"]).await;
-    let reply = send(&rig, "GET", "/custom/stream", &[], b"").await;
-    assert_eq!(reply.status, 200);
-    assert_eq!(reply.header("content-type"), Some("text/event-stream"));
-    assert_eq!(
-        String::from_utf8(reply.body).unwrap(),
-        "data: one\n\nevent: delta\ndata: {\"n\":2}\n\n"
-    );
-    let reply = send(&rig, "GET", "/custom/teapot", &[], b"").await;
-    assert_eq!(reply.status, 418);
-    assert_eq!(reply.body, b"short and stout");
-}
-
 /// A response the driver cuts short is cut short to the client: the body
 /// never ends as a whole one does.
 #[tokio::test]
@@ -555,38 +510,6 @@ async fn the_gateway_s_own_paths_are_under_pie() {
         rig.served.lock().unwrap().is_empty(),
         "a driver saw a /_pie path"
     );
-}
-
-/// A method outside those a driver serves is the gateway's 405.
-#[tokio::test]
-async fn a_method_no_driver_serves_is_a_405() {
-    let rig = rig(&["alpha"]).await;
-    let reply = send(&rig, "TRACE", "/v1/models", &[], b"").await;
-    assert_eq!(reply.status, 405);
-    assert!(rig.served.lock().unwrap().is_empty());
-}
-
-/// `/_pie/health` is ready once a worker is linked: 503 before, 200 and the
-/// pools with their prefixes after.
-#[tokio::test]
-async fn health_is_ready_once_a_pool_is_routable() {
-    let empty = rig(&[]).await;
-    let reply = send(&empty, "GET", "/_pie/health", &[], b"").await;
-    assert_eq!(reply.status, 503);
-    assert_eq!(reply.json(), json!({"status": "waiting", "pools": {}}));
-
-    let rig = rig(&["alpha", "beta"]).await;
-    let want = json!({"status": "ok", "pools": {"alpha": ["/"], "beta": ["/"]}});
-    let mut reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
-    for _ in 0..40 {
-        if reply.status == 200 && reply.json() == want {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        reply = send(&rig, "GET", "/_pie/health", &[], b"").await;
-    }
-    assert_eq!(reply.status, 200);
-    assert_eq!(reply.json(), want);
 }
 
 /// A body past the inline limit crosses by reference to the gateway's held

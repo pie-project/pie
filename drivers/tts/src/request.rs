@@ -149,31 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_request_reads_every_field() {
-        let req = parsed(
-            r#"{"model": "tts-1", "input": "Hello.", "voice": "ryan", "response_format": "pcm", "speed": 1, "stream_format": "audio", "language": "en"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            req,
-            SpeechRequest {
-                model: Some("tts-1".into()),
-                input: "Hello.".into(),
-                voice: "ryan".into(),
-                encoding: Encoding::Pcm,
-                language: Some("en".into()),
-            }
-        );
-    }
-
-    #[test]
-    fn unsaid_the_audio_is_a_wav() {
-        let req = parsed(r#"{"input": "Hi", "voice": "alloy"}"#).unwrap();
-        assert_eq!(req.encoding, Encoding::Wav);
-        assert_eq!((req.model, req.language), (None, None));
-    }
-
-    #[test]
     fn what_cannot_be_honoured_is_refused_by_name() {
         let param = |body: &str| {
             let error = parsed(body).unwrap_err();

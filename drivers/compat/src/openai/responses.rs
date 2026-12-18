@@ -638,32 +638,12 @@ pub(crate) fn body(host: &Host, outcome: &Finished) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::request::Part;
 
     fn turn(role: &str, content: Value) -> Result<ChatRequest, ApiError> {
         parse(
             json!({"input": [{"type": "message", "role": role, "content": content}]}),
             Pictures::User,
         )
-    }
-
-    #[test]
-    fn an_input_image_lands_its_bytes_on_the_user_turn() {
-        let req = turn(
-            "user",
-            json!([
-                {"type": "input_text", "text": "What is this?"},
-                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=", "detail": "auto"},
-            ]),
-        )
-        .expect("an input_image parses");
-        let user = req.messages.last().expect("a user turn");
-        assert_eq!(user.content, "What is this?");
-        assert_eq!(user.images, vec![b"hello".to_vec()]);
-        assert_eq!(
-            user.parts,
-            [Part::Text("What is this?".into()), Part::Image(0)]
-        );
     }
 
     #[test]

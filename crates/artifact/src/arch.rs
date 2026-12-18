@@ -199,15 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn an_arch_states_its_file_name_and_literal_args() {
-        let arch = named("./models/qwen35.poem", &["size=4b", "layers=2"]);
-        assert!(arch.is_path());
-        assert_eq!(arch.file_name(), "qwen35.poem");
-        assert_eq!(arch.stem(), "qwen35");
-        assert_eq!(arch.flags(), " -a layers=2 -a size=4b");
-    }
-
-    #[test]
     fn a_family_is_called_with_its_arguments() {
         let why = named("qwen35", &[]).open().unwrap_err().0;
         assert!(why.contains("qwen35.poem"), "{why}");

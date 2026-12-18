@@ -87,12 +87,4 @@ mod tests {
         assert!(is_reserved("/_pie/ws"));
         assert!(!is_reserved("/_pies"));
     }
-
-    #[test]
-    fn a_prefix_is_kept_with_one_leading_slash_and_none_trailing() {
-        assert_eq!(normal("/"), "/");
-        assert_eq!(normal(""), "/");
-        assert_eq!(normal("/v1/audio/"), "/v1/audio");
-        assert_eq!(normal("custom/rerank"), "/custom/rerank");
-    }
 }

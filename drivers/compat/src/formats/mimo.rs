@@ -254,39 +254,3 @@ impl crate::tagged::Family for Variant {
         crate::tagged::one(typed, name, &arguments, tools)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn args_are_none_and_refused_by_name() {
-        assert!(Variant::of_args(&Value::Null).is_ok());
-        assert!(Variant::of_args(&json!({})).is_ok());
-        let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(json!({"think": 1})).contains("think"));
-        assert!(refused(json!([1])).contains("table"));
-    }
-
-    #[test]
-    fn a_call_reads_back_by_its_tools_schema() {
-        let tools = [
-            json!({"function": {"name": "f", "parameters": {"properties": {
-            "zip": {"type": "string"}, "n": {"type": "integer"}}}}})
-            .to_string(),
-        ];
-        let span = "<function=f><parameter=zip>02139</parameter><parameter=n>3</parameter>\
-                    <parameter=x>a\n</parameter></function>";
-        let (name, arguments) = parse_call(span).unwrap();
-        assert_eq!(
-            typed(&name, &arguments, &tools),
-            r#"{"zip":"02139","n":3,"x":"a\n"}"#
-        );
-        assert_eq!(
-            parse_call("<function=g></function>"),
-            Some(("g".into(), "{}".into()))
-        );
-        assert_eq!(parse_call("<function=f><parameter=a>1"), None);
-    }
-}

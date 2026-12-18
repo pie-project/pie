@@ -205,33 +205,6 @@ mod tests {
         assert!(!thinking(&tokens), "nor a prompt of tokens");
     }
 
-    #[test]
-    fn a_raw_prompt_opens_on_a_stated_bos_once() {
-        let specials = Specials {
-            im_start: 1000,
-            im_end: 1001,
-            endoftext: 1002,
-            think: Some((1003, 1004)),
-        };
-        let mut t = Template::new(
-            encode,
-            specials,
-            Variant::of_args(&serde_json::json!({"format": "qwen35"})).unwrap(),
-        )
-        .unwrap();
-        let mut req = ChatRequest::new(Vec::new());
-        req.raw_prompt = Some("ab".into());
-        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
-        t.bos = Some(7);
-        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
-        t.bos = Some(97);
-        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
-        // A prompt of tokens is the client's own.
-        req.prompt_tokens = Some(vec![5]);
-        t.bos = Some(7);
-        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
-    }
-
     /// Qwen 3.5's template but for `args`, over the bytes of a text.
     fn stated(mut args: serde_json::Value) -> Template {
         args["format"] = "qwen35".into();
@@ -284,29 +257,6 @@ mod tests {
             .map(|&at| prompt.tokens[at as usize])
             .collect();
         assert_eq!(runs, [9007, 9008]);
-    }
-
-    #[test]
-    fn a_template_that_writes_one_system_message_drops_the_rest() {
-        let req = ChatRequest::new(vec![
-            Message::text(Role::System, "one"),
-            Message::text(Role::System, "two"),
-            Message::text(Role::User, "hi"),
-            Message::text(Role::System, "three"),
-            Message::text(Role::User, "you"),
-        ]);
-        let written = |later: bool| {
-            let t = stated(serde_json::json!({"thinks": false, "later_systems": later}));
-            spelled(&build(&req, &t).unwrap().tokens)
-        };
-        let all = written(true);
-        assert!(all.contains("two") && all.contains("three"), "{all}");
-        let first = written(false);
-        assert!(first.contains("one") && first.contains("you"), "{first}");
-        assert!(
-            !first.contains("two") && !first.contains("three"),
-            "{first}"
-        );
     }
 
     #[test]

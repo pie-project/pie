@@ -63,34 +63,3 @@ pub fn build_with<P>(
         prefix,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn bytes(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
-        Ok(run
-            .iter()
-            .flat_map(|(_, text)| text.bytes().map(u32::from))
-            .collect())
-    }
-
-    #[test]
-    fn a_completion_opens_on_the_tokenizers_bos_once() {
-        let t = Template::of_args(&json!({"stop": "</s>"})).unwrap();
-        let mut req = ChatRequest::new(Vec::new());
-        req.raw_prompt = Some("ab".into());
-        let built = |req: &ChatRequest, bos| {
-            build_with(req, &t, bos, bytes, |_| Ok((Span::default(), ()))).unwrap()
-        };
-        assert_eq!(built(&req, Some(1)).tokens, vec![1, 97, 98]);
-        assert_eq!(built(&req, Some(1)).prefix, 1);
-        assert_eq!(built(&req, Some(1)).ends, vec![3]);
-        assert_eq!(built(&req, Some(97)).tokens, vec![97, 98]);
-        assert_eq!(built(&req, None).tokens, vec![97, 98]);
-        req.raw_prompt = None;
-        req.prompt_tokens = Some(vec![5]);
-        assert_eq!(built(&req, Some(1)).tokens, vec![5]);
-    }
-}

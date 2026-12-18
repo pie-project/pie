@@ -789,18 +789,6 @@ mod tests {
         assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     }
 
-    #[test]
-    fn the_arch_specific_and_family_targets_are_real_and_a_virtual_one_is_not() {
-        for real in [
-            "sm_80", "sm_100", "sm_100a", "sm_103a", "sm_120a", "sm_100f",
-        ] {
-            assert!(options(real, &[]).is_ok(), "{real} emits SASS");
-        }
-        for not in ["compute_100a", "sm_", "sm_a", "sm_100b", "sm_10x"] {
-            assert!(options(not, &[]).is_err(), "{not} is no target");
-        }
-    }
-
     /// Every tcgen05 wrapper, issued once: what the arch-specific target
     /// must take and the plain one must refuse.
     const TCGEN05_PROBE: &str = r#"

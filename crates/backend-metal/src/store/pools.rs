@@ -219,8 +219,53 @@ impl Rows {
 }
 
 impl Rows {
-    /// The bytes one token takes across every kv row, and a working set's
-    /// state rows, unaligned: an estimate before any recipe.
+    pub(crate) fn page_size(&self, fallback: u32) -> u32 {
+        if self.tokens > 0 {
+            self.tokens
+        } else {
+            fallback
+        }
+    }
+
+    /// The chunks a sequence holds by ref. Folded window rows live in the
+    /// fixed rings, with one window buffer chunk for unfolded rows.
+    pub(crate) fn sequence_chunks(&self, paging: Paging) -> u32 {
+        let window = self.ring.as_ref().map_or(0, |ring| {
+            Layout::least_record_slots(ring.pieces).saturating_add(1)
+        });
+        self.least_chunks(paging.pages_per_slot)
+            .saturating_add(window)
+    }
+
+    pub(crate) fn window_chunks(&self, pages: impl Iterator<Item = u32>) -> u32 {
+        self.windows
+            .iter()
+            .zip(pages)
+            .map(|(w, pages)| self.chunks_for(w.bytes, pages))
+            .sum()
+    }
+
+    pub(crate) fn least_chunks(&self, pages: u32) -> u32 {
+        let rs = self
+            .rs
+            .as_ref()
+            .map_or(0, |rs| self.chunks_for(rs.bytes, pages));
+        Layout::least_chunks(
+            self.chunk_bytes,
+            [self.list_bytes, self.fixed_bytes],
+            self.pieces,
+            pages,
+        )
+        .saturating_add(rs)
+    }
+
+    fn chunks_for(&self, bytes: u64, slots: u32) -> u32 {
+        self.chunk_bytes.checked_div(bytes).map_or(0, |per| {
+            slots.div_ceil(u32::try_from(per).unwrap_or(u32::MAX).max(1))
+        })
+    }
+
+    /// Test-only estimate of one token across every KV row and unaligned state.
     pub fn estimate(trace: &Trace, page_size: u32) -> Result<(u64, u64, u64)> {
         let facts = Facts::default();
         let mut token = 0u64;
@@ -2646,42 +2691,41 @@ impl Pools {
             let at = self.weight_slot(per_chunk, slot_bytes, slot)?;
             Ok((at, self.pool.address(at)))
         };
-        let seated = cache.ring_seat(atoms, seq, landed, &lent_at)?;
-        match seated {
-            Ok(fills) => {
-                // A ring slot lies in the tables run, laid back to back, so
-                // one may cross a chunk's end: its bytes are written through
-                // the run's host spans, piece by piece, as the run's tables
-                // are (`Pools::run_table`).
-                for (to, bytes) in self.fill_hosted(&fills)? {
-                    let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
-                        Fault::Residency(format!(
-                            "{}: a ring slot's fill at pool byte {to} has no host span: {e}",
-                            cache.shape.name
-                        ))
-                    })?;
-                    for (done, len, host) in runs {
-                        let (done, len) = (done as usize, len as usize);
-                        // SAFETY: `len` bytes the pool maps on the host at
-                        // `host`, inside the ring slot, which no frame in
-                        // flight reads (the ring's fence).
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                bytes[done..done + len].as_ptr(),
-                                host.as_ptr(),
-                                len,
-                            );
-                        }
+        let fill = |fills: &[super::streamed::FileFills]| {
+            // A ring slot lies in the tables run, laid back to back, so
+            // one may cross a chunk's end: its bytes are written through
+            // the run's host spans, piece by piece, as the run's tables
+            // are (`Pools::run_table`).
+            for (to, bytes) in self.fill_hosted(fills)? {
+                let runs = self.pool.host_runs(to, bytes.len() as u64).map_err(|e| {
+                    Fault::Residency(format!(
+                        "{}: a ring slot's fill at pool byte {to} has no host span: {e}",
+                        cache.shape.name
+                    ))
+                })?;
+                for (done, len, host) in runs {
+                    let (done, len) = (done as usize, len as usize);
+                    // SAFETY: `len` bytes the pool maps on the host at
+                    // `host`, inside the ring slot, which no frame in
+                    // flight reads (the ring's fence).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes[done..done + len].as_ptr(),
+                            host.as_ptr(),
+                            len,
+                        );
                     }
                 }
-                Ok(())
             }
-            Err(short) => Err(Fault::RingShort {
+            Ok(())
+        };
+        cache
+            .ring_seat(param, atoms, seq, landed, &lent_at, fill)?
+            .map_err(|short| Fault::RingShort {
                 shape: cache.shape.name.clone(),
                 short,
-            }),
-        }
+            })
     }
 
     /// The address an atom of `param` no ring slot holds reads through its
@@ -3400,3 +3444,6 @@ pub struct GuestPiece {
     pub global: u64,
     pub bytes: u64,
 }
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod ring_tests;

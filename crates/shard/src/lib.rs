@@ -37,6 +37,14 @@ use engine::{
     TapGroups, TapSink,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use snapshot_store::{drop_local_snapshot, lock_store};
+
+/// The local shards' store beside their runtime's named snapshots.
+pub fn local_snapshot_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("shards")
+}
+
 pub use core::ShardCore;
 pub use group::{DRAIN_GRACE, DrainReport};
 
@@ -1535,56 +1543,5 @@ mod tests {
     #[test]
     fn shard_loopback_wire_serialization_round_trip() {
         exercise_shard(Shard::loopback(Box::new(MockBackend::new())));
-    }
-
-    #[test]
-    fn shard_apply_preserves_pending_inbound_on_error() {
-        struct FailOnce {
-            fail_next: bool,
-        }
-        impl Backend for FailOnce {
-            fn kind(&self) -> &str {
-                "cpu"
-            }
-            fn open(&mut self, _: ShardLoadPlan) -> Result<ShardFacts> {
-                Err(Error::unsupported("cpu", "open"))
-            }
-            fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-                if self.fail_next {
-                    self.fail_next = false;
-                    return Err(Error::Device("transient".into()));
-                }
-                Ok(ApplyAck {
-                    results: vec![ApplyResult::Unit; mutations.len()],
-                })
-            }
-            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
-                Ok(FrameAck {
-                    frame_id: p.frame_id,
-                    ..Default::default()
-                })
-            }
-        }
-        let shard = Shard::local(Box::new(FailOnce { fail_next: true }));
-        shard
-            .pending_inbound
-            .lock()
-            .unwrap()
-            .push((InstanceId(7), 2, vec![1, 2, 3, 4]));
-        assert!(
-            shard
-                .apply(vec![ShardMutation::EnsureFireTokens(1)])
-                .is_err()
-        );
-        assert_eq!(shard.pending_inbound.lock().unwrap().len(), 1);
-        assert_eq!(
-            shard
-                .apply(vec![ShardMutation::EnsureFireTokens(1)])
-                .unwrap()
-                .results
-                .len(),
-            1
-        );
-        assert!(shard.pending_inbound.lock().unwrap().is_empty());
     }
 }

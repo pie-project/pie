@@ -17,7 +17,7 @@ use crate::common_dit::contract_for;
 pub const PAGE: u32 = 16;
 pub const SLOTS: u32 = 4;
 
-/// Load budgets the speed probe sets for the loads it makes.
+/// Load budgets a test sets for the loads it makes.
 static KNOBS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Sets load budget `name` (`SLOTS`, `LANES`, `TOKENS`) for later loads.
@@ -25,11 +25,6 @@ pub fn set_knob(name: &str, v: u32) {
     let mut knobs = KNOBS.lock().expect("the knobs");
     knobs.retain(|(n, _)| n != name);
     knobs.push((name.to_string(), v));
-}
-
-/// Drops what [`set_knob`] set `name` to.
-pub fn clear_knob(name: &str) {
-    KNOBS.lock().expect("the knobs").retain(|(n, _)| n != name);
 }
 
 /// What [`set_knob`] set `name` to, if anything.
@@ -216,21 +211,7 @@ impl Model {
         )
     }
 
-    /// [`Model::load`] told whether its weights are held
-    /// (`Residency::weights_held`: held, nothing streams).
-    pub fn load_held(name: &str, layers: Option<u32>, context: u32, seed: u64) -> Model {
-        Model::load_full(
-            name,
-            layers,
-            context,
-            &|p, t| write_checkpoint(p, t, seed),
-            None,
-            true,
-            0,
-        )
-    }
-
-    /// [`Model::load_held`] with `extra` chunks more in its pool: the pool
+    /// [`Model::load`] told its weights are held, with `extra` chunks more in its pool: the pool
     /// a streaming load of the same model takes.
     pub fn load_held_grown(
         name: &str,
@@ -248,18 +229,6 @@ impl Model {
             true,
             extra,
         )
-    }
-
-    /// The model (cut to `layers` where given), its checkpoint the planes
-    /// `write` lays: another backend's seeding, to compare served logits
-    /// across backends.
-    pub fn load_written(
-        name: &str,
-        layers: Option<u32>,
-        context: u32,
-        write: &dyn Fn(&std::path::Path, &poem_ir::Trace),
-    ) -> Model {
-        Model::load_full(name, layers, context, write, None, false, 0)
     }
 
     fn load_full(
@@ -527,10 +496,6 @@ impl Refs {
 pub struct Seq {
     pub slot: u32,
     pub held: u32,
-    /// The rows folded into the rings (`lane_fold`).
-    pub folded: u32,
-    /// The window-buffer slot of each page that holds buffered rows.
-    pub buffered: std::collections::BTreeMap<u32, u32>,
     pub kv: Vec<u32>,
     pub window: Vec<u32>,
     pub record: Vec<(engine::chunk::ShapeId, Vec<[u32; 2]>)>,
@@ -547,60 +512,6 @@ impl Seq {
     pub fn lane(&mut self, model: &Model, refs: &mut Refs, tokens: Vec<u32>) -> Lane {
         let word = model.word(tokens.len() as u32);
         self.lane_of(model.context, word, refs, tokens)
-    }
-
-    /// [`Seq::lane`] of a windowed load folding `fold` rows (CONTRACT-BC
-    /// 21): the rows past `folded + fold` stay in window-buffer slots, the
-    /// lane's table of them from its base. The caller adds the rows to
-    /// `held` once the fire is done, as for [`Seq::lane`].
-    pub fn lane_fold(
-        &mut self,
-        model: &Model,
-        refs: &mut Refs,
-        tokens: Vec<u32>,
-        fold: u32,
-    ) -> Lane {
-        use engine::chunk::{SlotKind, SlotRole};
-        let rows = tokens.len() as u32;
-        let mut lane = self.lane(model, refs, tokens);
-        let buffer = refs
-            .shapes(|s| s.role == SlotRole::WindowBuffer)
-            .into_iter()
-            .next()
-            .expect("a windowed load's window buffer");
-        let SlotKind::List { tokens: page, .. } = buffer.kind else {
-            unreachable!()
-        };
-        let page = page.max(1);
-        let after = self.held + rows;
-        let folded = self.folded + fold;
-        assert!(folded <= after, "a fold past the lane's rows");
-        let carrying = self.held > self.folded;
-        let base = if carrying { self.folded } else { folded } / page * page;
-        let end = if carrying || after > folded {
-            after.div_ceil(page)
-        } else {
-            base / page
-        };
-        let table: Vec<u32> = (base / page..end)
-            .map(|p| {
-                *self
-                    .buffered
-                    .entry(p)
-                    .or_insert_with(|| refs.take(buffer.id))
-            })
-            .collect();
-        lane.tables.push((buffer.id, table));
-        lane.kv.folded = self.folded;
-        lane.window = Some(engine::fire::WindowFold {
-            base,
-            fold: engine::fire::FoldLen::Host(fold),
-            lineage: engine::fire::Lineage::Set,
-        });
-        // the slots wholly folded are free after the fire
-        self.buffered.retain(|&p, _| (p + 1) * page > folded);
-        self.folded = folded;
-        lane
     }
 
     /// The lane as the runtime fires it: the slot's own pages in a pool the

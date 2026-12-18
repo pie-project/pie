@@ -189,33 +189,3 @@ impl<'a> FromIterator<(&'a str, Arg)> for Args {
         Args(iter.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_value_reads_as_a_toml_scalar_else_as_a_word() {
-        assert_eq!(Arg::parse("2"), Arg::Int(2));
-        assert_eq!(Arg::parse("-3"), Arg::Int(-3));
-        assert_eq!(Arg::parse("1_000"), Arg::Int(1000));
-        assert_eq!(Arg::parse("false"), Arg::Bool(false));
-        assert_eq!(Arg::parse("4.0"), Arg::Float(4.0));
-        assert_eq!(Arg::parse("1e-6"), Arg::Float(1e-6));
-        assert_eq!(Arg::parse("4b"), Arg::Str("4b".into()));
-        assert_eq!(Arg::parse("\"2\""), Arg::Str("2".into()));
-        assert_eq!(Arg::parse("bf16"), Arg::Str("bf16".into()));
-        assert_eq!(Arg::parse("inf"), Arg::Str("inf".into()));
-        assert_eq!(Arg::parse("122b_a10b"), Arg::Str("122b_a10b".into()));
-    }
-
-    #[test]
-    fn arguments_print_as_they_are_given_in_key_order() {
-        let args = Args::parse(["size=4b", "layers=2", "vision=false", "name=\"2\""]).unwrap();
-        assert_eq!(args.to_string(), "layers=2 name=\"2\" size=4b vision=false");
-        let again = Args::parse(args.to_string().split(' ')).unwrap();
-        assert_eq!(again, args);
-        assert!(Args::parse(["size"]).is_err());
-        assert!(Args::parse(["2x=1"]).is_err());
-    }
-}

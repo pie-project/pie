@@ -314,10 +314,6 @@ fn attention(
     o
 }
 
-pub fn reference(weights: &Weights, x: &[f32], rows: usize) -> Vec<f32> {
-    reference_with(weights, x, rows, Some("rel_bias"), &|_, _| true)
-}
-
 /// The layer on the host, `bias` naming its relative-bias plane where it
 /// has one, row `i` attending key row `j` where `admits(i, j)`.
 pub fn reference_with(

@@ -2,8 +2,9 @@
 // ops/moe.csl), a MoE half's column. A layer:
 //   router reduction [partial | ssq] -> logit = partial x rsqrt(ssq / HR + eps) + bias, f32; a
 //   NEX-column segment all-reduce gathers the logits (same order everywhere, so every CY agrees);
-//   top TK (ties to the lower expert), softmax over them, then SX shared-expert picks (experts
-//   NEX .., weight 1; a dense layer: the bank's first TK + SX, weight 1) -> multicast [e | w];
+//   top TK (ties to the lower expert), softmax over them (RNORM 0: their share of the softmax
+//   over every expert), then SX shared-expert picks (experts NEX .., weight 1; a dense layer:
+//   the bank's first TK + SX, weight 1) -> multicast [e | w];
 //   gate|up reduction -> x 2^Pg[e] rsqrt, + biases, clamped to SWL, act = (up + 1) gate
 //   sigmoid(SWA gate), x w_k 2^Pd[e] -> multicast act' (TK Ic).
 // Exports rb (f32 [2][layer]: this column's router bias; 1 where the layer is dense; then PB 1:
@@ -32,7 +33,8 @@ param GLU: u16 = 0;
 param SX: u16 = 0;
 param DNS: u16 = 0;
 param SIG: u16 = 0;     // 1: sigmoid scores, picked by score + pick bias (PB: rb's third part)
-param RNORM: u16 = 1;   // (SIG 1) 1: the picked scores over their sum
+param RNORM: u16 = 1;   // 1: the picked scores over their sum; 0: (SIG 1) as they are, (SIG 0)
+                        // their softmax over every expert
 param RSC: f32 = 1.0;   // (SIG 1) the weights' scaling
 param PB: u16 = 0;
 
@@ -133,6 +135,12 @@ fn layer(l: u16) void {
   while (k < TK) : (k += 1) {
     wsel[k] = if (SIG == 1) g[sel[k]] else math.exp1(g[sel[k]] - m0);
     sum += wsel[k];
+  }
+  // a softmax over every expert (SIG 0, RNORM 0): the picked over the whole sum (m0 the maximum)
+  if (SIG == 0 and RNORM == 0) {
+    sum = 0.0;
+    var e: u16 = 0;
+    while (e < NEX) : (e += 1) { sum += math.exp1(g[e] - m0); }
   }
   const is = if (SIG == 1 and RNORM == 0) RSC else if (SIG == 1) math.recip(sum) * RSC else math.recip(sum);
   k = 0;

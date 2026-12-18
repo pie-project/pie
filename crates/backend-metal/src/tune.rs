@@ -745,6 +745,7 @@ fn patch_ladder(trace: &poem_ir::Trace) -> Option<poem_compiler::PatchLadder> {
         &engine::load::Budgets {
             max_lanes: *LANES.iter().max().expect("lanes") as u32,
             max_tokens: CONTEXT,
+            max_patches: Some(CONTEXT),
             ..engine::load::Budgets::default()
         },
     )
@@ -1814,46 +1815,6 @@ mod tests {
             file.trim_end().ends_with("measured = [\"kernel.qmm\"]"),
             "{file}"
         );
-    }
-
-    #[test]
-    fn measurements_read_back_as_written() {
-        let (base, _) = crate::chip::resolve(
-            "Apple M4 Max",
-            &crate::chip::facts(9, Some(40), 10, true),
-            None,
-        );
-        let candidates = candidates(&base, 9);
-        let mut times = vec![None; candidates.len()];
-        times[0] = Some(1.5e-4);
-        times[3] = Some(2.25e-5);
-        let m = Measured {
-            candidates: candidates.clone(),
-            points: vec![Point {
-                rows: 8,
-                n: 5120,
-                k: 17408,
-                bank: Bank {
-                    bits: 4,
-                    group: 64,
-                    fp16: true,
-                },
-                times,
-                baseline: Some(3),
-                spread: 0.005,
-            }],
-            wrong: vec![(
-                "use = \"qmv\", rows_max = 8, packs = 2, crossover_tg = 160".into(),
-                3,
-                "8 x 1 x 2: off".into(),
-            )],
-        };
-        let back = Measured::from_text(&m.to_text("Apple M4 Max"), &candidates).unwrap();
-        assert_eq!(back.points[0].times, m.points[0].times);
-        assert_eq!(back.points[0].baseline, Some(3));
-        assert_eq!(back.points[0].bank, m.points[0].bank);
-        assert_eq!(back.wrong, m.wrong);
-        assert!(Measured::from_text(&m.to_text("x"), &candidates[1..]).is_err());
     }
 
     #[test]

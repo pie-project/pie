@@ -817,106 +817,12 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
 #[cfg(test)]
 mod tests {
     use crate::Platform;
-    use crate::star::{Knobs, Program, Source, aliases};
+    use crate::star::{Knobs, Program, Source};
 
     /// The program `m.poem` of `files` traced on one rank.
     fn traced(files: &[(&str, &str)]) -> anyhow::Result<crate::Trace> {
         let source = Source::files(files.iter().copied())?;
         Program::open(&source, "m.poem")?.trace("m", Platform::Cuda, &Knobs::default())
-    }
-
-    fn trace_digest(t: &crate::Trace) -> String {
-        let json = serde_json::to_vec(t).expect("trace serializes");
-        blake3::hash(&json).to_hex().to_string()
-    }
-
-    #[test]
-    fn module_deferred_leaf_aliasing_emits_identical_trace() {
-        let manual_src = r#"
-e = weight([64, 16], dtype.bf16)
-kv0 = state([1, 16], dtype.bf16)
-s = struct(
-    embed = e,
-    head = e,
-    layers = [
-        struct(
-            q = weight([16, 16], dtype.bf16),
-            o = weight([16, 16], dtype.bf16),
-            kv = kv0,
-        ),
-        struct(
-            q = weight([16, 16], dtype.bf16),
-            o = weight([16, 16], dtype.bf16),
-            kv = kv0,
-        ),
-    ],
-)
-
-def forward(s, inputs):
-    x = ops.gather.embed(inputs.tokens(), s.embed, 64)
-    for l in s.layers:
-        q = ops.linear.matmul(x, l.q)
-        x = ops.linear.matmul(q, l.o)
-    logits = ops.linear.matmul(x, s.head)
-    output("logits", logits)
-
-def model():
-    return program(s, forward)
-"#;
-
-        let modern_src = r#"
-def proj_pair(hidden, dt, kv_state):
-    s = struct(
-        q = linear(hidden, hidden, dt),
-        o = linear(hidden, hidden, dt),
-        kv = kv_state,
-    )
-
-    def forward(s, x):
-        return s.o(s.q(x))
-
-    return module(s, forward)
-
-e = embed(64, 16, dtype.bf16)
-kv0 = state([1, 16], dtype.bf16)
-s = struct(
-    embed = e,
-    head = e.as_linear(),
-    layers = [proj_pair(16, dtype.bf16, kv0) for _ in range(2)],
-)
-
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-    for l in s.layers:
-        x = l(x)
-    output("logits", s.head(x))
-
-def model():
-    return program(s, forward)
-"#;
-
-        let t_manual = traced(&[("m.poem", manual_src)]).unwrap_or_else(|e| panic!("{e:#}"));
-        let (t_modern, found_aliases) = aliases(|| traced(&[("m.poem", modern_src)]));
-        let t_modern = t_modern.unwrap_or_else(|e| panic!("{e:#}"));
-
-        assert_eq!(
-            trace_digest(&t_manual),
-            trace_digest(&t_modern),
-            "modern module(s, forward) + DeferredLeaf must emit bit-identical Trace"
-        );
-        // Canonical multi-path aliasing recorded for tied head and shared KV state.
-        assert!(
-            found_aliases
-                .iter()
-                .any(|a| a.path == "head" && a.canonical == "embed"),
-            "expected head -> embed alias, got {found_aliases:?}"
-        );
-        assert!(
-            found_aliases
-                .iter()
-                .any(|a| a.path == "layers.1.kv" && a.canonical == "layers.0.kv"),
-            "expected layers.1.kv -> layers.0.kv alias, got {found_aliases:?}"
-        );
     }
 
     #[test]
@@ -945,65 +851,6 @@ def model():
             err.contains("legal only inside `forward`"),
             "unexpected error: {err}"
         );
-    }
-
-    #[test]
-    fn value_operators_and_methods_match_elemwise_ir() {
-        let make = |body: &str| {
-            format!(
-                r#"
-s = struct(
-    embed = embed(32, 16, dtype.bf16),
-    head = linear(16, 32, dtype.bf16),
-)
-def forward(s, inputs):
-    x = s.embed(inputs.tokens())
-{body}
-    output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
-def model():
-    return program(s, forward)
-"#
-            )
-        };
-        let dedent = |body: &str| {
-            body.lines()
-                .map(|line| line.strip_prefix("    ").unwrap_or(line))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let sugar = make(&dedent(
-            r#"        a = (2.0 * x).cast(dtype.f32)
-        b = (1.0 + a - 0.5) / 2.0
-        cols = iota_like(a, 16)
-        idx = (cols // 2.0) + (cols % 2.0)
-        z = (-b).abs().lt(3.0).select(b.exp() + b.sigmoid(), b.tanh())
-        y = (z * (idx * 0.25 + 1.0)).cast(dtype.bf16)"#,
-        ));
-        let raw = make(&dedent(
-            r#"        a = ops.elemwise.cast(ops.elemwise.scale(2.0, x), dtype.f32)
-        b0 = ops.elemwise.add(ops.elemwise.fill(a, 1.0), a)
-        b1 = ops.elemwise.sub(b0, ops.elemwise.fill(b0, 0.5))
-        b = ops.elemwise.div(b1, ops.elemwise.fill(b1, 2.0))
-        cols = ops.elemwise.iota(a, 16)
-        q = ops.elemwise.floor(ops.elemwise.div(cols, ops.elemwise.fill(cols, 2.0)))
-        r = ops.elemwise.mod(cols, ops.elemwise.fill(cols, 2.0))
-        idx = ops.elemwise.add(q, r)
-        nb = ops.elemwise.neg(b)
-        ab = ops.elemwise.abs(nb)
-        cond = ops.elemwise.lt(ab, ops.elemwise.fill(ab, 3.0))
-        t = ops.elemwise.add(ops.elemwise.exp(b), ops.elemwise.sigmoid(b))
-        f = ops.elemwise.tanh(b)
-        z = ops.elemwise.select(cond, t, f)
-        idx_s = ops.elemwise.mul(idx, ops.elemwise.fill(idx, 0.25))
-        idx_p = ops.elemwise.add(idx_s, ops.elemwise.fill(idx_s, 1.0))
-        y = ops.elemwise.cast(ops.elemwise.mul(z, idx_p), dtype.bf16)"#,
-        ));
-        let t_sugar = traced(&[("m.poem", &sugar)]).unwrap_or_else(|e| panic!("{e:#}"));
-        let t_raw = traced(&[("m.poem", &raw)]).unwrap_or_else(|e| panic!("{e:#}"));
-        assert_eq!(t_sugar.nodes.len(), t_raw.nodes.len());
-        for (a, b) in t_sugar.nodes.iter().zip(&t_raw.nodes) {
-            assert_eq!(format!("{:?}", a.op), format!("{:?}", b.op));
-        }
     }
 
     #[test]

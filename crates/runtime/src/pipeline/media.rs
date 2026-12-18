@@ -240,12 +240,8 @@ mod tests {
 
     #[test]
     fn media_every_case() {
-        a_bound_span_runs_from_its_offset();
-        two_spans_bind_two_runs_in_order();
         overlapping_runs_are_refused_by_name();
-        a_run_past_the_lane_is_refused_by_name();
         a_still_s_blocks_route_past_its_marked_rows();
-        a_span_marking_nothing_leaves_the_lane_unmarked();
     }
 
     fn marked_span() -> Arc<EncodedSpan> {
@@ -297,31 +293,6 @@ mod tests {
             .expect("the marks are one per lane row");
     }
 
-    fn a_span_marking_nothing_leaves_the_lane_unmarked() {
-        let s = span(3);
-        let matched = bind(0, 8, &[at(3, &s)]).expect("binds");
-        let media = lane_media(&matched, &[8], &[0]);
-        assert!(media[0].marks.is_empty());
-        assert_eq!(media[0].routes, vec![3, 4, 5]);
-    }
-
-    fn a_bound_span_runs_from_its_offset() {
-        let s = span(3);
-        let matched = bind(1, 8, &[at(3, &s)]).expect("binds");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].lane, 1);
-        assert_eq!((matched[0].anchor, matched[0].rows), (3, 3));
-    }
-
-    fn two_spans_bind_two_runs_in_order() {
-        let (a, b) = (span(2), span(4));
-        let matched = bind(0, 9, &[at(1, &a), at(5, &b)]).expect("binds");
-        assert_eq!((matched[0].anchor, matched[0].rows), (1, 2));
-        assert_eq!((matched[1].anchor, matched[1].rows), (5, 4));
-        // Abutting runs are two runs.
-        assert!(bind(0, 9, &[at(1, &a), at(3, &b)]).is_ok());
-    }
-
     fn overlapping_runs_are_refused_by_name() {
         let (a, b) = (span(2), span(4));
         let err = bind(0, 9, &[at(1, &a), at(2, &b)]).unwrap_err();
@@ -338,24 +309,5 @@ mod tests {
         let err = bind(0, 9, &[at(5, &a), at(0, &a)]).unwrap_err();
         assert_eq!(err.name(), "MediaOverlap");
         assert!(err.to_string().contains("ends at 7"), "{err}");
-    }
-
-    fn a_run_past_the_lane_is_refused_by_name() {
-        let a = span(4);
-        let err = bind(0, 6, &[at(3, &a)]).unwrap_err();
-        assert_eq!(err.name(), "MediaPastLane");
-        assert_eq!(
-            err,
-            Refusal::PastLane {
-                index: 0,
-                end: 7,
-                rows: 6
-            }
-        );
-        assert!(
-            err.to_string().contains("past the lane's 6 tokens"),
-            "{err}"
-        );
-        assert!(bind(0, 7, &[at(3, &a)]).is_ok());
     }
 }

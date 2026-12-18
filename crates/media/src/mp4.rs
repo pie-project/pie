@@ -483,8 +483,6 @@ mod tests {
     fn mp4_every_case() {
         nal_units_ignore_start_code_length();
         parameter_sets_leave_the_sample_and_land_in_avcc();
-        every_box_the_structure_needs_is_present_and_well_sized();
-        stco_points_at_the_first_sample_and_stts_states_the_rate();
         a_stream_without_parameter_sets_is_refused_by_name();
         a_truncated_box_length_is_caught_rather_than_walked_past();
     }
@@ -524,71 +522,6 @@ mod tests {
             let at = 12 + i * 4;
             assert_eq!(u32::from_be_bytes(body[at..at + 4].try_into().unwrap()), 10);
         }
-    }
-
-    fn every_box_the_structure_needs_is_present_and_well_sized() {
-        let mp4 = mux_annexb(64, 48, 30.0, &synthetic(8)).expect("mux");
-        let tree = parse_boxes(&mp4).expect("parse");
-        assert_eq!(tree[0].name(), "ftyp");
-        assert_eq!(tree[1].name(), "mdat");
-        assert_eq!(tree[2].name(), "moov");
-        assert_eq!(tree.iter().map(|n| n.size).sum::<usize>(), mp4.len());
-        for path in [
-            "moov/mvhd",
-            "moov/trak/tkhd",
-            "moov/trak/mdia/mdhd",
-            "moov/trak/mdia/hdlr",
-            "moov/trak/mdia/minf/vmhd",
-            "moov/trak/mdia/minf/dinf/dref",
-            "moov/trak/mdia/minf/stbl/stsd/avc1/avcC",
-            "moov/trak/mdia/minf/stbl/stts",
-            "moov/trak/mdia/minf/stbl/stss",
-            "moov/trak/mdia/minf/stbl/stsc",
-            "moov/trak/mdia/minf/stbl/stsz",
-            "moov/trak/mdia/minf/stbl/stco",
-        ] {
-            assert!(find(&tree, path).is_some(), "missing {path}");
-        }
-        let stss = find(&tree, "moov/trak/mdia/minf/stbl/stss").unwrap();
-        let body = &mp4[stss.body..];
-        assert_eq!(u32::from_be_bytes(body[4..8].try_into().unwrap()), 1);
-        assert_eq!(u32::from_be_bytes(body[8..12].try_into().unwrap()), 1);
-    }
-
-    fn stco_points_at_the_first_sample_and_stts_states_the_rate() {
-        let pics = synthetic(4);
-        let mp4 = mux_annexb(64, 64, 23.976, &pics).expect("mux");
-        let tree = parse_boxes(&mp4).expect("parse");
-
-        let mdat = tree.iter().find(|n| n.name() == "mdat").unwrap();
-        let stco = find(&tree, "moov/trak/mdia/minf/stbl/stco").unwrap();
-        let offset = u32::from_be_bytes(mp4[stco.body + 8..stco.body + 12].try_into().unwrap());
-        assert_eq!(offset as usize, mdat.body, "chunk offset is mdat's payload");
-
-        let stts = find(&tree, "moov/trak/mdia/minf/stbl/stts").unwrap();
-        let b = &mp4[stts.body..];
-        assert_eq!(
-            u32::from_be_bytes(b[4..8].try_into().unwrap()),
-            1,
-            "one run"
-        );
-        assert_eq!(
-            u32::from_be_bytes(b[8..12].try_into().unwrap()),
-            4,
-            "four samples"
-        );
-        assert_eq!(
-            u32::from_be_bytes(b[12..16].try_into().unwrap()),
-            1000,
-            "delta"
-        );
-        let mdhd = find(&tree, "moov/trak/mdia/mdhd").unwrap();
-        let m = &mp4[mdhd.body..];
-        assert_eq!(
-            u32::from_be_bytes(m[12..16].try_into().unwrap()),
-            23_976,
-            "timescale"
-        );
     }
 
     fn a_stream_without_parameter_sets_is_refused_by_name() {

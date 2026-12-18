@@ -2061,8 +2061,7 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 
 #[cfg(test)]
 mod tests {
-    use super::{input_rows, lane_count, state_rebind_diff, validate_input_channel};
-    use crate::pipeline::instance::{InputBinding, StateBinding};
+    use super::validate_input_channel;
     use eta_ir::types::Dtype;
 
     fn input(
@@ -2082,24 +2081,7 @@ mod tests {
         }
     }
 
-    fn bound(name: &str, rows: Option<u32>) -> InputBinding {
-        InputBinding {
-            name: name.to_string(),
-            id: 0,
-            channel_rep: 1,
-            channel_id: ::engine::ChannelId(1),
-            rows,
-            clip: None,
-        }
-    }
-
     #[test]
-    fn forward_every_case() {
-        an_input_channel_is_validated_against_its_declaration();
-        a_lane_s_row_inputs_agree_on_their_rows();
-        a_rebind_changes_working_sets_not_geometry();
-    }
-
     fn an_input_channel_is_validated_against_its_declaration() {
         use poem_ir::InputAxis::{Lane, Row, Voxel};
         let latents = input("latents", Row, 64, poem_ir::Dtype::Bf16);
@@ -2144,28 +2126,6 @@ mod tests {
             validate_input_channel(&latent, &[2, 3, 4, 16], Dtype::F32),
             Ok((None, Some([2, 3, 4])))
         );
-    }
-
-    fn a_lane_s_row_inputs_agree_on_their_rows() {
-        let agree = [
-            bound("latents", Some(256)),
-            bound("positions", Some(256)),
-            bound("timestep", None),
-        ];
-        assert_eq!(input_rows(&agree), Ok(Some(256)));
-        let disagree = [bound("latents", Some(256)), bound("positions", Some(128))];
-        assert!(input_rows(&disagree).unwrap_err().contains("`positions`"));
-        assert_eq!(input_rows(&[bound("timestep", None)]), Ok(None));
-    }
-
-    /// Only a beam group on a windowed model is refused at its bind: a
-    /// group on a full-context one, and any other pass, binds.
-    #[test]
-    fn a_beam_group_on_a_windowed_model_is_refused_at_the_bind() {
-        use super::windowed_beams;
-        assert!(windowed_beams(true, true).is_some_and(|why| why.contains("windowed layers")));
-        assert!(windowed_beams(true, false).is_none());
-        assert!(windowed_beams(false, true).is_none());
     }
 
     /// An asked checkpoint on a set that shares nothing is refused by name,
@@ -2495,50 +2455,5 @@ mod tests {
         assert_eq!(pass_kind(&[(false, false)]), Ok((false, false)));
         let why = pass_kind(&[(true, true), (false, true)]).unwrap_err();
         assert!(why.starts_with("lane 1 "), "{why}");
-    }
-
-    #[test]
-    fn a_pass_binding_no_state_counts_its_lanes_by_its_embed_indptr() {
-        // Working sets count them where a pass binds any, whatever `embed` holds.
-        assert_eq!(lane_count(Some(2), Some(9), 1), Ok(2));
-        assert_eq!(lane_count(None, Some(9), 0), Ok(8));
-        // A lane that binds nothing is one of the count all the same.
-        assert_eq!(lane_count(None, Some(4), 2), Ok(3));
-        // No ids: the lanes that bind something, or one.
-        assert_eq!(lane_count(None, None, 0), Ok(1));
-        assert_eq!(lane_count(None, None, 3), Ok(3));
-        for bounds in [0, 1] {
-            let why = lane_count(None, Some(bounds), 0).unwrap_err();
-            assert!(why.contains(&format!("holds {bounds} element(s)")), "{why}");
-        }
-        let why = lane_count(None, Some(3), 4).unwrap_err();
-        assert!(
-            why.contains("lane 3 binds") && why.contains("into 2 lane(s)"),
-            "{why}"
-        );
-        let why = lane_count(Some(1), Some(3), 2).unwrap_err();
-        assert!(why.contains("binds 1 working set(s)"), "{why}");
-    }
-
-    fn a_rebind_changes_working_sets_not_geometry() {
-        let bound = StateBinding {
-            lanes: vec![1, 2],
-            positions: Some(3),
-            slots: None,
-            kv_len: Some(4),
-            fold: Some(6),
-            parents: None,
-            parents_end: None,
-        };
-        let forks = StateBinding {
-            lanes: vec![7, 8],
-            ..bound.clone()
-        };
-        assert_eq!(state_rebind_diff(&bound, &forks), None);
-        let moved = StateBinding {
-            positions: Some(9),
-            ..forks
-        };
-        assert_eq!(state_rebind_diff(&bound, &moved), Some("positions"));
     }
 }

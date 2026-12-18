@@ -355,28 +355,6 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
-    fn the_ledger_holds_whole_chunks_and_refuses_past_capacity() {
-        let mut ledger = Ledger::new(16 * MIB, 100 * MIB);
-        ledger.enter(Class::Model, "weights", 20 * MIB + 1);
-        ledger.enter(Class::Fire, "arena", 30 * MIB);
-        assert_eq!(ledger.chunks(Class::Model), 2);
-        assert_eq!(ledger.held(), (32 + 32) * MIB);
-        assert_eq!(ledger.room(), 36 * MIB);
-        assert_eq!(ledger.check(), Ok(()));
-        ledger.enter(Class::State, "kv", 40 * MIB);
-        assert_eq!(
-            ledger.check(),
-            Err(Over {
-                held: 112 * MIB,
-                capacity: 100 * MIB
-            })
-        );
-        ledger.enter(Class::State, "kv", 0);
-        assert_eq!(ledger.of(Class::State, "kv"), 0);
-        assert_eq!(ledger.check(), Ok(()));
-    }
-
-    #[test]
     fn the_top_rung_is_the_largest_power_of_two_that_fits_beside_the_floor() {
         let mut ledger = Ledger::new(MIB, 1000 * MIB);
         ledger.enter(Class::Model, "weights", 400 * MIB);

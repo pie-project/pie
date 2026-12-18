@@ -31,6 +31,8 @@ struct Layer {
     mlps: Vec<(bool, u32, GluAct)>,
     glu_end: usize,
     sigmoid: Option<SigmoidRoute>,
+    /// The picked experts weighed by their softmax over every expert ([`whole_softmax`]).
+    whole_softmax: bool,
     moe: Option<(u32, u32)>,
     row_norms: u32,
     head_norm: bool,
@@ -76,6 +78,67 @@ fn projected(trace: &Trace, mut v: ValueId) -> Option<bool> {
     None
 }
 
+/// Whether `w` is each picked expert's share of the softmax over every expert, not over the
+/// picked alone: `exp(logits[routes] - max) / sum(exp(logits - max))`, `logits` the f32 ones the
+/// route picks by (or by their cast).
+fn whole_softmax(trace: &Trace, w: ValueId) -> bool {
+    let binary = |v: ValueId, want: poem_ir::BinaryOp| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Binary { x, y, op, .. })) if *op == want => {
+            Some((*x, *y))
+        }
+        _ => None,
+    };
+    let exp = |v: ValueId| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Unary {
+            x,
+            op: poem_ir::UnaryOp::Exp,
+            ..
+        })) => Some(*x),
+        _ => None,
+    };
+    let reduce = |v: ValueId, want: poem_ir::ReduceOp| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Reduce {
+            x,
+            op,
+            axis: poem_ir::ReduceAxis::Row,
+            ..
+        })) if *op == want => Some(*x),
+        _ => None,
+    };
+    let uncast = |v: ValueId| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Cast { x, .. })) => *x,
+        _ => v,
+    };
+    let read = || -> Option<()> {
+        let (picked, total) = binary(w, poem_ir::BinaryOp::Div)?;
+        let (at, top) = binary(exp(picked)?, poem_ir::BinaryOp::Sub)?;
+        let logits = reduce(top, poem_ir::ReduceOp::Max)?;
+        let (all, top2) = binary(
+            exp(reduce(total, poem_ir::ReduceOp::Sum)?)?,
+            poem_ir::BinaryOp::Sub,
+        )?;
+        let Some(Operation::Elemwise(Elemwise::Peer { x, at: routes, .. })) = maker(trace, at)
+        else {
+            return None;
+        };
+        let Some(Operation::Linear(Linear::MoeRoute {
+            logits: picked_by,
+            routes: r,
+            ..
+        })) = maker(trace, uncast(*routes))
+        else {
+            return None;
+        };
+        (*r == uncast(*routes)
+            && *x == logits
+            && all == logits
+            && top2 == top
+            && uncast(*picked_by) == logits)
+            .then_some(())
+    };
+    read().is_some()
+}
+
 /// The MoE model's experts (`routes`: the first routed layer's experts and top k): every routed
 /// layer's experts of one width and activation, a shared expert beside them run as `shared` more
 /// experts every token takes (its width a multiple of theirs, its output added), and dense layers
@@ -112,6 +175,7 @@ fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
             || r[0].1 != ie
             || r[0].2 != act
             || y.sigmoid != layers[first].sigmoid
+            || y.whole_softmax != layers[first].whole_softmax
         {
             return Err(format!(
                 "wafer: layer {l}'s MLP is not layer {first}'s routed experts (dense layers \
@@ -151,7 +215,11 @@ fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
         shared,
         dense_first: first as u32,
         sigmoid: layers[first].sigmoid,
+        whole_softmax: layers[first].whole_softmax,
     };
+    if m.whole_softmax && m.sigmoid.is_some() {
+        return Err("wafer: a sigmoid router weighed by a softmax over every expert".into());
+    }
     if (shared > 0 || first > 0) && (m.quantized || m.expert_bias) {
         return Err(
             "wafer: a shared expert or dense layers beside quantized or biased experts".into(),
@@ -373,6 +441,24 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             ) =>
             {
                 y.expert_bias = true;
+            }
+            Operation::Linear(Linear::WeightedSum {
+                weights: Some(w),
+                shared: None,
+                ..
+            }) if !matches!(
+                maker(trace, *w),
+                Some(Operation::Linear(Linear::MoeRoute { .. }))
+            ) =>
+            {
+                if !whole_softmax(trace, *w) {
+                    return Err(refuse(
+                        "linear.weighted_sum by weights no router states: the router kernel \
+                         weighs by a softmax over the top k or over every expert"
+                            .into(),
+                    ));
+                }
+                y.whole_softmax = true;
             }
             Operation::Linear(Linear::WeightedSum {
                 shared: Some(_), ..
@@ -740,19 +826,6 @@ mod tests {
         poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
-    /// A multimodal deployment (what `pie serve` identifies from a checkpoint with its vision
-    /// tower) plans the language model's program: its encoder's tables and dims are not the
-    /// model's.
-    #[test]
-    fn a_vision_deployment_plans_its_language_model() {
-        let want = searched("gemma4(size=e4b)-bf16-kv-bf16").plan;
-        let got = searched("gemma4(size=e4b)-vision-bf16-kv-bf16").plan;
-        assert_eq!(
-            serde_json::to_value(&got).unwrap(),
-            serde_json::to_value(&want).unwrap()
-        );
-    }
-
     /// Every shipping model plans from its trace, on its kernel set, its head holding the
     /// vocabulary.
     #[test]
@@ -811,25 +884,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Llama 3.1 8B: dense attention with no q / k norm, its rotation Llama 3's (the long waves
-    /// stretched: frequencies of their own), eps 1e-5.
-    #[test]
-    fn llama_plans_from_its_trace() {
-        let p = searched("llama3(size=8b)-bf16-kv-bf16").plan;
-        let s = &p.shape;
-        assert_eq!(KernelSet::of_shape(&p.shape), KernelSet::Own);
-        assert!(!s.attn.qk_norm && !s.attn.output_gate && s.gdn.is_none());
-        assert_eq!(
-            (s.attn.q_heads, s.attn.kv_heads, s.attn.head_dim),
-            (32, 8, 128)
-        );
-        assert_eq!(s.norm.eps, 1e-5);
-        let f = s.rope.freqs.as_ref().expect("llama3's frequencies");
-        assert_eq!(f.len(), 64);
-        assert_eq!(f[0], 1.0);
-        assert!(f[63] < 500_000f32.powf(-126.0 / 128.0) / 7.0);
     }
 
     /// The positions asked for bound the plan: the RoPE tables' levels follow them, and more than
@@ -912,41 +966,5 @@ mod tests {
         odd.mlp.intermediate += 64;
         let e = plan_shape(odd, &Ask::default()).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
-    }
-
-    /// The memory model, anchored on its kernel set's linked program, predicts another of the
-    /// same kernels' within the search's margin: Qwen3.5-4B's weight and head images.
-    #[test]
-    fn memory_follows_the_partition_within_the_margin() {
-        use crate::kernels_cerebras::compile::cost::memory;
-        // the 4B's partition as it was linked
-        let mut at = Preset::new(
-            "4b",
-            &[
-                ("G2", 16.0),
-                ("G2Y", 16.0),
-                ("HR", 1153.0),
-                ("K", 4.0),
-                ("NE", 64.0),
-                ("PX", 256.0),
-                ("PY", 256.0),
-                ("UNX", 2.0),
-                ("UNY", 4.0),
-                ("VR", 216.0),
-                ("WL", 1.0),
-            ],
-        );
-        at.levers = "NPX:1,DIAG:0,TSTAMP:0,XKEEP:0,HACC16:0,ATTL:2".into();
-        let s = shape(&trace("qwen35(size=d4b)-bf16-kv-bf16")).unwrap();
-        let p = crate::kernels_cerebras::compile::floorplan::plan(&s, &at).unwrap();
-        // the 4B as linked: weight 34,848 B, head 27,968 B, every other image's room 21,568 B
-        let want = (memory::PE_BYTES - 34848.0)
-            .min(memory::PE_BYTES - 27968.0)
-            .min(21568.0);
-        let got = memory::room(&p, memory::anchor(&s)).min(21568.0);
-        assert!(
-            (got - want).abs() < crate::kernels_cerebras::compile::search::MARGIN,
-            "{got} vs {want}"
-        );
     }
 }

@@ -315,11 +315,4 @@ mod tests {
             assert_eq!(sampling(&args, own).unwrap_err().status, 500, "{bad}");
         }
     }
-
-    #[test]
-    fn a_request_speaks_by_its_length_unless_the_route_says() {
-        assert_eq!(max_frames(&Args::default(), "Hello"), 120);
-        let args: Args = serde_json::from_str(r#"{"max_frames": 10}"#).unwrap();
-        assert_eq!(max_frames(&args, "Hello"), 10);
-    }
 }

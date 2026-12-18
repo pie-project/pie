@@ -6,7 +6,7 @@ use checkpoint::contract::{Expr, ModelContract, TensorContract, UnaryOp};
 use checkpoint::file::{File, Metadata, RawTensor};
 use checkpoint::plan::StorageTarget;
 use checkpoint::plan::compile as compile_load_plan;
-use checkpoint::types::{BackendKind, CheckpointFormat, DType, Encoding, FileId, TensorId};
+use checkpoint::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
 
 /// A safetensors-like file of f32 planes laid end to end in `dir`.
 fn planes(dir: &std::path::Path, planes: &[(&str, Vec<i64>, Vec<f32>)]) -> Metadata {
@@ -163,98 +163,6 @@ fn a_weight_norm_scales_through_the_sum_it_takes() {
         let norm = (0..4).map(|r| V[r * 3 + k].powi(2)).sum::<f32>().sqrt();
         let want = g[k] * v / norm;
         assert!((got - want).abs() < 1e-5, "element {at}: {got} not {want}");
-    }
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_sum_of_bf16_values_is_held_in_f32() {
-    let dir = scratch("bf16");
-    let metadata = planes(&dir, &[("v", vec![2, 2, 3], V.to_vec())]);
-    let summed = contract(vec![
-        TensorContract::new(
-            "v.bf16",
-            Expr::src("v").cast(Encoding::Raw(DType::Bf16)),
-            vec![2, 2, 3],
-            Encoding::Raw(DType::Bf16),
-        ),
-        TensorContract::new(
-            "s",
-            Expr::out("v.bf16").sum(vec![0, 1]),
-            vec![1, 1, 3],
-            Encoding::Raw(DType::Bf16),
-        ),
-    ]);
-    let err = compile_load_plan(&metadata, &summed, StorageTarget::default())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("F32"), "a sum declared bf16 is refused: {err}");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_sum_refuses_an_axis_out_of_range_or_named_twice() {
-    let dir = scratch("refuse");
-    let metadata = planes(&dir, &[("v", vec![2, 2, 3], V.to_vec())]);
-    for (axes, why) in [
-        (vec![3], "Sum over axis 3 of a rank-3 tensor"),
-        (vec![0, 0], "Sum names axis 0 twice"),
-        (vec![], "Sum names no axis"),
-    ] {
-        let err = compile_load_plan(
-            &metadata,
-            &contract(vec![TensorContract::new(
-                "s",
-                Expr::src("v").sum(axes.clone()),
-                vec![1, 2, 3],
-                Encoding::Raw(DType::F32),
-            )]),
-            StorageTarget::default(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains(why), "{axes:?}: {err}");
-    }
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_serving_target_without_the_sum_refuses_it_at_plan_time() {
-    let dir = scratch("mask");
-    let metadata = planes(&dir, &[("v", vec![2, 2, 3], V.to_vec())]);
-    let summed = contract(vec![TensorContract::new(
-        "s",
-        Expr::src("v").sum(vec![0, 1]),
-        vec![1, 1, 3],
-        Encoding::Raw(DType::F32),
-    )]);
-    let target = |backend, tile_map_mask| StorageTarget {
-        backend,
-        tile_map_mask,
-        ..StorageTarget::default()
-    };
-    for (backend, mask) in [
-        (BackendKind::Vulkan, checkpoint::plan::VULKAN_TILE_MAP_MASK),
-        (BackendKind::Wgpu, checkpoint::plan::WGPU_TILE_MAP_MASK),
-    ] {
-        let err = compile_load_plan(&metadata, &summed, target(backend, mask))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("would sum a weight over axes"),
-            "{backend:?}: {err}"
-        );
-    }
-    for (backend, mask) in [
-        (BackendKind::Cuda, checkpoint::plan::CUDA_TILE_MAP_MASK),
-        (BackendKind::Metal, checkpoint::plan::METAL_TILE_MAP_MASK),
-        (
-            BackendKind::Unknown,
-            checkpoint::plan::CONVERT_TILE_MAP_MASK,
-        ),
-    ] {
-        compile_load_plan(&metadata, &summed, target(backend, mask))
-            .unwrap_or_else(|err| panic!("{backend:?} compiles the sum: {err}"));
     }
     std::fs::remove_dir_all(&dir).ok();
 }

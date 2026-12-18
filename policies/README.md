@@ -1,67 +1,44 @@
-# Stock policies
+# Policies
 
-The stock PLEX 1.1 policies, named in the configuration by their files,
-`<name>.wasm` for each name here (`worker_policy = "fair.wasm"`). Pie loads
-the file from `<exe_dir>/../share/pie/policies`, or from the
-`share/pie` an embedding package states (`daemon::paths::set_share_dir`). A
-build run from a checkout also looks in its `policies/target/components`, which
-`scripts/build-policies.sh` and the policy hosts' tests fill; a release build in
-a target directory outside the checkout does not, and takes
-`scripts/build-policies.sh <target>/share/pie/policies`.
-A policy of your own is named by its `.wasm` path.
+Stock scheduling policies. Name one by file in the config; a path loads your
+own. Build them into `share/pie/policies` with `scripts/build-policies.sh`.
 
 ## Worker: `[runtime] worker_policy`
 
-A worker runs one policy. Every one but `noop` does what `default` does too:
-the cache a process leaves stays on the device alone, its decoded tail goes
-before its prompt, and starts wait while the pools cannot hold the running
-processes to their ends. Hints are the process's props
-(`x-plex-hint-<name>` on the API routes).
+Default `default.wasm`. All but `noop` also do what `default` does: a
+finished process's cache stays on the device (its decoded tail evicted before
+its prompt), and starts wait while the pools are full. Hints are
+`x-plex-hint-<name>` request headers.
 
-| Name | Beside that | Hints |
+| Name | Order | Hints |
 |---|---|---|
-| `default` | nothing: first come, first served | |
-| `deadline` | the soonest due runs first, and those without a deadline after | `deadline-ms`: due that long after arriving |
-| `fair` | the tenant that has had the least running time runs first | |
-| `priority` | the larger priority runs first; 0 without one. It is the client's alone: nothing a cluster policy notes is read | `priority` |
-| `keep-session` | a completed process's KV is kept above the rest, on any tier, then dropped; a session keeps its latest turn alone | `keep-ms` |
-| `noop` | writes no rows | |
+| `default` | first come, first served | |
+| `deadline` | soonest due first | `deadline-ms` |
+| `fair` | tenant with least running time first | |
+| `priority` | larger priority first (default 0) | `priority` |
+| `keep-session` | keeps a finished session's latest-turn KV above the rest, then drops it | `keep-ms` |
+| `noop` | writes nothing | |
 
-`deadline`, `fair` and `priority` let waiting starts go in their own order.
+## Cluster: `cluster_policies` in `pie-controller`'s config
 
-## Cluster: `[cluster] cluster_policies`
+Default `["default-cluster.wasm"]`. All but `noop` also do what
+`default-cluster` does: a session's turns go to one worker, and launches wait
+while every worker is full. They write the same columns, so load only one.
 
-Every one but `noop` does what `default-cluster` does too: a session's turns
-go where its others are, a launch waits while every worker is full, a launch
-that can run on one worker alone goes there, every pool keeps a copy of what
-the workers cache, and every worker that serves others' passes helps. Each
-writes the same columns for it, and no two policies may write one column, so
-no two of these can be loaded together.
-
-| Name | Beside that | Hints |
+| Name | Adds | Hints |
 |---|---|---|
-| `default-cluster` | nothing | |
-| `pin` | a launch goes first to the worker it names | `worker` |
-| `drain-migrate` | the turns on a draining worker move to the others, spread over the least loaded | `worker` |
-| `rebalance` | while a worker runs two more turns than another, its youngest moves there, each at most once | `worker` |
-| `replicate` | every run some worker caches is kept on two decode workers | |
-| `noop` | writes no rows | |
+| `default-cluster` | | |
+| `pin` | launch on the named worker | `worker` |
+| `drain-migrate` | move a draining worker's turns to the least loaded | `worker` |
+| `rebalance` | move turns off a worker running two more than another | `worker` |
+| `replicate` | keep each cached run on two decode workers | |
+| `noop` | writes nothing | |
 
-**What moves.** `drain-migrate` and `rebalance` move a turn that has sent no
-output, which runs again from its input, and also one that has sent some and
-can go on from it. A turn that names handles or is tied to its worker stays,
-as does any the gateway refuses; none is asked twice.
+A turn that holds handles or is tied to its worker is never moved.
 
-**What `replicate` promises.** No event says a run was cached, so it looks
-once a second, at what the controller reads once a second: a run is asked for
-up to about two seconds after it is cached. The copy's tier, and whether it
-stays, is the receiving worker's retention to say.
+## Writing one
 
-## One of your own
-
-A policy that orders processes by a deadline. It is loaded in place of
-`default` and writes `schedule/priority` alone, so what `default` does is not
-done.
+A policy that runs the soonest deadline first:
 
 ```toml
 [package]
@@ -110,6 +87,4 @@ wasm-tools component new target/wasm32-unknown-unknown/release/deadline.wasm -o 
 worker_policy = "/path/to/deadline.wasm"
 ```
 
-The component imports only the columns it calls, and an import is the
-authority to write. SIGHUP swaps the running policy for the one the file
-names.
+SIGHUP reloads the policy the config names.

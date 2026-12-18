@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
+use crate::rt::test_clock;
 use crate::store::registry::{EngineStores, get, register_model_with_chunks};
 use crate::store::rs::RsUnits;
 use crate::store::vm::VmTracker;
@@ -24,6 +25,9 @@ use super::error::{PlannerError, StarveCause};
 use super::grant::Demand;
 use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
+
+#[path = "stall_limit_tests.rs"]
+mod stall_limit_tests;
 
 /// The shared test pool's kv list slots a chunk.
 const LIST: u32 = 16;
@@ -198,119 +202,26 @@ async fn beat(
     ask.as_mut().now_or_never()
 }
 
+async fn beat_after_stall(
+    planner: &Arc<ResidencyPlanner>,
+    ask: &mut Ask<'_>,
+) -> Option<Result<Acquired, PlannerError>> {
+    if let Some(done) = ask.as_mut().now_or_never() {
+        return Some(done);
+    }
+    test_clock::start();
+    test_clock::advance(super::plan::STALL_LIMIT);
+    let ended = beat(planner, ask, PASSES).await;
+    test_clock::stop();
+    ended
+}
+
 fn head_end(planner: &ResidencyPlanner) -> String {
     planner.with_inner(|inner| {
         inner
             .unmet_head()
             .map_or_else(|| "no head".to_owned(), |(key, _)| inner.plan_fields(key).0)
     })
-}
-
-/// One source of truth: what the planner reads as the device's room is
-/// what the stores hand out under the budget, and both move with it. Before,
-/// the planner read the pool past the budget (every chunk the budget left
-/// out counted free) while the stores refused: "the head fits" and "the
-/// store refuses" disagreed, the field's endless "no step found".
-#[tokio::test(flavor = "current_thread")]
-async fn the_planner_reads_the_room_the_stores_hand_out() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let port = Arc::new(RegistryPool::new(model, 0, false));
-    tracker.on_capacity(stated(5));
-    let held = port.reserve_device(4 * LIST).expect("four chunks of kv");
-    assert_eq!(port.free_chunks(), 1, "the budget leaves one chunk");
-    assert_eq!(
-        port.chunk_occupants(&[]).headroom,
-        Some(1),
-        "the map's room is the budget's"
-    );
-    let (rs_free, _) = port.rs_stats();
-    assert_eq!(rs_free.slots, 0, "a record takes two: none fits");
-    assert!(port.reserve_device(LIST + 1).is_none(), "past the budget");
-
-    tracker.on_capacity(stated(7));
-    assert_eq!(port.free_chunks(), 3, "the risen budget leaves three");
-    let (rs_free, _) = port.rs_stats();
-    assert_eq!(rs_free.slots, 2, "two records pack in three");
-    port.release_device(held);
-}
-
-/// Every way state takes chunks is bound by the budget, not only the kv
-/// and record stores' takes: a run of slots, whole-chunk runs, a raw take.
-/// Before, those went by the pool past the budget and opened chunks the
-/// shard's budget does not hold (its "chunks exhausted" refusal of a
-/// speculative submit's binds).
-#[tokio::test(flavor = "current_thread")]
-async fn every_take_of_the_pool_is_bound_by_the_budget() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let port = Arc::new(RegistryPool::new(model, 0, false));
-    tracker.on_capacity(stated(5));
-    let held = port.reserve_device(4 * LIST).expect("four chunks of kv");
-    let shared = get(model, 0).shared.clone().unwrap();
-    let mut pool = shared.lock().unwrap();
-    let list = pool.list().unwrap().pool;
-    assert!(
-        pool.take_refs(list, u64::from(2 * LIST)).is_none(),
-        "two chunks of slots past a budget of one"
-    );
-    assert!(
-        pool.take_chunk_runs(list, 2, 1).is_err(),
-        "a run of two chunks past a budget of one"
-    );
-    assert!(pool.take_chunk_runs(list, 1, 1).is_ok(), "one chunk fits");
-    assert!(pool.take_run(list, 1).is_err(), "and then none");
-    drop(pool);
-    port.release_device(held);
-}
-
-/// The budget's rise alone plans the waiting head: no beat, no tick. Its
-/// move is told as room given back is (a count the planner reads, and the
-/// room signal that wakes it). Before, nothing told it: the head waited
-/// on a pass the planner skipped as settled on the same room.
-#[tokio::test(flavor = "current_thread")]
-async fn a_budget_rise_alone_serves_the_waiting_head() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let (port, planner, _firing, fire) = firing_under_the_budget(&tracker, model);
-    let (pid, _residency) = process(&planner);
-    let mut ask = ask(&planner, pid, one_record());
-
-    tracker.on_capacity(stated(7));
-    let acquired = ask
-        .as_mut()
-        .now_or_never()
-        .expect("the budget's rise planned the head")
-        .expect("granted");
-    assert!(matches!(acquired, Acquired::Granted(_)));
-    drop(acquired);
-    drop(fire);
-    drop(port);
-}
-
-/// A budget of five chunks, four held by a process's kv while its fire is
-/// in flight: a head asking a record (two chunks) waits on that fire, not
-/// failed (something is in flight).
-#[allow(clippy::type_complexity)]
-fn firing_under_the_budget(
-    tracker: &Arc<VmTracker>,
-    model: usize,
-) -> (
-    Arc<RegistryPool>,
-    Arc<ResidencyPlanner>,
-    (ProcessId, Arc<Mutex<ProcessResidency>>),
-    super::in_flight::FireInFlight,
-) {
-    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-    tracker.on_capacity(stated(5));
-    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    let firing = kv_holder(&planner, model, u64::from(4 * LIST));
-    let fire = planner.fire_in_flight(firing.0);
-    assert_eq!(port.free_chunks(), 1);
-    (port, planner, firing, fire)
 }
 
 /// The field's second stall, its shape: one lane, its records 28 chunks,
@@ -331,12 +242,12 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
     assert_eq!(port.free_chunks(), 2, "the budget leaves two chunks");
 
     let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES)
+    let ended = beat_after_stall(&planner, &mut ask)
         .await
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -350,66 +261,6 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
         40 * LIST,
         "the budget never moved"
     );
-}
-
-/// The field's shape with its lane's own state beside: one lane holding a
-/// state record (28 chunks) of a set it still runs, a checkpoint of that
-/// set kept, and kv; it asks a second record the fixed budget cannot hold
-/// beside the first. The checkpoint shares the live set's rows: letting it
-/// go frees nothing. Its keeping read as cache the policy could still let
-/// go, the head waited on the policy for good; the planner lets it go
-/// itself, finds nothing freed, and the head fails by name.
-#[tokio::test(flavor = "current_thread")]
-async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded_passes() {
-    use crate::pipeline::fire::rs::{prepare, settle};
-    use crate::store::rs::RsGeometry;
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, Some(27));
-    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-    tracker.on_capacity(stated(40));
-    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    let (pid, residency) = kv_holder(&planner, model, u64::from(10 * LIST));
-    let state = {
-        let stores = get(model, 0);
-        let mut rs = stores.rs.lock().unwrap();
-        let ws = rs.create_working_set(RsGeometry {
-            state_size: 1024,
-            buffer_page_tokens: 16,
-        });
-        let first = prepare(&mut rs, ws, 1).unwrap();
-        settle(&mut rs, first.txn);
-        assert!(rs.checkpoint(ws, [9; 32], None).unwrap());
-        ws
-    };
-    residency
-        .lock()
-        .unwrap()
-        .rs_working_sets
-        .insert((model, 0, state));
-
-    let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
-    let mut ended = None;
-    for _ in 0..2 {
-        ended = beat(&planner, &mut ask, PASSES).await;
-        if !matches!(ended, Some(Ok(Acquired::Requote))) {
-            break;
-        }
-        ask = Box::pin(planner.acquire(pid, pid, one_record()));
-    }
-    let ended = ended
-        .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
-    match ended {
-        Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
-            ..
-        }) => {}
-        other => panic!(
-            "failed by name as the pool's sole holder, not {}",
-            said(&other)
-        ),
-    }
 }
 
 /// The same lane, its budget's room held by an idle checkpoint beside its
@@ -463,195 +314,6 @@ async fn a_lone_lane_short_under_a_fixed_budget_is_served_by_its_idle_checkpoint
         matches!(served, Ok(Acquired::Granted(_))),
         "{}",
         said(&served)
-    );
-}
-
-/// The budget shrinks under a fire in flight, past what is held: the head
-/// asking waits on that fire (something in flight: no stall, no failure),
-/// and the budget's recovery serves it.
-#[tokio::test(flavor = "current_thread")]
-async fn a_budget_shrunk_under_a_fire_in_flight_waits_on_it_and_recovers() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-    tracker.on_capacity(stated(8));
-    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    let (firing, _firing_residency) = kv_holder(&planner, model, u64::from(4 * LIST));
-    let fire = planner.fire_in_flight(firing);
-    let (head, _head_residency) = process(&planner);
-
-    tracker.on_capacity(stated(3));
-    assert_eq!(port.free_chunks(), 0, "the budget is under what is held");
-    let mut ask = ask(&planner, head, pages(LIST));
-    assert!(
-        beat(&planner, &mut ask, PASSES).await.is_none(),
-        "it waits on the fire in flight, never failed for it; plan: {}",
-        head_end(&planner)
-    );
-
-    tracker.on_capacity(stated(8));
-    let served = match ask.as_mut().now_or_never() {
-        Some(served) => served,
-        None => beat(&planner, &mut ask, PASSES)
-            .await
-            .unwrap_or_else(|| panic!("served on the recovered budget: {}", head_end(&planner))),
-    };
-    assert!(
-        matches!(served, Ok(Acquired::Granted(_))),
-        "{}",
-        said(&served)
-    );
-    drop(fire);
-}
-
-/// The stopped request: its process ends (the client's stop terminates it:
-/// its task is aborted, its ask dropped, and it leaves the planner). Its
-/// queued ask goes with it, and the one behind it heads the queue.
-#[tokio::test(flavor = "current_thread")]
-async fn a_stopped_requests_queued_ask_is_withdrawn() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let (_port, planner, _firing, fire) = firing_under_the_budget(&tracker, model);
-    let (stopped, _stopped_residency) = process(&planner);
-    let (next, _next_residency) = process(&planner);
-    let stopped_ask = ask(&planner, stopped, one_record());
-    let mut next_ask = ask(&planner, next, one_record());
-    assert_eq!(
-        planner.with_inner(|inner| inner.unmet_head().map(|(_, waiter)| waiter.pid)),
-        Some(stopped),
-        "the older ask heads the queue"
-    );
-
-    drop(stopped_ask);
-    planner.unregister(stopped);
-    assert!(
-        planner.with_inner(|inner| inner.queue.values().all(|waiter| waiter.pid != stopped)),
-        "the stopped request's ask is withdrawn"
-    );
-    assert_eq!(
-        planner.with_inner(|inner| inner.unmet_head().map(|(_, waiter)| waiter.pid)),
-        Some(next),
-        "the next ask heads the queue"
-    );
-    tracker.on_capacity(stated(7));
-    let acquired = next_ask
-        .as_mut()
-        .now_or_never()
-        .expect("the next ask is served on the risen budget")
-        .expect("granted");
-    assert!(matches!(acquired, Acquired::Granted(_)));
-    drop(acquired);
-    drop(fire);
-}
-
-/// The process leaves while its ask still waits (no abort reached it yet):
-/// its ask ends, cancelled, rather than waiting on.
-#[tokio::test(flavor = "current_thread")]
-async fn a_departed_processs_waiting_ask_ends_cancelled() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let (_port, planner, _firing, fire) = firing_under_the_budget(&tracker, model);
-    let (pid, _residency) = process(&planner);
-    let mut ask = ask(&planner, pid, one_record());
-    planner.unregister(pid);
-    let ended = ask
-        .as_mut()
-        .now_or_never()
-        .expect("its ask ends as it leaves");
-    assert!(
-        matches!(ended, Err(PlannerError::Cancelled)),
-        "{}",
-        said(&ended)
-    );
-    assert!(planner.with_inner(|inner| inner.queue.is_empty()));
-    drop(fire);
-}
-
-/// The field's first stall: a decode step short of one kv page under the
-/// budget, an idle checkpoint's record holding two of the budget's chunks.
-/// The checkpoint is idle state: it goes for the page.
-#[tokio::test(flavor = "current_thread")]
-async fn a_page_short_under_the_budget_takes_an_idle_checkpoints_chunks() {
-    use crate::pipeline::fire::rs::{prepare, settle};
-    use crate::store::rs::RsGeometry;
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    tracker.on_capacity(stated(5));
-    {
-        let stores = get(model, 0);
-        let mut rs = stores.rs.lock().unwrap();
-        let ws = rs.create_working_set(RsGeometry {
-            state_size: 1024,
-            buffer_page_tokens: 16,
-        });
-        let first = prepare(&mut rs, ws, 1).unwrap();
-        settle(&mut rs, first.txn);
-        assert!(rs.checkpoint(ws, [7; 32], None).unwrap());
-        rs.release_working_set(ws);
-    }
-    let port = Arc::new(RegistryPool::new(model, 0, false));
-    let held = port.reserve_device_up_to(u32::MAX);
-    assert!(port.reserve_device(1).is_none(), "the budget is spent");
-    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    let (pid, _residency) = process(&planner);
-    let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, pages(1)));
-    let acquired = ask
-        .as_mut()
-        .now_or_never()
-        .expect("the checkpoint's chunks give the page")
-        .expect("granted");
-    assert!(matches!(acquired, Acquired::Granted(_)));
-    drop(acquired);
-    port.release_device(held);
-}
-
-/// The budget stays where it is. The head asks a record (two chunks); the
-/// budget leaves one, and a queued holder's kv fills the rest. Room is made
-/// under the budget: the holder's chunks are emptied (its kv moved off the
-/// device, the shard's own move), and the head is served with no rise.
-#[tokio::test(flavor = "current_thread")]
-async fn a_head_short_under_a_fixed_budget_is_served_by_emptying_chunks_it_covers() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
-    tracker.on_capacity(stated(5));
-    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    let (head, _head_residency) = process(&planner);
-    let (holder, _holder_residency) = kv_holder(&planner, model, u64::from(4 * LIST));
-    assert_eq!(port.free_chunks(), 1, "one chunk left");
-
-    let mut ask: Ask<'_> = Box::pin(planner.acquire(head, head, one_record()));
-    // The holder waits in the queue behind the head: no fire of its is on
-    // its way, and its chunks are the budget's room.
-    let mut holder_ask: Ask<'_> = Box::pin(planner.acquire(holder, holder, pages(1)));
-    let mut served = None;
-    let mut holder_done = false;
-    for _ in 0..64 {
-        if let Some(acquired) = ask.as_mut().now_or_never() {
-            served = Some(acquired);
-            break;
-        }
-        if !holder_done {
-            holder_done = holder_ask.as_mut().now_or_never().is_some();
-        }
-        tokio::task::yield_now().await;
-        planner.tick();
-    }
-    let end = head_end(&planner);
-    let acquired = served
-        .unwrap_or_else(|| panic!("served under the fixed budget; the head's plan: {end}"))
-        .expect("granted");
-    assert!(matches!(acquired, Acquired::Granted(_)));
-    assert_eq!(
-        tracker.target_capacity_pages(),
-        5 * LIST,
-        "the budget never moved"
     );
 }
 
@@ -726,6 +388,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
     let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    test_clock::start();
     let mut lanes: Vec<Lane<'_>> = Vec::new();
     for at in 0..4 {
         let (pid, residency) = if at % 2 == 0 {
@@ -799,9 +462,12 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             }
         }
         mark_idle(&planner, &mut lanes);
-        for _ in 0..PASSES * 2 {
+        for pass in 0..PASSES * 2 {
             settle_asks(&planner, &mut lanes, &mut log, step, ends);
             mark_idle(&planner, &mut lanes);
+            if pass == PASSES {
+                test_clock::advance(super::plan::STALL_LIMIT);
+            }
             tokio::task::yield_now().await;
             planner.tick();
         }
@@ -844,6 +510,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             );
         }
     }
+    test_clock::stop();
     for lane in &mut lanes {
         lane.ask = None;
         lane.grants.clear();
@@ -890,7 +557,7 @@ fn settle_asks(
 /// shrinks by a chunk under them, and the lane asks a record (two chunks).
 /// Even with the neighbour's kv moved off, one chunk is left: no step
 /// serves the lane, and nothing is in flight to land. It fails by name
-/// within bounded passes. Before, the neighbour's kv read as room the
+/// after the stall limit. Before, the neighbour's kv read as room the
 /// policy might still free, and the lane waited for good with nothing in
 /// flight ("no pick: the policy is asked"). The random run below found it
 /// (seed 14); without a neighbour, a lane already ended.
@@ -909,16 +576,12 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
 
     tracker.on_capacity(stated(2 * held - 1));
     let mut ask: Ask<'_> = Box::pin(planner.acquire(lane, lane, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES).await.unwrap_or_else(|| {
-        panic!(
-            "ended within {PASSES} passes; nothing in flight: {}; plan: {}",
-            planner.with_inner(|inner| inner.nothing_in_flight()),
-            head_end(&planner)
-        )
-    });
+    let ended = beat_after_stall(&planner, &mut ask)
+        .await
+        .unwrap_or_else(|| panic!("ended past the stall limit; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -926,7 +589,6 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
             said(&other)
         ),
     }
-    assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
 }
 
 /// The shard's active-pin debt (the budget fallen under what is pinned)

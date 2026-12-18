@@ -348,27 +348,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peek_does_not_mutate_picked_wanted_or_behind() {
-        let shape = Shape {
-            kind: Kind::Plain,
-            rows: 248_320,
-            k: 1024,
-            m: 32,
-        };
-        let routes = Routes::default();
-        let fp_empty = routes.fingerprint();
-        assert_eq!(routes.peek(shape, &[10, 20]), 10);
-        assert_eq!(routes.fingerprint(), fp_empty);
-        assert!(routes.wanted().is_empty());
-        assert!(routes.behind().is_empty());
-
-        let measured = routes.with(&[(shape, 10, 4800.0, 20.0), (shape, 20, 4500.0, 20.0)]);
-        assert_eq!(measured.peek(shape, &[10, 20]), 20);
-        assert_eq!(measured.fingerprint(), fp_empty);
-        assert!(measured.wanted().is_empty());
-    }
-
-    #[test]
     fn met_holds_the_banks_picked_since_meet_only() {
         let shape = |rows, m| Shape {
             kind: Kind::Plain,

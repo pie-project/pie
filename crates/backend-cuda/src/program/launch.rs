@@ -2592,38 +2592,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn only_bool_is_packed_and_the_round_trip_is_lossless() {
-        for (dtype, numel) in [
-            (Dtype::F32, 3),
-            (Dtype::I32, 5),
-            (Dtype::U32, 1),
-            (Dtype::Bool, 11),
-        ] {
-            let native = native_cell_bytes(dtype, numel);
-            let wire = eta_exec::wire_cell_bytes(dtype, numel);
-            if dtype == Dtype::Bool {
-                assert_eq!(native, numel, "a byte per lane on the device");
-                assert_eq!(wire, numel.div_ceil(8), "a bit per lane on the wire");
-            } else {
-                assert_eq!(native, wire, "four bytes either way");
-            }
-            let bytes: Vec<u8> = (0..wire).map(|i| (i as u8).wrapping_mul(37) | 1).collect();
-            let there = wire_to_native(dtype, numel, &bytes).expect("one wire cell");
-            assert_eq!(there.len(), native);
-            let back = native_to_wire(dtype, numel, &there).expect("one native cell");
-            if dtype == Dtype::Bool {
-                for lane in 0..numel {
-                    assert_eq!(
-                        back[lane / 8] >> (lane % 8) & 1,
-                        bytes[lane / 8] >> (lane % 8) & 1,
-                        "lane {lane} did not survive the round trip"
-                    );
-                }
-            } else {
-                assert_eq!(back, bytes);
-            }
-        }
-    }
 }

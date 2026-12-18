@@ -2,13 +2,19 @@
 
 JavaScript SDK for writing Pie inferlets.
 
+```bash
+npm install @pie-project/inferlet
+```
+
+Greedy completion, one forward pass per token:
+
 ```js
 import { eta, model } from '@pie-project/inferlet';
 const { ForwardPass, Pipeline, WorkingSet, intrinsics, reduceArgmax } = eta;
 
 export function main(input) {
-  const bos = model.role('bos'); // the token the model opens on, where it has one
-  const tokens = [...(bos === undefined ? [] : [bos]), ...model.encode(input.prompt ?? 'The capital of France is')];
+  const bos = model.role('bos');
+  const tokens = [...(bos === undefined ? [] : [bos]), ...model.encode(input.prompt ?? 'Hello')];
   const maxTokens = Number(input.max_tokens ?? 8);
   const ws = new WorkingSet();
   const pipe = new Pipeline();
@@ -29,9 +35,13 @@ export function main(input) {
 }
 ```
 
-Exports `eta` (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`), `model`, `tokenizer`, `grammar`, `mask`, `chat`, `media`, and `session`. Trace containers emitted by `eta` are byte-identical to the Rust [`inferlet`](../../../crates/inferlet) crate's.
+```bash
+pie run index.js -- --prompt "The capital of France is"
+```
 
-## Build & test
+Exports `eta`, `model`, `tokenizer`, `grammar`, `mask`, `chat`, `media`, `frames` and `session`.
+
+## Build and test
 
 ```bash
 npm ci --prefix ..

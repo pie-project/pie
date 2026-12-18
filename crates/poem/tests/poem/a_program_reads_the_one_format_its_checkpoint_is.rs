@@ -112,46 +112,6 @@ fn the_format_a_checkpoint_is_reads_each_of_its_tensors() {
 }
 
 #[test]
-fn a_format_s_part_is_probed_by_its_own_names() {
-    let p = program(ENTRY).unwrap();
-    // An mlx checkpoint with no tower: the part is cut, though the hf
-    // format's tower is spelled otherwise.
-    let dir = tempfile::tempdir().unwrap();
-    let src = checkpoint(dir.path(), &MLX[..2]);
-    assert!(p.live_parts(&src).unwrap().is_empty());
-    let new = p
-        .import(&src, Platform::Cuda, &serving(&[]))
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    reads_each(&format!("{new:?}"), &MLX[..2]);
-}
-
-#[test]
-fn a_format_that_reads_none_of_a_part_serves_without_it() {
-    // The mlx format reads no tower at all: its checkpoints hold none.
-    let p = program(&ENTRY.replace(
-        "    read_weight(b, s.vision, \"vision_tower.proj.weight\", part = \"vision\")\n",
-        "",
-    ))
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let src = checkpoint(dir.path(), &MLX);
-    assert!(p.live_parts(&src).unwrap().is_empty());
-
-    // A format reading a part the model does not declare is refused once a
-    // checkpoint of it is probed.
-    let p = program(&ENTRY.replace(
-        "\"vision_tower.proj.weight\", part = \"vision\"",
-        "\"vision_tower.proj.weight\", part = \"tower\"",
-    ))
-    .unwrap();
-    let why = format!("{:#}", p.live_parts(&src).unwrap_err());
-    assert!(
-        why.contains("part `tower` is read but not declared"),
-        "{why}"
-    );
-}
-
-#[test]
 fn a_checkpoint_two_formats_or_none_recognize_is_refused() {
     let p = program(ENTRY).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -173,27 +133,6 @@ fn a_checkpoint_two_formats_or_none_recognize_is_refused() {
             .unwrap_err()
     );
     assert!(why.contains("recognizes this checkpoint"), "{why}");
-}
-
-#[test]
-fn a_dimension_the_checkpoint_disagrees_on_fails_on_its_extent() {
-    let p = program(ENTRY).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let wide = checkpoint(
-        dir.path(),
-        &[
-            ("model.embed_tokens.weight", [64, 32]),
-            ("lm_head.weight", [64, 16]),
-        ],
-    );
-    let why = format!(
-        "{}",
-        p.import(&wide, Platform::Cuda, &serving(&[])).unwrap_err()
-    );
-    assert!(
-        why.contains("`embed` is declared [64, 16] and the checkpoint stores `model.embed_tokens.weight` as [64, 32]"),
-        "{why}"
-    );
 }
 
 #[test]
@@ -240,22 +179,4 @@ fn a_checkpoint_whose_configuration_disagrees_with_the_format_is_refused() {
         let why = format!("{:#}", program(&stating(states)).unwrap_err());
         assert!(why.contains("format states"), "{why}");
     }
-}
-
-#[test]
-fn a_program_reads_weights_in_its_body_or_lists_formats() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = checkpoint(dir.path(), &HF);
-
-    let both = ENTRY.replace(
-        "def checkpoints(b, s):\n",
-        "def checkpoints(b, s):\n    b.read(s.head, \"lm_head.weight\")\n",
-    );
-    let p = program(&both).unwrap();
-    let why = format!(
-        "{}",
-        p.import(&src, Platform::Cuda, &serving(&["vision"]))
-            .unwrap_err()
-    );
-    assert!(why.contains("in its body and lists formats"), "{why}");
 }

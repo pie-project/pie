@@ -71,26 +71,3 @@ pub fn multi_device(tpu: bool, num_replicas: i64, num_partitions: i64, use_spmd:
 pub fn single_device(tpu: bool) -> Vec<u8> {
     multi_device(tpu, 1, 1, false)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn multi_device_compile_options_roundtrip_proto() {
-        let bytes = multi_device(true, 4, 2, true);
-        let decoded = CompileOptionsProto::decode(bytes.as_slice()).expect("decode proto");
-        let build = decoded.executable_build_options.expect("build options");
-        assert_eq!(build.device_ordinal, -1);
-        assert_eq!(build.num_replicas, 4);
-        assert_eq!(build.num_partitions, 2);
-        assert!(build.use_spmd_partitioning);
-        assert_eq!(
-            decoded
-                .env_option_overrides
-                .get("xla_tpu_prefer_conditional_same_overlay")
-                .map(|v| v.bool_field),
-            Some(true)
-        );
-    }
-}

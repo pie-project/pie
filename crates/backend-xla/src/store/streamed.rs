@@ -924,6 +924,3 @@ fn packed_rows(bytes: &mut [u8]) {
         }
     }
 }
-
-#[cfg(test)]
-mod packed {}

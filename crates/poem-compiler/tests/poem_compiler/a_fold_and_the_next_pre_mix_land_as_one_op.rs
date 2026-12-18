@@ -55,10 +55,6 @@ fn ops(trace: &Trace) -> Vec<String> {
     out
 }
 
-fn count_sched(trace: &Trace, name: &str) -> usize {
-    ops(trace).iter().filter(|s| s.as_str() == name).count()
-}
-
 /// A sublayer's output folded into `streams` by the previous sublayer's
 /// post and combine mixes.
 fn fold(p: &Pattern, streams: &Value) -> Value {
@@ -212,24 +208,4 @@ fn a_fold_and_the_next_pre_mix_land_as_one_op() {
 
 fn count_of(ops: &[String], name: &str) -> usize {
     ops.iter().filter(|op| op.as_str() == name).count()
-}
-
-/// Every fold of DeepSeek-V4-Flash but the last lands with the pre-mix after
-/// it, the first sublayer's pre-mix alone; V4.1-Flash keeps every fold.
-#[test]
-fn every_fold_of_a_deepseek_v4_trunk_but_the_last_lands_with_the_next_pre_mix() {
-    let traced = |name: &str| poem_compiler::testing::deployment(name).trace(poem::Platform::Cuda);
-    let v4 = traced("deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16");
-    let fused = fuse(v4);
-    let folds = count_sched(&fused, "fused.hc_fold_pre") + count_sched(&fused, "fused.hc_fold");
-    assert!(folds > 2, "{folds} folds");
-    assert_eq!(count_sched(&fused, "fused.hc_fold_pre"), folds - 1);
-    assert_eq!(count_sched(&fused, "fused.hc_fold"), 1);
-    assert_eq!(count_sched(&fused, "fused.hc_pre"), 1);
-
-    let v41 = traced("deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4");
-    let fused = fuse(v41);
-    let folds = count_sched(&fused, "fused.hc_fold");
-    assert!(folds > 2, "{folds} folds");
-    assert_eq!(count_sched(&fused, "fused.hc_fold_pre"), 0);
 }

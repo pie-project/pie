@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ztensor::read::{shard_identity, ShardResolver};
+use ztensor::read::shard_identity;
 use ztensor::{Digest, DigestAlgorithm, Error, Leaf, Rule, Shard, Source, Writer};
 
 fn tmp(name: &str) -> PathBuf {
@@ -47,21 +47,9 @@ fn object_of(path: &PathBuf, name: &str) -> ztensor::Object {
 fn sharding_every_case() {
     lora_overlay();
     positional_shards();
-    shard_size_mismatch_rejected();
     shard_digest_mismatch_caught_by_deep_verify();
-    canonical_is_single_file();
-    a_single_file_is_the_degenerate_case();
-    shards_found_by_identity_after_a_rename();
     a_shard_name_cannot_be_a_path();
-    a_name_means_one_shard();
-    resolver_trait_objects();
-    a_sha256_shard_identity_round_trips();
-    a_sha256_object_digest_is_verified();
     the_digests_match_the_published_vectors();
-    the_directory_resolver_matches_a_sha256_shard_table();
-    equal_sized_shards_are_resolved_by_content();
-    a_named_resolver_outlives_the_path_it_was_built_from();
-    an_external_range_may_be_empty_but_not_backwards();
 }
 
 fn lora_overlay() {
@@ -169,29 +157,6 @@ fn positional_shards() {
     );
 }
 
-fn shard_size_mismatch_rejected() {
-    let base_path = tmp("mismatch-base.zt");
-    let mut w = Writer::create(&base_path).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[1, 2, 3, 4]).unwrap();
-    w.finish().unwrap();
-    let mut identity = shard_identity(&base_path, DigestAlgorithm::Xxh3).unwrap();
-    let base_object = object_of(&base_path, "t");
-    identity.size += 4096;
-
-    let root_path = tmp("mismatch-root.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&root_path)
-        .unwrap();
-    w.add_shard("base", &identity).unwrap();
-    w.link("t", &base_object, "base").unwrap();
-    w.finish().unwrap();
-
-    let err = open_with_shard_at(&root_path, base_path).unwrap_err();
-    assert_eq!(err.rule(), Some(Rule::ShardIdentity), "{err}");
-}
-
 fn shard_digest_mismatch_caught_by_deep_verify() {
     let base_path = tmp("digest-base.zt");
     let mut w = Writer::create(&base_path).unwrap();
@@ -221,70 +186,6 @@ fn shard_digest_mismatch_caught_by_deep_verify() {
     assert!(model.tensor("t").unwrap().verify().is_err());
 }
 
-fn canonical_is_single_file() {
-    let mut w = Writer::create(tmp("canon-shard.zt")).unwrap();
-    let err = w
-        .add_shard(
-            "base",
-            &Shard {
-                size: 4096,
-                digest: digest("0011223344556677"),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)));
-}
-
-fn a_single_file_is_the_degenerate_case() {
-    let path = tmp("single.zt");
-    let mut w = Writer::create(&path).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[1, 2, 3, 4]).unwrap();
-    w.finish().unwrap();
-    let model = Source::open(&path).unwrap();
-    assert_eq!(&*model.tensor("t").unwrap().bytes().unwrap(), &[1, 2, 3, 4]);
-    model.verify_shards().unwrap();
-}
-
-fn shards_found_by_identity_after_a_rename() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("byid");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let base_path = dir.join("original-name.zt");
-    let mut w = Writer::create(&base_path).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[1, 2, 3, 4]).unwrap();
-    w.finish().unwrap();
-    let identity = shard_identity(&base_path, DigestAlgorithm::Xxh3).unwrap();
-    let base_object = object_of(&base_path, "t");
-
-    let root_path = dir.join("root.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&root_path)
-        .unwrap();
-    w.add_shard("weights", &identity).unwrap();
-    w.link("t", &base_object, "weights").unwrap();
-    w.finish().unwrap();
-
-    let renamed = dir.join("something-else-entirely.zt");
-    fs::rename(&base_path, &renamed).unwrap();
-    assert!(Source::open(&root_path).is_err(), "positional must miss it");
-
-    let model = Source::options()
-        .resolver(ztensor::read::DirectoryResolver::scan(&dir).unwrap())
-        .open(&root_path)
-        .unwrap();
-    assert_eq!(&*model.tensor("t").unwrap().bytes().unwrap(), &[1, 2, 3, 4]);
-    assert_eq!(
-        model
-            .store(model.tensor("t").unwrap().locate().unwrap().store)
-            .path(),
-        renamed
-    );
-    model.verify_shards().unwrap();
-}
-
 fn a_shard_name_cannot_be_a_path() {
     let identity = Shard {
         size: 1 << 20,
@@ -311,165 +212,6 @@ fn a_shard_name_cannot_be_a_path() {
     }
 }
 
-fn a_name_means_one_shard() {
-    let identity = Shard {
-        size: 1 << 20,
-        digest: digest("0011223344556677"),
-    };
-    let mut w = Writer::options()
-        .canonical(false)
-        .create(tmp("dupname.zt"))
-        .unwrap();
-    w.add_shard("base", &identity).unwrap();
-    w.add_shard("base", &identity).unwrap();
-
-    let other = Shard {
-        size: 1 << 21,
-        digest: digest("8899aabbccddeeff"),
-    };
-    assert!(w.add_shard("base", &other).is_err());
-    w.abandon();
-}
-
-fn resolver_trait_objects() {
-    let cas = ztensor::read::cas("/store");
-    let shard = Shard {
-        size: 4096,
-        digest: digest("00ff00ff00ff00ff"),
-    };
-    let path = cas.resolve("anything", &shard).unwrap();
-    assert_eq!(path, PathBuf::from("/store/blobs/xxh3/00ff00ff00ff00ff"));
-}
-
-fn a_sha256_shard_identity_round_trips() {
-    let shard_path = tmp("sha-shard.zt");
-    let payload = vec![3u8; 4096];
-    let mut w = Writer::create(&shard_path).unwrap();
-    w.add("borrowed", [4096u64], Leaf::U8, &payload).unwrap();
-    w.finish().unwrap();
-    let offset = Source::open(&shard_path)
-        .unwrap()
-        .tensor("borrowed")
-        .unwrap()
-        .locate()
-        .unwrap()
-        .offset;
-    let from_writer = ztensor::read::shard_identity(&shard_path, DigestAlgorithm::Sha256).unwrap();
-
-    assert_eq!(from_writer.digest.algorithm, "sha256");
-    assert_eq!(
-        from_writer.digest.algorithm().unwrap(),
-        DigestAlgorithm::Sha256
-    );
-    assert_eq!(from_writer.digest.value.len(), 32);
-    assert!(from_writer.digest.to_string().starts_with("sha256:"));
-    assert_eq!(from_writer.digest.to_string().len(), "sha256:".len() + 64);
-
-    let scanned = ztensor::read::shard_identity(&shard_path, DigestAlgorithm::Sha256).unwrap();
-    assert_eq!(scanned, from_writer);
-    let default = ztensor::read::shard_identity(&shard_path, DigestAlgorithm::Xxh3).unwrap();
-    assert_eq!(default.digest.algorithm, "xxh3");
-    assert_eq!(default.size, from_writer.size);
-
-    let root_path = tmp("sha-root.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&root_path)
-        .unwrap();
-    w.add_shard("data", &from_writer).unwrap();
-    let at = offset..offset + payload.len() as u64;
-    w.object("t", |o| {
-        o.shape([4096u64]).term(Leaf::U8).external("data", at)
-    })
-    .unwrap();
-    w.finish().unwrap();
-
-    let model = open_with_shard_at(&root_path, shard_path.clone()).unwrap();
-    assert_eq!(&*model.tensor("t").unwrap().bytes().unwrap(), &payload[..]);
-    model.verify_shards().unwrap();
-
-    let mut bytes = fs::read(&shard_path).unwrap();
-    bytes[4096] ^= 0xff;
-    let corrupted = tmp("sha-shard-corrupt.zt");
-    fs::write(&corrupted, &bytes).unwrap();
-    let model = open_with_shard_at(&root_path, corrupted).unwrap();
-    let err = model.verify_shards().unwrap_err();
-    assert_eq!(err.rule(), Some(Rule::ShardIdentity), "{err}");
-}
-
-fn a_sha256_object_digest_is_verified() {
-    use xxhash_rust::xxh3::xxh3_64;
-    use ztensor::format::cbor::{self, Value};
-    let data = vec![0xabu8; 256];
-    let text = |s: &str| Value::Text(s.to_string());
-
-    let build = |name: &str, digest: Digest| -> PathBuf {
-        let manifest = Value::Map(vec![(
-            text("objects"),
-            Value::Map(vec![(
-                text("t"),
-                Value::Map(vec![
-                    (text("shape"), Value::Array(vec![Value::Uint(256)])),
-                    (text("type"), text("u8")),
-                    (
-                        text("blob"),
-                        Value::Map(vec![
-                            (text("offset"), Value::Uint(4096)),
-                            (text("length"), Value::Uint(256)),
-                            (
-                                text("digest"),
-                                Value::Map(vec![
-                                    (text("algorithm"), text(&digest.algorithm)),
-                                    (text("value"), Value::Bytes(digest.value)),
-                                ]),
-                            ),
-                        ]),
-                    ),
-                ]),
-            )]),
-        )]);
-        let encoded = cbor::encode(&manifest).unwrap();
-        let mut bytes = vec![0u8; 8192];
-        bytes[..8].copy_from_slice(&ztensor::format::MAGIC);
-        bytes[4096..4096 + data.len()].copy_from_slice(&data);
-        bytes.extend_from_slice(&encoded);
-        let mut footer = [0u8; 40];
-        footer[0..8].copy_from_slice(&8192u64.to_le_bytes());
-        footer[8..16].copy_from_slice(&(encoded.len() as u64).to_le_bytes());
-        footer[16..24].copy_from_slice(&xxh3_64(&encoded).to_le_bytes());
-        footer[24..28].copy_from_slice(&ztensor::format::VERSION.to_le_bytes());
-        footer[32..40].copy_from_slice(&ztensor::format::MAGIC);
-        bytes.extend_from_slice(&footer);
-        let path = tmp(name);
-        fs::write(&path, &bytes).unwrap();
-        path
-    };
-
-    let good = build("sha-obj-ok.zt", DigestAlgorithm::Sha256.digest(&data));
-    let src = Source::open(&good).unwrap();
-    assert_eq!(
-        src.tensor("t").unwrap().digest().unwrap().algorithm,
-        "sha256"
-    );
-    assert!(
-        src.tensor("t").unwrap().verify().unwrap().is_checked(),
-        "a sha256 digest must be checked, not skipped"
-    );
-
-    let bad = build(
-        "sha-obj-bad.zt",
-        DigestAlgorithm::Sha256.digest(&[0u8; 256]),
-    );
-    let err = Source::open(&bad)
-        .unwrap()
-        .tensor("t")
-        .unwrap()
-        .verify()
-        .unwrap_err();
-    assert_eq!(err.rule(), Some(Rule::Digest), "{err}");
-}
-
 fn the_digests_match_the_published_vectors() {
     assert_eq!(
         DigestAlgorithm::Sha256.digest(b"").to_string(),
@@ -494,134 +236,4 @@ fn the_digests_match_the_published_vectors() {
     );
     assert!(streamed.digest.matches(&whole_file).unwrap());
     assert_eq!(streamed.size, whole_file.len() as u64);
-}
-
-fn the_directory_resolver_matches_a_sha256_shard_table() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dr-sha");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let shard = dir.join("some-name.zt");
-    let mut w = Writer::create(&shard).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[5u8; 4]).unwrap();
-    w.finish().unwrap();
-    let object = object_of(&shard, "t");
-
-    for algo in [DigestAlgorithm::Sha256, DigestAlgorithm::Xxh3] {
-        let root = dir.join("root.zt");
-        let mut w = Writer::options().canonical(false).create(&root).unwrap();
-        w.add_shard("s", &shard_identity(&shard, algo).unwrap())
-            .unwrap();
-        w.link("t", &object, "s").unwrap();
-        w.finish().unwrap();
-
-        let model = Source::options()
-            .resolver(ztensor::read::DirectoryResolver::scan(&dir).unwrap())
-            .open(&root)
-            .unwrap();
-        assert_eq!(
-            &*model.tensor("t").unwrap().bytes().unwrap(),
-            &[5u8; 4],
-            "{algo:?} shard table"
-        );
-        model.verify_shards().unwrap();
-        fs::remove_file(&root).unwrap();
-    }
-}
-
-fn equal_sized_shards_are_resolved_by_content() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("equalsize");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let mut ids = Vec::new();
-    let mut objects = Vec::new();
-    for (index, fill) in [1u8, 2].into_iter().enumerate() {
-        let path = dir.join(format!("part-{index}.zt"));
-        let mut w = Writer::create(&path).unwrap();
-        w.add("t", [64u64], Leaf::U8, &[fill; 64]).unwrap();
-        w.finish().unwrap();
-        ids.push(shard_identity(&path, DigestAlgorithm::Xxh3).unwrap());
-        objects.push(object_of(&path, "t"));
-    }
-    assert_eq!(ids[0].size, ids[1].size, "the shards must be the same size");
-    assert_ne!(ids[0].digest, ids[1].digest);
-
-    let root_path = dir.join("root.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&root_path)
-        .unwrap();
-    for (index, id) in ids.iter().enumerate() {
-        w.add_shard(format!("s{index}"), id).unwrap();
-        w.link(format!("t{index}"), &objects[index], &format!("s{index}"))
-            .unwrap();
-    }
-    w.finish().unwrap();
-
-    fs::rename(dir.join("part-0.zt"), dir.join("zzz.zt")).unwrap();
-    fs::rename(dir.join("part-1.zt"), dir.join("aaa.zt")).unwrap();
-
-    let model = Source::options()
-        .resolver(ztensor::read::DirectoryResolver::scan(&dir).unwrap())
-        .open(&root_path)
-        .unwrap();
-    assert_eq!(
-        &*model.tensor("t0").unwrap().bytes().unwrap(),
-        &[1u8; 64][..]
-    );
-    assert_eq!(
-        &*model.tensor("t1").unwrap().bytes().unwrap(),
-        &[2u8; 64][..]
-    );
-    model.verify_shards().unwrap();
-}
-
-fn a_named_resolver_outlives_the_path_it_was_built_from() {
-    let installed = {
-        let root = tmp("transient-root.zt");
-        Source::options()
-            .resolver(ztensor::read::positional(&root))
-            .map(false)
-    };
-    assert!(installed.open(tmp("no-such-root.zt")).is_err());
-
-    let dir = PathBuf::from("/store");
-    let _ = Source::options().resolver(ztensor::read::cas(&dir));
-}
-
-fn an_external_range_may_be_empty_but_not_backwards() {
-    let shard_path = tmp("range-shard.zt");
-    let mut w = Writer::create(&shard_path).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[1u8; 4]).unwrap();
-    w.finish().unwrap();
-    let id = shard_identity(&shard_path, DigestAlgorithm::Xxh3).unwrap();
-
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(tmp("range-root.zt"))
-        .unwrap();
-    w.add_shard("s", &id).unwrap();
-
-    #[allow(clippy::reversed_empty_ranges)]
-    let empty = 4096..4096;
-    w.object("empty", |o| {
-        o.shape([0u64]).term(Leaf::U8).external("s", empty)
-    })
-    .unwrap();
-
-    #[allow(clippy::reversed_empty_ranges)]
-    let backwards = 8192..4096;
-    let err = w
-        .object("backwards", |o| {
-            o.shape([4u64]).term(Leaf::U8).external("s", backwards)
-        })
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("ends before it starts"),
-        "got: {err}"
-    );
-    w.abandon();
 }

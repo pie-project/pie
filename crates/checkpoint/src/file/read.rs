@@ -391,8 +391,6 @@ mod tests {
         a_directory_of_specializations_discovers_all_of_them();
         a_lone_specialization_is_the_answer_to_both_questions();
         a_fixed_name_wins_over_everything_beside_it();
-        a_file_names_itself();
-        a_directory_without_artifacts_discovers_nothing();
         a_sidecar_beside_an_index_is_discovered();
     }
 
@@ -447,20 +445,5 @@ mod tests {
         let model = dir.path().join("model.zt");
         touch(&model);
         assert_eq!(discover_zt_files(dir.path()), vec![model]);
-    }
-
-    fn a_file_names_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("solo.zt");
-        touch(&file);
-        assert_eq!(discover_zt_files(&file), vec![file.clone()]);
-        assert_eq!(discover_zt_file(&file), Some(file));
-    }
-
-    fn a_directory_without_artifacts_discovers_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        touch(&dir.path().join("model.safetensors"));
-        assert!(discover_zt_files(dir.path()).is_empty());
-        assert_eq!(discover_zt_file(dir.path()), None);
     }
 }

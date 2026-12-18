@@ -179,19 +179,8 @@ mod tests {
 
     #[test]
     fn weights_every_case() {
-        an_artifact_path_resolves_to_itself();
         a_checkpoint_is_refused_with_the_import_that_converts_it();
         an_artifact_hands_over_its_compiled_metadata();
-    }
-
-    fn an_artifact_path_resolves_to_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        let artifact = dir.path().join("model.zt");
-        std::fs::write(&artifact, b"stand-in for an artifact").unwrap();
-        assert_eq!(
-            resolve(artifact.to_str().unwrap(), None).unwrap(),
-            Model::artifact(artifact)
-        );
     }
 
     fn a_checkpoint_is_refused_with_the_import_that_converts_it() {

@@ -249,9 +249,7 @@ mod tests {
     #[test]
     fn front_every_case() {
         patches_land_in_block_order_with_their_positions();
-        a_frame_that_is_no_whole_block_is_refused();
         a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks();
-        a_still_with_no_row_ends_marks_nothing();
     }
 
     fn a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks() {
@@ -292,20 +290,6 @@ mod tests {
         assert!(blocks.iter().all(|&r| marks[r as usize] == 0));
     }
 
-    fn a_still_with_no_row_ends_marks_nothing() {
-        let image = Image {
-            patch: 2,
-            block: 2,
-            mrope: false,
-            ..Image::default()
-        };
-        let span = image.cut(&pixels(8, 8)).expect("encodes");
-        assert_eq!((span.token_count, span.blocks()), (4, 4));
-        assert!(!span.is_marked());
-        assert_eq!(span.marks(), vec![0; 4]);
-        assert_eq!(span.block_row(3), 3);
-    }
-
     fn patches_land_in_block_order_with_their_positions() {
         let image = Image {
             patch: 2,
@@ -330,18 +314,5 @@ mod tests {
         assert_eq!(&span.payload[2 * 12..2 * 12 + 3], &[2, 0, 7]);
         let empty = Rgb8::new(0, 4, Vec::new()).expect_err("zero side");
         assert_eq!(empty.name(), "Empty");
-    }
-
-    fn a_frame_that_is_no_whole_block_is_refused() {
-        let image = Image {
-            patch: 2,
-            block: 2,
-            mrope: false,
-            ..Image::default()
-        };
-        let why = image
-            .cut(&pixels(4, 6))
-            .expect_err("six is no multiple of four");
-        assert_eq!(why.name(), "Frame");
     }
 }

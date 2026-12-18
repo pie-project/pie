@@ -119,11 +119,9 @@ impl Accounting {
 
 /// What a load of a trace needs of a device before a weight is read, by the
 /// rule [`Accounting::admit`] applies: the weights that stay in device memory
-/// ([`crate::api::weight_demand`]), one sequence at the context, and the
+/// ([`crate::api::load_demand`]), one sequence at the context, and the
 /// driver's floor, against the working set less what the device holds for
-/// this process already. No `[engine.memory] budget_device` is read. The
-/// widest fire's activation is not counted: a load narrows the fire until it
-/// fits.
+/// this process already. No `[engine.memory] budget_device` is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Need {
     /// `recommendedMaxWorkingSetSize`.
@@ -153,13 +151,9 @@ impl Need {
         outside: u64,
         caches: bool,
     ) -> Result<Need> {
-        let (weights, _) =
-            crate::api::weight_demand(trace, &crate::api::ceiling_budgets(), caches)?;
-        let pool = crate::api::sequence_demand(
-            trace,
-            crate::api::PAGE_SIZE,
-            context.max(crate::api::PAGE_SIZE),
-        )?;
+        let budgets = crate::api::ceiling_budgets();
+        let (rows, weights, _) = crate::api::load_demand(trace, &budgets, caches)?;
+        let pool = crate::api::sequence_demand(&rows, budgets.page_size, context)?;
         Ok(Need::within(working_set, outside, weights, pool))
     }
 

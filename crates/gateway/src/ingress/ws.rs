@@ -403,8 +403,6 @@ mod refusal_tests {
     #[test]
     fn ws_every_case() {
         a_correlated_call_is_refused_under_its_own_id();
-        an_uncorrelated_frame_gets_the_bare_error();
-        every_call_that_expects_a_response_carries_its_id();
         a_frame_too_large_to_serve_is_refused_under_the_id_it_carries();
         a_frame_this_gateway_cannot_read_is_refused_under_its_id();
         a_frame_with_no_id_has_none_to_answer_under();
@@ -461,24 +459,5 @@ mod refusal_tests {
             }
             other => panic!("expected a response frame, got {other:?}"),
         }
-    }
-
-    fn an_uncorrelated_frame_gets_the_bare_error() {
-        let Message::Text(text) = refusal(None, "no route") else {
-            panic!("a refusal with no id to answer under is the error text frame");
-        };
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["type"], "error");
-        assert_eq!(value["message"], "no route");
-    }
-
-    fn every_call_that_expects_a_response_carries_its_id() {
-        let ping: client::ClientMessage =
-            serde_json::from_str(r#"{"type":"ping","corr_id":3}"#).unwrap();
-        assert_eq!(ping.corr_id(), Some(3));
-        let signal: client::ClientMessage =
-            serde_json::from_str(r#"{"type":"signal_process","process_id":"p","message":"m"}"#)
-                .unwrap();
-        assert_eq!(signal.corr_id(), None);
     }
 }

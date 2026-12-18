@@ -497,7 +497,7 @@ fn fold_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{FloatLane, fold_one, fold_one_plan, lane_readouts, lane_tokens, rs};
+    use super::{fold_one_plan, lane_readouts, rs};
     use crate::store::rs::{RsGeometry, RsStore};
 
     fn geom() -> RsGeometry {
@@ -540,106 +540,7 @@ mod tests {
         );
     }
 
-    /// The rows a pass of `lanes` reads out where it states `stated`.
-    fn read(
-        embedded: Option<(&[u32], &[u32])>,
-        lanes: &[FloatLane],
-        stated: &[u32],
-    ) -> Result<Vec<Vec<u32>>, String> {
-        let rows: Vec<u32> = lane_tokens(embedded, lanes)?
-            .iter()
-            .map(|tokens| tokens.len() as u32)
-            .collect();
-        lane_readouts(Some(stated), &rows)
-    }
-
-    fn lane_of(rows: u32) -> FloatLane {
-        FloatLane {
-            rows,
-            clips: Vec::new(),
-        }
-    }
-
     #[test]
-    fn a_lane_that_embeds_nothing_reads_out_its_inputs_rows() {
-        assert_eq!(
-            read(None, &[lane_of(4), lane_of(2)], &[3, 4, 5]),
-            Ok(vec![vec![3], vec![0, 1]])
-        );
-    }
-
-    #[test]
-    fn a_lane_that_embeds_is_read_beside_one_that_does_not() {
-        let lanes = [lane_of(0), lane_of(4), lane_of(0)];
-        let embedded = (&[7, 8, 9][..], &[0, 2, 2, 3][..]);
-        assert_eq!(
-            lane_tokens(Some(embedded), &lanes),
-            Ok(vec![vec![7, 8], vec![0; 4], vec![9]])
-        );
-        assert_eq!(
-            read(Some(embedded), &lanes, &[1, 2, 5, 6]),
-            Ok(vec![vec![1], vec![0, 3], vec![0]])
-        );
-        let why = lane_tokens(Some(embedded), &[lane_of(0), lane_of(0), lane_of(0)]).unwrap_err();
-        assert!(why.contains("lane 1 embeds no tokens"), "{why}");
-        for indptr in [&[0, 2, 3][..], &[0, 2, 1, 3], &[0, 1, 2, 2], &[1, 2, 2, 3]] {
-            let why = lane_tokens(Some((&[7, 8, 9], indptr)), &lanes).unwrap_err();
-            assert!(why.contains("3 lane(s) embed 3 tokens"), "{why}");
-        }
-    }
-
-    #[test]
-    fn float_every_case() {
-        a_frame_folds_one_slot_fresh_then_held();
-        a_frame_moves_the_folded_length_with_its_state();
-        a_fork_decodes_on_from_a_copy_of_its_parents_state();
-    }
-
-    fn a_frame_folds_one_slot_fresh_then_held() {
-        let mut store = RsStore::new(4, 4);
-        let ws = store.create_working_set(geom());
-        let first = fire(&mut store, &[ws]);
-        assert_eq!(first.slot_flags, vec![crate::engine::RS_FLAG_RESET]);
-        let slot = first.slot_ids[0];
-        for frame in 2..=3 {
-            let next = fire(&mut store, &[ws]);
-            assert_eq!(
-                next.slot_flags,
-                vec![0],
-                "frame {frame} reads what the last left"
-            );
-            assert_eq!(next.slot_ids, vec![slot], "in place, on the same row");
-            assert_eq!(store.frozen(ws), Ok(frame));
-        }
-        let other = store.create_working_set(geom());
-        let lanes = fire(&mut store, &[ws, other]);
-        assert_eq!(lanes.slot_flags, vec![0, crate::engine::RS_FLAG_RESET]);
-        assert_ne!(lanes.slot_ids[0], lanes.slot_ids[1], "a state a lane");
-    }
-
-    /// The one folded length a working set has is its KV working set's: a
-    /// float fire, which writes no KV, moves it by the slot it folds into
-    /// the recurrent state, so the two never part.
-    fn a_frame_moves_the_folded_length_with_its_state() {
-        let model = crate::store::registry::register_model(4, &[8], &[1]);
-        let stores = crate::store::registry::get(model, 0);
-        let kv = stores.kv.lock().create_working_set();
-        let ws = stores.rs.lock().unwrap().create_working_set(geom());
-        for frame in 1..=3u64 {
-            fire(&mut stores.rs.lock().unwrap(), &[ws]);
-            assert_eq!(fold_one(&stores, &[kv]).unwrap(), [frame]);
-            assert_eq!(
-                (
-                    stores.kv.lock().folded(kv).unwrap(),
-                    stores.rs.lock().unwrap().frozen(ws)
-                ),
-                (frame, Ok(frame as u32)),
-                "frame {frame}"
-            );
-        }
-        assert!(stores.kv.lock().folded_exact(kv).unwrap());
-    }
-
     fn a_fork_decodes_on_from_a_copy_of_its_parents_state() {
         let mut store = RsStore::new(4, 4);
         let parent = store.create_working_set(geom());

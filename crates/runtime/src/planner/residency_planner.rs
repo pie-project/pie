@@ -122,9 +122,9 @@ pub struct ResidencyPlanner {
     /// against the seated lanes' growth and takes its grant, so prompts seated
     /// at once each see the others' pages gone.
     pub(super) seating: parking_lot::Mutex<()>,
-    /// Told when the state pool may seat another: one that has or seeks a
-    /// seat left or was paused, the schedule changed, a set was let go, or
-    /// the pool backed more slots.
+    /// Told when the state pool may seat another: a process left or was
+    /// paused, the schedule changed, a set was let go, or the pool backed
+    /// more slots.
     seat_room: Notify,
     /// What its waiters lack that only the policy can free.
     pub(super) short: parking_lot::Mutex<Shortfall>,
@@ -550,7 +550,9 @@ impl ResidencyPlanner {
         for notify in past {
             notify.notify_waiters();
         }
-        self.dump_stall();
+        if !self.force_moves.load(Ordering::Acquire) {
+            self.dump_stall();
+        }
     }
 
     /// Whether the queue's head waits unserved with nothing in flight on
@@ -1816,7 +1818,7 @@ impl ResidencyPlanner {
                 None => break,
             }
         }
-        self.admit_state(pid).await;
+        Self::wait_for_state(Some(self), pid, true).await;
     }
 
     /// The processes the state pool runs at once: each holds
@@ -1834,7 +1836,7 @@ impl ResidencyPlanner {
             inner
                 .procs
                 .iter()
-                .filter(|(_, proc)| proc.takes_state_seat())
+                .filter(|(_, proc)| proc.charged)
                 .map(|(&pid, _)| pid)
                 .collect()
         });
@@ -1850,102 +1852,49 @@ impl ResidencyPlanner {
         Some((total.slots.saturating_sub(past) / FIXED_SETS_PER_WORKING_SET).max(1) as usize)
     }
 
-    /// Holds `pid` back until the state pool has the fixed set it holds
-    /// free of those the started hold or are owed, so a pool of fixed state
-    /// never runs more working sets than it can write: the runtime frees no
-    /// state on its own to make room for one admitted past it. A fork's
-    /// copy-on-write set is no seat's: its fire asks for it as any demand
-    /// is asked, and waits or is refused by name there.
-    ///
-    /// The seats the started leave go to those that seek one by rank, none
-    /// to a process the schedule holds. One given to a process is its own
-    /// only once it starts ([`Self::start_state`]): kept by one held, it
-    /// would keep out the very process the schedule lets go first, and
-    /// neither would ever run.
-    pub async fn admit_state(&self, pid: ProcessId) {
-        self.with_inner(|inner| {
-            if let Some(proc) = inner.procs.get_mut(&pid) {
-                proc.seeks_state = true;
-            }
-        });
+    pub(crate) async fn wait_for_state(
+        planner: Option<&Self>,
+        pid: ProcessId,
+        ready: bool,
+    ) -> bool {
+        use crate::policy::schedule;
+        let notify = planner.map_or(&schedule::CHANGED, |p| &p.seat_room);
         loop {
-            let notified = self.seat_room.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.state_seated(pid) {
-                return;
-            }
-            if !waits_said(notified).await {
-                let (charged, held) = self.with_inner(|inner| {
-                    (
-                        inner
-                            .procs
-                            .values()
-                            .filter(|p| p.takes_state_seat())
-                            .count(),
-                        inner.procs.get(&pid).is_some_and(|proc| proc.held),
-                    )
-                });
-                tracing::warn!(
-                    %pid,
-                    seats = self.state_seats(),
-                    charged,
-                    held,
-                    "a process waits at admission for a state seat"
-                );
+            let mut changed = std::pin::pin!(notify.notified());
+            changed.as_mut().enable();
+            let state = planner.map_or_else(
+                || Some(!schedule::held(pid)),
+                |p| p.check_state(pid, |_| {}),
+            );
+            match state {
+                Some(now) if now == ready => return true,
+                None => return false,
+                _ => changed.await,
             }
         }
     }
 
-    /// `pid` starts: the seat its rank gives it is its own until it leaves.
-    /// `false` where it has none (the schedule holds it, or others went
-    /// ahead since it was admitted): it waits for one again.
-    pub fn start_state(&self, pid: ProcessId) -> bool {
+    pub(crate) fn start_state(&self, pid: ProcessId) -> bool {
         let _seating = self.seating.lock();
-        let seated = self.state_seated(pid);
-        if seated {
-            self.with_inner(|inner| {
-                if let Some(proc) = inner.procs.get_mut(&pid) {
-                    proc.charged |= proc.seeks_state;
-                }
-            });
-        }
-        seated
+        self.check_state(pid, |proc| proc.charged = true) == Some(true)
     }
 
-    /// Whether a seat of the state pool is `pid`'s, read again at each wake:
-    /// the pool may have backed more, or a fork let its copies go.
-    fn state_seated(&self, pid: ProcessId) -> bool {
-        // The holdings are read only where the whole pool would seat it.
-        let (_, total) = self.port.rs_stats();
-        if total.slots == 0 {
-            return true;
-        }
-        let most = (total.slots / FIXED_SETS_PER_WORKING_SET).max(1) as usize;
-        let within = |seats: usize| {
-            self.with_inner(|inner| {
-                let Some(proc) = inner.procs.get(&pid) else {
-                    return true;
-                };
-                if proc.charged {
-                    return true;
-                }
-                let mine = (proc.rank(), pid);
-                let ahead = inner
-                    .procs
-                    .iter()
-                    .filter(|(other, p)| {
-                        p.takes_state_seat()
-                            || (p.seeks_state
-                                && !p.charged
-                                && !p.held
-                                && (p.rank(), **other) < mine)
-                    })
-                    .count();
-                !proc.held && ahead < seats
-            })
+    fn check_state(&self, pid: ProcessId, start: impl FnOnce(&mut Proc)) -> Option<bool> {
+        let seats = self.state_seats();
+        let mut inner = self.lock_inner();
+        let schedule = crate::policy::schedule::lock_current();
+        let held = |pid| schedule.as_ref().is_some_and(|s| s.held(pid));
+        let proc = inner.procs.get(&pid)?;
+        let takes_slot = |&(&other, p): &(&ProcessId, &Proc)| {
+            p.charged && (!held(other) || p.state != Residency::Evicted)
         };
-        within(most) && self.state_seats().is_none_or(within)
+        let full = !proc.charged
+            && seats.is_some_and(|n| inner.procs.iter().filter(takes_slot).take(n).count() == n);
+        let ready = !held(pid) && !full;
+        if ready {
+            start(inner.procs.get_mut(&pid).unwrap());
+        }
+        Some(ready)
     }
 
     /// What `pid` holds once `demand` lands, kept as its peak.
@@ -2148,22 +2097,20 @@ impl ResidencyPlanner {
         if !crate::inferlet::process::seats_capped() {
             return;
         }
-        let pids: Vec<ProcessId> = self.with_inner(|inner| {
+        self.with_inner(|inner| {
             inner
                 .procs
                 .iter_mut()
                 .filter(|(_, p)| {
                     p.held && !p.seatless && p.state == Residency::Evicted && p.parked.is_some()
                 })
-                .map(|(pid, p)| {
-                    p.seatless = true;
-                    *pid
-                })
-                .collect()
+                .for_each(|(pid, p)| {
+                    p.seatless = crate::inferlet::process::vacate_seat(
+                        *pid,
+                        crate::inferlet::process::BindRelease::Immediate,
+                    );
+                });
         });
-        for pid in pids {
-            crate::inferlet::process::vacate_seat(pid);
-        }
     }
 
     pub(super) fn reseat_released(self: &Arc<Self>) {
@@ -2193,16 +2140,16 @@ impl ResidencyPlanner {
         let queued = self.with_inner(|inner| {
             let proc = inner.procs.get_mut(&pid)?;
             proc.reseating = false;
-            if proc.held || proc.state != Residency::Evicted {
+            if crate::policy::schedule::held(pid) || proc.state != Residency::Evicted {
                 return None;
             }
             let demand = proc.parked.take()?;
             proc.seatless = false;
             inner.enqueue(pid, WaitKind::Restore { demand });
+            crate::inferlet::process::reseat(pid, seat);
             Some(())
         });
         if queued.is_some() {
-            crate::inferlet::process::reseat(pid, seat);
             self.poke();
         }
     }
@@ -2505,9 +2452,7 @@ impl ResidencyPlanner {
         let (model, engine) = self.port.locus();
         let held = held_page_count(pid, model, engine);
         let held_rs = held_rs_units(pid, model, engine);
-        // A seat taken again after the process ended goes back.
-        crate::inferlet::process::vacate_seat(pid);
-        let (signal, removed, seat) = self.with_inner(|inner| {
+        let (signal, removed) = self.with_inner(|inner| {
             inner.failed.remove(&pid);
             inner.handed.remove(&pid);
             let departed = inner.procs.remove(&pid);
@@ -2515,7 +2460,6 @@ impl ResidencyPlanner {
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }
-            let seat = departed.as_ref().is_some_and(|proc| proc.seeks_state);
             if departed.is_some() {
                 inner.admitting.retain(|(_, waiting), _| *waiting != pid);
             }
@@ -2566,17 +2510,19 @@ impl ResidencyPlanner {
                 .iter()
                 .filter_map(|key| inner.queue.remove(key))
                 .collect();
-            (signal, removed, seat)
+            (signal, removed)
         });
-        if seat {
-            self.seat_room.notify_waiters();
-        }
+        crate::inferlet::process::vacate_seat(
+            pid,
+            crate::inferlet::process::BindRelease::RespectBatchHold,
+        );
         for waiter in &removed {
             if let WaitKind::Allocation { notify, .. } = &waiter.kind {
                 notify.notify_waiters();
             }
         }
         if let Some(signal) = signal {
+            self.seat_room.notify_waiters();
             signal.notify_waiters();
         }
         drop(removed);

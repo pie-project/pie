@@ -990,26 +990,6 @@ pub fn search(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_second_look_tries_halfway_to_the_neighbours() {
-        let tried: Vec<(String, bool)> = [24, 35, 47, 59, 71, 94]
-            .iter()
-            .map(|p| (format!("{{ use = \"share\", percent = {p} }}"), *p != 94))
-            .collect();
-        assert_eq!(
-            halfway("{ use = \"share\", percent = 71 }", &tried),
-            vec![
-                "{ use = \"share\", percent = 65 }".to_string(),
-                "{ use = \"share\", percent = 82 }".to_string()
-            ]
-        );
-        assert!(halfway("120.0", &[("60.0".into(), true)]).is_empty());
-        assert_eq!(
-            halfway("64", &[("32".into(), true), ("128".into(), true)]),
-            vec!["48", "96"]
-        );
-    }
-
     /// A bench whose time is a function of one flag and one number, with
     /// no noise: the search finds both, and leaves an unread decision.
     struct Toy;

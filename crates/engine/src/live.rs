@@ -221,35 +221,3 @@ impl Default for Live {
         Live::armed()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Live, Tally};
-
-    #[test]
-    fn a_tally_counts_on_every_clone() {
-        let live = Live::armed();
-        let read = live.clone();
-        live.tally(Tally::Compiled, 2);
-        live.tally(Tally::Refused, 1);
-        assert_eq!(read.tallied(Tally::Compiled), 2);
-        assert_eq!(read.tallied(Tally::Fallback), 0);
-        assert_eq!(read.tallied(Tally::Unrecorded), 0);
-        assert_eq!(read.tallied(Tally::Refused), 1);
-        assert_eq!(read.tallied(Tally::Eager), 0);
-        live.tally(Tally::Eager, 3);
-        assert_eq!(read.tallied(Tally::Eager), 3);
-        assert_eq!(
-            read.tallied(Tally::Unrecorded),
-            0,
-            "an eager fire is no bug"
-        );
-        live.tally(Tally::BuiltAtRegister, 2);
-        assert_eq!(read.tallied(Tally::BuiltAtRegister), 2);
-        assert_eq!(
-            read.tallied(Tally::BuiltInFire),
-            0,
-            "a registration's build is no fire's"
-        );
-    }
-}

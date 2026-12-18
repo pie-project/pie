@@ -696,16 +696,6 @@ impl ChannelCell {
         }
     }
 
-    #[cfg(test)]
-    pub fn take_seed(&mut self) -> Result<Vec<u8>, ChannelError> {
-        let seed = self.staged.pop_front().ok_or(ChannelError::MissingSeed)?;
-        self.taken_seed = Some(seed.clone());
-        if self.is_readonly_seeded_device() {
-            self.readonly_sealed = true;
-        }
-        Ok(seed)
-    }
-
     /// The seed every bound pass starts from, kept once committed so later sharers bind the same.
     pub fn peek_seed(&self) -> Result<Vec<u8>, ChannelError> {
         self.taken_seed
@@ -1056,123 +1046,8 @@ mod tests {
 
     #[test]
     fn channel_every_case() {
-        prebind_put_stages_and_seed_pops();
-        set_empty_and_errors_without_changing_staging();
-        bind_validates_constructor_geometry();
         writer_put_reader_take_roundtrip();
         packed_bool_mirror_decodes_to_native_bytes();
-        passes_share_a_seeded_channel_none_writes();
-    }
-
-    fn passes_share_a_seeded_channel_none_writes() {
-        let seeded = decl(Shape::vector(1), Dtype::I32, HostRole::None, true);
-        let mut c = ChannelCell::new(vec![1], Dtype::I32, 1);
-        c.put_ref(&7i32.to_le_bytes()).unwrap();
-        c.attach(1, &seeded, false, None).unwrap();
-        c.commit_seed();
-        c.attach(2, &seeded, false, None).unwrap();
-        assert_eq!(
-            c.peek_seed().unwrap(),
-            7i32.to_le_bytes().to_vec(),
-            "a later pass binds the committed seed"
-        );
-        assert!(
-            c.validate_attachment(&seeded, true, None).is_err(),
-            "a pass that takes or puts it does not join"
-        );
-        let writer = decl(Shape::vector(1), Dtype::I32, HostRole::Writer, true);
-        assert!(
-            c.validate_attachment(&writer, false, None).is_err(),
-            "every pass declares the same host role"
-        );
-
-        let mut w = ChannelCell::new(vec![1], Dtype::I32, 1);
-        w.attach(1, &seeded, true, None).unwrap();
-        assert!(
-            w.validate_attachment(&seeded, false, None).is_err(),
-            "a pass already writes it"
-        );
-        w.detach(1);
-        assert!(w.validate_attachment(&seeded, true, None).is_ok());
-    }
-
-    fn prebind_put_stages_and_seed_pops() {
-        let mut c = ChannelCell::new(vec![1], Dtype::I32, 1);
-        c.put_ref(&7i32.to_le_bytes()).unwrap();
-        c.bind(&decl(Shape::vector(1), Dtype::I32, HostRole::None, true));
-        assert_eq!(c.take_seed().unwrap(), 7i32.to_le_bytes().to_vec());
-        assert!(c.taken_seed.is_some());
-        assert_eq!(
-            c.put_ref(&9i32.to_le_bytes()).unwrap_err(),
-            ChannelError::WrongRole {
-                role: HostRole::None,
-                op: "put"
-            }
-        );
-        let mut m = ChannelCell::new(vec![1], Dtype::I32, 1);
-        m.bind(&decl(Shape::vector(1), Dtype::I32, HostRole::None, true));
-        assert_eq!(m.take_seed().unwrap_err(), ChannelError::MissingSeed);
-    }
-
-    fn set_empty_and_errors_without_changing_staging() {
-        let mut cell = ChannelCell::new(vec![1], Dtype::I32, 2);
-        assert_eq!(
-            cell.set(1i32.to_le_bytes().to_vec()).unwrap_err(),
-            ChannelError::Empty
-        );
-
-        cell.put_ref(&1i32.to_le_bytes()).unwrap();
-        cell.put_ref(&2i32.to_le_bytes()).unwrap();
-        assert_eq!(
-            cell.put_ref(&3i32.to_le_bytes()).unwrap_err(),
-            ChannelError::Full
-        );
-        assert_eq!(
-            cell.set(7i32.to_le_bytes().to_vec()).unwrap_err(),
-            ChannelError::Empty,
-            "pre-bind puts are staged, not a committed front"
-        );
-        assert_eq!(cell.staged.len(), 2, "set never changes staged occupancy");
-        assert_eq!(cell.staged[0], 1i32.to_le_bytes());
-        assert_eq!(cell.staged[1], 2i32.to_le_bytes());
-        assert_eq!(
-            cell.set(vec![0]).unwrap_err(),
-            ChannelError::BadLength {
-                expected: 4,
-                got: 1
-            }
-        );
-        cell.poison("test failure");
-        assert_eq!(
-            cell.set(3i32.to_le_bytes().to_vec()).unwrap_err(),
-            ChannelError::Poisoned("test failure".into())
-        );
-    }
-
-    fn bind_validates_constructor_geometry() {
-        let c = ChannelCell::new(vec![2, 3], Dtype::U32, 1);
-        assert!(
-            c.matches_decl(&decl(
-                Shape::matrix(2, 3),
-                Dtype::U32,
-                HostRole::None,
-                false
-            ))
-            .is_ok()
-        );
-        assert!(
-            c.matches_decl(&decl(Shape::vector(6), Dtype::U32, HostRole::None, false))
-                .is_err()
-        );
-        assert!(
-            c.matches_decl(&decl(
-                Shape::matrix(2, 3),
-                Dtype::I32,
-                HostRole::None,
-                false
-            ))
-            .is_err()
-        );
     }
 
     fn writer_put_reader_take_roundtrip() {

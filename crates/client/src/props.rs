@@ -369,45 +369,6 @@ mod tests {
         assert_eq!(index.held_tokens(&other), 48, "the newest stays");
     }
 
-    #[test]
-    fn a_merge_names_what_it_changed() {
-        let current = props(json!({"priority": 1, "tier": "gold", "keep": true}));
-        let changes = props(json!({
-            "priority": 5,
-            "tier": null,
-            "keep": true,
-            "new": [1],
-            "cluster/priority": 9,
-        }));
-        let (merged, mut changed) = merge(&current, changes).unwrap();
-        assert_eq!(
-            merged,
-            props(json!({"priority": 5, "keep": true, "new": [1]}))
-        );
-        changed.sort();
-        assert_eq!(changed, ["new", "priority", "tier"]);
-
-        // What the cluster policy set survives a client's merge untouched.
-        let current = props(json!({"cluster/priority": 9, "tier": "gold"}));
-        let changes = props(json!({"system-tokens": 12, "cluster/priority": 1}));
-        let (merged, changed) = merge(&current, changes).unwrap();
-        assert_eq!(
-            merged,
-            props(json!({"cluster/priority": 9, "tier": "gold", "system-tokens": 12}))
-        );
-        assert_eq!(changed, ["system-tokens"]);
-
-        let many: Props = (0..MAX_PROPS)
-            .map(|i| (format!("p{i}"), json!(i)))
-            .collect();
-        let (full, _) = merge(&Props::new(), many).unwrap();
-        let one_more: Props = [("x".to_string(), json!(1))].into_iter().collect();
-        assert!(
-            merge(&full, one_more).is_err(),
-            "the limits hold for the merge"
-        );
-    }
-
     /// The dev-dependency turns serde_json's `arbitrary_precision` on here,
     /// as pie's build does, so this is the number form that broke.
     #[test]

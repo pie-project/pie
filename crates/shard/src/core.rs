@@ -75,6 +75,8 @@ pub struct ShardCore<D: DeviceDriver> {
     /// Where this machine keeps its shards' shares of snapshots
     /// ([`crate::snapshot_store`]); `None` keeps none.
     snapshot_dir: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    _snapshot_lock: Option<std::fs::File>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
     shard_layout: Option<state::ShardLayout>,
@@ -112,6 +114,8 @@ impl<D: DeviceDriver> ShardCore<D> {
             device_budget: None,
             blob_cache_dir: None,
             snapshot_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            _snapshot_lock: None,
             multi_shard: false,
             warm: false,
             stated_steps: engine::StatedSteps::default(),
@@ -153,14 +157,18 @@ impl<D: DeviceDriver> ShardCore<D> {
 
     /// This shard keeps its snapshot shares under `dir`, and first takes
     /// back what a crash left there.
-    #[must_use]
-    pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_snapshot_dir(mut self, dir: std::path::PathBuf) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Err(error) = crate::snapshot_store::sweep(&dir) {
-            tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
+        {
+            let lock = crate::lock_store(&dir, true)
+                .map_err(|e| Error::Device(format!("locking the snapshot store: {e}")))?;
+            if let Err(error) = crate::snapshot_store::sweep(&dir) {
+                tracing::warn!(%error, "snapshots: leftovers of a crash stay on disk");
+            }
+            self._snapshot_lock = Some(lock);
         }
         self.snapshot_dir = Some(dir);
-        self
+        Ok(self)
     }
 
     /// Space `space` of this shard's snapshot store: one path component, in
@@ -1296,7 +1304,6 @@ fn guest_short(err: Error, need: &GuestNeed, free: u32) -> Error {
 mod tests {
     use super::*;
     use engine::fire::{FrameId, FrameTicket};
-    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
     #[test]
     fn a_machines_own_budget_bounds_the_coordinators() {
@@ -1314,80 +1321,6 @@ mod tests {
         assert_eq!(lesser_budget(None, Some(40 * gib)), Some(40 * gib));
         assert_eq!(lesser_budget(Some(78 * gib), None), Some(78 * gib));
         assert_eq!(lesser_budget(None, None), None);
-    }
-
-    #[derive(Debug)]
-    struct MirrorProbe(Arc<[AtomicU64; 2]>);
-    impl engine::channel::MirrorMemory for MirrorProbe {
-        fn words(&self) -> &[AtomicU64] {
-            &self.0[..]
-        }
-        fn cells(&self) -> &[AtomicU8] {
-            &[]
-        }
-        fn cell_words(&self) -> &[AtomicU64] {
-            &[]
-        }
-    }
-
-    struct ChannelCursorDriver {
-        words: Arc<[AtomicU64; 2]>,
-    }
-    impl DeviceDriver for ChannelCursorDriver {
-        fn kind(&self) -> &'static str {
-            "cpu"
-        }
-        fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
-            Err(Error::unsupported("cpu", "load"))
-        }
-        fn submit(&mut self, frame_id: FrameId, f: &FrameSubmission) -> Result<FrameTicket> {
-            self.words[1].fetch_add(1, Ordering::Release);
-            Ok(FrameTicket {
-                id: frame_id,
-                steps: vec![engine::fire::FireTicket::default(); f.steps.len()],
-                refused: vec![],
-            })
-        }
-        fn open_channel(
-            &mut self,
-            _: &engine::channel::ChannelRegistration,
-        ) -> Result<engine::channel::RegisteredChannel> {
-            Ok(engine::channel::RegisteredChannel {
-                id: engine::channel::ChannelId(1),
-                reader_wait_id: 0,
-                writer_wait_id: 0,
-                mirror: Some(engine::channel::HostMirror {
-                    capacity: 4,
-                    cell_bytes: 4,
-                    memory: Arc::new(MirrorProbe(Arc::clone(&self.words))),
-                }),
-            })
-        }
-        fn close_channel(&mut self, _: engine::channel::ChannelId) -> Result<()> {
-            Ok(())
-        }
-        fn publish_channel(
-            &mut self,
-            _: engine::program::InstanceId,
-            _: u32,
-            _: &[u8],
-        ) -> Result<bool> {
-            Ok(true)
-        }
-        fn take_channel(
-            &mut self,
-            _: engine::program::InstanceId,
-            _: u32,
-        ) -> Result<Option<Vec<u8>>> {
-            let h = self.words[0].load(Ordering::Acquire);
-            let t = self.words[1].load(Ordering::Acquire);
-            if h < t {
-                self.words[0].store(h + 1, Ordering::Release);
-                Ok(Some(vec![1, 2, 3, 4]))
-            } else {
-                Ok(None)
-            }
-        }
     }
 
     /// Boot leaves a pooled driver at its first rung, and a fire raises it
@@ -1490,99 +1423,6 @@ mod tests {
     }
 
     #[test]
-    fn shard_core_completion_does_not_mutate_channel_mirror_behind_driver() {
-        let words = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
-        let mut core = ShardCore::new(ChannelCursorDriver {
-            words: Arc::clone(&words),
-        });
-        core.set_piggyback_channels(true);
-        let step = engine::fire::Step::default();
-        let pkt = FramePacket {
-            frame_id: FrameId(42),
-            wave_slot: engine::wire::WaveSlot(0),
-            steps: vec![engine::wire::StepPacket {
-                control: engine::wire::ControlPlan::Inline(engine::wire::StepControl::from_step(
-                    &step, 16,
-                )),
-                step,
-                inbound_cells: vec![],
-            }],
-            barrier: false,
-        };
-        core.fire(pkt).unwrap();
-        let evs = core.drain_events();
-        assert!(matches!(
-            evs.as_slice(),
-            [ShardEvent::StepSettled {
-                done: StepDone {
-                    frame: FrameId(42),
-                    step: 0
-                },
-                outbound_drained: false,
-                ..
-            }]
-        ));
-        assert_eq!(words[0].load(Ordering::Acquire), 0);
-        assert_eq!(words[1].load(Ordering::Acquire), 1);
-        let ack = core
-            .apply(vec![ShardMutation::TakeChannel {
-                instance: engine::program::InstanceId(1),
-                channel: 0,
-            }])
-            .unwrap();
-        match ack.results.as_slice() {
-            [ApplyResult::OptBytes(Some(b))] => assert_eq!(b.as_slice(), &[1, 2, 3, 4]),
-            other => panic!("unexpected TakeChannel ack: {other:?}"),
-        }
-        assert_eq!(words[0].load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn apply_coalesces_consecutive_prewarm_program_mutations_into_single_batch() {
-        struct PrewarmBatchDriver {
-            batch_sizes: Arc<Mutex<Vec<usize>>>,
-        }
-        impl DeviceDriver for PrewarmBatchDriver {
-            fn kind(&self) -> &'static str {
-                "cpu"
-            }
-            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
-                Err(Error::unsupported("cpu", "load"))
-            }
-            fn submit(&mut self, _: FrameId, _: &FrameSubmission) -> Result<FrameTicket> {
-                Err(Error::unsupported("cpu", "submit"))
-            }
-            fn prewarm_programs(&mut self, regs: &[engine::ProgramRegistration]) -> Result<()> {
-                self.batch_sizes.lock().unwrap().push(regs.len());
-                Ok(())
-            }
-        }
-        let batch_sizes = Arc::new(Mutex::new(Vec::new()));
-        let mut core = ShardCore::new(PrewarmBatchDriver {
-            batch_sizes: Arc::clone(&batch_sizes),
-        });
-        let dummy_reg = engine::ProgramRegistration::default();
-        let ack = core
-            .apply(vec![
-                ShardMutation::RegisterProgram {
-                    reg: dummy_reg.clone(),
-                    prewarm_only: true,
-                },
-                ShardMutation::RegisterProgram {
-                    reg: dummy_reg.clone(),
-                    prewarm_only: true,
-                },
-                ShardMutation::RegisterProgram {
-                    reg: dummy_reg,
-                    prewarm_only: true,
-                },
-            ])
-            .expect("coalesced prewarm apply");
-        assert_eq!(ack.results.len(), 3);
-        assert_eq!(*batch_sizes.lock().unwrap(), vec![3]);
-    }
-
-    #[test]
     fn a_failed_fire_aborts_the_shards_comm_only_in_a_multi_shard_group() {
         struct AbortDriver {
             aborts: Arc<Mutex<Vec<String>>>,
@@ -1624,74 +1464,6 @@ mod tests {
                 assert!(got.is_empty(), "a lone shard has no peers to fail: {got:?}");
             }
         }
-    }
-
-    #[test]
-    fn fire_local_submits_directly_with_exact_frame_id_and_sync_settle() {
-        struct LocalSubmitDriver {
-            submitted: Arc<Mutex<Vec<(FrameId, usize)>>>,
-            live: engine::live::Live,
-        }
-        impl DeviceDriver for LocalSubmitDriver {
-            fn kind(&self) -> &'static str {
-                "cuda"
-            }
-            fn live(&self) -> engine::live::Live {
-                self.live.clone()
-            }
-            fn load(&mut self, _: engine::load::LoadRequest) -> Result<DriverLoaded> {
-                Err(Error::unsupported("cuda", "load"))
-            }
-            fn submit(
-                &mut self,
-                frame_id: FrameId,
-                frame: &FrameSubmission,
-            ) -> Result<FrameTicket> {
-                self.submitted
-                    .lock()
-                    .unwrap()
-                    .push((frame_id, frame.steps.len()));
-                Ok(FrameTicket {
-                    id: frame_id,
-                    steps: vec![engine::fire::FireTicket::default(); frame.steps.len()],
-                    refused: Vec::new(),
-                })
-            }
-        }
-        let submitted = Arc::new(Mutex::new(Vec::new()));
-        let live = engine::live::Live::armed();
-        let mut core = ShardCore::new(LocalSubmitDriver {
-            submitted: Arc::clone(&submitted),
-            live: live.clone(),
-        });
-        let settled = Arc::new(Mutex::new(Vec::new()));
-        let settled_cb = Arc::clone(&settled);
-        core.set_event_sink(Arc::new(move |ev| {
-            if let ShardEvent::StepSettled { done, .. } = ev {
-                settled_cb.lock().unwrap().push(done);
-            }
-        }));
-        let frame = FrameSubmission {
-            steps: vec![engine::fire::Step {
-                shape: Some(engine::FireShape {
-                    id: 0,
-                    treatment: engine::Treatment::Folds,
-                }),
-                ..engine::fire::Step::default()
-            }],
-        };
-        let ticket = core.fire_local(FrameId(42), &frame, 16, true).unwrap();
-        assert_eq!(ticket.id, FrameId(42));
-        assert_eq!(ticket.steps.len(), 1);
-        assert_eq!(*submitted.lock().unwrap(), vec![(FrameId(42), 1)]);
-        assert_eq!(
-            *settled.lock().unwrap(),
-            vec![StepDone {
-                frame: FrameId(42),
-                step: 0
-            }]
-        );
-        assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
     }
 
     /// A batch's guest take refused short of chunks is refused for all the

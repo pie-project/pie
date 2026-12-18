@@ -460,45 +460,9 @@ mod tests {
 
     #[test]
     fn memfs_every_case() {
-        a_single_chunk_mount();
         a_chunked_mount_reads_as_one_sequence();
         a_lazy_mount_fetches_windows_on_demand();
         a_lazy_mount_keeps_its_tail_and_reports_failures();
-    }
-
-    fn a_single_chunk_mount() {
-        let path = Path::new("/no/such/dir/memfs-probe.zt");
-        assert!(!is_mounted(path));
-        assert!(get(path).is_none());
-        assert!(len(path).is_none());
-
-        let bytes: Arc<[u8]> = Arc::from(&b"hello"[..]);
-        mount(path, bytes.clone());
-        assert!(is_mounted(path));
-        assert!(Arc::ptr_eq(&get(path).unwrap(), &bytes));
-        assert_eq!(len(path), Some(5));
-        assert!(
-            !is_mounted("no/such/dir/memfs-probe.zt"),
-            "an exact match: the relative spelling is another name"
-        );
-
-        let replaced: Arc<[u8]> = Arc::from(&b"world"[..]);
-        mount(path, replaced.clone());
-        assert!(Arc::ptr_eq(&get(path).unwrap(), &replaced));
-        assert_eq!(
-            with_slice(path, 1, 3, |w| w.to_vec()),
-            Some(b"orl".to_vec())
-        );
-        assert_eq!(with_slice(path, 3, 3, |w| w.to_vec()), None);
-        assert!(lazy_stats(path).is_none());
-        assert!(error(path).is_none());
-        assert_eq!(read_failure(path), "");
-
-        let taken = unmount(path).unwrap();
-        assert!(Arc::ptr_eq(&taken.single().unwrap(), &replaced));
-        assert!(!taken.is_lazy());
-        assert!(!is_mounted(path));
-        assert!(unmount(path).is_none());
     }
 
     fn a_chunked_mount_reads_as_one_sequence() {

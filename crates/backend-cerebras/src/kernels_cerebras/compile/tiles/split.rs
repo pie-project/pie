@@ -498,12 +498,15 @@ mod tests {
     /// in rb's second half.
     #[test]
     fn a_shared_expert_and_a_dense_layer_cut_into_the_bank() {
-        let t = poem_compiler::catalog::parse("unlimited-ocr-mini-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
+        let t = poem_compiler::catalog::parse(
+            "unlimited_ocr(layers=4,experts=16,vocab=32768,dense_inter=2048)-bf16-kv-bf16",
+        )
+        .unwrap()
+        .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();
         let moe = shape.moe.unwrap();
         assert_eq!((moe.shared, moe.dense_first), (2, 1));
+        assert!(moe.whole_softmax);
         let plan = cold::candidates(&shape, 4096)
             .iter()
             .find_map(|p| floorplan::plan(&shape, p).ok())
@@ -635,156 +638,6 @@ mod tests {
                 }
             }
             assert!(seen.iter().all(|&n| n == 1), "rd {rd} hd {hd}");
-        }
-    }
-
-    /// GLM-4.7's q / k / v biases and q / k head norms both: qb holds, a column, every layer's
-    /// biases (`[NQA]` a layer), then every layer's norm weights (`[Qh Dc | Dc]`), as
-    /// ops/cy_swa.csl reads them (`qb[l NQA]`, `qb[K NQA + l (QD + Dc)]`).
-    #[test]
-    fn q_k_biases_and_head_norms_share_qb() {
-        use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
-        let t = poem_compiler::catalog::parse("glm4(experts=16,layers=5,size=v4p7)-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
-        let shape = target::shape(&t).unwrap();
-        assert!(shape.attn.bias && shape.attn.qk_norm);
-        let plan = cold::candidates(&shape, 4096)
-            .iter()
-            .find_map(|p| floorplan::plan(&shape, p).ok())
-            .unwrap();
-        let shapes = |n: &str| {
-            let has = |m: &str| t.params.iter().any(|q| q.name == m);
-            let full = tiles::named(n, &has)?;
-            t.params
-                .iter()
-                .find(|p| p.name == full)
-                .map(|p| p.shape.clone())
-        };
-        let spec = super::tiles(&plan, &shapes).unwrap();
-        let pa = &plan.partition;
-        let a = &shape.attn;
-        let (ax, k) = (pa.attn_cols.unwrap() as usize, pa.layers_per_unit as usize);
-        let dc = (a.head_dim / pa.segments.scores) as usize;
-        let qh = (a.q_heads / a.kv_heads) as usize;
-        let (nqa, qn) = (qh * dc + 2 * dc, qh * dc + dc);
-        let w = k * nqa + k * qn;
-        let at = |f: &Fill| match f {
-            Fill::Gather(Gather { at, src, .. }) => Some((*at, src.clone())),
-            _ => None,
-        };
-        for u in 0..pa.units as usize {
-            let qb = spec
-                .files
-                .iter()
-                .find(|f| f.name == format!("qb{u}"))
-                .unwrap();
-            assert_eq!(qb.shape, vec![ax, w]);
-            let fills: Vec<(usize, String)> = qb.fills.iter().filter_map(at).collect();
-            for l in 0..k {
-                let ly = u * k + l;
-                for c in 0..ax {
-                    let has = |o: usize, end: &str| {
-                        fills.iter().any(|(a2, s2)| {
-                            *a2 == o && s2.starts_with(&format!("layers.{ly}.")) && s2.contains(end)
-                        })
-                    };
-                    assert!(
-                        has(c * w + l * nqa, "bias"),
-                        "layer {ly} column {c}: biases"
-                    );
-                    for x in 0..qh {
-                        assert!(
-                            has(c * w + k * nqa + l * qn + x * dc, "q_norm"),
-                            "layer {ly} column {c}: q norm {x}"
-                        );
-                    }
-                    assert!(
-                        has(c * w + k * nqa + l * qn + qh * dc, "k_norm"),
-                        "layer {ly} column {c}: k norm"
-                    );
-                }
-            }
-        }
-    }
-
-    /// GLM-4.5-Air's sigmoid router: rb holds, a column, the router biases, the dense layers'
-    /// flags, then each routed layer's pick biases (`mlp.bias`, every expert's) as
-    /// ops/cy_moe.csl reads them (`rb[2 K + l NEX + e]`).
-    #[test]
-    fn a_sigmoid_routers_pick_biases_ride_in_rb() {
-        use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
-        let t =
-            poem_compiler::catalog::parse("glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16")
-                .unwrap()
-                .trace(poem_ir::Platform::Cerebras);
-        let shape = target::shape(&t).unwrap();
-        let moe = shape.moe.unwrap();
-        let g = moe.sigmoid.unwrap();
-        assert!(g.pick_bias && g.renormalize);
-        assert_eq!((moe.shared, moe.dense_first), (1, 1));
-        let plan = cold::candidates(&shape, 4096)
-            .iter()
-            .find_map(|p| floorplan::plan(&shape, p).ok())
-            .unwrap();
-        let shapes = |n: &str| {
-            t.params
-                .iter()
-                .find(|p| {
-                    tiles::named(n, &|m| t.params.iter().any(|q| q.name == m)).as_deref()
-                        == Some(p.name.as_str())
-                })
-                .map(|p| p.shape.clone())
-        };
-        let spec = super::tiles(&plan, &shapes).unwrap();
-        let pa = &plan.partition;
-        let (mx, k, nex) = (
-            (pa.cols - pa.attn_cols.unwrap()) as usize,
-            pa.layers_per_unit as usize,
-            moe.experts as usize,
-        );
-        // its partial RoPE (64 of 128 dims): the unrotated pairs turn by 0
-        let rd = shape.rope.rotary_dims as usize;
-        assert!(rd < shape.attn.head_dim as usize);
-        let inv = shape.rope.inv_freq(shape.attn.head_dim);
-        let rot = spec.files.iter().find(|f| f.name == "rot").unwrap();
-        let nrot = (shape.attn.head_dim / pa.segments.scores / 2) as usize;
-        let swa = pa.segments.scores as usize;
-        match &rot.fills[0] {
-            Fill::Rope(r) => {
-                for (c, f) in r.freqs.iter().enumerate() {
-                    for (q, &v) in f[0].iter().enumerate() {
-                        let i = (c % swa) * nrot + q;
-                        assert_eq!(v, if i < rd / 2 { inv[i] } else { 0.0 });
-                    }
-                }
-            }
-            _ => panic!("rot is not a RoPE table"),
-        }
-        let w = 2 * k + k * nex;
-        for u in 0..pa.units as usize {
-            let rb = spec
-                .files
-                .iter()
-                .find(|f| f.name == format!("rb{u}"))
-                .unwrap();
-            assert_eq!(rb.shape, vec![mx, w]);
-            for l in 0..k {
-                let ly = u * k + l;
-                for c in 0..mx {
-                    let dense = rb.fills.iter().any(|f| {
-                        matches!(f, Fill::Const { at, value } if *value == 1.0 && at.contains(&(c * w + k + l)))
-                    });
-                    assert_eq!(dense, ly == 0, "layer {ly} column {c}'s dense flag");
-                    let pick = rb.fills.iter().any(|f| {
-                        matches!(f, Fill::Gather(Gather { at, src, idx, .. })
-                            if *at == c * w + 2 * k + l * nex
-                                && *src == format!("layers.{ly}.mlp.bias")
-                                && *idx == (0..nex as i64).collect::<Vec<_>>())
-                    });
-                    assert_eq!(pick, ly > 0, "layer {ly} column {c}'s pick biases");
-                }
-            }
         }
     }
 }

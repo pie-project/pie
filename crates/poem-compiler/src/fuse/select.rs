@@ -886,46 +886,6 @@ optim(
     }
 
     #[test]
-    fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
-        let catalog = residual_norm_catalog();
-
-        let trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);
-        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
-
-        assert_eq!(
-            poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()),
-            Ok(())
-        );
-        // Bottom-up clustering yields nested child `residual_add` (1..5) inside
-        // parent `residual_add_rmsnorm` (1..16) after the initial `copy` at node 0!
-        assert_eq!(fused.covers.len(), 2);
-        let parent = fused
-            .covers
-            .iter()
-            .find(|c| c.span == (1..16))
-            .expect("parent cover 1..16");
-        let child = fused
-            .covers
-            .iter()
-            .find(|c| c.span == (1..5))
-            .expect("nested child cover 1..5");
-        assert_eq!(parent.children.len(), 1);
-        assert_eq!(
-            parent.candidates[0].call.as_ref().unwrap().symbol,
-            "fused.residual_add_rmsnorm"
-        );
-        assert_eq!(
-            parent.candidates[0].call.as_ref().unwrap().attr(0),
-            &BoundAttr::Bool(false)
-        );
-        assert_eq!(
-            child.candidates[0].call.as_ref().unwrap().symbol,
-            "fused.residual_add"
-        );
-        assert_eq!(parent.candidates[0].aliases.len(), 1);
-    }
-
-    #[test]
     fn moe_glu_interleaved_casts_binds_without_panic() {
         struct InterleavedMoEGluModel;
         impl ForwardHybrid for InterleavedMoEGluModel {

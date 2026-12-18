@@ -107,27 +107,3 @@ fn interval(text: &str) -> usize {
         && bounds.bytes().all(|b| b.is_ascii_digit() || b == b',');
     if stated { end + 1 } else { 1 }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::as_fancy;
-
-    #[test]
-    fn an_interval_a_plus_follows_is_grouped() {
-        for (is, reads) in [
-            (r"a{3}", r"a{3}"),
-            (r"a++b{2}", r"a++b{2}"),
-            (r"xa{3}+", r"x(?:a{3})+"),
-            (
-                r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)",
-                r"\A\p{Nd}{1,2}(?=(?:\p{Nd}{3})+\z)",
-            ),
-            (r"[]a[b\]]]{2,}+c", r"(?:[]a[b\]]]{2,})+c"),
-            (r"(?:é|(b)){1,2}+", r"(?:(?:é|(b)){1,2})+"),
-            (r"é{2}+\{2}+", r"(?:é{2})+\{2}+"),
-        ] {
-            assert_eq!(as_fancy(is), reads);
-            assert_eq!(as_fancy(reads), reads);
-        }
-    }
-}

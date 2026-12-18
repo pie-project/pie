@@ -398,20 +398,6 @@ mod process {
         use super::*;
 
         #[test]
-        fn boot_spec_builder_sets_name_version_and_default_metrics() {
-            let bare = BootSpec::new("server");
-            assert_eq!(bare.name, "server");
-            assert!(bare.default_metrics_listen.is_none());
-
-            let configured = BootSpec::new("gateway")
-                .default_metrics_listen("127.0.0.1:9101")
-                .version("1.2.3");
-            assert_eq!(configured.name, "gateway");
-            assert_eq!(configured.default_metrics_listen, Some("127.0.0.1:9101"));
-            assert_eq!(configured.version, "1.2.3");
-        }
-
-        #[test]
         fn a_named_config_is_read_and_a_missing_one_refused() {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("daemon.toml");

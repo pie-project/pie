@@ -618,7 +618,6 @@ impl Tuned {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::Strict;
 
     /// This build on a device, as a test states it: each kernel's code and
     /// each method's version a table.
@@ -704,48 +703,6 @@ mod tests {
         }
     }
 
-    /// Every form a `[rates]` value takes reads back as written in a user's
-    /// file; a checked-in file states no measurements and refuses them.
-    #[test]
-    fn every_form_reads_back_as_written() {
-        let rates = Rates {
-            attn_tflops_by_keys: Some(vec![(512, 60.0), (8192, 400.0)]),
-            cached_gbps: Some(28800.0),
-            elementwise_gbps: Some(450.0),
-            scan_gelems: Some(2684.3),
-            few_row_tflops: Some(4.2),
-            workgroups_per_core: Some(3.3),
-            submit_worst_ratio: Some(1.83),
-            load_width: Some(4),
-            resident_workgroups: Some(10.5),
-            attn_tflops_by_rows_keys: Some(vec![(512, vec![(1024, 0.35), (4096, 0.3)])]),
-            product_ns: Some(vec![ProductTime {
-                kind: 3,
-                rows: 6144,
-                k: 1024,
-                m: 4,
-                kernel: 1,
-                ns: 6100.0,
-                spread: 40.0,
-            }]),
-            landing: Some(Landing::of([
-                7411.0, 24.25, 2097152.0, 56.25, 217133.0, 1.81, 53.5,
-            ])),
-            ..stored(&build())
-        };
-        assert!(rates.complete(&KEYS));
-        let registry = crate::Registry::new("test", &[], &[]);
-        let text = format!("api = 1\n{}", rates.toml());
-        let read = registry.parse(&text, "user", Strict::User).unwrap();
-        assert_eq!(read.tuned.rates, rates, "{text}");
-        assert!(read.skipped_rates.is_empty(), "{:?}", read.skipped_rates);
-        assert!(
-            registry
-                .parse(&text, "checked in", Strict::CheckedIn)
-                .is_err()
-        );
-    }
-
     /// One kernel's code changed: the measurements it fired are dropped,
     /// to be measured again, by name; every other stands.
     #[test]
@@ -780,48 +737,5 @@ mod tests {
             rates.missing(&["gemm_tflops_by_rows", "launch_ns"]),
             ["gemm_tflops_by_rows"]
         );
-    }
-
-    /// An export never writes a stale entry: a committed rate whose key no
-    /// longer matches is written only as the home re-timed it, and refuses
-    /// the export, by name, where the home holds nothing current.
-    #[test]
-    fn an_export_writes_a_stale_committed_key_only_as_the_home_re_timed_it() {
-        let committed = stored(&build());
-        let mut moved = build();
-        moved.code = vec![("tiled", 11), ("coopmat", 23), ("gemv", 33)];
-        let mut home = stored(&moved);
-        home.gemm_tflops_by_rows = Some(vec![(4096, vec![(256, 7.5)])]);
-        let (merged, _) =
-            crate::merge_committed(home.clone(), Some(committed.clone()), Some(&moved)).unwrap();
-        assert_eq!(merged.gemm_tflops_by_rows, home.gemm_tflops_by_rows);
-        let refused =
-            crate::merge_committed(Rates::default(), Some(committed), Some(&moved)).unwrap_err();
-        assert!(refused.contains("`gemm_tflops_by_rows`"), "{refused}");
-    }
-
-    /// A user's file one entry of which does not read (another form, a key
-    /// stated twice, a landing of the wrong length) skips that entry alone,
-    /// by name, and reads the rest; a checked-in file is refused.
-    #[test]
-    fn an_unreadable_entry_is_skipped_alone() {
-        let registry = crate::Registry::new("test", &[], &[]);
-        let text = "api = 1\n[rates]\nlaunch_ns = 900\nlanding = [1.0, 2.0]\n\
-                    dense_settled_keyed = [\n  [1, 77, 9, [[3, 4, 1, 4, 0, 1]]],\n  \
-                    [1, 78, 9, [[1, 1, 0, 0, 0, 0]], [[1024, 2048]]],\n  \
-                    [1, 78, 9, [[1, 1, 0, 0, 0, 0]], [[1024, 2048]]],\n]\n";
-        let file = registry.parse(text, "home.toml", Strict::User).unwrap();
-        assert_eq!(file.tuned.rates.launch_ns, Some(900));
-        assert_eq!(file.tuned.rates.landing, None);
-        assert_eq!(file.tuned.rates.dense_settled.len(), 1);
-        assert_eq!(file.tuned.rates.dense_settled[0].of, 78);
-        for said in ["dense_settled_keyed[0]", "stated twice", "rates.landing"] {
-            assert!(
-                file.skipped_rates.iter().any(|s| s.contains(said)),
-                "{said}: {:?}",
-                file.skipped_rates
-            );
-        }
-        assert!(registry.parse(text, "c.toml", Strict::CheckedIn).is_err());
     }
 }

@@ -14,4 +14,3 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]
 marked = { path = "../marked" }
-tokenizer = { path = "../../crates/tokenizer" }

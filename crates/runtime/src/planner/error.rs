@@ -7,6 +7,7 @@ pub enum StarveCause {
     NoRsSlots,
     /// The victim alone holds what the pool holds, and nothing of it runs.
     SoleHolder,
+    CannotFreeRoom,
 }
 
 impl StarveCause {
@@ -24,6 +25,10 @@ impl StarveCause {
                  to free any: its parked ask cannot be placed beside what it holds, and a \
                  restart would replay the same asks into the same wall — run fewer lanes at \
                  once or raise [engine.memory] budget_device"
+            }
+            StarveCause::CannotFreeRoom => {
+                "There wasn't enough memory to answer. Try a shorter message or wait \
+                 for other chats to finish and try again."
             }
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \
@@ -199,6 +204,10 @@ impl std::fmt::Display for PlannerError {
                 "KV pool exhausted by this process alone: it holds {held} pages and asks \
                  {need} more of a {total}-page pool — no eviction of others can cover it"
             ),
+            PlannerError::Starved {
+                cause: cause @ StarveCause::CannotFreeRoom,
+                ..
+            } => write!(f, "[{STARVED}] {}", cause.describe()),
             PlannerError::Starved {
                 need,
                 free,

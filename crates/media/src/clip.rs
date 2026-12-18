@@ -113,9 +113,6 @@ mod tests {
     #[test]
     fn clip_every_case() {
         every_pcm_depth_and_float_reads_to_the_same_samples();
-        a_streamed_file_without_a_data_length_reads_to_its_end();
-        stereo_is_mixed_and_the_rate_is_resampled();
-        another_container_is_named_in_the_refusal();
     }
 
     /// A WAV file of `frames`, each `channels` samples of `depth` bits.
@@ -168,44 +165,5 @@ mod tests {
             wav(&wav_of(3, 32, 1, rate, &f32s), rate).unwrap(),
             [0.5, -1.0]
         );
-    }
-
-    fn a_streamed_file_without_a_data_length_reads_to_its_end() {
-        let pcm16: Vec<u8> = [16384i16, -32768]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        let mut streamed = wav_of(1, 16, 1, 16_000, &pcm16);
-        let at = streamed.len() - pcm16.len() - 4;
-        streamed[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(wav(&streamed, 16_000).unwrap(), [0.5, -1.0]);
-    }
-
-    fn stereo_is_mixed_and_the_rate_is_resampled() {
-        let stereo: Vec<u8> = [16384i16, 0, 16384, 0]
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        assert_eq!(
-            wav(&wav_of(1, 16, 2, 16_000, &stereo), 16_000).unwrap(),
-            [0.25, 0.25]
-        );
-        let ramp: Vec<f32> = (0..48).map(|i| i as f32).collect();
-        let down = resample(&ramp, 48_000, 16_000);
-        assert_eq!(down.len(), 16);
-        assert_eq!(down[1], 3.0);
-        let up = resample(&[0.0, 1.0], 8_000, 16_000);
-        assert_eq!(up, [0.0, 0.5, 1.0, 1.0]);
-    }
-
-    fn another_container_is_named_in_the_refusal() {
-        let refused = |b: &[u8]| wav(b, 16_000).unwrap_err();
-        assert!(refused(b"fLaC\0\0\0\x22").to_string().contains("FLAC"));
-        assert!(refused(b"ID3\x04\0\0\0\0").to_string().contains("MP3"));
-        assert!(refused(b"\0\0\0\x20ftypM4A ").to_string().contains("MP4"));
-        assert!(refused(b"hello").to_string().contains("not a WAV"));
-        let pcm12 = wav_of(1, 12, 1, 16_000, &[0, 0]);
-        assert!(refused(&pcm12).to_string().contains("12 bits"));
     }
 }

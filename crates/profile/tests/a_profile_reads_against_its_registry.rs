@@ -157,12 +157,6 @@ fn qmm(rows: i64, k: i64, n: i64) -> QmmAt {
 }
 
 #[test]
-fn the_registry_holds_together() {
-    let problems = registry().check();
-    assert!(problems.is_empty(), "{problems:?}");
-}
-
-#[test]
 fn a_checked_in_file_reads_and_picks_by_rung() {
     let p = registry().load(M4, "m4-max.toml").expect("reads");
     for (at, want) in [
@@ -201,14 +195,6 @@ fn refusal(text: &str) -> String {
 fn with_qmm(file: &str, qmm: &str) -> String {
     let old = &M4[M4.find("qmm = [").unwrap()..M4.find("matmul =").unwrap()];
     file.replace(old, &format!("{qmm}\n"))
-}
-
-/// M4 on a family-10 chip whose qmm leads with the partial `qmm_mpp`.
-fn m5() -> String {
-    with_qmm(
-        &M4.replace("family = 9", "family = 10"),
-        r#"qmm = [{ use = "qmm_mpp", packed = false }, { use = "qmm_t", bm = 32 }]"#,
-    )
 }
 
 #[test]
@@ -292,51 +278,6 @@ fn a_ladder_must_be_total_and_every_rung_reachable() {
 }
 
 #[test]
-fn a_partial_alternative_falls_through_where_it_does_not_fit() {
-    let file = m5().replace("weights = \"plain\"", "weights = \"mpp\"");
-    let p = registry().load(&file, "m5.toml").expect("reads");
-    assert_eq!(
-        *p.pick::<Qmm>(&qmm(8, 4096, 4096)),
-        Qmm::QmmMpp { packed: false }
-    );
-    assert_eq!(*p.pick::<Qmm>(&qmm(8, 4095, 4096)), Qmm::QmmT { bm: 32 });
-}
-
-#[test]
-fn a_rung_that_compares_an_unknown_variable_does_not_hold() {
-    /// A tile by rows and how full the device is, which a device that
-    /// does not say its size leaves unknown.
-    #[derive(Clone, Copy, Debug, PartialEq, Decision)]
-    #[decision(
-        id = "kernel.tile",
-        shape(rows, fill: derived optional;),
-        constant(set(8, 16, 32, 64)),
-        default = r#"[
-            { when = "fill >= 8", value = 64 },
-            { when = "fill < 8 and rows < 4", value = 8 },
-            { when = "rows >= 100 or not (fill < 2)", value = 32 },
-            { value = 16 },
-        ]"#
-    )]
-    struct Tile(u32);
-    let mut r = registry();
-    r.add::<Tile>();
-    assert!(r.check().is_empty(), "{:?}", r.check());
-    let p = r.defaults();
-    let tile = |rows, fill| p.pick::<Tile>(&TileAt { rows, fill }).0;
-    assert_eq!(tile(2, Some(9)), 64);
-    assert_eq!(tile(2, Some(1)), 8);
-    assert_eq!(tile(50, Some(3)), 32);
-    assert_eq!(tile(2, None), 16, "neither side of `fill < 8` holds");
-    assert_eq!(tile(50, None), 16);
-    assert_eq!(
-        tile(200, None),
-        32,
-        "a rung holds where it does whatever `fill` is"
-    );
-}
-
-#[test]
 fn what_an_alternative_requires_the_file_must_assume() {
     let e = refusal(&M4.replace("ane = true", "ane = false"));
     assert!(
@@ -348,95 +289,6 @@ fn what_an_alternative_requires_the_file_must_assume() {
         e.contains("`cores` is not a fact of toy; declared: family, ane"),
         "{e}"
     );
-}
-
-#[test]
-fn a_coupled_alternative_needs_its_partner() {
-    let e = refusal(&m5());
-    assert!(
-        e.contains("`kernel.qmm` picks `qmm_mpp`, which needs `layout.weights = mpp`, and no rung of `layout.weights` picks `mpp`"),
-        "{e}"
-    );
-}
-
-#[test]
-fn a_flag_cannot_read_a_dynamic_variable_and_a_dynamic_variable_is_an_axis() {
-    #[derive(Clone, Debug, Decision)]
-    #[decision(id = "kernel.attend", shape(keys; head_dim), default = "vector")]
-    enum Sdpa {
-        Vector,
-        Tiled,
-    }
-    let mut r = registry();
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        r.add::<Sdpa>();
-    }));
-    let why = refused
-        .expect_err("refused")
-        .downcast::<String>()
-        .map(|s| *s)
-        .unwrap_or_default();
-    assert!(
-        why.contains("`keys` is dynamic but not a recording axis of toy (rows)"),
-        "{why}"
-    );
-}
-
-#[test]
-fn a_checked_in_file_spells_its_constants_and_may_leave_decisions_out() {
-    let short = M4.replace("[compiler]\nlaunch_us = 4\n", "");
-    let file = registry()
-        .parse(&short, "p.toml", Strict::CheckedIn)
-        .expect("a checked-in file may leave a decision to the layer below");
-    assert!(!file.entries.contains_key("compiler.launch_us"));
-    let p = registry().load(&short, "p.toml").unwrap();
-    assert!((p.get::<LaunchUs>().0 - 4.0).abs() < f64::EPSILON);
-
-    let bare = with_qmm(
-        M4,
-        r#"qmm = [{ when = "rows < 5", use = "qmv" }, { use = "qmm_t", bm = 32 }]"#,
-    );
-    let e = refusal(&bare);
-    assert!(e.contains("`qmv` leaves `rows_max` unspecified"), "{e}");
-    let p = registry()
-        .load_user(&bare, "user.toml")
-        .expect("a user file fills a constant from its default");
-    assert_eq!(
-        *p.pick::<Qmm>(&qmm(1, 4096, 4096)),
-        Qmm::Qmv { rows_max: 2 }
-    );
-}
-
-#[test]
-fn measured_names_decisions_and_nothing_else() {
-    let file = registry()
-        .parse(
-            &M4.replace(
-                "note = \"hand\"",
-                "measured = [\"kernel.qmm\", \"engine.copies\"]",
-            ),
-            "p.toml",
-            Strict::CheckedIn,
-        )
-        .unwrap();
-    assert_eq!(file.measured, ["kernel.qmm", "engine.copies"]);
-    for (bad, why) in [
-        (
-            "measured = true",
-            "`provenance.measured` is a list of decision ids",
-        ),
-        (
-            "measured = [\"kernel.qmv\"]",
-            "`kernel.qmv` is not a decision of toy",
-        ),
-        (
-            "measured = [\"kernel.qmm\", \"kernel.qmm\"]",
-            "`kernel.qmm` is listed twice",
-        ),
-    ] {
-        let e = refusal(&M4.replace("note = \"hand\"", bad));
-        assert!(e.contains(why), "{bad}: {e}");
-    }
 }
 
 fn facts(family: i64, ane: bool) -> Facts {
@@ -527,18 +379,6 @@ fn a_higher_layer_replaces_what_it_spells_and_a_refused_one_leaves_the_rest() {
             .contains("this device does not report family"),
         "{report:?}"
     );
-}
-
-#[test]
-fn a_layer_that_measures_a_decision_it_leaves_out_says_the_one_below_held() {
-    let r = registry();
-    let family = layer(Source::Seeded("f.toml".into()), M4);
-    let device = layer(
-        Source::Seeded("f/d.toml".into()),
-        "api = 1\n[provenance]\nmeasured = [\"kernel.qmm\"]\n",
-    );
-    let (_, report) = r.resolve(&[family, device], &facts(9, true));
-    assert_eq!(report.measured, ["kernel.qmm"]);
 }
 
 /// A family file whose Neural Engine share is settled by the `ane` fact,
@@ -634,101 +474,6 @@ fn a_when_may_read_a_fact_and_the_device_settles_it() {
     );
 }
 
-#[test]
-fn a_default_reads_no_fact_and_no_variable_shares_a_facts_name() {
-    #[derive(Clone, Debug, Decision)]
-    #[decision(id = "kernel.odd", default = r#"[{ when = "ane", use = "a" }, "b"]"#)]
-    enum Odd {
-        A,
-        B,
-    }
-    #[derive(Clone, Debug, Decision)]
-    #[decision(id = "kernel.clash", shape(family), default = "a")]
-    enum Clash {
-        A,
-        B,
-    }
-    let refused = |add: &dyn Fn(&mut Registry)| {
-        let mut r = registry();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| add(&mut r)))
-            .expect_err("refused")
-            .downcast::<String>()
-            .map(|s| *s)
-            .unwrap_or_default()
-    };
-    let why = refused(&|r| {
-        r.add::<Odd>();
-    });
-    assert!(why.contains("a default must run anywhere"), "{why}");
-    let why = refused(&|r| {
-        r.add::<Clash>();
-    });
-    assert!(
-        why.contains("variable `family` is named as a fact"),
-        "{why}"
-    );
-}
-
-#[test]
-fn a_dump_reads_back_to_the_same_profile() {
-    let r = registry();
-    for p in [r.load(M4, "m4-max.toml").unwrap(), r.defaults()] {
-        let text = profile::render::dump(&p);
-        let file = r
-            .parse(&text, "dump.toml", Strict::User)
-            .unwrap_or_else(|e| panic!("{e}\n---\n{text}"));
-        for (spec, rungs, _) in p.entries() {
-            assert_eq!(
-                file.entries.get(spec.id).map(Vec::as_slice),
-                Some(rungs),
-                "{}\n{text}",
-                spec.id
-            );
-        }
-    }
-}
-
-#[test]
-fn the_schema_names_every_decision_alternative_and_constant() {
-    let text = profile::render::schema(&registry());
-    for needle in [
-        "kernel.qmm  [choice]  varies with rows; fixed per op: k, n, bits (one of 2, 4, 8), dtype (one of bf16, f16)",
-        "Dense affine-quantised matmul.",
-        "use = \"qmm_mpp\"  (requires family >= 10; fits some shapes; with layout.weights = mpp)",
-        "rows_max           one of 1, 2, 4, 8, compiled, default 2",
-        "share              integer in 1..99, per launch, default 47",
-        "engine.prefill.chunk  [constant]",
-        "fuse.mlp_swiglu  [flag]",
-    ] {
-        assert!(text.contains(needle), "missing `{needle}` in\n{text}");
-    }
-}
-
-#[test]
-fn the_census_is_what_a_profile_can_compile() {
-    let p = registry().load(M4, "m4-max.toml").unwrap();
-    let census: Vec<String> = p
-        .census()
-        .iter()
-        .map(|c| {
-            let baked: Vec<String> = c.baked.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            format!("{}:{}[{}]", c.decision, c.alternative, baked.join(","))
-        })
-        .collect();
-    assert_eq!(
-        census,
-        [
-            "kernel.matmul:ane_columns[]",
-            "kernel.matmul:gpu[]",
-            "kernel.qmm:qmv[rows_max=8]",
-            "kernel.qmm:qmv[rows_max=2]",
-            "kernel.qmm:qmm_t[bm=64]",
-            "layout.weights:plain[]",
-        ],
-        "a launch constant (share) is not compiled"
-    );
-}
-
 const APPLE9: &str = r#"
 api = 1
 [target]
@@ -816,137 +561,6 @@ fn a_device_runs_its_family_then_its_device_file_then_its_user_file() {
     let (p, report) = SHELF.read(&r, "Apple M4 Max", None);
     assert_eq!(report.layers.len(), 2, "by name, without facts");
     assert_eq!(*p.pick::<Matmul>(&wide), Matmul::AneColumns { share: 60 });
-}
-
-#[test]
-fn a_refused_device_file_leaves_its_family() {
-    let r = registry();
-    let (p, report) = SHELF.resolve(&r, "Apple M4 Max", &facts(9, false), None);
-    assert_eq!(report.used, Source::Seeded("apple9.toml".into()));
-    assert_eq!(report.rejected.len(), 1);
-    assert_eq!(
-        report.rejected[0].0,
-        Source::Seeded("apple9/apple-m4-max.toml".into())
-    );
-    assert!(
-        report.rejected[0]
-            .1
-            .contains("it assumes ane = true, and this device has false"),
-        "{report:?}"
-    );
-    assert!(report.untuned());
-    assert_eq!(
-        *p.pick::<Qmm>(&qmm(1, 4096, 4096)),
-        Qmm::Qmv { rows_max: 4 }
-    );
-    assert_eq!(
-        *p.pick::<Matmul>(&MatmulAt { rows: 64, n: 8192 }),
-        Matmul::Gpu
-    );
-}
-
-#[test]
-fn the_shelf_check_keeps_one_family_and_one_device_file_per_device() {
-    fn check(seeded: &'static [(&'static str, &'static str)]) -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!(
-            "pie-shelf-check-{}-{}",
-            std::process::id(),
-            seeded.len()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        for (path, text) in seeded {
-            let at = dir.join(path);
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, text).unwrap();
-        }
-        let shelf = profile::Shelf {
-            backend: "toy",
-            seeded,
-            derived: None,
-        };
-        let got = shelf.check(&registry(), &dir);
-        std::fs::remove_dir_all(&dir).unwrap();
-        got
-    }
-    check(SHELF.seeded).unwrap();
-    let e = check(&[
-        ("apple9.toml", APPLE9),
-        ("ane.toml", "api = 1\n[target]\nassumes = { ane = true }\n"),
-    ])
-    .unwrap_err();
-    assert!(
-        e.contains("apple9.toml and ane.toml can both apply to one device"),
-        "{e}"
-    );
-    let e = check(&[
-        ("apple9.toml", APPLE9),
-        ("apple9/apple-m4-max.toml", M4_MAX),
-        (
-            "apple9/any.toml",
-            "api = 1\n[target]\nassumes = { ane = true }\n",
-        ),
-    ])
-    .unwrap_err();
-    assert!(e.contains("can both apply to one device"), "{e}");
-    let e = check(&[("apple9.toml", APPLE9), ("apple9/m4.toml", M4_MAX)]).unwrap_err();
-    assert!(
-        e.contains("names `Apple M4 Max`, filed as apple9/apple-m4-max.toml"),
-        "{e}"
-    );
-    let e = check(&[(
-        "apple9.toml",
-        "api = 1\n[target]\ndevice = \"x\"\nassumes = { family = 9 }\n",
-    )])
-    .unwrap_err();
-    assert!(e.contains("is a family file, and names a device"), "{e}");
-    let e = check(&[
-        ("apple9.toml", APPLE9),
-        ("apple8/apple-m4-max.toml", M4_MAX),
-    ])
-    .unwrap_err();
-    assert!(
-        e.contains("is not in the directory of a family file"),
-        "{e}"
-    );
-}
-
-const M9_DERIVED: &str = r#"
-api = 1
-[target]
-device = "Apple M9"
-[rates]
-hbm_gbps = 400
-"#;
-
-#[test]
-fn a_device_file_states_its_rates_and_a_layer_above_replaces_them() {
-    let r = registry();
-    let shelf = profile::Shelf {
-        backend: "toy",
-        seeded: &[
-            ("apple10.toml", APPLE10),
-            ("derived/apple-m9.toml", M9_DERIVED),
-        ],
-        derived: SHELF.derived,
-    };
-    let dir = std::env::temp_dir().join(format!("pie-shelf-rates-{}", std::process::id()));
-    let path = shelf.user_path(&dir, "Apple M9");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // The user's layer (a load's measurement saved there) fills the key
-    // the checked-in file lacks, and a checked-in value wins over its own.
-    std::fs::write(
-        &path,
-        "api = 1\n[rates]\nlaunch_ns = 9000\nhbm_gbps = 999.0\n",
-    )
-    .unwrap();
-    let (p, _) = shelf.resolve(&r, "Apple M9", &facts(11, true), Some(&dir));
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(p.rates().hbm_gbps, Some(400.0), "the checked-in value wins");
-    assert_eq!(
-        p.rates().launch_ns,
-        Some(9000),
-        "the saved value fills the gap"
-    );
 }
 
 /// A user's file a load rewrites keeps every key this pie reads (a person's

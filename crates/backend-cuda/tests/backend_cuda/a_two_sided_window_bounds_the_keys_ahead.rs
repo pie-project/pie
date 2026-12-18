@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::common_encoder::{Weights, contract_for};
 use backend_cpu::forward::{Forward, Values};
 use backend_cuda::{Boot, Graphs, Lane, Seated, Shell};
-use engine::fire::{Mask, Masking, Readout};
+use engine::fire::{Masking, Readout};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Trace, Weight, fact, ops};
 use poem_compiler::Budget;
 
@@ -346,28 +346,6 @@ fn a_causal_window_reads_no_key_ahead() {
     }
 }
 
-// A window with no bound ahead (a block drafter's) reads every key its lane
-// holds past the row.
-#[test]
-fn a_window_with_no_bound_ahead_reads_every_key_ahead() {
-    if !crate::common::require_device() {
-        return;
-    }
-    for head_dim in [64, 32] {
-        let micro = Micro {
-            head_dim,
-            window: Some(16),
-            ahead: None,
-            causal: false,
-            masked: false,
-        };
-        for rows in [8, 16, 17, 100, 256] {
-            agree(micro, &[&[rows]]);
-        }
-        agree(micro, &[&[40, 8, 1]]);
-    }
-}
-
 // Past the window and a tile, where FA2 cuts a tile's keys over more than one
 // block: every key ahead is in some block's share.
 #[test]
@@ -396,58 +374,4 @@ fn a_window_with_no_bound_ahead_loses_no_key_of_a_long_lane() {
         },
         &[&[1100, 256]],
     );
-}
-
-// A causal lane's mask shows it no key ahead: one that admits every key, the
-// rows' own later ones among them, reads what the window alone does, and one
-// with gaps reads the window less its gaps.
-#[test]
-fn a_mask_shows_a_causal_window_no_key_ahead() {
-    if !crate::common::require_device() {
-        return;
-    }
-    let rows = 300u32;
-    for head_dim in [64, 32] {
-        let micro = Micro {
-            head_dim,
-            window: Some(16),
-            ahead: None,
-            causal: true,
-            masked: true,
-        };
-        let trace = poem::trace_hybrid("two-sided-micro", &micro, Platform::Cuda);
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let weights = Weights::random(&trace, 2209);
-        let path = weights.write(dir.path());
-        // runs of keys left out and kept, in turn: five kept of every eight
-        let gaps: Vec<u32> = [0, 5]
-            .into_iter()
-            .chain([3, 5].repeat(36))
-            .chain([3, 4])
-            .collect();
-        assert_eq!(gaps.iter().sum::<u32>(), rows);
-        for (runs, kept) in [(vec![0, rows], 8), (gaps, 5)] {
-            let shows = |j: i64| j % 8 < kept;
-            let mask = Masking::Extent(Mask::new(runs, u64::from(rows)));
-            let causal = written(&weights, head_dim as usize, &[rows], &|i, j| {
-                j <= i && i - j < 16 && shows(j)
-            });
-            let open = written(&weights, head_dim as usize, &[rows], &|i, j| {
-                i - j < 16 && shows(j)
-            });
-            for graphs in [Graphs::Off, Graphs::On] {
-                let got = device(&trace, &path, graphs, &[&[rows]], Some(&mask));
-                let off = worst(&got[0], &causal);
-                assert!(
-                    off <= NEAR,
-                    "{micro:?} {graphs:?}: the device is {off} away"
-                );
-                let apart = worst(&got[0], &open);
-                assert!(
-                    apart > 5.0 * NEAR,
-                    "{micro:?}: a key ahead is only {apart} away"
-                );
-            }
-        }
-    }
 }

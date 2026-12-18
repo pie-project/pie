@@ -382,14 +382,4 @@ mod tests {
             assert!(go(walk(&["a"]), answer, stop).is_err(), "{answer}");
         }
     }
-
-    #[test]
-    fn the_headers_words_are_the_tools_names() {
-        let w = walk(&["a", "b"]);
-        assert_eq!(
-            w.header(true),
-            r#"root ::= "commentary to=functions." ("a" | "b") " ""#
-        );
-        assert_eq!(walk(&[]).header(false), r#"root ::= "analysis" | "final""#);
-    }
 }

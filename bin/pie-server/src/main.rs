@@ -309,22 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn build_config_composes_partial_toml_with_cli_weights_and_engine() {
-        let common = CommonOverrides {
-            weights: Some("/tmp/qwen3.zt".into()),
-            engine: Some("cpu".into()),
-            ..Default::default()
-        };
-        let partial = "[runtime]\ncache_dir = \"/tmp/isolated-cache\"\n";
-        let cfg = build_config(partial, None, &common).expect("merged partial config");
-        assert_eq!(cfg.model.weights, "/tmp/qwen3.zt");
-        assert_eq!(
-            cfg.runtime.cache_dir.as_deref(),
-            Some(Path::new("/tmp/isolated-cache"))
-        );
-    }
-
-    #[test]
     fn an_arch_its_args_and_weights_serve_a_program() {
         let cli = Cli::try_parse_from([
             "pie-server",

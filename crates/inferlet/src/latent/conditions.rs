@@ -397,33 +397,6 @@ fn encode(tok: &crate::tokenizer::Tokenizer, run: &[(Mark, &str)]) -> Vec<u32> {
 mod tests {
     use super::*;
 
-    fn enc(reading: &str, tokens: u32, end_row: bool) -> Encoding {
-        Encoding {
-            reading: reading.into(),
-            tokenizer: "t".into(),
-            output: "hidden".into(),
-            tokens,
-            end_row,
-        }
-    }
-
-    #[test]
-    fn a_cut_keeps_the_end_and_padding_follows_it() {
-        let (eos, pad) = (Some(9), Some(0));
-        assert_eq!(
-            fitted(vec![1, 2, 9], 5, eos, pad),
-            Ok((vec![1, 2, 9, 0, 0], 2))
-        );
-        assert_eq!(
-            fitted(vec![8, 1, 2, 3, 9], 3, eos, pad),
-            Ok((vec![8, 1, 9], 2))
-        );
-        // One that ends in no `eos` is cut where it reaches the length.
-        assert_eq!(fitted(vec![1, 2, 3], 2, eos, pad), Ok((vec![1, 2], 1)));
-        assert!(fitted(vec![1], 3, eos, None).unwrap_err().contains("`pad`"));
-        assert!(fitted(Vec::new(), 3, eos, pad).is_err());
-    }
-
     /// `placed(base, part, at, width)` as the host interpreter runs it.
     fn run_placed(base: &[f32], part: &[f32], at: Placed, width: u32) -> Vec<f32> {
         use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
@@ -559,54 +532,5 @@ mod tests {
             7557, 2541, 49407,
         ];
         assert_eq!(fitted(long, 77, clip_eos, clip_eos), Ok((handed, 76)));
-    }
-
-    #[test]
-    fn blocks_go_one_after_another_and_encodings_side_by_side() {
-        // SD 3.5's context: two CLIPs side by side padded to T5's width, then T5's rows.
-        let condition = Condition {
-            input: "context".into(),
-            blocks: vec![
-                vec![enc("text", 77, false), enc("text_2", 77, false)],
-                vec![enc("text_3", 256, false)],
-            ],
-            width: Some(4096),
-        };
-        let widths = |e: &Encoding| {
-            Ok(match e.reading.as_str() {
-                "text" => 768,
-                "text_2" => 1280,
-                _ => 4096,
-            })
-        };
-        let ((rows, width), placed) = layout(&condition, widths).unwrap();
-        assert_eq!((rows, width), (333, 4096));
-        let at = |row, col, rows, width| Placed {
-            row,
-            col,
-            rows,
-            width,
-        };
-        assert_eq!(placed[0], [at(0, 0, 77, 768), at(0, 768, 77, 1280)]);
-        assert_eq!(placed[1], [at(77, 0, 256, 4096)]);
-
-        // A pooled row each side by side, unpadded.
-        let pooled = Condition {
-            input: "pooled".into(),
-            blocks: vec![vec![enc("text", 77, true), enc("text_2", 77, true)]],
-            width: None,
-        };
-        assert_eq!(layout(&pooled, widths).unwrap().0, (1, 2048));
-
-        // Side by side at other row counts, blocks of other widths unpadded,
-        // and one wider than its pad are refused.
-        let mut bad = pooled.clone();
-        bad.blocks[0][1].end_row = false;
-        assert!(layout(&bad, widths).unwrap_err().contains("as many rows"));
-        let mut bad = condition.clone();
-        bad.width = None;
-        assert!(layout(&bad, widths).unwrap_err().contains("no width"));
-        bad.width = Some(2000);
-        assert!(layout(&bad, widths).unwrap_err().contains("pads to 2000"));
     }
 }

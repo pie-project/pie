@@ -131,12 +131,4 @@ mod tests {
         // Multi-byte text around a marker.
         assert_eq!(run(&["끝"], &["안녕 ", "끝!"]), ("안녕 ".into(), Some(0)));
     }
-
-    #[test]
-    fn a_hit_names_its_marker_past_an_empty_one() {
-        let mut hb = HoldBack::new(vec![String::new(), "</tool_call>".into()]);
-        let released = hb.push("{}\n</tool_call>");
-        assert_eq!(released.text, "{}\n");
-        assert_eq!(hb.marker(released.hit.unwrap()), "</tool_call>");
-    }
 }

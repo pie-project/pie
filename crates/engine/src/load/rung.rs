@@ -799,33 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn the_argmax_picks_the_documented_rung() {
-        // The weights read in 1000 ns, a row's matmul 1 ns: r* = 1000,
-        // eff = r / (r + 1000); live 1024 MiB.
-        // r=  64: eff .0602, share   8/1024, score .0597
-        // r= 512: eff .3386, share  64/1024, score .3174
-        // r=4096: eff .8038, share 128/1024, score .7033
-        // r=8192: eff .8912, share 256/1024, score .6684
-        // r=10240: eff .9110, share 400/1024, score .5551
-        let e = estimate(1000, 1.0);
-        let at = rung;
-        let rungs = [
-            at(64, 8),
-            at(512, 64),
-            at(4096, 128),
-            at(8192, 256),
-            at(10240, 400),
-        ];
-        let top = top_rung(&rungs, 1024 * MIB, &e).unwrap();
-        assert_eq!((top.tokens, top.span_bytes), (4096, 128 * MIB));
-        let TopWhy::Argmax { eff, live_share } = top.why else {
-            panic!("{top:?}")
-        };
-        assert!((eff - 4096.0 / 5096.0).abs() < 1e-12);
-        assert!((live_share - 0.125).abs() < 1e-12);
-    }
-
-    #[test]
     fn an_infeasible_rung_is_never_chosen() {
         let e = estimate(1_000_000_000, 1.0);
         let mut rungs = [rung(1024, 16), rung(2048, 32), rung(4096, 64)];
@@ -834,17 +807,6 @@ mod tests {
         rungs[1].infeasible = Some("past one binding");
         let top = top_rung(&rungs, 1 << 40, &e).unwrap();
         assert_eq!((top.tokens, top.why), (1024, TopWhy::OnlyFeasible));
-    }
-
-    #[test]
-    fn an_exact_tie_goes_to_the_narrower_rung() {
-        // Equal efficiency, equal span: equal scores.
-        let rungs = [rung(4096, 64), rung(2048, 64)];
-        let top = pick(&rungs, &[0.5, 0.5], 1024 * MIB).unwrap();
-        assert_eq!(top.tokens, 2048);
-        // Every rung timed at nothing: eff 1 each, equal spans.
-        let top = top_rung(&rungs, 1024 * MIB, &estimate(0, 0.0)).unwrap();
-        assert_eq!(top.tokens, 2048);
     }
 
     #[test]

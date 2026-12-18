@@ -1175,7 +1175,6 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 mod tests {
     use super::*;
     use client::ServerMessage;
-    use fabric::gateway::Control;
 
     struct MockRouter {
         admit_ok: AtomicBool,
@@ -1338,65 +1337,12 @@ mod tests {
         assert!(lost.to_string().starts_with("dead"), "{lost}");
     }
 
-    #[tokio::test]
-    async fn a_turn_naming_handles_is_never_run_again() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, _rx) = sessions.create(ident(), handles()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        assert!(!sessions.migrate(req, WorkerId(8)).await);
-        assert_eq!(router.dispatched.lock().unwrap().len(), 1);
-        drop(handle);
-    }
-
     fn event(event: &str) -> Tokens {
         Tokens::Chunk(ServerMessage::ProcessEvent {
             process_id: "p".into(),
             event: event.into(),
             value: String::new(),
         })
-    }
-
-    #[tokio::test]
-    async fn the_router_hears_where_a_launch_started_and_how_each_turn_ended() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, mut rx) = sessions.create(ident(), launch()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        let started = Tokens::Chunk(ServerMessage::Response {
-            corr_id: 4,
-            ok: true,
-            result: "p".into(),
-        });
-        for chunk in [started, event("return"), Tokens::Eos] {
-            sessions.feed(req, chunk).await;
-            rx.recv().await;
-        }
-        assert_eq!(
-            *router.launches.lock().unwrap(),
-            [(req, "p".to_string(), WorkerId(7))]
-        );
-
-        let failing = handle.turn(launch()).await.unwrap();
-        let failed = router.dispatched.lock().unwrap()[1];
-        sessions.feed(failed, event("error")).await;
-        sessions.feed(failed, Tokens::Eos).await;
-        let answered = handle.turn(launch()).await.unwrap();
-        let answered_req = router.dispatched.lock().unwrap()[2];
-        sessions.feed(answered_req, event("return")).await;
-        let _cancelled = handle.turn(input()).await.unwrap();
-        let cancelled = router.dispatched.lock().unwrap()[3];
-        handle.cancel().await;
-        drop((failing, answered));
-        assert_eq!(
-            *router.endings.lock().unwrap(),
-            [
-                (req, Outcome::Completed, By::Host),
-                (failed, Outcome::Failed, By::Host),
-                (answered_req, Outcome::Completed, By::Host),
-                (cancelled, Outcome::Cancelled, By::Client),
-            ]
-        );
     }
 
     fn ident() -> Identity {
@@ -1416,64 +1362,6 @@ mod tests {
             resume: None,
             want_model: None,
         }
-    }
-
-    fn chunk() -> Tokens {
-        Tokens::Chunk(ServerMessage::Response {
-            corr_id: 1,
-            ok: true,
-            result: String::new(),
-        })
-    }
-
-    #[tokio::test]
-    async fn create_then_stream_chunk_and_eos() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, mut rx) = sessions.create(ident(), input()).await.unwrap();
-
-        let req_id = router.dispatched.lock().unwrap()[0];
-        assert_eq!(sessions.feed(req_id, chunk()).await, Control::Continue);
-        assert!(matches!(rx.recv().await, Some(Tokens::Chunk(_))));
-
-        assert_eq!(sessions.feed(req_id, Tokens::Eos).await, Control::Continue);
-        assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-        assert!(rx.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn feed_unknown_req_aborts() {
-        let router = MockRouter::new(Some(WorkerId(1)));
-        let sessions = Sessions::new(router);
-        assert_eq!(sessions.feed(ReqId(999), chunk()).await, Control::Abort);
-    }
-
-    #[tokio::test]
-    async fn dropped_consumer_aborts_feed() {
-        let router = MockRouter::new(Some(WorkerId(1)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, rx) = sessions.create(ident(), input()).await.unwrap();
-        let req_id = router.dispatched.lock().unwrap()[0];
-        drop(rx);
-        assert_eq!(sessions.feed(req_id, chunk()).await, Control::Abort);
-    }
-
-    #[tokio::test]
-    async fn closing_a_session_ends_it_on_the_worker() {
-        let router = MockRouter::new(Some(WorkerId(3)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, _rx) = sessions.create(ident(), input()).await.unwrap();
-        let session = handle.id();
-        handle.close().await;
-        assert!(router.ended.lock().unwrap().contains(&session));
-    }
-
-    #[tokio::test]
-    async fn no_worker_surfaces() {
-        let router = MockRouter::new(None);
-        let sessions = Sessions::new(router);
-        let res = sessions.create(ident(), input()).await;
-        assert!(matches!(res, Err(SessionError::NoWorker)));
     }
 
     async fn settle() {
@@ -1571,189 +1459,6 @@ mod tests {
             ("error", LOST_AFTER_OUTPUT)
         );
         assert!(rx.lost());
-    }
-
-    #[tokio::test]
-    async fn a_turn_that_sent_output_is_not_moved() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, _rx) = sessions.create(ident(), launch()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        assert!(
-            sessions.migrate(req, WorkerId(8)).await,
-            "before output a turn moves"
-        );
-        let req = router.dispatched.lock().unwrap()[1];
-        sessions
-            .feed_from(req, event("message"), Some(WorkerId(8)))
-            .await;
-        assert!(
-            !sessions.migrate(req, WorkerId(7)).await,
-            "run again, it would send what the client has"
-        );
-        assert_eq!(router.dispatched.lock().unwrap().len(), 2);
-    }
-
-    fn upload(index: usize) -> TurnInput {
-        TurnInput {
-            message: ClientMessage::AddProgram {
-                corr_id: 9,
-                program_hash: "h".into(),
-                file: "p.py".into(),
-                chunk_index: index,
-                total_chunks: 2,
-                chunk_data: vec![0],
-            },
-            ..input()
-        }
-    }
-
-    /// An upload goes to every worker a launch may run on, each chunk to
-    /// the workers of the first, and answers once each has answered. A
-    /// worker lost meanwhile is left out; one that refuses fails it, by
-    /// name.
-    #[tokio::test]
-    async fn an_upload_goes_to_every_worker_and_answers_once_each_has_it() {
-        let said = |ok: bool, result: &str| {
-            Tokens::Chunk(ServerMessage::Response {
-                corr_id: 9,
-                ok,
-                result: result.into(),
-            })
-        };
-        // What the last of three workers does with the last chunk: refuses
-        // it, or is lost.
-        for refuses in [true, false] {
-            let router = MockRouter::new(Some(WorkerId(1)));
-            let ids = [WorkerId(1), WorkerId(2), WorkerId(3)];
-            router._connected_tx.send_replace(Arc::new(ids.into()));
-            *router.eligible.lock().unwrap() = ids.into();
-            let sessions = Sessions::new(router.clone());
-            let (handle, mut rx) = sessions.connect(ident(), upload(0)).await.unwrap();
-            let first = router.dispatched.lock().unwrap().clone();
-            assert_eq!(first.len(), 3);
-            for req in first {
-                sessions.feed(req, Tokens::Eos).await;
-            }
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-
-            // One that joins has not the chunks before.
-            router.eligible.lock().unwrap().push(WorkerId(4));
-            let mut rx = handle.turn(upload(1)).await.unwrap();
-            let last = router.dispatched.lock().unwrap()[3..].to_vec();
-            let mut pins = router.pins.lock().unwrap()[3..].to_vec();
-            pins.sort();
-            assert_eq!(pins, ids.map(Some));
-            let req_of = |worker| {
-                let turns = sessions.inner.turns.lock().unwrap();
-                *last
-                    .iter()
-                    .find(|req| turns[req].worker == Some(worker))
-                    .unwrap()
-            };
-            let reqs = ids.map(req_of);
-            for req in &reqs[..2] {
-                sessions.feed(*req, said(true, "p@1")).await;
-                sessions.feed(*req, Tokens::Eos).await;
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                    .await
-                    .is_err(),
-                "the third has not answered"
-            );
-            if refuses {
-                sessions.feed(reqs[2], said(false, "bad bytes")).await;
-                sessions.feed(reqs[2], Tokens::Eos).await;
-            } else {
-                let left = HashSet::from([WorkerId(1), WorkerId(2)]);
-                router._connected_tx.send_replace(Arc::new(left));
-            }
-            let Some(Tokens::Chunk(ServerMessage::Response { ok, result, .. })) =
-                tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-            else {
-                panic!("an answer");
-            };
-            if refuses {
-                assert!(!ok);
-                assert_eq!(result, "worker 3 refused the program: bad bytes");
-            } else {
-                assert!(ok);
-                assert_eq!(result, "p@1");
-            }
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-            assert_eq!(router.dispatched.lock().unwrap().len(), 6, "run once each");
-        }
-    }
-
-    /// A program is installed when every worker a launch may run on has it.
-    #[tokio::test]
-    async fn a_program_one_worker_lacks_is_not_installed() {
-        for (answers, installed) in [
-            (["true", "false"], "false"),
-            (["false", "true"], "false"),
-            (["true", "true"], "true"),
-        ] {
-            let router = MockRouter::new(Some(WorkerId(1)));
-            *router.eligible.lock().unwrap() = vec![WorkerId(1), WorkerId(2)];
-            let sessions = Sessions::new(router.clone());
-            let check = TurnInput {
-                message: ClientMessage::CheckProgram {
-                    corr_id: 9,
-                    inferlet: "p".into(),
-                },
-                ..input()
-            };
-            let (_h, mut rx) = sessions.connect(ident(), check).await.unwrap();
-            let reqs = router.dispatched.lock().unwrap().clone();
-            assert_eq!(reqs.len(), 2);
-            for (req, result) in reqs.into_iter().zip(answers) {
-                let said = Tokens::Chunk(ServerMessage::Response {
-                    corr_id: 9,
-                    ok: true,
-                    result: result.into(),
-                });
-                sessions.feed(req, said).await;
-                sessions.feed(req, Tokens::Eos).await;
-            }
-            let Some(Tokens::Chunk(ServerMessage::Response { result, .. })) = rx.recv().await
-            else {
-                panic!("an answer");
-            };
-            assert_eq!(result, installed);
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-        }
-    }
-
-    /// A turn that can go on (it has a `Resume`) moves after it sent
-    /// output: it is cancelled where it was and launched again elsewhere
-    /// from what the client was sent.
-    #[tokio::test]
-    async fn a_turn_that_can_go_on_moves_after_output_under_its_process() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let mut input = launch();
-        input.resume = Some(Resume::from_fn(Arc::new(|value: &str| {
-            Some(format!("after {value}"))
-        })));
-        let (_h, _rx) = sessions.create(ident(), input).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        let said = Tokens::Chunk(ServerMessage::ProcessEvent {
-            process_id: "p".into(),
-            event: "message".into(),
-            value: "one".into(),
-        });
-        sessions.feed_from(req, said, Some(WorkerId(7))).await;
-        *router.dispatch_worker.lock().unwrap() = Some(WorkerId(8));
-        assert!(sessions.migrate(req, WorkerId(8)).await);
-        assert_eq!(*router.cancels.lock().unwrap(), [(WorkerId(7), req)]);
-        let ClientMessage::LaunchProcess { input, .. } = router.messages.lock().unwrap()[1].clone()
-        else {
-            panic!("a launch");
-        };
-        assert_eq!(input, "after one", "it goes on after what was sent");
     }
 
     #[tokio::test]

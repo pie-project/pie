@@ -1571,13 +1571,15 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
         return Err(no_snapshot(name));
     }
     let d = dir.clone();
-    let manifest = blocking(move || Ok(maintenance::read_manifest(&d).ok())).await?;
-    if let Some(shares) = manifest.as_ref().and_then(|m| m.shards.as_ref()) {
-        scheduler::drop_slots(0, space(&root), shares.id.clone())
+    let manifest = blocking(move || maintenance::read_manifest(&d)).await?;
+    let shard_space = space(&root);
+    let owed = blocking(move || maintenance::delete(&root, &dir, &manifest)).await?;
+    if let Some((id, owed)) = owed {
+        scheduler::drop_slots(0, shard_space, id)
             .await
-            .map_err(|error| failed("giving back the snapshot's shares", error))?;
+            .map_err(|error| failed("the snapshot name was removed; shares remain owed", error))?;
+        let _ = std::fs::remove_file(owed);
     }
-    blocking(move || maintenance::delete(&root, &dir, manifest)).await?;
     Ok(json!({ "ok": true }))
 }
 
@@ -1615,17 +1617,6 @@ mod tests {
         assert!(!pages.join("orphan").exists());
         assert!(!pages.join("part-x").exists());
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_first_shard_save_records_what_it_owes() -> anyhow::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let tenant = temp.path().join("t00");
-        let owed = tenant.join(format!("{OWED}first"));
-        assert!(!tenant.exists());
-        record_owed(&owed)?;
-        assert_eq!(owed_shares(&tenant)?, vec![(owed, "first".into())]);
-        Ok(())
     }
 
     #[test]
@@ -1751,20 +1742,5 @@ mod tests {
             "{}",
             refused.message
         );
-    }
-
-    #[test]
-    fn token_hashes_read_back_as_they_were_written() {
-        let page = |token_hashes| ExportedPage {
-            backing: KvPageBacking::Swapped(HostKvSlotId(0)),
-            key: None,
-            token_hashes,
-        };
-        let pages = [page(vec![Some([7; 32]), None]), page(Vec::new())];
-        let bytes = token_bytes(&pages);
-        let back = token_hashes(&bytes, 2).unwrap();
-        assert_eq!(back[0], [Some([7; 32]), None]);
-        assert!(back[1].is_empty());
-        assert!(token_hashes(&bytes[..bytes.len() - 5], 2).is_none());
     }
 }

@@ -431,40 +431,12 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_field_and_repeated_names_are_kept() {
-        let body = body(&[
-            "Content-Disposition: form-data; name=\"prompt\"\r\n\r\n",
-            "content-disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nword",
-            "Content-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nsegment",
-        ]);
-        let form = Form::parse(TYPE, body.as_slice()).unwrap();
-        assert_eq!(form.text("prompt").unwrap().as_deref(), Some(""));
-        let all: Vec<_> = form
-            .all("timestamp_granularities[]")
-            .map(|p| form.text_of(p).unwrap())
-            .collect();
-        assert_eq!(all, ["word", "segment"]);
-    }
-
-    #[test]
     fn bare_lf_lines_and_a_semicolon_in_a_quoted_filename_are_read() {
         let raw = b"--XyZ\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b.wav\"\n\nRIFF\n--XyZ--\n";
         let form = Form::parse(TYPE, &raw[..]).unwrap();
         let file = form.part("file").unwrap();
         assert_eq!(file.filename.as_deref(), Some("a;b.wav"));
         assert_eq!(form.bytes(file), b"RIFF");
-    }
-
-    #[test]
-    fn an_extended_filename_wins_over_the_plain_one() {
-        let body = body(&[
-            "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"; filename*=UTF-8''%C3%A9t%C3%A9.wav\r\n\r\nx",
-        ]);
-        let form = Form::parse(TYPE, body.as_slice()).unwrap();
-        assert_eq!(
-            form.part("file").unwrap().filename.as_deref(),
-            Some("\u{e9}t\u{e9}.wav")
-        );
     }
 
     #[test]

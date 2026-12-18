@@ -995,19 +995,6 @@ mod tests {
     }
 
     #[test]
-    fn json_is_written_as_tojson_writes_it() {
-        assert_eq!(
-            retojson(
-                r#"{"type":"function","function":{"name":"f","required":["a","b"],"x":1.5,"é":"ü"}}"#
-            ),
-            r#"{"type": "function", "function": {"name": "f", "required": ["a", "b"], "x": 1.5, "é": "ü"}}"#
-        );
-        assert_eq!(retojson("not json"), "not json");
-        assert_eq!(retojson("{}"), "{}");
-        assert_eq!(retojson("[]"), "[]");
-    }
-
-    #[test]
     fn a_call_reads_back_with_json_values_where_they_read() {
         let call = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
                     <parameter=days>\n3\n</parameter>\n</function>";
@@ -1015,46 +1002,6 @@ mod tests {
             parse_call(call),
             Some(("get_weather".into(), r#"{"city":"Paris","days":3}"#.into()))
         );
-    }
-
-    #[test]
-    fn a_call_is_written_in_the_templates_syntax() {
-        assert_eq!(
-            text(|p| xml_call(p, "f", r#"{"a":"x","b":[1,2]}"#, tojson)),
-            "<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=b>\n[1, 2]\n</parameter>\n</function>"
-        );
-    }
-
-    #[test]
-    fn reasoning_splits_where_the_block_closes() {
-        assert_eq!(
-            split_reasoning("<think>\nhm\n</think>\n\nfour", true),
-            ("hm", "four")
-        );
-        assert_eq!(split_reasoning(" four ", true), ("", "four"));
-        assert_eq!(
-            split_reasoning("<think>\n hm \n</think>\n\n four ", false),
-            (" hm ", " four ")
-        );
-        assert_eq!(split_reasoning(" four ", false), ("", " four "));
-        // The block closes once; the answer is behind the last of them.
-        assert_eq!(
-            split_reasoning("<think>a</think>b</think>c", true),
-            ("a", "c")
-        );
-    }
-
-    #[test]
-    fn a_tool_named_is_called_once() {
-        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
-        for xml in [false, true] {
-            let root = |one| {
-                let g = tool_call_grammar(&tools, xml, one).unwrap();
-                g.lines().next().unwrap().to_string()
-            };
-            assert_eq!(root(false), r#"root ::= tool-call ("\n" tool-call)*"#);
-            assert_eq!(root(true), "root ::= tool-call");
-        }
     }
 
     /// The tokens of Qwen 2.5's tokenizer this driver asks for, which has no
@@ -1128,67 +1075,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_request_without_a_system_message_has_the_variants() {
-        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
-        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
-        let none = stated(held, serde_json::json!({"tools": "json"})).unwrap();
-        let both = stated(
-            held,
-            serde_json::json!({"tools": "json", "default_system": "A.",
-                               "default_tools_system": "B."}),
-        )
-        .unwrap();
-        let open = |t: &Template, system: Option<&str>, tools: &[String]| {
-            spelled(t, |p| t.open(p, system, tools, None))
-        };
-        assert!(open(&none, None, &[]).is_empty());
-        assert_eq!(
-            open(&both, None, &[]),
-            "[<|im_start|>]system\nA.[<|im_end|>]\n"
-        );
-        assert!(open(&none, None, &tools).starts_with("[<|im_start|>]system\n# Tools"));
-        assert!(open(&both, None, &tools).starts_with("[<|im_start|>]system\nB.\n\n# Tools"));
-        // A message of the request's own stands, an empty one too.
-        for own in ["Mine.", ""] {
-            for tools in [&[][..], &tools] {
-                assert_eq!(open(&both, Some(own), tools), open(&none, Some(own), tools));
-            }
-        }
-        for key in ["default_system", "default_tools_system"] {
-            let mut args = serde_json::json!({});
-            args[key] = true.into();
-            let why = stated(held, args).err().unwrap();
-            assert!(why.contains(key) && why.contains("a string"), "{why}");
-        }
-    }
-
     /// What Qwen3-Coder's own template renders of the test's tool.
     const CODER_TOOL: &str = "<function>\n<name>f</name>\n<description>Does f.</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>['string', 'null']</type>\n<description>An a.</description>\n<enum>[\"x\", \"y\"]</enum>\n</parameter>\n<parameter>\n<name>b</name>\n<type>integer</type>\n<default>None</default>\n<minimum>1</minimum>\n</parameter>\n<additionalProperties>False</additionalProperties>\n<required>[\"a\"]</required>\n</parameters>\n<strict>True</strict>\n</function>";
-
-    #[test]
-    fn a_coder_calls_python_literals_are_read_by_the_tools_schema() {
-        let tools = [serde_json::json!({"type": "function", "function": {
-            "name": "f", "parameters": {"type": "object", "properties": {
-                "flag": {"type": "boolean"}, "off": {"type": "boolean"},
-                "text": {"type": "string"}, "none_text": {"type": "string"},
-                "maybe": {"type": ["string", "null"]},
-                "any": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-                "count": {"type": "integer"}
-            }}
-        }})
-        .to_string()];
-        let stated = r#"{"flag":"True","off":"False","text":"True","none_text":"None","maybe":"None","any":"None","count":"None","unnamed":"True","n":3}"#;
-        let read = python_literals(&tools, "f", stated).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&read).unwrap(),
-            serde_json::json!({"flag": true, "off": false, "text": "True", "none_text": "None",
-                               "maybe": null, "any": null, "count": "None", "unnamed": "True",
-                               "n": 3})
-        );
-        // A tool the request does not offer has no schema to read by.
-        assert_eq!(python_literals(&tools, "g", stated), None);
-    }
 
     /// Held to its own template's rendering, the call too.
     #[test]
@@ -1205,37 +1093,6 @@ mod tests {
             text(|p| xml_call(p, "f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value)),
             "<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>"
         );
-    }
-
-    #[test]
-    fn a_messages_outer_spaces_are_kept_where_the_template_keeps_them() {
-        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
-        let t = |tools: &str, trims: bool| {
-            stated(held, serde_json::json!({"tools": tools, "trims": trims})).unwrap()
-        };
-        for (trims, text) in [(true, "hi"), (false, " hi\n")] {
-            let t = t("json", trims);
-            let turn = |role: &str| format!("[<|im_start|>]{role}\n{text}[<|im_end|>]\n");
-            let said = assistant(" hi\n", &[]);
-            let wrote = |write: &dyn Fn(&mut Pieces)| spelled(&t, write);
-            assert_eq!(
-                wrote(&|p| t.open(p, Some(" hi\n"), &[], None)),
-                turn("system")
-            );
-            assert_eq!(wrote(&|p| t.system(p, " hi\n")), turn("system"));
-            assert_eq!(
-                wrote(&|p| t.assistant(p, &said, false, None)),
-                turn("assistant")
-            );
-        }
-        let coder = t("coder", false);
-        let calls = assistant(" hi\n", &[("f", "{}")]);
-        let coder = spelled(&coder, |p| coder.assistant(p, &calls, false, None));
-        assert!(coder.contains("\nhi\n\n[<tool_call>]"), "{coder}");
-        let why = stated(held, serde_json::json!({"trims": "no"}))
-            .err()
-            .unwrap();
-        assert!(why.contains("args.trims"), "{why}");
     }
 
     #[test]

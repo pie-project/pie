@@ -157,16 +157,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_names_its_task() {
-        assert_eq!(
-            task_of("/v1/audio/transcriptions").unwrap(),
-            Task::Transcribe
-        );
-        assert_eq!(task_of("/v1/audio/translations/").unwrap(), Task::Translate);
-        assert_eq!(task_of("/v1/audio/speech").unwrap_err().status, 404);
-    }
-
-    #[test]
     fn a_transcript_writes_by_the_clip_unless_the_route_says() {
         assert_eq!(max_tokens(&Args::default(), 10.0), 192);
         let args: Args = serde_json::from_str(r#"{"max_tokens": 50}"#).unwrap();

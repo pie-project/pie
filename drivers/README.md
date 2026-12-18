@@ -1,9 +1,8 @@
 # Drivers
 
-A driver is the program that serves HTTP paths of a model: it reads the
-request, writes the prompt as the release's chat template does, and reads the
-answer back. Which one serves which paths is the configuration's to say, by
-path prefix; a request goes to the route of its path's longest prefix:
+A driver serves a model's HTTP paths: it reads the request, writes the prompt
+as the release's chat template does, and reads the answer back. The config
+routes each path prefix to one (longest prefix wins):
 
 ```toml
 [routes]
@@ -11,28 +10,17 @@ path prefix; a request goes to the route of its path's longest prefix:
 "/v1/embeddings" = "embed.wasm"
 ```
 
-A driver is a file among the install's (`share/pie/drivers/`) or a path to a
-component of your own (one with a `/`); `--driver chatml.wasm` mounts one at
-`/`. With no route, every path but the gateway's own `/_pie/*` answers 404;
-`pie run` needs none.
+- A driver is a file in `share/pie/drivers/` or a path to your own component.
+  `--driver chatml.wasm` mounts one at `/`.
+- With no route, every path but `/_pie/*` answers 404. `pie run` needs none.
+- `args` go to the driver with each request. `format` picks the release's
+  template; other keys override one thing the format says (for fine-tunes).
+  `stop` instead of `format` serves a base model as plain completion.
 
-A route's `args` are its driver's own, handed to it with each request. A driver that writes more than one release's
-template is told which by `format`, and refuses a request where it is missing or
-unknown, listing those it has. Any other key changes one thing the format says,
-for a fine-tune whose template differs there. A chat route's `model` is
-the id `GET /v1/models` lists (unstated, the deployment's name).
+## Writing a chat driver
 
-`stop` in place of a `format` is a base model's: `turns` completes text up to that
-token and refuses a chat.
-
-## A text driver
-
-Each chat driver is one model family over `compat`, the library every driver
-shares: the HTTP API codecs (OpenAI's chat completions, completions and
-responses, Anthropic's messages, Gemini's `generateContent`), each family's
-chat formats (`compat::formats`), and the leaf functions a turn is made of
-(`compat::turn`). A driver's `serve` reads the request, loads its model from
-the route's `args`, and serves it:
+Each chat driver is one model family over [`compat`](compat) (API codecs,
+chat formats, turn helpers):
 
 ```rust
 #[inferlet::driver]
@@ -48,62 +36,17 @@ async fn serve(
 }
 ```
 
-`turn::open` reads the request (its pictures too, where the third argument
-says the family places them) and the model `load` makes of the `args`; a
-request it refuses is answered in its protocol's shape, and arguments `load`
-refuses are a server error. `turn::serve` generates each choice (sampling,
-drafting, logprobs, stop tokens and stop sequences, the stream's events) and
-sends the reply, given what is the family's own:
+## Other drivers
 
-- the tokens that end its turn;
-- `open`: one choice's prompt (`compat::prompt`, which counts the tokens it
-  puts ahead of a completion's text, those its echo does not spell), the
-  grammar its answer is held to, and the reader of its answer
-  (`turn::Opened`).
+- `embed`: `/v1/embeddings`
+- `latent`: `/v1/images/generations` (diffusion models)
+- `florence`: Florence-2 tasks over the chat API
+- `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
+- `tts`: `/v1/audio/speech`
 
-A request the template cannot hold is refused by `open`, as a
-`compat::ApiError` in the request's own API shape (`protocol.invalid`); a
-failure of the model's is a server error in that shape too, 503 where the
-pool is full.
+Each crate's docs list its `args`.
 
-The reader implements `compat::demux::Read`: it takes the answer a token at
-a time and gives back `Event`s (reasoning, content, a tool call). A family
-whose demux reads as `inferlet::demux` does wraps it in `Named`, which names
-each call for the response and can write a call's arguments as the family
-types them. A demux of its own implements `Read` (or `Unnamed`, under
-`Named`) itself. `compat::tools` reads the calls the releases spell as
-Python call lists or as XML elements.
-
-`compat::guide` holds what a grammar is that no family owns: the call a
-`tool_choice` forces, a `response_format`'s document or structural tag, and
-how the two exclude each other. A family writes its calls' grammar (or holds
-a document its own way) and leaves the rest to it. `compat::demux::past_thinking`
-holds a whole-answer grammar past the thinking block that a cue opened.
-
-A family's tests read an answer whole through `compat::turn::answer`, which
-runs the same stop filter and call naming as a served reply.
-
-## The drivers that answer no chat
-
-- `embed`: OpenAI's `/v1/embeddings` over a model that pools each input to a
-  vector.
-- `latent`: OpenAI's `/v1/images/generations` over a diffusion model.
-- `florence`: Florence-2's tasks over the OpenAI chat API.
-- `asr`: OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations`
-  over a Whisper-encoder speech model whose meta states its hearing and turn
-  (`qwen3_asr`); the upload stays a blob the host decodes.
-- `tts`: OpenAI's `/v1/audio/speech` over a speech model whose meta states its speakers, languages and turn (`qwen3_tts`).
-
-```toml
-[routes]
-"/v1/audio/transcriptions" = "asr.wasm"
-"/v1/audio/translations" = "asr.wasm"
-"/v1/audio/speech" = "tts.wasm"
-```
-
-Each states its route's `args` in its crate's documentation.
-
-## The lines of each model
+## Routes by model
 
 A fine-tune takes the lines of the release it was tuned from, unless it ships a
 template of its own.
@@ -245,18 +188,9 @@ template of its own.
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | `args = { format = "z_image" }` |
 
-Where a release could not be held to its template:
+Known gaps against the release templates:
 
-- `deepseek3(size=v3p2)` and `deepseek4(size=...)`: the releases state no
-  default for thinking; these formats think unless a request says otherwise
-  (`think_default = false` turns that around). They write no tools, so a request
-  that offers any is refused. V4.1's own encoder adds an effort line and a system
-  marker that `v4` does not write.
-- `mimo2_*`: the template is the public `-RL` and `-MOPD` releases'; that
-  `MiMo-V2.6-Flash` and `-Pro` chat alike is an assumption.
-- `qwen3_*_2507`: the Instructs'. The Thinking releases share the configuration,
-  and their template opens a thinking block this format does not.
-
-`haru` is a speech model whose release has no text chat, so it has no line
-here; `driver = "chatml.wasm"` with `args = { format = "qwen35" }` talks to it as
-text.
+- `deepseek3(size=v3p2)`, `deepseek4`: think unless asked not to
+  (`think_default = false` flips it); no tools.
+- `mimo2_*`: template of the public `-RL`/`-MOPD` releases, assumed for the rest.
+- `qwen3_*_2507`: the Instruct template; the Thinking releases differ.

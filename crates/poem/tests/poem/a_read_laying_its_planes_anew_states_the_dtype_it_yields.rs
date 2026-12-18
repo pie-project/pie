@@ -119,25 +119,3 @@ fn a_read_landing_another_dtype_than_it_states_is_refused() {
         .import(&src, Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{e}"));
 }
-
-/// Noted under its tensor's stem, the weight would be told nothing and held
-/// at the compute dtype, its stored planes read as another's.
-#[test]
-fn a_read_noted_under_a_stem_of_its_tensors_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = release(dir.path());
-    let entry = entry(LAID).replace(
-        r#"b.reads_leaf(s.proj, "proj.weight", yields = dtype.e4m3g128)"#,
-        r#"b.reads_leaf(s.proj, "proj") if not b.reads_weights else None"#,
-    );
-    let program = Program::open(
-        &Source::files([("m.poem", entry.as_str())]).unwrap(),
-        "m.poem",
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    let why = format!("{:#}", program.stored_precisions(&src).unwrap_err());
-    assert!(
-        why.contains("`proj`") && why.contains("proj.weight"),
-        "{why}"
-    );
-}

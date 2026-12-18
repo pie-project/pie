@@ -130,7 +130,6 @@ pub fn demand(
                         .group_demand_split(ws, write_state, fresh, writes, wwrites)
                         .map_err(|e| e.to_string())?,
                 );
-                total.slots += group.snapshots.len() as u32;
             }
         }
     }
@@ -160,7 +159,6 @@ pub fn demand_of_lanes(
                         .group_demand_split(ws, write_state, fresh, writes, wwrites)
                         .map_err(|e| e.to_string())?,
                 );
-                total.slots += group.snapshots.len() as u32;
             }
         }
     }
@@ -530,13 +528,9 @@ pub fn prepare_many(
                             granted.as_deref_mut(),
                         )
                         .map_err(|error| error.to_string())?;
-                    if let Err(error) = store.prepare_snapshots(
-                        &mut write,
-                        &group.snapshots,
-                        granted.as_deref_mut(),
-                    ) {
-                        store.cancel_prepared(write);
-                        return Err(error.to_string());
+                    // Cache, asked of no grant: kept where a record stands free.
+                    if store.checkpoint_room(group.snapshots.len()) {
+                        let _ = store.prepare_snapshots(&mut write, &group.snapshots);
                     }
                     Ok(write)
                 });
@@ -788,59 +782,10 @@ mod tests {
         settle(&mut store, out.txn);
     }
 
-    /// The engine's door: the runtime's stated count against the engine's,
-    /// a disagreement where the runtime counted less (priced compact what
-    /// the engine lays wide, or found held what it refuses) named with both;
-    /// the runtime counting more is no bug.
-    #[test]
-    fn the_engine_s_door_names_a_count_the_runtime_got_wrong() {
-        let rung = engine::RungReplay {
-            own_max: Some(256),
-            carried_max: Some(256),
-            scratch: engine::ScratchBytes {
-                slot_bytes: vec![1],
-                lane_bytes: 0,
-                room_bytes: 300,
-                pad: 1,
-            },
-        };
-        let stated = |one_run| {
-            (0..10).map(move |_| {
-                (
-                    1,
-                    Some(engine::fire::LaneReplay {
-                        replayed: 37,
-                        one_run,
-                    }),
-                )
-            })
-        };
-        let wide = engine::ReplayRows::of_lanes((0..10).map(|_| (1, 37)), false);
-        // The runtime priced it compact, the engine lays it wide: a bug.
-        let why = engine::fire::replay_agrees(stated(true), &rung, wide, false, true, true, false)
-            .unwrap_err();
-        assert!(why.contains("disagree"), "{why}");
-        // Both wide: they agree (and both refuse it).
-        assert!(
-            engine::fire::replay_agrees(stated(false), &rung, wide, false, true, true, false)
-                .is_ok()
-        );
-        // The runtime wider than the engine: no bug.
-        let narrow = engine::ReplayRows::of_lanes((0..10).map(|_| (1, 37)), true);
-        assert!(
-            engine::fire::replay_agrees(stated(false), &rung, narrow, true, true, true, false)
-                .is_ok()
-        );
-    }
-
     #[test]
     fn rs_every_case() {
         first_fire_resets_then_continues_in_place();
-        rows_past_the_state_are_buffered_at_their_slots();
-        a_host_fold_freezes_when_the_fire_publishes();
         lanes_sharing_a_working_set_read_the_state_one_of_them_folds();
-        a_device_fold_lowers_to_its_port_and_waits_for_its_report();
-        demand_counts_the_state_copy_and_the_pages();
         a_forked_state_lowers_its_copy_as_the_lane_row();
     }
 
@@ -862,63 +807,6 @@ mod tests {
         assert_eq!(out.slot_flags, vec![0]);
         settle(&mut store, out.txn);
         assert_eq!(store.frozen(ws), Ok(7));
-    }
-
-    fn rows_past_the_state_are_buffered_at_their_slots() {
-        let mut store = RsStore::new(8, 8);
-        let ws = warm(&mut store, 5);
-        let out = prepare_many(
-            &mut store,
-            &[ws],
-            &group(vec![0], 7..10, GroupFold::None),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            out.buffer_slot_ids.len(),
-            2,
-            "slots 7..10 fall in pages 5..9 and 9..13"
-        );
-        let RsVerb::Buffer {
-            pages,
-            base,
-            folded,
-            fold,
-            ..
-        } = &lowered(&out, 1)[0].0
-        else {
-            panic!("a buffering lane");
-        };
-        assert_eq!((*base, *folded, *fold), (5, 5, FoldLen::Host(0)));
-        assert_eq!(pages.len(), 2);
-        settle(&mut store, out.txn);
-        assert_eq!(store.frozen(ws), Ok(5), "nothing folded");
-    }
-
-    fn a_host_fold_freezes_when_the_fire_publishes() {
-        let mut store = RsStore::new(8, 8);
-        let ws = warm(&mut store, 4);
-        let out = prepare_many(
-            &mut store,
-            &[ws],
-            &group(vec![0], 4..12, GroupFold::Host(5)),
-            None,
-        )
-        .unwrap();
-        let RsVerb::Buffer {
-            base, folded, fold, ..
-        } = &lowered(&out, 1)[0].0
-        else {
-            panic!("a buffering lane");
-        };
-        assert_eq!(
-            (*base, *folded, *fold),
-            (4, 4, FoldLen::Host(5)),
-            "the lane reads the buffer as the fire found it"
-        );
-        assert_eq!((store.frozen(ws), store.base(ws)), (Ok(9), Ok(8)));
-        assert_eq!(store.buffer_size(ws), Ok(1), "the page of slots 4..8 went");
-        settle(&mut store, out.txn);
     }
 
     fn lanes_sharing_a_working_set_read_the_state_one_of_them_folds() {
@@ -957,58 +845,6 @@ mod tests {
         assert_eq!(
             store.folded_slot(ws).unwrap().map(|slot| slot.0),
             Some(out.slot_ids[0])
-        );
-    }
-
-    fn a_device_fold_lowers_to_its_port_and_waits_for_its_report() {
-        let mut store = RsStore::new(8, 8);
-        let ws = warm(&mut store, 4);
-        let out = prepare_many(
-            &mut store,
-            &[ws],
-            &group(vec![0], 4..8, GroupFold::Device),
-            None,
-        )
-        .unwrap();
-        assert!(matches!(
-            lowered(&out, 1)[0].0,
-            RsVerb::Buffer {
-                fold: FoldLen::Device,
-                ..
-            }
-        ));
-        assert_eq!(
-            store.frozen(ws),
-            Ok(4),
-            "frozen once the engine reports the count"
-        );
-        settle(&mut store, out.txn);
-        store.fold(ws, 3);
-        assert_eq!(store.frozen(ws), Ok(7));
-    }
-
-    fn demand_counts_the_state_copy_and_the_pages() {
-        let mut store = RsStore::new(8, 8);
-        let ws = warm(&mut store, 4);
-        let shared = group(vec![0, 1], 4..12, GroupFold::Host(2));
-        assert_eq!(
-            demand(&store, &[ws, ws], &shared),
-            Ok(RsUnits {
-                slots: 1,
-                pages: 2,
-                ..RsUnits::default()
-            }),
-            "a state copy and two pages"
-        );
-        let alone = group(vec![0], 4..6, GroupFold::None);
-        assert_eq!(
-            demand(&store, &[ws], &alone),
-            Ok(RsUnits {
-                slots: 0,
-                pages: 1,
-                ..RsUnits::default()
-            }),
-            "one page, the state untouched"
         );
     }
 

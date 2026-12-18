@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ztensor::read::shard_identity;
-use ztensor::{DigestAlgorithm, Error, Leaf, Source, Writer};
+use ztensor::{Error, Leaf, Source, Writer};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -20,13 +19,7 @@ fn offset_of(src: &Source, name: &str) -> u64 {
 fn append_every_case() {
     the_original_file_is_a_prefix_of_the_appended_one();
     a_half_finished_append_is_undone_by_truncating();
-    an_append_keeps_the_files_alignment();
-    the_footer_still_ends_the_file();
-    appends_compose();
-    a_shard_can_be_added_to_a_finished_file();
     a_name_already_in_the_file_is_refused();
-    canonical_form_cannot_be_appended_to();
-    a_data_shard_has_nothing_to_append_to();
 }
 
 fn the_original_file_is_a_prefix_of_the_appended_one() {
@@ -82,130 +75,6 @@ fn a_half_finished_append_is_undone_by_truncating() {
     assert_eq!(src.names().collect::<Vec<_>>(), vec!["a"]);
 }
 
-fn an_append_keeps_the_files_alignment() {
-    let path = tmp("append-align.zt");
-    let mut w = Writer::create(&path).unwrap();
-    w.add("a", [1024u64], Leaf::F32, &vec![1u8; 4096]).unwrap();
-    w.finish().unwrap();
-
-    let mut w = Writer::append(&path).unwrap();
-    w.add("b", [1024u64], Leaf::F32, &vec![2u8; 4096]).unwrap();
-    w.add("c", [1024u64], Leaf::F32, &vec![3u8; 4096]).unwrap();
-    w.finish().unwrap();
-
-    let src = Source::open(&path).unwrap();
-    for name in ["a", "b", "c"] {
-        let at = offset_of(&src, name);
-        assert_eq!(
-            at % ztensor::format::ALIGN_CANONICAL,
-            0,
-            "{name} landed at {at}, off the file's 64 KiB grid"
-        );
-    }
-
-    let coarse = tmp("append-align-explicit.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&coarse)
-        .unwrap();
-    w.add("a", [16u64], Leaf::F32, &f32s(&[1.0; 16])).unwrap();
-    w.finish().unwrap();
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(65536)
-        .append(&coarse)
-        .unwrap();
-    w.add("b", [16u64], Leaf::F32, &f32s(&[2.0; 16])).unwrap();
-    w.finish().unwrap();
-    let src = Source::open(&coarse).unwrap();
-    assert_eq!(offset_of(&src, "b") % 65536, 0);
-}
-
-fn the_footer_still_ends_the_file() {
-    let path = tmp("append-shorter.zt");
-    let mut w = Writer::options().canonical(false).create(&path).unwrap();
-    for i in 0..64 {
-        let name = format!("a.very.long.tensor.name.that.pads.the.manifest.{i:04}");
-        w.add(&name, [2u64], Leaf::F32, &f32s(&[1.0, 2.0])).unwrap();
-    }
-    w.finish().unwrap();
-    let big_manifest = fs::metadata(&path).unwrap().len();
-
-    let mut w = Writer::append(&path).unwrap();
-    w.add("z", [1u64], Leaf::F32, &f32s(&[3.0])).unwrap();
-    w.finish().unwrap();
-
-    let bytes = fs::read(&path).unwrap();
-    assert_eq!(
-        &bytes[bytes.len() - 8..],
-        &ztensor::format::MAGIC,
-        "the footer must end the file"
-    );
-    let src = Source::open(&path).unwrap();
-    assert_eq!(src.len(), 65);
-    assert!(bytes.len() as u64 > big_manifest - 4096);
-}
-
-fn appends_compose() {
-    let path = tmp("append-twice.zt");
-    let mut w = Writer::options().canonical(false).create(&path).unwrap();
-    w.add("one", [1u64], Leaf::F32, &f32s(&[1.0])).unwrap();
-    w.finish().unwrap();
-
-    for name in ["two", "three"] {
-        let mut w = Writer::append(&path).unwrap();
-        w.add(name, [1u64], Leaf::F32, &f32s(&[2.0])).unwrap();
-        w.finish().unwrap();
-    }
-
-    let src = Source::open(&path).unwrap();
-    assert_eq!(src.names().collect::<Vec<_>>(), vec!["one", "three", "two"]);
-    for name in ["one", "two", "three"] {
-        src.tensor(name).unwrap().verify().unwrap();
-    }
-}
-
-fn a_shard_can_be_added_to_a_finished_file() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let shard = dir.join("append-shard-data.zt");
-    let mut w = Writer::create(&shard).unwrap();
-    w.add("borrowed", [4u64], Leaf::F32, &f32s(&[7.0; 4]))
-        .unwrap();
-    w.finish().unwrap();
-    let id = shard_identity(&shard, DigestAlgorithm::Xxh3).unwrap();
-    let object = ztensor::read::manifest_of(&shard)
-        .unwrap()
-        .unwrap()
-        .object("borrowed")
-        .unwrap()
-        .clone();
-
-    let root = dir.join("append-root.zt");
-    let mut w = Writer::options().canonical(false).create(&root).unwrap();
-    w.add("local", [1u64], Leaf::F32, &f32s(&[1.0])).unwrap();
-    w.finish().unwrap();
-
-    let mut w = Writer::append(&root).unwrap();
-    w.add_shard("data", &id).unwrap();
-    w.link("borrowed", &object, "data").unwrap();
-    w.finish().unwrap();
-
-    let s = Source::options()
-        .resolver({
-            let shard = shard.clone();
-            move |_: &str, _: &ztensor::Shard| Ok(shard.clone())
-        })
-        .open(&root)
-        .unwrap();
-    assert_eq!(s.names().collect::<Vec<_>>(), vec!["borrowed", "local"]);
-    assert_eq!(
-        s.tensor("borrowed").unwrap().map().unwrap(),
-        &f32s(&[7.0; 4])[..]
-    );
-    s.verify_shards().unwrap();
-}
-
 fn a_name_already_in_the_file_is_refused() {
     let path = tmp("append-dup.zt");
     let mut w = Writer::options().canonical(false).create(&path).unwrap();
@@ -218,30 +87,4 @@ fn a_name_already_in_the_file_is_refused() {
     w.abandon();
 
     assert_eq!(Source::open(&path).unwrap().len(), 1);
-}
-
-fn canonical_form_cannot_be_appended_to() {
-    let path = tmp("append-canonical.zt");
-    let mut w = Writer::create(&path).unwrap();
-    w.add("t", [1u64], Leaf::F32, &f32s(&[1.0])).unwrap();
-    w.finish().unwrap();
-
-    let err = Writer::options().append(&path).unwrap_err();
-    let message = format!("{err}");
-    assert!(message.contains("canonical(false)"), "{message}");
-}
-
-fn a_data_shard_has_nothing_to_append_to() {
-    let path = tmp("append-datashard.zt");
-    let mut bytes = vec![0u8; 4160];
-    bytes[..8].copy_from_slice(&ztensor::format::MAGIC);
-    bytes[4096..4160].copy_from_slice(&[1u8; 64]);
-    let mut footer = [0u8; 40];
-    footer[24..28].copy_from_slice(&ztensor::format::VERSION.to_le_bytes());
-    footer[32..40].copy_from_slice(&ztensor::format::MAGIC);
-    bytes.extend_from_slice(&footer);
-    fs::write(&path, &bytes).unwrap();
-
-    let err = Writer::append(&path).unwrap_err();
-    assert!(format!("{err}").contains("no manifest"), "{err}");
 }

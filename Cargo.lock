@@ -368,7 +368,6 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "shard",
  "state",
  "tempfile",
  "toml",
@@ -433,11 +432,9 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "serde_json",
  "toml",
  "tracing",
  "ztensor",
- "ztensor-compat",
 ]
 
 [[package]]
@@ -512,7 +509,6 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "pie-dtype",
- "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
@@ -978,7 +974,6 @@ dependencies = [
  "pie-poem-ir",
  "rmp-serde",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2009,7 +2004,6 @@ dependencies = [
  "pie-profile",
  "rustix",
  "serde",
- "serde_json",
  "state",
  "thiserror 2.0.21",
  "tracing",
@@ -4280,7 +4274,6 @@ name = "pie-dtype"
 version = "0.6.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4365,7 +4358,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokenizer",
  "ztensor",
  "ztensor-compat",
 ]
@@ -4533,7 +4525,6 @@ dependencies = [
  "pie-client",
  "pie-poem",
  "pie-poem-compiler",
- "pie-poem-ir",
  "pool",
  "reqwest",
  "runtime",
@@ -4546,7 +4537,6 @@ dependencies = [
  "tempfile",
  "tokenizer",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "transport",
@@ -6215,7 +6205,6 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -6527,7 +6516,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "spm_precompiled",
- "tempfile",
  "tokenizers",
  "unicode-normalization",
  "unicode-segmentation",

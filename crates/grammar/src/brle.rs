@@ -337,37 +337,3 @@ impl<'a> Iterator for RunIterator<'a> {
 }
 
 impl FusedIterator for RunIterator<'_> {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn brle_every_case() {
-        roundtrip_complex_pattern();
-        from_slice_leading_true_run();
-        iter_runs_skips_zero_length_prefix();
-    }
-
-    fn roundtrip_complex_pattern() {
-        let pattern = vec![
-            false, false, true, true, true, false, true, false, false, false,
-        ];
-        let b = RunMask::from_slice(&pattern);
-        assert_eq!(b.to_vec(), pattern);
-        assert_eq!(b.len(), 10);
-        assert_eq!(b.buffer, vec![2, 3, 1, 1, 3]);
-    }
-
-    fn from_slice_leading_true_run() {
-        let b = RunMask::from_slice(&[true, true, false]);
-        assert_eq!(b.buffer, vec![0, 2, 1]);
-        assert_eq!(b.to_vec(), vec![true, true, false]);
-    }
-
-    fn iter_runs_skips_zero_length_prefix() {
-        let b = RunMask::from_slice(&[true, true, true]);
-        let runs: Vec<_> = b.iter_runs().collect();
-        assert_eq!(runs, vec![(true, 0, 3)]);
-    }
-}

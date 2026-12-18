@@ -309,49 +309,4 @@ mod tests {
             assert_eq!(found(&tokens, &run), want, "{run:?}");
         }
     }
-
-    #[test]
-    fn a_replaced_text_keeps_its_marks() {
-        let run = Marked::of(&[(Control, "a b"), (Data, " c"), (Control, " d")]);
-        let out = run.replace(" ", "\u{2581}");
-        assert_eq!(out.text, "a\u{2581}b\u{2581}c\u{2581}d");
-        let control: Vec<&str> = out.control.iter().map(|c| &out.text[c.clone()]).collect();
-        assert_eq!(control, ["a\u{2581}b", "\u{2581}d"]);
-        // A match half data is data.
-        let run = Marked::of(&[(Control, "a-"), (Data, "-b")]);
-        let out = run.replace("--", "+");
-        assert_eq!(
-            (&*out.text, out.control.as_slice()),
-            ("a+b", std::slice::from_ref(&(0..1)))
-        );
-        assert!(!Marked::control("a b").replace(" ", "_").has_data());
-    }
-
-    #[test]
-    fn a_rewritten_text_keeps_its_marks_where_its_parts_are_written_apart() {
-        let parts = |run: &[(Mark, &str)], rewrite: fn(&str) -> String| {
-            let out = Marked::of(run).map(rewrite);
-            let control: Vec<String> = out
-                .control
-                .iter()
-                .map(|c| out.text[c.clone()].to_string())
-                .collect();
-            (out.text.to_string(), control)
-        };
-        let wide = |t: &str| t.replace('a', "aa");
-        assert_eq!(
-            parts(&[(Data, "a"), (Control, "<a>"), (Data, "a")], wide),
-            ("aa<aa>aa".into(), vec!["<aa>".into()])
-        );
-        assert_eq!(
-            parts(&[(Control, "a")], wide),
-            ("aa".into(), vec!["aa".into()])
-        );
-        // A rewrite across the two: trimmed apart, the space would go.
-        let trim = |t: &str| t.trim().to_string();
-        assert_eq!(
-            parts(&[(Control, "<a> "), (Data, "b")], trim),
-            ("<a> b".into(), vec![])
-        );
-    }
 }

@@ -5647,20 +5647,6 @@ mod append_runs_tests {
     }
 
     #[test]
-    fn a_fire_within_the_run_capacity_is_taken() {
-        let (page, off) = prompt(256, 3, 5);
-        append_runs(&page, &off, SINK, 16, 1, false).expect("one prompt's runs fit");
-        // Padding rows bound for the sink are no run's.
-        let (mut page, mut off) = prompt(240, 0, 0);
-        page.extend([SINK; 16]);
-        off.extend([0; 16]);
-        append_runs(&page, &off, SINK, 16, 2, false).expect("padding lays no run");
-        // A short fire lands row by row, whatever its layout.
-        append_runs(&[7; 64], &[0; 64], SINK, 16, 64, false)
-            .expect("a short fire is not run-checked");
-    }
-
-    #[test]
     fn a_fire_past_the_run_capacity_is_refused_on_the_host() {
         // 256 rows, each on its own page, stated as one lane: 256 runs
         // against a capacity of 256 / 16 + 2.

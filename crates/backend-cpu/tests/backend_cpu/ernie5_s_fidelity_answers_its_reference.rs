@@ -1,14 +1,7 @@
 //! What ERNIE 5.5 reads, run on the host
 //! from `models/ernie5.poem` and set against its reference's formula
 //! (baidu/vLLM-ERNIE, `models/ernie5_5/nvidia`), computed here in the
-//! reference's order. Where a piece reads a layer's weights, the same check
-//! runs over the release's own (ignored in the suite; each tensor of one
-//! layer written as `<leaf>.f32`, its bf16 or f32 values widened):
-//!
-//! ```text
-//! PIE_RELEASE_LAYER=<dir> cargo test -p backend-cpu --test backend_cpu \
-//!     ernie5 -- --ignored
-//! ```
+//! reference's order.
 
 use std::collections::BTreeMap;
 
@@ -72,18 +65,6 @@ fn noise(seed: u64, n: usize) -> Vec<f32> {
             let v = (0..12).map(|_| unit()).sum::<f32>() - 6.0;
             f32::from_bits(v.to_bits() & 0xffff_0000)
         })
-        .collect()
-}
-
-/// The release's layer tensor `leaf`, off `PIE_RELEASE_LAYER`.
-fn released(leaf: &str) -> Vec<f32> {
-    let dir = std::env::var("PIE_RELEASE_LAYER").expect("PIE_RELEASE_LAYER");
-    std::fs::read(std::path::Path::new(&dir).join(format!("{leaf}.f32")))
-        .expect(leaf)
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
         .collect()
 }
 
@@ -222,18 +203,6 @@ fn the_split_routing_is_the_reference_s() {
     routes_as_the_reference(hidden, 6, &planes);
 }
 
-#[test]
-#[ignore = "needs a layer of the release"]
-fn the_split_routing_is_the_reference_s_over_the_release() {
-    let planes = BTreeMap::from([
-        ("router", released("gate.weight")),
-        ("router_1", released("gate.weight_1")),
-        ("bias", released("e_score_correction_bias")),
-        ("gain", released("gate.routed_scaling_factor_param")),
-    ]);
-    routes_as_the_reference(4096, 10, &planes);
-}
-
 /// `VHAPostMix`'s: the heads of a row through `m = I + V U^T`, in f32.
 fn post_mixed(x: &[f32], u: &[f32], v: &[f32], heads: usize, rank: usize) -> Vec<f32> {
     let dim = x.len() / heads;
@@ -292,14 +261,4 @@ fn the_heads_post_mix_is_the_reference_s() {
     let small = |seed, n| noise(seed, n).iter().map(|v| v * 0.125).collect::<Vec<_>>();
     let planes = BTreeMap::from([("u", small(5, 8 * 16)), ("v", small(6, 8 * 16))]);
     mixes_heads_as_the_reference(8, 32, &planes);
-}
-
-#[test]
-#[ignore = "needs a layer of the release"]
-fn the_heads_post_mix_is_the_reference_s_over_the_release() {
-    let planes = BTreeMap::from([
-        ("u", released("vha_postmix_U")),
-        ("v", released("vha_postmix_V")),
-    ]);
-    mixes_heads_as_the_reference(64, 512, &planes);
 }

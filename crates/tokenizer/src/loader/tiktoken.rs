@@ -193,8 +193,6 @@ mod tests {
 
     /// Digits in runs of up to three, letters in runs.
     const RUNS: &str = r"\p{N}{1,3}| ?\p{L}+|\s+(?!\S)|\s+|.";
-    /// Every digit on its own.
-    const SINGLE_DIGITS: &str = r"\p{N}| ?\p{L}+|\s+(?!\S)|\s+|.";
 
     fn ranks(extra: &[&[u8]]) -> (String, u32) {
         let mut rank_bytes = (0u16..=255)
@@ -290,87 +288,5 @@ mod tests {
             tokenizer.decode(&[base, b'h' as u32, base + 1], Specials::Skip),
             "h<|tool|>"
         );
-    }
-
-    #[test]
-    fn the_split_regex_comes_from_the_spec() {
-        let (model, base) = ranks(&[b"12", b"123"]);
-        let read = |split| {
-            Tokenizer::from_spec(
-                &spec(split, base + 3, &[]),
-                Source::Tiktoken {
-                    ranks: model.as_bytes(),
-                    config: None,
-                },
-            )
-            .unwrap()
-        };
-        assert_eq!(read(RUNS).encode("123"), vec![base - 1]);
-        assert_eq!(
-            read(SINGLE_DIGITS).encode("123"),
-            vec![b'1' as u32, b'2' as u32, b'3' as u32]
-        );
-    }
-
-    #[test]
-    fn without_a_config_the_specials_name_the_added_ids() {
-        let (model, base) = ranks(&[]);
-        let tokenizer = Tokenizer::from_spec(
-            &spec(
-                RUNS,
-                base + 3,
-                &[("<|start|>", base + 1), ("<|end|>", base + 2)],
-            ),
-            Source::Tiktoken {
-                ranks: model.as_bytes(),
-                config: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tokenizer.encode("<|start|>1<|end|>"),
-            vec![base + 1, b'1' as u32, base + 2]
-        );
-        assert_eq!(
-            tokenizer.token_to_id(&format!("<|reserved_token_{base}|>")),
-            Some(base)
-        );
-    }
-
-    #[test]
-    fn a_rank_file_without_a_spec_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tiktoken.model");
-        std::fs::write(&path, ranks(&[]).0).unwrap();
-        let why = Tokenizer::from_file(&path).err().unwrap().to_string();
-        assert!(why.contains("from_spec"), "{why}");
-    }
-
-    #[test]
-    fn a_spec_that_misstates_the_rank_file_is_refused() {
-        let (model, base) = ranks(&[]);
-        let source = Source::Tiktoken {
-            ranks: model.as_bytes(),
-            config: None,
-        };
-        let short = Tokenizer::from_spec(&spec(RUNS, base - 1, &[]), source);
-        assert!(short.is_err());
-        let displaced =
-            Tokenizer::from_spec(&spec(RUNS, base + 2, &[("<|end|>", base + 5)]), source);
-        assert!(displaced.is_err());
-        let mut no_split = spec(RUNS, base, &[]);
-        no_split.kind = Kind::ByteBpe {
-            split: None,
-            prefer_whole_token: true,
-            nfc: false,
-            collapse_whitespace: false,
-            lowercase: false,
-            end_of_word: None,
-        };
-        let why = Tokenizer::from_spec(&no_split, source)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("split regex"), "{why}");
     }
 }

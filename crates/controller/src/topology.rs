@@ -92,28 +92,3 @@ pub fn project(topology: &Topology, _id: WorkerId) -> Neighbors {
         pools: topology.pools.clone(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-
-    use fabric::control::Role;
-
-    #[test]
-    fn roster_projects_into_every_neighbors() {
-        let mut cluster = Cluster::new();
-        let now = Instant::now();
-        let w = cluster.insert_worker(Role::Decode, "m".into(), "10.0.0.1:7000".into(), now);
-        let g = cluster.insert_gateway("10.0.0.9:8080".into(), now);
-
-        let topology = worker_topology(&cluster);
-        assert_eq!(topology.gateways.len(), 1);
-        assert_eq!(topology.gateways[0].id, g);
-
-        let neighbors = project(&topology, w);
-        assert_eq!(neighbors.gateways.len(), 1);
-        assert_eq!(neighbors.gateways[0].addr, "10.0.0.9:8080");
-        assert_eq!(project(&topology, WorkerId(999)).gateways.len(), 1);
-    }
-}

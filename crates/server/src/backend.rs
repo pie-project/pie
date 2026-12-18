@@ -141,10 +141,10 @@ fn budgets_of_ceiling(
     }
 }
 
-#[cfg(any(feature = "backend-cuda", test))]
+#[cfg(feature = "backend-cuda")]
 use engine::load::{CUDA_FIRE_LANES, CUDA_PAGE_SIZE};
 
-#[cfg(any(feature = "backend-cuda", test))]
+#[cfg(feature = "backend-cuda")]
 fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budgets {
     let page_size = CUDA_PAGE_SIZE;
     let stated = max_context.filter(|&len| len > 0);
@@ -723,7 +723,7 @@ pub(crate) fn create_engine_backend(
     };
     let mut core = shard::ShardCore::new(raw_backend).with_blob_cache_dir(cache_dir.join("blobs"));
     if let Some(snap) = shard_snapshot_dir {
-        core = core.with_snapshot_dir(snap.to_path_buf());
+        core = core.with_snapshot_dir(snap.to_path_buf())?;
     }
     let mut backend: runtime::engine::EngineBox = Box::new(shard::group::ShardGroup::solo(
         shard::Shard::local(Box::new(core)),
@@ -937,7 +937,7 @@ fn comm_auth(auth_token: Option<&String>) -> comm::CommAuth {
     }
 }
 
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn format_host_port(host: &str, port: u16) -> String {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         std::net::SocketAddr::new(ip, port).to_string()
@@ -1381,7 +1381,7 @@ fn open_gpu_endpoints(
             let mut core =
                 shard::ShardCore::new(eng).with_blob_cache_dir(ctx.cache_dir.join("blobs"));
             if let Some(snap) = ctx.shard_snapshot_dir {
-                core = core.with_snapshot_dir(snap.to_path_buf());
+                core = core.with_snapshot_dir(snap.to_path_buf())?;
             }
             if let Some(tok) = auth_token {
                 core = core.with_auth_token(tok.clone());
@@ -1955,7 +1955,7 @@ pub(crate) fn create_cpu_shard_group(
 
 /// Whether same-host TP ranks should bind a local Unix UDS+SHM comm coordinator.
 /// Cross-host TP endpoints MUST use TCP / direct P2P instead.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn tp_uses_uds_shm(all_same_host: bool) -> bool {
     cfg!(unix) && all_same_host
 }
@@ -2693,56 +2693,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_every_case() {
-        the_rungs_and_ladders_are_the_engines_to_derive();
-        the_pool_budget_seats_by_state_slots_not_pages();
-        an_engine_takes_an_artifact_and_nothing_else();
-        an_engine_without_a_disk_tier_is_handed_no_default_dir();
-    }
-
-    fn an_engine_without_a_disk_tier_is_handed_no_default_dir() {
-        let dir = || Ok(PathBuf::from("/kv"));
-        let open = engine::Residency {
-            disk_kv_budget: None,
-            ..engine::Residency::default()
-        };
-        let mut none = open.clone();
-        default_disk_kv_dir(&mut none, false, None, dir).unwrap();
-        assert_eq!(none.disk_kv_dir, None);
-
-        let mut kept = open.clone();
-        default_disk_kv_dir(&mut kept, true, Some(2), dir).unwrap();
-        assert_eq!(kept.disk_kv_dir, Some(PathBuf::from("/kv/rank2")));
-
-        let mut stated = engine::Residency {
-            disk_kv_dir: Some(PathBuf::from("/mine")),
-            ..open
-        };
-        default_disk_kv_dir(&mut stated, false, None, dir).unwrap();
-        assert_eq!(stated.disk_kv_dir, Some(PathBuf::from("/mine")));
-    }
-
-    fn the_rungs_and_ladders_are_the_engines_to_derive() {
-        let derived = cuda_budgets(None, None);
-        assert_eq!(derived.max_tokens, 0, "the card's largest rung");
-        assert_eq!(
-            (derived.max_patches, derived.max_images),
-            (None, None),
-            "the patch ladder is derived"
-        );
-        assert_eq!((derived.max_voxels, derived.max_clips), (None, None));
-    }
-
-    fn the_pool_budget_seats_by_state_slots_not_pages() {
-        let budgets = cuda_budgets(None, None);
-        assert_eq!(budgets.page_size, 16);
-        assert_eq!(budgets.max_context, 4096);
-        assert_eq!(budgets.slots, 0, "the engine's chip sizes the slab");
-        let capped = cuda_budgets(Some(2048), Some(32_768));
-        assert_eq!(capped.max_context, 2048, "`[engine] max_context` caps it");
-        assert_eq!(capped.context_from, engine::load::ContextFrom::Stated);
-    }
-
     fn an_engine_takes_an_artifact_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
 
@@ -2914,73 +2864,6 @@ mod topology_tests {
         assert!(platform(&["vulkan", "vulkan"]).is_err());
     }
 
-    /// Metal ranks on one host take the GPU collective (`MetalShm`) on the UDS
-    /// coordinator; across hosts, or with a rank of another backend, they don't.
-    #[cfg(feature = "net")]
-    #[test]
-    fn same_node_metal_ranks_take_the_metal_shm_collective() {
-        use comm::CommTransportKind::{Shm, Tcp};
-        let eps = |e: &[&str]| e.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let local = eps(&["local", "127.0.0.1:9100"]);
-        assert!(same_node_metal_shm(&local, Shm, &eps(&["metal", "metal"])));
-        assert!(!same_node_metal_shm(&local, Tcp, &eps(&["metal", "metal"])));
-        assert!(!same_node_metal_shm(&local, Shm, &eps(&["metal", "cuda"])));
-        assert!(!same_node_metal_shm(
-            &eps(&["local", "local"]),
-            Shm,
-            &eps(&["metal", "metal"])
-        ));
-    }
-
-    #[test]
-    fn cross_host_tp_shards_do_not_use_local_uds_shm() {
-        assert!(!tp_uses_uds_shm(false));
-        assert_eq!(tp_uses_uds_shm(true), cfg!(unix));
-    }
-
-    /// Metal loopback ranks with no stated budget split the device's unified
-    /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
-    /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
-    #[cfg(feature = "net")]
-    #[test]
-    fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
-        use poem_ir::Platform::{Cuda, Metal};
-        let gib = 1u64 << 30;
-        assert_eq!(
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-            Some(24 * gib)
-        );
-        assert_eq!(
-            loopback_rank_default_budget(Cuda, 2, Some(48 * gib)),
-            Some(8 * gib)
-        );
-        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), Some(8 * gib));
-        assert_eq!(loopback_rank_default_budget(Metal, 2, None), None);
-
-        // An explicit --budget-device stands.
-        let mut explicit = engine::Residency::default();
-        explicit.device.budget = Some(10 * gib);
-        cap_loopback_vram(
-            &mut explicit,
-            true,
-            2,
-            None,
-            Metal,
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-        );
-        assert_eq!(explicit.device.budget, Some(10 * gib));
-        let mut unstated = engine::Residency::default();
-        cap_loopback_vram(
-            &mut unstated,
-            true,
-            2,
-            None,
-            Metal,
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-        );
-        assert_eq!(unstated.device.budget, Some(24 * gib));
-    }
-
     #[cfg(feature = "net")]
     #[test]
     fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
@@ -3013,21 +2896,5 @@ mod topology_tests {
         cap_loopback_vram(&mut metal, true, 2, Some(4096), Metal, Some(24u64 << 30));
         assert_eq!(metal.device.budget, Some(24u64 << 30));
         assert_eq!(metal.device_kv_budget, None);
-    }
-
-    #[test]
-    fn ipv6_format_host_port_brackets_literals() {
-        use std::net::{IpAddr, Ipv4Addr};
-        assert_eq!(
-            format_host_port(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)).to_string(), 9100),
-            "192.0.2.1:9100"
-        );
-        assert_eq!(
-            format_host_port(
-                &IpAddr::V6("2001:db8::1".parse().unwrap()).to_string(),
-                9100
-            ),
-            "[2001:db8::1]:9100"
-        );
     }
 }

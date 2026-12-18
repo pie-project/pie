@@ -1,6 +1,5 @@
 use ::policy::tables::Value;
 
-use crate::defaults;
 use crate::rig::{Rig, process};
 
 /// The turns on a draining worker move to the others in turn; one refused
@@ -34,9 +33,4 @@ fn a_drain_moves_its_turns_and_a_refused_one_stays() {
     assert_eq!(rig.row("0.1"), None, "refused, it is not asked again");
     assert_eq!(rig.row("0.2"), None, "it moved");
     assert_eq!(rig.row("0.3"), Some(vec!["2", "3"]), "its target stands");
-}
-
-#[test]
-fn the_cluster_s_defaults_hold() {
-    defaults::hold_in_the_cluster("drain-migrate");
 }

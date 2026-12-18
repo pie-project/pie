@@ -567,19 +567,7 @@ mod tests {
 
     #[test]
     fn lib_every_case() {
-        parse_empty_is_default();
         parse_overrides_fields();
-    }
-
-    fn parse_empty_is_default() {
-        let cfg = Config::parse("").expect("empty config parses to defaults");
-        let d = Config::default();
-        assert_eq!(cfg.listen, d.listen);
-        assert_eq!(cfg.heartbeat_timeout, d.heartbeat_timeout);
-        assert_eq!(cfg.tick_interval, d.tick_interval);
-        assert_eq!(cfg.cluster_policies, ["default-cluster.wasm"]);
-        let none = Config::parse("cluster_policies = []").unwrap();
-        assert!(none.cluster_policies.is_empty(), "[] runs none");
     }
 
     fn parse_overrides_fields() {

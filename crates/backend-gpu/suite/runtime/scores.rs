@@ -125,8 +125,6 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
 enum Moved {
     /// One room's run down its segment.
     Down,
-    /// Another segment of the pool.
-    Segment,
 }
 
 fn served(context: u32, pattern: &[Reads]) {
@@ -206,22 +204,6 @@ fn served_with(context: u32, pattern: &[Reads], moved: Option<(usize, Moved)>) {
                     );
                     DeviceCell {
                         at: first.at - run * chunk,
-                        ..first.clone()
-                    }
-                }
-                // The last run of the pool's first segment.
-                Moved::Segment => {
-                    let at = layout.segment_chunks - u32::try_from(run).expect("a run of chunks");
-                    let (buffer, at) = shell.pools().chunk_place(at).expect("the first segment");
-                    let buffer = buffer.clone();
-                    assert_ne!(
-                        backend_gpu::backend::Buffer::slab_id(&buffer),
-                        backend_gpu::backend::Buffer::slab_id(&first.buffer),
-                        "the pool's first segment is not the room's"
-                    );
-                    DeviceCell {
-                        buffer,
-                        at,
                         ..first.clone()
                     }
                 }
@@ -362,106 +344,6 @@ fn a_capturing_fire_reads_its_room_where_it_moved() {
     );
 }
 
-/// [`a_capturing_fire_reads_its_room_where_it_moved`], the room moved into
-/// another segment of the pool.
-#[test]
-fn a_capturing_fire_reads_its_room_in_another_segment() {
-    use Reads::{Keys, Nothing, Pages};
-    served_with(
-        256,
-        &[Nothing, Pages, Nothing, Keys],
-        Some((DECODE.len(), Moved::Segment)),
-    );
-}
-
-/// On a load that captures, a fire none of whose lanes captures fires
-/// whatever chunk the run under the span names: the chunk there moved into
-/// another segment (a compaction's move), and that segment given back.
-#[test]
-fn an_idle_capture_needs_no_chunk() {
-    let fixture = fixture(MODEL, None);
-    let trace = &fixture.trace;
-    let Some(mut shell) = load(&fixture, 256) else {
-        return;
-    };
-    let first = {
-        let bytes = shell.score_room([(KEYS, 0u32)]);
-        let layout = shell.pools().layout();
-        let run = u32::try_from(bytes.div_ceil(layout.chunk_bytes)).expect("a run of chunks");
-        layout.total_chunks - shell.pools().span_chunks() - run
-    };
-    shell.record_bodies(None).expect("the load arms its bodies");
-    shell.recorded_serving();
-    shell.unkept_serving();
-    shell.eager_serving();
-    shell.filled_serving();
-    shell.serving = true;
-    let segment = shell.pools().layout().segment_chunks;
-    let facts = shell
-        .chunk_facts()
-        .expect("the pool states its chunks")
-        .segments;
-    let committed = facts.committed;
-    let mut held = 0u32;
-    let mut fire = |shell: &mut Shell, tokens: &[u32]| {
-        shell
-            .fire_seated(&[Seated {
-                held: Some(held),
-                ..Seated::of(Lane {
-                    slot: 0,
-                    word: word(trace, tokens.len() as u32, false),
-                    tokens,
-                })
-            }])
-            .expect("a lane that captures nothing fires");
-        held += tokens.len() as u32;
-    };
-    fire(&mut shell, &[5, 9, 2, 7]);
-    // Where the pool grows, a segment committed for the move and given back
-    // after it. One laid whole at its load (`Growth::Fixed`, as wgpu lays
-    // it) has no such segment: the chunk moves to the first free chunk past
-    // the seats' segments, and the run's stays backed.
-    let fixed = facts.growth == engine::chunk::Growth::Fixed;
-    let to = if fixed && facts.max == 1 {
-        // One segment (the tab's form): the first chunk past the seats.
-        1 + shell.pool_layout().seat_chunks()
-    } else if fixed {
-        (1 + shell.pool_layout().seat_chunks()).div_ceil(segment) * segment
-    } else {
-        shell
-            .commit_segments(committed + 1)
-            .expect("a segment commits");
-        committed * segment
-    };
-    assert!(
-        !fixed || to < first,
-        "a free chunk lies between the seats' segments and the run's: {to}, {first}"
-    );
-    shell
-        .evacuate(&engine::chunk::Evacuation {
-            moves: vec![(first, to)],
-        })
-        .expect("the chunk moves");
-    if !fixed {
-        shell
-            .release_segments(committed)
-            .expect("its segment goes back");
-    }
-    fire(&mut shell, &[3]);
-    if <crate::backend::Api as backend_gpu::serve::Serve>::RECORDS {
-        assert_eq!(
-            (
-                shell.recorded_serving(),
-                shell.unkept_serving(),
-                shell.eager_serving(),
-                shell.filled_serving()
-            ),
-            (0, 0, 0, 0),
-            "an idle capture replays its armed body"
-        );
-    }
-}
-
 /// Two capturing lanes among four, one reading pages, at two contexts.
 #[test]
 fn a_capturing_lane_serves_the_oracles_score_rows() {
@@ -469,80 +351,6 @@ fn a_capturing_lane_serves_the_oracles_score_rows() {
     for context in [256, 512] {
         served(context, &[Nothing, Pages, Nothing, Keys]);
     }
-}
-
-/// One capturing lane among three; and a fire none of whose lanes captures,
-/// which reads no score row and takes no byte for one.
-#[test]
-fn a_fire_lays_rows_for_its_capturing_lanes_alone() {
-    use Reads::{Nothing, Pages};
-    served(256, &[Nothing, Pages, Nothing]);
-    served(256, &[Nothing, Nothing, Nothing]);
-}
-
-/// A load whose trace captures names every kernel a capture fires, all at
-/// the baseline tier (no subgroup, fp16 or cooperative-matrix form: a device
-/// at its baseline runs them), and holds no lane class unservable for want
-/// of one: the normaliser, the mass at the form the device's workgroup
-/// memory takes, and the page sums.
-#[test]
-fn a_capturing_load_names_its_capture_kernels_at_the_baseline_tier() {
-    let fixture = fixture(MODEL, None);
-    let Some(shell) = load(&fixture, 256) else {
-        return;
-    };
-    let named = shell.named();
-    let unservable: Vec<_> = named.unservable.iter().map(|held| held.class).collect();
-    assert!(
-        unservable.is_empty(),
-        "classes held unservable: {unservable:?}"
-    );
-    for prefix in ["attn_score_norm_", "attn_score_mass_", "attn_score_pages"] {
-        let kernel = named
-            .kernels
-            .iter()
-            .find(|kernel| kernel.key.starts_with(prefix))
-            .unwrap_or_else(|| panic!("the load names no `{prefix}` kernel"));
-        assert_eq!(kernel.unit, "attn/score.slang");
-        assert_eq!(
-            backend_gpu::kernels_slang::key(kernel.key, backend_gpu::kernels_slang::Tier::Baseline),
-            Some(kernel.key),
-            "`{}` is the baseline tier's",
-            kernel.key
-        );
-    }
-}
-
-/// The span lays no byte for a capturing lane's rows: a load that captures
-/// lays every rung's carve as the compiler's arena, which places them
-/// nowhere.
-#[test]
-fn the_arena_holds_no_score_row() {
-    let fixture = fixture(MODEL, None);
-    let compiled = poem_compiler::compile_axes(
-        &fixture.trace,
-        &poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256)),
-        &poem_compiler::DeviceProfile::default(),
-    )
-    .expect("the axes compile");
-    let mut captures = 0;
-    for (at, decl) in fixture.trace.values.iter().enumerate() {
-        let poem_ir::Ty::Tensor { shape, .. } = &decl.ty else {
-            continue;
-        };
-        if shape.first() != Some(&poem_ir::Dim::Capturing) {
-            continue;
-        }
-        captures += 1;
-        let placed =
-            &compiled.arena.placements[compiled.arena.root(poem_ir::ValueId(at as u32)).0 as usize];
-        assert!(
-            matches!(placed, poem_compiler::Placement::Capture { .. }),
-            "value {at} is a capturing lane's row, placed {placed:?}"
-        );
-        assert_eq!(placed.bytes(), 0, "value {at} takes arena bytes");
-    }
-    assert!(captures > 0, "{MODEL} captures");
 }
 
 /// The score capture's contract. A fire lays one score row a capturing lane

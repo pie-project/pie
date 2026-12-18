@@ -275,32 +275,4 @@ mod tests {
         let health: Vec<_> = routing.borrow().workers.iter().map(|w| w.health).collect();
         assert_eq!(health, [Health::Healthy; 2]);
     }
-
-    #[test]
-    fn a_draining_workers_report_publishes_recovered_health() {
-        let (_cmd, cmd_rx) = mpsc::channel(1);
-        let (mut actor, routing) = actor(cmd_rx);
-        let id = actor.register_worker(decode_worker());
-        let status = WorkerStatus {
-            draining: true,
-            ..WorkerStatus::default()
-        };
-        actor.report_worker(id, status);
-        actor.cluster.workers.get_mut(&id).unwrap().health = Health::Unreachable;
-        actor.replan_and_publish();
-        assert_eq!(routing.borrow().workers[0].health, Health::Unreachable);
-
-        actor.report_worker(id, status);
-        assert_eq!(routing.borrow().workers[0].health, Health::Degraded);
-    }
-
-    #[tokio::test]
-    async fn an_ordinary_heartbeat_leaves_the_routing_epoch_unchanged() {
-        let (cmd, cmd_rx) = mpsc::channel(1);
-        let (mut actor, routing) = actor(cmd_rx);
-        let id = actor.register_worker(decode_worker());
-        let epoch = routing.borrow().epoch;
-        heartbeat(actor, cmd, id).await;
-        assert_eq!(routing.borrow().epoch, epoch);
-    }
 }

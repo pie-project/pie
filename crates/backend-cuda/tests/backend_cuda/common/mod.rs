@@ -21,6 +21,7 @@ pub use require_device::require_device;
 /// process holds of its card ([`past_held`]) until the load is up: a budget
 /// counts all the process holds there, and the tests run as its threads,
 /// so another budgeted load beside it would take its room.
+#[cfg(feature = "device")]
 #[allow(
     clippy::disallowed_methods,
     reason = "the lock guards no data, so a test that panicked holding it left nothing half-made"
@@ -34,6 +35,7 @@ pub fn budgeted_load() -> std::sync::MutexGuard<'static, ()> {
 /// A budget of `room` past what this process holds of device `ordinal`
 /// now: what the tests running beside this one hold there is theirs, not
 /// this load's room. Taken under [`budgeted_load`]'s turn.
+#[cfg(feature = "cuda")]
 pub fn past_held(ordinal: i32, room: u64) -> engine::Allowance {
     backend_cuda::device::ctx::bind_thread(ordinal).expect("the device binds");
     let held = backend_cuda::device::own::used_now().expect("the card reports what it holds");
@@ -53,6 +55,7 @@ pub fn fnv(name: &str) -> u64 {
 }
 
 /// `value` rounded to the nearest bf16, ties to even.
+#[cfg(feature = "device")]
 pub fn bf16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let rounding = 0x7fff + ((bits >> 16) & 1);

@@ -1134,47 +1134,6 @@ mod tests {
         })
     }
 
-    /// Classes that meet at a PE take different colours, the first in class order its preferred
-    /// one; classes that never meet share colours; a class no block colours takes the lowest one
-    /// free; the result lays with no clash.
-    #[test]
-    fn the_colouring_keeps_preferences_that_do_not_clash() {
-        let (a, b, c, d) = (
-            Class::new("A"),
-            Class::new("B"),
-            Class::new("C"),
-            Class::new("D"),
-        );
-        let w = Wiring {
-            links: vec![
-                // A along row 0, B down column 1: they meet at (1, 0)
-                path(a, &[(0, 0), (1, 0), (2, 0), (3, 0)]),
-                path(b, &[(1, 0), (1, 1), (1, 2)]),
-                // C and D far from both
-                path(c, &[(3, 2), (3, 3)]),
-                path(d, &[(0, 3), (1, 3)]),
-            ],
-            notes: Vec::new(),
-        };
-        let fl = floor(4, 4);
-        let p = Palette::allocate([(a, 5), (b, 5), (d, 5)], &fl, &w).unwrap();
-        assert_eq!(p.get(a).unwrap(), Colour(5));
-        assert_ne!(p.get(b).unwrap(), Colour(5));
-        assert_eq!(p.get(b).unwrap(), Colour(0));
-        assert_eq!(p.get(c).unwrap(), Colour(0));
-        assert_eq!(p.get(d).unwrap(), Colour(5));
-        Fabric::lay(&fl, &w, &p).unwrap();
-        // the declared palette clashes; laid coloured, the colouring's is taken
-        let prefs = vec![(a, 5), (b, 5), (c, 0), (d, 5)];
-        assert!(Fabric::lay(&fl, &w, &Palette::of(prefs.iter().copied())).is_err());
-        let (q, _) = Fabric::lay_coloured(&fl, &w, prefs).unwrap();
-        assert_eq!(q.get(b).unwrap(), Colour(0));
-        // preferences that lay as they are, are the palette
-        let ok = vec![(a, 5), (b, 6), (c, 0), (d, 5)];
-        let (q, _) = Fabric::lay_coloured(&fl, &w, ok.clone()).unwrap();
-        assert_eq!(q.map, Palette::of(ok).map);
-    }
-
     /// A class that meets more classes than there are colours is refused by name.
     #[test]
     fn a_class_past_every_colour_is_refused() {

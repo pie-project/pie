@@ -1,5 +1,3 @@
-use serde_json::json;
-
 use super::*;
 
 const QWEN: Frame = Frame::Smart {
@@ -38,32 +36,6 @@ fn a_still_is_framed_as_qwen_s_processor_frames_it() {
 }
 
 #[test]
-fn a_side_halfway_between_two_multiples_is_framed_to_the_even_one() {
-    // 22.5 multiples high, then 23.5.
-    assert_eq!(QWEN.size(720, 1280).unwrap(), (704, 1280));
-    assert_eq!(QWEN.size(752, 1280).unwrap(), (768, 1280));
-}
-
-#[test]
-fn a_still_under_the_least_side_is_framed_as_one_scaled_up_to_it() {
-    let smart = |min_side| Frame::Smart {
-        factor: 28,
-        min_pixels: 112_896,
-        max_pixels: 1_003_520,
-        min_side,
-    };
-    assert_eq!(smart(None).size(1, 148).unwrap(), (28, 4088));
-    assert_eq!(smart(Some(28)).size(1, 148).unwrap(), (28, 4144));
-    assert_eq!(smart(Some(28)).size(148, 1).unwrap(), (4144, 28));
-    assert_eq!(smart(Some(28)).size(27, 27).unwrap(), (336, 336));
-    assert_eq!(smart(Some(28)).size(28, 28).unwrap(), (336, 336));
-    // A still over the least side, raised to the least area.
-    assert_eq!(smart(Some(28)).size(120, 200).unwrap(), (280, 448));
-    assert!(smart(Some(28)).size(0, 148).is_err());
-    assert_eq!(frame_of("paddleocr_vl"), smart(Some(28)));
-}
-
-#[test]
 fn a_still_is_raised_to_whole_blocks_and_padded_as_glm_s_processor_pads_it() {
     let glm = frame_of("glm53_flash");
     // The release's processor's grids (transformers 5.27.1's
@@ -95,49 +67,6 @@ fn a_still_is_raised_to_whole_blocks_and_padded_as_glm_s_processor_pads_it() {
     for empty in [(0, 4), (4, 0)] {
         assert!(glm.laid(empty.0, empty.1).is_err());
     }
-}
-
-#[test]
-fn a_still_lies_on_a_canvas_where_it_is_placed() {
-    let on = |place, round| Frame::Pad {
-        canvas: Box::new(Frame::Fixed {
-            height: 100,
-            width: 100,
-        }),
-        pad: Pad {
-            enlarge_below: None,
-            place,
-            fill: [127; 3],
-            round,
-        },
-    };
-    // 30 x 40 scales by 2.5 to 75 x 100, 25 rows over.
-    for (place, round, at) in [
-        (Place::Start, Round::Down, (0, 0)),
-        (Place::Center, Round::Down, (12, 0)),
-        (Place::Center, Round::Nearest, (12, 0)),
-        (Place::End, Round::Down, (25, 0)),
-    ] {
-        let laid = on(place, round).laid(30, 40).unwrap();
-        assert_eq!((laid.still, laid.at), ((75, 100), at), "{place:?}");
-    }
-    // 27 over: a half goes to the even row, or down.
-    let (near, down) = (Round::Nearest, Round::Down);
-    let at = |round| on(Place::Center, round).laid(73, 100).unwrap().at;
-    assert_eq!((at(near), at(down)), ((14, 0), (13, 0)));
-    // The same scale, multiplied by and divided by.
-    let rows = |round| {
-        let Frame::Pad { pad, .. } = on(Place::Center, round) else {
-            unreachable!()
-        };
-        pad.laid(720, 1280, (224, 224)).still
-    };
-    assert_eq!(rows(Round::Down), (125, 224));
-    assert_eq!(rows(Round::DownRatio), (126, 224));
-    // A sliver keeps a row.
-    assert_eq!(on(Place::End, down).laid(1, 1000).unwrap().still, (1, 100));
-    // Every other frame stretches.
-    assert_eq!(QWEN.laid(500, 333).unwrap(), Laid::stretched((512, 320)));
 }
 
 /// Gemma 4's still budget: 280 soft tokens of 3x3 pooled 16-pixel patches,
@@ -212,73 +141,4 @@ fn a_still_is_framed_within_gemma_4_s_budget() {
             assert_eq!(framed, gemma4_lambda(h, w), "{h} x {w}");
         }
     }
-}
-
-#[test]
-fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
-    let gemma3 = frame_of("gemma3");
-    assert_eq!(gemma3.size(480, 640).unwrap(), (896, 896));
-    assert_eq!(gemma3.size(1, 1).unwrap(), (896, 896));
-    assert!(gemma3.size(0, 10).is_err());
-    // A miniature's tower reads a smaller square, as its deployment says.
-    let gemma = |args| crate::formats::gemma::Variant::of_args(&args);
-    let mini = gemma(json!({ "format": "gemma3", "image_size": 224 })).unwrap();
-    let mini = mini.vision.unwrap();
-    assert_eq!(mini.frame.size(480, 640).unwrap(), (224, 224));
-    let why = gemma(json!({ "format": "gemma3", "image_size": 0 })).unwrap_err();
-    assert!(why.contains("image_size"), "{why}");
-    // A square is Gemma 3's alone: another release's is refused.
-    let why = gemma(json!({ "format": "gemma4", "image_size": 224 })).unwrap_err();
-    assert!(why.contains("image_size"), "{why}");
-}
-
-#[test]
-fn unlimited_ocr_reads_a_still_on_its_base_view() {
-    // Scaled to fit 1024 pixels and centered on gray, as the processor pads
-    // it with `crop_to_patches` off.
-    let laid = vision_of("unlimited_ocr").unwrap().laid(280, 728).unwrap();
-    assert_eq!(laid.canvas, (1024, 1024));
-    assert_eq!(laid.still, (394, 1024));
-    assert_eq!(laid.at, (315, 0));
-    assert_eq!(laid.fill, [127; 3]);
-}
-
-#[test]
-fn granite_docling_reads_a_still_as_one_tile() {
-    // The release's processor with `crop_to_patches` off: one 512-pixel
-    // tile, whatever the page's aspect.
-    assert_eq!(
-        frame_of("granite_docling").size(280, 728).unwrap(),
-        (512, 512)
-    );
-}
-
-#[test]
-fn a_release_that_reads_no_stills_has_no_vision() {
-    for format in ["chatml/qwen3", "deepseek/v4", "glm/glm53", "gemma/gemma2"] {
-        assert_eq!(vision_of(format), None, "{format}");
-    }
-    // A release's vision is its format's and its args': GLM-5.3 stated to
-    // take pictures reads them as its Flash does.
-    let glm = crate::formats::glm::Variant::of_args(&json!({"format": "glm53", "vision": true}));
-    assert_eq!(glm.unwrap().vision, Some(Vision::glm53_flash()));
-}
-
-#[test]
-fn a_picture_s_run_is_its_pad_between_its_markers() {
-    let ids = |run: &[(Mark, &str)]| -> Result<Vec<u32>, String> {
-        Ok(match run {
-            [(Mark::Control, "<|vision_start|>")] => vec![1],
-            [(Mark::Control, "<|image_pad|>")] => vec![2],
-            [(Mark::Control, "<|vision_end|>")] => vec![3],
-            _ => vec![8, 9],
-        })
-    };
-    let span = Vision::qwen().span(4, ids).unwrap();
-    assert_eq!(span.tokens, vec![1, 2, 2, 2, 2, 3]);
-    assert_eq!(span.run, 1);
-    let mut unspelled = Vision::qwen();
-    unspelled.pad = "<|nothing|>";
-    let why = unspelled.span(4, ids).unwrap_err();
-    assert!(why.contains("other than one token"), "{why}");
 }

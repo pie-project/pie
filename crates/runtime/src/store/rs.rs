@@ -7,6 +7,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::inferlet::process::ProcessId;
+use crate::policy::retention::{Installed, Keys};
 use crate::rt::Instant;
 
 use crate::store::chunks::{ShapePool, StorePools};
@@ -895,13 +896,6 @@ impl RsStore {
         }
     }
 
-    /// The disk rows parked state holds.
-    #[must_use]
-    #[cfg(test)]
-    pub fn disk_rows(&self) -> usize {
-        self.disk.as_ref().map_or(0, |disk| disk.rows.len())
-    }
-
     /// The refs of an off-device row (a host row, or a disk row), by shape.
     fn row_refs(&self, id: RsSlotId) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
         if self.is_disk(id) {
@@ -1457,6 +1451,11 @@ impl RsStore {
     /// then least recently used: a checkpoint has no lower tier to move to,
     /// and cached state yields to running work whatever its key.
     pub fn reclaim_cache(&mut self, keys: impl crate::policy::retention::Keys) -> usize {
+        self.reclaim_checkpoints(keys, false)
+    }
+
+    /// [`Self::reclaim_cache`], where `at_rest` of those no fire in flight reads.
+    pub fn reclaim_checkpoints(&mut self, keys: impl Keys, at_rest: bool) -> usize {
         if self.checkpoints.is_empty() {
             return 0;
         }
@@ -1476,7 +1475,8 @@ impl RsStore {
             let Some(ws) = self.working_sets.get(entry.snapshot) else {
                 continue;
             };
-            if Self::slots(ws).any(|id| !live.contains(&id)) {
+            let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
+            if Self::slots(ws).any(|id| !live.contains(&id)) && !(at_rest && read()) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
@@ -1563,13 +1563,13 @@ impl RsStore {
         self.fork(ws).map(Some)
     }
 
-    /// Whether a checkpoint is taken now: a checkpoint is cache, and its
+    /// Whether `saves` checkpoints are taken now: a checkpoint is cache, and its
     /// set's next write copies the state it shares to a fresh record. Taken
     /// only while the device holds a free record for that copy beyond the
     /// copies already owed (a record each that two or more hold), so cache
     /// never leaves running work short of a record: under that pressure the
-    /// state is written in place and nothing is kept.
-    pub fn checkpoint_room(&self) -> bool {
+    /// state is written in place and nothing is kept. Idle saves at rest yield.
+    pub fn checkpoint_room(&mut self, saves: usize) -> bool {
         if self.slots.capacity() == 0 {
             return true;
         }
@@ -1578,7 +1578,8 @@ impl RsStore {
             .iter()
             .filter(|&(&id, &count)| count > 1 && !self.is_page(id) && !self.is_host(id))
             .count();
-        self.slots.available() > owed
+        self.slots.available() >= owed + saves
+            || self.reclaim_checkpoints(Installed, true) > 0 && self.checkpoint_room(saves)
     }
 
     /// Keeps `snapshot`, a hidden working set no process holds, as `key`.
@@ -2244,7 +2245,6 @@ impl RsStore {
         &mut self,
         prepared: &mut RsPreparedWrite,
         rows: &[u32],
-        reserved: Option<&mut RsGrant>,
     ) -> Result<(), RsError> {
         if rows.is_empty() {
             return Ok(());
@@ -2254,25 +2254,11 @@ impl RsStore {
             pages: 0,
             ..RsUnits::default()
         };
-        let slots: Vec<RsSlotId> = match reserved {
-            Some(granted) if granted.slots.len() >= rows.len() => {
-                granted.slots.drain(..rows.len()).collect()
-            }
-            Some(granted) => {
-                return Err(RsError::GrantMismatch {
-                    required: need,
-                    granted: granted.units(),
-                });
-            }
-            None => {
-                self.alloc(need)
-                    .ok_or(RsError::OutOfSlots {
-                        requested: need,
-                        available: self.available(),
-                    })?
-                    .0
-            }
-        };
+        let available = self.available();
+        let (slots, ..) = self.alloc(need).ok_or(RsError::OutOfSlots {
+            requested: need,
+            available,
+        })?;
         if let Some(touch) = self.inflight.get_mut(&prepared.seq) {
             touch.writes.extend(&slots);
             self.touch_ids(prepared.seq, slots.iter().copied());

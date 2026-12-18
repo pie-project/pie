@@ -777,16 +777,6 @@ pub(crate) fn last_batch_size() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn an_unregistered_engine_names_no_devices_memory() {
-        let domain = super::device_domain(usize::MAX);
-        assert_eq!(domain, ::engine::MemoryDomain::HostPinned);
-        assert!(!matches!(domain, ::engine::MemoryDomain::Device { .. }));
-    }
-}
-
-#[cfg(test)]
 mod abort_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};

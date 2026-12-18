@@ -41,9 +41,5 @@ wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]
 cerebras = ["dep:backend-cerebras"]
 
-[dev-dependencies]
-# Tests read releases as `ztensor import` does.
-checkpoint = { path = "../checkpoint", features = ["import"] }
-
 [lints]
 workspace = true

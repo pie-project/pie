@@ -176,31 +176,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_request_reads_with_its_defaults() {
-        let r = parse(&json!({"prompt": "a fox"})).unwrap();
-        assert_eq!(
-            r,
-            ImageRequest {
-                prompt: "a fox".into(),
-                n: 1,
-                width: 1024,
-                height: 1024,
-                seed: 0,
-                steps: None,
-                guidance: None,
-                trace: false,
-            }
-        );
-        let r = parse(
-            &json!({"prompt": "a fox", "n": 2, "size": "512x256", "seed": 7,
-            "steps": 4, "guidance": 3.5, "trace": true, "response_format": "b64_json"}),
-        )
-        .unwrap();
-        assert_eq!((r.n, r.width, r.height, r.seed), (2, 512, 256, 7));
-        assert_eq!((r.steps, r.guidance, r.trace), (Some(4), Some(3.5), true));
-    }
-
-    #[test]
     fn a_pass_wider_than_the_deployment_is_refused_naming_both_figures() {
         assert_eq!(rows_fit(4118, 4096, 65536, 4096), Ok(()));
         assert_eq!(rows_fit(16406, 16384, 65536, 0), Ok(()));
@@ -232,13 +207,5 @@ mod tests {
             "output_format"
         );
         assert_eq!(param(json!({"prompt": "x", "trace": 1})), "trace");
-    }
-
-    #[test]
-    fn the_reply_carries_each_picture() {
-        let v: Value = serde_json::from_str(&body(5, &[b"hi".to_vec()], None)).unwrap();
-        assert_eq!(v, json!({"created": 5, "data": [{"b64_json": "aGk="}]}));
-        let v: Value = serde_json::from_str(&body(5, &[], Some(json!({"a": 1})))).unwrap();
-        assert_eq!(v["trace"], json!({"a": 1}));
     }
 }

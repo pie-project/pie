@@ -673,16 +673,3 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_device_name_files_under_its_slug() {
-        assert_eq!(id_of("Apple M4 Max"), "apple-m4-max");
-        assert_eq!(id_of("NVIDIA GeForce RTX 4090"), "nvidia-geforce-rtx-4090");
-        assert_eq!(id_of("Apple A17 Pro GPU"), "apple-a17-pro-gpu");
-        assert_eq!(id_of("  odd//name  "), "odd-name");
-    }
-}

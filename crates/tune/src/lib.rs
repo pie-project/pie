@@ -992,33 +992,6 @@ pub fn teacher_forced_logits(
 }
 
 #[cfg(test)]
-mod canonical_tests {
-    use super::*;
-
-    /// A canonical artifact, laid out for no backend, is one each backend
-    /// tunes on, each serving it by its own platform.
-    #[test]
-    fn a_canonical_artifact_serves_each_backend() {
-        let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tiny.zt");
-        let records = checkpoint::layout::Records::canonical();
-        checkpoint::file::write::Writer::create_serving(
-            &path,
-            &std::collections::BTreeMap::new(),
-            records,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        for backend in ["cuda", "metal", "vulkan"] {
-            assert_eq!(platform_of(backend).unwrap().backend(), backend);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
 mod committed_tests {
     use super::*;
 

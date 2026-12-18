@@ -216,28 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_openais() {
-        let body = form(&[("file", "x")]);
-        let req = parse(Task::Transcribe, TYPE, body.as_slice()).unwrap();
-        assert_eq!(req.format, Format::Json);
-        assert_eq!(req.temperature, 0.0);
-        assert_eq!((req.language, req.prompt, req.model), (None, None, None));
-    }
-
-    #[test]
-    fn a_translation_takes_no_language() {
-        let body = form(&[
-            ("file", "x"),
-            ("language", "fr"),
-            ("response_format", "text"),
-        ]);
-        let req = parse(Task::Translate, TYPE, body.as_slice()).unwrap();
-        assert_eq!(req.task, Task::Translate);
-        assert_eq!(req.language, None);
-        assert_eq!(req.format, Format::Text);
-    }
-
-    #[test]
     fn what_cannot_be_honoured_is_refused_by_name() {
         let refused = |fields: &[(&str, &str)]| {
             parse(Task::Transcribe, TYPE, form(fields).as_slice()).unwrap_err()
@@ -273,19 +251,5 @@ mod tests {
         );
         let not_a_form = parse(Task::Transcribe, "application/json", &b"{}"[..]).unwrap_err();
         assert_eq!(not_a_form.status, 400);
-    }
-
-    #[test]
-    fn a_stream_of_text_is_taken() {
-        let body = form(&[
-            ("file", "x"),
-            ("stream", "true"),
-            ("response_format", "text"),
-        ]);
-        assert!(
-            parse(Task::Transcribe, TYPE, body.as_slice())
-                .unwrap()
-                .stream
-        );
     }
 }

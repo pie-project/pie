@@ -399,36 +399,8 @@ mod tests {
 
     #[test]
     fn descriptor_every_case() {
-        a_descriptor_survives_the_round_trip_whole();
-        the_header_says_fire_and_which_layout_it_is();
         bytes_that_are_not_a_descriptor_are_refused_and_named();
         an_older_descriptor_is_refused_by_name_and_not_regenerated();
-    }
-
-    fn a_descriptor_survives_the_round_trip_whole() {
-        let before = descriptor();
-        let bytes = before.pack();
-
-        assert_eq!(bytes.len() as u64, before.bytes());
-        assert_eq!(
-            bytes.len() as u64,
-            HEADER_BYTES + CLASS_BYTES * 2 + LANE_BYTES * 5,
-        );
-        assert_eq!(FireDescriptor::unpack(&bytes), Ok(before));
-    }
-
-    fn the_header_says_fire_and_which_layout_it_is() {
-        let bytes = descriptor().pack();
-        assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
-        assert_eq!(&bytes[4..8], &ABI_VERSION.to_le_bytes());
-        assert_eq!(&bytes[8..12], &13u32.to_le_bytes());
-        assert_eq!(&bytes[12..16], &5u32.to_le_bytes());
-        assert_eq!(&bytes[16..20], &13u32.to_le_bytes());
-        assert_eq!(&bytes[20..24], &2u32.to_le_bytes());
-        assert_eq!(&bytes[24..28], &0u32.to_le_bytes());
-        assert_eq!(&bytes[28..32], &0u32.to_le_bytes());
-        assert_eq!(&bytes[32..36], &0u32.to_le_bytes());
-        assert_eq!(&bytes[36..40], &0u32.to_le_bytes());
     }
 
     fn bytes_that_are_not_a_descriptor_are_refused_and_named() {

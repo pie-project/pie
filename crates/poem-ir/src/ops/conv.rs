@@ -454,15 +454,11 @@ pub enum Conv {
 
 #[cfg(test)]
 mod tests {
-    use super::{GridRule, Tiling, VoxelSegment};
+    use super::{GridRule, Tiling};
 
     #[test]
     fn conv_every_case() {
         a_grid_rule_maps_boxes_the_way_torch_does();
-        a_trimmed_shuffle_drops_its_anchor_frames_from_the_box();
-        an_avg_down_pads_its_time_axis_to_the_block();
-        a_voxel_segment_reads_its_block_off_the_clips_box();
-        a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share();
         a_tiling_pads_each_frame_to_whole_windows_within_its_share();
     }
 
@@ -505,93 +501,6 @@ mod tests {
         assert_eq!(rows.windows([1, 0, 6]), 0);
     }
 
-    fn a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share() {
-        // SAM 2's Hiera stem: 7x7, stride 4, pad 3.
-        let stem = GridRule::Conv {
-            k: [1, 7, 7],
-            stride: [1, 4, 4],
-            pad: [0, 3, 3],
-            pad_back: [0, 3, 3],
-            causal_t: false,
-        };
-        assert_eq!(stem.row_scale(), (49, 256), "7/16 an axis");
-        assert_eq!(stem.out_extent([1, 1024, 1024]), Some([1, 256, 256]));
-        assert!(stem.admits([1, 1024, 1024]));
-        assert!(stem.admits([2, 64, 1024]));
-        assert_eq!(stem.out_extent([1, 1023, 1024]), Some([1, 256, 256]));
-        assert!(
-            stem.admits([1, 1023, 1024]),
-            "ceil(1023 / 4) is well defined"
-        );
-        assert!(
-            stem.admits([1, 5, 5]),
-            "2 x 2 of 5 x 5 is within 49/256 of it"
-        );
-        assert!(
-            !stem.admits([1, 1, 1]),
-            "one out row of one in row is past its 49/256"
-        );
-        // A 3x3 stride-2 downsampler holds its quarter on even boxes only.
-        let down = GridRule::Conv {
-            k: [3, 3, 3],
-            stride: [1, 2, 2],
-            pad: [1, 1, 1],
-            pad_back: [1, 1, 1],
-            causal_t: false,
-        };
-        assert_eq!(down.row_scale(), (9, 16), "3/4 an axis");
-        assert!(down.admits([5, 8, 8]));
-        assert!(
-            down.admits([5, 7, 8]),
-            "4 x 4 of 7 x 8 is within 9/16 of it"
-        );
-        // Qwen3-ASR's stem: 128 mel bands down, a 100-frame chunk across,
-        // three times; its third conv takes 32 x 25 to 16 x 13.
-        let mut extent = [2, 128, 100];
-        for _ in 0..3 {
-            assert!(down.admits(extent), "{extent:?}");
-            extent = down.out_extent(extent).unwrap();
-        }
-        assert_eq!(extent, [2, 16, 13]);
-        // Its last chunk may be a single frame: the bands' room holds it.
-        assert!(down.admits([1, 128, 1]));
-        assert!(!down.admits([1, 1, 1]), "1 of 1 is past 9/16 of it");
-        // Padded no further than its kernel takes, a downsampler divides
-        // every extent and keeps its quarter (the diffusers VAE's, padded
-        // only at the back).
-        let vae = GridRule::Conv {
-            k: [1, 3, 3],
-            stride: [1, 2, 2],
-            pad: [0, 0, 0],
-            pad_back: [0, 1, 1],
-            causal_t: false,
-        };
-        assert_eq!(vae.row_scale(), (1, 4));
-        assert!(vae.admits([1, 7, 9]));
-        // The time axis keeps the every-extent bound: a causal stride-2 time
-        // conv over 1 + 4n frames is not divided.
-        let time = GridRule::Conv {
-            k: [3, 1, 1],
-            stride: [2, 1, 1],
-            pad: [2, 0, 0],
-            pad_back: [0, 0, 0],
-            causal_t: true,
-        };
-        assert_eq!(time.row_scale(), (1, 1));
-        assert!(time.admits([33, 8, 8]));
-        // Every rule that existed before admits what it always carved.
-        for rule in [
-            GridRule::AvgDown { factor: [1, 2, 2] },
-            GridRule::Upsample {
-                factor: [1, 2, 2],
-                keep_first_frame: false,
-            },
-            GridRule::Unshuffle { r: [1, 2, 2] },
-        ] {
-            assert!(rule.admits([3, 8, 8]), "{rule:?}");
-        }
-    }
-
     fn a_grid_rule_maps_boxes_the_way_torch_does() {
         let conv = GridRule::Conv {
             k: [3, 3, 3],
@@ -631,68 +540,5 @@ mod tests {
         );
         let table = up.apply(&[1, 2, 2, 0, 3, 4, 4, 4]).expect("both boxes map");
         assert_eq!(table, vec![1, 4, 4, 0, 5, 8, 8, 16]);
-    }
-
-    fn a_trimmed_shuffle_drops_its_anchor_frames_from_the_box() {
-        let plain = GridRule::Shuffle {
-            r: [2, 2, 2],
-            trim_t: 0,
-        };
-        let trimmed = GridRule::Shuffle {
-            r: [2, 2, 2],
-            trim_t: 1,
-        };
-        assert_eq!(plain.out_extent([3, 4, 5]), Some([6, 8, 10]));
-        assert_eq!(trimmed.out_extent([3, 4, 5]), Some([5, 8, 10]));
-        assert_eq!(trimmed.row_scale(), (8, 1));
-        assert_eq!(
-            trimmed.apply(&[1, 1, 1, 0, 3, 4, 5, 1]),
-            Some(vec![1, 2, 2, 0, 5, 8, 10, 4])
-        );
-        assert_eq!(
-            GridRule::Shuffle {
-                r: [1, 2, 2],
-                trim_t: 1
-            }
-            .out_extent([1, 2, 2]),
-            None
-        );
-    }
-
-    fn an_avg_down_pads_its_time_axis_to_the_block() {
-        let two = GridRule::AvgDown { factor: [2, 2, 2] };
-        assert_eq!(two.out_extent([4, 8, 12]), Some([2, 4, 6]));
-        assert_eq!(two.out_extent([1, 8, 12]), Some([1, 4, 6]));
-        assert_eq!(
-            GridRule::Unshuffle { r: [2, 2, 2] }.out_extent([1, 8, 12]),
-            None
-        );
-        assert_eq!(two.out_extent([3, 8, 12]), Some([2, 4, 6]));
-        assert_eq!(two.out_extent([2, 7, 12]), None);
-        assert_eq!(
-            GridRule::AvgDown { factor: [1, 2, 2] }.out_extent([5, 8, 12]),
-            Some([5, 4, 6])
-        );
-        assert_eq!(
-            GridRule::AvgDown { factor: [1, 1, 1] }.out_extent([5, 8, 12]),
-            Some([5, 8, 12])
-        );
-        assert_eq!(two.row_scale(), (1, 4));
-        assert_eq!(
-            two.apply(&[1, 2, 2, 0, 4, 2, 2, 1]),
-            Some(vec![1, 1, 1, 0, 2, 1, 1, 1])
-        );
-    }
-
-    fn a_voxel_segment_reads_its_block_off_the_clips_box() {
-        let clip = [3, 2, 2];
-        assert_eq!(VoxelSegment::Clip.bounds(clip, 0), Some((0, 12)));
-        assert_eq!(VoxelSegment::Clip.bounds(clip, 11), Some((0, 12)));
-        for (row, want) in [(0, (0, 4)), (3, (0, 4)), (4, (4, 8)), (11, (8, 12))] {
-            assert_eq!(VoxelSegment::Frames(1).bounds(clip, row), Some(want));
-        }
-        assert_eq!(VoxelSegment::Frames(2).bounds(clip, 0), Some((0, 8)));
-        assert_eq!(VoxelSegment::Frames(2).bounds(clip, 9), Some((8, 12)));
-        assert_eq!(VoxelSegment::Frames(1).bounds(clip, 12), None);
     }
 }

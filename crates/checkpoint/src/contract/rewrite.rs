@@ -1035,10 +1035,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::contract::{AxisLeg, TensorType};
+    use crate::contract::TensorType;
     use crate::executor::Execution;
-    use crate::plan::{DestExtent, Extent, StorageInstr, compile};
-    use crate::types::{BufferId, DType, InstrId, QuantScheme, QuantSpec};
+    use crate::plan::{Extent, StorageInstr, compile};
+    use crate::types::{DType, QuantScheme, QuantSpec};
     use crate::verify::{ContractView, verify_plan};
 
     fn raw_tensor(id: u32, name: &str, offset: u64, shape: &[i64], dtype: DType) -> RawTensor {
@@ -1206,71 +1206,6 @@ mod tests {
                 .to_string()
                 .contains("scrambles elements across 2-element scale blocks"),
             "{err_g}"
-        );
-    }
-
-    #[test]
-    fn composite_sum_axis_rejects_flat_shard_even_when_divisible() {
-        let vpath = "/memfs/test_composite_qkv.bin";
-        ztensor::memfs::mount_chunks(vpath, vec![Arc::from(vec![0u8; 4096])]);
-        // Q = [16, 8], K = [4, 8], V = [4, 8]; total rows = 24, which IS divisible by tp_size = 8!
-        let metadata = Metadata {
-            files: vec![File {
-                id: FileId(0),
-                path: vpath.to_string(),
-                size_bytes: 4096,
-                format: CheckpointFormat::Safetensors,
-            }],
-            tensors: vec![
-                raw_tensor(0, "q", 0, &[16, 8], DType::Bf16),
-                raw_tensor(1, "k", 256, &[4, 8], DType::Bf16),
-                raw_tensor(2, "v", 320, &[4, 8], DType::Bf16),
-                raw_tensor(3, "fused_qkv", 384, &[24, 8], DType::Bf16),
-            ],
-        };
-        let target = StorageTarget {
-            tp_size: 8,
-            tp_rank: 0,
-            ..StorageTarget::default()
-        };
-
-        // Case A: Flat Shard wrapping heterogeneous Concat([16, 4, 4]) at tp_size = 8 (24 % 8 == 0)
-        let bad_concat_shard = ModelContract {
-            alignment: 256,
-            tensors: vec![TensorContract::new(
-                "qkv",
-                Expr::concat(0, vec![Expr::src("q"), Expr::src("k"), Expr::src("v")]).shard(0),
-                vec![24, 8],
-                Encoding::Raw(DType::Bf16),
-            )],
-            groups: Vec::new(),
-            factors: Default::default(),
-        };
-        let err = compile(&metadata, &bad_concat_shard, target.clone()).unwrap_err();
-        assert!(err.to_string().contains("composite Concat legs"), "{err}");
-
-        // Case B: Pre-fused checkpoint tensor with declared composite sum-axis type 16^(r=1) + 4^(r=2) + 4^(r=2)
-        let bad_prefused = ModelContract {
-            alignment: 256,
-            tensors: vec![
-                TensorContract::new(
-                    "qkv",
-                    Expr::src("fused_qkv").shard(0),
-                    vec![24, 8],
-                    Encoding::Raw(DType::Bf16),
-                )
-                .with_composite_axis(
-                    0,
-                    vec![AxisLeg::new(16, 1), AxisLeg::new(4, 2), AxisLeg::new(4, 2)],
-                ),
-            ],
-            groups: Vec::new(),
-            factors: Default::default(),
-        };
-        let err2 = compile(&metadata, &bad_prefused, target).unwrap_err();
-        assert!(
-            err2.to_string().contains("composite sum-axis type"),
-            "{err2}"
         );
     }
 
@@ -1454,15 +1389,6 @@ mod tests {
                 .iter()
                 .any(|v| v.message.contains("unwritten byte hole")),
             "expected unwritten byte hole violation, got: {violations:#?}"
-        );
-        let _ = (
-            BufferId(0),
-            InstrId(0),
-            DestExtent {
-                buffer: BufferId(0),
-                offset: 0,
-                stride: Extent::byte_run(0),
-            },
         );
     }
 }

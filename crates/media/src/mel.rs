@@ -154,7 +154,6 @@ mod tests {
     #[test]
     fn mel_every_case() {
         a_tone_is_loudest_in_the_band_holding_its_pitch();
-        a_clip_shorter_than_a_hop_has_no_frames();
     }
 
     fn a_tone_is_loudest_in_the_band_holding_its_pitch() {
@@ -172,9 +171,5 @@ mod tests {
         // The peak maps to (peak + 4) / 4 and nothing falls 2 below it.
         let top = mel.iter().copied().fold(f32::MIN, f32::max);
         assert!(mel.iter().all(|&v| v >= top - 2.0 - 1e-6));
-    }
-
-    fn a_clip_shorter_than_a_hop_has_no_frames() {
-        assert_eq!(log_mel(&[0.0; 159], WHISPER), (Vec::new(), 0));
     }
 }

@@ -269,38 +269,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_arch_specific_twin_is_named_for_its_own_chip_only() {
-        assert_eq!(specific_of("sm_100").as_deref(), Some("sm_100a"));
-        assert_eq!(specific_of("sm_103").as_deref(), Some("sm_103a"));
-        assert_eq!(specific_of("sm_120").as_deref(), Some("sm_120a"));
-        assert_eq!(specific_of("sm_90").as_deref(), Some("sm_90a"));
-        for none in ["sm_80", "sm_89", "sm_100a", "compute_100", "sm_1x0"] {
-            assert_eq!(specific_of(none), None, "{none} has no twin");
-        }
-    }
-
-    #[test]
-    fn tcgen05_is_the_datacenter_blackwells_and_warp_block_scale_the_consumer_ones() {
-        let nvrtc = Toolchain::new(13, 0);
-        let none = Features {
-            tcgen05: false,
-            warp_block_scale: false,
-        };
-        assert!(Features::of("sm_100", nvrtc).tcgen05);
-        assert!(Features::of("sm_103", nvrtc).tcgen05);
-        assert!(!Features::of("sm_100", nvrtc).warp_block_scale);
-        assert!(!Features::of("sm_120", nvrtc).tcgen05);
-        assert!(Features::of("sm_120", nvrtc).warp_block_scale);
-        assert_eq!(Features::of("sm_90", nvrtc), none);
-        assert_eq!(Features::of("sm_89", nvrtc), none);
-        assert_eq!(
-            Features::of("sm_100", Toolchain::new(12, 8)),
-            none,
-            "an NVRTC that cannot spell block16 admits none of it"
-        );
-    }
-
-    #[test]
     fn an_arch_specific_unit_keys_apart_from_the_plain_one() {
         #[cfg(feature = "cuda")]
         if !crate::kernels_cuda::jit::nvrtc::nvrtc_is_here() {

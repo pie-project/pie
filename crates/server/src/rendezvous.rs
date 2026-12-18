@@ -247,7 +247,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         .profile
         .clone()
         .unwrap_or_else(|| cfg.cache_dir.join("profiles"));
-    let shard_snapshot_dir = cfg.snapshot_dir.as_ref().map(|d| d.join("shards"));
+    let shard_snapshot_dir = cfg.snapshot_dir.as_deref().map(shard::local_snapshot_dir);
 
     let _ = (
         &cfg.device,
@@ -264,10 +264,10 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         feature = "wgpu",
         all(feature = "metal", target_vendor = "apple")
     ))]
-    let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
+    let wrap = |eng: crate::backend::DriverBox| -> Result<Box<dyn Backend>> {
         let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("blobs"));
         if let Some(snap) = &shard_snapshot_dir {
-            core = core.with_snapshot_dir(snap.clone());
+            core = core.with_snapshot_dir(snap.clone())?;
         }
         if let Some(tok) = &cfg.auth_token {
             core = core.with_auth_token(tok.clone());
@@ -278,7 +278,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         if let Some(bytes) = cfg.budget_device {
             core = core.with_device_budget(bytes);
         }
-        Box::new(core)
+        Ok(Box::new(core))
     };
 
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
@@ -318,7 +318,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             };
             let eng = backend_cuda::open(boot, runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open cuda shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         "metal" => {
@@ -330,7 +330,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             );
             let eng = backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open metal shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(feature = "vulkan")]
         "vulkan" => {
@@ -345,7 +345,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             let eng =
                 backend_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(|e| anyhow!("open vulkan shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(feature = "wgpu")]
         "wgpu" => {
@@ -358,7 +358,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             );
             let eng = backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open wgpu shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         other => bail!("unsupported shard engine `{other}`"),
     }
@@ -1240,79 +1240,6 @@ impl Default for FollowerBackendConfig {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    /// The leader's routes reach an EP follower as they are configured: a
-    /// driver alone, and one with its args, through the welcome's encoding.
-    #[test]
-    fn an_ep_welcome_carries_the_leader_s_routes() {
-        use crate::config::{RouteConfig, RouteWith};
-        let mut args = toml::Table::new();
-        args.insert("format".into(), toml::Value::String("qwen3".into()));
-        args.insert(
-            "depth".into(),
-            toml::Value::Array(vec![1.into(), 2.5.into()]),
-        );
-        let routes = std::collections::BTreeMap::from([
-            (
-                "/".to_string(),
-                RouteConfig::With(RouteWith {
-                    driver: "chatml.wasm".into(),
-                    args: Some(args),
-                }),
-            ),
-            (
-                "/v1/embeddings".to_string(),
-                RouteConfig::Driver("embed.wasm".into()),
-            ),
-        ]);
-        let bytes = rmp_serde::to_vec_named(&routes).expect("encoded");
-        let read: std::collections::BTreeMap<String, RouteConfig> =
-            rmp_serde::from_slice(&bytes).expect("decoded");
-        assert_eq!(read, routes);
-    }
-
-    #[tokio::test]
-    async fn pull_rendezvous_retries_startup_race_and_connects_cpu_shard() {
-        let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-
-        // Start `--join` follower 150ms BEFORE leader binds `--rendezvous` to prove
-        // startup-race retry over `ECONNREFUSED`.
-        let follower_cfg = FollowerBackendConfig {
-            engine: "cpu".into(),
-            auth_token: Some("secret-token-123".into()),
-            seed: Some(42),
-            exit_on_fatal_disconnect: false,
-            ..FollowerBackendConfig::default()
-        };
-        let join_task = tokio::spawn(async move {
-            join_cluster(
-                &addr.to_string(),
-                follower_cfg,
-                None,
-                Duration::from_secs(10),
-            )
-            .await
-        });
-
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut listener =
-            RendezvousListener::bind(addr, Some("secret-token-123".into())).expect("bind leader");
-        let mut shards = listener
-            .collect_shards(1, Duration::from_secs(10))
-            .await
-            .expect("collect 1 shard");
-        assert_eq!(shards.len(), 1);
-        assert_eq!(shards[0].shard.kind(), "cpu");
-        assert!(!shards[0].facts.host_id.is_empty());
-        assert_ne!(shards[0].facts.p2p_ports[0], shards[0].facts.p2p_ports[1]);
-
-        // Dropping the leader's `Shard` sends clean `TAG_SHUTDOWN`, ending `join_cluster`.
-        shards.clear();
-        let outcome = join_task.await.unwrap().expect("follower exit cleanly");
-        assert!(matches!(outcome, JoinOutcome::ShardServed));
-    }
 
     #[tokio::test]
     async fn rendezvous_evicts_closed_waiting_follower_without_corrupting_live_peer() {

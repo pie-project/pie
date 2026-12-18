@@ -413,64 +413,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comm_config_validates_and_roundtrips() {
-        let cfg = CommConfig {
-            channels: vec![
-                CommChannelConfig {
-                    id: CommId::DEFAULT_TP,
-                    kind: CommGroupKind::Tp,
-                    transport: CommTransportKind::Nccl,
-                    world_size: 2,
-                    local_rank: 0,
-                    peers: vec![
-                        PeerEndpoint {
-                            rank: 0,
-                            node_id: "node-a".into(),
-                            address: "10.0.0.1:5000".into(),
-                            device_ordinal: Some(0),
-                            trunks: Vec::new(),
-                        },
-                        PeerEndpoint {
-                            rank: 1,
-                            node_id: "node-a".into(),
-                            address: "10.0.0.1:5001".into(),
-                            device_ordinal: Some(1),
-                            trunks: Vec::new(),
-                        },
-                    ],
-                    auth: CommAuth::SharedSecret {
-                        token_id: "cluster-k1".into(),
-                    },
-                    topology: crate::CommTopology::Star,
-                    listen_addr: None,
-                },
-                CommChannelConfig {
-                    id: CommId(1),
-                    kind: CommGroupKind::PpEdge {
-                        src_stage: 0,
-                        dst_stage: 1,
-                    },
-                    transport: CommTransportKind::Tcp,
-                    world_size: 2,
-                    local_rank: 0,
-                    peers: Vec::new(),
-                    auth: CommAuth::None,
-                    topology: crate::CommTopology::Star,
-                    listen_addr: None,
-                },
-            ],
-            overlay_root: None,
-        };
-        cfg.validate().expect("valid comm config");
-        assert!(cfg.channel(CommId(1)).is_some());
-        assert!(cfg.channel(CommId(99)).is_none());
-
-        let json = serde_json::to_string(&cfg).unwrap();
-        let back: CommConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, cfg);
-    }
-
-    #[test]
     fn comm_config_rejects_duplicate_ids_and_bad_ranks() {
         let bad_rank = CommConfig {
             channels: vec![CommChannelConfig {

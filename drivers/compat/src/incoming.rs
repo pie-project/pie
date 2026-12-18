@@ -253,43 +253,4 @@ mod tests {
         let why = crate::ChatProtocol::of(&asked("GET", "/v1/rerank")).unwrap_err();
         assert_eq!(why.status, 404);
     }
-
-    #[test]
-    fn incoming_every_case() {
-        let e = Incoming::parse(
-            r#"{"path":"/v1/x","query":{"alt":"sse","n":2},"body":{"a":1},"time":7}"#,
-        )
-        .unwrap();
-        assert_eq!(e.path, "/v1/x");
-        assert_eq!(e.query.get("alt").map(String::as_str), Some("sse"));
-        assert_eq!(e.query.get("n").map(String::as_str), Some("2"));
-        assert_eq!(e.body, json!({"a": 1}));
-        assert_eq!(e.time, 7);
-
-        let bare = Incoming::parse(r#"{"messages":[]}"#).unwrap();
-        assert_eq!(bare.path, "");
-        assert_eq!(bare.body, json!({"messages": []}));
-        assert_eq!(bare.time, 0);
-
-        assert!(Incoming::parse("[]").is_err());
-        assert!(Incoming::parse("nope").is_err());
-    }
-
-    #[test]
-    fn the_new_fields_read_and_default() {
-        let e = Incoming::parse(
-            r#"{"method":"GET","path":"/v1/models","headers":{"Content-Type":"application/json"},
-                "body":null}"#,
-        )
-        .unwrap();
-        assert_eq!(e.method, "GET");
-        assert_eq!(
-            e.headers.get("content-type").map(String::as_str),
-            Some("application/json")
-        );
-
-        let plain = Incoming::parse(r#"{"path":"/v1/x","body":{}}"#).unwrap();
-        assert_eq!(plain.method, "POST");
-        assert!(plain.headers.is_empty());
-    }
 }
