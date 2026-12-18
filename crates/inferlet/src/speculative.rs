@@ -176,7 +176,9 @@ pub fn verify_point_rows(
         "every proposal needs its residual draw"
     );
     for (j, &c) in chances.iter().enumerate() {
-        if uniform.uniform() >= f64::from(c) {
+        // An empty row can land a NaN chance, which must reject the proposal.
+        let accept = uniform.uniform() < f64::from(c);
+        if !accept {
             return Verdict {
                 kept: j,
                 next: residuals[j],
@@ -466,6 +468,10 @@ mod tests {
             text[..2].to_vec()
         }));
         assert!(gap < TOLERANCE, "{gap}");
+        assert_eq!(
+            verify_point_rows(&[f32::NAN], &[0], 2, &mut uniform),
+            Verdict { kept: 0, next: 0 }
+        );
     }
 
     #[test]
