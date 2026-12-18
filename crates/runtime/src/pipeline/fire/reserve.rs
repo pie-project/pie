@@ -225,7 +225,7 @@ pub(super) async fn reserve<C: FireContext>(
                 Err(error) => return Err(format!("pipeline: KV working set: {error}")),
             }
         }
-        match prepare_reserved(stores, sets, rs_ids, &plan, &mut grant) {
+        match prepare_reserved(engine, stores, sets, rs_ids, &plan, &mut grant) {
             Ok((copies, kvtxns, rs)) => {
                 return Ok(Reserved {
                     leases,
@@ -244,6 +244,7 @@ pub(super) async fn reserve<C: FireContext>(
 }
 
 pub(super) fn prepare_reserved(
+    engine: usize,
     stores: &crate::store::registry::Stores,
     sets: &[(&KvWorkingSet, Written)],
     rs_ids: &[crate::store::rs::RsWorkingSetId],
@@ -261,6 +262,7 @@ pub(super) fn prepare_reserved(
         copies.1.extend(dst);
         kvtxns.push(KvTxnGuard::new(set.model, set.engine, txn));
     }
-    let rs = prepare_rs_reserved(stores, rs_ids, plan, grant)?;
+    let rs =
+        crate::store::vm::take_pages(engine, || prepare_rs_reserved(stores, rs_ids, plan, grant))?;
     Ok((copies, kvtxns, rs))
 }
