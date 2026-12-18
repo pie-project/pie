@@ -121,10 +121,9 @@ jobs:
       # binaries (it lost the runner); the TPU gate runs it.
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
-      - name: drivers, inferlets and policies
+      - name: drivers and policies
         run: |
           bash scripts/build-drivers.sh
-          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
       # backend-cerebras's unit tests run in their own step above; its
       # integration tests plan full models and stay off this runner.
@@ -175,7 +174,6 @@ jobs:
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
           bash scripts/build-drivers.sh
-          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features

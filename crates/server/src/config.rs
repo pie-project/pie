@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 /// Backend-specific option structs (typed views over `EngineConfig::options`).
 pub mod backend;
-/// The dotted-path schema `pie config set`/`get` walk.
-pub mod schema;
 
 pub use backend::{
     CerebrasEngineOptions, CpuEngineOptions, CudaEngineOptions, MetalEngineOptions,
@@ -778,10 +776,11 @@ pub struct RuntimeConfig {
     /// engine's fire lanes, which is what fills a batch.
     #[serde(default)]
     pub max_concurrent_processes: Option<usize>,
-    /// The worker-plane PLEX 1.1 policy: a stock policy's name (`policies/`) or a
-    /// component path. Omitted, `default`: idle cache a process left is kept
-    /// on the device alone, decoded tail before prompt; `noop` writes no
-    /// rows, so the columns' own defaults apply. The cluster plane's are
+    /// The worker-plane PLEX 1.1 policy: a stock policy's file
+    /// (`share/pie/policies/<name>.wasm`) or a component path. Omitted,
+    /// `default.wasm`: idle cache a process left is kept on the device
+    /// alone, decoded tail before prompt; `noop.wasm` writes no rows, so the
+    /// columns' own defaults apply. The cluster plane's are
     /// `[cluster] cluster_policies`.
     #[serde(default = "default_worker_policy")]
     pub worker_policy: String,
@@ -814,7 +813,7 @@ pub struct RuntimeConfig {
 }
 
 /// The worker policy a worker runs when its configuration names none.
-const DEFAULT_WORKER_POLICY: &str = "default";
+const DEFAULT_WORKER_POLICY: &str = "default.wasm";
 
 fn default_worker_policy() -> String {
     DEFAULT_WORKER_POLICY.to_string()
@@ -1454,19 +1453,19 @@ device = ["metal:0"]
         );
     }
 
-    /// Unstated, a worker runs `default` and joins `127.0.0.1:7000` as `decode`.
+    /// Unstated, a worker runs `default.wasm` and joins `127.0.0.1:7000` as `decode`.
     fn the_policies_default_to_the_built_in_defaults() {
         let cfg = Config::parse(MINIMAL_METAL).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "default");
+        assert_eq!(cfg.runtime.worker_policy, "default.wasm");
         assert_eq!(cfg.cluster.controller, "127.0.0.1:7000");
         assert_eq!(cfg.cluster.role, Role::Decode);
         assert_eq!(
             cfg.offload.prefill_min_suffix_tokens, None,
             "passes stay home"
         );
-        let none = format!("{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop\"\n");
+        let none = format!("{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop.wasm\"\n");
         let cfg = Config::parse(&none).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "noop");
+        assert_eq!(cfg.runtime.worker_policy, "noop.wasm");
         let distributed = format!(
             "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"prefill\"\n"
         );

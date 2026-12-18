@@ -885,4 +885,38 @@ mod tests {
         process::terminate(attached, Err(String::new()));
         process::terminate(background, Err(String::new()));
     }
+
+    /// A served request its client left (the gateway's cancel, forgetting
+    /// its frame) ends the driver serving it there and then, and no other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forgotten_serve_terminates_its_driver_at_once() {
+        let (driver, other) = (ProcessId::new_v4(), ProcessId::new_v4());
+        let seen = probe::spawn(driver);
+        let mut seen_other = probe::spawn(other);
+        let mut session = Session::new_inproc(
+            8,
+            install_state(0, true, false),
+            mpsc::channel(1).0,
+            DEFAULT_TENANT.to_string(),
+            DEFAULT_USER.to_string(),
+        );
+        session
+            .serving
+            .lock()
+            .unwrap()
+            .extend([(3, driver), (4, other)]);
+
+        session.handle(SessionMessage::Forget(3)).await;
+        match seen.await {
+            Ok(Seen::Terminate(Err(why))) => assert_eq!(why, "the request was cancelled"),
+            other => panic!("the forgotten serve's driver must be terminated, got {other:?}"),
+        }
+        for _ in 0..8 {
+            crate::rt::yield_now().await;
+        }
+        assert!(seen_other.try_recv().is_err(), "the other serve runs on");
+        assert_eq!(session.serving.lock().unwrap().len(), 1);
+        session.serving.lock().unwrap().clear();
+        process::terminate(other, Err(String::new()));
+    }
 }
