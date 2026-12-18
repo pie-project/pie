@@ -362,6 +362,21 @@ impl Scales {
     }
 }
 
+/// Where each of `laid`'s fields (in the order taken) lies when they are
+/// laid one after another in ascending order of their bytes, ties in the
+/// order taken.
+fn ascending(laid: &[(u64, u64, Scales)]) -> Vec<u64> {
+    let mut order: Vec<usize> = (0..laid.len()).collect();
+    order.sort_by_key(|&field| laid[field].1);
+    let mut at_of = vec![0; laid.len()];
+    let mut at = 0u64;
+    for field in order {
+        at_of[field] = at;
+        at += laid[field].1.next_multiple_of(ALIGN);
+    }
+    at_of
+}
+
 /// Where a fire's staged inputs or readout lie in the activation span:
 /// `bytes` from `local` of `view` as kernels bind them, written and read
 /// on the host through `host` (the bytes' host address, contiguous runs
@@ -848,6 +863,16 @@ impl Inputs {
             .collect())
     }
 
+    /// Reserves the fire's staged regions ([`Inputs::lay`]), its fields
+    /// laid in ascending order of their bytes. A fire stages a prefix of
+    /// each field (its rows' and lanes' share), and only the span's heaps
+    /// under what it touches are mapped ([`crate::store::Pools::touch`]).
+    /// Laid in the order they are named, small fields sat past large ones
+    /// (at a long context's widest rung the page tables and the rs page
+    /// tables run to hundreds of MiB), so a one-row fire mapped a heap past
+    /// each large field for the few bytes it wrote there; smallest first,
+    /// the small fields share the span's first heaps and each large field's
+    /// prefix adds one.
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         device: &Context,
@@ -866,6 +891,51 @@ impl Inputs {
         ragged: usize,
         rs_page_ints: u32,
     ) -> Result<Inputs> {
+        let lay = |at_of: Option<&[u64]>| {
+            Inputs::lay(
+                device,
+                budget,
+                paging,
+                page_tables,
+                classes,
+                gathered,
+                patch,
+                voxel,
+                mrope,
+                seats,
+                selections,
+                bands,
+                pages_per_lane,
+                ragged,
+                rs_page_ints,
+                at_of,
+            )
+        };
+        let named = lay(None)?;
+        lay(Some(&ascending(&named.laid)))
+    }
+
+    /// The fields' regions, each where `at_of` places it (by the order
+    /// they are taken), or one after another where it is `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn lay(
+        device: &Context,
+        budget: &Budget,
+        paging: Paging,
+        page_tables: usize,
+        classes: usize,
+        gathered: usize,
+        patch: Option<PatchSeat>,
+        voxel: Option<VoxelSeat>,
+        mrope: bool,
+        seats: &[Seat],
+        selections: usize,
+        bands: &[u32],
+        pages_per_lane: u32,
+        ragged: usize,
+        rs_page_ints: u32,
+        at_of: Option<&[u64]>,
+    ) -> Result<Inputs> {
         let width = u64::from(bands.iter().sum::<u32>().max(1));
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(budget.max_lanes);
@@ -883,7 +953,9 @@ impl Inputs {
         let mut at = 0u64;
         let mut laid: Vec<(u64, u64, Scales)> = Vec::new();
         let mut take = |bytes: u64, scales: Scales| {
-            let here = at;
+            let here = at_of
+                .and_then(|at_of| at_of.get(laid.len()).copied())
+                .unwrap_or(at);
             laid.push((here, bytes, scales));
             at += bytes.next_multiple_of(ALIGN);
             here
@@ -2070,6 +2142,72 @@ mod rung_tests {
     use crate::error::Fault;
     use crate::store::kv::Paging;
     use poem_compiler::Budget;
+
+    /// A one-row fire on the widest rung of a long-context MoE load stages
+    /// a few bytes of each field, and only the span's heaps under them are
+    /// mapped: the fields a heap or smaller share the first heaps, and each
+    /// larger field past the first adds the one its prefix starts in. Laid
+    /// in name order, small fields sat past large ones, a heap past each.
+    #[test]
+    fn a_one_row_fire_stages_into_the_fewest_heaps() {
+        use crate::device::elastic::CHUNK;
+        let device = Context::bind().expect("a Metal 4 device");
+        // Qwen3.6-35B-A3B's widest rung at its 262,144-token context.
+        let budget = Budget {
+            max_lanes: 512,
+            max_tokens: 8192,
+            buckets: vec![8192],
+            max_adapters: 0,
+            readouts_per_lane: 1,
+        };
+        let paging = Paging::of(16, 262_144, 512, 1 << 20).expect("paging");
+        let inputs = Inputs::reserve(
+            &device,
+            &budget,
+            paging,
+            1,
+            1,
+            0,
+            None,
+            None,
+            true,
+            &[],
+            0,
+            &[1],
+            paging.pages_per_slot,
+            0,
+            262_145,
+        )
+        .expect("a rung's regions");
+        let heaps = |ranges: &[(u64, u64)]| {
+            let mut heaps: Vec<u64> = ranges
+                .iter()
+                .filter(|&&(_, bytes)| bytes > 0)
+                .flat_map(|&(at, bytes)| at / CHUNK..=(at + bytes - 1) / CHUNK)
+                .collect();
+            heaps.sort_unstable();
+            heaps.dedup();
+            heaps.len() as u64
+        };
+        let mask = crate::mask::row_bytes(inputs.mask_stride);
+        let touched = heaps(&inputs.touched(1, 1, mask));
+        let small: u64 = inputs
+            .laid
+            .iter()
+            .filter(|field| field.1 < CHUNK)
+            .map(|field| field.1.next_multiple_of(super::ALIGN))
+            .sum();
+        let large = inputs.laid.iter().filter(|field| field.1 >= CHUNK).count() as u64;
+        assert!(large > 1, "the rung lays fields past a heap");
+        // The smallest large field starts where the small ones end, in
+        // their last heap; each larger one's prefix adds its own.
+        assert!(
+            touched < small.div_ceil(CHUNK) + large,
+            "a one-row fire touches {touched} heaps; its small fields take {} and the {large} \
+             large fields' prefixes one each past the first",
+            small.div_ceil(CHUNK)
+        );
+    }
 
     /// A fire wider than the rung its regions were laid for is refused
     /// before a byte is staged. Staged, its rows ran on into the next
