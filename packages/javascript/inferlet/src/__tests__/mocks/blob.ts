@@ -4,4 +4,7 @@ export class Blob {
   static fromBytes(data: Uint8Array, _contentType: string) {
     return new Blob(data);
   }
+  bytes() {
+    return this.data;
+  }
 }

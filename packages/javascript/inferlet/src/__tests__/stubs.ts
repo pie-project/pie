@@ -7,6 +7,8 @@
 // What proves the library matches the real world is `npm run build`: tsc
 // resolves every specifier through the generated bindings.
 
+import { Blob } from './mocks/blob.js';
+
 // ── pie:inferlet/model ──────────────────────────────────────────────────────
 
 export const modelStub = {
@@ -101,11 +103,13 @@ export const sessionStub = {
   },
   receive: async () => sessionSpy.toReceive.shift(),
   receiveBlocking: () => sessionSpy.toReceive.shift(),
-  sendFile: (data: Uint8Array) => {
-    sessionSpy.sentFiles.push(data);
+  sendFile: (blob: Blob) => {
+    sessionSpy.sentFiles.push(blob.data);
   },
-  receiveFile: async () => sessionSpy.filesToReceive.shift(),
-  receiveFileBlocking: () => sessionSpy.filesToReceive.shift(),
+  receiveFileBlocking: () => {
+    const data = sessionSpy.filesToReceive.shift();
+    return data && new Blob(data);
+  },
 };
 
 // ── the forward-pass surface ────────────────────────────────────────────────
