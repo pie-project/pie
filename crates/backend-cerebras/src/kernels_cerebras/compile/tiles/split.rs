@@ -498,12 +498,15 @@ mod tests {
     /// in rb's second half.
     #[test]
     fn a_shared_expert_and_a_dense_layer_cut_into_the_bank() {
-        let t = poem_compiler::catalog::parse("unlimited-ocr-mini-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
+        let t = poem_compiler::catalog::parse(
+            "unlimited_ocr(layers=4,experts=16,vocab=32768,dense_inter=2048)-bf16-kv-bf16",
+        )
+        .unwrap()
+        .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();
         let moe = shape.moe.unwrap();
         assert_eq!((moe.shared, moe.dense_first), (2, 1));
+        assert!(moe.whole_softmax);
         let plan = cold::candidates(&shape, 4096)
             .iter()
             .find_map(|p| floorplan::plan(&shape, p).ok())
