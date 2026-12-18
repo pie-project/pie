@@ -726,6 +726,13 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        Self::prepare_with(boot, None)
+    }
+
+    pub(crate) fn prepare_with(
+        boot: Boot<'_>,
+        reading: Option<(u64, u64)>,
+    ) -> Result<PreparedLoad<'_>> {
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -733,6 +740,7 @@ impl Shell {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
         let device = Context::bind()?;
+        let load_memory = reading.unwrap_or_else(|| device.load_memory());
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
         let (chip, chip_report) =
@@ -827,6 +835,7 @@ impl Shell {
             chip,
             tuning,
             outside,
+            load_memory,
             keepalive,
             budgets: budgets.clone(),
             compiled,
@@ -903,6 +912,7 @@ pub struct PreparedLoad<'a> {
     tuning: crate::kernels_metal::Tuning,
     /// What the device held for this process before the load.
     outside: u64,
+    load_memory: (u64, u64),
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1377,6 +1387,7 @@ impl PreparedLoad<'_> {
             chip,
             tuning,
             outside,
+            load_memory,
             keepalive,
             mut budgets,
             compiled,
@@ -1707,9 +1718,9 @@ impl PreparedLoad<'_> {
             rows.chunk_bytes,
             crate::store::pool::segment_chunks(rows.chunk_bytes),
         );
+        let (working_set, startup_gpu_charge) = load_memory;
         let parts_bound = usize::try_from(
-            device
-                .working_set()
+            working_set
                 .max(boot.kv_budget.unwrap_or(0))
                 .div_ceil(u64::from(part_chunks.max(1)) * rows.chunk_bytes.max(1))
                 + 1,
@@ -1753,21 +1764,10 @@ impl PreparedLoad<'_> {
             .collect();
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
         let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
-        // What every other process's GPU memory takes of the working set
-        // they share with this one: none of the load's capacity.
-        let others = device.others_allocated();
-        // The working set, read once: the pool is sized to fill it and
-        // admitted against the same reading. `working_set()` derives from
-        // what the process holds now, which the load's own allocations on
-        // the way (the pool layout's host tables, sized by the pool) grow;
-        // read again at admission it came out a few MB below the pool sized
-        // to fill the first reading, and a load that timed nothing was
-        // refused for the bytes it had just allocated itself.
-        let working_set = device.working_set();
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
-                outside.saturating_add(others),
+                startup_gpu_charge,
                 boot.allowance.budget,
                 model_bytes.get(),
                 fire_bytes,
@@ -1859,6 +1859,7 @@ impl PreparedLoad<'_> {
                             chip,
                             tuning,
                             outside,
+                            load_memory,
                             keepalive,
                             budgets,
                             compiled,
@@ -2025,6 +2026,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
+                    load_memory,
                     keepalive,
                     budgets,
                     compiled,
@@ -2091,6 +2093,7 @@ impl PreparedLoad<'_> {
                 chip,
                 tuning,
                 outside,
+                load_memory,
                 keepalive,
                 budgets,
                 compiled,
@@ -2242,6 +2245,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
+                    load_memory,
                     keepalive,
                     budgets,
                     compiled,
@@ -2295,16 +2299,20 @@ impl PreparedLoad<'_> {
 
         {
             let acct = accounting(pool_bytes);
-            acct.admit()?;
+            let measured =
+                crate::store::accounting::capacity(working_set, startup_gpu_charge, None);
             tracing::info!(
-                working_set = acct.working_set,
-                this_process = outside,
-                other_processes = others,
+                working_set,
+                startup_gpu_charge,
+                startup_own = outside,
                 floor = crate::store::accounting::DRIVER_FLOOR,
+                configured = ?acct.budget,
+                measured,
                 capacity = acct.capacity,
-                "metal: capacity = the working set Metal recommends, less what this process and \
-                 every other process's GPU memory hold of it at load, less the floor"
+                binding = crate::store::accounting::limit(working_set, acct.budget).1,
+                "metal: load capacity"
             );
+            acct.admit()?;
             if crate::diag::on().tier_trace {
                 eprintln!(
                     "residency: model {} fire {} kv {} of capacity {} (working set {}, outside {})",
