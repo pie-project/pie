@@ -4,22 +4,26 @@ use dtype::Dtype;
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
 use crate::kernels_metal::tensor::Tensor;
 
-const FILE: &str = "attn/dense.metal";
+const FILE: &str = "attn/ragged.metal";
 
 const SIMDS: u32 = 4;
+const TILE_ROWS: u32 = 32;
 
 const THREADS: u32 = SIMDS * 32;
 
-const STAMPS: [u32; 3] = [64, 128, 256];
+const STAMPS: [u32; 4] = [64, 72, 128, 256];
 
-const DENSE: [&str; 3] = [
-    "dense_bidirectional_bfloat16_d_64",
-    "dense_bidirectional_bfloat16_d_128",
-    "dense_bidirectional_bfloat16_d_256",
+const DENSE: [&str; 4] = [
+    "ragged_mma_bfloat16_d_64_dense",
+    "ragged_mma_bfloat16_d_72_dense",
+    "ragged_mma_bfloat16_d_128_dense",
+    "ragged_mma_bfloat16_d_256_dense",
 ];
 
 fn stamp_for(head_dim: u32) -> Option<usize> {
-    STAMPS.iter().position(|stamp| head_dim <= *stamp)
+    STAMPS
+        .iter()
+        .position(|&stamp| head_dim <= stamp && (stamp != 72 || head_dim == stamp))
 }
 
 fn row_heads(op: &'static str, what: &str, width: u32, head_dim: u32) -> Result<u32, Error> {
@@ -108,19 +112,24 @@ pub fn bidirectional(
         )
     })?;
 
+    let tiles = rows.div_ceil(TILE_ROWS);
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of([lanes, rows, 1], [THREADS, 1, 1])),
+        Fire::at(FILE, entry).apply(Grid::of([lanes, tiles, 1], [THREADS, 1, 1])),
         &[
             q.arg(),
             k.arg(),
             v.arg(),
             o.arg_mut(),
             segments.arg(),
+            segments.arg(),
             images.arg(),
-            stated(OP, num_q_heads)?.arg(),
             stated(OP, num_kv_heads)?.arg(),
-            stated(OP, head_dim)?.arg(),
             sm_scale.arg(),
+            ctx.absent()?,
+            stated(OP, head_dim)?.arg(),
+            stated(OP, rows)?.arg(),
+            ctx.absent()?,
+            ctx.absent()?,
         ],
     )
 }
@@ -152,12 +161,12 @@ mod tests {
     fn the_head_lands_on_the_tightest_stamp_that_holds_it() {
         assert_eq!(stamp_for(40), Some(0));
         assert_eq!(stamp_for(64), Some(0));
-        assert_eq!(stamp_for(65), Some(1));
+        assert_eq!(stamp_for(65), Some(2));
         assert_eq!(stamp_for(72), Some(1));
-        assert_eq!(stamp_for(80), Some(1));
-        assert_eq!(stamp_for(128), Some(1));
-        assert_eq!(stamp_for(129), Some(2));
-        assert_eq!(stamp_for(256), Some(2));
+        assert_eq!(stamp_for(80), Some(2));
+        assert_eq!(stamp_for(128), Some(2));
+        assert_eq!(stamp_for(129), Some(3));
+        assert_eq!(stamp_for(256), Some(3));
         assert_eq!(stamp_for(257), None);
         assert_eq!(STAMPS.len(), DENSE.len());
     }
