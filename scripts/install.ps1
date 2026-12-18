@@ -203,10 +203,10 @@ try {
     $prefixDir = Split-Path -Parent $installDir
     $shareDir = Join-Path $prefixDir "share\pie"
 
-    # In the binary archive: the scheduling policies, the drivers and the
-    # runtime's own inferlets (`<name>.wasm`), the models (`<entry>.poem` and the `lib\` they load), and
+    # In the binary archive: the scheduling policies and the drivers
+    # (`<name>.wasm`), the models (`<entry>.poem` and the `lib\` they load), and
     # the importers `ztensor import` reads a release by (`<family>.poem`).
-    foreach ($kind in @("policies", "drivers", "inferlets", "models", "importers")) {
+    foreach ($kind in @("policies", "drivers", "models", "importers")) {
         Write-Step "Installing $kind"
         $kindSrc = Join-Path $extractDir "share\pie\$kind"
         $kindDir = Join-Path $shareDir $kind

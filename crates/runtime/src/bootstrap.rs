@@ -1346,7 +1346,7 @@ fn cover_estimate(why: &str) -> usize {
     cover
 }
 
-/// The runtime's own inferlet the warm runs launch (`inferlets/warm`):
+/// The runtime's own inferlet the warm runs launch (`crates/server/inferlets/warm`):
 /// it decodes from a prompt of token ids through the guest's step loop.
 pub const WARM_PROGRAM: &str = "warm";
 
