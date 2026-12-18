@@ -554,6 +554,8 @@ pub struct Shape {
     /// The atoms: row blocks, or every layer's experts.
     pub count: u32,
     pub floor: u32,
+    /// Hashed affine tables keep only their own ring slots.
+    pub(super) floor_only: bool,
     /// Slots an expert is cut into (1 for rows): atom `group * pieces +
     /// piece`.
     pub pieces: u32,
@@ -670,6 +672,7 @@ impl Shape {
             per_chunk: u32::try_from(recipe.chunk_bytes / slot_bytes).ok()?.max(1),
             count: blocks,
             floor: u32::try_from(slot.floor).unwrap_or(u32::MAX).min(blocks),
+            floor_only: hashed,
             pieces: 1,
             name: Shape::named(trace, params.iter().copied()),
             planes,
@@ -778,6 +781,7 @@ impl Shape {
             per_chunk: u32::try_from(recipe.chunk_bytes / slot.bytes).ok()?.max(1),
             count,
             floor: u32::try_from(slot.floor).unwrap_or(u32::MAX).min(count),
+            floor_only: false,
             pieces,
             name: Shape::named(trace, planes.iter().map(|plane| plane.param)),
             planes,
@@ -1506,13 +1510,12 @@ impl Cache {
         shape.planes.iter().any(|plane| plane.share.is_some())
     }
 
-    /// The slots of pool chunks this ring-filled cache can take on loan
-    /// past its floor: every atom its floor does not hold (0 for a cache
-    /// the runtime names).
+    /// The slots of pool chunks this cache can take on loan past its floor.
     #[must_use]
     pub fn lendable(&self) -> u32 {
         self.ring
             .as_ref()
+            .filter(|_| !self.shape.floor_only)
             .map_or(0, |ring| self.shape.count.saturating_sub(ring.floor))
     }
 
@@ -1534,6 +1537,9 @@ impl Cache {
     /// or [`Cache::ring_relend`] does it for the unseated atoms alone. No
     /// commit that read a slot given back is in flight.
     pub fn ring_lend(&mut self, lent: &[u32]) -> Vec<u32> {
+        if self.shape.floor_only {
+            return Vec::new();
+        }
         let Some(ring) = &mut self.ring else {
             return Vec::new();
         };

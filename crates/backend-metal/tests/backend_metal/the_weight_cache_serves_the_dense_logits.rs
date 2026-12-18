@@ -585,11 +585,18 @@ fn a_joined_affine_word_table_matches_the_in_memory_table() {
     let name = "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16";
     let (fixture, want, mut disk) = ring_filled_with(name, Measuring::Skip);
     let facts = disk.pool_chunk_facts();
-    let has_table = facts
-        .weights
-        .iter()
-        .any(|w| w.name.starts_with("ple.table,") && w.lendable > 0);
-    assert!(has_table, "no disk ring for ple.table");
+    assert!(
+        facts
+            .weights
+            .iter()
+            .all(|w| !w.name.starts_with("ple.table,")),
+        "ple.table offers no loans"
+    );
+    // Two fires of 256 tokens can each name 16 blocks per token.
+    assert!(
+        disk.weight_rings().contains(&(2 * 256 * 16, 0)),
+        "ple.table keeps the slots for two full fires"
+    );
     same("word table", &decode(&fixture, &mut disk), &want);
 }
 

@@ -35,6 +35,7 @@ impl Fixture {
             per_chunk: (16 << 20) / (8 * planes as u32),
             count: 3,
             floor: 1,
+            floor_only: false,
             pieces: 1,
             name: "test ring".into(),
             planes: (0..planes)
