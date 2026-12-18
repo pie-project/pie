@@ -2183,10 +2183,11 @@ def _elemwise_unary(call, dev):
     n = rows * width
     blocks = (n + 255) // 256
     op = call.attr("op", "")
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if op == "gelu_tanh":
-        fan = call.attr("fan", 1)
-        if fan <= 0:
-            return None
         return launch(
             source = "cuda/linear/glu.cu",
             entry = "::pie::linear::act<{}, false>".format(t),
@@ -2221,7 +2222,7 @@ def _elemwise_unary(call, dev):
             IN("x", offset = False),
             OUT("y", offset = False),
             u64_val(n),
-            u32_val(width),
+            u32_val(width * fan),
             WINDOW,
         ],
     )
@@ -2277,7 +2278,8 @@ def _elemwise_binary(call, dev):
             IN("y", offset = False),
             OUT("z", offset = False),
             u64_val(n),
-            u32_val(width),
+            # A recorded body's window counts tokens, `call.fan` rows each.
+            u32_val(width * call.fan),
             WINDOW,
         ],
     )
