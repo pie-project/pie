@@ -927,7 +927,7 @@ fn checkpoints_ahead(
     {
         let forked = {
             let mut rs = stores.rs.lock().unwrap();
-            if rs.checkpoint_room() {
+            if rs.checkpoint_room(1) {
                 rs.checkpoint_ahead(checkpoint.rs)
             } else {
                 // Cache yields to running work: no record for the copy its
