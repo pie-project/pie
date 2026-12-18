@@ -42,26 +42,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     writer.finish().expect("the fixture finishes");
 }
 
-/// The same planes as a serving artifact stamped for `trace`'s Metal
-/// deployment: the file a deployed model loads warm, out of its mapping.
-pub(super) fn write_serving(path: &Path, trace: &Trace) {
-    use checkpoint::file::emit::{self, Object};
-    let planes = seeded(trace);
-    let objects: Vec<Object<'_>> = planes
-        .iter()
-        .map(|(name, shape, leaf, bytes)| Object::leaf(name, shape.clone(), *leaf, bytes))
-        .collect();
-    emit::write(
-        path,
-        &checkpoint::layout::Records::canonical(),
-        &std::collections::BTreeMap::new(),
-        16384,
-        &objects,
-        |object, plane, _| panic!("{object}/{plane} is not streamed here"),
-    )
-    .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-}
-
 /// `trace`'s checkpoint planes seeded by name, by name.
 pub(super) fn seeded(trace: &Trace) -> Vec<(String, Vec<u64>, ztensor::Leaf, Vec<u8>)> {
     let mut out = Vec::new();
@@ -177,53 +157,6 @@ fn packed(dtype: Dtype) -> bool {
             | Dtype::U2g64
             | Dtype::U2g128
     )
-}
-
-/// The fixture of catalog deployment `name` (listed, or spelled): a
-/// deployment with packed planes loads from a serving artifact alone, which
-/// the test kit's import writes from the seeded floats (a load converts
-/// nothing).
-pub(super) fn deployed_fixture(name: &str) -> Fixture {
-    let trace = poem_compiler::testing::deployment(name).trace(Platform::Metal);
-    deployed_fixture_of(trace, name)
-}
-
-/// [`deployed_fixture`] of `trace`, its files written under `name`.
-pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
-    let encoded = trace.params.iter().any(|param| packed(param.dtype));
-    if !encoded {
-        return fixture_from(trace, name);
-    }
-    let (dir, owned) = fixture_dir();
-    let floats = dir.join(format!("{name}.floats.zt"));
-    if !floats.exists() {
-        write_checkpoint(&floats, &trace);
-    }
-    let source = ztensor::Source::open(&floats).expect("the seeded floats open");
-    let imported = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
-        .expect("the seeded floats are read by the plan's own names");
-    drop(source);
-    let container = dir.join(format!("{name}.serving.zt"));
-    if !container.exists() {
-        checkpoint::testkit::artifact::import(
-            &floats,
-            &imported,
-            &checkpoint::layout::Records::canonical(),
-            &container,
-        )
-        .unwrap_or_else(|why| panic!("{name} imports: {why}"));
-    }
-    // The load reads the artifact's planes as stored.
-    let source = ztensor::Source::open(&container).expect("the artifact opens");
-    let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
-        .expect("the artifact is read by the plan's own names");
-    drop(source);
-    Fixture {
-        trace,
-        contract,
-        container,
-        _owned: owned,
-    }
 }
 
 /// Where a fixture's files go: a directory of its own under the temp dir,
