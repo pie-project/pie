@@ -40,6 +40,7 @@ fn a_relative_position_attention_is_refused_at_load() {
         alignment: 1,
         tensors: Vec::new(),
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let refused = Shell::load_dry(
         Boot {

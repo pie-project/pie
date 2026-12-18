@@ -188,6 +188,7 @@ fn metal_qwen35_schema_emits_canonical_affine_u4_arena() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let program = compile_load_plan(&metadata, &contract, target).unwrap();
@@ -231,6 +232,7 @@ fn buffer_join_tile_maps_carry_destination_offsets() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let program = compile_load_plan(&metadata(), &contract, StorageTarget::default()).unwrap();
@@ -287,6 +289,7 @@ fn direct_copy_lowers_to_identity_extent_write() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let program = compile_load_plan(&metadata, &contract, StorageTarget::default()).unwrap();
@@ -329,6 +332,7 @@ fn packed_quant_row_select_uses_byte_exact_offsets() {
             Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let program =
@@ -358,6 +362,7 @@ fn an_expression_may_not_outgrow_the_tensor_it_is_declared_for() {
             Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let err = compile_load_plan(&quant_metadata(), &contract, StorageTarget::default())
@@ -377,6 +382,7 @@ fn target_support_rejects_cuda_decode_at_compile_time() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let err = compile_load_plan(
@@ -526,6 +532,7 @@ fn a_quantized_tensor_may_not_be_cast_straight_to_another_scheme() {
                 Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
             )],
             groups: Vec::new(),
+            factors: Default::default(),
         },
         StorageTarget::default(),
     )
@@ -557,6 +564,7 @@ fn packed_quant_source_requires_exact_affine_size() {
             Encoding::Quant(quant(QuantScheme::GgufQ4_0, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let err = compile_load_plan(&metadata, &contract, StorageTarget::default())
@@ -830,6 +838,7 @@ fn a_contract_that_declares_a_name_twice_is_rejected() {
         alignment: 256,
         tensors: vec![one("dup"), one("dup")],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let error = compile_load_plan(&metadata(), &contract, StorageTarget::default())
         .unwrap_err()
@@ -847,6 +856,7 @@ fn a_contract_whose_declared_shape_is_wrong_is_rejected() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let error = compile_load_plan(&metadata(), &contract, StorageTarget::default())
         .unwrap_err()
@@ -878,6 +888,7 @@ fn a_head_boundary_shard_is_one_contiguous_run() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let target = StorageTarget {
         tp_rank: 1,
@@ -959,6 +970,7 @@ fn a_coalesced_row_shard_bank_stays_internal_and_keeps_the_members_scales() {
             })
             .collect(),
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let target = StorageTarget {
         tp_rank: 1,
@@ -1011,6 +1023,7 @@ fn a_head_boundary_shard_rejects_an_indivisible_world() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let target = StorageTarget {
         tp_rank: 1,
@@ -1048,6 +1061,7 @@ fn scale_contract(factor: f32, source: &str, dtype: DType) -> ModelContract {
             Encoding::Raw(dtype),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     }
 }
 
@@ -1098,6 +1112,7 @@ fn a_scale_over_quantized_elements_is_rejected_at_compile_time() {
             Encoding::Quant(quant(QuantScheme::AwqInt4, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let error = compile_load_plan(&quant_metadata(), &contract, StorageTarget::default())
         .unwrap_err()
@@ -1115,6 +1130,7 @@ fn a_scale_whose_declared_shape_is_wrong_is_rejected() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let error = compile_load_plan(&metadata(), &contract, StorageTarget::default())
         .unwrap_err()
@@ -1138,6 +1154,7 @@ fn every_path_names_the_contract_its_error_came_from() {
                 Encoding::Raw(DType::F32),
             )],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let error = compile_load_plan(&metadata(), &contract, StorageTarget::default())
             .unwrap_err()
@@ -1196,6 +1213,7 @@ fn block_scaled_contract(factors: &str, from: &str, shape: Vec<i64>) -> ModelCon
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     }
 }
 
@@ -1264,6 +1282,7 @@ fn a_sharded_block_scaled_dequant_scales_only_its_own_rank() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let target = StorageTarget {
         tp_size: 2,
@@ -1398,6 +1417,7 @@ fn a_scale_by_an_inline_expression_is_hoisted_to_an_internal_leg() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let plan = compile_load_plan(
         &block_scaled_metadata(),
@@ -1776,6 +1796,10 @@ fn a_block_scaled_fp8_source_carries_its_scale_tensor() {
             Encoding::Quant(quant(QuantScheme::Mxfp4E2M1E8M0, DType::Bf16)),
         )],
         groups: Vec::new(),
+        // The import states the codes scaled by their block factors.
+        factors: [("w.weight", "w.weight_scale_inv")]
+            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
+            .into(),
     };
     let program = compile_load_plan(&metadata, &contract, target).unwrap();
     let encodes: Vec<_> = program
@@ -1820,6 +1844,7 @@ fn a_source_without_a_scale_sibling_names_none() {
             Encoding::Quant(quant(QuantScheme::Mxfp4E2M1E8M0, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, target).unwrap();
     for instr in &program.instrs {
@@ -1865,6 +1890,7 @@ fn a_padded_head_dim_zeroes_the_buffer_before_it_writes_the_rows() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     let program = compile_load_plan(&metadata, &contract, StorageTarget::default()).unwrap();
@@ -1946,6 +1972,7 @@ fn a_padded_head_dim_materializes_zeros_where_no_source_covers() {
             vec![4, 5],
             Encoding::Raw(DType::Bf16),
         )],
+        factors: Default::default(),
     };
 
     let plan = compile_load_plan(&metadata, &contract, StorageTarget::default()).unwrap();
@@ -1998,6 +2025,7 @@ fn an_e8m0_block_scale_read_as_fp32_lowers_to_a_cast() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, target).unwrap();
     let casts = program
@@ -2046,6 +2074,7 @@ fn scales_the_loader_writes_while_encoding_mxfp4_stay_raw_e8m0() {
             Encoding::Quant(quant(QuantScheme::Mxfp4E2M1E8M0, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, scale_target()).unwrap();
     assert_eq!(program.attachments.len(), 1, "{:#?}", program.attachments);
@@ -2079,6 +2108,7 @@ fn scales_the_loader_writes_while_encoding_fp8_are_f32_factors() {
             Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, scale_target()).unwrap();
     assert_eq!(program.attachments.len(), 1, "{:#?}", program.attachments);
@@ -2126,6 +2156,7 @@ fn scales_the_checkpoint_shipped_are_paired_by_the_contract() {
             }),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, scale_target()).unwrap();
     assert_eq!(program.attachments.len(), 1, "{:#?}", program.attachments);
@@ -2177,6 +2208,7 @@ fn scales_named_for_a_weight_the_loader_quantizes_are_a_contract_error() {
             }),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let err = compile_load_plan(&metadata, &contract, scale_target())
         .unwrap_err()
@@ -2212,6 +2244,7 @@ fn scales_naming_an_undeclared_tensor_are_a_contract_error() {
             }),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let error = compile_load_plan(&metadata, &contract, scale_target())
         .unwrap_err()
@@ -2257,6 +2290,7 @@ fn scales_may_name_a_tensor_declared_after_them() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let program = compile_load_plan(&metadata, &contract, scale_target()).unwrap();
     assert_eq!(program.attachments.len(), 1, "{:#?}", program.attachments);
@@ -2306,6 +2340,7 @@ fn encode_as(
             Encoding::Quant(spec),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     compile_load_plan(&metadata, &contract, scale_target())
 }
@@ -2403,6 +2438,7 @@ fn re_encoding_one_quantized_scheme_as_another_is_refused() {
             Encoding::Quant(quant(QuantScheme::Mxfp4E2M1E8M0, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let err = compile_load_plan(&metadata, &contract, scale_target()).unwrap_err();
     assert!(err.to_string().contains("re-encodes Fp8E4M3"), "{err}");
@@ -2431,6 +2467,7 @@ fn a_declaration_that_disagrees_with_its_expression_is_a_mistake_not_a_kernel() 
             Encoding::Quant(quant(QuantScheme::Fp8E4M3, DType::Bf16)),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let err = compile_load_plan(&metadata, &contract, scale_target())
         .unwrap_err()
@@ -2484,6 +2521,7 @@ fn neg_ln_contract() -> ModelContract {
             vec![4],
             Encoding::Raw(DType::F32),
         )],
+        factors: Default::default(),
     }
 }
 
@@ -2646,6 +2684,7 @@ fn the_tiled_repack_is_the_documented_permutation_at_every_shipped_shape() {
                 vec![banded as i64, k as i64],
                 tiled_u4(),
             )],
+            factors: Default::default(),
         };
 
         let plan = compile_load_plan(

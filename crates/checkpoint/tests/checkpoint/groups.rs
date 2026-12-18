@@ -96,6 +96,7 @@ fn contract(group: GroupContract) -> ModelContract {
         alignment: 256,
         tensors: Vec::new(),
         groups: vec![group],
+        factors: Default::default(),
     }
 }
 
@@ -293,6 +294,7 @@ fn an_index_node_outside_a_group_is_rejected() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let err = compile(&named_checkpoint(), &contract, target())
         .unwrap_err()
@@ -388,6 +390,7 @@ fn a_group_composes_with_a_shard() {
                 Encoding::Raw(DType::Bf16),
             )],
         }],
+        factors: Default::default(),
     };
     let rank1 = StorageTarget {
         tp_rank: 1,
@@ -488,6 +491,7 @@ mod streamability {
                 alignment: 256,
                 tensors: Vec::new(),
                 groups: Vec::new(),
+                factors: Default::default(),
             },
             target(),
         )

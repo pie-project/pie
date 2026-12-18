@@ -68,6 +68,33 @@ impl Read {
     }
 }
 
+/// A release's quantized leg as its format states it (`layout(...)`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct LayoutValue(#[allocative(skip)] pub(crate) crate::import::layout::Layout);
+
+starlark_simple_value!(LayoutValue);
+
+impl fmt::Display for LayoutValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "layout({:?}, {:?})", self.0.scheme, self.0.dtype)
+    }
+}
+
+#[starlark_value(type = "layout")]
+impl<'v> StarlarkValue<'v> for LayoutValue {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        match attribute {
+            "dtype" => Some(heap.alloc(DtypeValue(self.0.dtype))),
+            _ => crate::import::layout::Plane::named(attribute).map(|plane| {
+                self.0
+                    .planes
+                    .get(&plane)
+                    .map_or_else(Value::new_none, |name| heap.alloc(name.as_str()))
+            }),
+        }
+    }
+}
+
 /// A tensor a read computes from the checkpoint's.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct ExprValue(#[allocative(skip)] pub(crate) Expr);
@@ -352,14 +379,25 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         ))
     }
 
-    /// The values re-encoded as `encoding`; a block-scaled FP8 source states
-    /// the `chunks` its rows are stored cut into, each under factors of its
-    /// own.
+    /// The values re-encoded as `encoding`. A release's block-scaled FP8
+    /// source states the block `factors` its codes are scaled by (the
+    /// checkpoint's tensor of that name), and the `chunks` its rows are
+    /// stored cut into, each under factors of its own.
     fn cast(
         this: &ExprValue,
         #[starlark(require = pos)] encoding: &EncodingValue,
         #[starlark(require = named, default = 0)] chunks: u32,
+        #[starlark(require = named, default = NoneOr::None)] factors: NoneOr<String>,
     ) -> anyhow::Result<ExprValue> {
+        if let NoneOr::Other(factors) = factors {
+            let codes: Vec<String> = this.0.sources().into_iter().map(str::to_string).collect();
+            let [codes] = &codes[..] else {
+                anyhow::bail!(
+                    "a cast stating `factors = {factors:?}` reads one tensor of codes, not {codes:?}"
+                );
+            };
+            crate::import::layout::scaled(codes, &factors);
+        }
         Ok(ExprValue(
             this.0.clone().cast_chunked(encoding.0.clone(), chunks),
         ))
@@ -1556,6 +1594,48 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
                 &w.name,
             )
         })??)
+    }
+
+    /// A release's quantized leg as its format states it (what its `told`
+    /// returns): its codes stored in `scheme` (`"affine"`, `"fp8"`,
+    /// `"mxfp8"`, `"mxfp4"`, `"nvfp4"`, `"int4"`), making `dtype` served as
+    /// stored, and the planes beside them by what each is (`scales`,
+    /// `biases`, `factors`, `exponents`, `global_scale`, `input_scale`,
+    /// `codes`, `zeros`, `order`), each the checkpoint's tensor of that name.
+    fn layout<'v>(
+        #[starlark(require = pos)] scheme: &str,
+        #[starlark(require = pos)] dtype: &DtypeValue,
+        #[starlark(kwargs)] planes: starlark::values::dict::DictRef<'v>,
+    ) -> anyhow::Result<LayoutValue> {
+        use crate::import::layout::{Layout, Plane, Scheme};
+        let scheme = Scheme::named(scheme).ok_or_else(|| {
+            anyhow::anyhow!(
+                "a layout's scheme is \"affine\", \"fp8\", \"mxfp8\", \"mxfp4\", \"nvfp4\" or \
+                 \"int4\", not {scheme:?}"
+            )
+        })?;
+        let mut stated = std::collections::BTreeMap::new();
+        for (key, name) in planes.iter() {
+            let key = key.unpack_str().unwrap_or_default();
+            let plane = Plane::named(key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a layout's planes are `scales`, `biases`, `factors`, `exponents`, \
+                     `global_scale`, `input_scale`, `codes`, `zeros` and `order`, not `{key}`"
+                )
+            })?;
+            if name.is_none() {
+                continue;
+            }
+            let name = name
+                .unpack_str()
+                .ok_or_else(|| anyhow::anyhow!("a layout's `{key}` is a tensor's name"))?;
+            stated.insert(plane, name.to_string());
+        }
+        Ok(LayoutValue(Layout {
+            scheme,
+            dtype: dtype.0,
+            planes: stated,
+        }))
     }
 
     /// The name the scales of the weight `name` are held under.

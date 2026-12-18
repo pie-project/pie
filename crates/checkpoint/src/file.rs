@@ -10,44 +10,7 @@ pub mod zt;
 
 pub use zt::{encoding_of, plane_in, typed_factors};
 
-use crate::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
-
-/// The name of the block factors the plane `name` (stored `encoding` at
-/// `shape`) is read under, `beside` telling the encoding and shape of a
-/// tensor stored next to it: for e4m3 codes, plain factors as
-/// `<name>_scale_inv` (exponents stored as bytes there are an MXFP8 codec's
-/// own scale, not block factors), e8m0 exponents as `<stem>.scale`, or plain
-/// factors as `<stem>.weight_scale`, one a 128x128 block of a projection
-/// (more than the one of a tensor scaled whole). Any other plane has none.
-pub fn fp8_block_factors(
-    name: &str,
-    encoding: &Encoding,
-    shape: &[i64],
-    beside: impl Fn(&str) -> Option<(Encoding, Vec<i64>)>,
-) -> Option<String> {
-    if !matches!(encoding, Encoding::Raw(DType::E4m3)) {
-        return None;
-    }
-    let inverse = format!("{name}_scale_inv");
-    if beside(&inverse).is_some_and(|(e, _)| !matches!(e, Encoding::Raw(DType::U8))) {
-        return Some(inverse);
-    }
-    let stem = name.strip_suffix(".weight")?;
-    let exponents = format!("{stem}.scale");
-    if beside(&exponents).is_some_and(|(e, _)| matches!(e, Encoding::Raw(DType::E8m0))) {
-        return Some(exponents);
-    }
-    let factors = format!("{stem}.weight_scale");
-    let blocks: Vec<i64> = shape.iter().map(|n| (n + 127) / 128).collect();
-    beside(&factors)
-        .is_some_and(|(e, held)| {
-            matches!(e, Encoding::Raw(DType::F32 | DType::Bf16))
-                && shape.len() == 2
-                && held == blocks
-                && blocks.iter().product::<i64>() > 1
-        })
-        .then_some(factors)
-}
+use crate::types::{CheckpointFormat, Encoding, FileId, TensorId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
@@ -199,6 +162,7 @@ impl Metadata {
 pub struct Sources<'a> {
     metadata: &'a Metadata,
     by_name: std::collections::HashMap<&'a str, u32>,
+    factors: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<'a> Sources<'a> {
@@ -210,7 +174,21 @@ impl<'a> Sources<'a> {
             .filter(|(_, tensor)| tensor.profile.is_none())
             .filter_map(|(at, tensor)| u32::try_from(at).ok().map(|at| (tensor.name.as_str(), at)))
             .collect();
-        Self { metadata, by_name }
+        Self {
+            metadata,
+            by_name,
+            factors: None,
+        }
+    }
+
+    /// These sources, a release's FP8 planes scaled by the factors `factors`
+    /// names for each (a contract's [`ModelContract::factors`]).
+    ///
+    /// [`ModelContract::factors`]: crate::contract::ModelContract::factors
+    #[must_use]
+    pub fn stating(mut self, factors: &'a std::collections::BTreeMap<String, String>) -> Self {
+        self.factors = Some(factors);
+        self
     }
 
     pub fn metadata(&self) -> &'a Metadata {
@@ -222,25 +200,14 @@ impl<'a> Sources<'a> {
     }
 
     /// The block factors the FP8 plane `raw` is read under: those its
-    /// object's type states, for a `.zt`'s; a release's as
-    /// [`fp8_block_factors`] names them beside it.
+    /// object's type states, for a `.zt`'s; those its import states, for a
+    /// release's. None is found by its name.
     pub fn fp8_block_scale(&self, raw: &RawTensor) -> Option<&'a RawTensor> {
-        if let Some(factors) = &raw.factors {
-            return self.by_name(factors);
-        }
-        let typed = self
-            .metadata
-            .files
-            .iter()
-            .any(|file| file.id == raw.file_id && file.format == CheckpointFormat::Zt);
-        if typed {
-            return None;
-        }
-        let name = fp8_block_factors(&raw.name, &raw.encoding, &raw.shape, |n| {
-            self.by_name(n)
-                .map(|t| (t.encoding.clone(), t.shape.clone()))
-        })?;
-        self.by_name(&name)
+        let factors = raw
+            .factors
+            .as_ref()
+            .or_else(|| self.factors?.get(&raw.name))?;
+        self.by_name(factors)
     }
 
     pub fn tensor(&self, id: TensorId) -> Option<&'a RawTensor> {

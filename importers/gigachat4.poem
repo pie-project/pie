@@ -3,7 +3,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/gigachat4.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "read_weight", "notes_leaf", "told", "fp8_factors")
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`):
 # bf16, or (the releases) block FP8, widened to bf16 where the deployment
@@ -15,7 +15,7 @@ def widened_rows(b, name, at, width):
     factors, in a tensor of their own (joined e4m3 runs, left to the landing
     cast, were read with no factors at all)."""
     leg = "{}.rows{}".format(name, at)
-    b.push(tensor(leg, src(name).slice(0, at, width).cast(raw(dtype.bf16)), raw(dtype.bf16), internal = True))
+    b.push(tensor(leg, src(name).slice(0, at, width).cast(raw(dtype.bf16), factors = fp8_factors(name)), raw(dtype.bf16), internal = True))
     return out(leg)
 
 def mlx_widened(b, name, dims):

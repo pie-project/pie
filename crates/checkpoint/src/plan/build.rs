@@ -39,7 +39,7 @@ pub fn build_instance(
     target: StorageTarget,
     instance: Option<u32>,
 ) -> Result<LoadPlan> {
-    let sources = Sources::new(metadata);
+    let sources = Sources::new(metadata).stating(&contract.factors);
     let partition = Partition::new(target.tp_rank, target.tp_size);
     let resolver = Resolver::new(&sources, partition).for_expert_rank(target.ep_rank);
     let resolver = match instance {

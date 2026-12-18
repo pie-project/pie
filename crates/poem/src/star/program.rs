@@ -1634,6 +1634,7 @@ impl Program {
                         alignment: 0,
                         tensors: Vec::new(),
                         groups: Vec::new(),
+                        factors: BTreeMap::new(),
                     });
                 }
                 // A weight whose values the program states is pushed from
@@ -1672,7 +1673,7 @@ impl Program {
             let formats_read = listed
                 .into_iter()
                 .map(|format| {
-                    let (eval, build, missed) = (&eval, &build, &missed);
+                    let (eval, build, missed, illegible) = (&eval, &build, &missed, &illegible);
                     let said = format.name.clone();
                     let recognizes = format.recognizes;
                     crate::import::format::Format::new(
@@ -1692,19 +1693,32 @@ impl Program {
                             formats::READS.with(|r| r.borrow_mut().clear());
                             formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
+                            crate::import::layout::forget_scaled();
                             let b = heap.alloc(formats::ReadsHandle);
+                            let named_by = |e: crate::import::Error| match e {
+                                crate::import::Error::Illegible { detail, .. } => {
+                                    crate::import::Error::Illegible {
+                                        name: said.clone(),
+                                        detail,
+                                    }
+                                }
+                                other => other,
+                            };
                             eval.borrow_mut()
                                 .eval_function(format.extra, &[b, named], &[])
-                                .map_err(|e| match missed(e) {
-                                    crate::import::Error::Illegible { detail, .. } => {
-                                        crate::import::Error::Illegible {
-                                            name: said.clone(),
-                                            detail,
-                                        }
-                                    }
-                                    other => other,
-                                })?;
-                            build(formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut())))
+                                .map_err(|e| named_by(missed(e)))?;
+                            let reads =
+                                formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+                            let layouts = layouts_of(
+                                &said,
+                                format.told,
+                                src,
+                                &reads,
+                                &mut eval.borrow_mut(),
+                                heap,
+                            )
+                            .map_err(|e| named_by(illegible(format!("{e:#}"))))?;
+                            crate::import::layout::stating(layouts, || build(reads))
                         },
                     )
                     .stating(format.states)
@@ -2592,14 +2606,22 @@ fn tell_unstated<'v>(
                         format.name
                     )
                 })?;
-            let Some(dtype) = told.downcast_ref::<crate::star::values::DtypeValue>() else {
+            // A leg its format tells nothing of states no dtype: it is
+            // refused below, as its stored type names none.
+            if told.is_none() {
+                continue;
+            }
+            let Some(layout) = told.downcast_ref::<formats::LayoutValue>() else {
                 anyhow::bail!(
-                    "`{entry}`: `{}`: its `{}` format tells `{leg}` {}, not the dtype it holds",
+                    "`{entry}`: `{}`: its `{}` format tells `{leg}` {}, not the layout it is \
+                     stored in",
                     w.name,
                     format.name,
                     told.get_type()
                 );
             };
+            let dtype = crate::star::values::DtypeValue(layout.0.dtype);
+            let dtype = &dtype;
             match held {
                 Some((was, d)) if d != dtype.0 => anyhow::bail!(
                     "`{entry}`: `{}` reads `{was}` held {d:?} and `{leg}` held {:?}; a weight \
@@ -2615,6 +2637,74 @@ fn tell_unstated<'v>(
         }
     }
     Ok(())
+}
+
+/// The layout each release leg `reads` reads as quantized codes is stored
+/// in, as the format `format` states it (`told(w, name)`): each leg a read
+/// lays out as the Builder reads it (whole, joined, cut or stacked) whose
+/// stored type states no dtype. A format reading such a leg that states no
+/// `told` is refused, the leg named.
+fn layouts_of<'v>(
+    format: &str,
+    told: Value<'v>,
+    src: &ztensor::Source,
+    reads: &[crate::star::formats::Read],
+    eval: &mut Evaluator<'v, '_, '_>,
+    heap: Heap<'v>,
+) -> anyhow::Result<BTreeMap<String, crate::import::layout::Layout>> {
+    use crate::star::formats::{LayoutValue, Read};
+    let mut layouts = BTreeMap::new();
+    for read in reads {
+        let (w, legs): (&crate::Weight, Vec<&String>) = match read {
+            Read::One(w, leg)
+            | Read::Over(w, leg, _)
+            | Read::Columns(w, leg, _, _)
+            | Read::Rows(w, leg, _, _)
+            | Read::Gathered(w, leg, _)
+            | Read::Scaled(w, leg, _) => (w, vec![leg]),
+            Read::Concat(w, legs) | Read::ConcatPadded(w, legs) => (w, legs.iter().collect()),
+            Read::Stack(w, rows) => (w, rows.iter().flatten().collect()),
+            Read::Expr(..) | Read::Own(_) | Read::Push(_) | Read::Extend(_) => continue,
+        };
+        for leg in legs {
+            // A leg the checkpoint holds under no name of its own (AWQ's
+            // codes are its `qweight`) is told too, where a format tells.
+            let absent = src.get(leg).is_none();
+            if layouts.contains_key(leg)
+                || (absent && told.is_none())
+                || (!absent && crate::import::stored_type(src, leg).is_ok())
+            {
+                continue;
+            }
+            if told.is_none() {
+                anyhow::bail!(
+                    "its `{format}` format reads `{leg}` into `{}`, codes whose stored type \
+                     states no dtype, and states no `told` to tell them by \
+                     (`checkpoint(..., told = told)`)",
+                    w.name
+                );
+            }
+            let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
+            let stated = eval
+                .eval_function(told, &[value, heap.alloc(leg.as_str())], &[])
+                .map_err(|e| {
+                    anyhow::anyhow!("`{}`: its `{format}` format tells `{leg}`: {e}", w.name)
+                })?;
+            // A leg the format tells nothing of is read as stored.
+            if stated.is_none() {
+                continue;
+            }
+            let Some(layout) = stated.downcast_ref::<LayoutValue>() else {
+                anyhow::bail!(
+                    "`{}`: its `{format}` format tells `{leg}` {}, not the layout it is stored in",
+                    w.name,
+                    stated.get_type()
+                );
+            };
+            layouts.insert(leg.clone(), layout.0.clone());
+        }
+    }
+    Ok(layouts)
 }
 
 /// The configuration values a program's format `name` states (`states`): a
