@@ -33,23 +33,29 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
     (0..ranks).map(|rank| (rank % count) as i32).collect()
 }
 
-/// What a load may take of its device past what this process's context
+/// What one rank may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
 /// fixed, so the ranks sharing a device fit beside each other. The a3b's
 /// untied embedding and head (248320 rows of 2048) are 1.9 GiB of it before
-/// a layer.
+/// a layer, and a rank that runs out of it mid-fire leaves its peer spinning
+/// in the collective until the device's barrier traps.
 const ROOM: u64 = if cfg!(feature = "rocm") {
     6 << 30
 } else {
-    3 << 30
+    4 << 30
 };
 
-/// What a load may take of its device: [`ROOM`] past the charge the engine
-/// states for this process's context and modules ([`charged`]), so the
-/// ranks get the same room on any card, whatever its context takes.
+/// What a load may take of its device: [`ROOM`] for each rank the device
+/// holds, past the charge the engine states for this process's context and
+/// modules ([`charged`]), so the ranks get the same room on any card,
+/// whatever its context takes. The ranks are this process's threads, and a
+/// budget is measured against all this process holds on the device, the
+/// other ranks' loads with it.
 pub fn allowance() -> engine::Allowance {
+    let count = backend_cuda::device::ctx::count().max(1) as u32;
+    let sharing = u64::from(ranks().div_ceil(count));
     engine::Allowance {
-        budget: Some(charged() + ROOM),
+        budget: Some(charged() + ROOM * sharing),
     }
 }
 
