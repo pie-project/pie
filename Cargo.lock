@@ -432,11 +432,9 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "serde_json",
  "toml",
  "tracing",
  "ztensor",
- "ztensor-compat",
 ]
 
 [[package]]
