@@ -494,7 +494,9 @@ impl Shell {
         let fold = self.patch_fold.max(1);
         let side = (1..=fold).find(|s| s * s == fold).unwrap_or(1);
         let row_bytes = self.patch_seat.map_or(0, |seat| seat.row_bytes as usize);
-        let mut pictures: Vec<(u32, u32)> = Vec::new();
+        // A split picture still runs its whole tower, routing only this fire's rows.
+        let split_pictures = self.trace.facts.split_picture_rows;
+        let mut pictures = Vec::new();
         if let Some(seat) = self.patch_seat {
             let most = u32::try_from(seat.rows).unwrap_or(u32::MAX) / fold * fold;
             let fits = rungs
@@ -514,11 +516,12 @@ impl Shell {
             counts.dedup();
             for patches in counts {
                 let rows = patches / fold;
-                if rows > fits {
+                if rows > fits && !split_pictures {
                     continue;
                 }
+                let rows = rows.min(fits);
                 if let Some(rung) = rungs.iter().copied().find(|&r| r >= rows) {
-                    pictures.push((rung, patches));
+                    pictures.push((rung, rows, patches));
                 }
             }
         }
@@ -599,12 +602,10 @@ impl Shell {
             }
             // The text fires' matmul shapes.
             shapes = crate::kernels_metal::linear::gemm::record_shapes(true);
-            for (rung, patches) in &pictures {
-                let (rung, patches) = (*rung, *patches);
+            for (rung, rows, patches) in pictures {
                 if self.rung != rung {
                     self.set_rung(self.rung, rung)?;
                 }
-                let rows = patches / fold;
                 let form = facts.word(&poem::Request::new(rows, false).with_media(true));
                 let tokens = vec![0u32; rows as usize];
                 let payload = vec![0u8; patches as usize * row_bytes];
