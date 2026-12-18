@@ -38,11 +38,23 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
     if let Ok(engine) = crate::engine::get_spec(0)
         && engine.kind == "metal"
-        && m.splits_picture_rows()
     {
-        let edge = spec.patch * spec.block;
-        let limit = engine.limits.max_patch_rows as u32 / (spec.block * spec.block);
-        framed = fit_frame(framed, edge, limit);
+        let step = if m.splits_picture_rows() {
+            0
+        } else {
+            engine.limits.max_forward_tokens
+        };
+        // The model's smallest reading of this picture: its video-frame framing,
+        // unless its framing ignores the budget word and so states none.
+        let least = || {
+            let frame = |budget: Budget| {
+                m.frame(rgb.h, rgb.w, budget.word())
+                    .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())
+            };
+            let small = frame(Budget::VideoFrame)?;
+            Ok((small != frame(Budget::Still)?).then_some(small))
+        };
+        framed = fit_picture(framed, spec, engine.limits.max_patch_rows, step, least)?;
     }
     let image = media::front::Image {
         patch: spec.patch,
@@ -54,6 +66,50 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         .map_err(|fault| fault.to_string())?;
     spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
     Ok(span)
+}
+
+/// Shrink a framed picture by whole blocks until its patches fit
+/// `max_patch_rows` and, for a picture read in one forward step, its
+/// placeholder rows (one a block) fit `step` (each 0: no limit). A picture
+/// shrunk to fit a step is kept at or above `least`, the model's smallest
+/// reading, or refused when that does not fit.
+fn fit_picture(
+    framed: (u32, u32),
+    spec: &poem::star::ImageSpec,
+    max_patch_rows: usize,
+    step: usize,
+    least: impl FnOnce() -> Result<Option<(u32, u32)>, String>,
+) -> Result<(u32, u32), String> {
+    let blocks = |limit: usize, per_block: u32| match limit {
+        0 => u32::MAX,
+        _ => u32::try_from(limit / per_block as usize).unwrap_or(u32::MAX),
+    };
+    let patches_per_block = spec.block * spec.block;
+    let limit = blocks(max_patch_rows, patches_per_block).min(blocks(step, 1));
+    if limit == 0 {
+        return Err(format!(
+            "no picture fits this engine: one block of {patches_per_block} patches is more than its \
+             limit of {max_patch_rows} patches a forward step"
+        ));
+    }
+    let edge = spec.patch * spec.block;
+    let fitted = fit_frame(framed, edge, limit);
+    if step > 0
+        && fitted != framed
+        && let Some((h, w)) = least()?
+    {
+        let rows = (h / edge) * (w / edge);
+        if (fitted.0 / edge) * (fitted.1 / edge) < rows {
+            if rows <= limit {
+                return Ok((h, w));
+            }
+            return Err(format!(
+                "this model cannot read this picture at this memory setting: shrunk to \
+                 fit, it would be smaller than the model can read ({h} x {w} pixels at least)"
+            ));
+        }
+    }
+    Ok(fitted)
 }
 
 /// Reduce an already framed shape by whole merge blocks before resampling.
@@ -333,5 +389,60 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
     async fn drop(&mut self, this: Resource<Audio>) -> Result<()> {
         self.ctx().table.delete(this)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_picture;
+
+    fn spec(patch: u32, block: u32) -> poem::star::ImageSpec {
+        poem::star::ImageSpec {
+            patch,
+            block,
+            mrope: false,
+            split_rows: false,
+            prefix: String::new(),
+            placeholder: String::new(),
+            suffix: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_picture_is_fitted_to_the_patch_limit_and_to_one_step_unless_split() {
+        let blocks = |(h, w): (u32, u32), edge: u32| (h / edge) * (w / edge);
+        // Qwen (2x2 merge), split across steps: only the 4,096-patch limit holds.
+        let qwen = spec(16, 2);
+        let never = || -> Result<Option<(u32, u32)>, String> { unreachable!() };
+        let fitted = fit_picture((4096, 4096), &qwen, 4096, 0, never).unwrap();
+        assert_eq!(fitted, (1024, 1024));
+        assert_eq!(blocks(fitted, 32) * 4, 4096);
+        // Gemma (3x3 pool), read in one step: 448 rows fitted to a 128-row step,
+        // above its smallest reading (the 70-token video framing, 66 rows).
+        let gemma = spec(16, 3);
+        let least = || Ok(Some((288, 528)));
+        let fitted = fit_picture((768, 1344), &gemma, 4096, 128, least).unwrap();
+        assert_eq!(fitted, (384, 672));
+        assert!(blocks(fitted, 48) <= 128);
+        // A 1-row step would leave one block, below the smallest reading.
+        let refusal = fit_picture((768, 1344), &gemma, 4096, 1, least).unwrap_err();
+        assert!(refusal.contains("at this memory setting"), "{refusal}");
+        assert!(refusal.contains("(288 x 528 pixels at least)"), "{refusal}");
+        // A 66-row step holds the 66-row smallest reading, which rounding
+        // down alone (60 rows) would miss: the smallest reading is used.
+        assert_eq!(
+            fit_picture((768, 1344), &gemma, 4096, 66, least).unwrap(),
+            (288, 528)
+        );
+        // A model whose framing states no smaller reading is fitted, not refused.
+        let none = || Ok(None);
+        assert_eq!(
+            fit_picture((768, 1344), &gemma, 4096, 1, none).unwrap(),
+            (48, 48)
+        );
+        // A patch limit below one block fits no picture: refused by name.
+        let refusal = fit_picture((768, 1344), &gemma, 8, 128, least).unwrap_err();
+        assert!(refusal.contains("one block of 9 patches"), "{refusal}");
+        assert!(refusal.contains("limit of 8 patches"), "{refusal}");
     }
 }
