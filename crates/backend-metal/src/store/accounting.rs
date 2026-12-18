@@ -4,19 +4,17 @@ use crate::error::{Fault, Result};
 /// stated safety margin ([`engine::SAFETY_FLOOR_BYTES`]).
 pub use engine::SAFETY_FLOOR_BYTES as DRIVER_FLOOR;
 
-/// The load fits beside existing GPU use and keeps the driver floor.
+/// The load fits beside existing GPU use. Metal's limit keeps the driver floor.
 #[must_use]
 pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
-    limit(working_set, budget)
-        .0
-        .saturating_sub(outside)
-        .saturating_sub(DRIVER_FLOOR)
+    limit(working_set, budget).0.saturating_sub(outside)
 }
 
 pub(crate) fn limit(working_set: u64, budget: Option<u64>) -> (u64, &'static str) {
+    let metal = working_set.saturating_sub(DRIVER_FLOOR);
     match budget {
-        Some(cap) if cap <= working_set => (cap, "configured memory share"),
-        _ => (working_set, "Metal working-set limit"),
+        Some(cap) if cap <= metal => (cap, "configured memory share"),
+        _ => (metal, "Metal working-set limit"),
     }
 }
 
@@ -263,8 +261,12 @@ mod tests {
             "no share of the device is taken, only the floor"
         );
         let capped = Accounting::of(40 * GIB, GIB, Some(20 * GIB), 16 * GIB, 0, GIB);
-        assert_eq!(capped.capacity, 19 * GIB - DRIVER_FLOOR);
-        assert_eq!(capped.pool, 3 * GIB - DRIVER_FLOOR);
+        assert_eq!(capped.capacity, 19 * GIB);
+        assert_eq!(capped.pool, 3 * GIB);
+        assert_eq!(
+            limit(40 * GIB, Some(40 * GIB - 1)),
+            (40 * GIB - DRIVER_FLOOR, "Metal working-set limit")
+        );
         let roomy = Accounting::of(40 * GIB, GIB, Some(100 * GIB), 16 * GIB, 0, GIB);
         assert_eq!(
             roomy.capacity,

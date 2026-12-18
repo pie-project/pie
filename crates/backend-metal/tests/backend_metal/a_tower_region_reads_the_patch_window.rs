@@ -333,6 +333,7 @@ fn a_narrow_text_fire_fits_its_image_patches() {
     use super::a_refused_lane_is_refused_alone::contract_for;
     use super::a_scattered_pool_serves_the_same_logits::fixture_from;
     use backend_metal::device::ctx::wired_limit;
+    use backend_metal::store::accounting::DRIVER_FLOOR;
     use backend_metal::{Context, DeviceBoot, Metal, Top};
     use engine::Engine;
     use engine::load::{Budgets, Checkpoint, ContextFrom, LoadRequest, Residency};
@@ -354,10 +355,10 @@ fn a_narrow_text_fire_fits_its_image_patches() {
         let mut trace = fixture.trace.clone();
         trace.facts.split_picture_rows = split_picture_rows;
         let mut residency = Residency::default();
-        // The fixture's caps price the model and its state, after startup use and the driver's floor.
+        // Leave the fixture's stated model room beside existing GPU use.
         let room = Context::host_room().expect("the Metal device's available room");
-        let unavailable = u64::try_from(limit - room).unwrap();
-        residency.device.budget = Some((cap << 20) + unavailable);
+        let startup = u64::try_from(limit - room).unwrap() - DRIVER_FLOOR;
+        residency.device.budget = Some((cap << 20) + startup);
         Metal::new(boot.clone(), contract_for).load(LoadRequest {
             trace,
             checkpoint: Checkpoint::Path(fixture.container.clone()),
