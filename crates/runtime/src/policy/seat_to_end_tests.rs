@@ -51,7 +51,7 @@ fn run(worker: &Worker, events: Vec<Event>) {
 
 /// The schedule lock, the table cleared again as it goes: a hold default
 /// left installed would hold every other test's processes.
-struct Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>);
+pub(crate) struct Alone(#[allow(dead_code)] pub(crate) tokio::sync::RwLockWriteGuard<'static, ()>);
 
 impl Drop for Alone {
     fn drop(&mut self) {

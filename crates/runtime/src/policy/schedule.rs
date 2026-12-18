@@ -62,12 +62,17 @@ impl Table {
 }
 
 static CURRENT: RwLock<Option<Arc<Table>>> = RwLock::new(None);
+pub(crate) static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 pub fn current() -> Option<Arc<Table>> {
     CURRENT.read().clone()
+}
+
+pub(crate) fn lock_current() -> parking_lot::RwLockReadGuard<'static, Option<Arc<Table>>> {
+    CURRENT.read()
 }
 
 pub fn key(pid: ProcessId) -> i64 {
@@ -152,10 +157,11 @@ pub(crate) fn apply(change: Change) {
 
 /// The table changed for the processes `only` names, or all.
 fn changed(only: Option<&HashSet<ProcessId>>) {
-    crate::inferlet::process::regrant_admission();
     for planner in crate::planner::planners() {
         planner.reschedule_only(only);
     }
+    crate::inferlet::process::regrant_admission();
+    CHANGED.notify_waiters();
     crate::scheduler::worker::notify_schedule_changed();
 }
 

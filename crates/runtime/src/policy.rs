@@ -22,7 +22,7 @@ pub mod share;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod port;
 #[cfg(test)]
-mod seat_to_end_tests;
+pub(crate) mod seat_to_end_tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use port::{LoadError, reload, start};

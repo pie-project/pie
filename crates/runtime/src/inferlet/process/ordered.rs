@@ -1,6 +1,6 @@
 //! A counting semaphore that grants the waiter with the highest schedule key,
 //! the earliest among equals, read at each grant. A gate that holds grants
-//! no held waiter (prewarm, and execution: a held process is not started).
+//! no held waiter.
 //!
 //! Gates are passed in order, and no process passes one ahead of a process
 //! of higher key waiting at an earlier gate (and not held there): a later
@@ -122,6 +122,7 @@ impl OrderedSemaphore {
                     .filter(|pid| {
                         !here.holders.contains(pid) && !here.waiters.iter().any(|w| w.pid == **pid)
                     })
+                    .filter(|pid| !(here.holds && schedule.as_ref().is_some_and(|s| s.held(**pid))))
                     .map(|pid| key(*pid))
                     .max();
                 let waiting = frees
@@ -202,6 +203,14 @@ impl OrderedSemaphore {
     /// Dropping the future gives up its place, or the permit if one was granted
     /// meanwhile.
     pub(crate) async fn acquire_owned(self: Arc<Self>, pid: ProcessId) -> OrderedPermit {
+        self.handoff(pid, None).await
+    }
+
+    pub(crate) async fn handoff(
+        self: Arc<Self>,
+        pid: ProcessId,
+        prior: Option<OrderedPermit>,
+    ) -> OrderedPermit {
         let (granted, waiting) = oneshot::channel();
         let seq = {
             let mut state = self.lock();
@@ -211,6 +220,7 @@ impl OrderedSemaphore {
             self.grant(&mut state);
             seq
         };
+        drop(prior);
         self.wake_downstream();
         let mut queued = Queued {
             semaphore: &self,
@@ -333,8 +343,11 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use futures::FutureExt;
+
     use super::*;
     use crate::policy::schedule::Table;
+    use crate::policy::seat_to_end_tests::Alone;
 
     fn pid(n: u128) -> ProcessId {
         ProcessId::from_u128(n)
@@ -402,6 +415,86 @@ mod tests {
             .expect("passes once it has gone")
             .unwrap();
         schedule::install(None);
+    }
+
+    #[tokio::test]
+    async fn prewarm_handoff_joins_bind_before_releasing_prewarm() {
+        let _schedule = Alone(schedule::TEST_LOCK.write().await);
+        let (older, younger) = (pid(31), pid(32));
+        schedule::apply(schedule::Change {
+            keys: vec![(older, Some(1))],
+            ..Default::default()
+        });
+        let prewarm = OrderedSemaphore::new("prewarm", 1, true);
+        let bind = OrderedSemaphore::after("bind", 1, true, vec![prewarm.clone()]);
+        let prior = prewarm.acquire_owned(older).await;
+        let mut next = std::pin::pin!(bind.clone().acquire_owned(younger));
+        assert!(next.as_mut().now_or_never().is_none());
+        let first = bind.handoff(older, Some(prior)).now_or_never().unwrap();
+        drop(first);
+        assert!(next.as_mut().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn unregistering_a_seat_waiter_returns_its_bind_permit() {
+        use super::super::{BindRelease, Seat, reseat, set_bind_release_hold, vacate_seat};
+        use crate::planner::{RegistryPool, ResidencyPlanner};
+
+        let _schedule = schedule::TEST_LOCK.write().await;
+        let model = crate::store::registry::register_model(16, &[8], &[2]);
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, false,
+        ))));
+        let waiting = ProcessId::new_v4();
+        planner.register(waiting);
+        let bind = OrderedSemaphore::new("bind", 1, true);
+        let exec = OrderedSemaphore::after("execution", 0, true, vec![bind.clone()]);
+        let mut seat = std::pin::pin!(super::super::take_seat(
+            waiting,
+            Some(&planner),
+            None,
+            [Some(bind.clone()), Some(exec)],
+        ));
+        assert!(seat.as_mut().now_or_never().is_none());
+        assert_eq!(bind.available_permits(), 0);
+        planner.unregister(waiting);
+        assert!(matches!(seat.as_mut().now_or_never(), Some(None)));
+        assert_eq!(bind.available_permits(), 1);
+
+        reseat(
+            waiting,
+            Seat {
+                bind: Some(bind.clone().acquire_owned(waiting).await),
+                ..Seat::default()
+            },
+        );
+        assert!(!vacate_seat(waiting, BindRelease::Immediate));
+
+        // A paused seat gives its room to the chosen request. An exiting
+        // seat still waits for the batch so it cannot admit new work early.
+        let paused = ProcessId::new_v4();
+        let exiting = ProcessId::new_v4();
+        planner.register(exiting);
+        let exec = OrderedSemaphore::new("execution", 2, true);
+        bind.add_permits(1);
+        for pid in [paused, exiting] {
+            reseat(
+                pid,
+                Seat {
+                    exec: Some(exec.clone().acquire_owned(pid).await),
+                    bind: Some(bind.clone().acquire_owned(pid).await),
+                },
+            );
+        }
+        set_bind_release_hold(true);
+        let vacated = vacate_seat(paused, BindRelease::Immediate);
+        planner.unregister(exiting);
+        let (bind_during_batch, exec_during_batch) =
+            (bind.available_permits(), exec.available_permits());
+        set_bind_release_hold(false);
+        assert!(vacated);
+        assert_eq!((bind_during_batch, exec_during_batch), (1, 2));
+        assert_eq!(bind.available_permits(), 2);
     }
 
     // One test owns the process-wide schedule, so the cases run in order.

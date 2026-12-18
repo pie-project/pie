@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use futures::FutureExt;
 
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
+use crate::inferlet::process::take_seat;
+use crate::policy::{schedule, seat_to_end_tests::Alone};
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
 use crate::store::rs::{RsGeometry, RsUnits, RsWorkingSetId};
@@ -264,13 +266,29 @@ fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
 /// seated and given pages.
 #[tokio::test(flavor = "current_thread")]
 async fn a_pool_with_no_tier_below_the_device_serves() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let model = crate::store::registry::register_model(16, &[8], &[2]);
+    let _schedule = Alone(schedule::TEST_LOCK.write().await);
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
     let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
         model, 0, false,
     ))));
+    assert_eq!(planner.state_seats(), Some(1));
+    let (held, _) = process(&planner, model, &[]);
     let (pid, _) = process(&planner, model, &[]);
-    assert!(planner.admit(pid).now_or_never().is_some(), "seated");
+    assert!(planner.admit(held).now_or_never().is_some());
+    schedule::apply(schedule::Change {
+        holds: vec![(held, Some(true))],
+        ..Default::default()
+    });
+    assert!(
+        take_seat(held, Some(&planner), None, [None, None])
+            .now_or_never()
+            .is_none(),
+        "a request held after admission cannot start"
+    );
+    let _seat = take_seat(pid, Some(&planner), None, [None, None])
+        .now_or_never()
+        .flatten()
+        .expect("the chosen request starts");
     let demand = super::Demand {
         kv_pages: 4,
         rs: Default::default(),
@@ -285,7 +303,6 @@ async fn a_pool_with_no_tier_below_the_device_serves() {
         "granted on the device alone"
     );
 }
-
 /// A process whose declared context the device never holds alone (it
 /// states no end of its own), asking a page that fits: the same ask meets
 /// the same answer whatever else holds the pool. Idle, it is granted;
