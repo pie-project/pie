@@ -1,3 +1,5 @@
+mod spill;
+
 use bytes::Bytes;
 use client::message::ServerMessage;
 
@@ -55,11 +57,14 @@ impl Session {
 
     pub(super) async fn handle_query(&mut self, corr_id: u32, subject: String, _record: String) {
         match subject.as_str() {
+            spill::SUBJECT => self.send_response(corr_id, true, spill::wire()).await,
             client::message::QUERY_MODEL_STATUS => {
                 let mut stats = serde_json::Map::new();
 
                 {
                     let model_name = model::model().name().to_string();
+                    let key = format!("{model_name}.spill_allocated_bytes");
+                    stats.insert(key, spill::bytes());
                     let (used, total) = {
                         let (mut u, mut t) = (0u64, 0u64);
                         for stores in crate::store::registry::all_for_model(0) {

@@ -10,6 +10,11 @@ use web_std::opfs::File;
 use super::{SlotFile, geometry};
 
 impl SlotFile {
+    #[must_use]
+    pub fn allocated_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// A file of its own under `dir` with as many slots of `slot_bytes` as
     /// `budget` holds, `name` naming it for whoever reads the directory;
     /// `None` when that is none, or when the browser gives no file: a tab

@@ -75,7 +75,7 @@ const fn state_map_bytes(parts: usize) -> u64 {
 
 #[derive(Debug)]
 struct Spill {
-    file: engine::disk::SlotFile,
+    file: std::sync::Arc<engine::disk::SlotFile>,
     /// A slot's cover: its bytes widened to the direct I/O boundary.
     stage: engine::disk::Aligned,
     /// One aligned block, for the bytes of a cover outside its slot.
@@ -116,7 +116,7 @@ impl Spill {
         Ok(file.map(|file| Spill {
             stage: engine::disk::Aligned::zeroed(room),
             edge: engine::disk::Aligned::zeroed(engine::disk::ALIGN),
-            file,
+            file: std::sync::Arc::new(file),
         }))
     }
 

@@ -3106,6 +3106,10 @@ impl Shell {
         self.pools.seat_disk(dir, budget)
     }
 
+    pub(crate) fn spill_file(&self) -> Option<&std::sync::Arc<engine::disk::SlotFile>> {
+        self.pools.spill_file()
+    }
+
     /// No rs buffer pages: the buffer's rows live in the records.
     #[must_use]
     pub fn buffer_pages(&self) -> u32 {

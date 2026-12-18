@@ -194,6 +194,15 @@ pub fn lives() -> Vec<::engine::live::Live> {
         .collect()
 }
 
+/// A local Metal deployment holds one spill file for all its slot shapes.
+pub(crate) fn spill_allocated_bytes() -> Option<u64> {
+    let live = match registry().lock().unwrap().as_slice() {
+        [Some(engine)] if engine.spec.kind == "metal" => Some(engine.live.clone()),
+        _ => None,
+    }?;
+    live.spill_allocated_bytes()
+}
+
 /// What one fire carries at most on every registered engine: the fewest
 /// tokens, then the fewest lanes, any of them states. None before an engine
 /// is registered.
