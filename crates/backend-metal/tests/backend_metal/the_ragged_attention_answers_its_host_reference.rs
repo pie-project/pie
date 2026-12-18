@@ -4,7 +4,10 @@ use crate::common::{bf16_bytes, bf16_floats, bf16_round};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::Tensor;
-use backend_metal::kernels_metal::attn::ragged::{self, Arm, RaggedMask};
+use backend_metal::kernels_metal::attn::{
+    dense,
+    ragged::{self, Arm, RaggedMask},
+};
 use poem_ir::Dtype;
 
 fn noise(at: u64) -> u32 {
@@ -155,6 +158,7 @@ fn compare(what: &str, want: &[f32], got: &[f32], bar: f32) {
     let mut worst = 0.0f32;
     let mut at = 0usize;
     for (i, (w, g)) in want.iter().zip(got).enumerate() {
+        assert!(g.is_finite(), "{what}: output at {i} is {g}");
         let d = (w - g).abs();
         if d > worst {
             worst = d;
@@ -170,10 +174,19 @@ fn compare(what: &str, want: &[f32], got: &[f32], bar: f32) {
 }
 
 fn run_case(rig: &Rig, head_dim: usize, mask_kind: &str) {
-    let qp = indptr(&Q_LENS);
-    let kp = indptr(&KV_LENS);
-    let q_rows = *qp.last().unwrap() as usize;
-    let kv_rows = *kp.last().unwrap() as usize;
+    let dense = mask_kind == "dense";
+    let (qp, kp) = if dense {
+        let images = vec![3, 31, 31, 34, 73];
+        (images.clone(), images)
+    } else {
+        (indptr(&Q_LENS), indptr(&KV_LENS))
+    };
+    let q_rows = *qp.last().unwrap() as usize + if dense { 3 } else { 0 };
+    let kv_rows = if dense {
+        q_rows
+    } else {
+        *kp.last().unwrap() as usize
+    };
     let qh = Q_HEADS as usize;
     let kh = KV_HEADS as usize;
     let sm_scale = (head_dim as f32).sqrt().recip();
@@ -193,7 +206,12 @@ fn run_case(rig: &Rig, head_dim: usize, mask_kind: &str) {
     let (_vb, hv) = rig.bf16(&v);
     let (_qpb, hqp) = rig.i32s(&qp);
     let (_kpb, hkp) = rig.i32s(&kp);
-    let (_ob, ho) = rig.empty_bf16(q_rows * qh * head_dim);
+    let output_len = q_rows * qh * head_dim;
+    let (_ob, ho) = if dense {
+        rig.bf16(&vec![f32::NAN; output_len])
+    } else {
+        rig.empty_bf16(output_len)
+    };
 
     let qt = Tensor::new(hq, q_rows as u32, (qh * head_dim) as u32, Dtype::Bf16);
     let kt = Tensor::new(hk, kv_rows as u32, (kh * head_dim) as u32, Dtype::Bf16);
@@ -227,7 +245,25 @@ fn run_case(rig: &Rig, head_dim: usize, mask_kind: &str) {
         let at = (kj - qi + max_len as i64 - 1).clamp(0, span as i64 - 1) as usize;
         table[head * span + at]
     };
-    let want = reference(&q, &k, &v, &qp, &kp, head_dim, sm_scale, &bias);
+    let mut want = reference(&q, &k, &v, &qp, &kp, head_dim, sm_scale, &bias);
+
+    if dense {
+        rig.fire(|s| {
+            dense::bidirectional(s, qt, kt, vt, qpt, head_dim as u32, sm_scale, ot)
+                .expect("the dense launch")
+        });
+        let got = rig.read_bf16(ho, output_len);
+        let end = want.len();
+        want.resize(output_len, 0.0);
+        compare(&format!("dense d{head_dim}"), &want, &got, 2e-3);
+        assert!(
+            got[..qp[0] as usize * qh * head_dim]
+                .iter()
+                .all(|&x| x == 0.0)
+        );
+        assert!(got[end..].iter().all(|&x| x == 0.0));
+        return;
+    }
 
     for (arm, bar) in [(Arm::Scalar, 3e-3f32), (Arm::Tiled, 4e-3f32)] {
         if arm == Arm::Tiled && !(head_dim == 64 || head_dim == 128) {
@@ -250,7 +286,7 @@ fn run_case(rig: &Rig, head_dim: usize, mask_kind: &str) {
             )
             .expect("the launch")
         });
-        let got = rig.read_bf16(ho, q_rows * qh * head_dim);
+        let got = rig.read_bf16(ho, output_len);
         compare(
             &format!("ragged {arm:?} d{head_dim} {mask_kind}"),
             &want,
@@ -263,26 +299,14 @@ fn run_case(rig: &Rig, head_dim: usize, mask_kind: &str) {
 #[test]
 fn the_ragged_attention_answers_its_host_reference_every_case() {
     let _device = crate::device_alone();
-    both_arms_answer_the_reference_under_every_mask();
-    a_head_width_the_matrix_unit_cannot_tile_still_answers();
-}
-
-fn both_arms_answer_the_reference_under_every_mask() {
-    let Some(rig) = Rig::open() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
+    let rig = Rig::open().expect("a Metal device for the attention launches");
     for head_dim in [64usize, 128] {
         for mask in ["segments", "bias"] {
             run_case(&rig, head_dim, mask);
         }
     }
-}
-
-fn a_head_width_the_matrix_unit_cannot_tile_still_answers() {
-    let Some(rig) = Rig::open() else {
-        eprintln!("not asked: no Metal device");
-        return;
-    };
     run_case(&rig, 32, "segments");
+    for head_dim in [40, 65, 72, 129] {
+        run_case(&rig, head_dim, "dense");
+    }
 }
