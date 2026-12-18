@@ -477,7 +477,12 @@ impl Layout {
             let per = u32::try_from((chunk_bytes / bytes).max(1)).unwrap_or(u32::MAX);
             slots.div_ceil(per)
         };
-        1 + chunks(pages, list) + chunks(2 * pieces.max(1), fixed)
+        1 + chunks(pages, list) + chunks(Self::least_record_slots(pieces), fixed)
+    }
+
+    /// Slots for the active record and one checkpoint or copy-on-write record.
+    pub(super) fn least_record_slots(pieces: u32) -> u32 {
+        pieces.max(1).saturating_mul(2)
     }
 
     /// The pool as the runtime counts it: one shared chunk space, chunk 0

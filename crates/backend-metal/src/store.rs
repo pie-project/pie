@@ -171,10 +171,7 @@ impl Spill {
     }
 }
 
-/// What a load's held state takes, unpacked: a part per kv page (every kv
-/// row's tokens and the compressor's), and a part per state slot the page
-/// count leaves alone. An estimate before the pool is laid: the pool rounds
-/// each run inside a slot, and whole chunks, up.
+/// Test-only full-history estimate of KV and state before layout and chunk rounding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolDemand {
     pub per_page: u64,
@@ -182,14 +179,12 @@ pub struct PoolDemand {
 }
 
 impl PoolDemand {
-    /// `trace`'s held state at `paging`'s page size and slots, beside
-    /// `rs`'s recurrent-state buffers; `paging`'s page count is not read.
-    pub fn of(trace: &Trace, paging: Paging, rs: Option<&crate::rs::Layout>) -> Result<PoolDemand> {
+    /// `trace`'s held state at `paging`'s page size and slots.
+    pub fn of(trace: &Trace, paging: Paging) -> Result<PoolDemand> {
         let (token, state, side) = Rows::estimate(trace, paging.page_size)?;
-        let buffers = rs.map_or(0, |layout| crate::rs::Buffers::demand(layout, paging));
         Ok(PoolDemand {
             per_page: token * u64::from(paging.page_size) + side,
-            fixed: buffers + state * u64::from(paging.slots),
+            fixed: state * u64::from(paging.slots),
         })
     }
 
@@ -229,17 +224,9 @@ fn compressed_rows(trace: &Trace) -> Vec<(u32, u64)> {
     rows
 }
 
-/// The bytes `trace`'s kv and state rows wire at `paging`.
+/// Test-only full-history estimate of `trace`'s KV and state at `paging`.
 pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
-    Ok(PoolDemand::of(trace, paging, None)?.bytes(paging.pages()))
-}
-
-/// The bytes a load's pool takes at `paging`: the kv and state rows and the
-/// recurrent-state buffers beside them, what a test's
-/// `Residency::device_kv_budget` states for it.
-pub fn pool_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
-    let rs = crate::rs::Layout::read(trace)?;
-    Ok(PoolDemand::of(trace, paging, rs.as_ref())?.bytes(paging.pages()))
+    Ok(PoolDemand::of(trace, paging)?.bytes(paging.pages()))
 }
 
 struct Widths {

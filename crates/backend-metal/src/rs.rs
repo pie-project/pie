@@ -8,7 +8,6 @@ use poem_ir::{Def, Dim, Dtype, Gather, Operation, Ssm, Trace, Ty, ValueId};
 
 use crate::device::{Buffer, Handles};
 use crate::error::{Fault, Result};
-use crate::store::kv::Paging;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
@@ -629,27 +628,6 @@ impl Buffers {
             ids,
             plane_at,
         }
-    }
-
-    /// The bytes per-page rs buffers would take for `layout` at `paging`:
-    /// the load's estimate before any pool.
-    #[must_use]
-    pub fn demand(layout: &Layout, paging: Paging) -> u64 {
-        Self::geometry(layout, paging).2.max(256)
-    }
-
-    /// Each plane's offset in a slot, one slot's bytes, and the slab's.
-    fn geometry(layout: &Layout, paging: Paging) -> (Vec<u64>, u64, u64) {
-        let page_tokens = paging.page_size.max(1);
-        let mut plane_at = Vec::with_capacity(layout.planes.len());
-        let mut at = 0u64;
-        for plane in &layout.planes {
-            plane_at.push(at);
-            at += u64::from(page_tokens) * plane.row_bytes;
-        }
-        let page_bytes = at.next_multiple_of(256);
-        let bytes = page_bytes.saturating_mul(u64::from(paging.slots.max(1)));
-        (plane_at, page_bytes, bytes)
     }
 
     #[must_use]
