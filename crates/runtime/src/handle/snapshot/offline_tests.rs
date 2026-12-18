@@ -55,9 +55,11 @@ fn offline_names_are_scoped_and_only_the_last_link_frees_pages() -> anyhow::Resu
     let foreign = write("foreign", "prefix/a", &[])?;
     let sharded = write("tenant", "remote", &[])?;
     let mut manifest = maintenance::read_manifest(&sharded)?;
+    let id = Uuid::new_v4().to_string();
+    let empty_index = [0x90];
     manifest.shards = Some(SavedShards {
-        id: "kept-on-shards".into(),
-        digests: vec![],
+        id: id.clone(),
+        digests: vec![blake3::hash(&empty_index).to_hex().to_string()],
     });
     std::fs::write(sharded.join(MANIFEST), serde_json::to_vec(&manifest)?)?;
     assert!(
@@ -67,6 +69,15 @@ fn offline_names_are_scoped_and_only_the_last_link_frees_pages() -> anyhow::Resu
             .contains("running server")
     );
     assert!(sharded.exists());
+    let share = shard::local_snapshot_dir(root)
+        .join(space(&tenant))
+        .join("shares")
+        .join(&id);
+    std::fs::create_dir_all(share.join("0"))?;
+    std::fs::write(share.join("0").join("index"), empty_index)?;
+    maintenance::delete_saved(root, "tenant", "remote")?;
+    assert!(!sharded.exists() && !share.exists());
+    assert!(!tenant.join(format!("{OWED}{id}")).exists());
     let unreadable = write("tenant", "unreadable", &[])?;
     std::fs::write(unreadable.join(MANIFEST), b"not a manifest")?;
     assert!(maintenance::delete_saved(root, "tenant", "unreadable").is_err());

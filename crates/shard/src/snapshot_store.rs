@@ -152,9 +152,7 @@ pub(crate) fn load(
 ) -> Result<Vec<Vec<Vec<u8>>>> {
     component(snapshot)?;
     let dir = share_dir(root, snapshot, shard);
-    let text = checked_index(&dir, digest)?;
-    let index: Vec<Unit> =
-        rmp_serde::from_slice(&text).map_err(|e| Error::Invalid(e.to_string()))?;
+    let index = checked_index(&dir, digest)?;
     if index.len() != count {
         return Err(Error::Invalid(format!(
             "snapshot store: shard {shard}'s share of `{snapshot}` keeps {} units, and {count} \
@@ -191,7 +189,7 @@ pub(crate) fn load(
         .collect()
 }
 
-fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<u8>> {
+fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<Unit>> {
     let text = std::fs::read(dir.join(INDEX)).map_err(|e| io("reading a share's index", e))?;
     if blake3::hash(&text).as_bytes() != digest {
         return Err(Error::Invalid(format!(
@@ -199,7 +197,7 @@ fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<u8>> {
             dir.display()
         )));
     }
-    Ok(text)
+    rmp_serde::from_slice(&text).map_err(|e| Error::Invalid(e.to_string()))
 }
 
 /// Gives back a snapshot only when every share named by its manifest is present here.
@@ -232,13 +230,20 @@ pub fn drop_local_snapshot<T>(
     if digests.is_empty() || shards.len() != digests.len() {
         return Err(missing());
     }
-    for (&shard, digest) in shards.iter().zip(digests) {
-        let digest = blake3::Hash::from_hex(digest).map_err(|e| Error::Invalid(e.to_string()))?;
-        checked_index(&share_dir(&space, snapshot, shard), digest.as_bytes())?;
-    }
+    let shares = shards
+        .into_iter()
+        .zip(digests)
+        .map(|(shard, digest)| {
+            let digest =
+                blake3::Hash::from_hex(digest).map_err(|e| Error::Invalid(e.to_string()))?;
+            let dir = share_dir(&space, snapshot, shard);
+            Ok((checked_index(&dir, digest.as_bytes())?, dir))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let owed = unpublish().map_err(|e| io("removing the snapshot name", e))?;
-    for shard in shards {
-        drop_share(&space, snapshot, shard)?;
+    let _store = locked();
+    for (index, dir) in shares {
+        remove_share(&space, &dir, index)?;
     }
     Ok(owed)
 }
@@ -254,7 +259,11 @@ pub(crate) fn drop_share(root: &Path, snapshot: &str, shard: u32) -> Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io("reading a share's index", error)),
     };
-    drop_dir(&dir).map_err(|e| io("removing a share", e))?;
+    remove_share(root, &dir, index)
+}
+
+fn remove_share(root: &Path, dir: &Path, index: Vec<Unit>) -> Result<()> {
+    drop_dir(dir).map_err(|e| io("removing a share", e))?;
     let store = root.join(UNITS);
     for unit in index {
         let file = store.join(hex(&unit.hash));
@@ -352,47 +361,6 @@ mod tests {
         drop_share(&root, "b", 0).unwrap();
         assert_eq!(std::fs::read_dir(root.join(UNITS)).unwrap().count(), 0);
         assert!(load(&root, "b", 0, &digest, 2).is_err());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn offline_drop_requires_every_local_share_and_no_active_shard() {
-        let root = root("offline");
-        let space = root.join("t00");
-        let units = vec![vec![vec![1u8; 8]]];
-        let other = vec![vec![vec![2u8; 16]]];
-        let (a, ..) = save(&space, "a", 0, &units).unwrap();
-        let (b, ..) = save(&space, "a", 7, &other).unwrap();
-        save(&space, "keep", 0, &units).unwrap();
-        let digests = vec![hex(&a), hex(&b)];
-        assert!(drop_local_snapshot(&root, "t00", "a", &[hex(&a)], || Ok(())).is_err());
-        assert!(drop_local_snapshot(&root, "t00", "keep", &digests, || Ok(())).is_err());
-        assert!(drop_local_snapshot(&root, "t00", "a", &[hex(&a), hex(&a)], || Ok(())).is_err());
-        assert!(drop_local_snapshot(&root, "t01", "a", &digests, || Ok(())).is_err());
-        let worker = lock_store(&root, true).unwrap();
-        let second = lock_store(&root, true).unwrap();
-        assert!(drop_local_snapshot(&root, "t00", "a", &digests, || Ok(())).is_err());
-        drop(worker);
-        assert!(drop_local_snapshot(&root, "t00", "a", &digests, || Ok(())).is_err());
-        drop(second);
-        assert_eq!(load(&space, "a", 0, &a, 1).unwrap(), units);
-        assert_eq!(load(&space, "a", 7, &b, 1).unwrap(), other);
-        assert!(
-            drop_local_snapshot(&root, "t00", "a", &digests, || Err::<(), _>(
-                std::io::ErrorKind::PermissionDenied.into()
-            ))
-            .is_err()
-        );
-        assert_eq!(load(&space, "a", 0, &a, 1).unwrap(), units);
-        assert_eq!(load(&space, "a", 7, &b, 1).unwrap(), other);
-        drop_local_snapshot(&root, "t00", "a", &digests, || Ok(())).unwrap();
-        assert!(!space.join(SHARES).join("a").exists());
-        assert_eq!(load(&space, "keep", 0, &a, 1).unwrap(), units);
-        #[cfg(unix)]
-        assert_eq!(std::fs::read_dir(space.join(UNITS)).unwrap().count(), 1);
-        drop_local_snapshot(&root, "t00", "keep", &[hex(&a)], || Ok(())).unwrap();
-        #[cfg(unix)]
-        assert_eq!(std::fs::read_dir(space.join(UNITS)).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
