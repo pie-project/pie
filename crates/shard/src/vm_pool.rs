@@ -2458,7 +2458,8 @@ impl VmPool {
 
     /// Logical CoW page cloning (`src_logical -> dst_logical`): resolves physical
     /// backing autonomously whether `src` is device-resident or swapped to Host/Disk,
-    /// and ensures `dst` is pinned on the device before copying.
+    /// and ensures `dst` is pinned on the device before copying. Returns once the
+    /// copies have run: the caller may then free `src` to an owner that writes it.
     pub fn clone_pages(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -2562,19 +2563,16 @@ impl VmPool {
                 })?;
             }
         }
-        if !by_domain.is_empty() {
-            for (_, (src, slots)) in by_domain {
-                engine.copy_slots(&SlotCopy {
-                    shape: shape.id,
-                    src,
-                    dst: self.device_domain,
-                    slots,
-                    runs: Vec::new(),
-                })?;
-            }
-            engine.settle_copies()?;
+        for (_, (src, slots)) in by_domain {
+            engine.copy_slots(&SlotCopy {
+                shape: shape.id,
+                src,
+                dst: self.device_domain,
+                slots,
+                runs: Vec::new(),
+            })?;
         }
-        Ok(())
+        engine.settle_copies()
     }
 
     // --- Logical VM Records ---
@@ -6162,6 +6160,7 @@ mod tests {
         // Resident -> newly allocated destination (auto-allocated by clone_pages).
         pool.clone_pages(&mut eng, PageKind::Kv, &[(10, 20), (11, 11)], &mut ev)
             .unwrap();
+        assert_eq!(eng.kv_copies_settled, 1, "settled before reuse");
         assert_ne!(
             pool.translate_kv_page(10).unwrap(),
             pool.translate_kv_page(20).unwrap()
