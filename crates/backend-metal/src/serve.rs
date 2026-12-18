@@ -2310,8 +2310,9 @@ impl PreparedLoad<'_> {
                 gpu_process_allocated = device.allocated(),
                 startup_gpu_charge,
                 floor = crate::store::accounting::DRIVER_FLOOR,
+                budget_device = ?acct.budget,
                 capacity = acct.capacity,
-                "metal: capacity = the working set less the startup GPU charge and the floor"
+                "metal: capacity = working set less startup charge and floor, capped by budget"
             );
             if crate::diag::on().tier_trace {
                 eprintln!(
