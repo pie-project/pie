@@ -400,9 +400,8 @@ impl Inner {
         let released: Vec<(ProcessId, Demand)> = self
             .procs
             .iter_mut()
-            .filter(|(_, p)| {
-                !p.holder && !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted
-            })
+            .filter(|(_, p)| !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted)
+            .filter(|(_, p)| !p.holder)
             .filter_map(|(pid, p)| Some((*pid, p.parked.take()?)))
             .collect();
         for (pid, demand) in released {

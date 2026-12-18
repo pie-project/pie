@@ -453,8 +453,10 @@ fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
     crate::rt::test_clock::start();
     planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
     crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
-    planner.plan();
-    planner.plan();
+    for _ in 0..2 {
+        planner.plan();
+        planner.tick();
+    }
     crate::rt::test_clock::stop();
 }
 
@@ -1400,6 +1402,7 @@ fn a_claimed_holder_is_no_one_s_victim_and_owes_nothing_of_its_own() {
     planner.unclaim_holder(holder);
     planner.with_inner(|inner| assert!(inner.procs[&holder].idle));
     planner.eviction_copy_failed(holder, "disk full");
+    assert!(!planner.fail_tiers_full(Some(holder)));
     let ended = planner.with_inner(|inner| inner.killing.contains(&holder));
     assert!(!ended, "a saved chat whose copy fails stays");
 }

@@ -510,7 +510,7 @@ impl ResidencyPlanner {
         // A victim that alone holds anything in the pool, with nothing of
         // it running, replays into the same stall: it fails, not restarts.
         let cause = match self.with_inner(|inner| inner.queue.get(&victim_key).map(|w| w.pid)) {
-            Some(victim) if self.sole_holder(victim) => StarveCause::CannotFreeRoom,
+            Some(victim) if self.sole_holder(victim) => StarveCause::SoleHolder,
             _ => cause,
         };
         // The head itself picked, short only of room others hold that no
@@ -575,7 +575,7 @@ impl ResidencyPlanner {
         });
         if let Some((notify, victim_pid)) = notify {
             self.stats.starvations.fetch_add(1, Ordering::Relaxed);
-            let restarting = cause != StarveCause::CannotFreeRoom
+            let restarting = cause != StarveCause::SoleHolder
                 && crate::inferlet::process::request_restart(victim_pid);
             if restarting {
                 self.stats
@@ -621,6 +621,37 @@ impl ResidencyPlanner {
                 held_page_count(other, model, engine) == 0
                     && held_rs_units(other, model, engine).is_zero()
                     && !self.port.holds_device_room(other)
+            })
+    }
+
+    /// `pid` alone holds room on the device: every other process holds
+    /// none there (moved off it whole, or holding nothing), none is on its
+    /// way anywhere, and no idle cache could go. What [`Self::sole_holder`]
+    /// reads, past state a move took off the device: room only `pid`'s own
+    /// end gives back.
+    pub(super) fn alone_on_device(&self, pid: ProcessId) -> bool {
+        let (model, engine) = self.port.locus();
+        let Some(others) = self.with_inner(|inner| {
+            inner.evicting.is_empty().then(|| {
+                inner
+                    .procs
+                    .iter()
+                    .filter(|(other, _)| **other != pid)
+                    .map(|(other, proc)| (*other, proc.state))
+                    .collect::<Vec<_>>()
+            })
+        }) else {
+            return false;
+        };
+        self.port.reclaimable_idle() == 0
+            && others.into_iter().all(|(other, state)| {
+                let off = state == Residency::Evicted
+                    || (held_page_count(other, model, engine)
+                        <= super::holdings::swapped_page_count(other, model, engine)
+                        && held_rs_units(other, model, engine)
+                            .sub(super::holdings::swapped_rs_units(other, model, engine))
+                            .is_zero());
+                off && !self.port.holds_device_room(other)
             })
     }
 

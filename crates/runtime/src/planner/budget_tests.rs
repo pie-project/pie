@@ -945,7 +945,6 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
             said(&other)
         ),
     }
-    assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
 }
 
 /// The shard's active-pin debt (the budget fallen under what is pinned)

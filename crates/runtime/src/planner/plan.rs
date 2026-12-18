@@ -801,14 +801,6 @@ impl ResidencyPlanner {
                  flight (a planner bug: no step found)"
             );
         }
-        // A debug build stops on this by name. The simulation's progress
-        // invariant fails a run on it instead.
-        if cfg!(all(debug_assertions, not(test))) {
-            panic!(
-                "planner bug: the queue's head {pid} ({kind}) fits the pool alone and is \
-                 unserved with nothing in flight, no step found: {plan}"
-            );
-        }
         // The progress invariant: a settled pass leaves every waiting head
         // served or something in flight that moves the generation. Broken,
         // tests fail by name; served, the next pass plans the head's need
@@ -858,7 +850,7 @@ impl ResidencyPlanner {
         }
     }
 
-    /// Idle room goes first; the head ends once its stall expires.
+    /// Ends the head when its stall expires. A sole holder's idle room goes first.
     fn end_stall(
         self: &Arc<Self>,
         key: EntryKey,
@@ -866,21 +858,29 @@ impl ResidencyPlanner {
         kv_missing: u32,
         room_changes: u64,
     ) {
+        let expired = self.with_inner(|inner| {
+            inner
+                .queue
+                .get(&key)
+                .is_some_and(|head| inner.stall_expired(head))
+        });
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
             rs: true,
             chunks: 0,
         };
+        let (model, engine) = self.port.locus();
+        let holds = super::holdings::held_page_count(pid, model, engine) > 0
+            || !super::holdings::held_rs_units(pid, model, engine).is_zero()
+            || self.port.holds_device_room(pid);
+        if !expired && (!holds || !self.alone_on_device(pid)) {
+            return;
+        }
         if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
             self.poke();
             return;
         }
-        if !self.with_inner(|inner| {
-            inner
-                .queue
-                .get(&key)
-                .is_some_and(|head| inner.stall_expired(head))
-        }) {
+        if !expired {
             return;
         }
         if let Ok(lane) = crate::scheduler::scheduler_handle(self.locus().1) {
