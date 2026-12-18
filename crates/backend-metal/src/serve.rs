@@ -27,7 +27,6 @@ use crate::store::layout::Layout;
 use crate::weights::Weights;
 use crate::window::Windows;
 
-use engine::chunk::FitShort;
 use engine::fire::Masking;
 use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase};
 use engine::runahead::Runahead;
@@ -1207,16 +1206,16 @@ impl PoolRoom<'_> {
             Err(fault) if self.fits && short(&fault) => {
                 let page = self.page_size.max(1);
                 let mut lo = self.min_context.div_ceil(page);
+                let at_floor = |error| match error {
+                    Fault::DoesNotFit { .. } => Fault::FloorLayout(Box::new(error)),
+                    other => other,
+                };
+                if self.min_context > 0 && self.context == self.min_context {
+                    return Err(at_floor(fault));
+                }
                 let mut laid = (lo > 0)
-                    .then(|| self.lay_at(self.min_context))
-                    .transpose()
-                    .map_err(|error| match error {
-                        Fault::DoesNotFit { needed, room, .. } => Fault::FitShort(FitShort {
-                            room,
-                            least: needed,
-                        }),
-                        other => other,
-                    })?;
+                    .then(|| self.lay_at(self.min_context).map_err(at_floor))
+                    .transpose()?;
                 let mut hi = self.context.div_ceil(page);
                 while hi - lo > 1 {
                     let mid = lo + (hi - lo) / 2;

@@ -307,6 +307,7 @@ fn fault(fault: Fault) -> Error {
             chunks: vec![logical],
             reason: fault.to_string(),
         },
+        Fault::FloorLayout(inner) => self::fault(*inner),
         Fault::FitShort(short) => Error::DoesNotFit {
             needed: short.least,
             room: short.room,
@@ -1009,6 +1010,7 @@ impl Engine for Metal {
             }
             charge.admit()
         };
+        let refuses_without_fire = min_context > 0 && fire_admission(0).is_err();
         let mut shell = loop {
             let (mut prepared, patch_rows) = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
@@ -1063,7 +1065,8 @@ impl Engine for Metal {
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
-                if narrower >= budgets.max_tokens
+                if refuses_without_fire
+                    || narrower >= budgets.max_tokens
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || (!fits && fire_admission(0).is_err())
                 {
@@ -1081,7 +1084,7 @@ impl Engine for Metal {
             let scratch = prepared.arena_bytes();
             // Stage at most what fits beside the weights. The pool will account
             // for the fire after the ruling has chosen its top rung.
-            if fits {
+            if fits && !refuses_without_fire {
                 let context = fit_context(accounting(weights, 0).pool)?;
                 if context < budgets.max_context {
                     budgets.max_context = context;
@@ -1107,7 +1110,9 @@ impl Engine for Metal {
                 MIN_FITTED_FORWARD_TOKENS
             };
             let narrower = (budgets.max_tokens / 2).max(floor);
-            match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
+            let admission = fire_admission(if refuses_without_fire { 0 } else { scratch });
+            let retry_admission = floor == 1 && !refuses_without_fire && admission.is_err();
+            match admission.and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
                 // again at it: prepared again at the context it lays, so
@@ -1123,16 +1128,23 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
-                    cut = Some(short);
+                Err(other)
+                    if narrower < budgets.max_tokens
+                        && (retry_admission
+                            || matches!(other, Fault::FitShort(_) | Fault::FloorLayout(_))) =>
+                {
+                    tracing::debug!(narrower, retry_admission, "retrying the Metal load");
+                    if let Fault::FitShort(short) = other {
+                        cut = Some(short);
+                    }
                     budgets.max_tokens = narrower;
                     if narrower < MIN_FITTED_FORWARD_TOKENS {
                         budgets.max_lanes = budgets.max_lanes.min(narrower);
                     }
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
-                Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
-                    if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
+                Err(Fault::FitShort(_) | Fault::FloorLayout(_) | Fault::DoesNotFit { .. })
+                    if !refuses_without_fire && fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
                 {
                     // The default picture budget must leave room for chat state.
                     let reduced = (patch_rows / 2)
