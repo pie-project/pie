@@ -2425,6 +2425,10 @@ impl Pools {
         Ok(self.disk_chunks())
     }
 
+    pub(crate) fn spill_file(&self) -> Option<&std::sync::Arc<engine::disk::SlotFile>> {
+        self.disk.as_ref().map(|spill| &spill.file)
+    }
+
     /// Checks the chunk kv list page id `id` names backed.
     pub fn admit_list_page(&self, id: u32) -> Result<()> {
         let list = *self.shape(LIST)?;

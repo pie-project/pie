@@ -1141,6 +1141,7 @@ impl Engine for Metal {
                 budgets.max_context,
             )
             .map_err(fault)?;
+        self.live.set_spill_file(shell.spill_file());
 
         if crate::diag::on().tier_trace {
             let audit = shell.audit();
