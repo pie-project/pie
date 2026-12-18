@@ -21,7 +21,10 @@ impl Run<'_> {
         attrs: Vec<poem_ir::BoundAttr>,
     ) -> Result<bool, crate::kernels_metal::Error> {
         let packs = crate::plugins::builtin_packs();
-        if !packs.has_primitive(op) {
+        let table = ins.get(1).copied().flatten();
+        if !packs.has_primitive(op)
+            || (op == "gather.embed" && table.is_some_and(|table| self.bank_rows(table).is_some()))
+        {
             return Ok(false);
         }
         let call = poem_ir::BoundCall {
@@ -307,6 +310,7 @@ impl Run<'_> {
                         self.ctx(),
                         self.tensor(*ids)?,
                         bank,
+                        self.bank_rows(*table),
                         guard,
                         self.tensor(*y)?,
                     )
