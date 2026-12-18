@@ -333,6 +333,7 @@ pub struct Shell {
     /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
+    pub(crate) warm_split_picture_rows: bool,
     /// Per record (its first fixed slot ref), the slot its last fold froze it
     /// through where the runtime's stated `folded` may not know it yet: a
     /// device-counted fold is learned at settle, and a fire staged before
@@ -2529,6 +2530,7 @@ impl PreparedLoad<'_> {
             weights,
             rung: arena.current_tokens(),
             warming: false,
+            warm_split_picture_rows: false,
             frozen_ahead: std::collections::HashMap::new(),
             arena,
             pools,

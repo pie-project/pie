@@ -1175,13 +1175,18 @@ impl Engine for Metal {
                     if min_context > 0
                         && let Error::DoesNotFit { detail, .. } = &mut error
                     {
+                        let (setting, length) = if fits {
+                            ("`[engine] min_context`", min_context)
+                        } else {
+                            ("the fixed context", budgets.max_context)
+                        };
                         let picture = if trace.facts.split_picture_rows && patch_rows > 0 {
                             format!(" while reserving room for {patch_rows} picture patches")
                         } else {
                             String::new()
                         };
                         *detail = format!(
-                            "could not serve `[engine] min_context` of {min_context} tokens{picture}: {detail}"
+                            "could not serve {setting} of {length} tokens{picture}: {detail}"
                         );
                     }
                     return Err(error);
@@ -1204,6 +1209,9 @@ impl Engine for Metal {
                  of it does not fit the device budget beside the weights"
             );
         }
+        shell.warm_split_picture_rows = min_context > 0
+            && budgets.max_tokens < asked.min(MIN_FITTED_FORWARD_TOKENS)
+            && trace.facts.split_picture_rows;
         told_within(&mut budgets, shell.budget());
         shell.set_overlay_root(self.overlay_root);
         if let Some(hc) = self.host_comm.as_ref() {

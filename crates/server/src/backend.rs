@@ -2168,6 +2168,13 @@ pub(crate) fn create_gpu_shard_group(
     mut ctx: ShardGroupContext<'_>,
     mesh: &mut PreparedMesh,
 ) -> Result<GroupEngine> {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    if let EngineOptions::Metal(opts) = options
+        && opts.min_context > 0
+    {
+        anyhow::bail!("`[engine] min_context` requires a local Metal load without sharding");
+    }
+
     use std::collections::{BTreeMap, HashMap};
 
     use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
