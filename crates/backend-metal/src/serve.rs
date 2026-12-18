@@ -1152,6 +1152,31 @@ pub(crate) fn tables_in_place(seated: u32, in_place: Option<u32>, per_buffer: u3
     parts(seated) > 1 && in_place.is_some_and(|chunks| parts(chunks) <= 1)
 }
 
+/// The shortest chat a held load serves with its weights in place, in
+/// tokens: one long message (32K) and its reply. Below it the weights ring
+/// and the chat gets the room.
+const CHAT_FLOOR: u32 = 32_768;
+
+/// The longest context, in whole pages of `page` tokens from `floor` up to
+/// `fitted`, at which every held weight `seats` in place; `None` where it
+/// does not at `floor`.
+fn weights_first(page: u32, floor: u32, fitted: u32, seats: impl Fn(u32) -> bool) -> Option<u32> {
+    let page = page.max(1);
+    let (mut lo, mut hi) = (floor / page, fitted / page);
+    if lo == 0 || !seats(lo * page) {
+        return None;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if seats(mid * page) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo * page)
+}
+
 /// What sizes a load's chunk pool: the room it fills, the activation span
 /// and the engine's tables beside its state, and how many chunks one buffer
 /// of the device binds.
@@ -2083,6 +2108,39 @@ impl PreparedLoad<'_> {
             adapter_plane: weights.widest_bank_plane(),
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
+        // Weights first: a held load whose pool cannot seat every weight
+        // beside the fitted context serves the longest context that leaves
+        // them room, where that is at least `CHAT_FLOOR` tokens (or the
+        // declared context, if shorter), laid again as a shortened context
+        // is; below that floor its weights ring, as before.
+        let mut context = paging.context();
+        if boot.context_fits
+            && boot.residency.weights_held()
+            && !weight_caches.is_empty()
+            && !weight_caches
+                .iter()
+                .any(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
+        {
+            let shapes: Vec<(u32, u32)> = weight_caches
+                .iter()
+                .map(|cache| (cache.shape.count, cache.shape.per_chunk))
+                .collect();
+            let seats = |context: u32| {
+                room(tables_chunks)
+                    .lay_at(context)
+                    .is_ok_and(|(_, _, layout)| Pools::seats_every_atom(&layout, &shapes))
+            };
+            if !seats(context)
+                && let Some(longest) =
+                    weights_first(page_size, boot.context.min(CHAT_FLOOR), context, seats)
+            {
+                tracing::info!(
+                    "every held weight seats in place beside a {longest}-token context \
+                     (the room holds {context}): served at {longest}"
+                );
+                context = longest;
+            }
+        }
         // A fitted context the lay shortened, laid again at that context
         // over the weights already placed, from the budgets and axes as
         // prepared and with its top ruled anew: the load preparing it again
@@ -2091,13 +2149,13 @@ impl PreparedLoad<'_> {
         // fitted frame slots) or tables were taken out of the pool at the
         // longer context: those are prepared again whole.
         if boot.context_fits
-            && paging.context() < boot.context
+            && context < boot.context
             && boot.voxels.is_none()
             && poem_compiler::state_slots(0, &boot.trace, 1) != 0
             && !boot.residency.tables_in_place()
             && !boot.residency.experts_in_place()
         {
-            boot.context = paging.context();
+            boot.context = context;
             let budgets = prepared.clone();
             boot.budget = budgets.tokens.clone();
             let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
@@ -4655,6 +4713,34 @@ mod tables {
     use crate::store::{Pools, layout::Layout};
 
     use super::tables_in_place;
+
+    #[test]
+    fn weights_seat_in_place_where_they_leave_the_floor() {
+        let chunk = 1 << 20;
+        // Twenty-seven chunks: null, two table chunks, a page a chunk of
+        // 128 tokens, and `weights` chunks.
+        let seats = |weights: u32| {
+            move |context: u32| {
+                let pages = context / 128;
+                let Ok(layout) = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, pages) else {
+                    return false;
+                };
+                let mut layout = layout.with_tables(2);
+                layout.state_floor = Layout::least_chunks(chunk, [chunk, 0], 1, pages);
+                Pools::seats_every_atom(&layout, &[(weights, 1)])
+            }
+        };
+        // Six chunks of weights leave eighteen pages, past a floor of sixteen.
+        assert_eq!(
+            super::weights_first(128, 16 * 128, 24 * 128, seats(6)),
+            Some(18 * 128)
+        );
+        // Nine leave fifteen, under the floor: they ring.
+        assert_eq!(
+            super::weights_first(128, 16 * 128, 24 * 128, seats(9)),
+            None
+        );
+    }
 
     #[test]
     fn a_held_table_leaves_room_for_a_sequence() {
