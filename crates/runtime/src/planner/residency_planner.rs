@@ -2118,11 +2118,7 @@ impl ResidencyPlanner {
         }
     }
 
-    pub(super) fn reseated(
-        self: &Arc<Self>,
-        pid: ProcessId,
-        mut seat: crate::inferlet::process::Seat,
-    ) {
+    pub(super) fn reseated(self: &Arc<Self>, pid: ProcessId, seat: crate::inferlet::process::Seat) {
         let queued = self.with_inner(|inner| {
             let proc = inner.procs.get_mut(&pid)?;
             proc.reseating = false;
@@ -2132,13 +2128,11 @@ impl ResidencyPlanner {
             let demand = proc.parked.take()?;
             proc.seatless = false;
             inner.enqueue(pid, WaitKind::Restore { demand });
-            crate::inferlet::process::reseat(pid, std::mem::take(&mut seat));
+            crate::inferlet::process::reseat(pid, seat);
             Some(())
         });
         if queued.is_some() {
             self.poke();
-        } else {
-            seat.release_immediately();
         }
     }
 

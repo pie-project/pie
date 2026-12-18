@@ -135,25 +135,12 @@ static ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static BIND_ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static PREWARM_ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static EXECUTION_SLOT_CAPACITY: Slot<Option<usize>> = Slot::new();
-/// A process's bind permit, then its execution seat; a process the schedule
-/// pauses gives both back.
+/// Dropping a seat returns both permits, execution first. When a running
+/// process exits, its context hands bind to teardown to wait for its fences.
 #[derive(Default)]
 pub(crate) struct Seat {
-    bind: Option<OrderedPermit>,
     exec: Option<OrderedPermit>,
-}
-
-impl Seat {
-    pub(crate) fn release_immediately(&mut self) {
-        drop(self.exec.take());
-        return_bind_permit(self.bind.take(), BindRelease::Immediate);
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        release_bind_permit(self.bind.take());
-    }
+    bind: Option<OrderedPermit>,
 }
 
 static SEATS: LazyLock<Mutex<HashMap<ProcessId, Seat>>> = LazyLock::new(Default::default);
@@ -187,11 +174,14 @@ pub(crate) fn admission_gates() -> [Option<Arc<OrderedSemaphore>>; 2] {
 pub(crate) async fn take_seat(
     pid: ProcessId,
     planner: Option<&crate::planner::ResidencyPlanner>,
-    bind: Option<OrderedPermit>,
+    mut bind: Option<OrderedPermit>,
     [bind_gate, exec_gate]: [Option<Arc<OrderedSemaphore>>; 2],
 ) -> Option<Seat> {
-    let mut seat = Seat { bind, exec: None };
     loop {
+        let mut seat = Seat {
+            exec: None,
+            bind: bind.take(),
+        };
         let acquire = async {
             if seat.bind.is_none()
                 && let Some(gate) = &bind_gate
@@ -210,7 +200,7 @@ pub(crate) async fn take_seat(
         } {
             return Some(seat);
         }
-        seat.release_immediately();
+        drop(seat);
         if !wait(true).await {
             return None;
         }
@@ -576,21 +566,11 @@ fn open_staged_bind_pool() {
 static BIND_RELEASE_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HELD_BIND_PERMITS: Mutex<Vec<OrderedPermit>> = Mutex::new(Vec::new());
 
-enum BindRelease {
-    RespectHold,
-    // Work sent back to wait must free its permit so the chosen request can bind.
-    Immediate,
-}
-
 pub(crate) fn release_bind_permit(permit: Option<OrderedPermit>) {
-    return_bind_permit(permit, BindRelease::RespectHold);
-}
-
-fn return_bind_permit(permit: Option<OrderedPermit>, release: BindRelease) {
     let Some(permit) = permit else {
         return;
     };
-    if matches!(release, BindRelease::RespectHold) && BIND_RELEASE_HOLD.load(Relaxed) {
+    if BIND_RELEASE_HOLD.load(Relaxed) {
         let mut held = HELD_BIND_PERMITS
             .lock()
             .expect("held bind permits lock poisoned");
@@ -626,13 +606,11 @@ pub(crate) fn regrant_admission() {
         let held = |pid| schedule.as_ref().is_some_and(|s| s.held(pid));
         seats
             .iter_mut()
-            .filter(|(pid, seat)| seat.exec.is_none() && held(**pid))
-            .filter_map(|(_, seat)| seat.bind.take())
+            .filter(|(pid, seat)| seat.exec.is_none() && seat.bind.is_some() && held(**pid))
+            .map(|(_, seat)| std::mem::take(seat))
             .collect::<Vec<_>>()
     };
-    for permit in staged {
-        return_bind_permit(Some(permit), BindRelease::Immediate);
-    }
+    drop(staged);
     for gate in [&PREWARM_ADMISSION, &BIND_ADMISSION, &ADMISSION] {
         if let Some(Some(semaphore)) = gate.get() {
             semaphore.regrant();
