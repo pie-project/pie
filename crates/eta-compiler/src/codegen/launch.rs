@@ -4,7 +4,8 @@ use eta_ir::types::{Dtype, RngKind, ValueType, from_wire};
 use eta_ir::validate::BoundTrace;
 
 use crate::plan::{
-    CompiledStage, Dimension, NodeIndex, Region, SymbolicExtent, SymbolicType, stage_identity,
+    CompiledStage, Dimension, NodeIndex, Region, RegionPartition, SymbolicExtent, SymbolicType,
+    stage_identity,
 };
 
 use crate::codegen::op_view::OpView;
@@ -262,21 +263,8 @@ fn lower_plan(stage: &CompiledStage) -> LaunchStagePlan {
             .collect(),
         channel_bindings: normalized.channel_bindings.clone(),
         names: normalized.names.clone(),
-        // `spent`, `order`, `splits_rows` and `phases` stay unset here: backends
-        // read them from fused regions only, and each walks the whole stage.
-        singleton: stage.singleton.regions.iter().map(lower_region).collect(),
-        fused: stage
-            .fused
-            .regions
-            .iter()
-            .map(|region| LaunchRegion {
-                spent: crate::codegen::cuda::spent_values(stage, region),
-                order: crate::codegen::cuda::emitted_order(stage, region),
-                splits_rows: crate::codegen::cuda::fused::splits_rows(stage, region),
-                phases: crate::codegen::cuda::fused::split_phases(stage, region),
-                ..lower_region(region)
-            })
-            .collect(),
+        singleton: lower_partition(stage, &stage.singleton),
+        fused: lower_partition(stage, &stage.fused),
         used_extents: grouped.used_extents,
         channel_rules: grouped.channel_rules,
         error: grouped.error,
@@ -325,9 +313,20 @@ fn rng(byte: u8) -> RngKind {
     }
 }
 
-fn lower_region(region: &Region) -> LaunchRegion {
+fn lower_partition(stage: &CompiledStage, partition: &RegionPartition) -> Vec<LaunchRegion> {
+    partition
+        .regions
+        .iter()
+        .map(|region| lower_region(stage, region))
+        .collect()
+}
+
+fn lower_region(stage: &CompiledStage, region: &Region) -> LaunchRegion {
     LaunchRegion {
-        phases: 1,
+        spent: crate::codegen::cuda::spent_values(stage, region),
+        order: crate::codegen::cuda::emitted_order(stage, region),
+        splits_rows: crate::codegen::cuda::fused::splits_rows(stage, region),
+        phases: crate::codegen::cuda::fused::split_phases(stage, region),
         kind: region.kind,
         schedule: region.schedule as u8,
         nodes: region.nodes.iter().copied().map(NodeIndex::get).collect(),
@@ -343,7 +342,6 @@ fn lower_region(region: &Region) -> LaunchRegion {
                 value: sink.value,
             })
             .collect(),
-        ..LaunchRegion::default()
     }
 }
 

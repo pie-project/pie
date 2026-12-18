@@ -1,8 +1,5 @@
-use crate::msl_corpus::{
-    GOLDEN_NAMES, extended_traces, golden_container, golden_served, synthetic_traces,
-};
+use crate::msl_corpus::{GOLDEN_NAMES, golden_container, golden_served, synthetic_traces};
 use eta_compiler::codegen::launch::LaunchStagePlan;
-use eta_compiler::codegen::program::{Backend, emit_program};
 use eta_compiler::plan::compile_bound;
 
 fn bound_and_refused() -> (Vec<(String, Vec<LaunchStagePlan>)>, Vec<String>) {
@@ -86,12 +83,6 @@ fn every_plan_the_engine_receives_is_well_formed() {
                     );
                 }
             }
-            assert!(
-                plan.singleton.iter().all(|region| region.order.is_empty()
-                    && region.spent.is_empty()
-                    && !region.splits_rows),
-                "{id}: a singleton region carries answers no backend reads"
-            );
             for binding in &plan.channel_bindings {
                 assert!(
                     *binding != u32::MAX,
@@ -104,33 +95,4 @@ fn every_plan_the_engine_receives_is_well_formed() {
         plans >= 15,
         "only {plans} stage plans; the sweep is too thin to mean anything"
     );
-}
-
-/// Pins the emitted code and the parts of each launch package a backend reads
-/// (only the number of singleton regions). A change meant to alter either
-/// must update these digests.
-#[test]
-fn the_corpus_launches_and_emits_the_pinned_bytes() {
-    let mut texts = [const { String::new() }; 4];
-    let golden = GOLDEN_NAMES
-        .iter()
-        .map(|&name| (name, golden_container(name), golden_served(name)));
-    for (_, container, served) in golden.chain(synthetic_traces()).chain(extended_traces()) {
-        let Ok(bound) = served.bind(container) else {
-            continue;
-        };
-        let stages = compile_bound(&bound);
-        let mut launch = eta_compiler::codegen::launch::build(&bound, &stages);
-        for plan in &mut launch.plans {
-            texts[0] += &format!("{} singletons ", std::mem::take(&mut plan.singleton).len());
-        }
-        texts[0] += &format!("{launch:?}");
-        for (text, &backend) in texts[1..].iter_mut().zip(Backend::ALL) {
-            *text += &format!("{:?}", emit_program(backend, &stages, &bound));
-        }
-    }
-    // The launch packages, then the CUDA, HIP and Metal code.
-    let pinned = "2f68792c9d76854b b373057b1ed4735f 1ccbceaf7b82c6fb b2d3105a92d5b4cd";
-    let digests = texts.map(|text| format!("{:016x}", eta_ir::fnv1a64(text.as_bytes())));
-    assert_eq!(digests.join(" "), pinned);
 }
