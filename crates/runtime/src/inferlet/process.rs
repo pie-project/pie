@@ -135,8 +135,8 @@ static ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static BIND_ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static PREWARM_ADMISSION: Slot<Option<Arc<OrderedSemaphore>>> = Slot::new();
 static EXECUTION_SLOT_CAPACITY: Slot<Option<usize>> = Slot::new();
-/// Dropping a seat returns both permits, execution first. When a running
-/// process exits, its context hands bind to teardown to wait for its fences.
+/// Dropping an unused or paused seat returns both permits, execution first.
+/// On exit, teardown or unregistering returns bind through the batch hold.
 #[derive(Default)]
 pub(crate) struct Seat {
     exec: Option<OrderedPermit>,
@@ -157,14 +157,24 @@ fn take_permits(pid: ProcessId) -> Option<Seat> {
     seats_held().remove(&pid)
 }
 
-pub(crate) fn vacate_seat(pid: ProcessId) -> bool {
-    let Some(seat) = take_permits(pid) else {
+pub(crate) enum BindRelease {
+    Immediate,
+    RespectBatchHold,
+}
+
+/// Returns whether the process gave back an execution permit.
+pub(crate) fn vacate_seat(pid: ProcessId, release: BindRelease) -> bool {
+    let Some(mut seat) = take_permits(pid) else {
         return false;
     };
-    if seat.exec.is_some() {
+    let seated = seat.exec.is_some();
+    if seated {
         crate::scheduler::worker::notify_execution_slot_released(pid);
     }
-    true
+    if matches!(release, BindRelease::RespectBatchHold) {
+        release_bind_permit(seat.bind.take());
+    }
+    seated
 }
 
 pub(crate) fn admission_gates() -> [Option<Arc<OrderedSemaphore>>; 2] {

@@ -437,9 +437,10 @@ mod tests {
 
     #[tokio::test]
     async fn unregistering_a_seat_waiter_returns_its_bind_permit() {
+        use super::super::{BindRelease, Seat, reseat, set_bind_release_hold, vacate_seat};
         use crate::planner::{RegistryPool, ResidencyPlanner};
 
-        let _schedule = schedule::TEST_LOCK.read().await;
+        let _schedule = schedule::TEST_LOCK.write().await;
         let model = crate::store::registry::register_model(16, &[8], &[2]);
         let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
             model, 0, false,
@@ -459,6 +460,41 @@ mod tests {
         planner.unregister(waiting);
         assert!(matches!(seat.as_mut().now_or_never(), Some(None)));
         assert_eq!(bind.available_permits(), 1);
+
+        reseat(
+            waiting,
+            Seat {
+                bind: Some(bind.clone().acquire_owned(waiting).await),
+                ..Seat::default()
+            },
+        );
+        assert!(!vacate_seat(waiting, BindRelease::Immediate));
+
+        // A paused seat gives its room to the chosen request. An exiting
+        // seat still waits for the batch so it cannot admit new work early.
+        let paused = ProcessId::new_v4();
+        let exiting = ProcessId::new_v4();
+        planner.register(exiting);
+        let exec = OrderedSemaphore::new("execution", 2, true);
+        bind.add_permits(1);
+        for pid in [paused, exiting] {
+            reseat(
+                pid,
+                Seat {
+                    exec: Some(exec.clone().acquire_owned(pid).await),
+                    bind: Some(bind.clone().acquire_owned(pid).await),
+                },
+            );
+        }
+        set_bind_release_hold(true);
+        let vacated = vacate_seat(paused, BindRelease::Immediate);
+        planner.unregister(exiting);
+        let (bind_during_batch, exec_during_batch) =
+            (bind.available_permits(), exec.available_permits());
+        set_bind_release_hold(false);
+        assert!(vacated);
+        assert_eq!((bind_during_batch, exec_during_batch), (1, 2));
+        assert_eq!(bind.available_permits(), 2);
     }
 
     // One test owns the process-wide schedule, so the cases run in order.

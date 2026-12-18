@@ -2089,8 +2089,10 @@ impl ResidencyPlanner {
                     p.held && !p.seatless && p.state == Residency::Evicted && p.parked.is_some()
                 })
                 .for_each(|(pid, p)| {
-                    p.seatless = true;
-                    crate::inferlet::process::vacate_seat(*pid);
+                    p.seatless = crate::inferlet::process::vacate_seat(
+                        *pid,
+                        crate::inferlet::process::BindRelease::Immediate,
+                    );
                 });
         });
     }
@@ -2494,7 +2496,10 @@ impl ResidencyPlanner {
                 .collect();
             (signal, removed)
         });
-        crate::inferlet::process::vacate_seat(pid);
+        crate::inferlet::process::vacate_seat(
+            pid,
+            crate::inferlet::process::BindRelease::RespectBatchHold,
+        );
         for waiter in &removed {
             if let WaitKind::Allocation { notify, .. } = &waiter.kind {
                 notify.notify_waiters();
