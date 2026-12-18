@@ -148,10 +148,11 @@ fn a_refused_lane_is_refused_alone() {
     // runtime's step builder never forms a fire wider than the stated top).
     let boot = backend_metal::DeviceBoot {
         top: Some(backend_metal::Top::EveryRung),
+        min_context: 80,
         ..backend_metal::DeviceBoot::default()
     };
     let mut engine = backend_metal::Metal::new(boot, contract_for);
-    engine
+    let loaded = engine
         .load(LoadRequest {
             trace: trace.clone(),
             checkpoint: Checkpoint::Path(path),
@@ -178,6 +179,7 @@ fn a_refused_lane_is_refused_alone() {
             steps: Default::default(),
         })
         .expect("the miniature loads");
+    assert_eq!(loaded.caps.limits.max_context, 80);
     // The activation at its widest, as the other shell tests take it: a
     // fire of several lanes stages past the smallest rung's one row.
     engine

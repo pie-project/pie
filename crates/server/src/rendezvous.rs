@@ -318,6 +318,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         "metal" => {
             let boot_doc = crate::backend::metal_boot_doc(
                 cfg.diagnostics.as_deref(),
+                0,
                 &profiles_path,
                 &cfg.cache_dir,
                 false,

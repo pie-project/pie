@@ -27,6 +27,7 @@ use crate::store::layout::Layout;
 use crate::weights::Weights;
 use crate::window::Windows;
 
+use engine::chunk::FitShort;
 use engine::fire::Masking;
 use engine::frame::{Demand, Enqueued as EnqueuedPhase, Prepared as PreparedPhase};
 use engine::runahead::Runahead;
@@ -726,12 +727,13 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
-        Self::prepare_with(boot, None)
+        Self::prepare_with(boot, None, 0)
     }
 
     pub(crate) fn prepare_with(
         boot: Boot<'_>,
         reading: Option<(u64, u64)>,
+        min_context: u32,
     ) -> Result<PreparedLoad<'_>> {
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
@@ -836,6 +838,7 @@ impl Shell {
             tuning,
             outside,
             load_memory,
+            min_context,
             keepalive,
             budgets: budgets.clone(),
             compiled,
@@ -913,6 +916,7 @@ pub struct PreparedLoad<'a> {
     /// What the device held for this process before the load.
     outside: u64,
     load_memory: (u64, u64),
+    min_context: u32,
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1169,6 +1173,7 @@ struct PoolRoom<'r> {
     act: &'r [(u32, u32)],
     page_size: u32,
     context: u32,
+    min_context: u32,
     /// Whether `context` is the model's declared one, shortened to the
     /// longest whose one working set the room holds (`ContextRule::Fits`).
     fits: bool,
@@ -1201,8 +1206,18 @@ impl PoolRoom<'_> {
         match self.lay_at(self.context) {
             Err(fault) if self.fits && short(&fault) => {
                 let page = self.page_size.max(1);
-                // `lo` pages lay (0: none known to), `hi` do not.
-                let (mut lo, mut hi, mut laid) = (0u32, self.context.div_ceil(page), None);
+                let mut lo = self.min_context.div_ceil(page);
+                let mut laid = (lo > 0)
+                    .then(|| self.lay_at(self.min_context))
+                    .transpose()
+                    .map_err(|error| match error {
+                        Fault::DoesNotFit { needed, room, .. } => Fault::FitShort(FitShort {
+                            room,
+                            least: needed,
+                        }),
+                        other => other,
+                    })?;
+                let mut hi = self.context.div_ceil(page);
                 while hi - lo > 1 {
                     let mid = lo + (hi - lo) / 2;
                     match self.lay_at(mid * page) {
@@ -1388,6 +1403,7 @@ impl PreparedLoad<'_> {
             tuning,
             outside,
             load_memory,
+            min_context,
             keepalive,
             mut budgets,
             compiled,
@@ -1802,6 +1818,7 @@ impl PreparedLoad<'_> {
                         act: &act,
                         page_size,
                         context: boot.context,
+                        min_context,
                         fits: boot.context_fits,
                         slots: boot.slots,
                         room,
@@ -1864,6 +1881,7 @@ impl PreparedLoad<'_> {
                             tuning,
                             outside,
                             load_memory,
+                            min_context,
                             keepalive,
                             budgets,
                             compiled,
@@ -2031,6 +2049,7 @@ impl PreparedLoad<'_> {
                     tuning,
                     outside,
                     load_memory,
+                    min_context,
                     keepalive,
                     budgets,
                     compiled,
@@ -2055,6 +2074,7 @@ impl PreparedLoad<'_> {
             act: &act,
             page_size,
             context: boot.context,
+            min_context,
             fits: boot.context_fits,
             slots: boot.slots,
             room: boot.kv_budget.unwrap_or_else(|| accounting(0).pool),
@@ -2098,6 +2118,7 @@ impl PreparedLoad<'_> {
                 tuning,
                 outside,
                 load_memory,
+                min_context,
                 keepalive,
                 budgets,
                 compiled,
@@ -2251,6 +2272,7 @@ impl PreparedLoad<'_> {
                     tuning,
                     outside,
                     load_memory,
+                    min_context,
                     keepalive,
                     budgets,
                     compiled,

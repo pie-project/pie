@@ -40,6 +40,8 @@ pub struct DeviceBoot {
     /// `[metal] measure`: whether a load times what no stored or committed
     /// profile states under a matching key.
     pub measure: engine::rates::Measuring,
+    /// `[metal] min_context`: the minimum context the load must serve.
+    pub min_context: u32,
     /// Tests only (`test-limits`): the top rung a load serves, `None` the
     /// ruling's (`Top::Ruled`, as every served load). A test that hand-builds
     /// frames wider than a miniature's ruled top (which the runtime's step
@@ -888,7 +890,7 @@ impl Engine for Metal {
         let LoadRequest {
             trace,
             checkpoint,
-            budgets,
+            mut budgets,
             residency,
             ordinal,
             frames_in_flight,
@@ -908,6 +910,17 @@ impl Engine for Metal {
             ));
         };
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+
+        use engine::load::ContextFrom;
+        let min_context = self.boot.min_context;
+        if budgets.context_from == ContextFrom::Default {
+            budgets.max_context = budgets.max_context.max(min_context);
+        } else if budgets.max_context < min_context {
+            return Err(Error::Load(format!(
+                "the context of {} tokens is below `[engine] min_context` of {min_context} tokens",
+                budgets.max_context
+            )));
+        }
 
         let ((load_memory @ (working_set, used), system_reading), caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
@@ -931,8 +944,9 @@ impl Engine for Metal {
         // (at their floor) and the widest fire: the context comes before
         // any weight past its floor, which the pool lends to the weight
         // cache while no sequence needs it.
-        let fits = budgets.context_from == engine::load::ContextFrom::Declared
-            && residency.device_kv_budget.is_none();
+        let fits = residency.device_kv_budget.is_none()
+            && (budgets.context_from == ContextFrom::Declared
+                || (budgets.context_from == ContextFrom::Default && min_context > 0));
         let (declared, page_size) = (budgets.max_context, rows.page_size(budgets.page_size));
         let demand = |context: u32| sequence_demand(&rows, page_size, context);
         // The pool the weights must leave room for: the stated budget,
@@ -969,7 +983,7 @@ impl Engine for Metal {
                     hi = mid;
                 }
             }
-            Ok(lo * page)
+            Ok((lo * page).max(min_context))
         };
 
         // Compiled before the residency check, so the check prices the arena
@@ -978,7 +992,6 @@ impl Engine for Metal {
         // reserves pushes the load past the device (a 12B on a 16 GB Mac),
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
-        let mut budgets = budgets;
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
         // refuses, and the widest fire halves until it fits, once at load
@@ -1045,7 +1058,8 @@ impl Engine for Metal {
                     top: self.boot.top(),
                     measure: self.boot.measure,
                 };
-                let prepared = Shell::prepare_with(boot, Some(load_memory)).map_err(fault)?;
+                let prepared =
+                    Shell::prepare_with(boot, Some(load_memory), min_context).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
@@ -1082,7 +1096,17 @@ impl Engine for Metal {
                     .with_partition(self.tp.0, self.tp.1),
             );
             prepared.set_ane_cache(self.boot.cache.clone());
-            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            // After the picture retries, a stated minimum may trade lanes for context.
+            let floor = if fits
+                && min_context > 0
+                && budgets.max_tokens <= MIN_FITTED_FORWARD_TOKENS
+                && (!fit_patches || patch_rows <= PATCH_LATTICE_FLOOR)
+            {
+                1
+            } else {
+                MIN_FITTED_FORWARD_TOKENS
+            };
+            let narrower = (budgets.max_tokens / 2).max(floor);
             match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
@@ -1102,6 +1126,9 @@ impl Engine for Metal {
                 Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
                     cut = Some(short);
                     budgets.max_tokens = narrower;
+                    if narrower < MIN_FITTED_FORWARD_TOKENS {
+                        budgets.max_lanes = budgets.max_lanes.min(narrower);
+                    }
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
                 Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
@@ -1131,6 +1158,18 @@ impl Engine for Metal {
                             "At startup, {used} bytes of graphics memory were in use, leaving \
                              {remaining} bytes of the {limit}-byte {binding}. If other apps are \
                              using the GPU, try again when they are idle. {detail}"
+                        );
+                    }
+                    if min_context > 0
+                        && let Error::DoesNotFit { detail, .. } = &mut error
+                    {
+                        let picture = if trace.facts.split_picture_rows && patch_rows > 0 {
+                            format!(" while reserving room for {patch_rows} picture patches")
+                        } else {
+                            String::new()
+                        };
+                        *detail = format!(
+                            "could not serve `[engine] min_context` of {min_context} tokens{picture}: {detail}"
                         );
                     }
                     return Err(error);
