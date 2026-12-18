@@ -326,3 +326,48 @@ fn a_patch_rectangle_is_carved_at_the_compositions_own_patch_rows() {
         "a token-only carve sizes a tower's input at nothing and does not fault",
     );
 }
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_narrow_text_fire_fits_its_image_patches() {
+    use super::a_refused_lane_is_refused_alone::contract_for;
+    use super::a_scattered_pool_serves_the_same_logits::fixture_from;
+    use backend_metal::{DeviceBoot, Metal, Top};
+    use engine::Engine;
+    use engine::load::{Budgets, Checkpoint, ContextFrom, LoadRequest, Residency};
+    let _device = crate::device_alone();
+    let name = "qwen3-vl-mini-vision-bf16-kv-bf16";
+    let deployment = poem_compiler::catalog::deployment(name).expect("the vision miniature");
+    let fixture = fixture_from(deployment.trace(Platform::Metal), name);
+    let block = fixture.trace.facts.image_block.expect("a patch block");
+    // Leave room for the declared context beside the weights, but force a narrower fire.
+    let mut residency = Residency::default();
+    residency.device.budget = Some(344 << 20);
+    let asked = 4096;
+    let boot = DeviceBoot {
+        top: Some(Top::EveryRung),
+        measure: engine::rates::Measuring::Skip,
+        ..DeviceBoot::default()
+    };
+    let loaded = Metal::new(boot, contract_for)
+        .load(LoadRequest {
+            trace: fixture.trace.clone(),
+            checkpoint: Checkpoint::Path(fixture.container.clone()),
+            budgets: Budgets {
+                max_tokens: asked,
+                max_lanes: 1,
+                max_context: 16 << 10,
+                context_from: ContextFrom::Declared,
+                ..Budgets::default()
+            },
+            residency,
+            ordinal: 0,
+            frames_in_flight: 1,
+            steps: Default::default(),
+        })
+        .expect("the miniature fits within the device budget");
+    let limits = loaded.caps.limits;
+    assert!(limits.max_tokens < asked, "memory narrows the fire");
+    assert_eq!(limits.max_patch_rows, block * block * limits.max_tokens);
+    assert_eq!(limits.max_images, limits.max_patch_rows / 64);
+}
