@@ -2875,7 +2875,11 @@ impl Shell {
             // experts seated before its select reads them: the routes come
             // back through the shared staging, as a host-bridged
             // collective's operand does.
-            let fill = super::expert_fill::PoolFill { pools: &self.pools };
+            let read = std::cell::Cell::new(0u64);
+            let fill = super::expert_fill::PoolFill {
+                pools: &self.pools,
+                read: &read,
+            };
             let fills = self.pools.rings();
             let run = Run::new(
                 &sink,
@@ -2920,6 +2924,9 @@ impl Shell {
             if ran > 0 && !dry {
                 let (syncs, fires) = self.host_bridged.get();
                 self.host_bridged.set((syncs + ran, fires + 1));
+            }
+            if !dry {
+                self.weights_read.set(self.weights_read.get() + read.get());
             }
         }
 
