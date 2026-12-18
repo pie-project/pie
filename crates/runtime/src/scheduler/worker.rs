@@ -368,7 +368,10 @@ pub(crate) enum PoolOp {
     /// The activation rung moves (`Pool::set_rung`), where the span is
     /// backed on demand: a raise before any fire of the wider rung, a lower
     /// as a notice after its retire fence.
-    Rung { from: u32, to: u32 },
+    Rung {
+        from: u32,
+        to: u32,
+    },
     /// A shared pool whose span is backed on demand backs its top `n` span
     /// segments (`Pool::commit_span`).
     CommitSpan(u32),
