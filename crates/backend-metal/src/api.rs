@@ -365,44 +365,29 @@ pub(crate) fn ceiling_budgets() -> LoadBudgets {
     }
 }
 
-/// What `trace`'s weights take of device memory whatever the pool holds, and
-/// the streamable weights' whole bytes: every plane where nothing streams
-/// (`caches` false); else the planes the weight cache does not stream, and
-/// the floor it keeps of those it does.
-pub(crate) fn weight_demand(
+/// The sequence layout, resident weight bytes and streamable weight bytes.
+pub(crate) fn load_demand(
     trace: &Trace,
     budgets: &LoadBudgets,
     caches: bool,
-) -> crate::error::Result<(u64, u64)> {
+) -> crate::error::Result<(crate::store::Rows, u64, u64)> {
     let planes = crate::weights::plane_bytes(trace)?;
-    if !caches {
-        let whole = planes
-            .iter()
-            .map(|plane| plane.next_multiple_of(crate::weights::ALIGN))
-            .sum();
-        return Ok((whole, 0));
-    }
-    let recipe = crate::chunks::recipe(
-        trace,
-        &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
-    )?;
-    Ok(crate::store::streamed::resident_demand(
-        trace, &recipe, &planes,
-    ))
-}
-
-/// The slot geometry the load uses to price a sequence before placing weights.
-pub(crate) fn sequence_rows(
-    trace: &Trace,
-    budgets: &LoadBudgets,
-) -> crate::error::Result<crate::store::Rows> {
     let recipe = crate::chunks::recipe(
         trace,
         &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
     )?;
     let facts = crate::store::kv::probe(trace)?;
     let rs = crate::rs::Layout::read(trace)?;
-    crate::store::Rows::plan(trace, &recipe, &facts, rs.as_ref())
+    let rows = crate::store::Rows::plan(trace, &recipe, &facts, rs.as_ref())?;
+    if !caches {
+        let whole = planes
+            .iter()
+            .map(|plane| plane.next_multiple_of(crate::weights::ALIGN))
+            .sum();
+        return Ok((rows, whole, 0));
+    }
+    let (held, streamable) = crate::store::streamed::resident_demand(trace, &recipe, &planes);
+    Ok((rows, held, streamable))
 }
 
 /// What one sequence of `context` tokens takes of the pool.
@@ -921,7 +906,7 @@ impl Engine for Metal {
         // (routed experts, token-id tables) only the floor the cache keeps
         // must: the rest leaves the device under streaming, and a held set
         // seats it in the pool.
-        let (weights, streamable) = weight_demand(&trace, &budgets, caches).map_err(fault)?;
+        let (rows, weights, streamable) = load_demand(&trace, &budgets, caches).map_err(fault)?;
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
         // A context the model declares, none stated, is shortened to the
         // longest whose one sequence the budget holds beside the weights
@@ -930,7 +915,6 @@ impl Engine for Metal {
         // cache while no sequence needs it.
         let fits = budgets.context_from == engine::load::ContextFrom::Declared
             && residency.device_kv_budget.is_none();
-        let rows = sequence_rows(&trace, &budgets).map_err(fault)?;
         let (declared, page_size) = (budgets.max_context, rows.page_size(budgets.page_size));
         let demand = |context: u32| sequence_demand(&rows, page_size, context);
         // The pool the weights must leave room for: the stated budget,
@@ -2599,7 +2583,7 @@ mod placement {
 
 #[cfg(test)]
 mod held_tables {
-    use super::{bake_budgets, ceiling_budgets, weight_demand};
+    use super::{bake_budgets, ceiling_budgets, load_demand};
     use crate::store::streamed::{Shape, mxfp8_rows};
     use engine::chunk::WeightKind;
 
@@ -2618,8 +2602,8 @@ mod held_tables {
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
-        let (whole, _) = weight_demand(&trace, &budgets, false).expect("whole demand");
-        let (held, streamable) = weight_demand(&trace, &budgets, true).expect("held demand");
+        let (_, whole, _) = load_demand(&trace, &budgets, false).expect("whole demand");
+        let (_, held, streamable) = load_demand(&trace, &budgets, true).expect("held demand");
         let recipe = crate::chunks::recipe(
             &trace,
             &poem_compiler::Budgets::of(bake_budgets(&budgets, &trace)),
