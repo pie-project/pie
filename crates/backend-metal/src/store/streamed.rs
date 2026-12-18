@@ -57,6 +57,8 @@
 use crate::kernels_metal::Tensor;
 use crate::kernels_metal::gather::RowTable;
 use crate::kernels_metal::linear::moe::ExpertTable;
+use std::sync::atomic::Ordering;
+
 use engine::chunk::{ShapeId, WeightAtom, WeightHeld, WeightKind, WeightShape};
 
 /// The address table a streamed weight is read through.
@@ -493,6 +495,11 @@ impl Share {
 }
 
 impl Plane {
+    fn entry_of(&self, atom: u32) -> Option<u32> {
+        atom.checked_sub(self.atom)
+            .filter(|&entry| entry < self.entries)
+    }
+
     /// Where entry `entry` starts in the weight's own copy.
     fn entry_at(&self, entry: u32) -> u64 {
         let pieces = self.pieces.max(1);
@@ -994,7 +1001,7 @@ pub struct Cache {
 /// slots of pool chunks the runtime lends it (`WeightShape::lendable`):
 /// ring slot `floor + k` is lent slot ref `lent[k]`, or none where that
 /// slot was taken back. The ring is a cache over all of them, the least
-/// recently read evicted ([`Ring::seat`]).
+/// recently read evicted ([`Ring::reserve`]).
 #[derive(Debug)]
 struct CacheRing {
     ring: std::cell::RefCell<Ring>,
@@ -1562,10 +1569,7 @@ impl Cache {
         for (k, plane) in self.shape.planes.iter().enumerate() {
             let table = &self.tables[k].0;
             for &atom in &unseated {
-                let Some(entry) = atom
-                    .checked_sub(plane.atom)
-                    .filter(|entry| *entry < plane.entries)
-                else {
+                let Some(entry) = plane.entry_of(atom) else {
                     continue;
                 };
                 table.write_through(u64::from(entry) * 8, &(zero + plane.at).to_le_bytes())?;
@@ -1613,23 +1617,28 @@ impl Cache {
         vacant
     }
 
-    /// Seats `atoms` for commit `seq` ([`Ring::seat`]), rewrites the address
-    /// table entries of each atom seated or evicted, and answers the slots
-    /// to fill from the serving file before the commit reads them.
+    /// Fills the reserved slots before publishing addresses or recording hits.
     pub fn ring_seat(
         &self,
+        param: usize,
         atoms: &[u32],
         seq: u64,
         landed: u64,
         lent_at: LentAt<'_>,
-    ) -> Result<std::result::Result<Vec<FileFills>, RingShort>> {
+        fill: impl FnOnce(&[FileFills]) -> Result<()>,
+    ) -> Result<std::result::Result<(), RingShort>> {
         let Some(ring) = &self.ring else {
-            return Ok(Ok(Vec::new()));
+            return Ok(Ok(()));
         };
-        let seated = match ring.ring.borrow_mut().seat(atoms, seq, landed) {
+        // The mutable borrow reserves the selected slots until the fill returns.
+        let mut slots = ring.ring.borrow_mut();
+        let seated = match slots.reserve(atoms, seq, landed) {
             Ok(seated) => seated,
             Err(short) => return Ok(Err(short)),
         };
+        if seated.is_empty() {
+            return Ok(Ok(()));
+        }
         let slot_bytes = self.shape.slot_bytes;
         let zero = ring.gpu + u64::from(ring.floor) * slot_bytes;
         // Each seated slot's pool range byte and GPU address: in the floor,
@@ -1656,6 +1665,8 @@ impl Cache {
             })
             .collect::<Result<_>>()?;
         let mut fills = Vec::new();
+        let mut vacate = Vec::new();
+        let mut publish = [Vec::new(), Vec::new()];
         for (k, plane) in self.shape.planes.iter().enumerate() {
             let Some(Some(Host {
                 file: Some((file, at)),
@@ -1664,20 +1675,17 @@ impl Cache {
             else {
                 continue;
             };
-            let entry_of = |atom: u32| {
-                atom.checked_sub(plane.atom)
-                    .filter(|entry| *entry < plane.entries)
-            };
             let table = &self.tables[k].0;
             let mut runs = Vec::new();
             for (&(atom, _, evicted), &(to, gpu)) in seated.iter().zip(&placed) {
-                if let Some(gone) = evicted.and_then(entry_of) {
-                    table.write_through(u64::from(gone) * 8, &(zero + plane.at).to_le_bytes())?;
+                if let Some(gone) = evicted.and_then(|gone| plane.entry_of(gone)) {
+                    vacate.push((table.atomic_word(u64::from(gone) * 8)?, zero + plane.at));
                 }
-                let Some(entry) = entry_of(atom) else {
+                let Some(entry) = plane.entry_of(atom) else {
                     continue;
                 };
-                table.write_through(u64::from(entry) * 8, &(gpu + plane.at).to_le_bytes())?;
+                publish[usize::from(plane.param == param)]
+                    .push((table.atomic_word(u64::from(entry) * 8)?, gpu + plane.at));
                 for (from, into, len) in plane.file_runs(entry) {
                     FileRun::push(&mut runs, at + from, to + plane.at + into, len);
                 }
@@ -1690,7 +1698,22 @@ impl Cache {
                 });
             }
         }
-        Ok(Ok(fills))
+        for (word, vacant) in vacate {
+            word.store(vacant, Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let result = fill(&fills);
+        if result.is_ok() {
+            // The GPU checks the triggering plane. Publish it after every companion.
+            for planes in publish {
+                for (word, address) in planes {
+                    word.store(address, Ordering::Release);
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+        }
+        slots.finish(&seated, seq, result.is_ok());
+        result.map(Ok)
     }
 
     /// The first of `atoms` this ring-filled cache holds in no slot (none
@@ -1843,7 +1866,7 @@ pub struct Ring {
 /// [`Ring`]'s `at` for an atom no slot holds.
 const UNSEATED: u32 = u32::MAX;
 
-/// Why [`Ring::seat`] seated nothing.
+/// Why [`Ring::reserve`] seated nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RingShort {
     /// Every slot not already this commit's is read by a commit in flight:
@@ -1930,13 +1953,13 @@ impl Ring {
             .filter(|&slot| slot != UNSEATED)
     }
 
-    /// Seats `atoms` for commit `seq` (commits up to `landed` have landed):
+    /// Selects slots for `atoms` for commit `seq` (commits up to `landed` have landed):
     /// an atom already seated is marked read by `seq`; the others take the
     /// free slots (none read past `landed`, none this commit's), the atom
     /// a slot held evicted. Answers each newly seated `(atom, slot,
     /// evicted)` for the caller to fill and address. All or nothing: a
     /// short ring changes nothing.
-    pub fn seat(
+    fn reserve(
         &mut self,
         atoms: &[u32],
         seq: u64,
@@ -2027,17 +2050,27 @@ impl Ring {
         }
         let mut seated = Vec::with_capacity(missing.len());
         for (&atom, &slot) in missing.iter().zip(&free) {
-            let evicted = self.holder[slot].take();
-            if let Some(gone) = evicted {
-                self.at[gone as usize] = UNSEATED;
-            }
-            self.holder[slot] = Some(atom);
-            self.at[atom as usize] = u32::try_from(slot).unwrap_or(UNSEATED);
-            self.read(slot, seq);
-            seated.push((atom, u32::try_from(slot).unwrap_or(u32::MAX), evicted));
+            seated.push((
+                atom,
+                u32::try_from(slot).unwrap_or(u32::MAX),
+                self.holder[slot],
+            ));
             self.next = (slot + 1) % count;
         }
         Ok(seated)
+    }
+
+    fn finish(&mut self, seated: &[(u32, u32, Option<u32>)], seq: u64, success: bool) {
+        for &(atom, slot, evicted) in seated {
+            if let Some(gone) = evicted {
+                self.at[gone as usize] = UNSEATED;
+            }
+            self.holder[slot as usize] = success.then_some(atom);
+            if success {
+                self.at[atom as usize] = slot;
+            }
+            self.read(slot as usize, if success { seq } else { 0 });
+        }
     }
 
     /// Marks `slot`'s atom read by commit `seq`.
@@ -2102,6 +2135,19 @@ impl Ring {
 #[cfg(test)]
 mod ring {
     use super::{Ring, RingShort};
+
+    impl Ring {
+        fn seat(
+            &mut self,
+            atoms: &[u32],
+            seq: u64,
+            landed: u64,
+        ) -> std::result::Result<Vec<(u32, u32, Option<u32>)>, RingShort> {
+            let seated = self.reserve(atoms, seq, landed)?;
+            self.finish(&seated, seq, true);
+            Ok(seated)
+        }
+    }
 
     /// A slot is empty until an atom is seated in it, and a retired slot is
     /// no room at all.
