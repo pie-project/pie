@@ -1104,7 +1104,9 @@ impl Engine for Metal {
                     if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
                 {
                     // The default picture budget must leave room for chat state.
-                    let reduced = (patch_rows / 2).max(PATCH_LATTICE_FLOOR);
+                    let reduced = (patch_rows / 2)
+                        .min(budgets.max_tokens)
+                        .max(PATCH_LATTICE_FLOOR);
                     tracing::warn!(
                         patch_rows,
                         reduced,
