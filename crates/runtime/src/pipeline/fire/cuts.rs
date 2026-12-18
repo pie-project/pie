@@ -185,7 +185,7 @@ pub(super) fn host_cuts_from_with_media(
     let pre_media_end = ((held + first_media) / page * page).saturating_sub(held);
     let mut from = start;
 
-    // Phase 1: cut the text prefix before the first media span on page
+    // First, cut the text prefix before the first media span on page
     // boundaries (and forced checkpoint rows) so those full pages seal.
     if start < pre_media_end && pre_media_end <= tail && pre_media_end < rows {
         for &end in forced {
@@ -211,7 +211,7 @@ pub(super) fn host_cuts_from_with_media(
         from = pre_media_end;
     }
 
-    // Phase 2: keep each piece within `share` and `caps` whenever each
+    // Then keep each piece within `share` and `caps` whenever each
     // span's full tower fits. Preserve indivisible spans.
     let inside_span = |pos: u32| -> Option<MediaSpan> {
         spans
