@@ -1,0 +1,63 @@
+name: Cerebras
+
+# backend-cerebras's heavy tests: its integration tests (flux2-mini's denoise
+# loop, ~9 GiB and ~19 min) and the lib tests `scripts/ci/cerebras-heavy-tests`
+# names, which `ci.yml` skips. Nightly, and on a change to the crate.
+# GitHub's hosted Linux runners offer no larger label here, so this runs on
+# ubuntu-latest, one test at a time.
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/backend-cerebras/**'
+      - 'scripts/ci/cerebras-heavy-tests'
+      - '.github/workflows/cerebras.yml'
+  pull_request:
+    paths:
+      - 'crates/backend-cerebras/**'
+      - 'scripts/ci/cerebras-heavy-tests'
+      - '.github/workflows/cerebras.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cerebras-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  heavy:
+    name: "backend-cerebras: heavy tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3-yaml
+      - uses: ./.github/actions/toolchain
+        with:
+          cache-key: ${{ runner.os }}-cerebras-o1
+      - name: cargo build (tests)
+        run: cargo test -p backend-cerebras --no-run
+      # The heavy lib tests in one process, so they share the planner cache.
+      - name: test backend-cerebras (heavy unit)
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          filters=()
+          while read -r name; do filters+=("$name"); done < <(grep -v '^#' scripts/ci/cerebras-heavy-tests)
+          /usr/bin/time -v cargo test -p backend-cerebras --lib -- --test-threads=1 "${filters[@]}"
+      - name: test backend-cerebras (integration)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 90
+        run: /usr/bin/time -v cargo test -p backend-cerebras --test a_decode_programs_state_is_its_state_root -- --test-threads=1
