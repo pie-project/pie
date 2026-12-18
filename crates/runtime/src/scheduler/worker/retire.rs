@@ -393,7 +393,9 @@ impl BatchScheduler {
                     } => !logical_completion.same_request(logical),
                     _ => true,
                 });
-                logical.reject_unsubmitted("logical fire cancelled during pre-launch copy");
+                if !logical.is_settled() {
+                    logical.reject_unsubmitted("logical fire cancelled during pre-launch copy");
+                }
             }
             retired = true;
         }
