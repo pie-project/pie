@@ -338,14 +338,6 @@ pub fn sample(
     } else {
         model
     };
-    // A knob is one value, an f32 scalar every op mixes in unrounded.
-    let knob = |t: &Tensor| {
-        if t.shape().is_scalar() {
-            t.clone()
-        } else {
-            reshape(t, [])
-        }
-    };
     if let Some((counts, present)) = histogram {
         let seen_out = gt(counts, 0.0f32);
         let seen_prompt = gt(present, 0.5f32);
@@ -370,40 +362,9 @@ pub fn sample(
     let (token, drawn_from) = match &k.temperature {
         None => (reduce_argmax(&logits), processed.then(|| logits.clone())),
         Some(inverse) => {
-            // The temperature's one form: a multiply by its reciprocal.
             let inverse = knob(inverse);
-            let mut keep: Option<Tensor> = None;
-            if k.top_k.is_some() || k.top_p.is_some() || k.min_p.is_some() {
-                // The cuts read bf16 probabilities of the scaled row.
-                let probs = cut_probabilities(&logits, &inverse);
-                if let Some(min_p) = &k.min_p {
-                    let floor = reduce_max(&probs) * knob(min_p);
-                    keep = Some(ge(&probs, floor));
-                }
-                if let Some(top_k) = &k.top_k {
-                    let ranked = pivot_threshold(&probs, rank_le(top_k));
-                    keep = Some(match keep {
-                        Some(k) => and(&k, &ranked),
-                        None => ranked,
-                    });
-                }
-                if let Some(top_p) = &k.top_p {
-                    let nucleus = pivot_threshold(&probs, cummass_le(top_p));
-                    keep = Some(match keep {
-                        Some(k) => and(&k, &nucleus),
-                        None => nucleus,
-                    });
-                }
-            }
-            // The processed row is laid only where its logprobs are asked:
-            // the scaled logits, cut.
-            let drawn_from = processed.then(|| {
-                let scaled = &logits * &inverse;
-                match &keep {
-                    Some(keep) => mask_apply(&scaled, keep),
-                    None => scaled,
-                }
-            });
+            let keep = truncation_mask(&logits, &inverse, k);
+            let drawn_from = processed.then(|| scaled_logits(&logits, &inverse, keep.as_ref()));
             let token = match keep {
                 Some(keep) => gumbel_argmax(&logits, keep, &inverse, r),
                 None => gumbel_argmax(&logits, true, &inverse, r),
@@ -438,12 +399,71 @@ pub fn sample(
     (token, next, landed)
 }
 
+/// The temperature-scaled logits for sampling, with cut tokens set to
+/// negative infinity. Each row is cut independently.
+pub fn sampling_logits(logits: &Tensor, k: &Knobs) -> Tensor {
+    let Some(inverse) = &k.temperature else {
+        return logits.clone();
+    };
+    let inverse = knob(inverse);
+    let keep = truncation_mask(logits, &inverse, k);
+    scaled_logits(logits, &inverse, keep.as_ref())
+}
+
+fn scaled_logits(logits: &Tensor, inverse: &Tensor, keep: Option<&Tensor>) -> Tensor {
+    let scaled = logits * inverse;
+    match keep {
+        Some(keep) => mask_apply(&scaled, keep),
+        None => scaled,
+    }
+}
+
+// A knob is one value, an f32 scalar every op mixes in unrounded.
+fn knob(t: &Tensor) -> Tensor {
+    if t.shape().is_scalar() {
+        t.clone()
+    } else {
+        reshape(t, [])
+    }
+}
+
+fn truncation_mask(logits: &Tensor, inverse: &Tensor, k: &Knobs) -> Option<Tensor> {
+    if k.top_k.is_none() && k.top_p.is_none() && k.min_p.is_none() {
+        return None;
+    }
+    let probs = cut_probabilities(logits, inverse);
+    let min = k.min_p.as_ref().map(|min_p| {
+        let floor = across_rows(reduce_max(&probs) * knob(min_p), &probs);
+        ge(&probs, floor)
+    });
+    let ranked = k
+        .top_k
+        .as_ref()
+        .map(|top_k| pivot_threshold(&probs, rank_le(top_k)));
+    let nucleus = k
+        .top_p
+        .as_ref()
+        .map(|top_p| pivot_threshold(&probs, cummass_le(top_p)));
+    [min, ranked, nucleus]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| and(&a, &b))
+}
+
+fn across_rows(stat: Tensor, logits: &Tensor) -> Tensor {
+    if stat.shape().is_scalar() {
+        stat
+    } else {
+        broadcast(stat, logits.shape())
+    }
+}
+
 /// `row` less its max rounded to bf16, as a bf16 row: a softmax and a
 /// log-softmax do not see the shift, and the row's largest values, which
 /// decide them, round near zero, where a bf16 is finest (a logit of 20
 /// rounded alone is 1/16 off, its shifted value a few thousandths).
 fn shifted(row: &Tensor) -> Tensor {
-    row - cast(reduce_max(row), dtype::bf16)
+    row - across_rows(cast(reduce_max(row), dtype::bf16), row)
 }
 
 /// The probabilities the cuts read, `softmax(logits * inverse)` with
@@ -453,7 +473,7 @@ fn shifted(row: &Tensor) -> Tensor {
 /// is that shift.
 fn cut_probabilities(logits: &Tensor, inverse: &Tensor) -> Tensor {
     let e = exp(shifted(logits) * inverse);
-    &e / reduce_sum(&e)
+    &e / across_rows(reduce_sum(&e), &e)
 }
 
 /// `[1]` and `[n]` f32 rows as one `[1 + n]` row.

@@ -161,11 +161,6 @@ fn parse(body: Value) -> Result<Parsed, ApiError> {
     if let Some(t) = body.temperature {
         req.sampling.temperature = t;
     }
-    if let Some(enabled) = body.speculative {
-        req.sampling.speculative = enabled;
-        // Asked for outright, it holds above temperature zero too.
-        req.sampling.speculative_sampled = enabled;
-    }
     if let Some(p) = body.top_p {
         req.sampling.top_p = p;
     }
@@ -191,6 +186,10 @@ fn parse(body: Value) -> Result<Parsed, ApiError> {
     req.sampling.prompt_logprobs = echo_logprobs.max(prompt_logprobs);
     if let Some(seed) = body.seed {
         req.sampling.set_seed(seed);
+    }
+    if let Some(enabled) = body.speculative {
+        req.sampling.speculative = enabled;
+        req.sampling.speculative_sampled = enabled;
     }
     req.sampling.validate().map_err(|e| invalid(e, None))?;
     req.stop = stop_sequences(body.stop)?;

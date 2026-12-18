@@ -10,9 +10,11 @@
 //! (`verify_point_rows`); the text is distributed as plain sampling's.
 
 use inferlet::eta::prelude::*;
+use inferlet::sampler;
 use inferlet::speculative::{SplitMix64, point_rows, verify_point_rows};
 use std::ops::ControlFlow;
 
+use crate::generate::{KnobChannels, Sampling};
 use crate::prompt::{Prompt, attach_images};
 
 enum Round<'a> {
@@ -26,7 +28,7 @@ enum Round<'a> {
 /// How a non-draft pass picks the target's tokens above temperature zero.
 #[derive(Clone, Copy)]
 struct Pick {
-    temperature: f32,
+    knobs: KnobChannels,
     vocab: u32,
     /// The Gumbel stream every pass's draws advance.
     noise: Channel,
@@ -142,7 +144,7 @@ async fn pass(
         let logits = reshape(intrinsics::output(0, "logits"), [shown, pick.vocab]);
         let r = pick.noise.take();
         let (chance, draws) = point_rows(
-            &(&logits / pick.temperature),
+            &sampler::sampling_logits(&logits, &pick.knobs.read()),
             &proposals.read(),
             shown,
             pick.vocab,
@@ -271,13 +273,13 @@ fn rungs(widest: u32) -> Vec<u32> {
 }
 
 /// Generate on `pipe` as the target would, drafting where it pays: greedily,
-/// or with `sampled`'s `(temperature, seed)` by speculative sampling.
+/// or with the request's sampling settings.
 pub async fn generate(
     pipe: Pipeline,
     prompt: &Prompt,
     max_tokens: usize,
     draft: model::BlockDrafter,
-    sampled: Option<(f32, u32)>,
+    sampling: Sampling,
     on_token: &mut dyn FnMut(u32) -> ControlFlow<()>,
 ) -> Result<usize> {
     let block = draft.rows;
@@ -288,14 +290,18 @@ pub async fn generate(
     // Reused across requests within the tenant, as `generate`'s.
     let ws = WorkingSet::shared(ShareScope::Tenant)?;
     let tokens: Vec<i32> = prompt.tokens.iter().map(|&t| t as i32).collect();
-    let pick = sampled.map(|(temperature, seed)| Pick {
-        temperature,
+    let pick = (sampling.temperature > 0.0).then(|| Pick {
+        knobs: KnobChannels::new(&sampling),
         vocab: model::output_vocab_size(),
-        noise: Channel::from([seed, 0u32]),
+        noise: Channel::from([sampling.seed, 0u32]),
     });
-    let _released = Released(pick.iter().map(|pick| pick.noise).collect());
+    let _released = Released(
+        pick.iter()
+            .flat_map(|pick| pick.knobs.channels().chain([pick.noise]))
+            .collect(),
+    );
     // The acceptance draws, a stream apart from the device's noise.
-    let mut uniform = SplitMix64::new(u64::from(sampled.map_or(0, |(_, seed)| seed)) ^ 0x5bec);
+    let mut uniform = SplitMix64::new(u64::from(sampling.seed) ^ 0x5bec);
     let pick = pick.as_ref();
     let mut anchor = pass(&pipe, &ws, &tokens, 0, Round::Prompt(prompt), pick)
         .await?
