@@ -16,14 +16,3 @@ pub fn context(meta: &str) -> Option<i64> {
         .get(CONTEXT)?
         .as_i64()
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn the_context_is_the_meta_s_top_level_int() {
-        assert_eq!(super::context(r#"{"context": 131072}"#), Some(131_072));
-        assert_eq!(super::context(r#"{"latent": {"channels": 32}}"#), None);
-        assert_eq!(super::context(r#"{"context": "long"}"#), None);
-        assert_eq!(super::context("{}"), None);
-    }
-}

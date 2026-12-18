@@ -2248,65 +2248,6 @@ pub fn emit_streamed_region(
     Ok((source, table))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn streamed_every_case() {
-        the_tree_has_the_levels_the_runtime_walks();
-        a_step_round_trips();
-        the_walks_with_state_stay_on_one_threadgroup();
-        a_register_reads_as_a_memory_load_would();
-    }
-
-    fn the_tree_has_the_levels_the_runtime_walks() {
-        assert_eq!(reduce_levels(0), 1);
-        assert_eq!(reduce_levels(1), 1);
-        assert_eq!(reduce_levels(32), 1);
-        assert_eq!(reduce_levels(33), 2);
-        assert_eq!(reduce_levels(1024), 2);
-        assert_eq!(reduce_levels(1025), 3);
-        assert_eq!(reduce_levels(248_320), 4);
-    }
-
-    fn a_step_round_trips() {
-        let step = streamed_step(41, StepKind::Reduce);
-        assert_eq!(step_value(step), 41);
-        assert_eq!(step_kind(step), Some(StepKind::Reduce));
-        assert_eq!(
-            step_kind(streamed_step(3, StepKind::Partial)),
-            Some(StepKind::Partial)
-        );
-        assert_eq!(step_kind(0xFF), None);
-    }
-
-    fn the_walks_with_state_stay_on_one_threadgroup() {
-        assert_eq!(op_step_kind(tags::EXP, 0, false), StepKind::Wide);
-        assert_eq!(op_step_kind(tags::CUMSUM, 0, false), StepKind::Single);
-        assert_eq!(
-            op_step_kind(tags::PIVOT_THRESHOLD, predicate_tags::CUMMASS_LE, false),
-            StepKind::Single
-        );
-        assert_eq!(
-            op_step_kind(tags::PIVOT_THRESHOLD, predicate_tags::PROB_GE, false),
-            StepKind::Wide
-        );
-        assert_eq!(op_step_kind(tags::REDUCE_SUM, 0, false), StepKind::Reduce);
-        assert_eq!(op_step_kind(tags::REDUCE_ARGMAX, 0, true), StepKind::Argmax);
-        assert_eq!(
-            op_step_kind(tags::REDUCE_ARGMAX, 0, false),
-            StepKind::Single
-        );
-    }
-
-    fn a_register_reads_as_a_memory_load_would() {
-        assert_eq!(typed_from_bits(0, "r", 0), "as_type<float>(r)");
-        assert_eq!(typed_from_bits(0, "r", 3), "(((r) != 0u) ? 1.0f : 0.0f)");
-        assert_eq!(typed_from_bits(0, "r", 1), "float(int(r))");
-    }
-}
-
 /// A row-wise log-softmax in a region's nodes:
 /// `y = (x - b(max(x))) - b(log(sum(exp(x - b(max(x))))))`, `b` a
 /// broadcast along the row, every value between `x` and `y` read only

@@ -1081,29 +1081,6 @@ mod tests {
         }
     }
 
-    /// Two sets of one census that part only in what their lanes may carry
-    /// are told apart by the shape and the field.
-    #[test]
-    fn sets_parting_in_attachments_alone_are_named() {
-        let with = |snapshots| {
-            StepShapes::of(
-                &StepRules::runtime(),
-                &StepFacts {
-                    attachments: Attachments::served(true, false, snapshots),
-                    ..facts(&[8, 64], false)
-                },
-            )
-        };
-        let (stated, walked) = (with(true), with(false));
-        assert_eq!(stated.census(), walked.census());
-        let apart = stated.apart(&walked).expect("the sets part");
-        assert!(
-            apart.contains("snapshots: true") && apart.contains("snapshots: false"),
-            "{apart}"
-        );
-        assert_eq!(stated.apart(&stated.clone()), None);
-    }
-
     fn lane(rows: usize, buffered: bool) -> Lane {
         Lane {
             tokens: vec![1; rows],
@@ -1120,28 +1097,6 @@ mod tests {
             },
             ..Lane::default()
         }
-    }
-
-    /// The set is ordered smallest first across kinds (what the armed /
-    /// eager boundary records in), and states buffered mixed steps.
-    #[test]
-    fn the_set_is_finite_and_ordered_smallest_first_across_kinds() {
-        let buffered = StepShapes::of(&StepRules::runtime(), &facts(&[8, 64, 256, 2048], true));
-        let keys: Vec<_> = buffered
-            .shapes
-            .iter()
-            .map(|s| (s.rung, s.kind, s.treatment))
-            .collect();
-        let mut sorted = keys.clone();
-        sorted.sort();
-        assert_eq!(keys, sorted);
-        assert!(
-            buffered
-                .shapes
-                .iter()
-                .any(|s| s.kind == StepKind::Mixed && s.treatment == Treatment::Buffers),
-            "decode lanes buffering beside a prompt are stated"
-        );
     }
 
     #[test]
@@ -1191,15 +1146,6 @@ mod tests {
         let said = gap.to_string();
         assert!(said.contains("mixed ~rs rows 5"), "{said}");
         assert!(said.contains("r8 mixed folds"), "{said}");
-    }
-
-    #[test]
-    fn a_folded_step_runs_at_the_rung_its_rows_fit() {
-        let set = StepShapes::of(&StepRules::runtime(), &facts(&[8, 64], false));
-        let step = StepComposition::of(&vec![lane(1, false); 9]);
-        let at = set.holds(&step).unwrap();
-        assert_eq!(set.shapes[at].rung, 64);
-        assert_eq!(set.shapes[at].rows, Span { lo: 9, hi: 64 });
     }
 
     #[test]

@@ -231,17 +231,6 @@ fn plan_of(
     checkpoint::plan::compile_streaming(&held, contract, target).map_err(|e| format!("{e:#}"))
 }
 
-/// The plan of the import of `entry` (its first `layers` layers) over the
-/// checkpoint in `dir`, each group kept as the checkpoint stores it, or why
-/// it has none.
-pub fn planned_as_stored(
-    entry: &str,
-    layers: impl Into<Option<u32>>,
-    dir: &Path,
-) -> Result<checkpoint::plan::LoadPlan, String> {
-    plan_of(&contract_as_stored(entry, layers, dir)?, dir)
-}
-
 /// `contract` cut to the tensors `planes` name and what they read of the
 /// contract's own, so an import of it lands those planes alone and leaves
 /// the rest (the vocabulary's tables, the planes no test reads) unbuilt.

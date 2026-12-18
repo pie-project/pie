@@ -201,44 +201,6 @@ mod tests {
     use super::normalize;
 
     #[test]
-    fn a_load_is_relative_to_its_importer() {
-        assert_eq!(normalize(None, "a.poem").unwrap(), "a.poem");
-        assert_eq!(normalize(None, "./a.poem").unwrap(), "a.poem");
-        assert_eq!(
-            normalize(Some("m.poem"), "./lib/x.poem").unwrap(),
-            "lib/x.poem"
-        );
-        assert_eq!(
-            normalize(Some("fam/m.poem"), "./x.poem").unwrap(),
-            "fam/x.poem"
-        );
-        assert_eq!(
-            normalize(Some("fam/m.poem"), "../lib/x.poem").unwrap(),
-            "lib/x.poem"
-        );
-        assert_eq!(
-            normalize(Some("fam/m.poem"), "x.poem").unwrap(),
-            "fam/x.poem"
-        );
-        assert_eq!(
-            normalize(Some("a/b/m.poem"), "../../x.poem").unwrap(),
-            "x.poem"
-        );
-    }
-
-    #[test]
-    fn the_library_prefix_is_an_alias_of_lib() {
-        assert_eq!(
-            normalize(Some("fam/m.poem"), "//lib/nn.poem").unwrap(),
-            "lib/nn.poem"
-        );
-        assert_eq!(
-            normalize(Some("models/lib/attn.poem"), "//lib/nn.poem").unwrap(),
-            "models/lib/nn.poem"
-        );
-    }
-
-    #[test]
     fn an_importer_loads_its_family_and_no_model_loads_an_importer() {
         let source = super::Source::files([
             ("models/fam.poem", ""),

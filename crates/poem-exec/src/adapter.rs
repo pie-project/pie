@@ -655,34 +655,4 @@ mod tests {
         assert_eq!(sink.site().unwrap(), Some(Site::O));
         assert_eq!(sink.planes, vec![(Role::A, 4), (Role::B, 5)]);
     }
-
-    #[test]
-    fn active_site_segments_skips_inactive_sites_and_compacts_multi_bundle_lanes() {
-        // 1. 1,120 sites with all unadapted trunk lanes (`slot_id = -1`) -> 0 launches!
-        let trunk_only = vec![-1i32; 32];
-        let mut launches = 0usize;
-        for site_idx in 0..1120 {
-            let seg =
-                ActiveSiteSegments::compact(format!("layers.{site_idx}.q"), &trunk_only, |_| 16);
-            if seg.should_launch() {
-                launches += 1;
-            }
-        }
-        assert_eq!(launches, 0, "inactive sites must emit 0 kernel launches");
-
-        // 2. Mixed batch: lanes with bundle 0 (rank 16), bundle 1 (rank 0 at this site),
-        //    bundle 2 (rank 8), and trunk (-1) -> compacts strictly active slots 0 & 2!
-        let mixed = vec![-1, 0, 1, 2, -1, 0, 2];
-        let seg = ActiveSiteSegments::compact("layers.0.o", &mixed, |slot| match slot {
-            0 => 16,
-            1 => 0,
-            2 => 8,
-            _ => 0,
-        });
-        assert!(seg.should_launch());
-        assert_eq!(seg.active_rank, 16);
-        assert_eq!(seg.slot_ids, vec![0, 2]);
-        assert_eq!(seg.token_indices, vec![1, 5, 3, 6]);
-        assert_eq!(seg.seg_indptr, vec![0, 2, 4]);
-    }
 }

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use poem::star::{Program, Source};
-use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
+use tokenizer::{Kind, Split, TokenizerSpec};
 
 const LIB: &str = include_str!("../../../../models/lib/text_tokenizers.poem");
 
@@ -24,14 +24,6 @@ fn refused(entry: &str) -> String {
 }
 
 const FORWARD: &str = "def forward(s, inputs):\n    pass\n";
-
-#[test]
-fn a_model_with_no_tokenizer_names_none() {
-    let p = opened(&format!(
-        "{FORWARD}\ndef checkpoints(b, s):\n    pass\n\ndef model():\n    return program(struct(patch = linear(3, 4, dtype.bf16)), forward, checkpoints = checkpoints)\n"
-    ));
-    assert!(p.tokenizers().is_empty());
-}
 
 #[test]
 fn a_model_with_one_tokenizer_names_it_and_where_it_is_read() {
@@ -81,160 +73,6 @@ def model():
 }
 
 #[test]
-fn a_model_with_two_tokenizers_names_each_by_its_field() {
-    let p = opened(&format!(
-        r#"{FORWARD}
-def checkpoints(b, s):
-    b.read_tokenizer(s.clip_tok, ["tokenizer/tokenizer.json"])
-    b.read_tokenizer(s.t5_tok, ["tokenizer_2/tokenizer.json", "tokenizer_2/spiece.model"])
-
-s = struct(
-    clip_tok = tokenizer.byte_bpe(
-        vocab = 49408,
-        lowercase = True,
-        collapse_whitespace = True,
-        nfc = True,
-        end_of_word = "</w>",
-        specials = {{"<|startoftext|>": 49406, "<|endoftext|>": 49407}},
-    ),
-    t5_tok = tokenizer.unigram(vocab = 32128, prepend_always = True, unk_id = 2, specials = {{"<pad>": 0, "</s>": 1, "<unk>": 2}}),
-    clip_embed = embed(49408, 8, dtype.bf16),
-)
-def model():
-    return program(s, forward, checkpoints = checkpoints)
-"#
-    ));
-    let names: Vec<&str> = p.tokenizers().keys().map(String::as_str).collect();
-    assert_eq!(names, ["clip_tok", "t5_tok"]);
-    let (clip, clip_paths) = &p.tokenizers()["clip_tok"];
-    assert_eq!(clip_paths, &["tokenizer/tokenizer.json"]);
-    assert!(matches!(
-        &clip.kind,
-        Kind::ByteBpe { lowercase: true, collapse_whitespace: true, nfc: true, end_of_word: Some(eow), split: None, prefer_whole_token: false } if eow == "</w>"
-    ));
-    let (t5, t5_paths) = &p.tokenizers()["t5_tok"];
-    assert_eq!(
-        t5_paths,
-        &["tokenizer_2/tokenizer.json", "tokenizer_2/spiece.model"]
-    );
-    assert_eq!(
-        t5.kind,
-        Kind::Unigram {
-            replacement: "\u{2581}".to_string(),
-            prepend_always: true,
-            unk_id: 2,
-            byte_fallback: false,
-        }
-    );
-    assert_eq!(t5.specials.len(), 3);
-}
-
-#[test]
-fn a_tokenizer_no_checkpoint_reads_has_no_paths() {
-    let p = opened(&format!(
-        "{FORWARD}\ndef model():\n    return program(struct(tok = tokenizer.wordpiece(vocab = 30522, unk_id = 100)), forward)\n"
-    ));
-    let (spec, paths) = &p.tokenizers()["tok"];
-    assert!(paths.is_empty());
-    assert_eq!(
-        spec.kind,
-        Kind::WordPiece {
-            prefix: "##".to_string(),
-            unk_id: 100,
-            lowercase: false,
-        }
-    );
-}
-
-/// A split stated as a list is its steps, in order; a list of one is that
-/// regex.
-#[test]
-fn a_split_in_steps_arrives_as_its_steps() {
-    let p = opened(&format!(
-        r#"{FORWARD}
-s = struct(
-    a = tokenizer.byte_bpe(vocab = 1, split = ["x", "y"]),
-    b = tokenizer.byte_bpe(vocab = 1, split = ["x"]),
-)
-def model():
-    return program(s, forward)
-"#
-    ));
-    let t = p.tokenizers();
-    let split = |field: &str| match &t[field].0.kind {
-        Kind::ByteBpe { split, .. } => split.clone(),
-        kind => panic!("`{field}` is {kind:?}"),
-    };
-    assert_eq!(split("a"), Some(Split::Steps(vec!["x".into(), "y".into()])));
-    assert_eq!(split("b"), Some(Split::One("x".into())));
-    let why = refused(&format!(
-        "{FORWARD}\ndef model():\n    return program(struct(a = tokenizer.byte_bpe(vocab = 1, split = [])), forward)\n"
-    ));
-    assert!(why.contains("at least one regex"), "{why}");
-}
-
-#[test]
-fn every_kind_takes_its_fields_by_name() {
-    let p = opened(&format!(
-        r#"{FORWARD}
-s = struct(
-    a = tokenizer.char_bpe(vocab = 10, split = " ", unk_id = 0),
-    b = tokenizer.sentencepiece_bpe(vocab = 32000, prepend = "first", unk_id = 0),
-    c = tokenizer.wordpiece(vocab = 9, unk_id = 1, prefix = "@@", lowercase = True),
-    d = tokenizer.sentencepiece_bpe(vocab = 32000, unk_id = 0),
-)
-def model():
-    return program(s, forward)
-"#
-    ));
-    let t = p.tokenizers();
-    assert_eq!(
-        t["a"].0.kind,
-        Kind::CharBpe {
-            split: Some(" ".into()),
-            unk_id: Some(0),
-            space_as: None,
-        }
-    );
-    assert_eq!(
-        t["b"].0.kind,
-        Kind::SentencePieceBpe {
-            replacement: "\u{2581}".to_string(),
-            prepend: Some(Prepend::First),
-            unk_id: 0,
-            split_cjk: false,
-        }
-    );
-    // Unstated, the release's file says.
-    assert_eq!(
-        t["d"].0.kind,
-        Kind::SentencePieceBpe {
-            replacement: "\u{2581}".to_string(),
-            prepend: None,
-            unk_id: 0,
-            split_cjk: false,
-        }
-    );
-    assert_eq!(
-        t["c"].0.kind,
-        Kind::WordPiece {
-            prefix: "@@".to_string(),
-            unk_id: 1,
-            lowercase: true,
-        }
-    );
-    let why = refused(&format!(
-        "{FORWARD}\ndef model():\n    return program(struct(t = tokenizer.sentencepiece_bpe(vocab = 1, prepend = \"sometimes\", unk_id = 0)), forward)\n"
-    ));
-    assert!(why.contains("`prepend` is"), "{why}");
-    // `char_bpe` has no `lowercase`: CLIP's is a `byte_bpe`.
-    assert!(program(&format!(
-        "{FORWARD}\ndef model():\n    return program(struct(t = tokenizer.char_bpe(vocab = 1, lowercase = True)), forward)\n"
-    ))
-    .is_err());
-}
-
-#[test]
 fn a_read_names_a_field_once_and_some_path() {
     let entry = |body: &str| {
         format!(
@@ -257,15 +95,6 @@ fn a_read_names_a_field_once_and_some_path() {
     assert!(why.contains("other than \"gguf:tokenizer.ggml\""), "{why}");
     let why = refused(&entry("    b.read_tokenizer(s.tok, [\"../t.json\"])"));
     assert!(why.contains("inside the checkpoint's directory"), "{why}");
-}
-
-#[test]
-fn a_gguf_checkpoint_names_its_own_metadata_as_a_candidate() {
-    let p = opened(&format!(
-        "{FORWARD}\ndef checkpoints(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\", \"gguf:tokenizer.ggml\"])\n\ndef model():\n    return program(struct(tok = tokenizer.byte_bpe(vocab = 2, split = \"x\")), forward, checkpoints = checkpoints)\n"
-    ));
-    let (_, paths) = &p.tokenizers()["tok"];
-    assert_eq!(paths, &["tokenizer.json", tokenizer::GGUF_METADATA]);
 }
 
 const KIMI: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";

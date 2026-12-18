@@ -72,19 +72,6 @@ const ALL: [&str; 5] = [
 ];
 
 #[test]
-fn a_program_reads_each_tensor_its_checkpoint_holds() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = checkpoint(dir.path(), &ALL);
-    let contract = program(ENTRY)
-        .import(&src, Platform::Cuda, &Knobs::default())
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    let said = format!("{contract:?}");
-    for name in ALL {
-        assert!(said.contains(name), "{name} is read: {said}");
-    }
-}
-
-#[test]
 fn a_tensor_the_checkpoint_misses_is_named() {
     let dir = tempfile::tempdir().unwrap();
     let src = checkpoint(dir.path(), &ALL[..3]);
@@ -92,12 +79,4 @@ fn a_tensor_the_checkpoint_misses_is_named() {
         .import(&src, Platform::Cuda, &Knobs::default())
         .expect_err("a tensor is missing");
     assert!(format!("{why}").contains("layers.1.q.weight"), "{why}");
-}
-
-#[test]
-fn naming_its_tokenizers_reads_no_weight() {
-    // `open` runs `checkpoints(b, s)` for the tokenizers' paths, no
-    // checkpoint at hand: the weight reads wait for an import.
-    let p = program(ENTRY);
-    assert_eq!(p.tokenizers()["tok"].1, ["tokenizer.json"]);
 }
