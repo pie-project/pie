@@ -406,7 +406,6 @@ pub fn decode_with_scratch(
     partials: &dyn Fn(u32, u32) -> Option<Tensor>,
 ) -> Result<(), Error> {
     if tuning.sdpa_split_bf16()
-        && q.rows >= 8
         && super::split::try_tables(
             ctx,
             q,

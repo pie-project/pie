@@ -426,10 +426,9 @@ mod tests {
             .expect("it attends");
             probe.fires()[0].0.entrypoint
         };
-        let mut walked = crate::kernels_metal::linear::gemm::row_bands(&tuning);
-        walked.extend(row_starts(&tuning));
-        walked.retain(|n| *n < 64);
-        let built: Vec<_> = walked.into_iter().chain([64]).map(kernel).collect();
+        let bands = crate::kernels_metal::linear::gemm::row_bands(&tuning);
+        let walked = bands.into_iter().chain(row_starts(&tuning)).chain([64]);
+        let built: Vec<_> = walked.filter(|&n| n <= 64).map(kernel).collect();
         assert_eq!((1..64).find(|n| !built.contains(&kernel(*n))), None);
     }
 }
