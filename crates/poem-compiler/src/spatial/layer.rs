@@ -332,6 +332,11 @@ struct Body<'r, 't> {
     matvec_of: Option<ValueId>,
     glu: Option<GluAct>,
     skip_until: usize,
+    /// A router's logits its gather left whole at every root, and the values made of them and
+    /// its routes alone: each is wherever it is needed.
+    gathered: HashSet<ValueId>,
+    /// The axis whose roots ran the last router.
+    route_axis: Option<Axis>,
 }
 
 impl Body<'_, '_> {
@@ -486,8 +491,42 @@ impl Body<'_, '_> {
         Ok(())
     }
 
+    /// A router's logits, through the casts that made them: its gather leaves them whole at
+    /// every root.
+    fn gather_logits(&mut self, mut v: ValueId) {
+        while self.gathered.insert(v) {
+            match self.r.maker(v) {
+                Some(Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. })) => {
+                    v = self.r.resolve(*x);
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// An elementwise op: at its inputs' roots; on the tiles with a mixer whose output it reads.
     fn elementwise(&mut self, op: Op, acts: &[ValueId], outs: &[ValueId]) -> R<()> {
+        // (an op over a router's whole logits and its routes alone: at every root, as they are)
+        if !self.r.stream
+            && acts.iter().any(|v| self.gathered.contains(v))
+            && acts
+                .iter()
+                .all(|v| self.gathered.contains(v) || self.at(*v) == At::Any)
+        {
+            let axis = self.route_axis.unwrap_or(Axis::Col);
+            match self.phases.last_mut() {
+                Some(Phase::Root { axis: a, ops }) if *a == axis => ops.push(op),
+                _ => self.push(Phase::Root {
+                    axis,
+                    ops: vec![op],
+                }),
+            }
+            for &o in outs {
+                self.set(o, At::Any);
+                self.gathered.insert(o);
+            }
+            return Ok(());
+        }
         let mut axis = None;
         let mut tiles = false;
         for &v in acts {
@@ -534,6 +573,11 @@ impl Body<'_, '_> {
             return Ok(());
         };
         if op.op == "linear.moe_route" {
+            if !self.r.stream {
+                self.gather_logits(acts[0]);
+                self.gathered.extend(outs);
+                self.route_axis = Some(axis);
+            }
             self.push(Phase::Segment {
                 axis,
                 reduce: Reduce::Gather,
@@ -817,6 +861,8 @@ pub fn lower(
             matvec_of: None,
             glu: None,
             skip_until: 0,
+            gathered: HashSet::new(),
+            route_axis: None,
         })
         .collect();
     let (mut prologue, mut epilogue, mut head) = (Vec::new(), Vec::new(), None);

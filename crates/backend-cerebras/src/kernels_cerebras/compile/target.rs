@@ -31,6 +31,8 @@ struct Layer {
     mlps: Vec<(bool, u32, GluAct)>,
     glu_end: usize,
     sigmoid: Option<SigmoidRoute>,
+    /// The picked experts weighed by their softmax over every expert ([`whole_softmax`]).
+    whole_softmax: bool,
     moe: Option<(u32, u32)>,
     row_norms: u32,
     head_norm: bool,
@@ -76,6 +78,67 @@ fn projected(trace: &Trace, mut v: ValueId) -> Option<bool> {
     None
 }
 
+/// Whether `w` is each picked expert's share of the softmax over every expert, not over the
+/// picked alone: `exp(logits[routes] - max) / sum(exp(logits - max))`, `logits` the f32 ones the
+/// route picks by (or by their cast).
+fn whole_softmax(trace: &Trace, w: ValueId) -> bool {
+    let binary = |v: ValueId, want: poem_ir::BinaryOp| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Binary { x, y, op, .. })) if *op == want => {
+            Some((*x, *y))
+        }
+        _ => None,
+    };
+    let exp = |v: ValueId| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Unary {
+            x,
+            op: poem_ir::UnaryOp::Exp,
+            ..
+        })) => Some(*x),
+        _ => None,
+    };
+    let reduce = |v: ValueId, want: poem_ir::ReduceOp| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Reduce {
+            x,
+            op,
+            axis: poem_ir::ReduceAxis::Row,
+            ..
+        })) if *op == want => Some(*x),
+        _ => None,
+    };
+    let uncast = |v: ValueId| match maker(trace, v) {
+        Some(Operation::Elemwise(Elemwise::Cast { x, .. })) => *x,
+        _ => v,
+    };
+    let read = || -> Option<()> {
+        let (picked, total) = binary(w, poem_ir::BinaryOp::Div)?;
+        let (at, top) = binary(exp(picked)?, poem_ir::BinaryOp::Sub)?;
+        let logits = reduce(top, poem_ir::ReduceOp::Max)?;
+        let (all, top2) = binary(
+            exp(reduce(total, poem_ir::ReduceOp::Sum)?)?,
+            poem_ir::BinaryOp::Sub,
+        )?;
+        let Some(Operation::Elemwise(Elemwise::Peer { x, at: routes, .. })) = maker(trace, at)
+        else {
+            return None;
+        };
+        let Some(Operation::Linear(Linear::MoeRoute {
+            logits: picked_by,
+            routes: r,
+            ..
+        })) = maker(trace, uncast(*routes))
+        else {
+            return None;
+        };
+        (*r == uncast(*routes)
+            && *x == logits
+            && all == logits
+            && top2 == top
+            && uncast(*picked_by) == logits)
+            .then_some(())
+    };
+    read().is_some()
+}
+
 /// The MoE model's experts (`routes`: the first routed layer's experts and top k): every routed
 /// layer's experts of one width and activation, a shared expert beside them run as `shared` more
 /// experts every token takes (its width a multiple of theirs, its output added), and dense layers
@@ -112,6 +175,7 @@ fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
             || r[0].1 != ie
             || r[0].2 != act
             || y.sigmoid != layers[first].sigmoid
+            || y.whole_softmax != layers[first].whole_softmax
         {
             return Err(format!(
                 "wafer: layer {l}'s MLP is not layer {first}'s routed experts (dense layers \
@@ -151,7 +215,11 @@ fn moe_spec(trace: &Trace, layers: &[Layer], routes: (u32, u32)) -> R<MoeSpec> {
         shared,
         dense_first: first as u32,
         sigmoid: layers[first].sigmoid,
+        whole_softmax: layers[first].whole_softmax,
     };
+    if m.whole_softmax && m.sigmoid.is_some() {
+        return Err("wafer: a sigmoid router weighed by a softmax over every expert".into());
+    }
     if (shared > 0 || first > 0) && (m.quantized || m.expert_bias) {
         return Err(
             "wafer: a shared expert or dense layers beside quantized or biased experts".into(),
@@ -373,6 +441,24 @@ pub fn shape(trace: &Trace) -> R<Shape> {
             ) =>
             {
                 y.expert_bias = true;
+            }
+            Operation::Linear(Linear::WeightedSum {
+                weights: Some(w),
+                shared: None,
+                ..
+            }) if !matches!(
+                maker(trace, *w),
+                Some(Operation::Linear(Linear::MoeRoute { .. }))
+            ) =>
+            {
+                if !whole_softmax(trace, *w) {
+                    return Err(refuse(
+                        "linear.weighted_sum by weights no router states: the router kernel \
+                         weighs by a softmax over the top k or over every expert"
+                            .into(),
+                    ));
+                }
+                y.whole_softmax = true;
             }
             Operation::Linear(Linear::WeightedSum {
                 shared: Some(_), ..

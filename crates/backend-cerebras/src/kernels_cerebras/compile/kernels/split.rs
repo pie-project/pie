@@ -335,7 +335,10 @@ pub fn kernels(prog: &Program) -> R<Kernels> {
         SX: d.tks - d.tk,
         DNS: u32::from(s.moe.is_some_and(|m| m.dense_first > 0)),
         SIG: u32::from(sig.is_some()),
-        RNORM: u32::from(sig.is_none_or(|g| g.renormalize)),
+        RNORM: u32::from(match sig {
+            Some(g) => g.renormalize,
+            None => !s.moe.is_some_and(|m| m.whole_softmax),
+        }),
         RSC: Lit::f32(sig.map_or(1.0, |g| g.scaling)),
         PB: u32::from(sig.is_some_and(|g| g.pick_bias)),
     };

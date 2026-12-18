@@ -627,6 +627,8 @@ pub fn lower_with(
         matvec_of: None,
         glu: None,
         skip_until: 0,
+        gathered: std::collections::HashSet::new(),
+        route_axis: None,
     };
 
     // each row node's stage, the stages in order; the lane vectors once

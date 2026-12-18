@@ -506,6 +506,7 @@ mod tests {
         let shape = target::shape(&t).unwrap();
         let moe = shape.moe.unwrap();
         assert_eq!((moe.shared, moe.dense_first), (2, 1));
+        assert!(moe.whole_softmax);
         let plan = cold::candidates(&shape, 4096)
             .iter()
             .find_map(|p| floorplan::plan(&shape, p).ok())
