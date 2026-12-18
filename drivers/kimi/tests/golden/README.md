@@ -1,57 +1,30 @@
 # Kimi goldens
 
-What the releases' own encoder writes, at a pinned commit, so the driver is
-held to the release.
+What the releases' own encoder (`encoding_k3.py`, `tokenization_kimi.py`)
+writes, at a pinned commit. Both releases write the same, so `driver_args` is empty.
 
 | release | repo |
 |---|---|
 | `kimi_k3` | `moonshotai/Kimi-K3` |
 | `kimi_k31_pro` | `moonshotai/Kimi-K3.1-Pro` |
 
-The two write the same, so `driver_args` states nothing. Neither has a Jinja
-template: `encoding_k3.py` writes a conversation as segments, and
-`tokenization_kimi.py` encodes each by itself.
-
-- `releases.json`: the repos, their commits, and the split and size of their
-  tokenizers, which a rank file does not state.
+- `releases.json`: repos, commits, and tokenizer split and size.
 - `render.scenario.json`: OpenAI chat requests.
-- `render.expected.json`: for each, the text the release's encoder writes and
-  the tokens it is encoded to, or the words the encoder refuses it in.
+- `render.expected.json`: the encoded text and its tokens, or the encoder's refusal.
 
-`src/golden.rs` checks both. The text needs nothing on hand; the tokens, and
-a forced call spelled in them, need the releases' `tiktoken.model`
+`src/golden.rs` checks them; the tokens need the releases' `tiktoken.model`
 and `tokenizer_config.json`:
 
-    RELEASE_DIR=DIR cargo test -p kimi --target x86_64-unknown-linux-gnu -- --include-ignored
+```sh
+RELEASE_DIR=DIR cargo test -p kimi --target x86_64-unknown-linux-gnu -- --include-ignored
+RELEASE_DIR=DIR uv run --with tiktoken --with jinja2 --with tokenizers tests/drivers/kimi_goldens.py drivers/kimi   # record
+```
 
-To record, from the repo's root:
+## Driver behaviour
 
-    RELEASE_DIR=DIR uv run --with tiktoken --with jinja2 --with tokenizers tests/drivers/kimi_goldens.py drivers/kimi
-
-No golden covers what a model answers: how its tags are read is held by unit
-tests alone.
-
-## What the driver writes
-
-- The model thinks first unless asked not to.
-- The thinking-effort message, the tools, past calls, their results and the
-  `tool_choice` and `response_format` messages.
-- A past answer carries its `think` element, empty where it had no reasoning.
-- The tags the model closes its answer with are not content.
-
-## Where the releases leave a choice
-
-- The encoder takes the efforts `low`, `high` and `max`, and refuses `medium`,
-  though its message to the model names it: a 400, in the encoder's words. A
-  request that gives none has `max`, the release's default.
-- A tool named in `tool_choice` has no message of its own. The grammar alone
-  holds the model to it.
-- A forced call follows the reasoning and an empty `response`, at once.
-- Results are written in the order of their calls. Where one answers no call,
-  the encoder keeps the order they came in and names one without a `name` by
-  its place. The driver names it by the call its id gives.
-- A user's `name` is not written: the wire does not carry it.
-- Pictures are refused: pie serves these models without a vision tower.
-- Text that spells a control token stays text, as the release encodes it. The
-  host's encoder has no such mode, so the driver cuts the spelling in two
-  where the release's split does.
+- Thinks first unless asked not to. Efforts: `low`, `high`, `max` (default); `medium` is a 400.
+- Past answers carry their `think` element, empty when there was none; closing tags are not content.
+- A tool named in `tool_choice` is enforced by grammar only; a forced call follows the reasoning and an empty `response`.
+- Results are written in call order; one without a `name` is named by the call its id gives.
+- A user's `name` is not written. Pictures are refused.
+- Text that spells a control token stays text.

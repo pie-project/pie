@@ -1,7 +1,6 @@
 # Nemotron goldens
 
-What each release's own `chat_template` writes, at a pinned commit, so the
-driver is held to the release.
+What each release's own `chat_template` writes, at a pinned commit.
 
 | release | repo | `driver_args` |
 |---|---|---|
@@ -12,38 +11,19 @@ driver is held to the release.
 | `nemotron3_nano_nvfp4` | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4` | `{"format": "nano"}` |
 | `nemotron3_nano_4b` | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | `{"format": "nano"}` |
 
-Super and the Nanos write the same for every scenario. Ultra's parts over how a
-past turn's reasoning closes, and over the space ahead of a past call.
+- `releases.json`: repos, commits, `driver_args`, and each release's effort switch (`efforts`).
+- `render.scenario.json`: OpenAI chat requests.
+- `render.expected.json`: the rendered text and its tokens.
 
-- `releases.json`: the repos, their commits and the `driver_args` of each.
-- `render.scenario.json`: OpenAI chat requests: the ChatML driver's 28, then
-  a tool for every form of schema, tools with other keys, a system message past
-  the first, and calls on both sides of the last user's message.
-- `render.expected.json`: for each, the text the release's template renders
-  and the tokens its tokenizer encodes that to.
+`src/golden.rs` checks them, and that a forced call fits the release's tokens:
 
-`src/golden.rs` checks all three, and that a forced call is allowed in the
-release's own tokens. The text needs nothing on hand; the tokens need the
-releases' tokenizers:
+```sh
+RELEASE_DIR=DIR cargo test -p nemotron --target x86_64-unknown-linux-gnu -- --include-ignored
+RELEASE_DIR=DIR uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/nemotron   # record
+```
 
-    RELEASE_DIR=DIR cargo test -p nemotron --target x86_64-unknown-linux-gnu -- --include-ignored
+## Driver behaviour
 
-To record, from the repo's root:
-
-    RELEASE_DIR=DIR uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/nemotron
-
-No golden covers what a model answers: how calls are read is held by unit
-tests alone.
-
-## What the driver picks
-
-- A request's effort sets the switch its release has: on Super, `low` sets
-  `low_effort`; on Ultra, `medium`, and `low` as the nearest, set
-  `medium_effort`. Any other, or none, is the template's default. **The Nanos
-  have no switch, and ignore an effort.** `releases.json` states each switch
-  under `efforts`, for the recorder.
-- A call's values are bare text: the driver reads each by its tool's schema,
-  `True`, `False` and `None` among them, since the template writes past calls
-  so; what the schema does not name is JSON where it parses, else a string.
-- A conversation that opens on a tool's result gets its user turn opened; the
-  template leaves that one out.
+- Effort: on Super, `low` sets `low_effort`; on Ultra, `medium` and `low` set `medium_effort`; the Nanos ignore effort.
+- Call values are read by the tool's schema (`True`, `False`, `None` included); otherwise JSON where it parses, else a string.
+- A conversation that opens on a tool result gets a user turn opened (the template omits it).
