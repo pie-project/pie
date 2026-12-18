@@ -1,6 +1,8 @@
 use super::*;
 use ::engine::Engine;
 
+mod cancelled_launch;
+
 struct PanickingEngine;
 
 impl ::engine::Engine for PanickingEngine {
