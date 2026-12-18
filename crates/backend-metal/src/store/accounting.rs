@@ -5,10 +5,8 @@ use crate::error::{Fault, Result};
 pub use engine::SAFETY_FLOOR_BYTES as DRIVER_FLOOR;
 
 /// What a load may place on the device: the working set Metal recommends
-/// for this process, less what the device already held for it when the
-/// load began (the context, queues and libraries: `outside`) and the
-/// driver's floor, capped by `[engine.memory] budget_device` where the
-/// operator states one. Measured, not a share of the device.
+/// for this process, less the startup GPU charge (`outside`) and the driver's
+/// floor, capped by `[engine.memory] budget_device` where the operator states one.
 #[must_use]
 pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
     let measured = working_set
@@ -17,12 +15,16 @@ pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
     budget.map_or(measured, |budget| measured.min(budget))
 }
 
+pub(crate) fn startup_gpu_charge(in_use: Option<u64>, allocated: Option<u64>, own: u64) -> u64 {
+    // Both system counters already include Pie's share.
+    in_use.or(allocated).unwrap_or(0).max(own)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accounting {
     /// The working set Metal recommends for this process.
     pub working_set: u64,
-    /// What the device held for this process before the load placed
-    /// anything.
+    /// GPU memory charged before the load placed anything.
     pub outside: u64,
     /// `[engine.memory] budget_device`, where stated.
     pub budget: Option<u64>,
@@ -96,7 +98,7 @@ impl Accounting {
             room: self.pool,
             why: format!(
                 "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
-             {working_set} bytes and the device held {outside} of it for this process before \
+             {working_set} bytes and the device charged {outside} of it before \
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \
@@ -178,8 +180,7 @@ impl Need {
 
 #[cfg(test)]
 mod tests {
-    use super::{Accounting, DRIVER_FLOOR, Need};
-    use crate::device::GpuMemory;
+    use super::{Accounting, DRIVER_FLOOR, Need, startup_gpu_charge};
 
     const GIB: u64 = 1 << 30;
 
@@ -283,15 +284,17 @@ mod tests {
     }
 
     fn startup_capacity_counts_gpu_memory_in_use() {
-        for (in_use, others) in [(Some(0), 0), (Some(2 * GIB), 2 * GIB), (None, 12 * GIB)] {
-            let memory = GpuMemory {
-                allocated: Some(13 * GIB),
-                in_use,
-                this_process: GIB,
-            };
-            let outside = memory.this_process + memory.others();
+        let gib = |count| count * GIB;
+        for (in_use, allocated, own, charged) in [
+            (Some(0), Some(13), 1, 1),
+            (Some(14), Some(16), 12, 14),
+            (None, Some(13), 12, 13),
+            (None, Some(11), 12, 12),
+            (None, None, 12, 12),
+        ] {
+            let outside = startup_gpu_charge(in_use.map(gib), allocated.map(gib), gib(own));
             let load = Accounting::of(30 * GIB, outside, None, 16 * GIB, 0, GIB);
-            assert_eq!(load.capacity, 29 * GIB - others - DRIVER_FLOOR);
+            assert_eq!(load.capacity, (30 - charged) * GIB - DRIVER_FLOOR);
         }
     }
 }

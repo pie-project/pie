@@ -95,7 +95,11 @@ pub(crate) fn gpu_cores() -> Option<u32> {
 /// GPU, in bytes (`PerformanceStatistics`' `Alloc system memory`), or
 /// `None` when the registry does not say.
 pub(crate) fn gpu_system_allocated() -> Option<u64> {
-    gpu_memory_stats([c"Alloc system memory"])[0]
+    gpu_memory_stat(c"Alloc system memory")
+}
+
+pub(crate) fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
+    gpu_memory_stats([key])[0]
 }
 
 pub(crate) fn gpu_memory_stats<const N: usize>(keys: [&std::ffi::CStr; N]) -> [Option<u64>; N] {

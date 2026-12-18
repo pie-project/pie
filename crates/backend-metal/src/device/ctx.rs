@@ -305,6 +305,21 @@ impl Context {
         }
     }
 
+    pub(crate) fn startup_gpu_charge(&self) -> u64 {
+        #[cfg(target_vendor = "apple")]
+        let [allocated, in_use] =
+            super::iokit::gpu_memory_stats([c"Alloc system memory", c"In use system memory"]);
+        #[cfg(not(target_vendor = "apple"))]
+        let [allocated, in_use] = [None; 2];
+        let process_allocated = self.allocated();
+        let charge =
+            crate::store::accounting::startup_gpu_charge(in_use, allocated, process_allocated);
+        tracing::info!(gpu_system_allocated = ?allocated, gpu_system_in_use = ?in_use,
+            gpu_process_allocated = process_allocated, startup_gpu_charge = charge,
+            "metal: startup GPU memory");
+        charge
+    }
+
     /// The bytes this device holds for the process now
     /// (`currentAllocatedSize`): every buffer, heap and the driver's own
     /// allocations on our behalf.

@@ -13,7 +13,7 @@ use poem_ir::{Dtype, Gather, Operation, RuntimeInput, Trace, Ty, ValueId};
 
 use crate::arena::Arena;
 use crate::device::ctx::Frame;
-use crate::device::{Buffer, Context, GpuMemory, Handles, Pending, Pipelines};
+use crate::device::{Buffer, Context, Handles, Pending, Pipelines};
 use crate::encode::Sink;
 use crate::error::{Fault, Result};
 use crate::experts::Plan;
@@ -729,7 +729,7 @@ impl Shell {
         Self::prepare_with(boot, None)
     }
 
-    pub(crate) fn prepare_with(boot: Boot<'_>, gpu: Option<GpuMemory>) -> Result<PreparedLoad<'_>> {
+    pub(crate) fn prepare_with(boot: Boot<'_>, charge: Option<u64>) -> Result<PreparedLoad<'_>> {
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -737,7 +737,7 @@ impl Shell {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
         let device = Context::bind()?;
-        let gpu_memory = gpu.unwrap_or_else(|| GpuMemory::read(&device));
+        let startup_gpu_charge = charge.unwrap_or_else(|| device.startup_gpu_charge());
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
         let (chip, chip_report) =
@@ -832,7 +832,7 @@ impl Shell {
             chip,
             tuning,
             outside,
-            gpu_memory,
+            startup_gpu_charge,
             keepalive,
             budgets: budgets.clone(),
             compiled,
@@ -909,7 +909,7 @@ pub struct PreparedLoad<'a> {
     tuning: crate::kernels_metal::Tuning,
     /// What the device held for this process before the load.
     outside: u64,
-    gpu_memory: GpuMemory,
+    startup_gpu_charge: u64,
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1384,7 +1384,7 @@ impl PreparedLoad<'_> {
             chip,
             tuning,
             outside,
-            gpu_memory,
+            startup_gpu_charge,
             keepalive,
             mut budgets,
             compiled,
@@ -1761,7 +1761,6 @@ impl PreparedLoad<'_> {
             .collect();
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
         let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
-        let others = gpu_memory.others();
         // The working set, read once: the pool is sized to fill it and
         // admitted against the same reading. `working_set()` derives from
         // what the process holds now, which the load's own allocations on
@@ -1773,7 +1772,7 @@ impl PreparedLoad<'_> {
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
-                outside.saturating_add(others),
+                startup_gpu_charge,
                 boot.allowance.budget,
                 model_bytes.get(),
                 fire_bytes,
@@ -1865,7 +1864,7 @@ impl PreparedLoad<'_> {
                             chip,
                             tuning,
                             outside,
-                            gpu_memory,
+                            startup_gpu_charge,
                             keepalive,
                             budgets,
                             compiled,
@@ -2032,7 +2031,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
-                    gpu_memory,
+                    startup_gpu_charge,
                     keepalive,
                     budgets,
                     compiled,
@@ -2099,7 +2098,7 @@ impl PreparedLoad<'_> {
                 chip,
                 tuning,
                 outside,
-                gpu_memory,
+                startup_gpu_charge,
                 keepalive,
                 budgets,
                 compiled,
@@ -2251,7 +2250,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
-                    gpu_memory,
+                    startup_gpu_charge,
                     keepalive,
                     budgets,
                     compiled,
@@ -2308,15 +2307,11 @@ impl PreparedLoad<'_> {
             acct.admit()?;
             tracing::info!(
                 working_set = acct.working_set,
-                this_process = outside,
-                this_process_allocated = device.allocated(),
-                gpu_allocated_at_start = ?gpu_memory.allocated,
-                gpu_in_use_at_start = ?gpu_memory.in_use,
-                other_processes = others,
+                gpu_process_allocated = device.allocated(),
+                startup_gpu_charge,
                 floor = crate::store::accounting::DRIVER_FLOOR,
                 capacity = acct.capacity,
-                "metal: capacity = the working set Metal recommends, less what this process and \
-                 every other process's GPU memory hold of it at load, less the floor"
+                "metal: capacity = the working set less the startup GPU charge and the floor"
             );
             if crate::diag::on().tier_trace {
                 eprintln!(
@@ -3278,7 +3273,7 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
-        let wired = crate::device::iokit::gpu_memory_stats([c"In use system memory"])[0]?;
+        let wired = crate::device::iokit::gpu_memory_stat(c"In use system memory")?;
         Some(wired.min(self.device.allocated()))
     }
 
