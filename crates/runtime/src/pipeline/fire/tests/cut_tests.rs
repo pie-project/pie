@@ -117,6 +117,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         let caps = MediaCutCaps {
             max_images: 16,
             max_patch_rows: 4096,
+            ..MediaCutCaps::default()
         };
         let cuts = host_cuts_from_with_media(&req, true, 512, 16, &[], 0, 0, &spans, caps);
         assert!(
@@ -140,7 +141,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
             }
             let last = idx + 1 == cuts.len();
             let mut piece = rows_of_lanes(&req, &[Some((from, to))], last, 16);
-            apply_piece_media(&mut piece, &req, &matched, from, to);
+            apply_piece_media(&mut piece, &matched, from, to);
             if let Some(m) = piece.media.first() {
                 m.validate(to - from)
                     .expect("piece StepMedia must validate");
@@ -192,6 +193,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         MediaCutCaps {
             max_images: 16,
             max_patch_rows: 512,
+            ..MediaCutCaps::default()
         },
     );
     assert!(
@@ -210,14 +212,13 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         );
     }
 
-    // Single indivisible span wider than `share` (e.g. concurrent-lane share=64
-    // vs 128-row span <= 512 capacity) makes forward progress cleanly.
+    // A span wider than the share stays whole unless the model allows cuts.
     let mut wide_req = prefill_lane(0, 260, 16);
     let wide_matched = vec![crate::pipeline::media::BoundRun {
         lane: 0,
         anchor: 20,
-        rows: 128,
-        span: synthetic_media_span(128, 512),
+        rows: 125,
+        span: synthetic_media_span(125, 500),
     }];
     wide_req.media = crate::pipeline::media::lane_media(&wide_matched, &[260], &[0]);
     let wide_spans = media_spans_from_matched(&wide_matched, 0);
@@ -233,8 +234,29 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         MediaCutCaps::default(),
     );
     assert!(
-        wide_cuts.iter().any(|&(a, b)| a <= 20 && b >= 148),
-        "indivisible 128-row span must stay whole: {wide_cuts:?}"
+        wide_cuts.iter().any(|&(a, b)| a <= 20 && b >= 145),
+        "indivisible span must stay whole: {wide_cuts:?}"
     );
     assert_eq!(wide_cuts.last().unwrap().1, 260);
+    let caps = MediaCutCaps {
+        split_rows: true,
+        ..MediaCutCaps::default()
+    };
+    let cuts = host_cuts_from_with_media(&wide_req, true, 64, 16, &[], 0, 0, &wide_spans, caps);
+    assert!(cuts.iter().all(|&(from, to)| to - from <= 64));
+    let (from, to) = cuts
+        .into_iter()
+        .find(|&(from, to)| from <= 144 && 144 < to)
+        .unwrap();
+    assert_eq!(from, 144);
+    let mut piece = rows_of_lanes(&wide_req, &[Some((from, to))], false, 16);
+    apply_piece_media(&mut piece, &wide_matched, from, to);
+    let media = &piece.media[0];
+    assert_eq!(media.rows, [500]);
+    assert_eq!(media.routes[124], 0);
+    assert_eq!(media.routes.iter().filter(|&&r| r >= 0).count(), 1);
+    assert_eq!(
+        media.token_positions,
+        wide_req.media[0].token_positions[432..3 * to as usize]
+    );
 }

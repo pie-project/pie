@@ -10,6 +10,8 @@ use crate::store::Pools;
 /// [`crate::run::ExpertFill`] over a load's pools.
 pub(crate) struct PoolFill<'a> {
     pub pools: &'a Pools,
+    /// The bytes its fills read from the serving file.
+    pub read: &'a std::cell::Cell<u64>,
 }
 
 impl crate::run::ExpertFill for PoolFill<'_> {
@@ -28,14 +30,17 @@ impl crate::run::ExpertFill for PoolFill<'_> {
         let atoms = atoms_of(bank.first_atom, bank.pieces, experts);
         let landed = self.pools.commit_seq();
         let seq = self.pools.next_commit_seq();
-        self.pools
+        let read = self
+            .pools
             .ring_seat(param, &atoms, seq, landed)
             .map_err(|e| {
                 format!(
                     "seating {} routed experts of param {param}: {e}",
                     experts.len()
                 )
-            })
+            })?;
+        self.read.set(self.read.get() + read);
+        Ok(())
     }
 
     fn rows(&self, param: usize) -> Option<u64> {
@@ -56,9 +61,11 @@ impl crate::run::ExpertFill for PoolFill<'_> {
         }
         let landed = self.pools.commit_seq();
         let seq = self.pools.next_commit_seq();
-        self.pools
+        let read = self
+            .pools
             .ring_seat(param, &atoms, seq, landed)
             .map_err(|e| format!("seating {} row blocks of param {param}: {e}", atoms.len()))?;
+        self.read.set(self.read.get() + read);
         match self.pools.first_unseated(param, &atoms) {
             None => Ok(()),
             Some(block) => Err(format!(

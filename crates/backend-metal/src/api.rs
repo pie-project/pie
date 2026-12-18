@@ -130,6 +130,11 @@ impl Metal {
                 self.live.tally(engine::live::Tally::HostSync, syncs);
                 self.live.tally(engine::live::Tally::Eager, fires);
             }
+            let read = shell.take_weights_read();
+            if read > 0 {
+                self.live
+                    .tally(engine::live::Tally::WeightsFilledBytes, read);
+            }
         }
     }
 
@@ -425,6 +430,9 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
     let max_patches = budgets
         .max_patches
         .unwrap_or_else(|| {
+            if trace.facts.split_picture_rows {
+                return DERIVED_PATCH_CEILING;
+            }
             let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens
@@ -1216,6 +1224,9 @@ impl Engine for Metal {
             // with any states the rings and the window buffer in its facts.
             windowed_state: shell.pool_ring().is_some(),
             rs_snapshots: crate::rs::snapshots(shell.trace()),
+            // A piece carries each picture's whole tower input and routes
+            // the rows it holds.
+            picture_row_cuts: true,
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -1321,6 +1332,8 @@ impl Engine for Metal {
         tracing::info!(
             "metal: Metal's driver holds memory outside budget_device that the device's allocated size does not show; it is not carved from the budget"
         );
+        // Counted from ready on: what the load's own fires read is not.
+        shell.take_weights_read();
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {

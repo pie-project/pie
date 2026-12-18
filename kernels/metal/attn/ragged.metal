@@ -5,6 +5,7 @@ using namespace metal;
 constexpr constant int kMaskNone = 0;
 constexpr constant int kMaskBias = 1;
 constexpr constant int kMaskCustom = 2;
+constexpr constant int kDense = 3;
 
 // Segment s keeps (qi, ki), each within the segment, where bit qi * kv_len + ki of its
 // bits, from byte mask_indptr[s], is set.
@@ -213,7 +214,7 @@ template <typename T, int D, int KT, int MASK>
     const constant int& num_kv_heads  [[buffer(7)]],
     const constant float& sm_scale    [[buffer(8)]],
     const device float* bias          [[buffer(9)]],
-    const constant int& max_len       [[buffer(10)]],
+    const constant int& max_len       [[buffer(10)]], // head width for kDense
     const constant int& n_rows        [[buffer(11)]],
     const device uchar* bits          [[buffer(12)]],
     const device int* mask_indptr     [[buffer(13)]],
@@ -231,9 +232,13 @@ template <typename T, int D, int KT, int MASK>
   static_assert(D % 8 == 0 && KT % 8 == 0, "the matrix unit tiles in eights");
   static_assert(RPS == 8, "a simdgroup owns exactly one fragment row of queries");
 
-  threadgroup half qtile[QT * D];
-  threadgroup half ktile[D * KT];
-  threadgroup half vtile[KT * D];
+  // Dense keeps BF16 inputs and FP32 accumulators. Other modes keep half fragments.
+  using Input = metal::conditional_t<(MASK == kDense), T, half>;
+  using Acc = metal::conditional_t<(MASK == kDense), float, half>;
+  const int width = MASK == kDense ? max_len : D;
+  threadgroup Input qtile[QT * D];
+  threadgroup Input ktile[D * KT];
+  threadgroup Input vtile[KT * D];
 
   const int q_head = int(tid.x);
   const int n_q_heads = int(tpg.x);
@@ -253,13 +258,14 @@ template <typename T, int D, int KT, int MASK>
     const int r = int(e) / D;
     const int d = int(e) - r * D;
     const int gr = row_lo + r;
-    qtile[e] = gr < n_rows
-                   ? half(float(q[(size_t(gr) * n_q_heads + q_head) * D + d]) * sm_scale)
-                   : half(0);
+    const size_t off = (size_t(gr) * n_q_heads + q_head) * width + d;
+    qtile[e] = gr < n_rows && d < width
+                   ? (MASK == kDense ? Input(q[off]) : Input(float(q[off]) * sm_scale))
+                   : Input(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  simdgroup_matrix<half, 8, 8> Qf[DF];
+  simdgroup_matrix<Input, 8, 8> Qf[DF];
   for (int i = 0; i < DF; i++) {
     simdgroup_load(Qf[i], qtile, D, ulong2(uint(i * 8), uint(simd_gid) * RPS), false);
   }
@@ -297,24 +303,24 @@ template <typename T, int D, int KT, int MASK>
       for (uint e = lid; e < uint(KT * D); e += 128u) {
         const int kk = int(e) / D;
         const int d = int(e) - kk * D;
-        if (kk < cnt) {
+        if (kk < cnt && d < width) {
           const size_t off =
-              (size_t(base + kk) * size_t(num_kv_heads) + size_t(kv_head)) * size_t(D) +
+              (size_t(base + kk) * size_t(num_kv_heads) + size_t(kv_head)) * size_t(width) +
               size_t(d);
-          ktile[d * KT + kk] = half(float(k[off]));
-          vtile[e] = half(float(v[off]));
+          ktile[d * KT + kk] = Input(float(k[off]));
+          vtile[e] = Input(float(v[off]));
         } else {
-          ktile[d * KT + kk] = half(0);
-          vtile[e] = half(0);
+          ktile[d * KT + kk] = Input(0);
+          vtile[e] = Input(0);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      simdgroup_matrix<half, 8, 8> S[KF];
-      for (int c = 0; c < KF; c++) S[c] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
+      simdgroup_matrix<Acc, 8, 8> S[KF];
+      for (int c = 0; c < KF; c++) S[c] = make_filled_simdgroup_matrix<Acc, 8, 8>(Acc(0));
       for (int i = 0; i < DF; i++) {
         for (int c = 0; c < KF; c++) {
-          simdgroup_matrix<half, 8, 8> Bk;
+          simdgroup_matrix<Input, 8, 8> Bk;
           simdgroup_load(Bk, ktile, KT, ulong2(uint(c * 8), uint(i * 8)), false);
           simdgroup_multiply_accumulate(S[c], Qf[i], Bk, S[c]);
         }
@@ -332,7 +338,7 @@ template <typename T, int D, int KT, int MASK>
                custom_keeps(bits, mask_indptr, s, qi, base + kk - kv_begin, kv_end - kv_begin));
           float s_val = 0.0f;
           if (keep) {
-            s_val = float(e[j]);
+            s_val = (MASK == kDense) ? float(e[j]) * sm_scale : float(e[j]);
             if (MASK == kMaskBias) {
               const int at =
                   clamp(base + kk - kv_begin - qi + max_len - 1, 0, span_len - 1);
@@ -356,7 +362,7 @@ template <typename T, int D, int KT, int MASK>
         for (int j = 0; j < 2; j++) {
           const float p =
               sv[c * 2 + j] == NEG_INF ? 0.0f : fast::exp(sv[c * 2 + j] - new_max);
-          e[j] = half(p);
+          e[j] = Acc(p);
           lsum += p;
         }
       }
@@ -367,15 +373,16 @@ template <typename T, int D, int KT, int MASK>
       sum_exp = sum_exp * factor + lsum;
       for (int i = 0; i < DF * 2; i++) Ov[i] *= factor;
 
-      simdgroup_matrix<half, 8, 8> PV[DF];
-      for (int n = 0; n < DF; n++) PV[n] = make_filled_simdgroup_matrix<half, 8, 8>(0.0h);
+      simdgroup_matrix<Acc, 8, 8> PV[DF];
+      for (int n = 0; n < DF; n++) PV[n] = make_filled_simdgroup_matrix<Acc, 8, 8>(Acc(0));
       for (int c = 0; c < KF; c++) {
         for (int n = 0; n < DF; n++) {
-          simdgroup_matrix<half, 8, 8> Bv;
+          simdgroup_matrix<Input, 8, 8> Bv;
           simdgroup_load(Bv, vtile, D, ulong2(uint(n * 8), uint(c * 8)), false);
           simdgroup_multiply_accumulate(PV[n], S[c], Bv, PV[n]);
         }
       }
+      if (MASK == kDense && !mine) continue;
       for (int n = 0; n < DF; n++) {
         thread auto& e = PV[n].thread_elements();
         Ov[n * 2 + 0] += float(e[0]);
@@ -387,11 +394,12 @@ template <typename T, int D, int KT, int MASK>
 
   if (!live) return;
 
-  device T* op = o + (size_t(my_row) * size_t(n_q_heads) + size_t(q_head)) * size_t(D);
+  device T* op = o + (size_t(my_row) * size_t(n_q_heads) + size_t(q_head)) * size_t(width);
   for (int n = 0; n < DF; n++) {
     for (int j = 0; j < 2; j++) {
       const float x = Ov[n * 2 + j];
-      op[n * 8 + int(fn) + j] = static_cast<T>(sum_exp == 0.0f ? 0.0f : x / sum_exp);
+      const int d = n * 8 + int(fn) + j;
+      if (d < width) op[d] = static_cast<T>(sum_exp == 0.0f ? 0.0f : x / sum_exp);
     }
   }
 }
@@ -412,3 +420,8 @@ template <typename T, int D, int KT, int MASK>
 
 instantiate_ragged_mma_masks(bfloat16, bfloat, 64, 16)
 instantiate_ragged_mma_masks(bfloat16, bfloat, 128, 16)
+
+instantiate_ragged_mma(bfloat16, bfloat, 64, 16, kDense, "dense")
+instantiate_ragged_mma(bfloat16, bfloat, 72, 16, kDense, "dense")
+instantiate_ragged_mma(bfloat16, bfloat, 128, 16, kDense, "dense")
+instantiate_ragged_mma(bfloat16, bfloat, 256, 16, kDense, "dense")

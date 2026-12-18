@@ -121,10 +121,14 @@ pub enum Tally {
     /// or `resolve_step_control`), so `engine_fire_us - host_sync_us` isolates
     /// pure host submit/prepare overhead from GPU completion wait.
     HostSyncUs,
+    /// Weight bytes serving fires read from the model file into a ring's
+    /// slots, as a pool too small to seat every weight does: 0 where every
+    /// weight a fire read was seated.
+    WeightsFilledBytes,
 }
 
 impl Tally {
-    pub const ALL: [Tally; 18] = [
+    pub const ALL: [Tally; 19] = [
         Tally::Compiled,
         Tally::Fallback,
         Tally::Unrecorded,
@@ -143,6 +147,7 @@ impl Tally {
         Tally::LaidAtFirstFire,
         Tally::HostSync,
         Tally::HostSyncUs,
+        Tally::WeightsFilledBytes,
     ];
 
     /// Its name in the model status.
@@ -167,6 +172,7 @@ impl Tally {
             Tally::LaidAtFirstFire => "laid_at_first_fire",
             Tally::HostSync => "host_syncs",
             Tally::HostSyncUs => "host_sync_us",
+            Tally::WeightsFilledBytes => "weights_filled_bytes",
         }
     }
 }

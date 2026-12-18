@@ -230,6 +230,8 @@ pub struct EngineConfig {
     pub adapter_attachments: bool,
     /// The rows inside a lane whose recurrent state one fire lands.
     pub rs_snapshots: u32,
+    /// [`::engine::Capabilities::picture_row_cuts`].
+    pub picture_row_cuts: bool,
     /// What a guest stage's cost is held to
     /// ([`::engine::Capabilities::guest_cost`]).
     pub guest_cost: ::engine::GuestCost,
@@ -960,6 +962,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     kind: "",
                     codegen_backend: None,
                     pp_stages: 1,
+                    picture_row_cuts: d.picture_row_cuts,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,

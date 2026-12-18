@@ -72,6 +72,19 @@ pub use engine::fire::StepMedia as LaneMedia;
 
 const PATCH_ROUTE_DROP: i32 = -1;
 
+/// A piece `[from, to)`'s routes: each row inside it made relative to
+/// `from`, every other dropped.
+pub fn clip_routes(routes: &mut [i32], from: u32, to: u32) {
+    let (from, to) = (from as i32, to as i32);
+    for row in routes {
+        *row = if (from..to).contains(row) {
+            *row - from
+        } else {
+            PATCH_ROUTE_DROP
+        };
+    }
+}
+
 /// Lane `lane`'s `bound` spans as runs over its `rows` tokens, refused where
 /// two overlap or one reaches past the lane.
 pub fn bind(lane: u32, rows: u32, bound: &[Bound]) -> Result<Vec<BoundRun>, Refusal> {

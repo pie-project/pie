@@ -405,6 +405,11 @@ impl Model {
         self.image.as_ref()
     }
 
+    /// The model's trunk may take one picture across several fires.
+    pub(crate) fn splits_picture_rows(&self) -> bool {
+        self.facts.split_picture_rows
+    }
+
     /// The names the model gives its tokenizers, those it was started without
     /// among them: none for a model that reads no text.
     pub fn tokenizer_names(&self) -> impl Iterator<Item = &String> {

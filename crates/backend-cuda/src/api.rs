@@ -1049,6 +1049,7 @@ impl Engine for Cuda {
             rs_verbs: true,
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
+            picture_row_cuts: false,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),

@@ -314,6 +314,7 @@ fn build_model(
                 has_lora: g.caps.has_lora,
                 adapter_attachments: g.caps.adapter_attachments,
                 rs_snapshots: g.caps.rs_snapshots,
+                picture_row_cuts: g.caps.picture_row_cuts,
                 guest_cost: g.caps.guest_cost,
                 frames_in_flight: g.caps.frames_in_flight,
                 device_geometry_port_mask: g.caps.ports,

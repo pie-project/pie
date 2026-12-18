@@ -109,6 +109,9 @@ pub struct EngineSpec {
     pub codegen_backend: Option<String>,
     /// Pipeline-parallel stage count (`P >= 1`) advertised by the loaded engine.
     pub pp_stages: u32,
+    /// A fire may hold some of a picture's rows
+    /// ([`::engine::Capabilities::picture_row_cuts`]).
+    pub picture_row_cuts: bool,
 }
 
 impl EngineSpec {
@@ -503,6 +506,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             rs_verbs: false,
             windowed_state: false,
             rs_snapshots: 0,
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,

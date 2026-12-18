@@ -5,10 +5,6 @@ macro_rules! source_root {
 }
 pub const SOURCES: &[(&str, &str)] = &[
     (
-        "attn/dense.metal",
-        include_str!(concat!(source_root!(), "/attn/dense.metal")),
-    ),
-    (
         "attn/index.metal",
         include_str!(concat!(source_root!(), "/attn/index.metal")),
     ),

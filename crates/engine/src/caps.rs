@@ -120,6 +120,14 @@ pub struct Capabilities {
     #[serde(default)]
     pub rs_snapshots: u32,
 
+    /// The engine serves a fire holding only some of a picture's token
+    /// rows: the picture's whole tower input rides it, and only the rows it
+    /// holds are routed. A model whose trunk allows it
+    /// ([`poem_ir::Facts::split_picture_rows`]) then has its pictures cut
+    /// across fires.
+    #[serde(default)]
+    pub picture_row_cuts: bool,
+
     #[serde(default)]
     pub bidirectional_attention: bool,
 
