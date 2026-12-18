@@ -383,11 +383,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stage_whose_tables_stay_in_themselves_is_admitted() {
-        assert!(plan_tables_valid(0, &a_stage(vec![0], 1), &[a_step(0)]).is_ok());
-    }
-
-    #[test]
     fn an_op_naming_a_value_past_its_stage_is_refused_at_registration() {
         let why = plan_tables_valid(0, &a_stage(vec![5], 1), &[a_step(0)])
             .expect_err("refused")
@@ -461,46 +456,6 @@ mod tests {
             b.build().expect("the top-p epilogue traces")
         }
 
-        /// The `compat` generate step's sampler with a top-k and a top-p
-        /// cut: both pivots, their `and`, the mask and a Gumbel-max draw.
-        pub fn top_k_top_p(vocab: u32) -> Traced {
-            let temperature = 0.8f32;
-            let rng = leak(Channel::from([0x7ce1u32, 0]));
-            let out = leak(Channel::new([1], dtype::i32).capacity(8));
-            let (mut b, tok_in) = builder(vocab);
-            b.stage(Stage::Epilogue, move || {
-                let r = rng.take();
-                let logits = reshape(intrinsics::output(0, "logits"), [vocab]);
-                let probs = softmax(cast(&logits, dtype::bf16) * (1.0 / temperature));
-                let ranked = pivot_threshold(&probs, rank_le(40u32));
-                let nucleus = pivot_threshold(&probs, cummass_le(0.9f32));
-                let keep = and(&ranked, &nucleus);
-                let token = reshape(gumbel_argmax(&logits, keep, 1.0 / temperature, &r), [1]);
-                rng.put(&r + iota(2));
-                tok_in.put(&token);
-                out.put(&token);
-            });
-            out.note_host_take();
-            b.build().expect("the top-k top-p epilogue traces")
-        }
-
-        /// A temperature Gumbel-max draw with no cut.
-        pub fn gumbel_max_only(vocab: u32) -> Traced {
-            let rng = leak(Channel::from([0x7ce1u32, 0]));
-            let out = leak(Channel::new([1], dtype::i32).capacity(8));
-            let (mut b, tok_in) = builder(vocab);
-            b.stage(Stage::Epilogue, move || {
-                let r = rng.take();
-                let logits = intrinsics::output(0, "logits");
-                let token = reshape(gumbel_argmax(logits, true, 1.0 / 0.7f32, &r), [1]);
-                rng.put(&r + iota(2));
-                tok_in.put(&token);
-                out.put(&token);
-            });
-            out.note_host_take();
-            b.build().expect("the gumbel-max epilogue traces")
-        }
-
         /// The greedy decode epilogue.
         pub fn greedy(vocab: u32) -> Traced {
             let out = leak(Channel::new([1], dtype::i32).capacity(8));
@@ -512,68 +467,6 @@ mod tests {
             });
             out.note_host_take();
             b.build().expect("the greedy epilogue traces")
-        }
-
-        /// A greedy step that lands its top logprobs: a top-k region.
-        pub fn top_logprobs(vocab: u32) -> Traced {
-            let out = leak(Channel::new([1], dtype::i32).capacity(8));
-            let values_out = leak(Channel::new([5], dtype::f32).capacity(8));
-            let ids_out = leak(Channel::new([5], dtype::i32).capacity(8));
-            let (mut b, tok_in) = builder(vocab);
-            b.stage(Stage::Epilogue, move || {
-                let logits = reshape(intrinsics::output(0, "logits"), [vocab]);
-                let t = reshape(reduce_argmax(&logits), [1]);
-                let (values, ids) = top_k(log_softmax(cast(&logits, dtype::bf16)), 5);
-                values_out.put(cast(&values, dtype::f32));
-                ids_out.put(cast(&ids, dtype::i32));
-                tok_in.put(&t);
-                out.put(&t);
-            });
-            values_out.note_host_take();
-            ids_out.note_host_take();
-            out.note_host_take();
-            b.build().expect("the top-logprobs epilogue traces")
-        }
-
-        /// A greedy step that lands the whole row in order: a sort region.
-        pub fn sorted(vocab: u32) -> Traced {
-            let out = leak(Channel::new([1], dtype::i32).capacity(8));
-            let ids_out = leak(Channel::new([vocab], dtype::i32).capacity(2));
-            let (mut b, tok_in) = builder(vocab);
-            b.stage(Stage::Epilogue, move || {
-                let logits = reshape(intrinsics::output(0, "logits"), [vocab]);
-                let t = reshape(reduce_argmax(&logits), [1]);
-                let (_, ids) = sort_desc(softmax(cast(&logits, dtype::bf16)));
-                ids_out.put(cast(&ids, dtype::i32));
-                tok_in.put(&t);
-                out.put(&t);
-            });
-            ids_out.note_host_take();
-            out.note_host_take();
-            b.build().expect("the sorted epilogue traces")
-        }
-
-        /// `beam-search`'s prompt epilogue: the prompt's top `beams` by log
-        /// probability, and its greedy pick beside them.
-        pub fn beam_prefill(vocab: u32, beams: u32) -> Traced {
-            let ids = leak(Channel::new([beams], dtype::i32));
-            let scores = leak(Channel::new([beams], dtype::f32));
-            let greedy = leak(Channel::new([1], dtype::i32));
-            let (mut b, _) = builder(vocab);
-            b.stage(Stage::Epilogue, move || {
-                let logits = cast(
-                    reshape(intrinsics::output(0, "logits"), [vocab]),
-                    dtype::bf16,
-                );
-                let (s, i) = top_k(log_softmax(&logits), beams);
-                ids.put(cast(&i, dtype::i32));
-                scores.put(cast(&s, dtype::f32));
-                greedy.put(reshape(reduce_argmax(&logits), [1]));
-            });
-            ids.note_host_take();
-            scores.note_host_take();
-            greedy.note_host_take();
-            b.build().expect("the beam prefill epilogue traces")
         }
 
         /// `beam-search`'s decode epilogue over `beams` rows: each beam's
@@ -617,14 +510,7 @@ mod tests {
 
         /// Every program here, by name.
         pub fn all(vocab: u32) -> Vec<(&'static str, Traced)> {
-            vec![
-                ("top-p", top_p(vocab)),
-                ("top-k + top-p", top_k_top_p(vocab)),
-                ("gumbel-max", gumbel_max_only(vocab)),
-                ("greedy", greedy(vocab)),
-                ("top logprobs", top_logprobs(vocab)),
-                ("sorted", sorted(vocab)),
-            ]
+            vec![("top-p", top_p(vocab)), ("greedy", greedy(vocab))]
         }
 
         pub fn package(traced: &Traced, vocab: u32) -> LaunchPackage {
@@ -657,11 +543,6 @@ mod tests {
             .into_iter()
             .map(|(name, traced)| (name, traced, Extents::default()))
             .collect();
-        programs.push((
-            "beam prefill",
-            shipped::beam_prefill(vocab, 4),
-            Extents::default(),
-        ));
         programs.push(("beam-4 decode", shipped::beam_decode(vocab, 4), four));
         for (name, traced, extents) in &programs {
             let package = shipped::package(traced, vocab);

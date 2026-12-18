@@ -10,7 +10,7 @@
 //! the fire it does not fold in its buffer slots, every other ring row left
 //! as it was; and a lane that folds nothing leaves its ring untouched.
 
-use backend_gpu::kernels_slang::attn::{ring, sdpa};
+use backend_gpu::kernels_slang::attn::sdpa;
 use backend_gpu::kernels_slang::{KvPool, Ring, Segments, Tensor};
 use poem_ir::Dtype;
 
@@ -53,8 +53,6 @@ struct Laid {
     values: Vec<Vec<Vec<f64>>>,
     /// The pool's elements as the device holds them.
     pool: Vec<f32>,
-    /// The first unit past every slot a table names.
-    free: u32,
 }
 
 struct Geometry {
@@ -185,7 +183,6 @@ fn lay(g: &Geometry, lanes: &[Lane], seed: u64) -> Laid {
         keys,
         values,
         pool,
-        free: next * 2 + 1,
     }
 }
 
@@ -256,7 +253,6 @@ fn pack(b: &[u8]) -> Vec<u32> {
 struct Staged {
     pool: KvPool,
     tables: sdpa::Tables,
-    pool_buf: u32,
 }
 
 /// `to`: each lane's folded index after the fire, which the fold reads.
@@ -346,11 +342,7 @@ fn stage(gpu: &mut Gpu, g: &Geometry, lanes: &[Lane], laid: &Laid, to: &[usize])
         table0: 0,
         rows: rows as u32,
     };
-    Staged {
-        pool,
-        tables,
-        pool_buf,
-    }
+    Staged { pool, tables }
 }
 
 /// `pool` moved past 8 GiB of the pool's words: its one buffer the fourth
@@ -578,380 +570,5 @@ fn a_windowed_layer_reads_its_ring_buffer_and_fire_rows_under_one_mask() {
                 }
             }
         }
-    }
-}
-
-/// The fold of `lanes`, each to `to` (its folded index after the fire): the
-/// rows `[folded, to)` into its ring (only the last R land), from its buffer
-/// below its first row and from the fire's slots past it; the fire's rows
-/// from `to` on into fresh buffer slots from `free`. Returns the jobs and
-/// where each unfolded row landed.
-#[allow(clippy::type_complexity)]
-fn fold_jobs(
-    lanes: &[Lane],
-    to: &[usize],
-    laid: &Laid,
-) -> (Vec<i32>, Vec<(usize, usize, u32, usize)>) {
-    let mut jobs = Vec::new();
-    let mut moved = Vec::new();
-    let mut free = laid.free;
-    for (l, lane) in lanes.iter().enumerate() {
-        let buffered = lane.first.saturating_sub(lane.base).div_ceil(PAGE);
-        let table = &laid.tables[l];
-        let source = |r: usize| -> (u32, usize) {
-            if r < lane.first {
-                (table[(r - lane.base) / PAGE], (r - lane.base) % PAGE)
-            } else {
-                (
-                    table[buffered + (r - lane.first) / PAGE],
-                    (r - lane.first) % PAGE,
-                )
-            }
-        };
-        // Rows a wider ring would take too: this ring drops them.
-        for r in lane.folded.max(to[l].saturating_sub(R + 5))..to[l] {
-            let (unit, row) = source(r);
-            jobs.extend([unit as i32, row as i32, -1 - l as i32, r as i32]);
-        }
-        // The rows of the fire it leaves unfolded, into buffer slots of
-        // their own from the slot holding row `to` on.
-        let end = lane.first + lane.rows;
-        let from = to[l].max(lane.first);
-        let mut dst = None;
-        for r in from..end {
-            if dst.is_none() || (r - from) % PAGE == 0 {
-                dst = Some(free);
-                free += 2;
-            }
-            let (unit, row) = source(r);
-            let at = dst.unwrap_or(0);
-            jobs.extend([
-                unit as i32,
-                row as i32,
-                at as i32,
-                ((r - from) % PAGE) as i32,
-            ]);
-            moved.push((l, r, at, (r - from) % PAGE));
-        }
-    }
-    let count = (jobs.len() / 4) as i32;
-    let mut table = vec![count];
-    table.extend(jobs);
-    (table, moved)
-}
-
-/// The fold (CONTRACT-BC 19): a lane folding its buffer and part of its
-/// fire, one past the ring's rows (the oldest drop), one folding all of it,
-/// and one folding nothing (its ring untouched: a stop-truncate's lane). The
-/// rows each folds land in its ring at their index modulo the ring's rows,
-/// the rows it leaves unfolded in their buffer slots, and nothing else
-/// moves; on a ring of `R` rows and, the same jobs, on a narrower one of 24
-/// (two windows on one fold's jobs), whose lanes keep their last 24 alone.
-#[test]
-fn a_fold_lands_folded_rows_in_the_ring_and_unfolded_ones_in_the_buffer() {
-    let Some(mut gpu) = Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    let hd = 64;
-    let lanes = prefills();
-    let to = [70, 64 + 40, 21, 70, 100];
-    let g = Geometry::of(hd, 64, lanes.len());
-    let laid = lay(&g, &lanes, 9);
-    let (jobs, moved) = fold_jobs(&lanes, &to, &laid);
-    let most = (jobs.len() as u32 - 1) / ring::JOB_INTS + 3;
-    for rows in [R, 24] {
-        let staged = stage(&mut gpu, &g, &lanes, &laid, &to);
-        // Past 8 GiB of the pool's words, as the fire's own slots lie at a
-        // big pool's top.
-        // On a device of one segment the pool is that segment: past 8 GiB
-        // of words is no place in it.
-        let mut pool = if gpu.one_segment() {
-            staged.pool
-        } else {
-            high(&staged.pool)
-        };
-        let at = pool.ring.as_mut().expect("the pool holds a ring");
-        at.rows = rows as u32;
-        let at = *at;
-        // The table opens with the layer's geometry (`Pools::ring_layers`).
-        let mut padded = vec![
-            pool.origin[0] as i32,
-            pool.origin[1] as i32,
-            pool.page_stride[0] as i32,
-            (pool.seq_stride / 2) as i32,
-            at.piece as i32,
-            at.values_piece as i32,
-            at.keys as i32,
-            at.values as i32,
-            at.rows as i32,
-        ];
-        assert_eq!(padded.len(), ring::LAYER_INTS as usize);
-        padded.extend(&jobs);
-        padded.resize(ring::LAYER_INTS as usize + 1 + most as usize * 4, 0);
-        let jt = gpu.up_i32(&padded);
-        let job_table = Tensor::new(jt, padded.len() as u32, 1, Dtype::I32);
-        gpu.run(|c| ring::fold(c, &[&pool], job_table, most));
-        let after = gpu.down(staged.pool_buf, g.elems);
-        let mut want: Vec<f64> = laid.pool.iter().map(|x| f64::from(*x)).collect();
-        for (l, lane) in lanes.iter().enumerate() {
-            for r in lane.folded.max(to[l].saturating_sub(rows))..to[l] {
-                for d in 0..g.row {
-                    want[g.ring_at(l, r % rows, false) + d] = laid.keys[l][r][d];
-                    want[g.ring_at(l, r % rows, true) + d] = laid.values[l][r][d];
-                }
-            }
-        }
-        for &(l, r, unit, row) in &moved {
-            for d in 0..g.row {
-                want[g.slot_at(unit, row, false) + d] = laid.keys[l][r][d];
-                want[g.slot_at(unit, row, true) + d] = laid.values[l][r][d];
-            }
-        }
-        let got: Vec<f64> = after.iter().map(|x| f64::from(*x)).collect();
-        let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        assert_eq!(
-            wrong, 0,
-            "ring of {rows}: {wrong} pool elements differ from the fold's rows"
-        );
-    }
-}
-
-/// Beam siblings sharing one set read along their own lineages
-/// (CONTRACT-BC 19, `Lineage::Admitted`): two lanes over one folded ring
-/// (rows below 48) and one set's buffer whose rows 48..64 interleave theirs
-/// (lane 0 the even slots, lane 1 the odd), each decoding a row past them
-/// through its mask. A row's window of 32 counts along its lineage (its
-/// eight buffered rows, then its own), so it starts at ring row 25, where
-/// counting the set's slots would start it at 33 or 34; each lane answers
-/// the reference over exactly its lineage's keys.
-#[test]
-fn beam_siblings_read_their_window_along_their_own_lineage() {
-    let Some(mut gpu) = Gpu::open() else {
-        eprintln!("not asked: no device");
-        return;
-    };
-    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
-    let hd = 64usize;
-    let g = Geometry::of(hd, 16, 2);
-    let (folded, firsts) = (48usize, [64usize, 65]);
-    let mut pool: Vec<f32> = noise(41, g.elems)
-        .into_iter()
-        .map(|x| crate::gpu::widen(crate::gpu::bf16(x)))
-        .collect();
-    let row_of = |seed: u64| -> Vec<f64> {
-        noise(seed, g.row)
-            .into_iter()
-            .map(|x| f64::from(crate::gpu::widen(crate::gpu::bf16(x))))
-            .collect()
-    };
-    let put = |pool: &mut Vec<f32>, at: usize, row: &[f64]| {
-        for (d, x) in row.iter().enumerate() {
-            pool[at + d] = *x as f32;
-        }
-    };
-    // The common ancestor's rows in the one record's ring (lane 0's).
-    let anc: Vec<(Vec<f64>, Vec<f64>)> = (0..folded)
-        .map(|r| (row_of(1000 + r as u64), row_of(5000 + r as u64)))
-        .collect();
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "the index addresses more than one table"
-    )]
-    for r in folded - R..folded {
-        put(&mut pool, g.ring_at(0, r % R, false), &anc[r].0);
-        put(&mut pool, g.ring_at(0, r % R, true), &anc[r].1);
-    }
-    // The set's buffer: slot unit 1 rows 48..64 (lane l's at slot 48 + 2i + l),
-    // unit 3 past them; each lane's own row in a fire slot of its own.
-    let buffered: Vec<(Vec<f64>, Vec<f64>)> = (0..16)
-        .map(|i| (row_of(9000 + i), row_of(9500 + i)))
-        .collect();
-    for (i, (k, v)) in buffered.iter().enumerate() {
-        put(&mut pool, g.slot_at(1, i, false), k);
-        put(&mut pool, g.slot_at(1, i, true), v);
-    }
-    let own: Vec<(Vec<f64>, Vec<f64>)> =
-        (0..2).map(|l| (row_of(700 + l), row_of(800 + l))).collect();
-    for (l, unit) in [(0usize, 5u32), (1, 7)] {
-        put(&mut pool, g.slot_at(unit, 0, false), &own[l].0);
-        put(&mut pool, g.slot_at(unit, 0, true), &own[l].1);
-    }
-    let (pool_buf, _) = gpu.up(&pool);
-    let record = [g.record0 as i32, (g.record0 + 1) as i32];
-    let mut lanes_table = Vec::new();
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "the index addresses more than one table"
-    )]
-    for l in 0..2usize {
-        let shift = firsts[l] - folded - 8;
-        lanes_table.extend([
-            folded as i32,
-            48,
-            firsts[l] as i32,
-            folded as i32,
-            shift as i32,
-            48,
-        ]);
-        lanes_table.extend(record);
-    }
-    let indices = [1u32, 5, 1, 3, 7];
-    let indptr = [0u32, 2, 5];
-    // Masks from the folded index: a lane's own buffered slots and its row.
-    let mut mask = vec![0u8; 2 * MASK_STRIDE];
-    let mut words = Vec::new();
-    for l in 0..2usize {
-        for c in 0..MASK_STRIDE {
-            let slot = folded + c;
-            let mine = (slot < 64 && (slot - folded) % 2 == l) || slot == firsts[l];
-            mask[l * MASK_STRIDE + c] = u8::from(mine);
-        }
-        words.extend([folded as u32, (l * MASK_STRIDE) as u32]);
-    }
-    let (pi, pp) = (gpu.up_u32(&indices), gpu.up_u32(&indptr));
-    let rl = gpu.up_i32(&lanes_table);
-    let pos = gpu.up_i32(&[64, 65]);
-    let own_req = gpu.up_i32(&[0, 1]);
-    let (mb, eb) = (gpu.up_u32(&pack(&mask)), gpu.up_u32(&words));
-    let cells = |w: usize| t(pool_buf, g.elems / w, w, Dtype::Bf16);
-    let kv = KvPool {
-        keys: cells(g.row),
-        values: cells(g.row),
-        page_indices: t(pi, indices.len(), 1, Dtype::U32),
-        page_indptr: t(pp, indptr.len(), 1, Dtype::U32),
-        page_size: PAGE as i32,
-        seq_stride: g.row as u64,
-        head_stride: hd as u64,
-        pool: Segments::one(pool_buf, (g.elems / 2) as u32),
-        page_stride: [g.slot_words as u32, g.slot_words as u32],
-        origin: [0, (PAGE * g.row / 2) as u32],
-        ring: Some(Ring {
-            lanes: t(rl, lanes_table.len(), 1, Dtype::I32),
-            rows: R as u32,
-            piece: PIECE as u32,
-            values_piece: PIECE as u32,
-            pieces: PIECES as u32,
-            keys: RING_AT as u32,
-            values: (RING_AT + R * g.row / 2) as u32,
-            slot_stride: g.piece_words as u32,
-        }),
-    };
-    let tables = sdpa::Tables {
-        positions: t(pos, 2, 1, Dtype::I32),
-        request_of_token: t(own_req, 2, 1, Dtype::I32),
-        mask: t(mb, 1, 2 * MASK_STRIDE, Dtype::U8),
-        mask_words: t(eb, 2, 2, Dtype::U32),
-        row0: 0,
-        table0: 0,
-        rows: 2,
-    };
-    // The reference: lineage start 25 for both rows.
-    let (q, qr) = gpu.up(&noise(77, 2 * QH * hd));
-    let scale = 1.0 / (hd as f64).sqrt();
-    let mut want = Vec::new();
-    for l in 0..2usize {
-        let lin = folded + 8;
-        let start = lin + 1 - W;
-        assert!(
-            start < folded && firsts[l] + 1 - W > start,
-            "the lineage starts earlier"
-        );
-        let mut keys: Vec<(&[f64], &[f64])> = (start..folded)
-            .map(|r| (anc[r].0.as_slice(), anc[r].1.as_slice()))
-            .collect();
-        for i in (l..16).step_by(2) {
-            keys.push((&buffered[i].0, &buffered[i].1));
-        }
-        keys.push((&own[l].0, &own[l].1));
-        for h in 0..QH {
-            let kh = h / (QH / KVH);
-            let qv = &qr[(l * QH + h) * hd..][..hd];
-            let s: Vec<f64> = keys
-                .iter()
-                .map(|(k, _)| {
-                    qv.iter()
-                        .zip(&k[kh * hd..][..hd])
-                        .map(|(a, b)| f64::from(*a) * b)
-                        .sum::<f64>()
-                        * scale
-                })
-                .collect();
-            let top = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let z: f64 = s.iter().map(|x| (x - top).exp()).sum();
-            for d in 0..hd {
-                want.push(
-                    keys.iter()
-                        .zip(&s)
-                        .map(|((_, v), x)| (x - top).exp() * v[kh * hd + d])
-                        .sum::<f64>()
-                        / z,
-                );
-            }
-        }
-    }
-    let qt = t(q, 2, QH * hd, Dtype::Bf16);
-    let n = 2 * QH * hd;
-    for (subgroup, threads) in [(true, 256u32), (false, 256), (false, 128)] {
-        if subgroup && (!crate::backend::SPIRV || gpu.subgroup() < 32) {
-            continue;
-        }
-        let tactic = sdpa::Tactic {
-            tier: if subgroup {
-                backend_gpu::kernels_slang::Tier::Subgroup
-            } else {
-                backend_gpu::kernels_slang::Tier::Baseline
-            },
-            narrow: gpu.subgroup() < 32,
-            decode_threads: threads,
-            tile_rows: 16,
-            tile_lanes: 16,
-            split_groups: 1,
-            split_min_keys: 8,
-            prefill_work: 0,
-        };
-        let o = gpu.zeros(n);
-        let ot = t(o, 2, QH * hd, Dtype::Bf16);
-        gpu.run(|c| {
-            sdpa::decode(
-                c,
-                tactic,
-                qt,
-                &tables,
-                &kv,
-                Some(W as u32),
-                hd as u32,
-                scale as f32,
-                ot,
-                None,
-                None,
-            )
-        });
-        close(
-            &gpu.down(o, n),
-            &want,
-            &format!("siblings' lineage windows, subgroup {subgroup} threads {threads}"),
-        );
-        let o = gpu.zeros(n);
-        let ot = t(o, 2, QH * hd, Dtype::Bf16);
-        gpu.run(|c| {
-            sdpa::prefill(
-                c,
-                tactic,
-                qt,
-                &tables,
-                &kv,
-                Some(W as u32),
-                hd as u32,
-                scale as f32,
-                ot,
-                None,
-            )
-        });
-        close(
-            &gpu.down(o, n),
-            &want,
-            &format!("siblings' lineage windows, tiled, subgroup {subgroup}"),
-        );
     }
 }

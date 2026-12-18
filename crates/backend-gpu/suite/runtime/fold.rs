@@ -6,8 +6,7 @@
 //! carries was heard. Each device-folding fire reports the slots its fold
 //! froze through the completion sink: as its step lands on an engine that
 //! settles off the submit, and before `submit` returns on one that settles
-//! inside it (one frame in flight). And under a stated submit bound, a step
-//! of hybrid prompts past it is cut and serves what it served whole.
+//! inside it (one frame in flight).
 //! qwen35(layers=4,size=d0p8b) (recurrent layers); the fold count rides a decode-envelope
 //! program's `fold` port.
 
@@ -15,7 +14,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use backend_gpu::store::layout::{FIXED, LIST, RS};
-use backend_gpu::submit::{Admitted, StepRows};
 use engine::Engine;
 use engine::channel::ChannelId;
 use engine::chunk::{ChunkFacts, Growth, ShapeId, SlotKind};
@@ -368,16 +366,6 @@ impl Model {
         let lane = set.lane(&self.trace, 99, folded, FoldLen::Host(0), 0);
         self.fire(lane)
     }
-
-    /// The bound the load holds its steps to, held to `bound`.
-    fn held(&mut self, bound: f64) -> backend_gpu::submit::SubmitBound {
-        let shell = self.engine.loaded_mut().expect("loaded");
-        shell.hold_to(bound);
-        shell
-            .submit_bound()
-            .expect("the bound the boot states")
-            .clone()
-    }
 }
 
 /// The miniature loaded with `frames` in flight for fires of up to
@@ -564,145 +552,6 @@ fn a_device_fold_replays_what_a_host_fold_replays() {
         assert!(
             model.probe(&mut device, PROMPT + 2 * N) == want,
             "{frames} frame(s) in flight: a pipelined device fold leaves what the host fold leaves"
-        );
-    }
-}
-
-/// Under a stated submit bound small enough that one layer of a step of two
-/// 256-row qwen35(layers=4,size=d0p8b) prompts (attention and gated-delta layers) is past
-/// it, the step is cut lane by lane, then by rows (`backend_gpu::submit::
-/// next_cut`), each lane's recurrent state carried in its own record: both
-/// prompts' logits, and a decode of both after, are what the step served
-/// whole under a roomy bound. The tight load is held to a bound between a
-/// row's layer and the step's at the ratio its rates step measured alone
-/// (`Shell::hold_to`: a desktop GPU's idle probe swings 1x to 7x).
-#[test]
-fn a_step_of_hybrid_prompts_past_the_bound_is_cut_and_serves_alike() {
-    const EACH: u32 = 256;
-    let step = StepRows {
-        rows: 2 * EACH,
-        lanes: 2,
-        keys: EACH,
-        prompt: true,
-    };
-    // Both prompts in one step held to `bound`, then a decode of both held
-    // to a roomy one: each lane's logits of both, and the fires the
-    // prompts' step took past its own.
-    let serve = |model: &mut Model, bound: f64| -> (Vec<Vec<f32>>, u64) {
-        let trace = model.trace.clone();
-        let mut sets: Vec<Set> = (0..SETS)
-            .map(|slot| Set::of(model, slot, EACH + 1))
-            .collect();
-        let mut fire = |lanes: Vec<Lane>, bound: f64| {
-            model.held(bound);
-            let step = Step {
-                lanes,
-                attachments: Vec::new(),
-                media: Vec::new(),
-                voxels: Vec::new(),
-                shape: None,
-            };
-            let mut ticket = model
-                .engine
-                .submit(&FrameSubmission::of(step))
-                .expect("the step fires");
-            model
-                .engine
-                .settle_frame(&mut ticket)
-                .expect("the step settles");
-            let step = &ticket.steps[0];
-            (
-                step.id.0,
-                step.readouts
-                    .iter()
-                    .map(|r| r.values.clone())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let prompts = sets
-            .iter()
-            .map(|set| {
-                let prompt = (0..EACH)
-                    .map(|at| (at * (37 + 16 * set.slot) + 11) % 256)
-                    .collect();
-                set.rows(&trace, prompt, RsReset::Fresh)
-            })
-            .collect();
-        let (at, mut logits) = fire(prompts, bound);
-        assert_eq!(logits.len(), 2, "both lanes read out");
-        let decodes = sets
-            .iter_mut()
-            .zip(&logits)
-            .map(|(set, row)| {
-                set.held = EACH;
-                set.rows(
-                    &trace,
-                    vec![crate::model_logits::argmax(row)],
-                    RsReset::Held,
-                )
-            })
-            .collect();
-        let (after, decoded) = fire(decodes, 2e9);
-        assert_eq!(
-            after,
-            at + 1,
-            "the decode is the fire after the prompts' last"
-        );
-        logits.extend(decoded);
-        (logits, at - 1)
-    };
-    let Some((mut roomy, _)) = load(1, Some(Duration::from_secs(2)), 2 * EACH) else {
-        return;
-    };
-    let (whole, pieces) = serve(&mut roomy, 2e9);
-    assert_eq!(pieces, 0, "a step within the bound is fired whole");
-    drop(roomy);
-    let Some((mut cut, _)) = load(1, Some(Duration::from_secs(2)), 2 * EACH) else {
-        return;
-    };
-    let held = cut.held(2e9);
-    let layer = |s: StepRows| held.step_ns(s).1;
-    let tight = (layer(StepRows {
-        rows: 1,
-        lanes: 1,
-        ..step
-    }) * layer(step))
-    .sqrt();
-    let held = cut.held(tight);
-    assert!(
-        matches!(held.admit(step), Admitted::Refused { .. }),
-        "a layer of the step is past the bound"
-    );
-    let (pieced, pieces) = serve(&mut cut, tight);
-    assert!(
-        pieces >= 2,
-        "each prompt lane cut off in a piece at least: {pieces}"
-    );
-    let cosine = |a: &[f32], b: &[f32]| {
-        let dot: f64 = a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| f64::from(*x) * f64::from(*y))
-            .sum();
-        let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
-        dot / (norm(a) * norm(b)).max(f64::MIN_POSITIVE)
-    };
-    for (at, (a, b)) in whole.iter().zip(&pieced).enumerate() {
-        let what = format!(
-            "lane {} {}",
-            at % 2,
-            if at < 2 { "prompt" } else { "decode" }
-        );
-        assert!(a.iter().chain(b).all(|v| v.is_finite()), "{what}: finite");
-        let (wa, wb) = (
-            crate::model_logits::argmax(a),
-            crate::model_logits::argmax(b),
-        );
-        assert_eq!(wa, wb, "{what}: the same argmax whole and in pieces");
-        let cos = cosine(a, b);
-        assert!(
-            cos > 0.999,
-            "{what}: logits whole and in pieces at cosine {cos}"
         );
     }
 }

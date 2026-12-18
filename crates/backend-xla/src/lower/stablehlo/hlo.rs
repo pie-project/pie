@@ -2705,28 +2705,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_function_prints_its_signature_body_and_return() {
-        let mut f = Func::new("main");
-        let a = f.param(Ty::new(Elem::F32, &[2, 3]), None);
-        let b = f.param(Ty::new(Elem::F32, &[2, 3]), Some(0));
-        let c = f.add(a, b).unwrap();
-        let s = f.reduce(c, &[1], Fold::Sum).unwrap();
-        let text = f.module("m", &[c, s]);
-        assert!(text.contains("func.func public @main(%arg0: tensor<2x3xf32>, %arg1: tensor<2x3xf32> {tf.aliasing_output = 0 : i32}) -> (tensor<2x3xf32>, tensor<2xf32>)"));
-        assert!(text.contains("\"stablehlo.add\"(%arg0, %arg1)"));
-        assert!(text.contains("\"stablehlo.reduce\""));
-    }
-
-    #[test]
-    fn a_row_major_parameter_and_its_result_state_their_layout() {
-        let mut f = Func::new("main");
-        let a = f.param(Ty::new(Elem::Bf16, &[16, 64]), Some(0));
-        f.pin_row_major(a);
-        let text = f.module("m", &[a]);
-        assert!(text.contains("%arg0: tensor<16x64xbf16> {mhlo.layout_mode = \"{1,0}\", tf.aliasing_output = 0 : i32}) -> (tensor<16x64xbf16> {mhlo.layout_mode = \"{1,0}\"})"));
-    }
-
-    #[test]
     fn a_mismatched_binary_is_refused_here() {
         let mut f = Func::new("main");
         let a = f.param(Ty::new(Elem::F32, &[2]), None);

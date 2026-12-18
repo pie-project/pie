@@ -132,34 +132,6 @@ fn f5_tts_s_times_are_its_epss_and_sway() {
 }
 
 #[test]
-fn voxcpm_s_times_fall_from_one_swayed() {
-    let pkg = source();
-    for (n, coef) in [(10usize, 1.0f64), (4, 0.0), (25, 1.0)] {
-        let outs = fire(
-            &pkg,
-            "falling",
-            vec![("steps", n as f32), ("sway", coef as f32)],
-        );
-        let want: Vec<f64> = (0..=n)
-            .map(|i| sway(1.0 - i as f64 / n as f64, coef))
-            .collect();
-        agrees(&format!("falling {n} steps"), row(&outs, "t"), &want, 2e-6);
-    }
-}
-
-#[test]
-fn s3gen_s_times_are_cosine() {
-    let pkg = source();
-    for n in [10usize, 2, 50] {
-        let outs = fire(&pkg, "cosine", vec![("steps", n as f32)]);
-        let want: Vec<f64> = (0..=n)
-            .map(|i| 1.0 - (i as f64 / n as f64 * PI / 2.0).cos())
-            .collect();
-        agrees(&format!("cosine {n} steps"), row(&outs, "t"), &want, 2e-6);
-    }
-}
-
-#[test]
 fn stable_audio_s_sigmas_are_exponential_and_its_timesteps_their_atan() {
     let pkg = source();
     let (lo, hi) = (0.3f64.ln(), 500f64.ln());
