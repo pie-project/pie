@@ -75,15 +75,6 @@ pub(crate) fn lock_current() -> parking_lot::RwLockReadGuard<'static, Option<Arc
     CURRENT.read()
 }
 
-#[cfg(test)]
-pub(crate) fn try_hold(pid: ProcessId) -> Option<()> {
-    let mut current = CURRENT.try_write()?;
-    Arc::make_mut(current.get_or_insert_with(Default::default))
-        .holds
-        .insert(pid, true);
-    Some(())
-}
-
 pub fn key(pid: ProcessId) -> i64 {
     CURRENT
         .read()

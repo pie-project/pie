@@ -343,8 +343,11 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use futures::FutureExt;
+
     use super::*;
     use crate::policy::schedule::Table;
+    use crate::policy::seat_to_end_tests::Alone;
 
     fn pid(n: u128) -> ProcessId {
         ProcessId::from_u128(n)
@@ -412,6 +415,50 @@ mod tests {
             .expect("passes once it has gone")
             .unwrap();
         schedule::install(None);
+    }
+
+    #[tokio::test]
+    async fn prewarm_handoff_joins_bind_before_releasing_prewarm() {
+        let _schedule = Alone(schedule::TEST_LOCK.write().await);
+        let (older, younger) = (pid(31), pid(32));
+        schedule::apply(schedule::Change {
+            keys: vec![(older, Some(1))],
+            ..Default::default()
+        });
+        let prewarm = OrderedSemaphore::new("prewarm", 1, true);
+        let bind = OrderedSemaphore::after("bind", 1, true, vec![prewarm.clone()]);
+        let prior = prewarm.acquire_owned(older).await;
+        let mut next = std::pin::pin!(bind.clone().acquire_owned(younger));
+        assert!(next.as_mut().now_or_never().is_none());
+        let first = bind.handoff(older, Some(prior)).now_or_never().unwrap();
+        drop(first);
+        assert!(next.as_mut().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn unregistering_a_seat_waiter_returns_its_bind_permit() {
+        use crate::planner::{RegistryPool, ResidencyPlanner};
+
+        let _schedule = schedule::TEST_LOCK.read().await;
+        let model = crate::store::registry::register_model(16, &[8], &[2]);
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, false,
+        ))));
+        let waiting = ProcessId::new_v4();
+        planner.register(waiting);
+        let bind = OrderedSemaphore::new("bind", 1, true);
+        let exec = OrderedSemaphore::after("execution", 0, true, vec![bind.clone()]);
+        let mut seat = std::pin::pin!(super::super::take_seat(
+            waiting,
+            Some(&planner),
+            None,
+            [Some(bind.clone()), Some(exec)],
+        ));
+        assert!(seat.as_mut().now_or_never().is_none());
+        assert_eq!(bind.available_permits(), 0);
+        planner.unregister(waiting);
+        assert!(matches!(seat.as_mut().now_or_never(), Some(None)));
+        assert_eq!(bind.available_permits(), 1);
     }
 
     // One test owns the process-wide schedule, so the cases run in order.

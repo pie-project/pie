@@ -1863,11 +1863,7 @@ impl ResidencyPlanner {
         self.check_state(pid, |proc| proc.charged = true) == Some(true)
     }
 
-    pub(super) fn check_state(
-        &self,
-        pid: ProcessId,
-        start: impl FnOnce(&mut Proc),
-    ) -> Option<bool> {
+    fn check_state(&self, pid: ProcessId, start: impl FnOnce(&mut Proc)) -> Option<bool> {
         let seats = self.state_seats();
         let mut inner = self.lock_inner();
         let schedule = crate::policy::schedule::lock_current();

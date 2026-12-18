@@ -1,6 +1,6 @@
 mod ctx;
 pub(crate) mod gate;
-pub(crate) mod ordered;
+mod ordered;
 mod output;
 pub(crate) mod residency;
 pub(crate) mod teardown;
@@ -204,7 +204,7 @@ pub(crate) async fn take_seat(
             return Some(seat);
         }
         drop(seat.exec.take());
-        drop(seat.bind.take());
+        return_bind_permit(seat.bind.take(), BindRelease::Immediate);
         if !wait(true).await {
             return None;
         }
@@ -570,11 +570,21 @@ fn open_staged_bind_pool() {
 static BIND_RELEASE_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HELD_BIND_PERMITS: Mutex<Vec<OrderedPermit>> = Mutex::new(Vec::new());
 
+enum BindRelease {
+    RespectHold,
+    // Work sent back to wait must free its permit so the chosen request can bind.
+    Immediate,
+}
+
 pub(crate) fn release_bind_permit(permit: Option<OrderedPermit>) {
+    return_bind_permit(permit, BindRelease::RespectHold);
+}
+
+fn return_bind_permit(permit: Option<OrderedPermit>, release: BindRelease) {
     let Some(permit) = permit else {
         return;
     };
-    if BIND_RELEASE_HOLD.load(Relaxed) {
+    if matches!(release, BindRelease::RespectHold) && BIND_RELEASE_HOLD.load(Relaxed) {
         let mut held = HELD_BIND_PERMITS
             .lock()
             .expect("held bind permits lock poisoned");
@@ -614,7 +624,9 @@ pub(crate) fn regrant_admission() {
             .filter_map(|(_, seat)| seat.bind.take())
             .collect::<Vec<_>>()
     };
-    drop(staged);
+    for permit in staged {
+        return_bind_permit(Some(permit), BindRelease::Immediate);
+    }
     for gate in [&PREWARM_ADMISSION, &BIND_ADMISSION, &ADMISSION] {
         if let Some(Some(semaphore)) = gate.get() {
             semaphore.regrant();
@@ -660,7 +672,7 @@ pub(crate) fn reset() {
 }
 
 pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
-    if ctx.execution_admitted() || (ctx.bind_admitted() && !seats_capped()) {
+    if ctx.execution_admitted() {
         return;
     }
     let pid = ctx.id();
@@ -676,7 +688,7 @@ pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
             }
         }
     }
-    ctx.admit_bind();
+    drop(ctx.take_prewarm_permit());
 }
 
 pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
