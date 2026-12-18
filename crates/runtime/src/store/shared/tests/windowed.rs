@@ -24,7 +24,7 @@ const WB_POOL: ShapeId = 2;
 
 /// The facts' kv list, the one-piece record (`CONV`) holding two windowed
 /// layers' rings (8 rows each), and the window buffer.
-pub(crate) fn windowed_facts() -> ChunkFacts {
+fn windowed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts
         .shapes
@@ -285,6 +285,31 @@ fn a_fire_too_wide_for_the_free_buffer_slots_is_cut_not_refused() {
         "the pieces asked what the whole would, in turn"
     );
     assert!(asked > free, "more than stood free at once");
+}
+
+/// A save inside a fire is cache: the fire asks no record for it, and it is
+/// kept only where a record stands free, the write going on without it.
+#[test]
+fn a_save_inside_a_fire_asks_nothing_and_yields_when_no_record_is_free() {
+    let facts = windowed_facts();
+    let (_shared, stores) = stores_of(&facts);
+    let mut rs = stores.rs.lock().unwrap();
+    let ws = warm(&mut rs, 4);
+    let saving = |at: u32| {
+        let RsPlan::Groups(mut groups) = one(vec![0], at..at + 4, GroupFold::None);
+        groups[0].snapshots = vec![at + 4];
+        RsPlan::Groups(groups)
+    };
+    let bare = demand(&rs, &[ws], &one(vec![0], 4..8, GroupFold::None));
+    assert_eq!(demand(&rs, &[ws], &saving(4)), bare);
+    for (at, kept) in [(4, 1), (8, 0)] {
+        while kept == 0 && rs.free().slots > 0 {
+            warm(&mut rs, 1);
+        }
+        let out = prepare_many(&mut rs, &[ws], &saving(at), None).unwrap();
+        assert_eq!(out.snapshots.len(), kept, "at {at}");
+        settle(&mut rs, out.txn);
+    }
 }
 
 /// A ring at chunk starts (CONTRACT-BC 21, `SlotRole::Ring`): one slot a

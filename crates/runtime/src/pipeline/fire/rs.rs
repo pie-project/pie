@@ -528,8 +528,10 @@ pub fn prepare_many(
                             granted.as_deref_mut(),
                         )
                         .map_err(|error| error.to_string())?;
-                    // Cache: with no record left for them, none is kept.
-                    let _ = store.prepare_snapshots(&mut write, &group.snapshots);
+                    // Cache, asked of no grant: kept where a record stands free.
+                    if store.checkpoint_room(group.snapshots.len()) {
+                        let _ = store.prepare_snapshots(&mut write, &group.snapshots);
+                    }
                     Ok(write)
                 });
         let write = match write {

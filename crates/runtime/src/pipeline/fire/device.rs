@@ -254,7 +254,6 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         &sets,
         &set_lanes,
         &rs_ws_ids,
-        0,
         rs_plan,
     )
     .await;

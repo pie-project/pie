@@ -927,7 +927,7 @@ fn checkpoints_ahead(
     {
         let forked = {
             let mut rs = stores.rs.lock().unwrap();
-            if rs.checkpoint_short(1, &[], 0) == 0 {
+            if rs.checkpoint_room(1) {
                 rs.checkpoint_ahead(checkpoint.rs)
             } else {
                 // Cache yields to running work: no record for the copy its
@@ -1189,7 +1189,7 @@ pub(crate) struct TakeCheckpoint {
     pub(crate) rs: crate::store::rs::RsWorkingSetId,
     pub(crate) snapshot: bool,
     /// Not taken: the device had no record for the copy it would cost
-    /// ([`crate::store::rs::RsStore::checkpoint_short`]).
+    /// ([`crate::store::rs::RsStore::checkpoint_room`]).
     pub(crate) declined: bool,
     pub(crate) pages: u64,
     pub(crate) key: crate::store::kv::hash::Hash256,

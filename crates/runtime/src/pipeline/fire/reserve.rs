@@ -194,7 +194,6 @@ pub(super) async fn reserve<C: FireContext>(
     sets: &[(&KvWorkingSet, Written)],
     set_lanes: &[Vec<usize>],
     rs_ids: &[crate::store::rs::RsWorkingSetId],
-    ends: usize,
     rs_plan: impl Fn() -> Result<rs::RsPlan, String>,
 ) -> Result<Reserved, String> {
     let mut stale_at = None;
@@ -203,7 +202,7 @@ pub(super) async fn reserve<C: FireContext>(
         for (set, written) in sets {
             kv_pages = kv_pages.saturating_add(kv_demand(stores, set, written)?);
         }
-        let mut plan = rs_plan().map_err(|e| format!("pipeline: recurrent-state mode: {e}"))?;
+        let plan = rs_plan().map_err(|error| format!("pipeline: recurrent-state mode: {error}"))?;
         let demand = crate::planner::Demand {
             kv_pages: u32::try_from(kv_pages)
                 .map_err(|_| "pipeline: KV demand exceeds the planner ABI".to_string())?,
@@ -213,17 +212,6 @@ pub(super) async fn reserve<C: FireContext>(
         let Some(mut grant) = acquire_grant(ctx, pipeline_id, demand, alone).await? else {
             continue;
         };
-        let rs::RsPlan::Groups(groups) = &mut plan;
-        let inside: usize = groups.iter().map(|group| group.snapshots.len()).sum();
-        let (saves, held) = (inside + ends, grant.remaining_rs().slots);
-        let short = |rs: &crate::store::rs::RsStore| rs.checkpoint_short(saves, rs_ids, held);
-        let skipped = match crate::planner::planner_of(ctx.process_id()) {
-            Some(planner) if saves > 0 => planner.reclaim_for_saves(&stores.rs, short).min(saves),
-            _ => 0,
-        };
-        for group in groups {
-            group.snapshots.drain(..skipped.min(group.snapshots.len()));
-        }
         let mut leases = Vec::with_capacity(sets.len());
         for (set, _) in sets {
             match set.fire_lease() {
@@ -239,10 +227,6 @@ pub(super) async fn reserve<C: FireContext>(
         }
         match prepare_reserved(engine, stores, sets, rs_ids, &plan, &mut grant) {
             Ok((copies, kvtxns, rs)) => {
-                let skipped = skipped.max(inside - rs.snapshots.len());
-                if skipped > 0 {
-                    tracing::debug!(skipped, "pipeline: skipped save points");
-                }
                 return Ok(Reserved {
                     leases,
                     copies,

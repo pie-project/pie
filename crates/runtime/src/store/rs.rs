@@ -1457,16 +1457,6 @@ impl RsStore {
     /// then least recently used: a checkpoint has no lower tier to move to,
     /// and cached state yields to running work whatever its key.
     pub fn reclaim_cache(&mut self, keys: impl crate::policy::retention::Keys) -> usize {
-        self.reclaim_checkpoints(keys, false)
-    }
-
-    /// [`Self::reclaim_cache`], of those no fire in flight reads where
-    /// `at_rest`: the room of the others is not back at once.
-    pub fn reclaim_checkpoints(
-        &mut self,
-        keys: impl crate::policy::retention::Keys,
-        at_rest: bool,
-    ) -> usize {
         if self.checkpoints.is_empty() {
             return 0;
         }
@@ -1486,8 +1476,7 @@ impl RsStore {
             let Some(ws) = self.working_sets.get(entry.snapshot) else {
                 continue;
             };
-            let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
-            if Self::slots(ws).any(|id| !live.contains(&id)) && !(at_rest && read()) {
+            if Self::slots(ws).any(|id| !live.contains(&id)) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
@@ -1574,24 +1563,22 @@ impl RsStore {
         self.fork(ws).map(Some)
     }
 
-    /// The records `saves` checkpoints lack now: a checkpoint is cache, and its
+    /// Whether `saves` checkpoints are taken now: a checkpoint is cache, and its
     /// set's next write copies the state it shares to a fresh record. Taken
     /// only while the device holds a free record for that copy beyond the
     /// copies already owed (a record each that two or more hold), so cache
     /// never leaves running work short of a record: under that pressure the
-    /// state is written in place and nothing is kept. The `granted` records
-    /// a fire of `sets` holds already pay the copies those owe.
-    pub fn checkpoint_short(&self, saves: usize, sets: &[RsWorkingSetId], granted: u32) -> usize {
+    /// state is written in place and nothing is kept.
+    pub fn checkpoint_room(&self, saves: usize) -> bool {
         if self.slots.capacity() == 0 {
-            return 0;
+            return true;
         }
         let owed = self
             .refs
             .iter()
             .filter(|&(&id, &count)| count > 1 && !self.is_page(id) && !self.is_host(id))
             .count();
-        let paid = self.shared_outside(sets.iter().copied()).slots.min(granted);
-        (owed + saves).saturating_sub(self.slots.available() + paid as usize)
+        self.slots.available() >= owed + saves
     }
 
     /// Keeps `snapshot`, a hidden working set no process holds, as `key`.

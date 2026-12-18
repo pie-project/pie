@@ -274,7 +274,6 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         &[],
         &[],
         &rs_ids,
-        0,
         || Ok(plan.clone()),
     )
     .await

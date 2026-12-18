@@ -434,7 +434,7 @@ async fn a_fire_prepared_and_never_submitted_fails_its_pipeline() {
     ) -> Unfired {
         let none = || Ok(rs::RsPlan::Groups(Vec::new()));
         let id = uuid::Uuid::new_v4();
-        let reserved = reserve(ctx, (model, 0), stores, id, failure, &[], &[], &[], 0, none);
+        let reserved = reserve(ctx, (model, 0), stores, id, failure, &[], &[], &[], none);
         reserved.await.unwrap().unfired
     }
     /// A piece prepared as a pass prepares one, whose call then asks
@@ -522,7 +522,6 @@ async fn a_fire_prepared_and_never_submitted_fails_its_pipeline() {
         &[],
         &[],
         &[],
-        0,
         refused,
     );
     assert!(reserved.await.is_err());

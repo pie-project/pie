@@ -14,10 +14,6 @@ const PAGE: u32 = 4;
 /// engine slot of its own, `engine`), and that process.
 fn device(engine: usize, pages: usize) -> (usize, Stores, TestContext) {
     let model = crate::store::registry::register_model(PAGE, &[pages], &[1]);
-    device_of(engine, model)
-}
-
-fn device_of(engine: usize, model: usize) -> (usize, Stores, TestContext) {
     let stores = crate::store::registry::get(model, 0);
     let planner = crate::planner::ResidencyPlanner::new(Arc::new(
         crate::planner::RegistryPool::new(model, 0, false),
@@ -73,8 +69,8 @@ async fn fire(
         .collect();
     let failure = PipelineFailure::default();
     let none = || Ok(rs::RsPlan::Groups(Vec::new()));
-    let (on, id) = ((model, 0), uuid::Uuid::new_v4());
-    let asked = reserve(ctx, on, stores, id, &failure, &sets, &[], &[], 0, none);
+    let id = uuid::Uuid::new_v4();
+    let asked = reserve(ctx, (model, 0), stores, id, &failure, &sets, &[], &[], none);
     tokio::time::timeout(std::time::Duration::from_secs(5), asked)
         .await
         .expect("answered at once, never parked")
@@ -119,87 +115,4 @@ async fn a_lane_whose_prefix_and_rows_pass_the_device_is_refused_at_once() {
     // Asked alone, two of its pages fit beside what it holds.
     let fits = fire(&mut ctx, model, &stores, &[(&lane, 6..8)]).await;
     drop(fits.expect("eight of eight").unfired.submitted());
-}
-
-/// A save of 65 chunks inside a reply's fire goes only where no room stands
-/// free and no idle save gives it; the reply neither waits nor loses its own.
-#[tokio::test(flavor = "current_thread")]
-async fn a_save_inside_a_fire_never_holds_up_the_reply() {
-    use crate::store::shared::{SharedPool, tests::windowed::windowed_facts};
-    use futures::FutureExt;
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    // Chunks past the reply's own, another queued, the idle save, saves kept.
-    let cases = [
-        (60, false, "none", 0),
-        (65, true, "none", 1),
-        (65, false, "apart", 1),
-        (65, false, "shared", 0),
-        (65, false, "read", 0),
-    ];
-    for (at, (spare, queued, idle, kept)) in cases.into_iter().enumerate() {
-        let mut facts = windowed_facts();
-        facts.record_bytes = 65 * facts.chunk_bytes;
-        (facts.segments.committed, facts.segments.max) = (1, 1);
-        facts.weights.clear();
-        facts.shapes[1].kind = ::engine::chunk::SlotKind::Fixed { pieces: 65 };
-        facts.shapes[1].role = ::engine::chunk::SlotRole::Ring;
-        (facts.shapes[1].slots_per_chunk, facts.shapes[1].slot_bytes) = (1, facts.chunk_bytes);
-        facts.windowed.truncate(1);
-        (facts.windowed[0].window, facts.windowed[0].bytes) = (1024, facts.record_bytes);
-        facts.total_chunks = facts.act_chunks_max() + 5 + 65 + spare;
-        facts.segment_chunks = facts.total_chunks;
-        let held = crate::store::registry::EngineStores {
-            shared: Some(Arc::new(Mutex::new(SharedPool::new(&facts, 1024).unwrap()))),
-            ..Default::default()
-        };
-        let model = crate::store::registry::register_model_with_chunks(16, &[held]);
-        let (model, stores, mut ctx) = device_of(101 + at, model);
-        let lane = set(model, &stores, 64, 59);
-        let written = |landed: bool| {
-            let mut rs = stores.rs.lock().unwrap();
-            let state = rs.create_working_set(crate::store::rs::RsGeometry {
-                state_size: facts.record_bytes,
-                buffer_page_tokens: 16,
-            });
-            let first = rs::prepare(&mut rs, state, 944).unwrap();
-            rs::settle(&mut rs, first.txn.filter(|_| landed));
-            state
-        };
-        let state = written(true);
-        let fork = || (stores.rs.lock().unwrap()).checkpoint_ahead(state).unwrap();
-        let keep = |save| (stores.rs.lock().unwrap()).keep(save, Default::default(), None);
-        match idle {
-            "apart" | "read" => keep(written(idle == "apart")),
-            "shared" => keep(fork().unwrap()),
-            _ => {}
-        }
-        let planner = crate::planner::planner_of(ctx.id).unwrap();
-        let [mut page, mut ask] = [crate::planner::Demand::default(); 2];
-        (page.kv_pages, ask.rs.slots) = (1, 2);
-        // A running reply: its own pages never wait behind a newcomer's ask.
-        drop(planner.grant_now(ctx.id, page).unwrap());
-        let other = uuid::Uuid::new_v4();
-        planner.register(other);
-        let waiting = &mut Box::pin(planner.acquire(other, other, ask));
-        assert!(!queued || waiting.now_or_never().is_none());
-        let (on, id, fail) = ((model, 0), ctx.id, PipelineFailure::default());
-        let (sets, ids) = ([(&lane, Written::Span(59..64))], [state]);
-        let plan = || {
-            Ok(rs::RsPlan::Groups(vec![rs::GroupPlan {
-                lanes: vec![0],
-                writes: None,
-                fold: rs::GroupFold::Host(80),
-                snapshots: vec![64],
-                beams: false,
-            }]))
-        };
-        let ask = reserve(&mut ctx, on, &stores, id, &fail, &sets, &[], &ids, 0, plan);
-        let reserved = ask
-            .now_or_never()
-            .unwrap_or_else(|| panic!("case {at} waits"));
-        let reserved = reserved.expect("goes on");
-        assert_eq!(reserved.rs.snapshots.len(), kept, "case {at}");
-        let stands = stores.rs.lock().unwrap().holds_checkpoints();
-        assert_eq!(stands, ["shared", "read"].contains(&idle), "case {at}");
-    }
 }
