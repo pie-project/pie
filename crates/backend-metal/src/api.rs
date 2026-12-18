@@ -416,8 +416,6 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
 #[must_use]
 pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder> {
     const DERIVED_PATCH_CEILING: u32 = 4096;
-    // Qwen vision merges a 2 × 2 block of patches into one token.
-    const PATCHES_PER_TOKEN: u32 = 4;
 
     let declares_patches = trace.values.iter().any(|decl| {
         matches!(&decl.ty, poem_ir::Ty::Tensor { shape, .. }
@@ -430,9 +428,10 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
     let max_patches = budgets
         .max_patches
         .unwrap_or_else(|| {
+            let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens
-                .saturating_mul(PATCHES_PER_TOKEN)
+                .saturating_mul(block.saturating_pow(2))
                 .min(DERIVED_PATCH_CEILING)
         })
         .max(PATCH_LATTICE_FLOOR);
