@@ -138,6 +138,9 @@ pub struct Facts {
     /// states no head.
     #[serde(default)]
     pub draft_depth: Option<u32>,
+    /// The model's trunk may take one picture across several fires.
+    #[serde(default)]
+    pub split_picture_rows: bool,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,

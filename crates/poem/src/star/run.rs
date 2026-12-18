@@ -25,6 +25,7 @@ pub struct ImageSpec {
     pub patch: u32,
     pub block: u32,
     pub mrope: bool,
+    pub split_rows: bool,
     pub prefix: String,
     pub placeholder: String,
     pub suffix: String,
@@ -54,6 +55,10 @@ impl ImageSpec {
             patch: int("patch")?,
             block: int("block")?,
             mrope: field("mrope")?.to_bool(),
+            split_rows: image
+                .get_attr("split_rows", heap)
+                .map_err(error)?
+                .is_some_and(|value| value.to_bool()),
             prefix: text("prefix")?,
             placeholder: text("placeholder")?,
             suffix: text("suffix")?,
@@ -310,6 +315,7 @@ impl Package {
         name: &str,
         platform: Platform,
     ) -> anyhow::Result<Trace> {
+        let image = self.image(id, deploy)?;
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let m = self.layout(id, deploy, &module, &mut eval)?;
@@ -322,7 +328,7 @@ impl Package {
                      handle where the forward reads or writes it"
                 );
             }
-            let trace = if states.is_empty() {
+            let mut trace = if states.is_empty() {
                 traced(name, StateRows::default(), &mut eval, m, platform)?
             } else {
                 let first = crate::star::state::provisional(&states)?;
@@ -330,6 +336,7 @@ impl Package {
                 let spec = crate::star::state::lowered(&states, &first)?;
                 traced(name, spec, &mut eval, m, platform)?
             };
+            trace.facts.split_picture_rows = image.is_some_and(|image| image.split_rows);
             if let Some(factor) = deploy.yarn
                 && !stretched(&trace)
             {

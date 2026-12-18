@@ -1511,6 +1511,7 @@ def media(c, deploy):
         patch = patch,
         block = merge,
         mrope = True,
+        split_rows = True,
         prefix = "<|vision_start|>",
         placeholder = "<|image_pad|>",
         suffix = "<|vision_end|>",

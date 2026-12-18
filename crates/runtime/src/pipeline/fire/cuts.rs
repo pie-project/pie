@@ -17,6 +17,7 @@ pub(super) struct MediaSpan {
 pub(super) struct MediaCutCaps {
     pub(super) max_images: u32,
     pub(super) max_patch_rows: u32,
+    pub(super) split_rows: bool,
 }
 
 /// Builds sorted lane-0 [`MediaSpan`]s from `matched` after `supplied` prefix
@@ -122,10 +123,8 @@ pub(super) fn host_cuts_from(
 }
 
 /// [`host_cuts_from`] with explicit lane-0 media spans and per-fire media caps.
-/// Never splits inside any span `[span.start, span.end)`; cuts at page
-/// boundaries before the first media span (so prefix pages seal) and at page or
-/// span boundaries thereafter so any pass whose individual spans fit is cut
-/// into fire-sized pieces.
+/// Cuts at page boundaries before the first media span (so prefix pages seal).
+/// Picture rows can share those cuts when the model allows splitting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn host_cuts_from_with_media(
     req: &crate::engine::FireRequest,
@@ -212,11 +211,13 @@ pub(super) fn host_cuts_from_with_media(
         from = pre_media_end;
     }
 
-    // Phase 2: greedily cut the media-bearing tail at page or span boundaries,
-    // never splitting inside a span and keeping each piece within `share` and
-    // `caps` whenever every single span fits.
+    // Phase 2: keep each piece within `share` and `caps` whenever each
+    // span's full tower fits. Preserve indivisible spans.
     let inside_span = |pos: u32| -> Option<MediaSpan> {
-        spans.iter().copied().find(|s| s.start < pos && pos < s.end)
+        spans
+            .iter()
+            .copied()
+            .find(|s| !caps.split_rows && s.start < pos && pos < s.end)
     };
     while from < rows {
         let row_limit = if share > 0 {
@@ -442,15 +443,8 @@ pub(super) fn apply_piece_media(
 ) {
     let piece_matched: Vec<crate::pipeline::media::MatchedRun> = matched
         .iter()
-        .filter(|run| {
-            run.lane == 0 && run.anchor >= from && run.anchor.saturating_add(run.rows) <= to
-        })
-        .map(|run| crate::pipeline::media::MatchedRun {
-            lane: 0,
-            anchor: run.anchor - from,
-            rows: run.rows,
-            span: std::sync::Arc::clone(&run.span),
-        })
+        .filter(|run| run.lane == 0 && run.anchor < to && from < run.anchor + run.rows)
+        .cloned()
         .collect();
     let full_mrope: Option<&[i32]> = full
         .media
@@ -471,17 +465,12 @@ pub(super) fn apply_piece_media(
         return;
     }
 
-    let piece_rows = to.saturating_sub(from);
-    let piece_base = piece_req
-        .lanes
-        .first()
-        .map_or(0, |l| l.positions.first().copied().unwrap_or(l.kv.held));
-    piece_req.media =
-        crate::pipeline::media::lane_media(&piece_matched, &[piece_rows], &[piece_base]);
-    if let Some(token_positions) = full_mrope
-        && let Some(media) = piece_req.media.first_mut()
-    {
-        media.token_positions = token_positions[3 * from as usize..3 * to as usize].to_vec();
+    piece_req.media = crate::pipeline::media::lane_media(&piece_matched, &[], &[]);
+    for media in &mut piece_req.media {
+        crate::pipeline::media::clip_routes(&mut media.routes, from, to);
+        if let Some(token_positions) = full_mrope {
+            media.token_positions = token_positions[3 * from as usize..3 * to as usize].to_vec();
+        }
     }
 }
 

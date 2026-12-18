@@ -15,6 +15,46 @@ fn cut_every_case() {
     the_rest_of_a_pass_is_cut_again_wider();
 }
 
+#[test]
+fn large_picture_lands_its_last_row_without_renumbering() {
+    let mut req = prefill_lane(0, 156, 16);
+    let matched = [crate::pipeline::media::MatchedRun {
+        lane: 0,
+        anchor: 16,
+        rows: 129,
+        span: synthetic_media_span(129, 516),
+    }];
+    req.media = crate::pipeline::media::lane_media(&matched, &[156], &[0]);
+    let cuts = host_cuts_from_with_media(
+        &req,
+        true,
+        64,
+        16,
+        &[],
+        0,
+        0,
+        &media_spans_from_matched(&matched, 0),
+        MediaCutCaps {
+            max_images: 1,
+            max_patch_rows: 516,
+            split_rows: true,
+        },
+    );
+    assert_eq!(cuts, [(0, 16), (16, 80), (80, 144), (144, 156)]);
+    let mut piece = rows_of_lanes(&req, &[Some((144, 156))], true, 16);
+    apply_piece_media(&mut piece, &req, &matched, 144, 156);
+    assert_eq!(piece.media[0].rows, [516]);
+    assert_eq!(piece.media[0].routes[128], 0);
+    assert_eq!(
+        piece.media[0].routes.iter().filter(|&&r| r != -1).count(),
+        1
+    );
+    assert_eq!(
+        piece.media[0].token_positions,
+        req.media[0].token_positions[432..468]
+    );
+}
+
 /// A raise landing mid-pass: what is left from the last cut is cut at
 /// the wider share, on the same page boundaries and checkpoint rows.
 fn the_rest_of_a_pass_is_cut_again_wider() {
@@ -207,6 +247,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         let caps = MediaCutCaps {
             max_images: 16,
             max_patch_rows: 4096,
+            split_rows: false,
         };
         let cuts = host_cuts_from_with_media(&req, true, 512, 16, &[], 0, 0, &spans, caps);
         assert!(
@@ -282,6 +323,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         MediaCutCaps {
             max_images: 16,
             max_patch_rows: 512,
+            split_rows: false,
         },
     );
     assert!(
@@ -329,27 +371,79 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
     assert_eq!(wide_cuts.last().unwrap().1, 260);
 }
 
+const MEDIA_LIMITS: crate::engine::SchedulerLimits = crate::engine::SchedulerLimits {
+    max_forward_requests: 8,
+    max_forward_tokens: 512,
+    max_page_refs: 64,
+    max_context: 4096,
+    prefill_rows: 512,
+    prefill_lanes: 4,
+    max_readouts: 8,
+    readout_store: 8,
+    max_replayed_rows: 0,
+    max_images: 16,
+    max_patch_rows: 4096,
+    max_clips: 4,
+    max_voxel_rows: 1024,
+    shapes: None,
+};
+
+#[test]
+fn a_refused_picture_does_not_charge_the_pipelines_retry() {
+    let mut req = prefill_lane(0, 1100, 16);
+    req.lanes[0].readout = ::engine::Readout::Rows(vec![10]);
+    let matched = [crate::pipeline::media::MatchedRun {
+        lane: 0,
+        anchor: 10,
+        rows: 1024,
+        span: synthetic_media_span(1024, 4096),
+    }];
+    req.media = crate::pipeline::media::lane_media(&matched, &[1100], &[0]);
+    let pipeline = Pipeline::new();
+    let submit = |req: &crate::engine::FireRequest| -> Result<Option<u64>, String> {
+        admit_pass_media(req, &matched, &MEDIA_LIMITS, true)?;
+        let cuts = pass_pieces_with_media(
+            req,
+            true,
+            true,
+            512,
+            16,
+            &[],
+            &[],
+            &media_spans_from_matched(&matched, 0),
+            MediaCutCaps {
+                max_images: 1,
+                max_patch_rows: 4096,
+                split_rows: true,
+            },
+        );
+        let fits = admit_cut_width(
+            &matched,
+            MEDIA_LIMITS.max_forward_tokens,
+            widest_piece_rows(&cuts),
+        )?;
+        Ok(fits.then(|| charge_cut_output(&pipeline, req.readouts() as u64)))
+    };
+    let refusal = submit(&req).expect_err("the program pins the whole picture to its final fire");
+    assert!(
+        refusal.contains("1024 token rows") && refusal.contains("can never fit"),
+        "{refusal}"
+    );
+
+    req.lanes[0].readout = ::engine::Readout::Last;
+    assert_eq!(
+        submit(&req),
+        Ok(Some(1)),
+        "only the accepted retry charges output"
+    );
+}
+
 /// Impossible requests (a single indivisible image span > `max_forward_tokens`
 /// or `max_patch_rows`, > `max_images`, or oversized voxel clips) are refused
 /// at admission by name with `"can never fit"` (HTTP 400), ahead of cutting
 /// and firing, while legal multi-image requests are admitted.
 fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
-    let limits = crate::engine::SchedulerLimits {
-        max_forward_requests: 8,
-        max_forward_tokens: 512,
-        max_page_refs: 64,
-        max_context: 4096,
-        prefill_rows: 512,
-        prefill_lanes: 4,
-        max_readouts: 8,
-        readout_store: 8,
-        max_replayed_rows: 0,
-        max_images: 16,
-        max_patch_rows: 4096,
-        max_clips: 4,
-        max_voxel_rows: 1024,
-        shapes: None,
-    };
+    let limits = MEDIA_LIMITS;
 
     // 1. Legal 8 x 64px request (total 1143 rows > 512, but each span is 64 <= 512).
     let req_legal = prefill_lane(0, 1143, 16);
@@ -361,7 +455,10 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
             span: synthetic_media_span(64, 256),
         })
         .collect();
-    assert_eq!(admit_pass_media(&req_legal, &matched_8, &limits), Ok(()));
+    assert_eq!(
+        admit_pass_media(&req_legal, &matched_8, &limits, false),
+        Ok(())
+    );
 
     // 2. Single indivisible image span of 1024 token rows > 512 fire rows.
     let req_huge = prefill_lane(0, 1100, 16);
@@ -371,7 +468,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         rows: 1024,
         span: synthetic_media_span(1024, 4096),
     }];
-    let err = admit_pass_media(&req_huge, &matched_huge, &limits).unwrap_err();
+    let err = admit_pass_media(&req_huge, &matched_huge, &limits, false).unwrap_err();
     assert!(
         err.contains("1024") && err.contains("512") && err.contains("can never fit"),
         "{err}"
@@ -387,7 +484,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
             span: synthetic_media_span(64, 256),
         })
         .collect();
-    let err = admit_pass_media(&req_17, &matched_17, &limits).unwrap_err();
+    let err = admit_pass_media(&req_17, &matched_17, &limits, true).unwrap_err();
     assert!(
         err.contains("17 images") && err.contains("16") && err.contains("can never fit"),
         "{err}"
@@ -400,7 +497,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         rows: 256,
         span: synthetic_media_span(256, 5000),
     }];
-    let err = admit_pass_media(&req_legal, &matched_patch, &limits).unwrap_err();
+    let err = admit_pass_media(&req_legal, &matched_patch, &limits, false).unwrap_err();
     assert!(
         err.contains("5000") && err.contains("4096") && err.contains("can never fit"),
         "{err}"
@@ -413,7 +510,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         clips: vec![[1, 4, 4]; 5],
         payload: Vec::new(),
     });
-    let err = admit_pass_media(&req_vox_clips, &[], &limits).unwrap_err();
+    let err = admit_pass_media(&req_vox_clips, &[], &limits, false).unwrap_err();
     assert!(
         err.contains("5 voxel clips") && err.contains("4") && err.contains("can never fit"),
         "{err}"
@@ -425,7 +522,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         clips: vec![[8, 16, 16]],
         payload: Vec::new(),
     });
-    let err = admit_pass_media(&req_vox_huge, &[], &limits).unwrap_err();
+    let err = admit_pass_media(&req_vox_huge, &[], &limits, false).unwrap_err();
     assert!(
         err.contains("2048") && err.contains("1024") && err.contains("can never fit"),
         "{err}"

@@ -442,6 +442,10 @@ impl Model {
         self.image.as_ref()
     }
 
+    pub(crate) fn splits_picture_rows(&self) -> bool {
+        self.facts.split_picture_rows
+    }
+
     /// The size a `h` × `w` still is framed to before the tower reads it.
     pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32)> {
         let d = &self.deployment;

@@ -86,6 +86,17 @@ pub use engine::fire::StepMedia as LaneMedia;
 
 const PATCH_ROUTE_DROP: i32 = -1;
 
+pub fn clip_routes(routes: &mut [i32], from: u32, to: u32) {
+    let (from, to) = (from as i32, to as i32);
+    for row in routes {
+        *row = if (from..to).contains(row) {
+            *row - from
+        } else {
+            PATCH_ROUTE_DROP
+        };
+    }
+}
+
 fn runs_of(tokens: &[u32], pad: u32) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let mut i = 0usize;

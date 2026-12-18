@@ -444,6 +444,9 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
     let max_patches = budgets
         .max_patches
         .unwrap_or_else(|| {
+            if trace.facts.split_picture_rows {
+                return DERIVED_PATCH_CEILING;
+            }
             budgets
                 .max_tokens
                 .saturating_mul(PATCHES_PER_TOKEN)
