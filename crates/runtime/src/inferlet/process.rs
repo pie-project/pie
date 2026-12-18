@@ -143,6 +143,13 @@ pub(crate) struct Seat {
     exec: Option<OrderedPermit>,
 }
 
+impl Seat {
+    pub(crate) fn release_immediately(&mut self) {
+        drop(self.exec.take());
+        return_bind_permit(self.bind.take(), BindRelease::Immediate);
+    }
+}
+
 impl Drop for Seat {
     fn drop(&mut self) {
         release_bind_permit(self.bind.take());
@@ -203,8 +210,7 @@ pub(crate) async fn take_seat(
         } {
             return Some(seat);
         }
-        drop(seat.exec.take());
-        return_bind_permit(seat.bind.take(), BindRelease::Immediate);
+        seat.release_immediately();
         if !wait(true).await {
             return None;
         }
