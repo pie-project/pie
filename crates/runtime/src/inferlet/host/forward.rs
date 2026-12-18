@@ -2333,7 +2333,8 @@ mod tests {
             rows: 1024,
             span: huge,
         }];
-        let err = crate::pipeline::fire::admit_pass_media(&req, &matched, &limits).unwrap_err();
+        let err =
+            crate::pipeline::fire::admit_pass_media(&req, &matched, &limits, false).unwrap_err();
         assert!(
             err.contains("indivisible media span")
                 && err.contains("1024")

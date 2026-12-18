@@ -1,6 +1,9 @@
 //! Submitting a pass or a frame: its lanes, folds and pieces, and closing the pipeline.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
+use crate::pipeline::media::MatchedRun;
 
 pub(super) type Anyhow<T> = anyhow::Result<T>;
 
@@ -561,6 +564,46 @@ pub(super) fn scan_lane_media(
     Ok(matched)
 }
 
+/// Check picture width before checking what the pieces replay.
+pub(super) fn checked_piece_width(
+    cuts: &[Vec<Option<(u32, u32)>>],
+    matched: &[MatchedRun],
+    capacity: usize,
+) -> Result<usize, String> {
+    let widest = cuts
+        .iter()
+        .map(|piece| {
+            piece
+                .iter()
+                .flatten()
+                .map(|&(from, to)| (to - from) as usize)
+                .sum()
+        })
+        .max()
+        .unwrap_or(0);
+    if capacity > 0 && widest > capacity {
+        for run in matched {
+            let end = run.anchor.saturating_add(run.rows);
+            for piece in cuts {
+                if let Some(Some((from, to))) = piece.get(run.lane as usize) {
+                    let overlap = (*to).min(end).saturating_sub((*from).max(run.anchor));
+                    if overlap as usize > capacity {
+                        return Err(picture_width_refusal(overlap, capacity));
+                    }
+                }
+            }
+        }
+    }
+    Ok(widest)
+}
+
+fn picture_width_refusal(rows: u32, capacity: usize) -> String {
+    format!(
+        "pipeline: indivisible media span of {rows} token rows exceeds the {capacity} tokens a fire \
+         holds — this request can never fit on this engine"
+    )
+}
+
 /// Refuses at admission any pass whose media spans or voxel clips can never
 /// fit a fire on `limits`:
 /// - more images than `limits.max_images`,
@@ -569,12 +612,13 @@ pub(super) fn scan_lane_media(
 /// - more voxel clips than `limits.max_clips`, or any single clip / voxel pass
 ///   exceeding `limits.max_voxel_rows`.
 ///
-/// Checked ahead of cutting and firing so impossible requests fail by name
+/// Checked before reserving pages so impossible requests fail by name
 /// (client 400) rather than tripping mid-serve fire-size errors.
 pub(crate) fn admit_pass_media(
     req: &crate::engine::FireRequest,
     matched: &[crate::pipeline::media::MatchedRun],
     limits: &crate::engine::SchedulerLimits,
+    split_rows: bool,
 ) -> Result<(), String> {
     let total_images = if !matched.is_empty() {
         matched.len()
@@ -592,12 +636,9 @@ pub(crate) fn admit_pass_media(
         ));
     }
     for run in matched {
-        if limits.max_forward_tokens > 0 && run.rows as usize > limits.max_forward_tokens {
-            return Err(format!(
-                "pipeline: indivisible media span of {} token rows exceeds the {} tokens a fire \
-                 holds — this request can never fit on this engine",
-                run.rows, limits.max_forward_tokens
-            ));
+        let capacity = limits.max_forward_tokens;
+        if !split_rows && capacity > 0 && run.rows as usize > capacity {
+            return Err(picture_width_refusal(run.rows, capacity));
         }
         if limits.max_patch_rows > 0 && run.span.rows as usize > limits.max_patch_rows {
             return Err(format!(
@@ -950,8 +991,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .collect();
             req.media = crate::pipeline::media::lane_media(&matched, &lane_rows, &lane_base);
         }
-        if let Ok(spec) = crate::engine::get_spec(ws.engine)
-            && let Err(refusal) = admit_pass_media(&req, &matched, &spec.limits)
+        let spec = crate::engine::get_spec(ws.engine).ok();
+        let split_images = carries_media
+            && !fire_wide_mask
+            && spec.as_ref().is_some_and(|spec| spec.kind == "metal")
+            && matches!(req.lanes.as_slice(), [lane] if lane.mask.is_none())
+            && crate::model::model().splits_picture_rows();
+        if let Some(spec) = &spec
+            && let Err(refusal) = admit_pass_media(&req, &matched, &spec.limits, split_images)
         {
             return Ok(Err(refusal));
         }
@@ -1226,26 +1273,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 ::engine::Readout::Rows(rows) => rows.len() as u64,
             })
             .collect();
-        crate::policy::report(crate::policy::Event::Fired(
-            pid,
-            full.lanes.iter().map(|lane| lane.tokens.len() as u64).sum(),
-            read_outs.iter().sum(),
-        ));
-        // What the request's output limit leaves the lanes past this pass
-        // (a sequence's: a beam group's lanes read out a row each).
-        let read_out = read_outs.iter().copied().max().unwrap_or(0);
-        let read = ctx
-            .resources()
-            .get(&this)?
-            .read_out
-            .fetch_add(read_out, std::sync::atomic::Ordering::Relaxed)
-            + read_out;
-        let rows_left = ctx
-            .max_tokens()
-            .map(|most| u32::try_from(most.saturating_sub(read)).unwrap_or(u32::MAX));
-        for lane in &mut full.lanes {
-            lane.rows_left = rows_left;
-        }
         if pass_slots.is_some() && shares {
             // It looked, so what it found is measured, nothing included.
             ctx.note_cached(u64::from(supplied));
@@ -1278,13 +1305,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
             })
             .collect();
         let lane0_spans = media_spans_from_matched(&matched, supplied);
-        let media_caps = crate::engine::get_spec(engine).map_or_else(
-            |_| MediaCutCaps::default(),
-            |spec| MediaCutCaps {
+        let media_caps = spec
+            .as_ref()
+            .map_or_else(MediaCutCaps::default, |spec| MediaCutCaps {
                 max_images: u32::try_from(spec.limits.max_images).unwrap_or(u32::MAX),
                 max_patch_rows: u32::try_from(spec.limits.max_patch_rows).unwrap_or(u32::MAX),
-            },
-        );
+                split_rows: split_images,
+            });
         let keyed_after_map = keyed.saturating_sub(supplied);
         // Where the pass keeps its state: the checkpoint rows it reaches,
         // floored to whole pages it keys, each the end of a fire of its own.
@@ -1371,17 +1398,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
             checkpoints: &checkpoints,
             snapshots,
         };
-        let whole_compact = scratch.compact(&stores, &full, &whole, &frozen, false);
-        if let Err(refusal) = replay_rung(
-            &stores,
-            engine,
-            FireRows { own: 0, carried },
-            replayed,
-            piece_lanes(&whole),
-            whole_compact,
-        ) {
-            return Ok(Err(refusal));
-        }
         let wanted = prefill_want(rows_total, engine).max(carried);
         // What its fires take of the rung: a lone row carrying more than
         // itself asks as a wider pass does.
@@ -1399,6 +1415,24 @@ pub async fn submit_pass_stamped<C: FireContext>(
             &lane0_spans,
             media_caps,
         );
+        let capacity = spec
+            .as_ref()
+            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens);
+        let widest_rows = match checked_piece_width(&cuts, &pass_matched, capacity) {
+            Ok(rows) => rows,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let whole_compact = scratch.compact(&stores, &full, &whole, &frozen, false);
+        if let Err(refusal) = replay_rung(
+            &stores,
+            engine,
+            FireRows { own: 0, carried },
+            replayed,
+            piece_lanes(&whole),
+            whole_compact,
+        ) {
+            return Ok(Err(refusal));
+        }
         if let Err(refusal) = every_lane_in_last_piece(&cuts, full.lanes.len()) {
             return Ok(Err(refusal));
         }
@@ -1425,35 +1459,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
         } else {
             (wanted, rung_ask)
         };
-        // The process holds the ask past this pass (an inferlet feeding a
-        // prompt in several passes lowers nothing between them); a pass of a
-        // few rows says its process asks nothing, unless it carries more.
-        let pass_rows = pieces
-            .iter()
-            .map(|rows| rows.carried as usize)
-            .max()
-            .unwrap_or(0)
-            .max(rows_total);
-        crate::store::shared::hold_for_process(
-            pid,
-            engine,
-            (pass_rows > RUNG_WANT_FROM).then_some(wanted),
-        );
         // What one fire would run past what a fire holds is refused here, by
         // name, rather than by the scheduler's row count.
-        let capacity = crate::engine::get_spec(engine)
-            .map_or(usize::MAX, |spec| spec.limits.max_forward_tokens);
-        let widest_rows: usize = cuts
-            .iter()
-            .map(|piece| {
-                piece
-                    .iter()
-                    .flatten()
-                    .map(|&(from, to)| (to - from) as usize)
-                    .sum()
-            })
-            .max()
-            .unwrap_or(0);
         if widest_rows > capacity {
             let mut why: Vec<&str> = Vec::new();
             if cuts.len() > 1 || (cuttable && separable_rows(&full)) {
@@ -1493,6 +1500,39 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     why.join("; ")
                 ),
             )));
+        }
+        // The process holds the ask past this pass (an inferlet feeding a
+        // prompt in several passes lowers nothing between them); a pass of a
+        // few rows says its process asks nothing, unless it carries more.
+        let pass_rows = pieces
+            .iter()
+            .map(|rows| rows.carried as usize)
+            .max()
+            .unwrap_or(0)
+            .max(rows_total);
+        crate::store::shared::hold_for_process(
+            pid,
+            engine,
+            (pass_rows > RUNG_WANT_FROM).then_some(wanted),
+        );
+        // A sequence's output limit counts one lane of a beam group.
+        let read_out = read_outs.iter().copied().max().unwrap_or(0);
+        let read = ctx
+            .resources()
+            .get(&this)?
+            .read_out
+            .fetch_add(read_out, Ordering::Relaxed)
+            + read_out;
+        crate::policy::report(crate::policy::Event::Fired(
+            pid,
+            rows_total as u64 + u64::from(supplied),
+            read_outs.iter().sum(),
+        ));
+        let rows_left = ctx
+            .max_tokens()
+            .map(|most| u32::try_from(most.saturating_sub(read)).unwrap_or(u32::MAX));
+        for lane in &mut full.lanes {
+            lane.rows_left = rows_left;
         }
         // The pieces in frames of their own, in the order they are cut, so
         // the pieces of concurrent prompts seal together.
@@ -1631,7 +1671,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 if !pass_matched.is_empty()
                     && let Some((from, to)) = piece.first().copied().flatten()
                 {
-                    apply_piece_media(&mut rows, &full, &pass_matched, from, to);
+                    apply_piece_media(&mut rows, &pass_matched, from, to);
                 }
                 let kept: Vec<usize> = piece
                     .iter()
