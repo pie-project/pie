@@ -168,8 +168,8 @@ pub(crate) fn load_model_engines(
     let shard_snapshot_dir = user_cfg
         .runtime
         .snapshot_dir
-        .as_ref()
-        .map(|d| d.join("shards"));
+        .as_deref()
+        .map(shard::local_snapshot_dir);
     let mut group_engines: Vec<GroupEngine> = Vec::with_capacity(topology.len());
     let frames_in_flight = u8::try_from(user_cfg.runtime.dispatch_depth(0)).unwrap_or(u8::MAX);
     for (group_idx, group) in topology.iter().enumerate() {

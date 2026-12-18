@@ -243,7 +243,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         .profile
         .clone()
         .unwrap_or_else(|| cfg.cache_dir.join("profiles"));
-    let shard_snapshot_dir = cfg.snapshot_dir.as_ref().map(|d| d.join("shards"));
+    let shard_snapshot_dir = cfg.snapshot_dir.as_deref().map(shard::local_snapshot_dir);
 
     let _ = (
         &cfg.device,
