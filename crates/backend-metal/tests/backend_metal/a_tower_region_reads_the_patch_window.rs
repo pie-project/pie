@@ -374,6 +374,11 @@ fn a_narrow_text_fire_fits_its_image_patches() {
     assert_eq!(limits.max_images, limits.max_patch_rows / 64);
     let tight = load(310, None).expect("the default patch limit shrinks to fit");
     assert!(tight.caps.limits.max_patch_rows < limits.max_patch_rows);
+    assert!(
+        tight.caps.limits.max_patch_rows <= tight.caps.limits.max_tokens,
+        "the retried patch limit exceeds the fitted text width: {:?}",
+        tight.caps.limits
+    );
     assert!(matches!(
         load(310, Some(limits.max_patch_rows)),
         Err(engine::Error::DoesNotFit { .. })
