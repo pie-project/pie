@@ -84,6 +84,15 @@ pub fn should_mma(head_dim: u32, tuning: &Tuning) -> bool {
     tuning.sdpa_mma() && (head_dim == MMA_HEAD_DIM || MMA_WIDE.iter().any(|w| w.0 == head_dim))
 }
 
+/// The row counts where one request's attention may change its kernel under
+/// `tuning`: a load's walk visits each beside the matmul bands.
+pub fn row_starts(tuning: &Tuning) -> Vec<u32> {
+    let (mpp, split) = (tuning.sdpa_mpp_rows(), super::split::ROWS);
+    let tile = tuning.sdpa_tile_rows_per_request();
+    let mpp = [mpp.from, mpp.direct_from, mpp.paired_below];
+    [&[tile, split.start, split.end][..], &mpp].concat()
+}
+
 fn as_decode(plan: &PrefillPlan, mask: Tensor) -> DecodePlan {
     DecodePlan {
         positions: plan.positions,
@@ -397,7 +406,6 @@ pub fn decode_with_scratch(
     partials: &dyn Fn(u32, u32) -> Option<Tensor>,
 ) -> Result<(), Error> {
     if tuning.sdpa_split_bf16()
-        && q.rows >= 8
         && super::split::try_tables(
             ctx,
             q,
