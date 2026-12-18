@@ -621,6 +621,7 @@ def gemma4(c):
     return program(
         s,
         forward,
+        drafting = ["assistant", "draft", "dflash"],
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],

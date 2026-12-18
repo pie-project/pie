@@ -340,6 +340,7 @@ def hunyuan4(c):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if drafts else {},

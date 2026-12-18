@@ -605,6 +605,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         }],
         cover_hints: vec![],
         banks: vec![],
+        drafting: Default::default(),
         ragged_axes: vec![],
     };
 

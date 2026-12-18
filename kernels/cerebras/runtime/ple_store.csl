@@ -1,4 +1,4 @@
-// wafer/ple_gemma.csl: a PE outside the units and the head: routes only, or a PLE storage PE.
+// wafer/ple_store.csl: a PE outside the units and the head: routes only, or a PLE storage PE.
 // Storage: the per-layer-input values (f16) of token ids [t0, t0 + NT), LV values a token (its
 // weight column's for every unit below it, top unit first), token-major. Each step it takes the
 // winning id from its row's TB (-1 on a launch's last step); the owner turns its PB route to its

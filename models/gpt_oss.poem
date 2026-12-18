@@ -189,6 +189,7 @@ def gpt_oss(c):
     return program(
         s,
         forward,
+        drafting = ["dflash"],
         parts = {"dflash": "dflash"} if d != None else {},
         precisions = precisions,
     )
