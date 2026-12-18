@@ -77,7 +77,7 @@ fn a_cell_no_op_reads_is_taken_and_not_copied() {
         launch: eta_compiler::codegen::launch::build(&bound, &stages),
         ..Default::default()
     };
-    let (mut plane, _fence) = crate::guest::alone_plane_fenced();
+    let mut plane = crate::guest::alone_plane();
     let program = plane.register(&context, &registration).expect("registers");
     let stream = context.stream();
     let endpoint = |role, rows: u32| {

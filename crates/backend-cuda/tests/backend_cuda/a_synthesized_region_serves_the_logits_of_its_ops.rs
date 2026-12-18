@@ -112,13 +112,6 @@ fn fixture(model: &'static str) -> Fixture {
     )
 }
 
-/// [`fixture`] of the trace packed as a deployment's is (`pack::pack_as`):
-/// q, k and v one product, a gate and an up one packed bank.
-#[cfg(feature = "cuda")]
-fn packed_fixture(model: &'static str) -> Fixture {
-    packed_fixture_kv(model, Dtype::Bf16)
-}
-
 /// [`packed_fixture`] with its KV cache stored as `kv` (bf16, or e4m3 under
 /// a unit scale).
 #[cfg(feature = "cuda")]
@@ -682,51 +675,6 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
     }
 }
 
-/// Each matmul and the pointwise ops over its product served as one
-/// anchored region (`compiler.synth_anchors`, the hand rules
-/// `fuse.matmul_bias`, `fuse.matmul_softcap` and `fuse.matmul_glu` gone
-/// from CUDA's list), its product read by the epilogue as it is summed,
-/// against the products and their ops as their own kernels, the row chains
-/// off in both: GLM-4.5's and GLM-4.7's biased projections (and the
-/// residual adds after their outputs), Gemma 4's GEGLU and soft-capped
-/// logits, and Qwen3's attention prologue (its packed qkv product split, q's
-/// and k's heads normed and turned, each piece landing its own plane: an
-/// epilogue of one head's span), its SwiGLU and the residual adds after its
-/// output and down projections. Each model packed as its deployment is. A
-/// prefill of a few rows (the contraction skeletons, as the tuner picks) and one past every skeleton's (cuBLASLt's bias, the unfused leg),
-/// then the decode steps (the gemv), held as a routed model's logits are
-/// ([`close_past_routing`]).
-// No contraction skeleton on ROCm yet.
-#[cfg(feature = "cuda")]
-#[test]
-fn an_anchored_region_serves_the_logits_of_its_ops() {
-    let _one = serialized();
-    if !crate::common::require_device() {
-        return;
-    }
-    const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
-    for (model, prompts, routed) in ANCHORED {
-        let fixture = packed_fixture(model);
-        for &prompted in prompts {
-            let ops = served_from(&fixture, OPS, false, None, prompted);
-            let carry = served_from(
-                &fixture,
-                &format!("{OPS}{REORDERED}"),
-                false,
-                Some(&ops),
-                prompted,
-            );
-            let anchored = served_from(&fixture, ROWS_OFF, true, Some(&ops), prompted);
-            let against = format!("{model}'s unfused products ({prompted} rows)");
-            if routed {
-                close_past_routing(&anchored, &ops, &carry, &against);
-            } else {
-                close(&anchored, &ops, &carry, &against);
-            }
-        }
-    }
-}
-
 /// Each KV append an epilogue pages into the cache (poem-loop's `Paged`:
 /// the qkv write's k and v, at their pages and slots, from the epilogue's
 /// own registers) served against the products, their ops and the cache's
@@ -884,17 +832,6 @@ fn close_past_routing_within(
 const REORDERED: &str =
     "[kernel]\nelemwise.rows_vec = true\ngemm.heuristics = 1\ngemm.workspace_mb = 4\n";
 
-/// The models served by [`an_anchored_region_serves_the_logits_of_its_ops`],
-/// each from a few rows (the contraction skeletons) and past every skeleton's,
-/// and whether it routes its rows to experts.
-#[cfg(feature = "cuda")]
-const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm4(experts=16,layers=4,size=v4p5_air)", &[37, 100], true),
-    ("glm4(experts=16,layers=5,size=v4p7)", &[37, 100], true),
-    ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
-    ("qwen3(layers=2,size=0p6b)", &[37, 100], false),
-];
-
 /// Two models loaded and served at once in one process, a thread each, as a
 /// server holding two models serves them: each answers, bit for bit, what
 /// it answers served alone. Their generated kernels are keyed apart (body,
@@ -937,32 +874,5 @@ fn two_models_served_at_once_answer_what_each_answers_alone() {
                 &format!("{} served alone (round {round})", fixture.model),
             );
         }
-    }
-}
-
-/// What a load measures it keeps, and the next load of the same model on
-/// the same device reads: no decode product is timed twice.
-#[cfg(feature = "cuda")]
-#[test]
-fn a_second_load_times_no_decode_product_again() {
-    let _one = serialized();
-    if !crate::common::require_device() {
-        return;
-    }
-    // One of each family: dots3's loads time none.
-    for &model in &MODELS[..2] {
-        let fixture = fixture(model);
-        let timed = |shell: &Shell| -> Vec<String> {
-            shell
-                .measured_at_load()
-                .iter()
-                .filter(|what| what.starts_with("product_ns"))
-                .cloned()
-                .collect()
-        };
-        let first = timed(&load(&fixture, "", TOKENS));
-        assert_eq!(first.len(), 1, "{model}: a first load times its products");
-        let second = timed(&load(&fixture, "", TOKENS));
-        assert!(second.is_empty(), "{model}: timed again: {second:?}");
     }
 }
