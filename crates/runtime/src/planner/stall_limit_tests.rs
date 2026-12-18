@@ -341,3 +341,29 @@ async fn a_saved_chat_stays_after_its_disk_copy_fails() {
         1
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_expired_ask_lets_its_program_return_what_it_has() {
+    use crate::inferlet::process::{self as process_service, probe};
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let SavedChatBudget {
+        planner,
+        tracker,
+        _saved,
+        ..
+    } = saved_chat_budget(7);
+    let (pid, _request) = process(&planner);
+    let seen = probe::spawn(pid);
+    test_clock::start();
+    let mut waiting = ask(&planner, pid, one_record());
+    tracker.on_capacity(stated(5));
+    advance(20);
+    let refused = beat(&planner, &mut waiting, PASSES).await;
+    test_clock::stop();
+    assert!(matches!(refused, Some(Err(PlannerError::Starved { .. }))));
+    process_service::terminate(pid, Ok("beams so far".into()));
+    assert!(
+        matches!(seen.await, Ok(probe::Seen::Terminate(Ok(ref out))) if out == "beams so far"),
+        "the program, not the planner, ends the process"
+    );
+}

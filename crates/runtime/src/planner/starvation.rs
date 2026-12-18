@@ -146,14 +146,17 @@ impl ResidencyPlanner {
     /// Fails `victim` with `error`: each of its waits ends with it (an
     /// allocation's outcome, a bind's or a restore's wait gone from the
     /// queue), and the process is terminated with the error's text, which
-    /// its client reads. Whether it failed now (not one failing already).
+    /// its client reads. An expired allocation only gets the error, so its
+    /// program can still return what it has. Whether it failed now (not one
+    /// failing already).
     pub(super) fn end_process(
         self: &Arc<Self>,
         victim: ProcessId,
         error: PlannerError,
         request: Option<EntryKey>,
     ) -> bool {
-        let Some((signal, notify)) = self.with_inner(|inner| {
+        let Some((signal, notify, terminate)) = self.with_inner(|inner| {
+            let mut terminate = true;
             if let Some(key) = request {
                 let (head, waiter) = inner.unmet_head()?;
                 if (head.1, waiter.pid) != (key.1, victim)
@@ -162,6 +165,7 @@ impl ResidencyPlanner {
                 {
                     return None;
                 }
+                terminate = !matches!(waiter.kind, WaitKind::Allocation { .. });
             }
             if inner.killing.contains(&victim) {
                 return None;
@@ -200,7 +204,7 @@ impl ResidencyPlanner {
                 }
             }
             let signal = inner.procs.get(&victim).map(|proc| proc.signal.clone());
-            Some((signal, notify))
+            Some((signal, notify, terminate))
         }) else {
             return false;
         };
@@ -213,7 +217,9 @@ impl ResidencyPlanner {
         for wake in notify {
             wake.notify_waiters();
         }
-        crate::inferlet::process::terminate_by(victim, Err(reason), crate::policy::By::Host);
+        if terminate {
+            crate::inferlet::process::terminate_by(victim, Err(reason), crate::policy::By::Host);
+        }
         self.poke();
         true
     }
