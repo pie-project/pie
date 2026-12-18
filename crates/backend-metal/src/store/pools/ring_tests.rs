@@ -1,10 +1,8 @@
-use super::{Buffer, Context, Fault, Handles, Pools, ShapeId, Tensor};
-use crate::device::Pipelines;
-use crate::kernels_metal::encode::{Arg as _, Encode as _, Fire, Grid};
+use super::{Buffer, Context, Fault, Handles, Pools, ShapeId};
+use crate::inputs::Region;
 use crate::mapping::Mapping;
-use crate::store::streamed::{Cache, FileFills, Plane, Shape, Streamed, WEIGHTS};
+use crate::store::streamed::{Cache, Plane, Shape, WEIGHTS};
 use engine::chunk::WeightKind;
-use poem_ir::Dtype;
 use std::os::unix::fs::FileExt;
 
 struct Fixture {
@@ -112,106 +110,50 @@ fn a_short_ring_read_does_not_seat_the_row() {
 }
 
 #[test]
-fn the_gpu_waits_until_ring_codes_are_published() {
+fn the_ring_publishes_the_triggering_table_last() {
     let device = Context::bind().expect("Metal");
     let Fixture {
-        pools,
+        mut pools,
         handles,
         ring_at,
         ..
     } = Fixture::new(&device, 3, WeightKind::Expert);
-    let cache = pools.cache_of(0).expect("expert cache");
-    let tables: Vec<_> = cache
-        .tables()
-        .map(|(_, table)| match table {
-            Streamed::Experts(table) => table.at,
-            _ => panic!("expert table"),
+    let mut cache = pools.weight_caches.pop().expect("expert cache");
+    // Overlap the three address tables so the last real write wins for each row.
+    let table = Buffer::zeroed(&device, 24).expect("shared address table");
+    cache
+        .lay(&handles, |bytes| {
+            if bytes != table.bytes() {
+                return pools.run_table(&device, bytes);
+            }
+            let mut region = Region::unplaced(bytes, table.clone());
+            region.host_at(vec![(0, bytes, table.host_span(0, bytes)?)]);
+            Ok(region)
         })
-        .collect();
-    let vacant: Vec<_> = (0..3)
-        .map(|param| pools.ring_vacant_at(param).expect("vacant"))
-        .collect();
-    let (part, local) = pools.pool.locate(ring_at);
-    let table_at =
-        |table: &Tensor| ring_at - local + handles.get(table.buf).expect("table binding").offset();
-    let read_address = |table: &Tensor| -> crate::error::Result<[u8; 8]> {
-        let mut address = [0; 8];
-        pools.pool.read(table_at(table), &mut address)?;
-        Ok(address)
-    };
-    let fill = |fills: &[FileFills]| -> crate::error::Result<()> {
-        let early = tables
-            .iter()
-            .map(read_address)
-            .collect::<crate::error::Result<Vec<_>>>()?;
-        assert!(pools.fill_hosted(fills)?.is_empty());
-        let mut bytes = [0; 24];
-        pools.pool.read(ring_at, &mut bytes)?;
-        assert_eq!(bytes, [1; 24], "all file bytes have landed");
-        // Model the point after the companion addresses are published, before codes.
-        for (plane, table) in tables.iter().enumerate().skip(1) {
-            let mut entry = crate::inputs::Region::unplaced(8, pools.pool.part_view(part).clone());
-            entry.host_at(pools.pool.host_runs(table_at(table), 8)?);
-            entry.write(
-                0,
-                &pools.pool.address(ring_at + 8 * plane as u64).to_le_bytes(),
-            )?;
-        }
-        let (words, filled_at, value) = device.host_filled()?;
-        let landed = Tensor::new(handles.bind(words, 0, words.bytes())?, 1, 3, Dtype::U32);
-        let args = [
-            landed.arg(),
-            landed.arg_mut(),
-            value.arg(),
-            landed.arg(),
-            1u32.arg(),
-            tables[0].arg(),
-            1u32.arg(),
-            3u32.arg(),
-            vacant[0].arg(),
-            0i32.arg(),
-            1u32.arg(),
-        ];
-        let frame = device.frame()?;
-        let pipelines = Pipelines::new();
-        let sink = crate::encode::Sink::new(&device, &frame, &pipelines, &handles);
-        sink.fire(
-            Fire::at("tp/exchange.metal", "host_await_seated")
-                .apply(Grid::of([1, 1, 1], [1, 1, 1])),
-            &args,
-        )
-        .expect("encode the real expert wait");
-        let pending = frame.commit_async(None)?;
-        std::thread::sleep(std::time::Duration::from_millis(750));
-        let passed = pending.landed();
-        crate::device::host_service::land_word(filled_at, value);
-        pending.wait()?;
-        // A late GPU start cannot hide an early codes address.
-        assert!(
-            !passed && early[0] == vacant[0].to_le_bytes(),
-            "GPU passed while the codes address should still be vacant (finished before signal: {passed})"
-        );
-        assert_eq!(&handles.read(landed.buf, 12)?[4..8], &[0; 4]);
-        for (seen, zero) in early.iter().zip(&vacant) {
-            assert_eq!(
-                seen.as_slice(),
-                &zero.to_le_bytes(),
-                "an address was visible at the start of the file read"
-            );
-        }
-        Ok(())
-    };
+        .expect("lay overlapping address tables");
+    let vacant = cache.vacant_at(2).expect("last plane's vacant address");
     let no_loans = |_| panic!("fixture has no lent slots");
-    assert_eq!(
-        cache
-            .ring_seat(0, &[0], 1, 0, &no_loans, fill)
-            .expect("fill"),
-        Ok(())
-    );
-    for (plane, table) in tables.iter().enumerate() {
+    for atom in 0..3u32 {
+        let param = atom as usize;
+        let entry = 8 * u64::from(atom);
+        let landed = u64::from(atom);
         assert_eq!(
-            read_address(table).expect("published address"),
-            pools.pool.address(ring_at + 8 * plane as u64).to_le_bytes()
+            cache
+                .ring_seat(param, &[atom], landed + 1, landed, &no_loans, |fills| {
+                    assert!(pools.fill_hosted(fills)?.is_empty());
+                    let mut bytes = [0; 24];
+                    pools.pool.read(ring_at, &mut bytes)?;
+                    assert_eq!(bytes, [1; 24], "all file bytes have landed");
+                    assert_eq!(table.as_slice(entry, 8)?, &vacant.to_le_bytes());
+                    Ok(())
+                })
+                .expect("fill"),
+            Ok(())
+        );
+        assert_eq!(
+            table.as_slice(entry, 8).expect("published address"),
+            &pools.pool.address(ring_at + entry).to_le_bytes(),
+            "the triggering plane must be written after both companions"
         );
     }
 }
