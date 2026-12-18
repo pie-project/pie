@@ -434,7 +434,6 @@ dependencies = [
  "pie-profile",
  "poem-loop",
  "serde_json",
- "shard",
  "toml",
  "tracing",
  "ztensor",

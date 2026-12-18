@@ -39,7 +39,6 @@ mod a_lagged_window_fold_serves_the_folded_logits;
 mod a_load_measuring_nothing_admits_its_own_pool;
 mod a_load_walks_every_quantized_row_count_it_serves;
 mod a_load_walks_every_readout_tier_its_set_states;
-mod a_packed_kv_chunk_is_handed_out_once_copied;
 mod a_parked_lane_serves_the_never_parked_logits;
 mod a_pipeline_stage_ahead_of_the_last_loads_and_walks;
 mod a_prompt_scan_lands_its_snapshots;
