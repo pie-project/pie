@@ -2,6 +2,7 @@ use super::{
     Attach, CHUNK, ChannelId, Context, Extents, Fired, GUEST_CHUNKS, GeometryClass, Plane, Pools,
     PortMask, ProgramId, ProgramRegistration, session, slots_for,
 };
+use std::collections::BTreeMap;
 
 use eta_compiler::codegen::metal::{StepKind, streamed_temporary_needs};
 use eta_compiler::codegen::program::{Backend, emit_program};
@@ -169,25 +170,28 @@ fn register(plane: &mut Plane, context: &Context, bound: &BoundTrace) -> Program
 
 #[test]
 fn streamed_argmax_after_reshape_fits_and_reads_every_row() {
-    check_reshaped_rows(8, StepKind::Argmax);
+    let eight = check_reshaped_rows(32, StepKind::Argmax, 8, -1.0);
+    let twenty_four = check_reshaped_rows(32, StepKind::Argmax, 24, 1.0);
+    assert_eq!(eight, twenty_four, "more copies need the same modules");
 }
 
 #[test]
 fn streamed_sum_after_reshape_fits_and_reads_every_row() {
-    check_reshaped_rows(1025, StepKind::Reduce);
+    check_reshaped_rows(1025, StepKind::Reduce, 0, 1.0);
 }
 
-fn check_reshaped_rows(width: u32, kind: StepKind) {
+fn check_reshaped_rows(width: u32, kind: StepKind, copies: usize, sign: f32) -> Vec<String> {
     const ROWS: u32 = 128;
     let Ok(context) = Context::bind() else {
         eprintln!("skipping: no Metal device");
-        return;
+        return Vec::new();
     };
     let argmax = kind == StepKind::Argmax;
     let input = Channel::seeded([ROWS * width], dtype::f32);
     input.note_host_put();
     let output = Channel::new([ROWS], if argmax { dtype::i32 } else { dtype::f32 });
-    let taps = [(); 2].map(|()| Channel::new([ROWS, 2], dtype::f32));
+    let taps = [2, 20].map(|k| Channel::new([ROWS, k], dtype::f32).capacity(copies.max(1) as u32));
+    let scales = (0..copies).map(|i| (i / 2 + 2) as f32 * sign * [1.0, -1.0][i % 2]);
     let mut builder = Builder::new(width, 256);
     builder.stage(Stage::Epilogue, || {
         // Two leading dimensions keep the view and reduction in one region.
@@ -199,10 +203,10 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
             reduce_sum(rows)
         };
         output.put(reshape(result, [ROWS]));
-        if argmax {
-            let values = reshape(values, [ROWS, width]);
-            taps[0].put(top_k(&values * 2.0f32, 2).0);
-            taps[1].put(top_k(&values * -2.0f32, 2).0);
+        for scale in scales.clone() {
+            let scores = reshape(&values, [ROWS, width]) * scale;
+            taps[0].put(top_k(&scores, 2).0);
+            taps[1].put(top_k(&scores, 20).0);
         }
     });
     let trace = builder.build().unwrap();
@@ -216,17 +220,18 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         .find(|region| region.steps.iter().any(|step| step.kind == kind))
         .expect("the streamed step compiles");
     let plan = &compiled.plans[0];
-    if argmax {
-        use eta_compiler::plan::{LibraryOp, RegionKind};
-        let mut top_k = compiled.stages[0].regions.iter().filter(|r| {
-            plan.fused[r.region_index as usize].kind == RegionKind::Library(LibraryOp::TopK)
-        });
-        let first = top_k.next().expect("top-k of the positive scores");
-        let second = top_k.next().expect("top-k of the negative scores");
-        assert_eq!((first.steps.len(), second.steps.len()), (2, 2));
-        assert_ne!(first.steps[0].input, second.steps[0].input);
-        assert!(std::sync::Arc::ptr_eq(&first.module, &second.module));
+    use eta_compiler::plan::{LibraryOp::TopK, RegionKind::Library};
+    let mut top_k = 0;
+    let mut modules = BTreeMap::new();
+    for r in compiled.stages[0].regions.iter() {
+        if !r.steps.is_empty() {
+            let first = modules.entry(r.module.entry().into()).or_insert(&r.module);
+            assert!(std::sync::Arc::ptr_eq(first, &r.module));
+            top_k += usize::from(plan.fused[r.region_index as usize].kind == Library(TopK));
+        }
     }
+    assert_eq!(top_k, 2 * copies);
+    let module_names = modules.into_keys().collect();
     let extents = Extents::default();
     let descs = eta_exec::describe_launched(plan, &extents, |_| true).unwrap();
     let steps = region.steps.iter().map(|step| (step.kind, step.input));
@@ -282,24 +287,26 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         .unwrap();
     let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
     assert_eq!(fired, Fired::Committed);
-    let actual = plane.instance_mut(instance).unwrap().take(1).unwrap();
+    let instance = plane.instance_mut(instance).unwrap();
+    let actual = instance.take(1).unwrap();
     assert_eq!(actual.as_deref(), Some(expected.as_slice()));
-    if argmax {
-        for (tap, channel) in [2, 3].into_iter().enumerate() {
+    // Each channel exposes the stage's final write.
+    if let Some(scale) = scales.clone().next_back() {
+        for (channel, k) in [(2, 2), (3, 20)] {
             let expected: Vec<_> = (0..ROWS)
                 .flat_map(|row| {
-                    if tap == 0 {
-                        [2.0 * (row + 2) as f32, 2.0]
-                    } else {
-                        [-1.0, -1.0]
+                    let mut scores = vec![floor * scale; k];
+                    if scale > 0.0 {
+                        scores[..2].copy_from_slice(&[(row + 2) as f32 * scale, scale]);
                     }
+                    scores
                 })
                 .flat_map(f32::to_le_bytes)
                 .collect();
-            let actual = plane.instance_mut(instance).unwrap().take(channel).unwrap();
-            assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+            assert_eq!(instance.take(channel).unwrap(), Some(expected));
         }
     }
+    module_names
 }
 
 /// A prompt's scoring epilogue, as the compat inferlet writes it: each
