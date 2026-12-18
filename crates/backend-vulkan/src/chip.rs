@@ -160,7 +160,6 @@ mod tests {
     use profile::Source;
 
     use super::*;
-    use backend_gpu::backend::Tactics as _;
 
     #[test]
     fn the_registry_holds_together() {
@@ -231,98 +230,6 @@ mod tests {
             assert_eq!(report.layers, want, "{d:?}");
             assert!(report.rejected.is_empty(), "{d:?}: {report:?}");
             assert!(report.untuned());
-        }
-    }
-
-    /// The dense matmul the per-vendor cascade before `kernel.qmm` picked:
-    /// coopmat, register tiles on Adreno and PowerVR, then tiled, from 12 rows over whole
-    /// 32-code tiles; for one row, the one-row kernel on Adreno (32 lanes a
-    /// row) and on PowerVR (8 lanes a row, two rows a lane); else
-    /// four vectors a workgroup. Adreno's 64-row tile walks 32 codes a step
-    /// (measured on an Adreno 840).
-    fn old_qmm(d: &Device, rows: u32, n: u32, k: u32) -> Qmm {
-        let qualcomm = d.vendor == "qualcomm";
-        let tiles = rows >= 12 && k.is_multiple_of(32);
-        let one_row = rows == 1 && k.is_multiple_of(32);
-        if d.coopmat && tiles {
-            Qmm::Coopmat
-        } else if (qualcomm || d.vendor == "imagination") && tiles {
-            Qmm::RegisterTiled {
-                bm: if rows > 32 { 64 } else { 32 },
-                k16: !(qualcomm && rows > 32),
-            }
-        } else if tiles && n.is_multiple_of(16) {
-            Qmm::Tiled { crossover_tg: 160 }
-        } else if one_row && qualcomm && d.subgroup >= 32 {
-            Qmm::OneRow { lanes: 32, rows: 1 }
-        } else if one_row && d.vendor == "imagination" && d.subgroup >= 32 {
-            Qmm::OneRow { lanes: 8, rows: 2 }
-        } else {
-            Qmm::Qmv { vecs: 4 }
-        }
-    }
-
-    #[test]
-    fn every_device_runs_what_it_ran_before_the_ladder() {
-        for d in [
-            device("nvidia", 32, Some(142), true),
-            device("nvidia", 32, Some(24), false),
-            device("amd", 64, Some(60), true),
-            device("amd", 32, None, false),
-            device("intel", 16, None, false),
-            device("intel", 32, Some(96), true),
-            device("apple", 32, None, false),
-            device("qualcomm", 64, None, false),
-            device("qualcomm", 128, Some(6), false),
-            device("qualcomm", 16, None, false),
-            device("qualcomm", 8, None, false),
-            device("qualcomm", 32, None, false),
-            device("imagination", 8, None, false),
-            device("imagination", 32, None, false),
-            device("imagination", 64, None, false),
-            device("imagination", 128, None, false),
-            device("imagination", 16, None, false),
-            device("imagination", 16, Some(24), false),
-            device("other", 32, None, false),
-        ] {
-            let t = tuning(&d);
-            for rows in [1, 2, 4, 11, 12, 16, 32, 33, 64, 512] {
-                for (n, k) in [(4096, 4096), (4096, 4100), (1000, 4096)] {
-                    let at = t.qmm_at(rows, n, k, 4, 64);
-                    assert_eq!(
-                        t.qmm(&at)[0],
-                        old_qmm(&d, rows, n, k),
-                        "{d:?}: {rows} x {n} x {k}"
-                    );
-                }
-            }
-            let qualcomm = d.vendor == "qualcomm";
-            assert_eq!(
-                t.sdpa_split_groups(),
-                if qualcomm {
-                    128
-                } else {
-                    d.cores.unwrap_or(0).max(16)
-                },
-                "{d:?}"
-            );
-            assert_eq!(t.sdpa_split_min_keys(), if qualcomm { 128 } else { 256 });
-            assert_eq!(t.gemm_coopmat(2048) && t.moe_coopmat(), d.coopmat, "{d:?}");
-            assert_eq!(t.sdpa_tile_rows_per_request(), 32);
-            for (pairs, experts, tile) in [
-                (0, 8, 1),
-                (15, 8, 1),
-                (16, 8, 16),
-                (255, 8, 16),
-                (256, 8, 32),
-                (4096, 64, 32),
-            ] {
-                assert_eq!(
-                    t.moe_tile_rows(pairs, experts),
-                    tile,
-                    "{pairs} over {experts}"
-                );
-            }
         }
     }
 

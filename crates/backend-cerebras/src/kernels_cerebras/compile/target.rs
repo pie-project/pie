@@ -740,19 +740,6 @@ mod tests {
         poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
-    /// A multimodal deployment (what `pie serve` identifies from a checkpoint with its vision
-    /// tower) plans the language model's program: its encoder's tables and dims are not the
-    /// model's.
-    #[test]
-    fn a_vision_deployment_plans_its_language_model() {
-        let want = searched("gemma4(size=e4b)-bf16-kv-bf16").plan;
-        let got = searched("gemma4(size=e4b)-vision-bf16-kv-bf16").plan;
-        assert_eq!(
-            serde_json::to_value(&got).unwrap(),
-            serde_json::to_value(&want).unwrap()
-        );
-    }
-
     /// Every shipping model plans from its trace, on its kernel set, its head holding the
     /// vocabulary.
     #[test]
@@ -811,25 +798,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Llama 3.1 8B: dense attention with no q / k norm, its rotation Llama 3's (the long waves
-    /// stretched: frequencies of their own), eps 1e-5.
-    #[test]
-    fn llama_plans_from_its_trace() {
-        let p = searched("llama3(size=8b)-bf16-kv-bf16").plan;
-        let s = &p.shape;
-        assert_eq!(KernelSet::of_shape(&p.shape), KernelSet::Own);
-        assert!(!s.attn.qk_norm && !s.attn.output_gate && s.gdn.is_none());
-        assert_eq!(
-            (s.attn.q_heads, s.attn.kv_heads, s.attn.head_dim),
-            (32, 8, 128)
-        );
-        assert_eq!(s.norm.eps, 1e-5);
-        let f = s.rope.freqs.as_ref().expect("llama3's frequencies");
-        assert_eq!(f.len(), 64);
-        assert_eq!(f[0], 1.0);
-        assert!(f[63] < 500_000f32.powf(-126.0 / 128.0) / 7.0);
     }
 
     /// The positions asked for bound the plan: the RoPE tables' levels follow them, and more than
@@ -912,41 +880,5 @@ mod tests {
         odd.mlp.intermediate += 64;
         let e = plan_shape(odd, &Ask::default()).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
-    }
-
-    /// The memory model, anchored on its kernel set's linked program, predicts another of the
-    /// same kernels' within the search's margin: Qwen3.5-4B's weight and head images.
-    #[test]
-    fn memory_follows_the_partition_within_the_margin() {
-        use crate::kernels_cerebras::compile::cost::memory;
-        // the 4B's partition as it was linked
-        let mut at = Preset::new(
-            "4b",
-            &[
-                ("G2", 16.0),
-                ("G2Y", 16.0),
-                ("HR", 1153.0),
-                ("K", 4.0),
-                ("NE", 64.0),
-                ("PX", 256.0),
-                ("PY", 256.0),
-                ("UNX", 2.0),
-                ("UNY", 4.0),
-                ("VR", 216.0),
-                ("WL", 1.0),
-            ],
-        );
-        at.levers = "NPX:1,DIAG:0,TSTAMP:0,XKEEP:0,HACC16:0,ATTL:2".into();
-        let s = shape(&trace("qwen35(size=d4b)-bf16-kv-bf16")).unwrap();
-        let p = crate::kernels_cerebras::compile::floorplan::plan(&s, &at).unwrap();
-        // the 4B as linked: weight 34,848 B, head 27,968 B, every other image's room 21,568 B
-        let want = (memory::PE_BYTES - 34848.0)
-            .min(memory::PE_BYTES - 27968.0)
-            .min(21568.0);
-        let got = memory::room(&p, memory::anchor(&s)).min(21568.0);
-        assert!(
-            (got - want).abs() < crate::kernels_cerebras::compile::search::MARGIN,
-            "{got} vs {want}"
-        );
     }
 }

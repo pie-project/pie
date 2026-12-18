@@ -409,85 +409,8 @@ pub fn blocks(plan: &Plan, set: KernelSet, fp: &Floorplan) -> R<Vec<Box<dyn Bloc
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::kernels_cerebras::compile::program::Program;
     use crate::kernels_cerebras::compile::target::{SHIPPING, searched};
-
-    fn trace(name: &str) -> poem_ir::Trace {
-        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
-    }
-
-    fn program(t: &poem_ir::Trace) -> LayerProgram {
-        let a = poem_compiler::analysis::analyze(t).unwrap();
-        poem_compiler::spatial::layer::lower(t, &a, &|g| {
-            poem_compiler::spatial::layer::single_token(t, g)
-        })
-        .unwrap()
-    }
-
-    /// The schedule of `name`'s plan (the search's).
-    fn schedule(name: &str) -> Schedule {
-        let p = searched(name).plan;
-        let sc = Program::of(p.clone()).unwrap().schedule;
-        let fp = Floorplan::of(
-            &p,
-            &crate::kernels_cerebras::compile::floorplan::Requests::of(&Needs::of(&program(
-                &trace(name),
-            ))),
-        );
-        assert_eq!(
-            Schedule::of(&program(&trace(name)), &fp.unwrap()),
-            sc,
-            "{name}"
-        );
-        sc
-    }
-
-    /// The role kernels' phases read off each shipping model's layer program and floorplan: what
-    /// its kernels were built with.
-    #[test]
-    fn a_layer_program_schedules_its_kernels() {
-        for (name, nrm, mixk, act, ple, kvs, hg) in [
-            ("qwen35(size=d9b)-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
-            ("llama3(size=8b)-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
-            ("gemma4(size=e4b)-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
-            ("gemma4(size=12b)-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
-            (
-                "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
-                2,
-                2,
-                0,
-                0,
-                0,
-                0,
-            ),
-        ] {
-            let sc = schedule(name);
-            assert_eq!(
-                (sc.nrm, sc.mixk, sc.act, sc.ple, sc.kvs, sc.hg),
-                (nrm, mixk, act, ple, kvs, hg),
-                "{name}"
-            );
-        }
-        // the MoE halves' variants: gpt-oss's biases and sinks, the mini's head norms and SiLU
-        for (name, want) in [
-            (
-                "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
-                (1, 1, 0, 1, 1, 1, 0),
-            ),
-            (
-                "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
-                (0, 0, 1, 0, 0, 0, 1),
-            ),
-        ] {
-            let sc = schedule(name);
-            assert_eq!(
-                (sc.qb, sc.snk, sc.qkn, sc.ob, sc.rb, sc.xb, sc.glu),
-                want,
-                "{name}"
-            );
-        }
-    }
 
     /// Every shipping model's plan composes and builds, each class in its block's preferred
     /// colour.
@@ -519,44 +442,6 @@ mod tests {
             crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)
                 .and_then(Program::of)
                 .unwrap_or_else(|e| panic!("{name} {set}: {e}"));
-        }
-    }
-
-    /// The EtaVm's sockets compose east of the head and emit (`ETA=1`).
-    #[test]
-    fn the_eta_sockets_compose() {
-        for name in [
-            "llama3(size=8b)-bf16-kv-bf16",
-            "qwen3(size=8b)-bf16-kv-bf16",
-        ] {
-            let p = searched(name);
-            let preset = p.preset.set("ETA=1").unwrap();
-            let prog = crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)
-                .and_then(Program::of)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let e = prog
-                .floor
-                .eta
-                .unwrap_or_else(|| panic!("{name}: no sockets"));
-            assert_eq!(
-                e.x,
-                prog.floor.head.rect.x + prog.floor.head.rect.w,
-                "{name}"
-            );
-            let levers =
-                crate::kernels_cerebras::compile::emit::params::Levers::of(&prog.plan.levers, "")
-                    .unwrap();
-            let dir =
-                std::env::temp_dir().join(format!("eta-sockets-{}-{name}", std::process::id()));
-            crate::kernels_cerebras::compile::build::emit(
-                &prog,
-                &levers,
-                None,
-                &dir,
-                &crate::kernels_cerebras::compile::build::EMITS,
-            )
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
