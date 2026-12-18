@@ -132,6 +132,11 @@ impl Metal {
                 self.live.tally(engine::live::Tally::HostSync, syncs);
                 self.live.tally(engine::live::Tally::Eager, fires);
             }
+            let read = shell.take_weights_read();
+            if read > 0 {
+                self.live
+                    .tally(engine::live::Tally::WeightsFilledBytes, read);
+            }
         }
     }
 
@@ -1330,6 +1335,8 @@ impl Engine for Metal {
         tracing::info!(
             "metal: Metal's driver holds memory outside budget_device that the device's allocated size does not show; it is not carved from the budget"
         );
+        // Counted from ready on: what the load's own fires read is not.
+        shell.take_weights_read();
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {

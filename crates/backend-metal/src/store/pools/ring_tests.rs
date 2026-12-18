@@ -86,7 +86,8 @@ fn a_short_ring_read_does_not_seat_the_row() {
         ring_at,
         ..
     } = Fixture::new(&device, 1, WeightKind::Rows);
-    pools.ring_seat(0, &[0, 1], 1, 0).expect("two rows");
+    let read = pools.ring_seat(0, &[0, 1], 1, 0).expect("two rows");
+    assert_eq!(read, 16, "both rows are read from the file");
     file.set_len(17).expect("shorten third row");
     let fault = pools.ring_seat(0, &[0, 2], 2, 1).unwrap_err();
     assert!(
@@ -96,9 +97,10 @@ fn a_short_ring_read_does_not_seat_the_row() {
     file.write_all_at(&[9; 8], 0)
         .expect("change the kept row on disk");
     file.write_all_at(&[3; 8], 16).expect("restore third row");
-    pools
+    let read = pools
         .ring_seat(0, &[0, 2], 3, 2)
         .expect("read third row again");
+    assert_eq!(read, 8, "only the third row is read: the kept row is a hit");
     let mut bytes = [0; 16];
     pools
         .pool
