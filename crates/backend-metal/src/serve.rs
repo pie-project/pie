@@ -471,6 +471,9 @@ pub struct Shell {
     /// trip: the device drained, the operand reduced over `comm`), and the
     /// fires that ran one, for the live tallies.
     host_bridged: std::cell::Cell<(u64, u64)>,
+    /// Weight bytes fires read from the serving file into ring slots since
+    /// last taken, for the live tallies.
+    weights_read: std::cell::Cell<u64>,
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
@@ -2573,6 +2576,7 @@ impl PreparedLoad<'_> {
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
             host_bridged: std::cell::Cell::new((0, 0)),
+            weights_read: std::cell::Cell::new(0),
             pre_resolved_prologues: false,
             #[cfg(target_vendor = "apple")]
             tp: None,

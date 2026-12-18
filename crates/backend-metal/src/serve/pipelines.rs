@@ -220,6 +220,12 @@ impl Shell {
         self.host_bridged.take()
     }
 
+    /// Weight bytes fires read from the serving file since last taken:
+    /// `Tally::WeightsFilledBytes`.
+    pub fn take_weights_read(&self) -> u64 {
+        self.weights_read.take()
+    }
+
     /// The step set the runtime's builder forms over this load
     /// ([`engine::StepShapes::of`] of [`engine::StepRules::runtime`] over the
     /// load's own facts), for a walk the load request did not hand one.
