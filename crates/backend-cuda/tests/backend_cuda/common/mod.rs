@@ -17,6 +17,31 @@ pub use norm_plane::is_qk_norm_plane;
 pub use planes::{contract_of, counts, write_planes};
 pub use require_device::require_device;
 
+/// The turn a load under a stated budget takes, from measuring what this
+/// process holds of its card ([`past_held`]) until the load is up: a budget
+/// counts all the process holds there, and the tests run as its threads,
+/// so another budgeted load beside it would take its room.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the lock guards no data, so a test that panicked holding it left nothing half-made"
+)]
+pub fn budgeted_load() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A budget of `room` past what this process holds of device `ordinal`
+/// now: what the tests running beside this one hold there is theirs, not
+/// this load's room. Taken under [`budgeted_load`]'s turn.
+pub fn past_held(ordinal: i32, room: u64) -> engine::Allowance {
+    backend_cuda::device::ctx::bind_thread(ordinal).expect("the device binds");
+    let held = backend_cuda::device::own::used_now().expect("the card reports what it holds");
+    engine::Allowance {
+        budget: Some(held + room),
+    }
+}
+
 /// FNV-1a of a plane's name: the seed its fixture's values are drawn by.
 pub fn fnv(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

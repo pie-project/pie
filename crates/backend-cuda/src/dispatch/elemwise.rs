@@ -908,11 +908,7 @@ impl Run<'_> {
                         _ => None,
                     };
                     if let Some(op_name) = op_name {
-                        let fan = if matches!(op, poem_ir::UnaryOp::Gelu { tanh: true }) {
-                            self.plane_fan(*y)
-                        } else {
-                            1
-                        };
+                        let fan = self.plane_fan(*y);
                         if self.try_elemwise_primitive(
                             "elemwise.unary",
                             vec![Some(*x)],

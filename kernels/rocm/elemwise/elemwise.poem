@@ -1549,10 +1549,11 @@ def _rocm_elemwise_unary(call, dev):
     n = rows * width
     blocks = min((n + 255) // 256, 65535)
     op = call.attr("op", "")
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if op == "gelu_tanh":
-        fan = call.attr("fan", 1)
-        if fan <= 0:
-            return None
         return launch(
             source = "rocm/linear/glu.hip",
             entry = "::pie::linear::mlp_act<{}, false, unsigned>".format(t),
@@ -1587,7 +1588,7 @@ def _rocm_elemwise_unary(call, dev):
             IN("x", offset = False),
             OUT("y", offset = False),
             u32_val(n),
-            u32_val(width),
+            u32_val(width * fan),
             WINDOW,
         ],
     )
@@ -1644,7 +1645,8 @@ def _rocm_elemwise_binary(call, dev):
             IN("y", offset = False),
             OUT("z", offset = False),
             u32_val(n),
-            u32_val(width),
+            # A recorded body's window counts tokens, `call.fan` rows each.
+            u32_val(width * call.fan),
             WINDOW,
         ],
     )

@@ -806,6 +806,7 @@ impl Run<'_> {
                             *w0,
                             &mut self.tensor(*left),
                             &mut self.tensor(*right),
+                            self.plane_fan(*left).max(1),
                         )
                     }
                     ([q_width, kv_width, kv_width2], [q, k, v])
@@ -838,6 +839,7 @@ impl Run<'_> {
                             &mut self.tensor(*q),
                             &mut self.tensor(*k),
                             &mut self.tensor(*v),
+                            self.plane_fan(*q).max(1),
                         )
                     }
                     _ => {

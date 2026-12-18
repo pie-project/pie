@@ -191,6 +191,7 @@ def _split_cols(call, dev):
                 OUT("o2", offset = False),
                 q_dim,
                 kv_dim,
+                call.fan,
                 WINDOW,
             ],
         )
@@ -221,6 +222,7 @@ def _split_cols(call, dev):
                 OUT("o1", offset = False),
                 left_dim,
                 right_dim,
+                call.fan,
                 WINDOW,
             ],
         )
@@ -236,6 +238,7 @@ def _split_cols(call, dev):
             OUT("o1", offset = False),
             left_dim,
             right_dim,
+            call.fan,
             WINDOW,
         ],
     )

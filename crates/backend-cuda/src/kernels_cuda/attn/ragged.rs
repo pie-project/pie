@@ -145,18 +145,26 @@ pub fn ragged(
         "`{OP}` lands one output row per query row"
     );
     debug_assert_eq!(k.rows, v.rows, "`{OP}` reads one value row per key row");
-    let groups = kv::lanes_of(OP, q_indptr)?;
-    if kv_indptr.rows != q_indptr.rows || kv_indptr.dtype != q_indptr.dtype {
+    if kv_indptr.dtype != q_indptr.dtype {
         return Err(refuse(
             OP,
             format!(
-                "the query table spells {} groups and the key table {}; a group is one entry \
-                 of each",
-                q_indptr.rows.saturating_sub(1),
-                kv_indptr.rows.saturating_sub(1)
+                "the query table is {:?} and the key table {:?}; a group is one entry of each",
+                q_indptr.dtype, kv_indptr.dtype
             ),
         ));
     }
+    // A tiling's table (`conv.windows`) holds its windows' bounds, then its
+    // last bound repeated to its carve's end. A pooled query's and its keys'
+    // tile the same windows at different shares, so they part only in the
+    // empty groups past them: the shorter table's groups are every group
+    // either holds a row of.
+    let shorter = if kv_indptr.rows < q_indptr.rows {
+        kv_indptr
+    } else {
+        q_indptr
+    };
+    let groups = kv::lanes_of(OP, shorter)?;
     if !HEAD_DIMS.contains(&head_dim) {
         return ragged_general(
             ctx,

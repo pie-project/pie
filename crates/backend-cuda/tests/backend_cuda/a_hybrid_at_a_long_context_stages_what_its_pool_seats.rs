@@ -22,7 +22,8 @@ const ENTRY: &str = "qwen35(layers=4,size=d0p8b).poem";
 const CONTEXT: u32 = 262_144;
 const LANES: u32 = 128;
 const CEILING: u32 = 256;
-/// What the load may take of the card, as a serve's budget states it.
+/// What the load may take of the card past what this process held before
+/// it, as a serve's budget states it.
 const ALLOWANCE: u64 = 4 << 30;
 /// The staging slots' pinned bytes the load may hold, every slot's: 230
 /// MiB of them a pool's pages, 1090 MiB the lanes' contexts in rs pages.
@@ -115,6 +116,8 @@ fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String,
     drop(std::fs::remove_file(&floats));
 
     let contract = contract_of(&artifact, &trace);
+    let _turn = crate::common::budgeted_load();
+    let allowance = crate::common::past_held(0, ALLOWANCE);
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect = backend_cuda::weights::prospect(&trace, &contract, &artifact, target)
@@ -130,9 +133,7 @@ fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String,
         context: CONTEXT,
         slots: lanes,
         kv_budget: None,
-        allowance: engine::Allowance {
-            budget: Some(ALLOWANCE),
-        },
+        allowance,
         context_declared: false,
         ordinal: 0,
         knobs: backend_cuda::Knobs::default(),

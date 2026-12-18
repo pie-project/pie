@@ -468,17 +468,17 @@ fn served_on(
 #[cfg(feature = "cuda")]
 struct Cells {
     dtype: Dtype,
+    head_dim: usize,
     planes: [Vec<u8>; 2],
 }
 
 /// Layer 0's cells of a prompt of `prompted` rows on slot 0, read where
 /// they lie: none where the load keeps any windowed layer (its pages are
 /// named by its own window list, and the export does not list it). With one slot
-/// the slot's pages are the pool's first, in order; the caller's checks
+/// the slot's pages are the kv list's first, in order; the caller's checks
 /// catch any other layout, its cells then not the prompt's.
 #[cfg(feature = "cuda")]
 fn layer0_cells(shell: &mut Shell, trace: &Trace, prompted: u32) -> Option<Cells> {
-    use cudarc::driver::sys as dr;
     // The export lists the full-attention rows alone: past a windowed
     // layer its first row is not layer 0's.
     let windowed = trace.caches.iter().any(|row| {
@@ -504,39 +504,33 @@ fn layer0_cells(shell: &mut Shell, trace: &Trace, prompted: u32) -> Option<Cells
         * u64::from(layout.num_kv_heads)
         * u64::from(layout.head_dim)
         * element;
-    let pages = u64::from(prompted / layout.page_size);
-    assert!(pages > 0, "a prompt of {prompted} rows fills no page");
-    let stream: dr::CUstream = shell.stream().cast();
+    let pages: Vec<u32> = (0..prompted / layout.page_size).collect();
+    assert!(
+        !pages.is_empty(),
+        "a prompt of {prompted} rows fills no page"
+    );
+    // Through the pool's own page map: a page's cells lie in the chunk its
+    // id maps to, not at a stride from the export's base.
+    let read = shell
+        .read_device_kv_bytes(&pages)
+        .expect("layer 0's cells land");
+    let page = usize::try_from(page).expect("a host size");
+    let stride = page * handle.regions.len();
+    assert_eq!(
+        read.len(),
+        stride * pages.len(),
+        "each page holds every plane's cells, a page of each"
+    );
+    // A page's planes in layer order, each layer's key then its value.
     let planes = [0usize, 1].map(|plane| {
-        let region = &handle.regions[plane];
-        assert!(
-            page <= region.page_stride,
-            "a page's cells ({page} bytes) past the stride between pages ({})",
-            region.page_stride
-        );
-        let mut bytes = vec![0u8; usize::try_from(page * pages).expect("a host size")];
-        for (at, chunk) in bytes
-            .chunks_mut(usize::try_from(page).expect("a host size"))
-            .enumerate()
-        {
-            let from = region.base + u64::try_from(at).expect("a page index") * region.page_stride;
-            // On the shell's own stream, behind the fires that wrote it: a
-            // copy on the legacy stream would wait on every stream, and is
-            // refused while another test's load captures a graph.
-            #[allow(unsafe_code)]
-            // SAFETY: `from` lies in the exported region, `page` bytes of it
-            // within the stride; `chunk` is that many host bytes, live until
-            // the stream's sync below has landed the copy.
-            let code = unsafe {
-                dr::cuMemcpyDtoHAsync_v2(chunk.as_mut_ptr().cast(), from, chunk.len(), stream)
-            };
-            assert_eq!(code, dr::CUresult::CUDA_SUCCESS, "reading layer 0's cells");
-        }
-        backend_cuda::device::ctx::sync(stream.cast()).expect("layer 0's cells land");
-        bytes
+        read.chunks(stride)
+            .flat_map(|cells| &cells[plane * page..(plane + 1) * page])
+            .copied()
+            .collect::<Vec<u8>>()
     });
     Some(Cells {
         dtype: layout.dtype,
+        head_dim: usize::try_from(layout.head_dim).expect("a host size"),
         planes,
     })
 }
@@ -545,7 +539,7 @@ fn layer0_cells(shell: &mut Shell, trace: &Trace, prompted: u32) -> Option<Cells
 /// rounded: each cell `e4m3(x)` of the bf16 `x` its run lands at a bf16
 /// cache (the weights and the prompt the same, layer 0 reads nothing either
 /// cache held), and the two runs' bf16 cells at most [`EPILOGUE_ULPS`]
-/// apart, so a cell the two e4m3 caches hold apart is one whose bf16
+/// of their head's largest apart, so a cell the two e4m3 caches hold apart is one whose bf16
 /// inputs straddle an e4m3 rounding midpoint, and no other.
 #[cfg(feature = "cuda")]
 fn cells_round_their_inputs(
@@ -567,13 +561,9 @@ fn cells_round_their_inputs(
     let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
     // A bf16's place in the order of every finite value, so two values'
     // difference is the ulps between them across zero.
-    let ordinal = |bits: u16| -> i32 {
-        if bits & 0x8000 != 0 {
-            -i32::from(bits & 0x7fff)
-        } else {
-            i32::from(bits)
-        }
-    };
+    // A bf16 ulp at `x`'s binade: a sum's rounding follows its terms', and
+    // a head's largest cell stands for them where its others cancel.
+    let ulp = |x: f32| f32::from_bits((x.abs().to_bits() & 0x7f80_0000).max(0x0080_0000)) / 128.0;
     for (plane, name) in [(0, "key"), (1, "value")] {
         let (want16, got16) = (bf16(&ops16.planes[plane]), bf16(&paged16.planes[plane]));
         let (want8, got8) = (&ops.planes[plane], &paged.planes[plane]);
@@ -590,11 +580,16 @@ fn cells_round_their_inputs(
         let mut straddles = 0usize;
         for at in 0..want16.len() {
             let (a, b) = (want16[at], got16[at]);
-            let apart = (ordinal(a) - ordinal(b)).unsigned_abs();
+            let head = at - at % ops16.head_dim;
+            let largest = want16[head..head + ops16.head_dim]
+                .iter()
+                .map(|&bits| widen(bits).abs())
+                .fold(0.0f32, f32::max);
+            let apart = (widen(a) - widen(b)).abs() / ulp(largest);
             assert!(
-                apart <= EPILOGUE_ULPS,
+                apart <= EPILOGUE_ULPS as f32,
                 "{against}: layer 0's {name} cell {at} is {} at a bf16 cache, the ops' {}: \
-                 {apart} ulps apart",
+                 {apart} ulps of its head's largest {largest} apart",
                 widen(b),
                 widen(a)
             );

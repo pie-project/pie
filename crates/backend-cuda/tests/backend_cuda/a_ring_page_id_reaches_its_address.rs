@@ -32,6 +32,7 @@ fn a_ring_page_id_reaches_its_address() {
             backend_cuda::store::window_of(&trace).expect("the trace's window"),
             256,
         );
+    let _turn = crate::common::budgeted_load();
     let (free, total) = backend_cuda::store::device_memory().expect("the card reports its memory");
     let mut pools = Pools::reserve(
         0,
