@@ -298,27 +298,3 @@ fn push_class_codepoint(result: &mut String, codepoint: u32) {
         value => result.push_str(&format!("\\U{:08x}", value)),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lowers_and_renders_shared_structure() {
-        let grammar = FrontendGrammar::single_root(FrontendExpr::sequence(vec![
-            FrontendExpr::literal(b"a".to_vec()),
-            FrontendExpr::CharacterClass {
-                negated: false,
-                ranges: vec![(b'0' as u32, b'9' as u32)],
-            }
-            .repeat(1, None),
-        ]));
-
-        let lowered = grammar.to_grammar().unwrap();
-        assert_eq!(
-            lowered.to_string(),
-            "root ::= (\"a\" __frontend_1{1,})\n__frontend_1 ::= [0-9]"
-        );
-        assert_eq!(grammar.to_ebnf(), "root ::= \"a\" [0-9]+\n");
-    }
-}

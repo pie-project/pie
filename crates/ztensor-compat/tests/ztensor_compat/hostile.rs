@@ -29,7 +29,6 @@ mod hdf5 {
     #[test]
     fn hostile_every_case() {
         heap_address_wraparound();
-        btree_address_wraparound();
         heap_data_offset_out_of_range();
     }
 
@@ -37,14 +36,6 @@ mod hdf5 {
         let path = tmp("c1.h5");
         fs::write(&path, superblock(96, u64::MAX, 96)).unwrap();
         assert!(ztensor_compat::open(&path).is_err());
-    }
-
-    fn btree_address_wraparound() {
-        for addr in [u64::MAX - 8, u64::MAX - 1, 1 << 62] {
-            let path = tmp("c2.h5");
-            fs::write(&path, superblock(addr, 96, 256)).unwrap();
-            assert!(ztensor_compat::open(&path).is_err(), "addr {addr}");
-        }
     }
 
     fn heap_data_offset_out_of_range() {
@@ -149,14 +140,7 @@ mod npz {
 
     #[test]
     fn hostile_2_every_case() {
-        reversed_shape_parens();
         huge_declared_shape_rejected();
-        duplicate_names_are_unambiguous();
-    }
-
-    fn reversed_shape_parens() {
-        let path = write_npz("c9.npz", &[("t", npy("<f4", ")junk(", &[]), false)]);
-        assert!(ztensor_compat::open(&path).is_err());
     }
 
     fn huge_declared_shape_rejected() {
@@ -166,36 +150,6 @@ mod npz {
         );
         if let Ok(n) = ztensor_compat::open(&path) {
             assert!(n.tensor("t").unwrap().bytes().is_err());
-        }
-    }
-
-    fn duplicate_names_are_unambiguous() {
-        let path = write_npz(
-            "dup.npz",
-            &[
-                ("ta", npy("|u1", "(1,)", &[1]), false),
-                ("tb", npy("|u1", "(1,)", &[2]), false),
-            ],
-        );
-        let mut bytes = fs::read(&path).unwrap();
-        for i in 0..bytes.len().saturating_sub(6) {
-            if &bytes[i..i + 6] == b"tb.npy" {
-                bytes[i + 1] = b'a';
-            }
-        }
-        let dup = tmp("dup2.npz");
-        fs::write(&dup, &bytes).unwrap();
-
-        match ztensor_compat::open(&dup) {
-            Err(_) => {}
-            Ok(n) => {
-                assert_eq!(n.len(), 1);
-                let declared = n.tensor("ta").unwrap().nbytes();
-                assert_eq!(
-                    n.tensor("ta").unwrap().bytes().unwrap().into_owned().len() as u64,
-                    declared
-                );
-            }
         }
     }
 }

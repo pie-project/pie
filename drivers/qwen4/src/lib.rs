@@ -156,6 +156,4 @@ impl Model {
 }
 
 #[cfg(test)]
-mod golden;
-#[cfg(test)]
 mod typed_markers;

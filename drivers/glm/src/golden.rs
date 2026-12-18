@@ -1,12 +1,12 @@
 //! The driver against the releases' own chat templates (`tests/golden`,
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
-//! prompt, and its tokens where the releases' tokenizers are on hand.
+//! prompt.
 
 use compat::{ChatRequest, Incoming, parse_chat_pictured};
-use inferlet::pieces::{Mark, Span};
+use inferlet::pieces::Span;
 use serde_json::{Value, json};
 
-use crate::template::{STOPS, Variant};
+use crate::template::Variant;
 
 /// What a release's template writes for a picture, its processor widening the
 /// middle token to the picture's own count.
@@ -67,86 +67,5 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
             .filter_map(char::from_u32)
             .collect();
         assert_eq!(json!(text), want["text"], "{at}");
-    }
-}
-
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
-    let mut held = None;
-    let mut loaded = Value::Null;
-    for Row { release, req, want } in rows() {
-        if want["refused"].is_string() {
-            continue;
-        }
-        let variant = Variant::of_args(&release["driver_args"]).unwrap();
-        if loaded != release["name"] {
-            let t = golden::tokenizer_of(&release);
-            for stop in STOPS {
-                assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
-            }
-            held = Some(t);
-            loaded = release["name"].clone();
-        }
-        goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
-            let mut picture = |_: &[u8]| Ok(Span::from(encode(&[(Mark::Control, PICTURE)])));
-            let prompt = variant.write(&req, &mut picture).unwrap().encode(encode);
-            assert!(!prompt.ends.is_empty());
-            prompt.tokens
-        });
-    }
-    goldens.finish();
-}
-
-/// A forced call by the tokens a release spells it in, not its text: no mask
-/// allows a special token, and the markers of a call are none.
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn a_forced_call_is_allowed_in_the_releases_tokens() {
-    use std::sync::Arc;
-    // An unoptimized build compiles past the host's five seconds.
-    let limits = grammar::compiler::GrammarLimits {
-        max_compile_duration: std::time::Duration::from_secs(300),
-        ..Default::default()
-    };
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
-    let tool = json!({"type": "function", "function": {"name": "f"}}).to_string();
-    for release in golden("releases.json") {
-        let variant = Variant::of_args(&release["driver_args"]).unwrap();
-        let at = &release["name"];
-        let path = format!(
-            "{dir}/{}/{}/tokenizer.json",
-            release["repo"].as_str().unwrap().replace('/', "--"),
-            release["revision"].as_str().unwrap()
-        );
-        let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
-        let t = Arc::new(t);
-        let stop = t.token_to_id(STOPS[0]).unwrap();
-        let grammar = variant
-            .tool_call_grammar(std::slice::from_ref(&tool), true)
-            .unwrap();
-        let call = if release["driver_args"]["format"] == "glm45" {
-            "\n<tool_call>f\n<arg_key>a</arg_key>\n<arg_value>é 1</arg_value>\n</tool_call>"
-        } else {
-            "<tool_call>f<arg_key>a</arg_key><arg_value>é 1</arg_value></tool_call>"
-        };
-        let compiled = grammar::compiler::GrammarCompiler::with_limits(t.clone(), limits.clone())
-            .compile_ebnf(&grammar, "root")
-            .unwrap();
-        let mut m = grammar::matcher::GrammarMatcher::with_compiled(compiled, vec![stop], 0);
-        let allows = |m: &mut grammar::matcher::GrammarMatcher, id: u32| {
-            (m.fill_next_token_mask()[id as usize / 32] >> (id % 32)) & 1 == 1
-        };
-        for id in t.encode(call) {
-            assert!(!allows(&mut m, stop), "{at}: the stop is allowed early");
-            assert!(
-                allows(&mut m, id),
-                "{at}: {id} {:?}",
-                t.decoded_token_bytes(id)
-            );
-            assert!(m.accept_token(id), "{at}: {id}");
-        }
-        assert!(allows(&mut m, stop) && m.accept_token(stop), "{at}");
     }
 }

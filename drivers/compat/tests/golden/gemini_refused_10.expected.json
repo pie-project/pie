@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"code\":400,\"message\":\"`maxOutputTokens` must be at least 1\",\"status\":\"INVALID_ARGUMENT\"}}}"
-  },
-  "requests": []
-}

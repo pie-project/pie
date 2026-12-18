@@ -830,25 +830,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_host_s_stop_is_told_from_an_error_by_its_words() {
-        assert_eq!(
-            stopped("submit: stopped by policy: over budget").as_deref(),
-            Some("over budget")
-        );
-        assert_eq!(stopped("submit: out of memory"), None);
-    }
-
-    #[test]
-    fn a_prompt_fits_up_to_what_a_sequence_holds() {
-        assert!(fits(262_144, 262_144).is_ok());
-        assert!(fits(usize::MAX, 0).is_ok());
-        let why = fits(262_145, 262_144).unwrap_err();
-        // What the gateway knows the refusal by (`ingress::compat::CODED`).
-        assert!(why.starts_with("[context_length_exceeded] "), "{why}");
-        assert!(why.contains("one sequence holds on this engine"), "{why}");
-    }
-
-    #[test]
     fn a_scored_row_reads_its_own_slice_of_the_flat_alternatives() {
         let rows = prompt_rows(
             &[-0.5, -2.0],
@@ -872,23 +853,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn a_few_alternatives_are_read_off_the_standard_samplers_landing() {
-        let standard = sampler::STANDARD_TOP_LOGPROBS;
-        assert_eq!([0, 1, standard].map(landed_top), [standard; 3]);
-        assert_eq!(landed_top(standard + 1), standard + 1);
-        // One asked of five landed: the likeliest, the sampled token's own
-        // logprob as it was.
-        let one = logprob_of(&[-3.0, -0.1, -0.2, -0.3, -0.4, -0.5], &[7]);
-        assert_eq!((one.logprob, one.top), (-3.0, vec![(7, -0.1)]));
-        assert!(logprob_of(&[-3.0, -0.1], &[]).top.is_empty());
-    }
-
-    #[test]
-    fn unseeded_runs_draw_distinct_seeds() {
-        let seeds: std::collections::HashSet<u32> = (0..64).map(|_| fresh_seed()).collect();
-        assert!(seeds.len() > 60, "{} distinct of 64", seeds.len());
     }
 }

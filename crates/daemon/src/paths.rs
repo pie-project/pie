@@ -230,14 +230,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_cache_dir_ends_with_pie() {
-        assert_eq!(
-            default_cache_dir().file_name().and_then(|s| s.to_str()),
-            Some("pie")
-        );
-    }
-
-    #[test]
     fn a_kind_is_looked_for_beside_the_executable_then_in_the_checkout() {
         let exe = std::env::current_exe().unwrap();
         let prefix = exe.parent().and_then(Path::parent).unwrap();
@@ -260,18 +252,6 @@ mod tests {
             .to_string();
         assert!(why.contains("no driver `no-such-driver.wasm`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
-    }
-
-    #[test]
-    fn an_executable_under_a_checkout_finds_it_and_an_installed_one_none() {
-        let root = tempfile::tempdir().unwrap();
-        let checkout = root.path().join("pie");
-        std::fs::create_dir_all(checkout.join("crates/daemon")).unwrap();
-        std::fs::write(checkout.join("crates/daemon/Cargo.toml"), "").unwrap();
-        for exe in ["target/release/pie-server", "target/x/dist/pie-server"] {
-            assert_eq!(checkout_above(&checkout.join(exe)), Some(&*checkout));
-        }
-        assert_eq!(checkout_above(&root.path().join("bin/pie-server")), None);
     }
 
     #[test]

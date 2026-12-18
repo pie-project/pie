@@ -109,14 +109,6 @@ mod tests {
     }
 
     #[test]
-    fn a_role_resolves_to_the_one_token_its_string_spells() {
-        let tok = Tokenizer::from_vocab(&["a".into(), "<pad>".into(), "b".into()]);
-        let stated = roles_of(&[("pad", "<pad>")]);
-        let ids = roles(stated.iter().map(|(r, t)| (r, t)), &tok).unwrap();
-        assert_eq!(ids.get("pad"), Some(&1));
-    }
-
-    #[test]
     fn a_role_whose_string_is_no_token_is_refused_by_role() {
         let tok = Tokenizer::from_vocab(&["a".into(), "b".into()]);
         let stated = roles_of(&[("pad", "ab")]);

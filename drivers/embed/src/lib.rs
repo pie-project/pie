@@ -231,9 +231,6 @@ fn pass(ids: &[u32], state: bool, width: u32, pipe: &Pipeline) -> Result<(Forwar
 }
 
 #[cfg(test)]
-mod golden;
-
-#[cfg(test)]
 mod tests {
     use serde_json::json;
 

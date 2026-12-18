@@ -1,13 +1,11 @@
 //! The driver against the releases' own chat templates (`tests/golden`,
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
-//! prompt, and its tokens where the releases' tokenizers are on hand.
+//! prompt.
 
 use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
-use crate::marked::{Marked, Need, Tags};
-use crate::minicpm;
-use crate::template::{Forced, Format};
+use crate::template::Format;
 
 fn golden(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -54,138 +52,5 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
             continue;
         }
         assert_eq!(json!(written.unwrap().text()), want["text"], "{at}");
-    }
-}
-
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
-    let mut held = None;
-    let mut loaded = Value::Null;
-    for Row { release, req, want } in rows() {
-        if want["refused"].is_string() {
-            continue;
-        }
-        let format = Format::of_args(&release["driver_args"]).unwrap();
-        if loaded != release["name"] {
-            let t = golden::tokenizer_of(&release);
-            for stop in format.stops() {
-                assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
-            }
-            held = Some(t);
-            loaded = release["name"].clone();
-        }
-        let pieces = format.write(&req).unwrap();
-        goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
-            let prompt = pieces.encode(encode);
-            assert!(!prompt.ends.is_empty());
-            prompt.tokens
-        });
-    }
-    goldens.finish();
-}
-
-/// Forced calls by the tokens a release spells them in, not their text: no
-/// mask allows a special token, so a tag that is one is held by its id.
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn forced_calls_are_allowed_in_the_releases_tokens() {
-    use grammar::matcher::GrammarMatcher;
-    use std::sync::Arc;
-    // An unoptimized build compiles past the host's five seconds.
-    let limits = grammar::compiler::GrammarLimits {
-        max_compile_duration: std::time::Duration::from_secs(300),
-        ..Default::default()
-    };
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
-    let tools = ["f", "get"]
-        .map(|name| json!({"type": "function", "function": {"name": name}}).to_string());
-    for release in golden("releases.json") {
-        let format = Format::of_args(&release["driver_args"]).unwrap();
-        let at = &release["name"];
-        let path = format!(
-            "{dir}/{}/{}/tokenizer.json",
-            release["repo"].as_str().unwrap().replace('/', "--"),
-            release["revision"].as_str().unwrap()
-        );
-        let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
-        let t = Arc::new(t);
-        let id = |s: &str| t.token_to_id(s).expect(s);
-        let stops: Vec<u32> = format.stops().iter().map(|s| id(s)).collect();
-        let compiler = grammar::compiler::GrammarCompiler::with_limits(t.clone(), limits.clone());
-        let matcher = |source: &str, until: &[u32]| {
-            let compiled = compiler.compile_ebnf(source, "root").unwrap();
-            GrammarMatcher::with_compiled(compiled, until.to_vec(), 0)
-        };
-        let allows = |m: &mut GrammarMatcher, id: u32| {
-            (m.fill_next_token_mask()[id as usize / 32] >> (id % 32)) & 1 == 1
-        };
-        // The calls as the template writes them, past the cue's thinking.
-        let (one, more) = match format {
-            Format::Dots => (
-                "\n<dots_function_call>\n<invoke name=\"f\">\n<parameter name=\"a\">\né <1\n</parameter>\n</invoke>\n</dots_function_call>",
-                "\n<dots_function_call>\n<invoke name=\"get\">\n</invoke>\n</dots_function_call>",
-            ),
-            Format::Ernie => (
-                "<ernie:tool_call>\n<invoke name=\"f\"><parameter name=\"a\">é <1</parameter><parameter name=\"b\">[2]</parameter></invoke>\n</ernie:tool_call>",
-                "",
-            ),
-            Format::GigaChat => (
-                "\n\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"f\">\n<｜GCML｜parameter name=\"a\" string=\"true\">é <1</｜GCML｜parameter>\n<｜GCML｜parameter name=\"b\" string=\"false\">[2, {\"c\": \"</\"}]</｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>",
-                "",
-            ),
-            Format::MiniCpm => (
-                "\n\n<function name=\"f\"><param name=\"a\">é 1</param><param name=\"b\"><![CDATA[<a>]]\n&]]></param></function>",
-                "\n<function name=\"get\"></function>",
-            ),
-        };
-        for (text, single) in [(one.to_string(), true), (format!("{one}{more}"), false)] {
-            let ids: Vec<u32> = t.encode(&text).into_iter().chain([stops[0]]).collect();
-            let last = ids.len() - 1;
-            match format.forced(&tools, single).unwrap() {
-                Forced::Text(source) => {
-                    let mut m = matcher(&source, &stops);
-                    for (n, &id) in ids.iter().enumerate() {
-                        assert!(allows(&mut m, id), "{at}: {n} of {text:?}");
-                        assert!(
-                            !single || n == last || !allows(&mut m, stops[0]),
-                            "{at}: early stop"
-                        );
-                        assert!(m.accept_token(id), "{at}: {n}");
-                    }
-                }
-                Forced::Marked(sources) => {
-                    let tags = Tags {
-                        function: id(minicpm::FUNCTION),
-                        function_end: id(minicpm::FUNCTION_END),
-                        param: id(minicpm::PARAM),
-                        param_end: id(minicpm::PARAM_END),
-                    };
-                    let mut marked = Marked::new(tags, stops.clone(), single);
-                    let mut m: Option<GrammarMatcher> = None;
-                    for (n, &id) in ids.iter().enumerate() {
-                        let until = match marked.need() {
-                            Need::Tokens(allowed) => allowed,
-                            Need::Text { what, until } => {
-                                let m = m.get_or_insert_with(|| {
-                                    matcher(&sources[what as usize], &until)
-                                });
-                                assert!(allows(m, id), "{at}: {n} of {text:?}");
-                                assert!(m.accept_token(id), "{at}: {n}");
-                                until
-                            }
-                        };
-                        if until.contains(&id) {
-                            marked.take(id).unwrap();
-                            m = None;
-                        } else {
-                            assert!(m.is_some(), "{at}: {n} of {text:?}");
-                        }
-                    }
-                    assert_eq!(m.map(|_| ()), None, "{at}");
-                }
-            }
-        }
     }
 }

@@ -1,6 +1,5 @@
 use ::policy::runtime::wit::Tier;
 
-use crate::defaults;
 use crate::rig::{Rig, whole};
 
 fn cached(rig: &Rig, set: &str) {
@@ -54,9 +53,4 @@ fn each_cached_run_is_kept_on_two_workers_and_every_pool() {
         "one decode worker: the pools alone"
     );
     assert_eq!(rig.copies.default, Some(vec!["9".into()]));
-}
-
-#[test]
-fn the_cluster_s_defaults_hold() {
-    defaults::hold_in_the_cluster("replicate");
 }

@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"an image URL must be a `data:` or an http(s) URL\",\"type\":\"invalid_request_error\",\"param\":\"messages[0]\",\"code\":null}}}"
-  },
-  "requests": []
-}

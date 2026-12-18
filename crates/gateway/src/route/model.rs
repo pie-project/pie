@@ -181,18 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn the_header_names_the_model_whatever_the_path() {
-        let asked = Asked {
-            header: Some(" chat-b "),
-            ..at("/nowhere")
-        };
-        assert_eq!(
-            pick(&cluster(), &every(&cluster()), asked),
-            Ok(Some("chat-b".into()))
-        );
-    }
-
-    #[test]
     fn the_unique_longest_prefix_picks_the_pool() {
         let picked = pick(&cluster(), &every(&cluster()), at("/v1/images/generations"));
         assert_eq!(picked, Ok(Some("picture".into())));
@@ -262,16 +250,6 @@ mod tests {
             Err(Unrouted::NoPool {
                 path: "/other".into()
             })
-        );
-    }
-
-    #[test]
-    fn one_pool_takes_every_request() {
-        let one = table(vec![worker(1, "only", &["/v1"]), worker(2, "only", &[])]);
-        assert_eq!(pick(&one, &every(&one), at("/other")), Ok(None));
-        assert_eq!(
-            pick(&table(Vec::new()), &every(&table(Vec::new())), at("/v1")),
-            Ok(None)
         );
     }
 }

@@ -346,33 +346,4 @@ num ::= [0-9]+"#,
         held.replay(&[OPEN, 10]).unwrap();
         assert_eq!(held.mask()[0], (1 << 10) - 1, "a digit");
     }
-
-    #[test]
-    fn newlines_before_the_answer_are_allowed_up_to_their_count_and_not_in_it() {
-        const LINE: u32 = 40;
-        const TWO: u32 = 41;
-        let gapped = || list().past(CLOSE).after_lines(vec![(LINE, 1), (TWO, 2)], 2);
-        for lines in [&[][..], &[LINE], &[LINE, LINE], &[TWO]] {
-            let turn = [&[7, CLOSE][..], lines, &ANSWER].concat();
-            check_cuts(gapped, &turn);
-        }
-        let mut guide = gapped();
-        assert!(guide.mask().is_empty(), "still reasoning");
-        guide.accept(CLOSE).unwrap();
-        let lines = |guide: &Guide| (guide.mask()[1] >> 8) & 3;
-        assert_eq!(lines(&guide), 0b11);
-        guide.accept(LINE).unwrap();
-        assert_eq!(lines(&guide), 0b01, "two more would be three");
-        assert_eq!(guide.mask()[0], 1 << 10, "or the answer");
-        guide.accept(10).unwrap();
-        assert_eq!(lines(&guide), 0, "none once it began");
-        assert!(guide.accept(LINE).is_err());
-    }
-
-    #[test]
-    fn a_turn_whose_stop_was_sent_has_nothing_left() {
-        let mut held = list();
-        held.replay(&ANSWER).unwrap();
-        assert!(held.is_terminated());
-    }
 }

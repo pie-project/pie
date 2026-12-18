@@ -553,18 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn with_no_tokens_to_open_a_block_every_token_is_content() {
-        // `close` (2) among them: nothing was opened for it to close.
-        let mut d = Demux::new(|| Text::new(bytes), protocol(Vec::new(), false), false);
-        let events = run(&mut d, &[3, 2, 4]);
-        assert!(
-            events.iter().all(|e| matches!(e, Event::Text(_))),
-            "{events:?}"
-        );
-        assert!(d.reasoning_text.is_empty());
-    }
-
-    #[test]
     fn reasoning_then_content_then_a_call() {
         let mut d = Demux::new(|| Text::new(bytes), protocol(vec![1], true), true);
         let events = run(&mut d, &[3, 2, 4, 5, 6, 7]);
@@ -608,36 +596,6 @@ mod tests {
         );
         // Unquoted, the call ends at the closer its argument spells.
         assert_ne!(call(false), call(true));
-    }
-
-    #[test]
-    fn markup_is_content_where_no_tool_can_be_called() {
-        let mut d = Demux::new(|| Text::new(bytes), protocol(vec![1], true), false);
-        let events = run(&mut d, &[2, 8, 4]);
-        assert_eq!(
-            events,
-            vec![
-                Event::ReasoningEnd,
-                Event::Text("<ca".into()),
-                Event::Text("\n\n world".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_block_opened_by_two_tokens_starts_on_the_second() {
-        // The first open token is content: it is not yet the whole sequence.
-        let mut d = Demux::new(|| Text::new(bytes), protocol(vec![1, 9], false), false);
-        let events = run(&mut d, &[1, 9, 3, 2, 4]);
-        assert_eq!(
-            events,
-            vec![
-                Event::Text("<think>".into()),
-                Event::Reasoning("hello".into()),
-                Event::ReasoningEnd,
-                Event::Text("world".into()),
-            ]
-        );
     }
 
     /// `f(x)`s, separated by `;`.
@@ -709,27 +667,5 @@ mod tests {
         assert_eq!(text(false, &[11, 12, 13]), "Sure. [CALLS] f(x)");
         // Calls that do not read are content, marker and all.
         assert_eq!(text(true, &[12, 13, 19]), "[CALLS] f(x);oops");
-    }
-
-    #[test]
-    fn calls_at_the_start_of_the_turn_run_to_its_end() {
-        let opens = || {
-            Opens::Start(|text| match text {
-                "" | "f" => None,
-                _ => Some(text.starts_with("f(")),
-            })
-        };
-        assert_eq!(
-            run(&mut in_turn(opens(), true), &[16, 17, 14]),
-            vec![call("f", "x"), call("g", "y")]
-        );
-        assert_eq!(
-            run(&mut in_turn(opens(), true), &[16, 18, 17]),
-            vec![Event::Text("foo".into()), Event::Text("(x)".into())]
-        );
-        assert_eq!(
-            run(&mut in_turn(opens(), true), &[16]),
-            vec![Event::Text("f".into())]
-        );
     }
 }

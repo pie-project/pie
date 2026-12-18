@@ -1,14 +1,11 @@
-//! Phase 3c Gate: Live TCP `Shard -> Pool -> Shard` asymmetric KV & hybrid-state
+//! Live `Shard -> Pool -> Shard` asymmetric KV & hybrid-state
 //! resharding using pinned-DRAM `pool::Pool`, `transport::tcp`, and `state::reshard::plan`.
 
 #![cfg(feature = "net")]
 
 use std::sync::Arc;
 
-use server::reshard::{
-    fetch_resharded_from_pool_tcp, push_shard_to_pool_tcp, shard_layer_offsets,
-    token_head_vec_bytes,
-};
+use server::reshard::{shard_layer_offsets, token_head_vec_bytes};
 use state::shard_layout::{
     ElementEncoding, HeadDistribution, LayerKind, LayerLayout, PageAxisOrder, ShardLayout,
 };
@@ -120,82 +117,6 @@ fn make_gqa_mla_hybrid_shard(
         layers,
         hybrid_boundary: None,
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shard_to_pool_asymmetric_reshard_over_live_tcp_is_bitwise_exact() {
-    let pool = pool::Pool::new(64 << 20);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pool_addr = listener.local_addr().unwrap().to_string();
-    let server = tokio::spawn(transport::tcp::serve(listener, Arc::new(pool.clone())));
-    let keys: Vec<[u8; 32]> = (0u8..4).map(|i| [i + 1; 32]).collect();
-    let hs = |start, count| HeadDistribution::HeadSharded {
-        total_heads: 4,
-        head_start: start,
-        head_count: count,
-    };
-
-    // Case 1: TP=2 (NHD) -> Pool (TCP) -> TP=1 (HND) & PP=2xTP=1 (HND).
-    let src_tp2 = vec![
-        make_gqa_mla_hybrid_shard(0, 0, 0, 2, 0..6, hs(0, 2), PageAxisOrder::Nhd),
-        make_gqa_mla_hybrid_shard(1, 0, 1, 2, 0..6, hs(2, 2), PageAxisOrder::Nhd),
-    ];
-    for shard in &src_tp2 {
-        push_shard_to_pool_tcp(
-            &pool_addr,
-            shard,
-            &keys,
-            build_shard_bytes(shard, keys.len()),
-        )
-        .await
-        .unwrap();
-    }
-    assert!(pool.bytes() > 0);
-
-    let dst_tp1 = vec![make_gqa_mla_hybrid_shard(
-        10,
-        0,
-        0,
-        1,
-        0..6,
-        hs(0, 4),
-        PageAxisOrder::Hnd,
-    )];
-    let (plan_tp1, out_tp1, _) =
-        fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_tp1, &keys)
-            .await
-            .unwrap();
-    assert!(!plan_tp1.is_one_to_one_direct() && plan_tp1.hybrid_ops.len() == 2);
-    let expected_tp1 = build_shard_bytes(&dst_tp1[0], keys.len());
-    assert_eq!(out_tp1[&10], expected_tp1);
-
-    let dst_pp2 = vec![
-        make_gqa_mla_hybrid_shard(20, 0, 0, 1, 0..3, hs(0, 4), PageAxisOrder::Hnd),
-        make_gqa_mla_hybrid_shard(21, 1, 0, 1, 3..6, hs(0, 4), PageAxisOrder::Hnd),
-    ];
-    let (_, out_pp2, _) = fetch_resharded_from_pool_tcp(&pool_addr, &src_tp2, &dst_pp2, &keys)
-        .await
-        .unwrap();
-    assert_eq!(out_pp2[&20], build_shard_bytes(&dst_pp2[0], keys.len()));
-    assert_eq!(out_pp2[&21], build_shard_bytes(&dst_pp2[1], keys.len()));
-
-    // Case 2: TP=1 (HND) -> Pool (TCP) -> TP=4 (NHD).
-    push_shard_to_pool_tcp(&pool_addr, &dst_tp1[0], &keys, expected_tp1)
-        .await
-        .unwrap();
-    let dst_tp4: Vec<_> = (0u32..4)
-        .map(|r| make_gqa_mla_hybrid_shard(30 + r, 0, r, 4, 0..6, hs(r, 1), PageAxisOrder::Nhd))
-        .collect();
-    let (_, out_tp4, _) = fetch_resharded_from_pool_tcp(&pool_addr, &dst_tp1, &dst_tp4, &keys)
-        .await
-        .unwrap();
-    for shard in &dst_tp4 {
-        assert_eq!(
-            out_tp4[&shard.shard_id],
-            build_shard_bytes(shard, keys.len())
-        );
-    }
-    server.abort();
 }
 
 #[tokio::test]

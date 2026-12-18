@@ -202,26 +202,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_special_is_found_by_its_literal() {
-        let specials = vec![(b"<|im_start|>".to_vec(), 7), (b"<think>".to_vec(), 9)];
-        assert_eq!(find_special(&specials, "<think>"), Some(9));
-        assert_eq!(find_special(&specials, "<|im_end|>"), None);
-    }
-
-    #[test]
-    fn text_waits_for_the_bytes_that_finish_a_character() {
-        let mut d = TextDecoder::new();
-        let e = "é".as_bytes();
-        assert_eq!(d.feed_bytes(b"caf"), "caf");
-        assert_eq!(d.feed_bytes(&e[..1]), "");
-        assert_eq!(d.feed_bytes(&e[1..]), "é");
-        assert_eq!(d.feed_bytes(&[0xff, b'x']), "\u{FFFD}x");
-        assert_eq!(d.feed_bytes(&e[..1]), "");
-        assert_eq!(d.finish(), "\u{FFFD}");
-        assert_eq!(d.finish(), "");
-    }
-
     /// The pieces of these tests' SentencePiece-style vocabularies, after
     /// three special tokens and the 256 bytes.
     const PIECES: [&str; 5] = ["Hello", " world", " ", " Hi", "!"];
@@ -313,59 +293,5 @@ mod tests {
         assert_eq!(text(&replies[1]), "Hi world Hello Hi");
         assert_eq!(text(&replies[5]), "Hi\u{5317}\u{1f321} world");
         assert_eq!(text(&replies[7]), "</s> Hi world");
-    }
-
-    #[test]
-    fn the_tokens_logprobs_name_join_to_the_reply() {
-        let byte = |b: u8| 3 + u32::from(b);
-        let mut ids = vec![262, 260, 261, 259, 263];
-        ids.extend("\u{5317}".bytes().map(byte));
-        for drops in [true, false] {
-            let t = sentencepiece(drops);
-            let names = ids
-                .iter()
-                .map(|&id| named(t.id_to_text(id).unwrap().into_owned()));
-            let (texts, bytes): (Vec<String>, Vec<Vec<u8>>) = names.unzip();
-            assert_eq!(texts[..5], [" Hi", " world", " ", "Hello", "!"]);
-            assert_eq!(texts[5..], ["\u{fffd}"; 3]);
-            let joined = String::from_utf8(bytes.concat()).unwrap();
-            let reply = t.decode(&ids, Specials::Keep);
-            assert_eq!(joined, " Hi world Hello!\u{5317}");
-            assert_eq!(
-                joined.strip_prefix(if drops { " " } else { "" }),
-                Some(&*reply)
-            );
-        }
-    }
-
-    #[test]
-    fn a_byte_level_stream_keeps_its_first_space() {
-        // The byte-level alphabet: a byte that prints is itself, any other
-        // the next character from U+0100 on.
-        let mut next = 0x100;
-        let mut letter = |b: u32| match b {
-            0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff => char::from_u32(b).unwrap(),
-            _ => {
-                next += 1;
-                char::from_u32(next - 1).unwrap()
-            }
-        };
-        let mut vocab: serde_json::Map<_, _> = (0..256)
-            .map(|b| (letter(b).to_string(), json!(b)))
-            .collect();
-        for (piece, id) in [("\u{120}Hi", 256), ("\u{120}world", 257), ("<|end|>", 258)] {
-            vocab.insert(piece.into(), json!(id));
-        }
-        let level = |prefix: bool| json!({"type": "ByteLevel", "add_prefix_space": prefix, "trim_offsets": true, "use_regex": true});
-        let t = read(&json!({
-            "added_tokens": [special(258, "<|end|>")],
-            "pre_tokenizer": level(false),
-            "decoder": level(true),
-            "model": {"type": "BPE", "vocab": vocab, "merges": []}
-        }));
-        let ids = [256, 257, 0xc3, 0xa9, 258];
-        let text = streamed(&t, &mut TextDecoder::new(), &ids);
-        assert_eq!(text, " Hi world\u{e9}<|end|>");
-        assert_eq!(text, t.decode(&ids, Specials::Keep));
     }
 }

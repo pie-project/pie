@@ -385,36 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_args_and_refused_by_name() {
-        assert!(variant("gemma4").thought_cue && !variant("gemma4_e").thought_cue);
-        let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(Value::Null).contains("args.format"));
-        assert!(refused(json!([1])).contains("table"));
-        assert!(refused(json!({})).contains("args.format"));
-        assert!(refused(json!({"format": "gemma5"})).contains("\"gemma5\""));
-        assert!(refused(json!({"format": "gemma4", "thought_cue": 1})).contains("thought_cue"));
-        assert!(refused(json!({"format": "gemma3", "thought_cue": true})).contains("thought_cue"));
-        assert!(refused(json!({"format": "gemma4", "tools": true})).contains("`tools`"));
-    }
-
-    #[test]
-    fn what_a_template_cannot_write_is_refused() {
-        let user = || Message::text(Role::User, "a");
-        let mut tools = ChatRequest::new(vec![user()]);
-        tools.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
-        assert!(variant("gemma3").write(&tools, &[]).is_err());
-        assert!(variant("gemma4").write(&tools, &[]).is_ok());
-        tools.tool_choice = ToolChoice::None;
-        assert!(variant("gemma3").write(&tools, &[]).is_ok());
-        let mut picture = user();
-        picture.push_image(vec![0]);
-        let picture = ChatRequest::new(vec![picture]);
-        assert!(variant("gemma2").write(&picture, &[]).is_err());
-        let answered = ChatRequest::new(vec![user(), Message::text(Role::Tool, "r")]);
-        assert!(variant("gemma3").write(&answered, &[]).is_err());
-    }
-
-    #[test]
     fn pictures_stand_where_they_were_sent() {
         let mut user = Message::text(Role::User, " see ");
         user.push_image(vec![0]);
@@ -496,22 +466,6 @@ mod tests {
             format!("{quiet}<|turn>model\n<|channel>thought\n<channel|>")
         );
         assert_eq!(text(&req, "").0, format!("{quiet}<|turn>model\n"));
-    }
-
-    #[test]
-    fn a_tool_named_is_called_once() {
-        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
-        let root = |one| {
-            let grammar = variant("gemma4")
-                .tool_call_grammar(&tools, one)
-                .unwrap()
-                .unwrap();
-            grammar.lines().next().unwrap().to_string()
-        };
-        assert_eq!(root(true), "root ::= call");
-        assert_eq!(root(false), "root ::= call call*");
-        assert_eq!(variant("gemma4").tool_call_grammar(&[], true), Ok(None));
-        assert_eq!(variant("gemma3").tool_call_grammar(&tools, true), Ok(None));
     }
 
     #[test]

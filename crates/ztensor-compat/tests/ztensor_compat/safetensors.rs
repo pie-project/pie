@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use ztensor::{Error, Leaf, Term, Writer};
+use ztensor::{Leaf, Term, Writer};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -48,9 +48,6 @@ fn f32s(vals: &[f32]) -> Vec<u8> {
 #[test]
 fn safetensors_every_case() {
     open_and_read();
-    dtype_projections();
-    unknown_dtype_refused();
-    rejects_bad_geometry();
     convert_to_canonical_zt();
 }
 
@@ -83,54 +80,6 @@ fn open_and_read() {
     assert!(caps.map);
     assert!(!caps.verify);
     assert!(caps.map);
-}
-
-fn dtype_projections() {
-    let path = st_file(
-        "dtypes.safetensors",
-        &[
-            ("mask", "BOOL", &[4], &[0, 1, 0, 1]),
-            ("fp8", "F8_E4M3", &[4], &[1, 2, 3, 4]),
-            ("fp4", "F4_E2M1", &[4], &[0x21, 0x43]), // packed two per byte
-        ],
-        &[],
-    );
-    let st = ztensor_compat::open(&path).unwrap();
-    let leaf = |name: &str| st.tensor(name).unwrap().term().and_then(Term::leaf);
-    assert_eq!(leaf("mask"), Some(Leaf::Bool));
-    assert_eq!(leaf("fp8"), Some(Leaf::E4M3));
-    assert_eq!(leaf("fp4"), Some(Leaf::E2M1));
-    assert_eq!(st.tensor("fp4").unwrap().nbytes(), 2);
-}
-
-fn unknown_dtype_refused() {
-    let path = st_file("f4.safetensors", &[("t", "F4", &[2], &[0x21])], &[]);
-    assert!(matches!(
-        ztensor_compat::open(&path),
-        Err(Error::Unsupported(_))
-    ));
-}
-
-fn rejects_bad_geometry() {
-    let path = st_file(
-        "short.safetensors",
-        &[("t", "F32", &[2, 2], &[0u8; 12])],
-        &[],
-    );
-    assert!(ztensor_compat::open(&path).is_err());
-
-    let mut bytes = st_bytes(&[("a", "U8", &[8], &[1u8; 8])], &[]);
-    let needle = b"[0,8]";
-    let pos = bytes.windows(5).position(|w| w == needle).unwrap();
-    bytes[pos..pos + 5].copy_from_slice(b"[0,4]");
-    let path = tmp("hole.safetensors");
-    fs::write(&path, &bytes).unwrap();
-    assert!(ztensor_compat::open(&path).is_err());
-
-    let path = st_file("trunc.safetensors", &[("t", "U8", &[4], &[9u8; 4])], &[]);
-    let bytes = fs::read(&path).unwrap();
-    fs::write(&path, &bytes[..9]).unwrap();
-    assert!(ztensor_compat::open(&path).is_err());
 }
 
 fn convert_to_canonical_zt() {

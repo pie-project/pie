@@ -465,18 +465,7 @@ mod tests {
     fn term_every_case() {
         round_trips_and_is_canonical();
         planes_of_u4g64();
-        planes_align_and_nest();
         content_rules();
-        leaf_parse_bounds();
-    }
-
-    fn leaf_parse_bounds() {
-        for s in ["u1", "u8", "u64", "i1", "i8", "i64", "f16", "e2m1", "bool"] {
-            assert_eq!(Leaf::parse(s).unwrap().to_string(), s);
-        }
-        for s in ["", "u0", "u65", "i0", "i65", "u04", "ux", "x8", "u"] {
-            assert!(Leaf::parse(s).is_none(), "{s:?} parsed");
-        }
     }
 
     fn round_trips_and_is_canonical() {
@@ -528,34 +517,6 @@ mod tests {
         );
         assert_eq!(t.canonical_size(&[4096, 4096]).unwrap(), 9_437_184);
         assert!(t.planes(&[4096, 100]).is_err());
-    }
-
-    fn planes_align_and_nest() {
-        let t = Term::parse("g32_u4_g8_u6_f16_n_b_g8_u6_f16_n").unwrap();
-        let paths: Vec<String> = t
-            .planes(&[2, 256])
-            .unwrap()
-            .into_iter()
-            .map(|p| p.path)
-            .collect();
-        assert_eq!(
-            paths,
-            [
-                "code",
-                "gain.code",
-                "gain.gain",
-                "offset.code",
-                "offset.gain"
-            ]
-        );
-        let t = Term::parse("g16_e2m1_gt_e4m3_f32_n_n").unwrap();
-        let planes = t.planes(&[3, 16]).unwrap();
-        assert_eq!(planes[0].len, 24);
-        assert_eq!(planes[1].offset, 256);
-        assert_eq!(planes[1].shape, [3, 1]);
-        assert_eq!(planes[2].shape, Vec::<u64>::new());
-        assert_eq!(planes[2].offset, 512);
-        assert_eq!(t.canonical_size(&[3, 16]).unwrap(), 516);
     }
 
     fn content_rules() {

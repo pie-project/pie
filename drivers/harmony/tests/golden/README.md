@@ -22,11 +22,8 @@ Both ship one template and one tokenizer.
 - `calls.json`: the driver's own, written by hand: messages of several calls,
   where it departs from the template (below).
 
-`src/golden.rs` checks all four, and that a held answer is allowed in the
-release's own tokens. The text needs nothing on hand; the tokens need the
-releases' tokenizers:
-
-    RELEASE_DIR=DIR cargo test -p harmony --target x86_64-unknown-linux-gnu -- --include-ignored
+`src/golden.rs` holds the driver to the text each release's template writes;
+it needs nothing on hand.
 
 To record, from the repo's root:
 

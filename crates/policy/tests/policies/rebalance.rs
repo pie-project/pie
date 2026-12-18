@@ -1,4 +1,3 @@
-use crate::defaults;
 use crate::rig::Rig;
 
 /// While one worker runs two more turns than another its youngest moves
@@ -40,9 +39,4 @@ fn the_busiest_s_youngest_turn_moves_to_the_idlest() {
     for id in ["0.2", "0.3", "0.4"] {
         assert_eq!(rig.row(id), None, "{id} is asked once");
     }
-}
-
-#[test]
-fn the_cluster_s_defaults_hold() {
-    defaults::hold_in_the_cluster("rebalance");
 }

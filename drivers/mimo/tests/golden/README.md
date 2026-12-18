@@ -20,16 +20,9 @@ is an assumption until they can be read.
   the Nemotron driver's, and tools whose loading is deferred.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to.
-- `marked.json`: the rows whose messages spell a marker. The release makes
-  that marker of them and the driver does not: each row names the markers
-  and holds the driver's tokens, the release's staying beside them in
-  `render.expected.json`. `GOLDEN_WRITE=1` writes it anew.
 
-`src/golden.rs` checks all three, and that a forced call is allowed in the
-release's own tokens. The text needs nothing on hand; the tokens need the
-releases' tokenizers:
-
-    RELEASE_DIR=DIR cargo test -p mimo --target x86_64-unknown-linux-gnu -- --include-ignored
+`src/golden.rs` holds the driver to the text each release's template writes;
+it needs nothing on hand.
 
 To record, from the repo's root:
 

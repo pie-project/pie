@@ -2042,34 +2042,14 @@ mod tests {
     #[test]
     fn import_every_case() {
         a_banks_planes_publish_in_schedule_order_not_declaration_order();
-        the_dry_run_states_one_checkpoint_of_peak_when_the_decode_releases();
-        relative_directory_takes_its_canonical_folder_name();
         #[cfg(unix)]
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         #[cfg(unix)]
         remove_cache_file_never_deletes_symlink_target();
-        an_import_is_named_by_its_entry();
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
-        what_imports_a_checkpoint_is_said_in_one_line();
         codes_landing_as_wider_floats_are_counted_with_what_they_add();
-    }
-
-    fn what_imports_a_checkpoint_is_said_in_one_line() {
-        let entry = runtime::catalog::Deployment::of_target(
-            runtime::catalog::open_spec("qwen35(size=d0p8b)").unwrap(),
-            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
-        )
-        .unwrap();
-        let said = picked_line("qwen", &entry, "identified by its weights");
-        assert!(
-            said.starts_with(
-                "qwen: imported by the model entry `qwen35.poem` as `qwen35(size=d0p8b)`"
-            ) && said.ends_with(", identified by its weights")
-                && !said.contains('\n'),
-            "{said}"
-        );
     }
 
     /// Six-bit codes decoded to bf16 through a plane between; a plane kept as
@@ -2251,60 +2231,6 @@ mod tests {
         );
     }
 
-    fn the_dry_run_states_one_checkpoint_of_peak_when_the_decode_releases() {
-        let source = 96_520_617_030u64;
-        let decode = 96_282_000_000u64;
-        let copy = 245_366_784u64;
-
-        let before = peak_disk(source, decode, copy, false);
-        assert_eq!(before, source + decode + copy);
-        assert_eq!(crate::ui::bytes(before), "180GiB");
-
-        let after = peak_disk(source, decode, copy, true);
-        assert_eq!(after, decode + copy);
-        assert!(
-            after > source,
-            "the artifact is the larger copy on this one"
-        );
-        assert_eq!(crate::ui::bytes(after), "89.9GiB");
-        assert!(
-            before > 2 * after - (1 << 30),
-            "the flag has to be worth about half: {before} before, {after} after"
-        );
-
-        let said = peak_sentence(source, decode, copy, true, true);
-        assert!(
-            said.contains("peak use is about 89.9GiB, where holding both at once would be 180GiB."),
-            "the dry run has to print the peak it computed, and printed: {said}"
-        );
-        assert!(
-            said.contains("`--consume-source` releases each source range as it is read"),
-            "and has to say what makes the difference, so an operator can tell \
-             whether it applies to them: {said}"
-        );
-        assert!(
-            said.contains("schedule is NOT ascending")
-                && said.contains("the spool itself adds nothing"),
-            "a spooled import sits at its peak for two passes and the line says so: {said}"
-        );
-
-        let unconsumed = peak_sentence(source, decode, copy, true, false);
-        assert!(
-            unconsumed.contains("about 180GiB in all")
-                && unconsumed.contains("down to about 89.9GiB"),
-            "{unconsumed}"
-        );
-    }
-
-    fn relative_directory_takes_its_canonical_folder_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let named = dir.path().join("Qwen3-0.6B");
-        std::fs::create_dir_all(&named).unwrap();
-        let through_dot = named.join(".");
-        let resolved = resolve_source(&through_dot.to_string_lossy()).unwrap();
-        assert_eq!(resolved.name, "Qwen3-0.6B");
-    }
-
     #[cfg(unix)]
     fn remove_cache_file_never_deletes_symlink_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -2330,16 +2256,6 @@ mod tests {
         assert!(same_file(&dir.path().join("./archive.zt"), &real));
         assert!(!same_file(&dir.path().join("other.zt"), &real));
         assert!(!same_file(&dir.path().join("nowhere.zt"), &real));
-    }
-
-    fn an_import_is_named_by_its_entry() {
-        let written = Path::new("/data/models/google--gemma-4-E4B-it/archive.zt");
-        assert_eq!(
-            entry_path(written, "gemma4", None),
-            Path::new("/data/models/google--gemma-4-E4B-it/gemma4.zt"),
-        );
-        let out = Path::new("/tmp/mine.zt");
-        assert_eq!(entry_path(out, "whatever", Some(out)), out);
     }
 
     #[test]

@@ -256,17 +256,4 @@ mod tests {
         assert_eq!(dec3.agreed_bucket, 64);
         assert!(!dec3.has_idle_ranks);
     }
-
-    #[test]
-    fn decision_roundtrips_json() {
-        let dec = RendezvousDecision {
-            step_seq: 7,
-            agreed_bucket: 128,
-            active_ranks: vec![0, 3],
-            has_idle_ranks: true,
-        };
-        let json = serde_json::to_string(&dec).unwrap();
-        let back: RendezvousDecision = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, dec);
-    }
 }

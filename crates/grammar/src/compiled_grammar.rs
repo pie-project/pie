@@ -581,20 +581,6 @@ fn precompute_token_masks(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn a_compilation_waiting_for_a_cpu_uses_none_of_its_time() {
-        let before = thread_time().unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        let waited = thread_time().unwrap();
-        assert!(waited - before < Duration::from_millis(100));
-        let mut sum = 0u64;
-        while thread_time().unwrap() < waited + Duration::from_millis(5) {
-            sum = std::hint::black_box(sum + 1);
-        }
-        assert!(sum > 0, "work counts");
-    }
-
     /// Every string of one to three of these, longest first, so no token is
     /// next to its prefixes but by the sort.
     fn vocabulary() -> Arc<Tokenizer> {

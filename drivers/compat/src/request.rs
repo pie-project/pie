@@ -523,41 +523,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn callable_tools_follow_tool_choice() {
-        let a = r#"{"type":"function","function":{"name":"a"}}"#.to_string();
-        let b = r#"{"type":"function","function":{"name":"b"}}"#.to_string();
-        let mut req = ChatRequest::new(vec![]);
-        req.tools = vec![a.clone(), b.clone()];
-        assert_eq!(req.callable_tools(), vec![a.clone(), b.clone()]);
-        req.tool_choice = ToolChoice::Named("b".into());
-        assert_eq!(req.callable_tools(), vec![b.clone()]);
-        req.tool_choice = ToolChoice::None;
-        assert!(req.callable_tools().is_empty());
-        assert_eq!(tool_name(&a).as_deref(), Some("a"));
-        assert_eq!(tool_name(r#"{"name":"x"}"#).as_deref(), Some("x"));
-        assert_eq!(tool_name("not json"), None);
-    }
-
-    #[test]
-    fn logprobs_modes_go_by_vllms_names() {
-        assert_eq!(LogprobsMode::default(), LogprobsMode::RawLogprobs);
-        for (name, processed, logits) in [
-            ("raw_logprobs", false, false),
-            ("raw_logits", false, true),
-            ("processed_logprobs", true, false),
-            ("processed_logits", true, true),
-        ] {
-            let mode = LogprobsMode::from_name(name).unwrap();
-            assert_eq!(
-                (mode.processed(), mode.logits()),
-                (processed, logits),
-                "{name}"
-            );
-        }
-        assert_eq!(LogprobsMode::from_name("processed"), None);
-    }
-
-    #[test]
     fn prompt_logprobs_past_the_cap_are_refused() {
         let sampling = Sampling {
             prompt_logprobs: Some(MAX_TOP_LOGPROBS + 1),

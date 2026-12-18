@@ -18,10 +18,8 @@ driver is held to the release.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to.
 
-`src/golden.rs` checks all three. The text needs nothing on hand; the tokens
-need the release's tokenizer:
-
-    RELEASE_DIR=DIR cargo test -p hunyuan --target x86_64-unknown-linux-gnu -- --include-ignored
+`src/golden.rs` holds the driver to the text each release's template writes;
+it needs nothing on hand.
 
 To record, from the repo's root:
 

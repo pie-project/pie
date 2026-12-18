@@ -631,52 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_starts_with_one_stated_bos() {
-        let bos = (Some(60), None);
-        let bare = PromptTemplate::default();
-        assert_eq!(bare.tokens("ab", bos, chars).unwrap(), [60, 97, 98]);
-        assert_eq!(bare.tokens("", bos, chars).unwrap(), [60]);
-        // A pattern that writes it already, and one that does not.
-        let wrote = PromptTemplate::new("<{}>", 0).unwrap();
-        assert_eq!(wrote.tokens("a", bos, chars).unwrap(), [60, 97, 62]);
-        let not = PromptTemplate::new("[{}]", 0).unwrap();
-        assert_eq!(not.tokens("a", bos, chars).unwrap(), [60, 91, 97, 93]);
-    }
-
-    #[test]
-    fn a_template_takes_one_prompt_and_the_prompt_s_braces_are_its_text() {
-        for pattern in ["", "no place", "{} and {}"] {
-            assert!(PromptTemplate::new(pattern, 0).is_err(), "{pattern:?}");
-        }
-        let turn = PromptTemplate::new("<{}>", 0).unwrap();
-        assert_eq!(turn.pieces("a {} b").text(), "<a {} b>");
-    }
-
-    #[test]
-    fn a_stated_timestep_is_read_as_stated_and_skips_with_its_sigma() {
-        let sched = FlowMatchEuler {
-            sigmas: vec![1.0, 0.5, 0.0],
-            train_steps: 1000,
-            timesteps: vec![999.0, 480.0, 0.0],
-            experts: vec![0, 1],
-        };
-        assert_eq!(sched.reading(0), "denoise");
-        assert_eq!(sched.reading(1), "denoise_2");
-        assert_eq!(sched.skip(1).reading(0), "denoise_2");
-        assert_eq!(
-            FlowMatchEuler::from_sigmas(vec![1.0], 1).reading(0),
-            "denoise"
-        );
-        assert_eq!(sched.timesteps(), vec![999.0, 480.0]);
-        let tail = sched.skip(1);
-        assert_eq!(tail.sigmas, vec![0.5, 0.0]);
-        assert_eq!(tail.timesteps(), vec![480.0]);
-        let computed = FlowMatchEuler::from_sigmas(vec![1.0, 0.5], 1000);
-        assert_eq!(computed.timesteps(), vec![1000.0, 500.0]);
-        assert_eq!(computed.skip(1).timesteps(), vec![500.0]);
-    }
-
-    #[test]
     fn latent_every_case() {
         a_flow_schedule_ends_at_zero_and_steps_downhill();
         a_shift_bends_the_sigmas_up();

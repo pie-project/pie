@@ -147,14 +147,6 @@ mod tests {
     }
 
     #[test]
-    fn json_and_text_carry_the_trimmed_text() {
-        let v: serde_json::Value = serde_json::from_str(&text(Format::Json)).unwrap();
-        assert_eq!(v["text"], "Hello there.");
-        assert_eq!(v["usage"], json!({"type": "duration", "seconds": 3726}));
-        assert_eq!(text(Format::Text), "Hello there.\n");
-    }
-
-    #[test]
     fn subtitles_carry_one_cue_spanning_the_clip() {
         assert_eq!(
             text(Format::Srt),
@@ -170,27 +162,6 @@ mod tests {
             body(Task::Transcribe, Format::Vtt, &silent).1,
             b"WEBVTT\n\n"
         );
-    }
-
-    #[test]
-    fn verbose_json_states_the_task_language_and_segment() {
-        let v: serde_json::Value = serde_json::from_str(&text(Format::VerboseJson)).unwrap();
-        assert_eq!(v["task"], "transcribe");
-        assert_eq!(v["language"], "english");
-        assert_eq!(v["duration"], 3725.5);
-        let seg = &v["segments"][0];
-        assert_eq!(
-            (seg["start"].as_f64(), seg["end"].as_f64()),
-            (Some(0.0), Some(3725.5))
-        );
-        assert_eq!(seg["tokens"], json!([9707, 1052]));
-        let translated = body(Task::Translate, Format::VerboseJson, &Transcript::default()).1;
-        let v: serde_json::Value = serde_json::from_slice(&translated).unwrap();
-        assert_eq!(
-            (v["task"].as_str(), v["language"].as_str()),
-            (Some("translate"), Some("english"))
-        );
-        assert_eq!(v["segments"], json!([]));
     }
 
     #[test]

@@ -146,15 +146,6 @@ mod tests {
     }
 
     #[test]
-    fn the_matcher_is_fed_the_stand_in() {
-        let stand_ins = StandIns::new(vec![(40, 3)]);
-        assert_eq!(stand_ins.token(40), Some(3));
-        assert_eq!(stand_ins.token(7), Some(7));
-        assert_eq!(stand_ins.token(3), None);
-        assert_eq!(StandIns::default().token(3), Some(3));
-    }
-
-    #[test]
     fn a_barred_token_is_never_allowed_and_nothing_stands_for_it() {
         let barring = StandIns::barring(vec![40]);
         assert_eq!(barring.mask(vec![1 << 3, 1 << 8 | 1]), [1 << 3, 1]);

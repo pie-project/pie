@@ -65,17 +65,6 @@ impl Release {
     }
 }
 
-/// The tensors `tensors` (name, shape, dtype), zero-valued, as one
-/// `model.safetensors` in a fresh directory.
-#[must_use]
-pub fn release(tensors: &[(&str, &[usize], Dtype)]) -> Release {
-    let mut held = Tensors::new("");
-    for (name, shape, dtype) in tensors {
-        held.put_as(name, shape, *dtype);
-    }
-    held.release()
-}
-
 /// The tensors of a release as a family's builder states them: each under
 /// `prefix`, at `dtype` unless stated otherwise.
 pub struct Tensors {
@@ -152,18 +141,6 @@ impl Tensors {
         if bias {
             self.put(format!("{}.bias", stem.as_ref()), &[out]);
         }
-    }
-
-    /// These without the tensor `name`, which they hold.
-    #[must_use]
-    pub fn without(mut self, name: &str) -> Tensors {
-        let at = self
-            .held
-            .iter()
-            .position(|(n, _, _)| n == name)
-            .unwrap_or_else(|| panic!("the release holds no `{name}`"));
-        self.held.remove(at);
-        self
     }
 
     /// These, zero-valued, as one `model.safetensors` in a fresh directory.

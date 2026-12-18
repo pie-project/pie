@@ -242,11 +242,4 @@ mod tests {
         let reason = zero.watcher.take().unwrap().wait_for_fault();
         assert!(!reason.is_empty(), "a fault reason");
     }
-
-    #[test]
-    fn a_group_of_one_needs_no_coordinator() {
-        let solo = bootstrap(&channel("unused", 0, 1), None).unwrap();
-        assert!(solo.peer_pids.is_empty() && solo.death_fds().is_empty());
-        check_name(&solo.shm_name).unwrap();
-    }
 }

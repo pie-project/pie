@@ -974,7 +974,6 @@ dependencies = [
  "pie-poem-ir",
  "rmp-serde",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -4275,7 +4274,6 @@ name = "pie-dtype"
 version = "0.6.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4527,7 +4525,6 @@ dependencies = [
  "pie-client",
  "pie-poem",
  "pie-poem-compiler",
- "pie-poem-ir",
  "pool",
  "reqwest",
  "runtime",
@@ -4540,7 +4537,6 @@ dependencies = [
  "tempfile",
  "tokenizer",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "transport",
@@ -6209,7 +6205,6 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -6521,7 +6516,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "spm_precompiled",
- "tempfile",
  "tokenizers",
  "unicode-normalization",
  "unicode-segmentation",

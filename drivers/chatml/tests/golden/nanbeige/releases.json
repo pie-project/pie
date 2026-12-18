@@ -1,8 +1,0 @@
-[
- {
-  "name": "nanbeige43_3b",
-  "repo": "Nanbeige/Nanbeige4.3-3B",
-  "revision": "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
-  "driver_args": {"format": "nanbeige43"}
- }
-]

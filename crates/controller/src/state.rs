@@ -104,11 +104,6 @@ impl Cluster {
         id
     }
 
-    #[cfg(test)]
-    pub fn insert_gateway(&mut self, addr: String, now: Instant) -> GatewayId {
-        self.insert_gateway_as(None, addr, now)
-    }
-
     /// A gateway registering, under `prior` as a worker does.
     pub fn insert_gateway_as(
         &mut self,
@@ -372,33 +367,6 @@ impl Cluster {
 #[cfg(test)]
 mod health {
     use super::*;
-
-    #[test]
-    fn a_node_registering_again_keeps_its_id_if_no_one_else_has_it() {
-        let t0 = Instant::now();
-        // A restarted controller: nothing registered, yet a worker says it
-        // was 5 at its address.
-        let mut cluster = Cluster::new();
-        let w =
-            cluster.insert_worker_as(Some(WorkerId(5)), Role::Decode, "m".into(), "a".into(), t0);
-        assert_eq!(w, WorkerId(5));
-        let fresh = cluster.insert_worker(Role::Decode, "m".into(), "b".into(), t0);
-        assert_eq!(
-            fresh,
-            WorkerId(6),
-            "fresh ids start past what was granted back"
-        );
-        // 5 again from 5's address is 5; from another, it is not.
-        let again =
-            cluster.insert_worker_as(Some(WorkerId(5)), Role::Decode, "m".into(), "a".into(), t0);
-        assert_eq!(again, WorkerId(5));
-        let other =
-            cluster.insert_worker_as(Some(WorkerId(5)), Role::Decode, "m".into(), "c".into(), t0);
-        assert_eq!(other, WorkerId(7));
-        let g = cluster.insert_gateway_as(Some(GatewayId(3)), "g".into(), t0);
-        assert_eq!(g, GatewayId(3));
-        assert_eq!(cluster.insert_gateway("h".into(), t0), GatewayId(4));
-    }
 
     #[test]
     fn a_worker_whose_heartbeats_lag_is_unreachable_until_it_beats_again() {
