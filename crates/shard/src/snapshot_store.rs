@@ -26,6 +26,23 @@ fn locked() -> std::sync::MutexGuard<'static, ()> {
     STORE.lock().expect("the snapshot store lock poisoned")
 }
 
+/// Core instances hold a shared guard; offline maintenance takes it exclusively.
+pub fn lock_store(root: &Path, shared: bool) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".store.lock"))?;
+    if shared {
+        file.lock_shared()?;
+    } else {
+        file.try_lock()?;
+    }
+    Ok(file)
+}
+
 /// What a share keeps of each unit: its content's hash and each slot's
 /// bytes, in the order the unit's slots were read.
 #[derive(Serialize, Deserialize)]
@@ -135,14 +152,7 @@ pub(crate) fn load(
 ) -> Result<Vec<Vec<Vec<u8>>>> {
     component(snapshot)?;
     let dir = share_dir(root, snapshot, shard);
-    let text = std::fs::read(dir.join(INDEX)).map_err(|e| io("reading a share's index", e))?;
-    if blake3::hash(&text).as_bytes() != digest {
-        return Err(Error::Invalid(format!(
-            "snapshot store: shard {shard}'s share of `{snapshot}` is not the one its save kept"
-        )));
-    }
-    let index: Vec<Unit> =
-        rmp_serde::from_slice(&text).map_err(|e| Error::Invalid(e.to_string()))?;
+    let index = checked_index(&dir, digest)?;
     if index.len() != count {
         return Err(Error::Invalid(format!(
             "snapshot store: shard {shard}'s share of `{snapshot}` keeps {} units, and {count} \
@@ -179,6 +189,65 @@ pub(crate) fn load(
         .collect()
 }
 
+fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<Unit>> {
+    let text = std::fs::read(dir.join(INDEX)).map_err(|e| io("reading a share's index", e))?;
+    if blake3::hash(&text).as_bytes() != digest {
+        return Err(Error::Invalid(format!(
+            "snapshot store: {} is not the share its save kept",
+            dir.display()
+        )));
+    }
+    rmp_serde::from_slice(&text).map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// Gives back a snapshot only when every share named by its manifest is present here.
+pub fn drop_local_snapshot<T>(
+    root: &Path,
+    space: &str,
+    snapshot: &str,
+    digests: &[String],
+    unpublish: impl FnOnce() -> std::io::Result<T>,
+) -> Result<T> {
+    component(space)?;
+    component(snapshot)?;
+    let _guard = lock_store(root, false).map_err(|e| io("locking the store", e))?;
+    let space = root.join(space);
+    let missing = || {
+        Error::Invalid("delete a snapshot not kept entirely here through its running server".into())
+    };
+    let mut shards = std::fs::read_dir(space.join(SHARES).join(snapshot))
+        .map_err(|_| missing())?
+        .map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let shard = name.to_str()?.parse::<u32>().ok()?;
+            (entry.file_type().ok()?.is_dir() && name == shard.to_string().as_str())
+                .then_some(shard)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(missing)?;
+    shards.sort_unstable();
+    if digests.is_empty() || shards.len() != digests.len() {
+        return Err(missing());
+    }
+    let shares = shards
+        .into_iter()
+        .zip(digests)
+        .map(|(shard, digest)| {
+            let digest =
+                blake3::Hash::from_hex(digest).map_err(|e| Error::Invalid(e.to_string()))?;
+            let dir = share_dir(&space, snapshot, shard);
+            Ok((checked_index(&dir, digest.as_bytes())?, dir))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let owed = unpublish().map_err(|e| io("removing the snapshot name", e))?;
+    let _store = locked();
+    for (index, dir) in shares {
+        remove_share(&space, &dir, index)?;
+    }
+    Ok(owed)
+}
+
 /// Gives back `snapshot`'s share of shard `shard`: its links, then each
 /// unit no other share links.
 pub(crate) fn drop_share(root: &Path, snapshot: &str, shard: u32) -> Result<()> {
@@ -190,7 +259,11 @@ pub(crate) fn drop_share(root: &Path, snapshot: &str, shard: u32) -> Result<()> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io("reading a share's index", error)),
     };
-    drop_dir(&dir).map_err(|e| io("removing a share", e))?;
+    remove_share(root, &dir, index)
+}
+
+fn remove_share(root: &Path, dir: &Path, index: Vec<Unit>) -> Result<()> {
+    drop_dir(dir).map_err(|e| io("removing a share", e))?;
     let store = root.join(UNITS);
     for unit in index {
         let file = store.join(hex(&unit.hash));
