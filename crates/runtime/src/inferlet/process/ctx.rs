@@ -363,8 +363,8 @@ impl ProcessCtx {
         self.props = props;
     }
 
-    pub(crate) fn release_prewarm_permit(&mut self) {
-        self.prewarm_permit = None;
+    pub(crate) fn take_prewarm_permit(&mut self) -> Option<OrderedPermit> {
+        self.prewarm_permit.take()
     }
 
     pub(crate) fn execution_admitted(&self) -> bool {

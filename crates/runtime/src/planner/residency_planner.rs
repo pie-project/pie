@@ -1802,7 +1802,7 @@ impl ResidencyPlanner {
                 None => break,
             }
         }
-        self.admit_state(pid).await;
+        Self::wait_for_state(Some(self), pid, true).await;
     }
 
     /// The processes the state pool runs at once: each holds
@@ -1836,61 +1836,53 @@ impl ResidencyPlanner {
         Some((total.slots.saturating_sub(past) / FIXED_SETS_PER_WORKING_SET).max(1) as usize)
     }
 
-    /// Holds `pid` back until the state pool has the fixed set it holds
-    /// free of those the admitted hold or are owed, so a pool of fixed state
-    /// never runs more working sets than it can write: the runtime frees no
-    /// state on its own to make room for one admitted past it. A fork's
-    /// copy-on-write set is no seat's: its fire asks for it as any demand
-    /// is asked, and waits or is refused by name there.
-    async fn admit_state(&self, pid: ProcessId) {
+    pub(crate) async fn wait_for_state(
+        planner: Option<&Self>,
+        pid: ProcessId,
+        ready: bool,
+    ) -> bool {
+        use crate::policy::schedule;
+        let notify = planner.map_or(&schedule::CHANGED, |p| &p.seat_room);
         loop {
-            let notified = self.seat_room.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            // Read again on each wake: the pool may have backed more, or a
-            // fork let its copies go.
-            let (_, total) = self.port.rs_stats();
-            if total.slots == 0 {
-                return;
-            }
-            // The holdings are read only where the whole pool would seat it.
-            let most = (total.slots / FIXED_SETS_PER_WORKING_SET).max(1) as usize;
-            let room = self.with_inner(|inner| {
-                let charged = inner.procs.values().filter(|proc| proc.charged).count();
-                inner
-                    .procs
-                    .get(&pid)
-                    .is_none_or(|proc| proc.charged || charged < most)
-            });
-            let seats = if room { self.state_seats() } else { None };
-            let passed = seats.is_some_and(|seats| {
-                self.with_inner(|inner| {
-                    let charged = inner.procs.values().filter(|proc| proc.charged).count();
-                    let Some(proc) = inner.procs.get_mut(&pid) else {
-                        return true;
-                    };
-                    if proc.charged || charged < seats {
-                        proc.charged = true;
-                        return true;
-                    }
-                    false
-                })
-            });
-            if passed {
-                return;
-            }
-            if !waits_said(notified).await {
-                let charged = self
-                    .with_inner(|inner| inner.procs.values().filter(|proc| proc.charged).count());
-                let seats = seats.unwrap_or(most);
-                tracing::warn!(
-                    %pid,
-                    seats,
-                    charged,
-                    "a process waits at admission for a state seat"
-                );
+            let mut changed = std::pin::pin!(notify.notified());
+            changed.as_mut().enable();
+            let state = planner.map_or_else(
+                || Some(!schedule::held(pid)),
+                |p| p.check_state(pid, |_| {}),
+            );
+            match state {
+                Some(now) if now == ready => return true,
+                None => return false,
+                _ => changed.await,
             }
         }
+    }
+
+    pub(crate) fn start_state(&self, pid: ProcessId) -> bool {
+        let _seating = self.seating.lock();
+        self.check_state(pid, |proc| proc.charged = true) == Some(true)
+    }
+
+    pub(super) fn check_state(
+        &self,
+        pid: ProcessId,
+        start: impl FnOnce(&mut Proc),
+    ) -> Option<bool> {
+        let seats = self.state_seats();
+        let mut inner = self.lock_inner();
+        let schedule = crate::policy::schedule::lock_current();
+        let held = |pid| schedule.as_ref().is_some_and(|s| s.held(pid));
+        let proc = inner.procs.get(&pid)?;
+        let takes_slot = |&(&other, p): &(&ProcessId, &Proc)| {
+            p.charged && (!held(other) || p.state != Residency::Evicted)
+        };
+        let full = !proc.charged
+            && seats.is_some_and(|n| inner.procs.iter().filter(takes_slot).take(n).count() == n);
+        let ready = !held(pid) && !full;
+        if ready {
+            start(inner.procs.get_mut(&pid).unwrap());
+        }
+        Some(ready)
     }
 
     /// What `pid` holds once `demand` lands, kept as its peak.
@@ -2089,25 +2081,22 @@ impl ResidencyPlanner {
 
     /// A paused process must not keep out one the schedule chose.
     pub(super) fn vacate_held_seats(&self) {
+        self.seat_room.notify_waiters();
         if !crate::inferlet::process::seats_capped() {
             return;
         }
-        let pids: Vec<ProcessId> = self.with_inner(|inner| {
+        self.with_inner(|inner| {
             inner
                 .procs
                 .iter_mut()
                 .filter(|(_, p)| {
                     p.held && !p.seatless && p.state == Residency::Evicted && p.parked.is_some()
                 })
-                .map(|(pid, p)| {
+                .for_each(|(pid, p)| {
                     p.seatless = true;
-                    *pid
-                })
-                .collect()
+                    crate::inferlet::process::vacate_seat(*pid);
+                });
         });
-        for pid in pids {
-            crate::inferlet::process::vacate_seat(pid);
-        }
     }
 
     pub(super) fn reseat_released(self: &Arc<Self>) {
@@ -2137,16 +2126,16 @@ impl ResidencyPlanner {
         let queued = self.with_inner(|inner| {
             let proc = inner.procs.get_mut(&pid)?;
             proc.reseating = false;
-            if proc.held || proc.state != Residency::Evicted {
+            if crate::policy::schedule::held(pid) || proc.state != Residency::Evicted {
                 return None;
             }
             let demand = proc.parked.take()?;
             proc.seatless = false;
             inner.enqueue(pid, WaitKind::Restore { demand });
+            crate::inferlet::process::reseat(pid, seat);
             Some(())
         });
         if queued.is_some() {
-            crate::inferlet::process::reseat(pid, seat);
             self.poke();
         }
     }
@@ -2449,9 +2438,7 @@ impl ResidencyPlanner {
         let (model, engine) = self.port.locus();
         let held = held_page_count(pid, model, engine);
         let held_rs = held_rs_units(pid, model, engine);
-        // A seat taken again after the process ended goes back.
-        crate::inferlet::process::vacate_seat(pid);
-        let (signal, removed, charged) = self.with_inner(|inner| {
+        let (signal, removed) = self.with_inner(|inner| {
             inner.failed.remove(&pid);
             inner.handed.remove(&pid);
             let departed = inner.procs.remove(&pid);
@@ -2459,7 +2446,6 @@ impl ResidencyPlanner {
             if inner.bind_restoring == Some(pid) {
                 inner.bind_restoring = None;
             }
-            let charged = departed.as_ref().is_some_and(|proc| proc.charged);
             if departed.is_some() {
                 inner.admitting.retain(|(_, waiting), _| *waiting != pid);
             }
@@ -2510,17 +2496,16 @@ impl ResidencyPlanner {
                 .iter()
                 .filter_map(|key| inner.queue.remove(key))
                 .collect();
-            (signal, removed, charged)
+            (signal, removed)
         });
-        if charged {
-            self.seat_room.notify_waiters();
-        }
+        crate::inferlet::process::vacate_seat(pid);
         for waiter in &removed {
             if let WaitKind::Allocation { notify, .. } = &waiter.kind {
                 notify.notify_waiters();
             }
         }
         if let Some(signal) = signal {
+            self.seat_room.notify_waiters();
             signal.notify_waiters();
         }
         drop(removed);

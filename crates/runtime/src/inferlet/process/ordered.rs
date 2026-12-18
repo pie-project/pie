@@ -1,6 +1,6 @@
 //! A counting semaphore that grants the waiter with the highest schedule key,
 //! the earliest among equals, read at each grant. A gate that holds grants
-//! no held waiter (prewarm, and execution: a held process is not started).
+//! no held waiter.
 //!
 //! Gates are passed in order, and no process passes one ahead of a process
 //! of higher key waiting at an earlier gate (and not held there): a later
@@ -122,6 +122,7 @@ impl OrderedSemaphore {
                     .filter(|pid| {
                         !here.holders.contains(pid) && !here.waiters.iter().any(|w| w.pid == **pid)
                     })
+                    .filter(|pid| !(here.holds && schedule.as_ref().is_some_and(|s| s.held(**pid))))
                     .map(|pid| key(*pid))
                     .max();
                 let waiting = frees
@@ -202,6 +203,14 @@ impl OrderedSemaphore {
     /// Dropping the future gives up its place, or the permit if one was granted
     /// meanwhile.
     pub(crate) async fn acquire_owned(self: Arc<Self>, pid: ProcessId) -> OrderedPermit {
+        self.handoff(pid, None).await
+    }
+
+    pub(crate) async fn handoff(
+        self: Arc<Self>,
+        pid: ProcessId,
+        prior: Option<OrderedPermit>,
+    ) -> OrderedPermit {
         let (granted, waiting) = oneshot::channel();
         let seq = {
             let mut state = self.lock();
@@ -211,6 +220,7 @@ impl OrderedSemaphore {
             self.grant(&mut state);
             seq
         };
+        drop(prior);
         self.wake_downstream();
         let mut queued = Queued {
             semaphore: &self,

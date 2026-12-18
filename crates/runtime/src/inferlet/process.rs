@@ -1,6 +1,6 @@
 mod ctx;
 pub(crate) mod gate;
-mod ordered;
+pub(crate) mod ordered;
 mod output;
 pub(crate) mod residency;
 pub(crate) mod teardown;
@@ -173,15 +173,42 @@ pub(crate) fn vacate_seat(pid: ProcessId) -> bool {
     true
 }
 
-pub(crate) async fn take_seat(pid: ProcessId) -> Seat {
-    let mut seat = Seat::default();
-    if let Some(semaphore) = BIND_ADMISSION.get().flatten() {
-        seat.bind = Some(semaphore.acquire_owned(pid).await);
+pub(crate) fn admission_gates() -> [Option<Arc<OrderedSemaphore>>; 2] {
+    [BIND_ADMISSION.get().flatten(), ADMISSION.get().flatten()]
+}
+
+pub(crate) async fn take_seat(
+    pid: ProcessId,
+    planner: Option<&crate::planner::ResidencyPlanner>,
+    bind: Option<OrderedPermit>,
+    [bind_gate, exec_gate]: [Option<Arc<OrderedSemaphore>>; 2],
+) -> Option<Seat> {
+    let mut seat = Seat { bind, exec: None };
+    loop {
+        let acquire = async {
+            if seat.bind.is_none()
+                && let Some(gate) = &bind_gate
+            {
+                seat.bind = Some(gate.clone().acquire_owned(pid).await);
+            }
+            if let Some(gate) = &exec_gate {
+                let _queued = AdmissionQueued::enter(pid);
+                seat.exec = Some(gate.clone().acquire_owned(pid).await);
+            }
+        };
+        let wait = |ready| crate::planner::ResidencyPlanner::wait_for_state(planner, pid, ready);
+        if tokio::select! {
+            _ = wait(false) => false,
+            _ = acquire => planner.map_or_else(|| !crate::policy::schedule::held(pid), |p| p.start_state(pid)),
+        } {
+            return Some(seat);
+        }
+        drop(seat.exec.take());
+        drop(seat.bind.take());
+        if !wait(true).await {
+            return None;
+        }
     }
-    if let Some(semaphore) = ADMISSION.get().flatten() {
-        seat.exec = Some(semaphore.acquire_owned(pid).await);
-    }
-    seat
 }
 
 pub(crate) fn reseat(pid: ProcessId, seat: Seat) {
@@ -469,9 +496,8 @@ pub fn get_runtime_stats() -> RuntimeProcessStats {
 pub fn init_admission(max_concurrent: Option<usize>) {
     let limit = max_concurrent.filter(|&n| n > 0);
     // Passed in this order: none passes a gate ahead of a higher key
-    // waiting at an earlier one. Only the first gate, prewarm, holds below
-    // the floor. With no count stated it counts nothing: over-demand is the
-    // planner's contention to settle.
+    // waiting at an earlier one. With no count stated the planner settles
+    // contention.
     let prewarm = Some(OrderedSemaphore::new(
         "prewarm",
         limit.unwrap_or(usize::MAX / 2),
@@ -484,13 +510,12 @@ pub fn init_admission(max_concurrent: Option<usize>) {
             .filter_map(|gate| gate.as_ref().map(Arc::clone))
             .collect()
     };
-    let bind_ahead = limit.map(|n| OrderedSemaphore::after("bind", n, false, earlier(&[&prewarm])));
+    let bind_ahead = limit.map(|n| OrderedSemaphore::after("bind", n, true, earlier(&[&prewarm])));
     // Execution looks back at bind alone: what waits before bind is bind's
     // to order, and a process there may wait on bind permits that
     // execution's own waiters hold.
     let sem = limit.map(|n| {
-        // A held process is not started: it waits here, bound, until its
-        // row lets it, and the others pass it.
+        // A hold can arrive after a request has bound.
         OrderedSemaphore::after("execution", n, true, earlier(&[&bind_ahead]))
     });
     BIND_STAGED_RESERVE.store(
@@ -579,6 +604,17 @@ pub(crate) fn set_bind_release_hold(hold: bool) {
     allow(dead_code, reason = "no policy runs in the browser")
 )]
 pub(crate) fn regrant_admission() {
+    let staged = {
+        let mut seats = seats_held();
+        let schedule = crate::policy::schedule::current();
+        let held = |pid| schedule.as_ref().is_some_and(|s| s.held(pid));
+        seats
+            .iter_mut()
+            .filter(|(pid, seat)| seat.exec.is_none() && held(**pid))
+            .filter_map(|(_, seat)| seat.bind.take())
+            .collect::<Vec<_>>()
+    };
+    drop(staged);
     for gate in [&PREWARM_ADMISSION, &BIND_ADMISSION, &ADMISSION] {
         if let Some(Some(semaphore)) = gate.get() {
             semaphore.regrant();
@@ -624,16 +660,21 @@ pub(crate) fn reset() {
 }
 
 pub(crate) async fn ensure_bind_admitted(ctx: &mut ProcessCtx) {
-    if ctx.bind_admitted() {
+    if ctx.execution_admitted() || (ctx.bind_admitted() && !seats_capped()) {
         return;
     }
-    let permit = match BIND_ADMISSION.get().flatten() {
-        Some(semaphore) => Some(semaphore.acquire_owned(ctx.id()).await),
-        None => None,
-    };
-    ctx.release_prewarm_permit();
-    if let Some(permit) = permit {
-        seats_held().entry(ctx.id()).or_default().bind = Some(permit);
+    let pid = ctx.id();
+    if let Some(gate) = BIND_ADMISSION.get().flatten() {
+        while seats_held()
+            .get(&pid)
+            .is_none_or(|seat| seat.bind.is_none())
+        {
+            let permit = gate.clone().handoff(pid, ctx.take_prewarm_permit()).await;
+            let mut seats = seats_held();
+            if !crate::policy::schedule::held(pid) {
+                seats.entry(pid).or_default().bind = Some(permit);
+            }
+        }
     }
     ctx.admit_bind();
 }
@@ -644,21 +685,21 @@ pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
         return;
     }
     let started = Instant::now();
-    let seated = match ADMISSION.get().flatten() {
-        Some(semaphore) => {
-            let _queued = AdmissionQueued::enter(ctx.id());
-            let permit = Arc::clone(&semaphore).acquire_owned(ctx.id()).await;
-            if semaphore.available_permits() == 0 {
-                open_staged_bind_pool();
-            }
-            seats_held().entry(ctx.id()).or_default().exec = Some(permit);
-            crate::scheduler::worker::notify_execution_slot_consumed(ctx.id());
-            true
-        }
-        None => false,
+    let pid = ctx.id();
+    let planner = crate::planner::planner_of(pid);
+    let bind = seats_held().get_mut(&pid).and_then(|seat| seat.bind.take());
+    let Some(seat) = take_seat(pid, planner.as_deref(), bind, admission_gates()).await else {
+        return;
     };
+    let seated = seat.exec.is_some();
+    if let Some(gate) = ADMISSION.get().flatten()
+        && gate.available_permits() == 0
+    {
+        open_staged_bind_pool();
+    }
+    reseat(pid, seat);
     ctx.admit_execution(seated, duration_us(started.elapsed()));
-    if let Some(planner) = crate::planner::planner_of(ctx.id()) {
+    if let Some(planner) = planner {
         planner.note_admitted(ctx.id());
     }
     crate::store::waiting::left(ctx.id());

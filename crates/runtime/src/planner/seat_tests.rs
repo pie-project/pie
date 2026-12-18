@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::FutureExt;
 
+use crate::inferlet::process::ordered::{OrderedPermit, OrderedSemaphore};
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
+use crate::inferlet::process::{Seat, take_seat};
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
 use crate::store::rs::{RsGeometry, RsUnits, RsWorkingSetId};
@@ -391,4 +393,167 @@ async fn an_ask_that_fits_meets_the_same_answer_idle_and_loaded_whatever_the_con
     assert_eq!(error.code(), Some(super::NEVER_FITS), "{error}");
     let led = error.lead(format!("prefill submit: pipeline: KV capacity: {error}"));
     assert!(led.starts_with("[never_fits] prefill submit: "), "{led}");
+}
+
+struct Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        crate::policy::schedule::install(None);
+    }
+}
+
+fn seats(slots: u32) -> Arc<ResidencyPlanner> {
+    Arc::new(ResidencyPlanner::new(Arc::new(GrowingPool {
+        slots: AtomicU32::new(slots),
+        sweeps: AtomicU32::new(0),
+    })))
+}
+
+fn registered<const N: usize>(planner: &ResidencyPlanner) -> [ProcessId; N] {
+    std::array::from_fn(|_| {
+        let pid = ProcessId::new_v4();
+        planner.register(pid);
+        pid
+    })
+}
+
+fn hold_all_but(free: &[ProcessId]) {
+    use crate::policy::schedule::{Table, install};
+    let rows = free.iter().map(|&pid| (pid, false)).collect();
+    install(Some(Table::new(Default::default(), None, rows, Some(true))));
+}
+
+fn gates(limit: usize) -> (Arc<OrderedSemaphore>, Arc<OrderedSemaphore>) {
+    let bind = OrderedSemaphore::new("bind", limit, true);
+    let exec = OrderedSemaphore::after("execution", limit, true, vec![bind.clone()]);
+    (bind, exec)
+}
+
+async fn start(
+    planner: &ResidencyPlanner,
+    bind: &Arc<OrderedSemaphore>,
+    exec: &Arc<OrderedSemaphore>,
+    pid: ProcessId,
+    binding: Option<OrderedPermit>,
+) -> Option<Seat> {
+    take_seat(
+        pid,
+        Some(planner),
+        binding,
+        [Some(bind.clone()), Some(exec.clone())],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_past_the_state_seats_is_all_answered() {
+    use std::sync::Mutex;
+
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(3);
+    let (bind, exec) = gates(3);
+    let pids: [ProcessId; 24] = registered(&planner);
+    let remaining = Arc::new(Mutex::new(pids.to_vec()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for pid in pids.into_iter().rev() {
+        let (planner, bind, exec) = (planner.clone(), bind.clone(), exec.clone());
+        let remaining = remaining.clone();
+        tasks.spawn(async move {
+            planner.admit(pid).await;
+            let permits = start(&planner, &bind, &exec, pid, None).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            let mut remaining = remaining.lock().unwrap();
+            remaining.retain(|p| *p != pid);
+            hold_all_but(&remaining[..remaining.len().min(3)]);
+            planner.reschedule();
+            planner.unregister(pid);
+            drop(permits);
+            exec.regrant();
+        });
+    }
+    crate::rt::time::timeout(std::time::Duration::from_secs(5), tasks.join_all())
+        .await
+        .expect("the burst should finish");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_prewarm_holder_joins_bind_before_releasing_its_permit() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let [older, younger] = std::array::from_fn(|_| ProcessId::new_v4());
+    crate::policy::schedule::apply(crate::policy::schedule::Change {
+        keys: vec![(older, Some(1))],
+        ..Default::default()
+    });
+    let prewarm = OrderedSemaphore::new("prewarm", 1, true);
+    let bind = OrderedSemaphore::after("bind", 1, true, vec![prewarm.clone()]);
+    let prior = prewarm.acquire_owned(older).await;
+    let mut next = std::pin::pin!(bind.clone().acquire_owned(younger));
+    assert!(next.as_mut().now_or_never().is_none());
+    let first = bind.handoff(older, Some(prior)).now_or_never().unwrap();
+    drop(first);
+    assert!(next.as_mut().now_or_never().is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_granted_execution_permit_cannot_start_a_newly_held_request() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [held, free] = registered(&planner);
+    let exec = OrderedSemaphore::new("execution", 1, true);
+    let granted = exec.clone().acquire_owned(held).await;
+    // Publish the hold before this planner reads the schedule change.
+    hold_all_but(&[free]);
+    assert!(!planner.start_state(held));
+    drop(granted);
+    assert_eq!(
+        planner.check_state(free, |proc| {
+            assert!(crate::policy::schedule::try_hold(free).is_none());
+            proc.charged = true;
+        }),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancellation_and_holds_release_permits_during_and_after_reseating() {
+    use super::proc::Residency;
+
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [running, first, second, chosen] = registered(&planner);
+    let (bind, exec) = gates(1);
+    bind.add_permits(1);
+    let running_seat = start(&planner, &bind, &exec, running, None).await;
+    planner.with_inner(|inner| {
+        for pid in [first, second] {
+            let proc = inner.procs.get_mut(&pid).unwrap();
+            proc.charged = true;
+            proc.state = Residency::Evicted;
+        }
+    });
+    let mut one = std::pin::pin!(start(&planner, &bind, &exec, first, None));
+    let mut two = std::pin::pin!(start(&planner, &bind, &exec, second, None));
+    assert!(one.as_mut().now_or_never().is_none());
+    assert!(two.as_mut().now_or_never().is_none());
+    assert_eq!(bind.available_permits(), 0);
+
+    hold_all_but(&[running, chosen]);
+    planner.reschedule();
+    planner.unregister(first);
+    assert!(matches!(one.as_mut().now_or_never(), Some(None)));
+    drop(running_seat);
+    planner.unregister(running);
+    assert!(two.as_mut().now_or_never().is_none());
+    assert_eq!(bind.available_permits(), 2);
+    let seat = start(&planner, &bind, &exec, chosen, None).await.unwrap();
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&chosen).unwrap();
+        proc.state = Residency::Evicted;
+        proc.parked = Some(one_slot());
+    });
+    planner.reseated(chosen, seat);
+    assert_eq!(exec.available_permits(), 0);
+    planner.unregister(chosen);
+    assert_eq!(exec.available_permits(), 1);
 }
