@@ -744,7 +744,6 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
     let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
-    planner.arm_drain_task();
     test_clock::start();
     let mut lanes: Vec<Lane<'_>> = Vec::new();
     for at in 0..4 {
@@ -822,9 +821,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
         for pass in 0..PASSES * 2 {
             settle_asks(&planner, &mut lanes, &mut log, step, ends);
             mark_idle(&planner, &mut lanes);
-            if pass == PASSES
-                && planner.with_inner(|inner| inner.unmet_head().is_some() && inner.truly_wedged())
-            {
+            if pass == PASSES {
                 test_clock::advance(super::plan::STALL_LIMIT);
             }
             tokio::task::yield_now().await;
@@ -934,31 +931,19 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
     assert_eq!(port.free_chunks(), 0, "the budget holds what they hold");
 
     tracker.on_capacity(stated(2 * held - 1));
-    planner.arm_drain_task();
-    let wake_limit = crate::policy::pressure::AGAIN * 3;
-    test_clock::start();
-    let mut waiting = ask(&planner, lane, one_record());
-    assert!(
-        tokio::time::timeout(wake_limit, waiting.as_mut())
-            .await
-            .is_err()
-    );
-    test_clock::advance(std::time::Duration::from_secs(19));
-    assert!(
-        tokio::time::timeout(wake_limit, waiting.as_mut())
-            .await
-            .is_err()
-    );
-    test_clock::advance(std::time::Duration::from_secs(1));
-    let ended = tokio::time::timeout(wake_limit, waiting.as_mut()).await;
-    test_clock::stop();
-    let ended = ended.expect("the drain task applies the stall limit without another event");
+    let mut ask: Ask<'_> = Box::pin(planner.acquire(lane, lane, one_record()));
+    let ended = beat_after_stall(&planner, &mut ask)
+        .await
+        .unwrap_or_else(|| panic!("ended past the stall limit; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
             cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
-        other => panic!("expected the stall limit error, got {}", said(&other)),
+        other => panic!(
+            "failed by name as the device's sole holder, not {}",
+            said(&other)
+        ),
     }
     assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
 }

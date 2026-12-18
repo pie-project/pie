@@ -146,9 +146,9 @@ impl ResidencyPlanner {
     /// Fails `victim` with `error`: each of its waits ends with it (an
     /// allocation's outcome, a bind's or a restore's wait gone from the
     /// queue), and the process is terminated with the error's text, which
-    /// its client reads. An expired allocation only gets the error, so its
-    /// program can still return what it has. Whether it failed now (not one
-    /// failing already).
+    /// its client reads. An expired allocation only gets the error: its
+    /// program, not ended, can still return what it has, and its later asks
+    /// get the same error. Whether it failed now (not one failing already).
     pub(super) fn end_process(
         self: &Arc<Self>,
         victim: ProcessId,
@@ -156,21 +156,25 @@ impl ResidencyPlanner {
         request: Option<EntryKey>,
     ) -> bool {
         let Some((signal, notify, terminate)) = self.with_inner(|inner| {
-            let mut terminate = true;
-            if let Some(key) = request {
-                let (head, waiter) = inner.unmet_head()?;
-                if (head.1, waiter.pid) != (key.1, victim)
-                    || !inner.no_work_in_progress()
-                    || !inner.stall_expired(waiter)
-                {
-                    return None;
+            let terminate = match request {
+                Some(key) => {
+                    let (head, waiter) = inner.unmet_head()?;
+                    if (head.1, waiter.pid) != (key.1, victim)
+                        || !inner.no_work_in_progress()
+                        || !inner.stall_expired(waiter)
+                    {
+                        return None;
+                    }
+                    !matches!(waiter.kind, WaitKind::Allocation { .. })
                 }
-                terminate = !matches!(waiter.kind, WaitKind::Allocation { .. });
-            }
+                None => true,
+            };
             if inner.killing.contains(&victim) {
                 return None;
             }
-            inner.killing.insert(victim);
+            if terminate {
+                inner.killing.insert(victim);
+            }
             inner.failed.insert(victim, error);
             inner.handed.insert(victim, error);
             let mut notify = Vec::new();
@@ -617,37 +621,6 @@ impl ResidencyPlanner {
                 held_page_count(other, model, engine) == 0
                     && held_rs_units(other, model, engine).is_zero()
                     && !self.port.holds_device_room(other)
-            })
-    }
-
-    /// `pid` alone holds room on the device: every other process holds
-    /// none there (moved off it whole, or holding nothing), none is on its
-    /// way anywhere, and no idle cache could go. What [`Self::sole_holder`]
-    /// reads, past state a move took off the device: room only `pid`'s own
-    /// end gives back.
-    pub(super) fn alone_on_device(&self, pid: ProcessId) -> bool {
-        let (model, engine) = self.port.locus();
-        let Some(others) = self.with_inner(|inner| {
-            inner.evicting.is_empty().then(|| {
-                inner
-                    .procs
-                    .iter()
-                    .filter(|(other, _)| **other != pid)
-                    .map(|(other, proc)| (*other, proc.state))
-                    .collect::<Vec<_>>()
-            })
-        }) else {
-            return false;
-        };
-        self.port.reclaimable_idle() == 0
-            && others.into_iter().all(|(other, state)| {
-                let off = state == Residency::Evicted
-                    || (held_page_count(other, model, engine)
-                        <= super::holdings::swapped_page_count(other, model, engine)
-                        && held_rs_units(other, model, engine)
-                            .sub(super::holdings::swapped_rs_units(other, model, engine))
-                            .is_zero());
-                off && !self.port.holds_device_room(other)
             })
     }
 

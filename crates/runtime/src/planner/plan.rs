@@ -858,7 +858,7 @@ impl ResidencyPlanner {
         }
     }
 
-    /// Ends the head when its stall expires. A sole holder's idle room goes first.
+    /// Idle room goes first; the head ends once its stall expires.
     fn end_stall(
         self: &Arc<Self>,
         key: EntryKey,
@@ -866,29 +866,21 @@ impl ResidencyPlanner {
         kv_missing: u32,
         room_changes: u64,
     ) {
-        let expired = self.with_inner(|inner| {
-            inner
-                .queue
-                .get(&key)
-                .is_some_and(|head| inner.stall_expired(head))
-        });
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
             rs: true,
             chunks: 0,
         };
-        let (model, engine) = self.port.locus();
-        let holds = super::holdings::held_page_count(pid, model, engine) > 0
-            || !super::holdings::held_rs_units(pid, model, engine).is_zero()
-            || self.port.holds_device_room(pid);
-        if !expired && (!holds || !self.alone_on_device(pid)) {
-            return;
-        }
         if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
             self.poke();
             return;
         }
-        if !expired {
+        if !self.with_inner(|inner| {
+            inner
+                .queue
+                .get(&key)
+                .is_some_and(|head| inner.stall_expired(head))
+        }) {
             return;
         }
         if let Ok(lane) = crate::scheduler::scheduler_handle(self.locus().1) {
@@ -943,8 +935,8 @@ impl ResidencyPlanner {
             free,
             total,
             %rs_free,
-            "planner: the head is unserved with nothing in flight and no step: its process \
-             fails by name, never left waiting"
+            "planner: the head waited past the stall limit with nothing in flight and no \
+             step: it fails by name, never left waiting"
         );
     }
 

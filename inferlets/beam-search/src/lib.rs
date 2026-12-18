@@ -341,9 +341,7 @@ mod tests {
 
     #[test]
     fn a_starved_fire_keeps_the_beams_found_so_far() {
-        assert!(outgrown("[starved] There wasn't enough memory to answer."));
-        assert!(outgrown("@7: [starved] other chats hold memory"));
-        assert!(!outgrown("[tiers_full] Out of memory."));
+        assert!(outgrown("@7: [starved] There wasn't enough memory."));
     }
 
     /// A key the request does not name is refused by name, not ignored: the

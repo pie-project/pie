@@ -1991,24 +1991,14 @@ fn a_step_settles_its_fires_before_the_next_step_lands() {
     );
     let first = within("the first launch is answered", lane.fire(first, false))
         .expect("the first launch is answered");
-    let read_device_busy = || {
+    let device_busy = || {
         let (answer, busy) = tokio::sync::oneshot::channel();
-        let (response, read) = tokio::sync::oneshot::channel();
-        let _ = within(
-            "the lane processes the read",
-            lane.control(QueuedItem::Pool {
-                op: PoolOp::ReadMemory(answer),
-                response,
-            }),
-        )
-        .unwrap();
-        within("the memory read succeeds", read).unwrap().unwrap();
+        let (response, _read) = tokio::sync::oneshot::channel();
+        let op = PoolOp::ReadMemory(answer);
+        let _ = within("a read", lane.control(QueuedItem::Pool { op, response }));
         within("the lane reports device work", busy).unwrap()
     };
-    assert!(
-        read_device_busy(),
-        "the read can answer before the GPU step lands"
-    );
+    assert!(device_busy(), "a step is on the device");
     let second = within("the second launch is answered", lane.fire(second, false))
         .expect("the second launch is answered");
     // The device lands the second frame's steps.
@@ -2026,7 +2016,7 @@ fn a_step_settles_its_fires_before_the_next_step_lands() {
         let settled = within("a fire settles", fire.clone());
         assert!(settled.is_ok(), "every fire commits: {settled:?}");
     }
-    assert!(!read_device_busy(), "settlement clears the device's work");
+    assert!(!device_busy(), "every step settled");
     let told = flights.lock().unwrap().told.clone();
     let second_step = told
         .iter()

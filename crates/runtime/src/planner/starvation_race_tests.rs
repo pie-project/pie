@@ -453,10 +453,8 @@ fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
     crate::rt::test_clock::start();
     planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
     crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
-    for _ in 0..2 {
-        planner.plan();
-        planner.tick();
-    }
+    planner.plan();
+    planner.plan();
     crate::rt::test_clock::stop();
 }
 
@@ -476,26 +474,14 @@ fn head_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     });
 }
 
-async fn release_after_stall<T>(planner: &ResidencyPlanner, keys: &[EntryKey], held: T) {
-    for _ in 0..16 {
-        crate::rt::yield_now().await;
-    }
-    assert_eq!(unfailed(planner, keys), keys.len());
-    crate::rt::test_clock::start();
-    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
-    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
-    drop(held);
-    for _ in 0..16 {
-        crate::rt::yield_now().await;
-    }
-    crate::rt::test_clock::stop();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
+#[test]
+fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
+    // The finished process has left the planner, but its working set still
+    // holds its pages until the teardown drops its resources: nothing fails
+    // while it does. Once the set is released, a stall that remains is a
+    // wedge, and the head fails once its stall expires.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
-    planner.arm_drain_task();
     let keys = dry_pool_two_asks(&planner);
     let (pid, ws) = terminate(&planner, leaving(&planner, model, true));
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
@@ -506,13 +492,18 @@ async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails(
         2,
         "an ask fails while a departure's pages come back"
     );
-    release_after_stall(&planner, &keys, ws).await;
+    drop(ws);
     assert_eq!(on_its_way_back(&planner, pid), None, "its set is released");
+    plan_after_stall(&planner);
     head_starved(&planner, &keys);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
+#[test]
+fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
+    // The departed process's working set is released while a fire still
+    // leases it (a launch can take minutes): its pages come back only when
+    // the lease drops. Past the stall limit, the empty asker still waits for
+    // the release itself.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     crate::planner::init_planner(model, 0, ResidencyPlanner::new(departure_pool(model)));
     let planner = crate::planner::planner_for(model, 0).expect("the test model's planner");
@@ -529,12 +520,13 @@ async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
         "an ask fails while the departure's release waits on a fire"
     );
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
-    release_after_stall(&planner, &keys, lease).await;
+    drop(lease);
     assert_eq!(
         on_its_way_back(&planner, pid),
         None,
         "the fire's end releases the working set"
     );
+    plan_after_stall(&planner);
     assert_eq!(
         unfailed(&planner, &keys),
         1,
@@ -1407,6 +1399,9 @@ fn a_claimed_holder_is_no_one_s_victim_and_owes_nothing_of_its_own() {
     });
     planner.unclaim_holder(holder);
     planner.with_inner(|inner| assert!(inner.procs[&holder].idle));
+    planner.eviction_copy_failed(holder, "disk full");
+    let ended = planner.with_inner(|inner| inner.killing.contains(&holder));
+    assert!(!ended, "a saved chat whose copy fails stays");
 }
 
 #[test]
