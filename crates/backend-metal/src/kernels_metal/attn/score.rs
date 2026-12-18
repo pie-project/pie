@@ -402,4 +402,34 @@ mod tests {
             .expect_err("this capture is stamped for bf16 alone");
         assert!(matches!(why, Error::DtypeUnsupported { .. }), "{why}");
     }
+
+    /// A lone 64-row step on an M5, 256-wide heads over 16-token pages: the
+    /// load's walk reaches the attention kernel of every row count below it.
+    #[test]
+    fn a_lone_step_walks_every_attention_kernel_below_it() {
+        use super::super::arbiter::{prefill_with_scratch, row_starts};
+        let facts = crate::chip::facts(10, Some(16), 8, false);
+        let profile = crate::chip::resolve("Apple M5 Pro", &facts, None).0;
+        let tuning = crate::kernels_metal::Tuning::new(profile, false, Some(16)).with_family(10);
+        let pool = pool(4, 256, Dtype::Bf16);
+        let kernel = |rows| {
+            let (probe, q) = (Probe::default(), bf16(rows, 2048));
+            let room = |rows, width| Some(Tensor::new(4, rows, width, Dtype::F32));
+            let ragged = RaggedTensor {
+                data: q,
+                indptr: i32s(2),
+            };
+            let plan = plan(rows);
+            prefill_with_scratch(
+                &probe, ragged, &plan, &pool, None, 256, 4, 1.0, q, 1, &tuning, &room,
+            )
+            .expect("it attends");
+            probe.fires()[0].0.entrypoint
+        };
+        let mut walked = crate::kernels_metal::linear::gemm::row_bands(&tuning);
+        walked.extend(row_starts(&tuning));
+        walked.retain(|n| *n < 64);
+        let built: Vec<_> = walked.into_iter().chain([64]).map(kernel).collect();
+        assert_eq!((1..64).find(|n| !built.contains(&kernel(*n))), None);
+    }
 }
