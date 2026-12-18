@@ -185,7 +185,7 @@ impl Writer {
         }
         let writer = ztensor::Writer::options()
             .canonical(false)
-            .blocks(crate::stream::BLOCK_BYTES)
+            .blocks(crate::BLOCK_BYTES)
             .append(path)
             .map_err(Error::from)?;
         Ok(Self {
@@ -210,7 +210,7 @@ impl Writer {
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
                 .align(ztensor::format::ALIGN_FLOOR)
-                .blocks(crate::stream::BLOCK_BYTES)
+                .blocks(crate::BLOCK_BYTES)
                 .publish(path)
                 .map_err(Error::from)?,
             None => ztensor::Writer::publish(path).map_err(Error::from)?,

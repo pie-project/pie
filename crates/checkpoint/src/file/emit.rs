@@ -116,7 +116,7 @@ fn emit(
     let mut writer = ztensor::Writer::options()
         .canonical(false)
         .align(align)
-        .blocks(crate::stream::BLOCK_BYTES)
+        .blocks(crate::BLOCK_BYTES)
         .vocabulary(&ztensor::Vocabulary::standard())
         .create(target)
         .map_err(Error::from)?;

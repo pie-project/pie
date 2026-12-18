@@ -27,9 +27,7 @@ use ztensor::DigestAlgorithm;
 use crate::error::Error;
 use crate::slice_recipe::{BlobCache, SliceRecipe};
 
-/// The block a serving artifact's digests each cover: a reader checks a
-/// prefix of a blob without hashing the rest.
-pub const BLOCK_BYTES: u64 = 64 << 20;
+pub use crate::BLOCK_BYTES;
 
 /// A digest of one of the algorithms an artifact states its blocks by,
 /// taken as its bytes arrive.
