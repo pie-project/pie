@@ -514,6 +514,22 @@ impl Region {
         })
     }
 
+    /// An address entry shared with the GPU, wholly in one aligned host span.
+    pub(crate) fn atomic_word(&self, at: u64) -> Result<&std::sync::atomic::AtomicU64> {
+        let mut word = None;
+        self.walk(at, 8, |ptr, _, bytes| {
+            let ptr = ptr.cast::<std::sync::atomic::AtomicU64>();
+            if bytes == 8 && ptr.as_ptr().is_aligned() {
+                word = Some(ptr);
+            }
+        })?;
+        let word = word.ok_or_else(|| Fault::Unbound {
+            what: format!("unaligned or split GPU address entry at byte {at}"),
+        })?;
+        // SAFETY: the checked host span is mapped for this region's lifetime.
+        Ok(unsafe { word.as_ref() })
+    }
+
     pub fn read(&self, at: u64, into: &mut [u8]) -> Result<()> {
         let len = into.len() as u64;
         self.walk(at, len, |from, done, take| {

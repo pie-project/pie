@@ -2585,15 +2585,14 @@ impl<'c> Run<'c> {
         self.table.set(None);
     }
 
-    pub(crate) fn index_scores(&self) -> Ran<Option<Tensor>> {
+    pub(crate) fn index_scores(&self, score: poem_ir::IndexScore, ratio: u32) -> Ran<Tensor> {
         self.table.set(None);
         self.scratch
-            .index_scores(self.handles)
+            .index_scores(self.handles, score, ratio)
             .transpose()
-            .map_err(|fault| {
-                run_fault(format!(
-                    "the index score slab this load reserved does not mint: {fault}"
-                ))
+            .map_err(|fault| run_fault(format!("binding index scores failed: {fault}")))?
+            .ok_or(crate::kernels_metal::Error::Unsupported {
+                op: "attn.index_topk",
             })
     }
 

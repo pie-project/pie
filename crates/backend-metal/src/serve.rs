@@ -1099,7 +1099,7 @@ fn rs_rooms(
 /// A windowed load's own-row pages (`store::windowed`): a fire's own rows
 /// past what its ring keeps for its queries lie in window-slot pages at the
 /// range's very top, whole chunks every rung's carve holds, so the page grid
-/// runs from each chunk's start. As many as the widest rung's rows take, two
+/// runs from each chunk's start. As many as the chosen rung's rows take, two
 /// boundary pages per lane that takes any; and a chunk past them for the
 /// scratch page a fold-less lane names. On a load that can snapshot, even a
 /// fire of short lanes can stage pages for every lane. None on a load
@@ -1111,25 +1111,20 @@ fn rs_rooms(
 /// over the pool they share, so a fire's fills land after the fold of the
 /// fire before it has read the pages, as a ring's fold lands before the
 /// next fire reads the ring. Staging the next fire writes none of them.
-fn own_row_chunks(
-    rows: &crate::store::Rows,
-    rungs: &[(u32, poem_compiler::ArenaMap)],
-    max_lanes: u32,
-    snapshots: bool,
-) -> u32 {
+fn own_row_chunks(rows: &crate::store::Rows, tokens: u32, max_lanes: u32, snapshots: bool) -> u32 {
     match (&rows.ring, rows.windows.first()) {
         (Some(_), Some(window)) if window.bytes > 0 => {
             let page = window.tokens.max(1);
             let per_chunk = (rows.chunk_bytes / window.bytes).max(1);
-            let widest = u64::from(rungs.last().map_or(0, |(tokens, _)| *tokens));
+            let tokens = u64::from(tokens);
             let ring = crate::chunks::MetalRing::rows(window.rows, page);
             let past = if snapshots {
                 1
             } else {
                 u64::from(ring.saturating_sub(window.rows)) + 2
             };
-            let lanes = (widest / past).min(u64::from(max_lanes));
-            let pages = widest.div_ceil(u64::from(page)) + 2 * lanes;
+            let lanes = (tokens / past).min(u64::from(max_lanes));
+            let pages = tokens.div_ceil(u64::from(page)) + 2 * lanes;
             u32::try_from(pages.div_ceil(per_chunk) + 1).unwrap_or(u32::MAX)
         }
         _ => 0,
@@ -1214,14 +1209,16 @@ impl PoolRoom<'_> {
         let seated = self.paging(context, 1)?;
         let bytes = [self.rows.list_bytes, self.rows.fixed_bytes];
         let chunk = self.rows.chunk_bytes;
-        // A seat's slots of each window list: its context in `T_w`-token
-        // slots; on a ring load, at least a ring's, which a seat-addressed
-        // lane takes as its ring (`Pools::window_seat_ring`).
+        // Direct callers seat window slots for the context, at least enough
+        // for the ring (`Pools::window_seat_ring`). Refs have no seat runs.
         let window_pages: Vec<u32> = self
             .rows
             .windows
             .iter()
             .map(|w| {
+                if self.addressing == Addressing::Refs {
+                    return 0;
+                }
                 let context = seated.context().div_ceil(w.tokens.max(1)).max(1);
                 let ring = self.rows.ring.as_ref().map_or(0, |_| {
                     crate::chunks::MetalRing::rows(w.rows, w.tokens.max(1)) / w.tokens.max(1)
@@ -1229,28 +1226,13 @@ impl PoolRoom<'_> {
                 context.max(ring)
             })
             .collect();
-        let window_chunks: u32 = self
-            .rows
-            .windows
-            .iter()
-            .zip(&window_pages)
-            .map(|(w, pages)| {
-                chunk.checked_div(w.bytes).map_or(0, |per| {
-                    pages.div_ceil(u32::try_from(per).unwrap_or(1).max(1))
-                })
-            })
-            .sum();
-        // A seat's rs-list pages, as many as its kv pages (`Layout::with_rs`).
-        let rs_chunks = self.rows.rs.as_ref().map_or(0, |rs| {
-            chunk.checked_div(rs.bytes).map_or(0, |per| {
-                seated
-                    .pages_per_slot
-                    .div_ceil(u32::try_from(per).unwrap_or(u32::MAX).max(1))
-            })
-        });
-        let least = Layout::least_chunks(chunk, bytes, self.rows.pieces, seated.pages_per_slot)
-            + window_chunks
-            + rs_chunks;
+        let least = match self.addressing {
+            Addressing::Refs => self.rows.sequence_chunks(seated),
+            Addressing::Seats => {
+                self.rows.least_chunks(seated.pages_per_slot)
+                    + self.rows.window_chunks(window_pages.iter().copied())
+            }
+        };
         let total = engine::chunk::fit(self.room, chunk, 0, least)
             .map_err(Fault::FitShort)?
             .saturating_add(span)
@@ -1439,11 +1421,7 @@ impl PreparedLoad<'_> {
         // A stated `kv_budget` is its bytes; none takes all of the room.
         let rs_layout = crate::rs::Layout::read(&boot.trace)?.map(std::sync::Arc::new);
         let rows = crate::store::Rows::plan(&boot.trace, &recipe, &facts, rs_layout.as_deref())?;
-        let page_size = if rows.tokens > 0 {
-            rows.tokens
-        } else {
-            boot.page_size
-        };
+        let page_size = rows.page_size(boot.page_size);
         let paging_at = |pages: u64, slots: u32| Paging::of(page_size, boot.context, slots, pages);
         // A profile that asks for the MPP prompt kernel where this load's
         // pages can never take it says so once, with the form that runs: a
@@ -1748,11 +1726,27 @@ impl PreparedLoad<'_> {
             weights.bytes() + ane_model + u64::from(tables_chunks) * rows.chunk_bytes,
         );
         let rs_room = rs_rooms(&rungs, rs_layout.as_deref(), &rows, &boot.budget);
-        let fire_bytes = compiled.arena.bytes
-            + crate::arena::room(rs_room.last().copied().unwrap_or(0))
-            + scratch.last().map_or(0, Scratch::bytes)
-            + arms as u64 * io.last().copied().map_or(0, crate::arena::io_room)
-            + ane_fire;
+        let snapshots = crate::rs::snapshots(&boot.trace) > 0;
+        let own = |tokens| own_row_chunks(&rows, tokens, boot.budget.max_lanes, snapshots);
+        let planes: Vec<u64> = scratch.iter().map(Scratch::bytes).collect();
+        let carves = crate::arena::act_chunks(
+            &rungs,
+            &planes,
+            &io,
+            &rs_room,
+            arms as u64,
+            rows.chunk_bytes,
+        );
+        // The loaded rungs share the chosen top's own-row region above the
+        // arena. When ruling the top, price each candidate's region instead.
+        let fire_width = carves.last().map_or(0, |&(tokens, _)| tokens);
+        let own_chunks = own(fire_width);
+        let act: Vec<_> = carves
+            .iter()
+            .map(|&(tokens, chunks)| (tokens, chunks.saturating_add(own_chunks)))
+            .collect();
+        let span = act.last().map_or(0, |&(_, chunks)| chunks);
+        let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
         // What every other process's GPU memory takes of the working set
         // they share with this one: none of the load's capacity.
         let others = device.others_allocated();
@@ -1775,26 +1769,8 @@ impl PreparedLoad<'_> {
             )
             .with_streamable(weights.filed_bytes())
         };
-        let own_chunks = own_row_chunks(
-            &rows,
-            &rungs,
-            boot.budget.max_lanes,
-            crate::rs::snapshots(&boot.trace) > 0,
-        );
         if crate::diag::on().tier_trace && own_chunks > 0 {
             eprintln!("residency: windowed own-row pages take the range's top {own_chunks} chunks");
-        }
-        let planes: Vec<u64> = scratch.iter().map(Scratch::bytes).collect();
-        let mut act = crate::arena::act_chunks(
-            &rungs,
-            &planes,
-            &io,
-            &rs_room,
-            arms as u64,
-            rows.chunk_bytes,
-        );
-        for (_, chunks) in &mut act {
-            *chunks = chunks.saturating_add(own_chunks);
         }
         // The per-load budget counts the buffers: a held load whose pool,
         // seating its token-id tables, would span more than one buffer
@@ -1810,7 +1786,6 @@ impl PreparedLoad<'_> {
                 .filter(|cache| cache.shape.kind == engine::chunk::WeightKind::Rows)
                 .collect();
             if !tables.is_empty() {
-                let span = act.last().map_or(0, |&(_, chunks)| chunks);
                 let laid = |room: u64| {
                     PoolRoom {
                         rows: &rows,
@@ -1922,7 +1897,7 @@ impl PreparedLoad<'_> {
                 Top::EveryRung => crate::top::counts(&boot.trace).ok(),
             };
             counts.map(|counts| {
-                let room = accounting(0).pool.saturating_add(fire_bytes);
+                let room = accounting(0).capacity.saturating_sub(model_bytes.get());
                 let live = boot.kv_budget.map_or(room, |budget| budget.min(room));
                 // A recording dispatches each node of the plan's launching
                 // regions once, whatever the rung (the rungs share one plan).
@@ -1940,11 +1915,11 @@ impl PreparedLoad<'_> {
                 // to the load's context is both the served top and the
                 // model's fire top (`engine::load::fire_top`), so the check's
                 // pick and the served bound are one choice.
-                let candidates: Vec<crate::top::Candidate> = act
+                let candidates: Vec<crate::top::Candidate> = carves
                     .iter()
                     .map(|&(tokens, chunks)| crate::top::Candidate {
                         tokens,
-                        chunks,
+                        chunks: chunks.saturating_add(own(tokens)),
                         launches,
                         padded_rows: crate::kernels_metal::linear::gemm::rows_computed(
                             &tuning,
@@ -1985,6 +1960,7 @@ impl PreparedLoad<'_> {
         // chunked to it; said by name.
         let unweighed = boot.measure == engine::rates::Measuring::Skip
             && !chip.rates().complete(&crate::rates::KEYS);
+        let mut picked = ruled;
         if let Some((counts, rungs, live, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled)
         {
             let (live, rungs) = (*live, rungs.clone());
@@ -2031,6 +2007,7 @@ impl PreparedLoad<'_> {
                 engine::load::line_of(&pick, pick.tokens, pick.span_bytes, live, chip.tuned())
             );
             tracing::debug!(act = ?act, ?pick, live, ?counts, "the rungs the top is chosen of");
+            picked = Some(pick);
             if pick.tokens < asked {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
                 boot.budget = budgets.tokens.clone();
@@ -2061,7 +2038,6 @@ impl PreparedLoad<'_> {
                 .load();
             }
         }
-        let span = act.last().map_or(0, |&(_, chunks)| chunks);
         let room = |tables_chunks: u32| PoolRoom {
             rows: &rows,
             act: &act,
@@ -2081,9 +2057,8 @@ impl PreparedLoad<'_> {
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
         // A fitted context the lay shortened, laid again at that context
-        // over the weights already placed, from the budgets and axes as
-        // prepared and with its top ruled anew: the load preparing it again
-        // at that context makes, with no weight placed twice. Not where the
+        // over the weights already placed, keeping the ruled top when it
+        // still fits. The load stages its inputs at that context. Not where the
         // prepared load read the room the context leaves (a voxel ladder,
         // fitted frame slots) or tables were taken out of the pool at the
         // longer context: those are prepared again whole.
@@ -2095,7 +2070,12 @@ impl PreparedLoad<'_> {
             && !boot.residency.experts_in_place()
         {
             boot.context = paging.context();
-            let budgets = prepared.clone();
+            let ruled = picked.filter(|pick| pick.tokens <= boot.context);
+            let budgets = if ruled.is_some() {
+                budgets
+            } else {
+                prepared.clone()
+            };
             boot.budget = budgets.tokens.clone();
             let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
             drop(scratch);
@@ -2116,7 +2096,7 @@ impl PreparedLoad<'_> {
                     recipe,
                     weight_caches,
                 }),
-                ruled: None,
+                ruled,
                 ane_cache,
                 addressing,
                 prepared,

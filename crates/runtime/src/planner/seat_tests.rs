@@ -9,6 +9,8 @@ use futures::FutureExt;
 
 use crate::inferlet::process::ordered::OrderedSemaphore;
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
+use crate::inferlet::process::take_seat;
+use crate::policy::{schedule, seat_to_end_tests::Alone};
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
 use crate::store::rs::{RsGeometry, RsUnits, RsWorkingSetId};
@@ -222,14 +224,46 @@ fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
     crate::policy::retention::install(None);
 }
 
-/// The schedule lock, the table cleared again as it goes, a failing test's
-/// too: a hold left installed would hold every other test's processes.
-struct Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>);
-
-impl Drop for Alone {
-    fn drop(&mut self) {
-        crate::policy::schedule::install(None);
-    }
+/// A device-only pool (no host tier, no disk tier) serves: a process is
+/// seated and given pages.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pool_with_no_tier_below_the_device_serves() {
+    let _schedule = Alone(schedule::TEST_LOCK.write().await);
+    let model = crate::store::registry::register_model(16, &[8], &[1]);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+        model, 0, false,
+    ))));
+    assert_eq!(planner.state_seats(), Some(1));
+    let (held, _) = process(&planner, model, &[]);
+    let (pid, _) = process(&planner, model, &[]);
+    assert!(planner.admit(held).now_or_never().is_some());
+    schedule::apply(schedule::Change {
+        holds: vec![(held, Some(true))],
+        ..Default::default()
+    });
+    assert!(
+        take_seat(held, Some(&planner), None, [None, None])
+            .now_or_never()
+            .is_none(),
+        "a request held after admission cannot start"
+    );
+    let _seat = take_seat(pid, Some(&planner), None, [None, None])
+        .now_or_never()
+        .flatten()
+        .expect("the chosen request starts");
+    let demand = super::Demand {
+        kv_pages: 4,
+        rs: Default::default(),
+    };
+    let acquired = planner
+        .acquire(pid, pid, demand)
+        .now_or_never()
+        .expect("pages stand free")
+        .expect("served");
+    assert!(
+        matches!(acquired, super::Acquired::Granted(_)),
+        "granted on the device alone"
+    );
 }
 
 /// A pool of `slots` fixed sets and its planner.
@@ -250,20 +284,18 @@ fn registered<const N: usize>(planner: &ResidencyPlanner) -> [ProcessId; N] {
 
 /// The schedule holds every process but `free`.
 fn hold_all_but(planner: &Arc<ResidencyPlanner>, free: &[ProcessId]) {
-    use crate::policy::schedule::{Table, install};
+    use schedule::{Table, install};
     let rows = free.iter().map(|&pid| (pid, false)).collect();
     install(Some(Table::new(Default::default(), None, rows, Some(true))));
     planner.reschedule();
 }
 
-/// `pid` from its admission to its start, as a process goes: a seat, the
-/// gate that grants no held one, and the seat again as it starts.
+/// `pid` from its admission to its start, as a process goes: admitted,
+/// then seated at a gate that grants no held one.
 async fn start(planner: &ResidencyPlanner, gate: &Arc<OrderedSemaphore>, pid: ProcessId) {
     planner.admit(pid).await;
-    drop(Arc::clone(gate).acquire_owned(pid).await);
-    while !planner.start_state(pid) {
-        planner.admit_state(pid).await;
-    }
+    let seat = take_seat(pid, Some(planner), None, [None, Some(gate.clone())]).await;
+    drop(seat.expect("registered"));
     planner.note_admitted(pid);
 }
 
@@ -274,7 +306,7 @@ async fn start(planner: &ResidencyPlanner, gate: &Arc<OrderedSemaphore>, pid: Pr
 async fn a_burst_past_the_state_seats_is_all_answered() {
     use std::sync::Mutex;
 
-    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let _schedule = Alone(schedule::TEST_LOCK.write().await);
     let planner = seats(3);
     let gate = OrderedSemaphore::new("test", 256, true);
     let pids: [ProcessId; 24] = registered(&planner);

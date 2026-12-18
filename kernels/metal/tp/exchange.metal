@@ -233,6 +233,8 @@ constant uint AWAIT_SPINS = 1u << 27;
       atomic_store_explicit(&missing, 1u, memory_order_relaxed);
     }
   }
+  // Each lane orders its coherent address reads before the fast path can finish.
+  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, host_scope);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (i != 0 || atomic_load_explicit(&missing, memory_order_relaxed) == 0) {
     return;

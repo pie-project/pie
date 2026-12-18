@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{ProcessId, ResidencyPlanner};
 
+use crate::inferlet::process::{admission_gates, take_seat};
 use crate::scheduler::{TierKind, TierMove};
 use crate::store::kv::page_table::WorkingSetId;
 use crate::store::kv::working_set::KvSuspendHandle;
@@ -405,8 +406,9 @@ pub(super) fn spawn_reseat(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     let task = {
         let planner = planner.clone();
         async move {
-            let seat = crate::inferlet::process::take_seat(pid).await;
-            planner.reseated(pid, seat);
+            if let Some(seat) = take_seat(pid, Some(&planner), None, admission_gates()).await {
+                planner.reseated(pid, seat);
+            }
         }
     };
     let spawned = spawn_watched(planner.clone(), pid, "reseat", task, |planner, pid| {
