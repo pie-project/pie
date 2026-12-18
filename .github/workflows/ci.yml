@@ -273,6 +273,7 @@ jobs:
         run: |
           npm ci --include=dev --ignore-scripts
           npm run generate-bindings -w inferlet
+          npm run -s formats -w inferlet
           npx -w inferlet tsc --noEmit
           npm test --workspaces --if-present
 

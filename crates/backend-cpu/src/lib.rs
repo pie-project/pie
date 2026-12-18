@@ -933,6 +933,7 @@ impl Backend for CpuBackend {
             rs_verbs: false,
             windowed_state: false,
             rs_snapshots: 0,
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,

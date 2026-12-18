@@ -38,6 +38,7 @@ mod every_unit_compiles;
 mod mma_attention_matches_fp64;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+mod the_dense_attention_answers_its_host_reference;
 mod the_dense_routed_matmul_matches_its_dots;
 mod the_dense_tensor_op_matmuls_match_their_dots;
 mod the_folded_qmv_answers_the_reference;

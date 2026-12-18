@@ -135,6 +135,9 @@ pub struct Facts {
     /// The side of a square patch block merged into one picture token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_block: Option<u32>,
+    /// The model's trunk may take one picture across several fires.
+    #[serde(default)]
+    pub split_picture_rows: bool,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,

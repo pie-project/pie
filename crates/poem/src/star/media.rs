@@ -30,7 +30,8 @@ pub enum Media {
 /// channel normalized by `mean` and `std`. Its tokens are a block's each,
 /// row by row, `row_end` more after each row of blocks and `end` more after
 /// the last (the rows' and the still's learned ends, which a model's forward
-/// writes).
+/// writes). Where `split_rows`, the trunk may take a still's rows across
+/// several fires, each carrying the still's whole tower input.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub patch: u32,
@@ -40,6 +41,7 @@ pub struct Image {
     pub std: Vec<f64>,
     pub row_end: u32,
     pub end: u32,
+    pub split_rows: bool,
 }
 
 impl Image {
@@ -84,7 +86,7 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
     /// blocks, each channel normalized by `mean` and `std`; `mrope`, their
     /// tokens placed by M-RoPE. A still's tokens are a block's each,
     /// `row_end` more after each row of blocks and `end` more after the
-    /// last.
+    /// last; `split_rows`, its rows may span several fires.
     fn image(
         #[starlark(require = named)] patch: u32,
         #[starlark(require = named)] block: u32,
@@ -93,6 +95,7 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] std: UnpackList<UnpackFloat>,
         #[starlark(require = named, default = 0)] row_end: u32,
         #[starlark(require = named, default = 0)] end: u32,
+        #[starlark(require = named, default = false)] split_rows: bool,
     ) -> anyhow::Result<MediaValue> {
         if patch == 0 || block == 0 {
             anyhow::bail!("`media.image`: `patch` and `block` are counts above zero");
@@ -108,6 +111,7 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
             std: std.items.into_iter().map(|x| x.0).collect(),
             row_end,
             end,
+            split_rows,
         })))
     }
 }
@@ -130,6 +134,7 @@ mod tests {
             std: vec![0.5],
             row_end,
             end,
+            split_rows: false,
         };
         // 512 x 512: 16 x 16 blocks of 32 pixels.
         assert_eq!(image(0, 0).blocks(512, 512).unwrap(), (16, 16));

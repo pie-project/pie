@@ -603,6 +603,8 @@ def _metal_attn_dense(call, dev):
         return None
     if head_dim <= 64:
         stamp = 64
+    elif head_dim == 72:
+        stamp = 72
     elif head_dim <= 128:
         stamp = 128
     else:
@@ -622,9 +624,9 @@ def _metal_attn_dense(call, dev):
     if images <= 0:
         return None
     return launch(
-        source = "dense.metal",
-        entry = "dense_bidirectional_bfloat16_d_{}".format(stamp),
-        grid = [num_q_heads, rows, 1],
+        source = "ragged.metal",
+        entry = "ragged_mma_bfloat16_d_{}_dense".format(stamp),
+        grid = [num_q_heads, max(1, (rows + 31) // 32), 1],
         block = [128, 1, 1],
         args = [
             IN("q"),
@@ -632,11 +634,15 @@ def _metal_attn_dense(call, dev):
             IN("v"),
             OUT("o"),
             IN("segments"),
+            IN("segments"),
             i32_val(images),
-            i32_val(num_q_heads),
             i32_val(num_kv_heads),
-            i32_val(head_dim),
             sm_scale,
+            NULL_PTR,
+            i32_val(head_dim),
+            i32_val(rows),
+            NULL_PTR,
+            NULL_PTR,
         ],
     )
 

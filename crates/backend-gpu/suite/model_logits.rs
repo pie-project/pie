@@ -1081,7 +1081,8 @@ fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixt
 /// windows as `rule` states them where one is given ([`narrowed`]).
 fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let file = format!("{model}.poem");
+    let family = model.split('(').next().unwrap_or(model);
+    let file = format!("{family}.poem");
     let text = std::fs::read_to_string(models.join(&file)).expect("the entry is read");
     let mut files = poem::star::shared_files(&models).expect("the shared files are read");
     files.retain(|(name, _)| *name != file);

@@ -2679,8 +2679,9 @@ impl Pools {
     /// Seats `atoms` of the shape `param` is streamed in for commit `seq`
     /// (commits through `landed` have landed), filled from the serving file
     /// on the host, their address entries rewritten: before the commit is
-    /// encoded. A shape the runtime names takes nothing here.
-    pub fn ring_seat(&self, param: usize, atoms: &[u32], seq: u64, landed: u64) -> Result<()> {
+    /// encoded. A shape the runtime names takes nothing here. Answers the
+    /// bytes read from the file.
+    pub fn ring_seat(&self, param: usize, atoms: &[u32], seq: u64, landed: u64) -> Result<u64> {
         let Some(cache) = self.cache_of(param) else {
             return Err(Fault::Unbound {
                 what: format!("param {param}, which no weight cache streams, seated by a commit"),
@@ -2691,7 +2692,13 @@ impl Pools {
             let at = self.weight_slot(per_chunk, slot_bytes, slot)?;
             Ok((at, self.pool.address(at)))
         };
+        let mut read = 0;
         let fill = |fills: &[super::streamed::FileFills]| {
+            read = fills
+                .iter()
+                .flat_map(|f| &f.runs)
+                .map(|run| run.bytes())
+                .sum();
             // A ring slot lies in the tables run, laid back to back, so
             // one may cross a chunk's end: its bytes are written through
             // the run's host spans, piece by piece, as the run's tables
@@ -2725,7 +2732,8 @@ impl Pools {
             .map_err(|short| Fault::RingShort {
                 shape: cache.shape.name.clone(),
                 short,
-            })
+            })?;
+        Ok(read)
     }
 
     /// The address an atom of `param` no ring slot holds reads through its

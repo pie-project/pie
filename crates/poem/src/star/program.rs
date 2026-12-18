@@ -1375,11 +1375,13 @@ impl Program {
             let states = crate::star::state::declared(m);
             let _drafting = crate::record::Drafting::hold(drafting);
             let mut traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
-            traced.facts.image_block = self
+            let image = self
                 .media(&knobs)
                 .into_values()
-                .map(|Media::Image(image)| image.block)
+                .map(|Media::Image(image)| image)
                 .next();
+            traced.facts.image_block = image.as_ref().map(|image| image.block);
+            traced.facts.split_picture_rows = image.is_some_and(|image| image.split_rows);
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
         })
