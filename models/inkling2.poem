@@ -317,9 +317,9 @@ def inkling2(c, packed = False):
     # the head at the target.
     def precisions(target):
         held = compute(target)
-        if packed:
-            # Packed banks are held in the formats their layers state.
-            return {"dense": held, "router": held}
+        # Packed banks are declared in the formats their layers state, and
+        # a declaration holds its weight: the group at the compute dtype
+        # lays none of them out at the target's codes.
         return {"dense": held, "experts": held, "router": held}
 
     return program(

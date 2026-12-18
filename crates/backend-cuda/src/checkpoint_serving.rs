@@ -41,10 +41,14 @@ impl Serving {
             .iter()
             .map(|param| contract.stored_plane(&param.name).map(str::to_string))
             .collect();
+        // A plane the file holds is restored block by block, so it lies in
+        // an object stating its block digests; a plane it does not hold
+        // (one the plan joins, say) is no restore's, and whether the
+        // file holds what a load asks is `holds`' to say.
         let digested = names.iter().flatten().all(|name| {
             artifact
                 .locate(name)
-                .is_ok_and(|located| artifact.blocks(&located.object).is_ok())
+                .map_or(true, |located| artifact.blocks(&located.object).is_ok())
         });
         digested.then(|| Serving {
             artifact: Arc::new(artifact),

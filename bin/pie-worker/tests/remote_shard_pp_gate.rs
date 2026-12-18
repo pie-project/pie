@@ -185,7 +185,7 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
 /// path.
 const GATE_ENTRY: &str = r#"
 load("./qwen3.poem", "qwen3")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 GATE = struct(
     layers = 2,
