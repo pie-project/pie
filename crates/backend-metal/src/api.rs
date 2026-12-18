@@ -904,7 +904,7 @@ impl Engine for Metal {
         };
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
 
-        let (load_memory, caches) = {
+        let ((load_memory, system_reading), caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.load_memory(),
@@ -1113,7 +1113,24 @@ impl Engine for Metal {
                     );
                     budgets.max_patches = Some(reduced);
                 }
-                Err(other) => return Err(fault(other)),
+                Err(other) => {
+                    let mut error = fault(other);
+                    let (working_set, used) = load_memory;
+                    if let Error::DoesNotFit { detail, .. } = &mut error
+                        && system_reading
+                        && used > 0
+                    {
+                        let (limit, binding) =
+                            crate::store::accounting::limit(working_set, residency.device.budget);
+                        let remaining = limit.saturating_sub(used);
+                        *detail = format!(
+                            "At startup, {used} bytes of graphics memory were in use, leaving \
+                             {remaining} bytes of the {limit}-byte {binding}. If other apps are \
+                             using the GPU, try again when they are idle. {detail}"
+                        );
+                    }
+                    return Err(error);
+                }
             }
         };
         if let Some(short) = cut {

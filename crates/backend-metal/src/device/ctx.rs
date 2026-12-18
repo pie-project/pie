@@ -286,13 +286,15 @@ impl Context {
         self.working_set
     }
 
-    /// The Metal limit and memory charge before weights or pools are allocated.
-    pub(crate) fn load_memory(&self) -> (u64, u64) {
+    /// The Metal limit, startup charge, and whether the charge is system-wide.
+    pub(crate) fn load_memory(&self) -> ((u64, u64), bool) {
         #[cfg(target_vendor = "apple")]
-        let held = super::iokit::gpu_system_in_use().unwrap_or_else(|| self.allocated());
+        let in_use = super::iokit::gpu_system_in_use();
         #[cfg(not(target_vendor = "apple"))]
-        let held = self.allocated();
-        (wired_limit().unwrap_or(self.working_set), held)
+        let in_use = None;
+        let limit = wired_limit().unwrap_or(self.working_set);
+        let held = in_use.unwrap_or_else(|| self.allocated());
+        ((limit, held), in_use.is_some())
     }
 
     /// The bytes this device holds for the process now

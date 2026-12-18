@@ -740,7 +740,7 @@ impl Shell {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
         let device = Context::bind()?;
-        let load_memory = reading.unwrap_or_else(|| device.load_memory());
+        let load_memory = reading.unwrap_or_else(|| device.load_memory().0);
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
         let (chip, chip_report) =
@@ -2299,15 +2299,13 @@ impl PreparedLoad<'_> {
 
         {
             let acct = accounting(pool_bytes);
-            let measured =
-                crate::store::accounting::capacity(working_set, startup_gpu_charge, None);
             tracing::info!(
                 working_set,
                 startup_gpu_charge,
                 startup_own = outside,
                 floor = crate::store::accounting::DRIVER_FLOOR,
                 configured = ?acct.budget,
-                measured,
+                measured = crate::store::accounting::capacity(working_set, startup_gpu_charge, None),
                 capacity = acct.capacity,
                 binding = crate::store::accounting::limit(working_set, acct.budget).1,
                 "metal: load capacity"
