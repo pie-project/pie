@@ -302,13 +302,17 @@ fn a_save_inside_a_fire_asks_nothing_and_yields_when_no_record_is_free() {
     };
     let bare = demand(&rs, &[ws], &one(vec![0], 4..8, GroupFold::None));
     assert_eq!(demand(&rs, &[ws], &saving(4)), bare);
-    for (at, kept) in [(4, 1), (8, 0)] {
-        while kept == 0 && rs.free().slots > 0 {
+    // The save at 4 is kept and idle: at 8, with no record free, it yields.
+    for (at, kept) in [(4, 1), (8, 1), (12, 0)] {
+        while at > 4 && rs.free().slots > 0 {
             warm(&mut rs, 1);
         }
         let out = prepare_many(&mut rs, &[ws], &saving(at), None).unwrap();
         assert_eq!(out.snapshots.len(), kept, "at {at}");
         settle(&mut rs, out.txn);
+        if at == 4 {
+            rs.keep(out.snapshots[0].snapshot, [4; 32], None);
+        }
     }
 }
 
