@@ -95,26 +95,27 @@ pub(crate) fn gpu_cores() -> Option<u32> {
 /// GPU, in bytes (`PerformanceStatistics`' `Alloc system memory`), or
 /// `None` when the registry does not say.
 pub(crate) fn gpu_system_allocated() -> Option<u64> {
-    gpu_memory_stat(c"Alloc system memory")
+    gpu_memory_stats([c"Alloc system memory"])[0]
 }
 
-pub(crate) fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
+pub(crate) fn gpu_memory_stats<const N: usize>(keys: [&std::ffi::CStr; N]) -> [Option<u64>; N] {
     // SAFETY: as in `gpu_cores`; the statistics dictionary and every key
     // created here are released here, and the value read from the
     // dictionary is borrowed from it (Get rule), not released.
     unsafe {
         let matching = IOServiceMatching(c"AGXAccelerator".as_ptr());
         if matching.is_null() {
-            return None;
+            return [None; N];
         }
         let mut iterator: IoObject = 0;
         if IOServiceGetMatchingServices(0, matching, &raw mut iterator) != 0 {
-            return None;
+            return [None; N];
         }
         let stats_key =
             CFStringCreateWithCString(std::ptr::null(), c"PerformanceStatistics".as_ptr(), UTF8);
-        let memory_key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
-        let mut found = None;
+        let memory_keys =
+            keys.map(|key| CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8));
+        let mut found = [None; N];
         loop {
             let service = IOIteratorNext(iterator);
             if service == 0 {
@@ -126,21 +127,23 @@ pub(crate) fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
                 continue;
             }
             if CFGetTypeID(stats) == CFDictionaryGetTypeID() {
-                let value = CFDictionaryGetValue(stats, memory_key);
-                let mut bytes: i64 = 0;
-                if !value.is_null()
-                    && CFGetTypeID(value) == CFNumberGetTypeID()
-                    && CFNumberGetValue(value, SINT64, (&raw mut bytes).cast())
-                {
-                    found = u64::try_from(bytes).ok();
+                for (found, key) in found.iter_mut().zip(memory_keys) {
+                    let value = CFDictionaryGetValue(stats, key);
+                    let mut bytes: i64 = 0;
+                    if !value.is_null()
+                        && CFGetTypeID(value) == CFNumberGetTypeID()
+                        && CFNumberGetValue(value, SINT64, (&raw mut bytes).cast())
+                    {
+                        *found = u64::try_from(bytes).ok();
+                    }
                 }
             }
             CFRelease(stats);
-            if found.is_some() {
+            if found.iter().any(Option::is_some) {
                 break;
             }
         }
-        for key in [stats_key, memory_key] {
+        for key in [stats_key].into_iter().chain(memory_keys) {
             if !key.is_null() {
                 CFRelease(key);
             }

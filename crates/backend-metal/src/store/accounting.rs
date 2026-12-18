@@ -179,6 +179,7 @@ impl Need {
 #[cfg(test)]
 mod tests {
     use super::{Accounting, DRIVER_FLOOR, Need};
+    use crate::device::GpuMemory;
 
     const GIB: u64 = 1 << 30;
 
@@ -187,6 +188,7 @@ mod tests {
         the_fire_counts_against_the_capacity();
         a_load_under_the_capacity_is_admitted_and_one_over_it_refuses();
         what_the_device_held_before_the_load_comes_off_the_capacity();
+        startup_capacity_counts_gpu_memory_in_use();
         a_budget_caps_the_capacity();
         a_need_past_its_ceiling_is_a_load_refused();
     }
@@ -278,5 +280,18 @@ mod tests {
             said.contains("caps it at"),
             "the refusal names the budget: {said}"
         );
+    }
+
+    fn startup_capacity_counts_gpu_memory_in_use() {
+        for (in_use, others) in [(Some(0), 0), (Some(2 * GIB), 2 * GIB), (None, 12 * GIB)] {
+            let memory = GpuMemory {
+                allocated: Some(13 * GIB),
+                in_use,
+                this_process: GIB,
+            };
+            let outside = memory.this_process + memory.others();
+            let load = Accounting::of(30 * GIB, outside, None, 16 * GIB, 0, GIB);
+            assert_eq!(load.capacity, 29 * GIB - others - DRIVER_FLOOR);
+        }
     }
 }

@@ -909,11 +909,11 @@ impl Engine for Metal {
         };
         let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
 
-        let (working_set, outside, caches) = {
+        let (working_set, gpu_memory, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.working_set(),
-                device.allocated(),
+                crate::device::GpuMemory::read(&device),
                 // The weight cache runs where the queue keeps a residency set.
                 device
                     .hold_resident(std::iter::empty(), true)
@@ -945,7 +945,7 @@ impl Engine for Metal {
         let accounting = |weights: u64, scratch: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
-                outside,
+                gpu_memory.this_process.saturating_add(gpu_memory.others()),
                 residency.device.budget,
                 weights,
                 scratch,
@@ -1025,7 +1025,7 @@ impl Engine for Metal {
                     slots => slots,
                 };
                 let voxels = fitted.voxels;
-                let prepared = Shell::prepare(Boot {
+                let boot = Boot {
                     trace: trace.clone(),
                     contract: &contract,
                     checkpoint: &path,
@@ -1044,8 +1044,8 @@ impl Engine for Metal {
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
-                })
-                .map_err(fault)?;
+                };
+                let prepared = Shell::prepare_with(boot, Some(gpu_memory)).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.

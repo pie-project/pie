@@ -23,3 +23,31 @@ pub use handles::{Binding, Handles};
 pub use library::Pipelines;
 #[cfg(target_vendor = "apple")]
 pub use sparse::Sparse;
+
+#[derive(Clone, Copy)]
+pub(crate) struct GpuMemory {
+    pub(crate) allocated: Option<u64>,
+    pub(crate) in_use: Option<u64>,
+    pub(crate) this_process: u64,
+}
+
+impl GpuMemory {
+    pub(crate) fn read(device: &Context) -> Self {
+        #[cfg(target_vendor = "apple")]
+        let [allocated, in_use] =
+            iokit::gpu_memory_stats([c"Alloc system memory", c"In use system memory"]);
+        #[cfg(not(target_vendor = "apple"))]
+        let [allocated, in_use] = [None; 2];
+        Self {
+            allocated,
+            in_use,
+            this_process: device.allocated(),
+        }
+    }
+
+    pub(crate) fn others(self) -> u64 {
+        let allocated = self.allocated.unwrap_or(0);
+        let own = self.this_process;
+        self.in_use.unwrap_or(allocated.saturating_sub(own))
+    }
+}
