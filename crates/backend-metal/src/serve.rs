@@ -2113,11 +2113,6 @@ impl PreparedLoad<'_> {
             }
             .load();
         }
-        // A load whose weights the runtime holds and whose pool cannot seat
-        // every atom beside the seats fills each commit's atoms itself, from
-        // the serving file, into a ring of its own slots in the tables run
-        // (each shape's floor), and reads no weight in place: a window over
-        // the file the GPU reads is wired, past what memory holds.
         // Each shape the pool cannot seat whole beside the seats (and the
         // shapes seated whole before it) is ring-filled: its atoms are
         // filled from the serving file, at each commit, into a ring of the

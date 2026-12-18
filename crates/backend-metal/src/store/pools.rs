@@ -747,6 +747,7 @@ pub struct RoutedBank {
 /// `block_rows` rows, the atom of row `r` being `r / block_rows`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowBank {
+    pub cache: ShapeId,
     /// The atom of the table's first row block in its shape.
     pub first_atom: u32,
     pub rows: u64,
@@ -2671,6 +2672,7 @@ impl Pools {
             .find(|plane| plane.param == param)?;
         let block_rows = plane.piece_rows.max(1);
         Some(RowBank {
+            cache: cache.shape.id,
             first_atom: plane.atom,
             rows: u64::from(plane.entries) * u64::from(block_rows),
             block_rows,

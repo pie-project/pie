@@ -21,10 +21,7 @@ impl Run<'_> {
         attrs: Vec<poem_ir::BoundAttr>,
     ) -> Result<bool, crate::kernels_metal::Error> {
         let packs = crate::plugins::builtin_packs();
-        let table = ins.get(1).copied().flatten();
-        if !packs.has_primitive(op)
-            || (op == "gather.embed" && table.is_some_and(|table| self.bank_rows(table).is_some()))
-        {
+        if !packs.has_primitive(op) {
             return Ok(false);
         }
         let call = poem_ir::BoundCall {
@@ -287,30 +284,33 @@ impl Run<'_> {
             } => match self.banked(*table)? {
                 Some(bank) => {
                     let guard = bank.codes.rows.min(*vocab);
-                    if self.try_gather_primitive(
-                        "gather.embed",
-                        vec![Some(*ids), Some(*table), None],
-                        vec![Some(*y)],
-                        vec![
-                            poem_ir::BoundAttr::U32(2),
-                            poem_ir::BoundAttr::U32(guard),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(bank.group),
-                            poem_ir::BoundAttr::U32(bank.bits),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                        ],
-                    )? {
+                    let rows = self.bank_rows(*table);
+                    if rows.is_none()
+                        && self.try_gather_primitive(
+                            "gather.embed",
+                            vec![Some(*ids), Some(*table), None],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(2),
+                                poem_ir::BoundAttr::U32(guard),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(bank.group),
+                                poem_ir::BoundAttr::U32(bank.bits),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                        )?
+                    {
                         return Ok(());
                     }
                     gather::embed_concat_mb_4bit(
                         self.ctx(),
                         self.tensor(*ids)?,
                         bank,
-                        self.bank_rows(*table),
+                        rows,
                         guard,
                         self.tensor(*y)?,
                     )
