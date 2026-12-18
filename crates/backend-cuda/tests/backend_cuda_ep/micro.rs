@@ -35,11 +35,13 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
 
 /// What a load may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
-/// fixed, so the ranks sharing a device fit beside each other.
+/// fixed, so the ranks sharing a device fit beside each other. The a3b's
+/// untied embedding and head (248320 rows of 2048) are 1.9 GiB of it before
+/// a layer.
 const ROOM: u64 = if cfg!(feature = "rocm") {
-    4 << 30
+    6 << 30
 } else {
-    1 << 30
+    3 << 30
 };
 
 /// What a load may take of its device: [`ROOM`] past the charge the engine
@@ -83,7 +85,7 @@ fn charged() -> u64 {
 }
 
 /// Each load's kv.
-pub const KV: u64 = 64 << 20;
+pub const KV: u64 = 256 << 20;
 
 pub struct Scratch(pub PathBuf);
 
@@ -124,24 +126,32 @@ pub fn write_checkpoint(path: &Path, whole: &Trace) {
     let mut planes: Vec<_> = whole.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
-        assert_eq!(param.dtype, Dtype::Bf16, "`{}` is not bf16", param.name);
+        // A plane the program states at f32 (a gated delta's `a_log`) is
+        // written so, its values the same bf16 ones widened.
+        let wide = match param.dtype {
+            Dtype::Bf16 => false,
+            Dtype::F32 => true,
+            other => panic!("`{}` is {other:?}, neither bf16 nor f32", param.name),
+        };
         assert!(
             param.experts.is_none(),
             "`{}` is a rank's part of a bank",
             param.name
         );
         let count: usize = param.shape.iter().product::<u64>() as usize;
-        let bytes: Vec<u8> = values(&param.name, count)
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let values = values(&param.name, count);
+        let (leaf, bytes): (_, Vec<u8>) = if wide {
+            let bytes = values
+                .iter()
+                .flat_map(|&v| (u32::from(v) << 16).to_le_bytes())
+                .collect();
+            (ztensor::Leaf::F32, bytes)
+        } else {
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (ztensor::Leaf::BF16, bytes)
+        };
         writer
-            .add(
-                param.name.as_str(),
-                param.shape.clone(),
-                ztensor::Leaf::BF16,
-                &bytes,
-            )
+            .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
             .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
     }
     writer.finish().expect("the checkpoint closes");
