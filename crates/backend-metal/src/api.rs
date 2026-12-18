@@ -980,7 +980,7 @@ impl Engine for Metal {
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
-        let fit_patches = budgets.max_patches.is_none();
+        let fit_patches = budgets.max_patches.is_none() && !trace.facts.split_picture_rows;
         let mut cut: Option<engine::chunk::FitShort> = None;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
