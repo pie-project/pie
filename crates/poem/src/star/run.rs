@@ -310,6 +310,7 @@ impl Package {
         name: &str,
         platform: Platform,
     ) -> anyhow::Result<Trace> {
+        let image_block = self.image(id, deploy)?.map(|image| image.block);
         Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
             let m = self.layout(id, deploy, &module, &mut eval)?;
@@ -322,7 +323,7 @@ impl Package {
                      handle where the forward reads or writes it"
                 );
             }
-            let trace = if states.is_empty() {
+            let mut trace = if states.is_empty() {
                 traced(name, StateRows::default(), &mut eval, m, platform)?
             } else {
                 let first = crate::star::state::provisional(&states)?;
@@ -330,6 +331,7 @@ impl Package {
                 let spec = crate::star::state::lowered(&states, &first)?;
                 traced(name, spec, &mut eval, m, platform)?
             };
+            trace.facts.image_block = image_block;
             if let Some(factor) = deploy.yarn
                 && !stretched(&trace)
             {
