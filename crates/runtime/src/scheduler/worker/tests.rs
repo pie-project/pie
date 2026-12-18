@@ -1991,6 +1991,14 @@ fn a_step_settles_its_fires_before_the_next_step_lands() {
     );
     let first = within("the first launch is answered", lane.fire(first, false))
         .expect("the first launch is answered");
+    let device_busy = || {
+        let (answer, busy) = tokio::sync::oneshot::channel();
+        let (response, _read) = tokio::sync::oneshot::channel();
+        let op = PoolOp::ReadMemory(answer);
+        let _ = within("a read", lane.control(QueuedItem::Pool { op, response }));
+        within("the lane reports device work", busy).unwrap()
+    };
+    assert!(device_busy(), "a step is on the device");
     let second = within("the second launch is answered", lane.fire(second, false))
         .expect("the second launch is answered");
     // The device lands the second frame's steps.
@@ -2008,6 +2016,7 @@ fn a_step_settles_its_fires_before_the_next_step_lands() {
         let settled = within("a fire settles", fire.clone());
         assert!(settled.is_ok(), "every fire commits: {settled:?}");
     }
+    assert!(!device_busy(), "every step settled");
     let told = flights.lock().unwrap().told.clone();
     let second_step = told
         .iter()
@@ -2272,6 +2281,7 @@ fn bare_handle() -> SchedulerHandle {
             shutdown_wait: Condvar::new(),
             shutdown_gate: Mutex::new(()),
             program_ids: Mutex::new(HashMap::new()),
+            program_finished: Default::default(),
             accepting: AtomicBool::new(true),
             stats: Arc::new(SchedulerStats::default()),
             device_domain: ::engine::MemoryDomain::HostPinned,
