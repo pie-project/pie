@@ -2564,6 +2564,7 @@ mod tests {
             covers: Vec::new(),
             cover_hints: Vec::new(),
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         }
     }

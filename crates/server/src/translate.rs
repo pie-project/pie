@@ -165,21 +165,24 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     }
 }
 
-/// The files the runtime's own inferlets (`inferlets/<name>`) are shipped
-/// as, `share/pie/inferlets/<name>.wasm`, and the names the runtime launches
-/// each by: `prefill`, which runs a pass another worker offloads, and
+/// The runtime's own inferlets (`crates/server/inferlets/<name>`), built
+/// into this binary by its build script, each under the name the runtime
+/// launches it by: `prefill`, which runs a pass another worker offloads, and
 /// `warm`, which times the host cover before ready.
 #[cfg(not(target_arch = "wasm32"))]
-pub const RUNTIME_INFERLETS: [(&str, &str); 2] = [
-    ("prefill", runtime::offload::prefill::PROGRAM),
-    ("warm", runtime::bootstrap::WARM_PROGRAM),
+pub const RUNTIME_INFERLETS: [(&str, &[u8]); 2] = [
+    (
+        runtime::offload::prefill::PROGRAM,
+        include_bytes!(concat!(env!("OUT_DIR"), "/prefill.wasm")),
+    ),
+    (
+        runtime::bootstrap::WARM_PROGRAM,
+        include_bytes!(concat!(env!("OUT_DIR"), "/warm.wasm")),
+    ),
 ];
 
 /// Every built-in inferlet, as `pie serve` registers them: the runtime's own
-/// ([`RUNTIME_INFERLETS`]), each read once a process where
-/// [`daemon::paths::share_dirs`] finds it, and none where it is not (without
-/// `prefill` a worker runs no pass another offloads to it; without `warm`
-/// the host cover is the estimate; `pie doctor` says so). The browser
+/// ([`RUNTIME_INFERLETS`]), each digested once a process. The browser
 /// registers none, so a wasm32 build carries none.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
@@ -189,21 +192,10 @@ pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
         .get_or_init(|| {
             RUNTIME_INFERLETS
                 .iter()
-                .filter_map(|&(file, name)| {
-                    let read = daemon::paths::inferlet_component(file)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|(path, component)| held(file, component, &path.display()));
-                    match read {
-                        Ok((component, source)) => Some(runtime::bootstrap::BuiltinProgram {
-                            name,
-                            component,
-                            source,
-                        }),
-                        Err(error) => {
-                            tracing::warn!(%error, inferlet = file, "a runtime inferlet is not installed");
-                            None
-                        }
-                    }
+                .map(|&(name, component)| runtime::bootstrap::BuiltinProgram {
+                    name,
+                    component,
+                    source: blake3::hash(component).to_hex().to_string().leak(),
                 })
                 .collect()
         })

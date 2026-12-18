@@ -109,11 +109,17 @@ jobs:
                 else error("expected one backend_cerebras unit test binary") end
             ' > "$RUNNER_TEMP/backend-cerebras-test"
       # The unit tests share the planner cache within one process. Run the
-      # binary from the workspace build so it uses the same features.
+      # binary from the workspace build so it uses the same features. The
+      # ones `scripts/ci/cerebras-heavy-tests` names, and the integration
+      # tests, run in `cerebras.yml`.
       - name: test backend-cerebras (unit)
         timeout-minutes: 60
         working-directory: crates/backend-cerebras
-        run: /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+        shell: bash
+        run: |
+          skip=()
+          while read -r name; do skip+=(--skip "$name"); done < <(grep -v '^#' ../../scripts/ci/cerebras-heavy-tests)
+          /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2 "${skip[@]}"
       # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
@@ -121,13 +127,12 @@ jobs:
       # binaries (it lost the runner); the TPU gate runs it.
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
-      - name: drivers, inferlets and policies
+      - name: drivers and policies
         run: |
           bash scripts/build-drivers.sh
-          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
       # backend-cerebras's unit tests run in their own step above; its
-      # integration tests plan full models and stay off this runner.
+      # integration tests plan full models and run in `cerebras.yml`.
       - name: test workspace with nextest
         if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' }}
         run: |
@@ -175,7 +180,6 @@ jobs:
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
           bash scripts/build-drivers.sh
-          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features

@@ -17,8 +17,10 @@ fn a_stated_share_dir_is_the_only_one() {
     paths::set_share_dir(share.path());
 
     assert_eq!(paths::share_dirs("policies"), [policies]);
-    assert_eq!(paths::policy_component("default").unwrap(), b"\0asm");
-    let why = paths::policy_component("fair").unwrap_err().to_string();
+    assert_eq!(paths::policy_component("default.wasm").unwrap(), b"\0asm");
+    let why = paths::policy_component("fair.wasm")
+        .unwrap_err()
+        .to_string();
     let missing = share.path().join("policies").join("fair.wasm");
     assert!(
         why.contains(&format!("none of {} (", missing.display())),

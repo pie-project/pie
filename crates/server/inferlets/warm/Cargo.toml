@@ -8,6 +8,6 @@ description = "The runtime's own inferlet, no driver: decodes from a prompt of t
 crate-type = ["cdylib"]
 
 [dependencies]
-inferlet = { path = "../../crates/inferlet" }
+inferlet = { path = "../../../inferlet" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"

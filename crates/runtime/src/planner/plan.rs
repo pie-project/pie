@@ -110,7 +110,14 @@ thread_local! {
 
 impl ResidencyPlanner {
     pub fn plan(self: &Arc<Self>) {
-        if crate::policy::retention::take_idle_cache_new() {
+        // Idle cache appeared since this planner last looked, or a sweep was
+        // asked of it off any runtime: where a tiers row is installed, it
+        // sweeps now. Each planner keeps its own count, so another's plan
+        // takes nothing of it.
+        let appeared = crate::policy::retention::idle_cache_count();
+        let fresh = self.idle_cache_seen.swap(appeared, Ordering::AcqRel) != appeared;
+        let deferred = self.sweep_deferred.swap(false, Ordering::AcqRel);
+        if (fresh || deferred) && crate::policy::retention::tiered() {
             self.sweep_tiers();
         }
         // A grant dropped unspent during the pass gave back room the pass

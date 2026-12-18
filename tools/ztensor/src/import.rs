@@ -743,6 +743,7 @@ fn split_contract<'a>(
             alignment: contract.alignment,
             tensors: decode,
             groups: contract.groups.clone(),
+            factors: contract.factors.clone(),
         },
     })
 }
@@ -2112,6 +2113,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         assert_eq!(Widened::over(&contract, &metadata), None);
         contract.tensors.push(between);
@@ -2848,15 +2850,18 @@ def model():
         std::fs::write(
             &entry,
             r#"
-load("./lib/checkpoints.poem", "read_weight")
+load("./lib/checkpoints.poem", "read_weight", "told")
 
 def forward(s, inputs):
     output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
 
-def checkpoints(b, s):
+def read(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.proj, "proj.weight", quantized = "read")
     read_weight(b, s.head, "head.weight")
+
+def checkpoints(b, s):
+    return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
 
 def model():
     return program(

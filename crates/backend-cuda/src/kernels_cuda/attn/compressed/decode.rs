@@ -339,7 +339,7 @@ pub fn decode(
         return Err(refuse(
             OP,
             format!(
-                "no fused DeepSeek-V4 attention for {heads} heads at {head_dim} over these planes"
+                "no fused compressed attention for {heads} heads at {head_dim} over these planes"
             ),
         ));
     }
@@ -452,7 +452,7 @@ pub(crate) fn ds_pool(op: &'static str, pool: &KvPool) -> Result<(Rows, i32), Er
         _ => Err(refuse(
             op,
             format!(
-                "the pool is {:?} at {} a position, not DeepSeek's quantized rows",
+                "the pool is {:?} at {} a position, not the compressed pool's quantized rows",
                 pool.keys.dtype, pool.seq_stride
             ),
         )),

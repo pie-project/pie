@@ -8,8 +8,8 @@
 //! - Zero bidirectional coupling: kernels borrow engine handles (`stream`,
 //!   `cublaslt_handle`, `comm_view`, device metadata) strictly via [`PieBackendHandles`].
 //! - Capture-policing gate: `CaptureSafe` Layer-2 `.so` plugins are verified
-//!   at `load()` under `cudaStreamCaptureModeGlobal`, rejecting any plugin
-//!   that calls `cudaMalloc` or host-blocking ops inside `enqueue()`.
+//!   at `load()` under `cudaStreamCaptureModeThreadLocal`, rejecting any
+//!   plugin that calls `cudaMalloc` or host-blocking ops inside `enqueue()`.
 //! - Internal CUDA Graph node patching: Layer-1 kernels using `offset_ptr` or
 //!   `live_rows` stay `CaptureSafe`; their `CUgraphNode` handles are recorded
 //!   during `Graph::capture` and patched via `cuGraphExecKernelNodeSetParams_v2`
@@ -611,7 +611,7 @@ impl LoadedPacks {
     /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
     /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
     /// step-plan buffers, runs Phase-1 `plan()` and the
-    /// `cudaStreamCaptureModeGlobal` capture-policing gate!
+    /// `cudaStreamCaptureModeThreadLocal` capture-policing gate!
     pub fn load(
         device: &Context,
         trace: &Trace,
@@ -1260,7 +1260,7 @@ impl LoadedPacks {
                     }
                 }
                 // Capture-Policing Gate: for `CaptureSafe` plugins, run a dry
-                // warmup probe under `cudaStreamCaptureModeGlobal` so any
+                // warmup probe under `cudaStreamCaptureModeThreadLocal` so any
                 // plugin calling `cudaMalloc` or illegal host sync inside
                 // `enqueue()` is rejected immediately at `load()`.
                 if cand.mode == ExecCapability::CaptureSafe
@@ -4539,9 +4539,14 @@ impl LoadedPacks {
 
 /// Capture-policing gate run at `load()` for `CaptureSafe` Layer-2 `.so`
 /// plugins: captures one dry warmup call (`live_rows = 0`) under
-/// `cudaStreamCaptureModeGlobal`. If the plugin calls `cudaMalloc`,
+/// `cudaStreamCaptureModeThreadLocal`. If the plugin calls `cudaMalloc`,
 /// `cudaStreamSynchronize`, or any capture-illegal API inside `enqueue()`,
-/// CUDA aborts the capture and `load()` refuses the plugin immediately!
+/// CUDA aborts the capture and `load()` refuses the plugin immediately.
+///
+/// Thread-local, not global: `enqueue()` runs on this thread, so its calls
+/// are policed all the same, while a global capture would refuse every
+/// other thread's synchronize for its length (`cudaErrorStreamCaptureUnsupported`,
+/// 900), another model's load or fire on the device among them.
 fn verify_plugin_capture_safety(
     device: &Context,
     meta: &DeviceMeta,
@@ -4557,10 +4562,10 @@ fn verify_plugin_capture_safety(
         // begun and ended unconditionally within this function.
         unsafe {
             crate::device::ctx::check(
-                "cudaStreamBeginCapture(GlobalCapturePolice)",
+                "cudaStreamBeginCapture(CapturePolice)",
                 rt::cudaStreamBeginCapture(
                     stream.cast(),
-                    rt::cudaStreamCaptureMode::cudaStreamCaptureModeGlobal,
+                    rt::cudaStreamCaptureMode::cudaStreamCaptureModeThreadLocal,
                 ),
             )?;
         }
@@ -4640,7 +4645,7 @@ fn verify_plugin_capture_safety(
 }
 
 /// Public entry point to Poem's load-time Layer-2 plugin capture-policing gate
-/// (`verify_plugin_capture_safety`, `cudaStreamCaptureModeGlobal`) using a real
+/// (`verify_plugin_capture_safety`, `cudaStreamCaptureModeThreadLocal`) using a real
 /// statically linked `PieKernelVtable`.
 pub fn audit_plugin_capture_safety(
     device: &Context,

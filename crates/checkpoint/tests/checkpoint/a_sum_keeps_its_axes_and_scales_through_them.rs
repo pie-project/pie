@@ -47,6 +47,7 @@ fn contract(tensors: Vec<TensorContract>) -> ModelContract {
         groups: Vec::new(),
         alignment: 1,
         tensors,
+        factors: Default::default(),
     }
 }
 

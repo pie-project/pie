@@ -151,12 +151,16 @@ pub fn mixed(name: &str) -> Option<Deployment> {
         .split_once('-')
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"));
     let deploy = catalog::spelled_deploy(entry, rest)
-        .or_else(|| {
-            let program = Arc::new(with_sizes(entry)?);
-            let plain = Deployment::of_target(program, catalog::one_rank(Dtype::Bf16, Dtype::Bf16));
-            plain.ok()?.model.parse(rest)
+        .or_else(|why| {
+            let sized = || {
+                let program = Arc::new(with_sizes(entry)?);
+                let plain =
+                    Deployment::of_target(program, catalog::one_rank(Dtype::Bf16, Dtype::Bf16));
+                plain.ok()?.model.parse(rest)
+            };
+            sized().ok_or(why)
         })
-        .unwrap_or_else(|| panic!("`{name}` spells no deployment of `{entry}`"));
+        .unwrap_or_else(|why| panic!("`{name}` spells no deployment of `{entry}`: {}", why.0));
     Some(of_groups(name, entry, deploy, &groups))
 }
 
@@ -264,10 +268,11 @@ pub fn targets(formats: &[(Dtype, Dtype)]) -> impl Iterator<Item = &'static Depl
 /// refuses is left out, its reason printed; a name that spells none panics.
 pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deployment> + use<'a> {
     names.iter().filter_map(|name| {
-        let (stem, deploy) = name
+        let (stem, rest) = name
             .split_once('-')
-            .and_then(|(stem, rest)| Some((stem, catalog::spelled_deploy(stem, rest)?)))
             .unwrap_or_else(|| panic!("`{name}` spells no target of a program"));
+        let deploy = catalog::spelled_deploy(stem, rest)
+            .unwrap_or_else(|why| panic!("`{name}` spells no target of a program: {}", why.0));
         catalog::spelled_target(name, stem, deploy)
             .inspect_err(|why| eprintln!("no target `{name}`: {}", why.0))
             .ok()

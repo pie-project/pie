@@ -131,6 +131,7 @@ def llama3(c, drafter = None):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = parts,
         exclusive = [[drafter]] if drafter != None else [],
         precisions = precisions,

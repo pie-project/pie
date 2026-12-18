@@ -231,7 +231,8 @@ impl PoolPort for GrowingPool {
 }
 
 /// A tiers sweep asked off the runtime (a table installed on the policy
-/// port's thread) is not lost: the next plan, on the runtime, runs it.
+/// port's thread) is not lost: the next plan, on the runtime, runs it, and
+/// another planner's plan in between takes nothing of it.
 #[test]
 fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
     use std::collections::HashMap;
@@ -252,11 +253,28 @@ fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
         0,
         "no runtime: nothing moved yet"
     );
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(async { planner.plan() });
+        .unwrap();
+    // Another planner plans first: what this one was asked is still its
+    // own to run.
+    let other_pool = Arc::new(GrowingPool {
+        slots: AtomicU32::new(1),
+        sweeps: AtomicU32::new(0),
+    });
+    let other = runtime.block_on(async {
+        Arc::new(ResidencyPlanner::new(
+            other_pool.clone() as Arc<dyn PoolPort>
+        ))
+    });
+    runtime.block_on(async { other.plan() });
+    assert_eq!(
+        other_pool.sweeps.load(Ordering::SeqCst),
+        0,
+        "the other planner was asked nothing"
+    );
+    runtime.block_on(async { planner.plan() });
     assert_eq!(pool.sweeps.load(Ordering::SeqCst), 1, "the plan ran it");
     crate::policy::retention::install(None);
 }

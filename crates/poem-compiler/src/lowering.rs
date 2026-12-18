@@ -255,6 +255,7 @@ mod tests {
             covers: Vec::new(),
             cover_hints: Vec::new(),
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         };
         let mut add_val = |def: Def, rows: Dim, width: u64, dtype: Dtype| -> ValueId {

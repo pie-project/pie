@@ -327,6 +327,7 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
     // 4. pie_relu2_bf16
     {
         let (mut px, mut po) = (d_x.ptr(), d_out.ptr());
+        let mut fan = 1u32;
         launch(
             "pie_relu2_bf16",
             rows,
@@ -338,6 +339,8 @@ fn a_k2_single_pass_poem_kernels_pass_gate_a_on_gpu() {
                 (&raw mut null_win).cast(),
                 (&raw mut live).cast(),
                 (&raw mut width).cast(),
+                // a row a block, as `fan` 0 reads too
+                (&raw mut fan).cast(),
             ],
         );
         let got = readback_bf16(&d_out, n);

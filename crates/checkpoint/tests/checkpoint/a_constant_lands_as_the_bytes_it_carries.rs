@@ -49,6 +49,7 @@ fn a_constant_lands_as_the_bytes_it_carries() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     for streamed in [false, true] {
@@ -82,6 +83,7 @@ fn a_constant_short_of_its_shape_is_refused() {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let dir = tempfile::tempdir().expect("a scratch directory");
     let mut writer =

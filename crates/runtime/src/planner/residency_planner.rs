@@ -73,6 +73,15 @@ pub struct ResidencyPlanner {
     /// The runtime the planner was made on: where a tiers sweep asked from
     /// off it (the policy port's thread) runs.
     runtime: Option<tokio::runtime::Handle>,
+    /// A tiers sweep asked of this planner off any runtime, made off one
+    /// too: its next plan, on a runtime, runs it.
+    pub(super) sweep_deferred: AtomicBool,
+    /// How many times idle cache had appeared ([`retention::idle_cache_count`])
+    /// when this planner last swept for it: each planner sweeps for what
+    /// appeared since its own last look, whichever planned first.
+    ///
+    /// [`retention::idle_cache_count`]: crate::policy::retention::idle_cache_count
+    pub(super) idle_cache_seen: std::sync::atomic::AtomicU64,
     idle_reclaim_exhausted: std::sync::atomic::AtomicBool,
     /// A demand waited as the last pass ended ([`Self::demand_waits`]).
     pub(super) waited: std::sync::atomic::AtomicBool,
@@ -166,6 +175,10 @@ impl ResidencyPlanner {
             nonresident: AtomicUsize::new(0),
             returns,
             runtime: tokio::runtime::Handle::try_current().ok(),
+            sweep_deferred: AtomicBool::new(false),
+            idle_cache_seen: std::sync::atomic::AtomicU64::new(
+                crate::policy::retention::idle_cache_count(),
+            ),
             idle_reclaim_exhausted: std::sync::atomic::AtomicBool::new(false),
             waited: std::sync::atomic::AtomicBool::new(false),
             idle_reclaim: parking_lot::Mutex::new(()),
@@ -1041,7 +1054,7 @@ impl ResidencyPlanner {
                     let planner = self.clone();
                     runtime.spawn(async move { planner.sweep_tiers() });
                 }
-                None => crate::policy::retention::idle_cache_appeared(),
+                None => self.sweep_deferred.store(true, Ordering::Release),
             }
             return;
         }

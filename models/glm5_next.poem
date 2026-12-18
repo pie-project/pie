@@ -483,6 +483,7 @@ def glm5_next(c):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = parts,
         media = media,
         precisions = precisions,

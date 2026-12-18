@@ -250,6 +250,7 @@ def granite_docling(c, layers = None, drafter = None):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = {"vision": "tower", "mtp": "mtp"} if drafter == "mtp" else {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,

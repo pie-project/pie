@@ -43,8 +43,9 @@ class RuntimeConfig:
     frame_size: Optional[int] = None
     frame_dispatch_depth: Optional[int] = None
     max_concurrent_processes: Optional[int] = None
-    # The worker-plane policy: a built-in name or a .wasm path. None: the
-    # server's default ("default"); "noop" writes no rows.
+    # The worker-plane policy: a stock policy's file ("fair.wasm") or a
+    # path. None: the server's default ("default.wasm"); "noop.wasm" writes
+    # no rows.
     worker_policy: Optional[str] = None
     # Whether prompt checkpoints are kept for prefix reuse. None: the
     # server's default (True); False matches vLLM's --no-enable-prefix-caching.

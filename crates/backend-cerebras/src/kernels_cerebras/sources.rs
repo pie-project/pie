@@ -25,7 +25,7 @@ pub const KERNELS: &[(&str, &str)] = &[
     csl!("runtime", "eta_vm.csl"),
     csl!("runtime", "head_ctl.csl"),
     csl!("runtime", "head_pe.csl"),
-    csl!("runtime", "ple_gemma.csl"),
+    csl!("runtime", "ple_store.csl"),
     csl!("runtime", "relay.csl"),
     csl!("runtime", "weight.csl"),
 ];

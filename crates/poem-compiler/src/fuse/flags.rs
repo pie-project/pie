@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn every_pattern_has_a_flag_and_every_flag_a_pattern() {
-        let all_pats = crate::kernels::all_builtin_patterns();
+        let all_pats = crate::kernels::all_catalog().patterns;
         let pats: Vec<&str> = all_pats.iter().map(|p| p.symbol.as_str()).collect();
         let flagged: Vec<&str> = ALL.iter().map(|(_, k)| *k).collect();
         for k in &pats {

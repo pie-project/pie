@@ -797,15 +797,22 @@ pub struct Tree {
 
 pub const LIBRARY: &str = "//lib/";
 
+/// The `lib/` helpers of the models directory `root`, spelled `//lib/` as a
+/// `.poem` file loads them; none where `root` holds no `lib/`.
+pub fn read_library(root: &Path) -> Result<Vec<(String, String)>, Refused> {
+    let mut library = Vec::new();
+    let lib = root.join("lib");
+    if lib.is_dir() {
+        walk(&lib, LIBRARY, &mut library)?;
+    }
+    library.sort();
+    Ok(library)
+}
+
 impl Tree {
     pub fn read(root: &Path) -> Result<Tree, Refused> {
         let io = |what: &str, why: std::io::Error| Refused(format!("{what}: {why}"));
-        let mut library = Vec::new();
-        let lib = root.join("lib");
-        if lib.is_dir() {
-            walk(&lib, LIBRARY, &mut library)?;
-        }
-        library.sort();
+        let library = read_library(root)?;
         let mut packages = Vec::new();
         let dirs = std::fs::read_dir(root).map_err(|why| io(&format!("read {root:?}"), why))?;
         for dir in dirs {
@@ -1006,7 +1013,7 @@ pub fn models_dir() -> &'static Path {
 /// The deployment `name` names: a program's target.
 #[must_use]
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
-    target_spelled(name).or_else(|| spelled(name))
+    target_spelled(name).or_else(|| spelled(name).ok())
 }
 
 /// The target `name` spells, where its stem is an entry ([`entries`]) whose
@@ -1015,7 +1022,7 @@ fn target_spelled(name: &str) -> Option<&'static Deployment> {
     let (stem, rest) = name.split_once('-')?;
     let (file, _) = spelled_program(stem)?;
     entries().iter().find(|entry| *entry == file)?;
-    let deploy = spelled_deploy(stem, rest)?;
+    let deploy = spelled_deploy(stem, rest).ok()?;
     spelled_target(name, stem, deploy).ok()
 }
 
@@ -1027,25 +1034,26 @@ static SPELLED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'st
 /// [`Deploy`] its [`Display`](std::fmt::Display) spells
 /// ([`Deployment::of_target`]), under that name. For a caller naming a
 /// traced model by a string; a server serves a bare entry, never this.
-fn spelled(name: &str) -> Option<&'static Deployment> {
+/// Refused, with why, where `name` spells no program's target.
+fn spelled(name: &str) -> Result<&'static Deployment, Refused> {
     if let Some(d) = SPELLED
         .lock()
         .expect("the spellings' lock is poisoned")
         .get(name)
     {
-        return Some(d);
+        return Ok(d);
     }
-    let (stem, rest) = name.split_once('-')?;
-    let (file, _) = spelled_program(stem)?;
+    let (stem, rest) = name
+        .split_once('-')
+        .ok_or_else(|| Refused(format!("`{name}` is no `{{entry}}-{{deploy}}`")))?;
+    let (file, _) =
+        spelled_program(stem).ok_or_else(|| Refused(format!("`{stem}` names no program")))?;
     if !models_dir().join(format!("{file}.poem")).is_file() {
-        return None;
+        return Err(Refused(format!("no models/{file}.poem")));
     }
     let deploy = spelled_deploy(stem, rest)?;
-    Some(
-        spelled_target(name, stem, deploy).unwrap_or_else(|why| {
-            panic!("`{name}` spells a target its program refuses: {}", why.0)
-        }),
-    )
+    Ok(spelled_target(name, stem, deploy)
+        .unwrap_or_else(|why| panic!("`{name}` spells a target its program refuses: {}", why.0)))
 }
 
 /// [`target`] under its test spelling, `name`, once a process.
@@ -1158,9 +1166,18 @@ pub fn entries() -> &'static [String] {
 
 /// The [`Deploy`] `rest` spells of the program `stem`, by its model's parts
 /// and drafters.
-pub fn spelled_deploy(stem: &str, rest: &str) -> Option<Deploy> {
-    let plain = target(stem, one_rank(Dtype::Bf16, Dtype::Bf16)).ok()?;
-    plain.model.parse(rest)
+///
+/// # Errors
+///
+/// The program refuses its plain bf16 target, or `rest` spells none of its
+/// deployments.
+pub fn spelled_deploy(stem: &str, rest: &str) -> Result<Deploy, Refused> {
+    let plain = target(stem, one_rank(Dtype::Bf16, Dtype::Bf16))
+        .map_err(|why| Refused(format!("`{stem}` at bf16: {}", why.0)))?;
+    plain
+        .model
+        .parse(rest)
+        .ok_or_else(|| Refused(format!("`{rest}` spells no deployment of `{stem}`")))
 }
 
 /// The repository's program `models/<entry>.poem` imported to `deploy`
@@ -1239,7 +1256,8 @@ pub fn traced(
     platform: Platform,
 ) -> Result<Trace, Refused> {
     let spelling = format!("{model}-{deploy}");
-    let d = spelled(&spelling).ok_or_else(|| Refused(format!("no program holds `{model}`")))?;
+    let d = spelled(&spelling)
+        .map_err(|why| Refused(format!("no program holds `{model}`: {}", why.0)))?;
     let s = d.program();
     s.program
         .trace(name, platform, &s.knobs)

@@ -42,6 +42,7 @@ pub fn materialize_contract(metadata: &Metadata) -> Result<Materialization> {
             alignment: 1,
             tensors,
             groups: Vec::new(),
+            factors: std::collections::BTreeMap::new(),
         },
         decoded,
         passthrough,

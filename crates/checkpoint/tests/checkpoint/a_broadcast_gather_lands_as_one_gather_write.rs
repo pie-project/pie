@@ -56,6 +56,7 @@ fn one(name: &str, expr: Expr, shape: Vec<i64>) -> ModelContract {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     }
 }
 

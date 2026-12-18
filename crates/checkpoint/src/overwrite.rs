@@ -267,6 +267,7 @@ fn split(
         alignment: contract.alignment,
         tensors: rest,
         groups: contract.groups.clone(),
+        factors: contract.factors.clone(),
     };
     (verbatim, rest)
 }

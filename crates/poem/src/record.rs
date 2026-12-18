@@ -97,6 +97,12 @@ impl Firsts {
 
 impl Recorder {
     pub(crate) fn new(name: &str, platform: Platform, caches: Vec<CacheRow>) -> Recorder {
+        let drafting = caches
+            .iter()
+            .map(cache_name)
+            .filter(|name| drafts(name))
+            .map(str::to_string)
+            .collect();
         Recorder {
             inner: Rc::new(RefCell::new(Trace {
                 name: name.to_string(),
@@ -112,6 +118,7 @@ impl Recorder {
                 covers: Vec::new(),
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
+                drafting,
                 ragged_axes: Vec::new(),
             })),
             once: Rc::default(),
@@ -299,6 +306,10 @@ impl Recorder {
                 format,
             );
             first.get_or_insert(index);
+            if drafts(&w.name) {
+                let name = p.params[index as usize].name.clone();
+                p.drafting.insert(name);
+            }
         }
         let first = first.expect("a weight stores at least one plane");
         if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &Def::Weight(first)) {
@@ -329,6 +340,9 @@ impl Recorder {
                 seen as u32
             }
             None => {
+                if drafts(&w.name) {
+                    p.drafting.insert(w.name.clone());
+                }
                 p.banks.push(poem_ir::BankDecl {
                     name: w.name.clone(),
                     kind: poem_ir::BankKind::Adapter,
@@ -572,7 +586,11 @@ impl Recorder {
     }
 
     pub(crate) fn declare_cache(&self, row: CacheRow) {
-        self.inner.borrow_mut().caches.push(row);
+        let mut p = self.inner.borrow_mut();
+        if drafts(cache_name(&row)) {
+            p.drafting.insert(cache_name(&row).to_string());
+        }
+        p.caches.push(row);
     }
 
     pub(crate) fn finish_unchecked(self) -> Trace {
@@ -668,6 +686,35 @@ fn place(plan: &mut Trace) {
     for (param, placement) in plan.params.iter_mut().zip(placement) {
         param.placement = placement;
     }
+}
+
+thread_local! {
+    /// The names of the weights and states the program being traced states
+    /// its drafting heads hold alone (`program(..., drafting = ...)`).
+    static DRAFTING: RefCell<std::collections::BTreeSet<String>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The drafting heads' weights and states held while a program traces:
+/// each param, cache and bank of theirs the trace records is in its
+/// `drafting`.
+pub(crate) struct Drafting;
+
+impl Drafting {
+    pub(crate) fn hold(names: std::collections::BTreeSet<String>) -> Drafting {
+        DRAFTING.with(|d| *d.borrow_mut() = names);
+        Drafting
+    }
+}
+
+impl Drop for Drafting {
+    fn drop(&mut self) {
+        DRAFTING.with(|d| d.borrow_mut().clear());
+    }
+}
+
+fn drafts(name: &str) -> bool {
+    DRAFTING.with(|d| d.borrow().contains(name))
 }
 
 pub(crate) fn cache_name(row: &CacheRow) -> &str {

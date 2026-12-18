@@ -11,9 +11,9 @@ takes its kv pages, an rs list slot and its fixed record from one pool: on
 Qwen3.5-0.8B a pool of 176MiB holds 9 or so of t_evict's 470-token sets, short
 of its 11. `--budget-device` is `[engine.memory] budget_device`, of which the
 weights and the fires take theirs first: state the pool size above plus what
-the load reports for them. A policy gets its own runs: `--policy keep-handles
+the load reports for them. A policy gets its own runs: `--policy keep-handles.wasm
 --only t_keep --ctx 512` at a 136MiB pool (8 or so 300-token sets), and
-`--policy keep-handles --only t_weak --ctx 512` at 116MiB. The host's limit
+`--policy keep-handles.wasm --only t_weak --ctx 512` at 116MiB. The host's limit
 (t_quota, t_close, t_weak's discard) is the host tier, which `--budget-device`
 does not reach: `--host-budget 60MiB --only t_quota,t_close --ctx 512` at a
 116MiB pool sets budget_host so the sets at rest fill it.
@@ -610,7 +610,7 @@ async def main():
     t = re.sub(r'^listen = "[^"]*"', f'listen = "127.0.0.1:{port}"', t, flags=re.M)
     if args.budget_device: t = t.replace('# budget_device         = "20GiB"', f'budget_device = "{args.budget_device}"')
     if args.host_budget: t = t.replace('# budget_host           = "32GiB"', f'budget_host = "{args.host_budget}"')
-    if args.policy: t = t.replace('# worker_policy            = "default"', f'worker_policy = "{args.policy}"')
+    if args.policy: t = t.replace('# worker_policy            = "default.wasm"', f'worker_policy = "{args.policy}"')
     if args.ctx: t = t.replace("# max_context     = 32768", f"max_context = {args.ctx}\n#")
     snap_line = f'snapshot_dir = "{SNAP_DIR}"'
     t = re.sub(r"^\[runtime\]$", f'[runtime]\n{snap_line}', t, count=1, flags=re.M) \

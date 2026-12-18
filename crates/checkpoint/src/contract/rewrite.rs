@@ -254,7 +254,7 @@ pub fn cast_block_scaled_fp8_legs_apart(
     contract: &ModelContract,
     metadata: &Metadata,
 ) -> Result<ModelContract, Error> {
-    let sources = crate::file::Sources::new(metadata);
+    let sources = crate::file::Sources::new(metadata).stating(&contract.factors);
     let scaled = |expr: &Expr| {
         expr.sources().into_iter().any(|name| {
             sources
@@ -1103,6 +1103,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let target_tp2 = StorageTarget {
             tp_size: 2,
@@ -1136,6 +1137,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let err = compile(&metadata, &contract_bad_slice, StorageTarget::default()).unwrap_err();
         assert!(
@@ -1166,6 +1168,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let plan_g = compile(&metadata, &contract_good_gather, StorageTarget::default())
             .expect("block-congruent Gather(Scale) should compile");
@@ -1195,6 +1198,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let err_g = compile(&metadata, &contract_bad_gather, StorageTarget::default()).unwrap_err();
         assert!(
@@ -1240,6 +1244,7 @@ mod tests {
                 Encoding::Raw(DType::Bf16),
             )],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let err = compile(&metadata, &bad_concat_shard, target.clone()).unwrap_err();
         assert!(err.to_string().contains("composite Concat legs"), "{err}");
@@ -1260,6 +1265,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let err2 = compile(&metadata, &bad_prefused, target).unwrap_err();
         assert!(
@@ -1331,6 +1337,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
 
         // Inference contract C_infer (at TP_infer = 4): fused QKV (with GQA r_kv = 2 on K, V!) and fused gate_up
@@ -1364,6 +1371,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
 
         // Materialize trainer ranks 0 and 1 into a contiguous trainer HBM buffer

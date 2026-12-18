@@ -138,7 +138,7 @@ exclude = [
     "examples",
     "drivers",
     "policies",
-    "inferlets",
+    "crates/server/inferlets",
     ".claude",
 ]
 

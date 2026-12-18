@@ -34,10 +34,10 @@ pub enum RopeScaling {
         attention_factor: Option<f64>,
         truncate: bool,
     },
-    /// Llama 3's (`"llama3"`): wavelengths shorter than the original length
+    /// By wavelength (`"llama3"`): wavelengths shorter than the original length
     /// over `high_freq_factor` kept, longer than it over `low_freq_factor`
     /// interpolated `factor` times, a smooth blend between.
-    Llama3 {
+    Wavelength {
         factor: f64,
         low_freq_factor: f64,
         high_freq_factor: f64,
@@ -114,7 +114,7 @@ impl RopeScaling {
                 attention_factor: d.number("attention_factor")?,
                 truncate: d.flag("truncate")?.unwrap_or(true),
             },
-            "llama3" => Self::Llama3 {
+            "llama3" => Self::Wavelength {
                 factor: need("factor")?,
                 low_freq_factor: need("low_freq_factor")?,
                 high_freq_factor: need("high_freq_factor")?,
@@ -237,7 +237,7 @@ impl RopeScaling {
                 };
                 (inv, mscale)
             }
-            Self::Llama3 {
+            Self::Wavelength {
                 factor,
                 low_freq_factor,
                 high_freq_factor,
@@ -336,7 +336,7 @@ mod tests {
 
     /// A `"llama3"` table at factor 8, against vLLM's at head 128.
     #[test]
-    fn llama3_keeps_the_short_waves_and_stretches_the_long() {
+    fn wavelength_scaling_keeps_the_short_waves_and_stretches_the_long() {
         let d = Dict(
             vec![
                 ("factor", 8.0),

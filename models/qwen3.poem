@@ -141,6 +141,7 @@ def qwen3(c, yarn = None, drafters = None):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = parts,
         exclusive = [list(parts.keys())] if len(parts) > 1 else [],
         precisions = precisions,

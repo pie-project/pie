@@ -602,6 +602,7 @@ mod tests {
             covers: vec![site(0, 0, 2), site(1, 1, 3)],
             cover_hints: vec![],
             banks: vec![],
+            drafting: Default::default(),
             ragged_axes: vec![],
         };
         let regions = BTreeMap::from([(

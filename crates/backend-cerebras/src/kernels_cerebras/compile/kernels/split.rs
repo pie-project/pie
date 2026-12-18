@@ -396,7 +396,7 @@ fn weight(pe: &Pe) -> R<Vec<u32>> {
     let role = pe.role();
     let Place::Weight { row, col, .. } = role.place else {
         return Err(format!(
-            "{:?}: a gpt-oss weight kernel off a weight PE",
+            "{:?}: a split weight kernel off a weight PE",
             pe.at
         ));
     };
@@ -474,7 +474,7 @@ fn cx(pe: &Pe) -> R<Vec<u32>> {
 fn cy(pe: &Pe) -> R<Vec<u32>> {
     let role = pe.role();
     let Place::Cy { col, .. } = role.place else {
-        return Err(format!("{:?}: a gpt-oss CY kernel off a CY PE", pe.at));
+        return Err(format!("{:?}: a split CY kernel off a CY PE", pe.at));
     };
     let p = &pe.prog.plan.partition;
     let mut w = common::cy(pe, Some((ROUTER, ONORM_CAST)))?;

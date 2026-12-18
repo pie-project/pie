@@ -537,6 +537,7 @@ def qwen4(c, yarn = None):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": image(c)},
         precisions = precisions,

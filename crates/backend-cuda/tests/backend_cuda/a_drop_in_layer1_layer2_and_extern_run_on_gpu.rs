@@ -9,7 +9,7 @@
 //!    `include/pie_kernel_abi.h` and loaded via `dlopen(RTLD_NOW | RTLD_LOCAL)`,
 //!    verifying Phase-1 `plan()` + borrowed `PieBackendHandles` + Arena scratch,
 //!    AND verifying that a buggy `.so` calling `cudaMalloc` inside `enqueue()`
-//!    is immediately rejected by the `cudaStreamCaptureModeGlobal` gate at `load()`.
+//!    is immediately rejected by the `cudaStreamCaptureModeThreadLocal` gate at `load()`.
 //! 3. Tier-2 `Operation::Extern` compile-time safety gates (`UncoveredExtern` and
 //!    `DeclinableCriticalCover`) + real L40S 3-replay canary sanitizer
 //!    `(2,5) -> (4,9) -> (3,5) -> (0,0)` with 4 KiB NaN guard zones catching a
@@ -605,10 +605,11 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
         }],
         cover_hints: vec![],
         banks: vec![],
+        drafting: Default::default(),
         ragged_axes: vec![],
     };
 
-    // Good `.so` passes Phase-1 `plan()` + `cudaStreamCaptureModeGlobal` policing!
+    // Good `.so` passes Phase-1 `plan()` + `cudaStreamCaptureModeThreadLocal` policing!
     let mut good_spec = poem_ir::KernelSpec::builtin("cuda", "acme.so_test", "");
     good_spec.may_decline = false;
     good_spec.impl_ = poem_ir::KernelImpl::SoPlugin {

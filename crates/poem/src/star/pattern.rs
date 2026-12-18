@@ -47,6 +47,7 @@ struct ManifestCtx {
     source: String,
     base_dir: String,
     default_target: String,
+    libraries: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -1716,13 +1717,14 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
 
-        let (ctx_path, ctx_src, ctx_base, ctx_target) = MANIFEST_CTX.with(|c| {
+        let (ctx_path, ctx_src, ctx_base, ctx_target, ctx_libraries) = MANIFEST_CTX.with(|c| {
             let b = c.borrow();
             (
                 b.path.clone(),
                 b.source.clone(),
                 b.base_dir.clone(),
                 b.default_target.clone(),
+                b.libraries.clone(),
             )
         });
         let target_str = target.into_option().map(str::to_owned).unwrap_or_else(|| {
@@ -1751,6 +1753,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             KernelImpl::PoemConfigure(PoemConfigureSpec {
                 manifest_path: ctx_path,
                 manifest_source: ctx_src.clone(),
+                libraries: ctx_libraries,
                 base_dir: ctx_base,
                 variants: parsed,
             })
@@ -2178,45 +2181,6 @@ fn star_dialect() -> Dialect {
     }
 }
 
-const DEFAULT_MODEL_LIBS: &[(&str, &str)] = &[
-    (
-        "//lib/attn.poem",
-        include_str!("../../../../models/lib/attn.poem"),
-    ),
-    (
-        "//lib/elemwise.poem",
-        include_str!("../../../../models/lib/elemwise.poem"),
-    ),
-    (
-        "//lib/hyper.poem",
-        include_str!("../../../../models/lib/hyper.poem"),
-    ),
-    (
-        "//lib/mlp.poem",
-        include_str!("../../../../models/lib/mlp.poem"),
-    ),
-    (
-        "//lib/nn.poem",
-        include_str!("../../../../models/lib/nn.poem"),
-    ),
-    (
-        "//lib/norm.poem",
-        include_str!("../../../../models/lib/norm.poem"),
-    ),
-    (
-        "//lib/peft.poem",
-        include_str!("../../../../models/lib/peft.poem"),
-    ),
-    (
-        "//lib/rope.poem",
-        include_str!("../../../../models/lib/rope.poem"),
-    ),
-    (
-        "//lib/ssm.poem",
-        include_str!("../../../../models/lib/ssm.poem"),
-    ),
-];
-
 fn ensure_lib_loaded(
     name: &str,
     src: &str,
@@ -2267,64 +2231,33 @@ fn ensure_lib_loaded(
     Ok(())
 }
 
-static DEFAULT_FROZEN_LIBS: LazyLock<std::sync::Mutex<BTreeMap<String, FrozenModule>>> =
-    LazyLock::new(Default::default);
-
 fn load_libs_for_ast(
     ast: &AstModule,
     libs: &[(&str, &str)],
     globals: &Globals,
 ) -> anyhow::Result<BTreeMap<String, FrozenModule>> {
-    let loads = ast.loads();
-    if loads.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    if libs.is_empty() {
-        let lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
-        let mut cache = DEFAULT_FROZEN_LIBS
-            .lock()
-            .expect("the frozen libs lock poisoned");
-        let mut visiting = Vec::new();
-        for load in loads {
-            if let Some(&dep_src) = lib_sources.get(load.module_id) {
-                ensure_lib_loaded(
-                    load.module_id,
-                    dep_src,
-                    &lib_sources,
-                    &mut cache,
-                    globals,
-                    &mut visiting,
-                )?;
-            }
-        }
-        return Ok(cache.clone());
-    }
-    let mut lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
-    for &(k, v) in libs {
-        lib_sources.insert(k, v);
-    }
-    let mut custom_frozen = BTreeMap::new();
+    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
+    let mut frozen = BTreeMap::new();
     let mut visiting = Vec::new();
-    for load in loads {
+    for load in ast.loads() {
         if let Some(&dep_src) = lib_sources.get(load.module_id) {
             ensure_lib_loaded(
                 load.module_id,
                 dep_src,
                 &lib_sources,
-                &mut custom_frozen,
+                &mut frozen,
                 globals,
                 &mut visiting,
             )?;
         }
     }
-    Ok(custom_frozen)
+    Ok(frozen)
 }
 
 /// Evaluates a backend `.poem` manifest (`kernels/<backend>/**/*.poem`),
 /// returning both its co-located [`PatternSpec`]s and its [`KernelSpec`]s.
-/// Libraries (`//lib/*.poem`) are loaded lazily in topological `load(...)`
-/// order, falling back to the built-in `models/lib/*.poem` modules when `libs`
-/// does not override them.
+/// The libraries it loads (`//lib/*.poem`) are those of `libs`, a models
+/// directory's `lib/`, evaluated in topological `load(...)` order.
 pub fn eval_backend_source(
     filename: &str,
     source: &str,
@@ -2350,6 +2283,11 @@ pub fn eval_backend_source(
     let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
         .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
     let frozen_libs = load_libs_for_ast(&ast, libs, globals)?;
+    let libraries = libs
+        .iter()
+        .filter(|(name, _)| frozen_libs.contains_key(*name))
+        .map(|&(name, text)| (name.to_owned(), text.to_owned()))
+        .collect();
 
     let prev_pats = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let prev_specs = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -2361,6 +2299,7 @@ pub fn eval_backend_source(
                 source: source.to_owned(),
                 base_dir,
                 default_target,
+                libraries,
             },
         )
     });
@@ -2488,10 +2427,20 @@ pub fn when_matches(when: &[(String, WhenValue)], call: &CallSnapshot, dev: &Dev
 static CONFIGURE_MODULES: LazyLock<std::sync::Mutex<HashMap<(String, u64), FrozenModule>>> =
     LazyLock::new(Default::default);
 
+/// The `//lib/*.poem` sources `spec`'s manifest loads, as
+/// [`load_libs_for_ast`] takes them.
+fn spec_libraries(spec: &PoemConfigureSpec) -> Vec<(&str, &str)> {
+    spec.libraries
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect()
+}
+
 fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     spec.manifest_source.hash(&mut hasher);
+    spec.libraries.hash(&mut hasher);
     let key = (spec.manifest_path.clone(), hasher.finish());
     if let Some(frozen) = CONFIGURE_MODULES
         .lock()
@@ -2507,7 +2456,7 @@ fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
     let globals = pattern_eval_globals();
-    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
+    let frozen_libs = load_libs_for_ast(&ast, &spec_libraries(spec), globals)?;
     let _skip = SkipPatternGuard::enter();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
@@ -2558,7 +2507,7 @@ fn eval_configure_variants_uncached(
         &star_dialect(),
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
-    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
+    let frozen_libs = load_libs_for_ast(&ast, &spec_libraries(spec), globals)?;
     let _skip = SkipPatternGuard::enter();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
@@ -2687,11 +2636,37 @@ pub fn eval_configure_variants(
 mod tests {
     use super::*;
 
+    /// The checkout's `models/lib/*.poem`, by the `//lib/` name a manifest
+    /// loads each by.
+    fn model_library() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib");
+        let mut library: Vec<(String, String)> = std::fs::read_dir(&dir)
+            .expect("read models/lib")
+            .map(|entry| entry.expect("read models/lib").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "poem"))
+            .map(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let text = std::fs::read_to_string(&path).expect("read a models/lib file");
+                (format!("//lib/{name}"), text)
+            })
+            .collect();
+        library.sort();
+        library
+    }
+
+    fn lib_refs(library: &[(String, String)]) -> Vec<(&str, &str)> {
+        library
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect()
+    }
+
     #[test]
     fn a_configure_through_the_frozen_cache_answers_as_the_uncached_eval() {
         let src = include_str!("../../../../kernels/rocm/linear/linear.poem");
         let before =
-            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
+            eval_manifest_source("rocm/linear/linear.poem", src, &lib_refs(&model_library()))
+                .expect("eval manifest");
         let dev = DevSnapshot {
             target: "rocm".to_owned(),
             sm_major: 9,
@@ -2770,7 +2745,8 @@ mod tests {
         }
         assert!(compared > 0, "linear.poem must hold configure specs");
         let after =
-            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
+            eval_manifest_source("rocm/linear/linear.poem", src, &lib_refs(&model_library()))
+                .expect("eval manifest");
         assert_eq!(
             format!("{before:?}"),
             format!("{after:?}"),

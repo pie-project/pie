@@ -1485,7 +1485,7 @@ def _metal_l2_clip_bf16(call, dev):
         return None
     heads = w // hd
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = "l2_clip_bfloat16",
         grid = [call.bucket_rows * heads, 1, 1],
         block = [32, 1, 1],
@@ -1506,7 +1506,7 @@ def _metal_message_mix(call, dev):
     if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = "message_mix",
         grid = [(w + 255) // 256, call.bucket_rows, 1],
         block = [256, 1, 1],
@@ -1539,7 +1539,7 @@ def _metal_res_blend(call, dev):
     entry = "res_blend_blocks_bfloat16" if dt == dtype.bf16 else "res_blend_blocks_float32"
     blocks = [IN("b{}".format(i) if i < k else "b0") for i in range(12)]
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = entry,
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],

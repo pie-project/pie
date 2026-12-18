@@ -372,6 +372,11 @@ pub struct Trace {
     /// Model-declared named ragged row axes (`AxisId(u8)`, Poem v3.5 §6.2).
     #[serde(default)]
     pub ragged_axes: Vec<RaggedAxisDecl>,
+    /// The params, caches and banks, by name, the program's drafting heads
+    /// hold alone (`program(..., drafting = [...])`): what no trunk layer
+    /// reads.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub drafting: std::collections::BTreeSet<String>,
 }
 
 impl Trace {

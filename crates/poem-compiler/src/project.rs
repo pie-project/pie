@@ -179,15 +179,6 @@ pub struct RankProjection {
     pub replicated_tied_params: Vec<String>,
 }
 
-fn is_drafter_name(name: &str) -> bool {
-    name.starts_with("mtp.")
-        || name.starts_with("drafter.")
-        || name.starts_with("dspark.")
-        || name.starts_with("assistant.")
-        || name.contains(".mtp.")
-        || name.contains(".dspark.")
-}
-
 fn max_producer_node(trace: &Trace, v: ValueId) -> Option<usize> {
     match &trace.values.get(v.0 as usize)?.def {
         Def::Op(n) => Some(*n as usize),
@@ -202,11 +193,11 @@ fn max_producer_node(trace: &Trace, v: ValueId) -> Option<usize> {
 /// Extracts a trunk decoder layer index from a weight/cache name as a fallback
 /// for synthetic mixer-free traces (e.g. MLP-only unit tests without `Attn`/`Ssm`).
 ///
-/// Recognizes `layers.<N>.`, `blk.<N>.`, `blocks.<N>.`, `layer_<N>.` while
-/// excluding drafter prefixes (`mtp.`, `drafter.`, `assistant.`) so post-trunk
-/// drafter blocks stay on Stage `P-1`.
-fn parse_trunk_layer(name: &str) -> Option<u32> {
-    if is_drafter_name(name) {
+/// Recognizes `layers.<N>.`, `blk.<N>.`, `blocks.<N>.`, `layer_<N>.`; the
+/// drafter's own params and caches (`Trace::drafting`) are no trunk layer's,
+/// so post-trunk drafter blocks stay on Stage `P-1`.
+fn parse_trunk_layer(trace: &Trace, name: &str) -> Option<u32> {
+    if trace.drafting.contains(name) {
         return None;
     }
     for prefix in ["layers.", "blk.", "blocks.", "layer_", "layer."] {
@@ -263,25 +254,25 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
     let param_layer: Vec<Option<u32>> = trace
         .params
         .iter()
-        .map(|p| parse_trunk_layer(&p.name))
+        .map(|p| parse_trunk_layer(trace, &p.name))
         .collect();
     let cache_layer: Vec<Option<u32>> = trace
         .caches
         .iter()
         .map(|c| match c {
             poem_ir::CacheRow::Kv { name, .. } | poem_ir::CacheRow::State { name, .. } => {
-                parse_trunk_layer(name)
+                parse_trunk_layer(trace, name)
             }
         })
         .collect();
     let bank_layer: Vec<Option<u32>> = trace
         .banks
         .iter()
-        .map(|b| parse_trunk_layer(&b.name))
+        .map(|b| parse_trunk_layer(trace, &b.name))
         .collect();
 
     // Mask out post-`"logits"` nodes (MTP/drafter heads) and nodes touching
-    // drafter weights/caches (e.g. pre-merge DSpark stages) before running
+    // the drafter's weights/caches (`Trace::drafting`) before running
     // `partition_trunk`, so drafters neither add spurious trunk blocks nor
     // cause the final trunk block to absorb `final_norm`/`lm_head`/`mtp.fc`.
     let logits_max_node = trace
@@ -299,13 +290,13 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         ins.clear();
         node.op.inputs(&mut ins);
         let touches_drafter = ins.iter().any(|&v| match trace.values[v.0 as usize].def {
-            Def::Weight(p) => is_drafter_name(&trace.params[p as usize].name),
+            Def::Weight(p) => trace.drafting.contains(&trace.params[p as usize].name),
             Def::Cache(c) => match &trace.caches[c as usize] {
                 poem_ir::CacheRow::Kv { name, .. } | poem_ir::CacheRow::State { name, .. } => {
-                    is_drafter_name(name)
+                    trace.drafting.contains(name)
                 }
             },
-            Def::Bank(b) => is_drafter_name(&trace.banks[b as usize].name),
+            Def::Bank(b) => trace.drafting.contains(&trace.banks[b as usize].name),
             _ => false,
         });
         if touches_drafter {
@@ -1650,6 +1641,7 @@ fn extract_stage_trace(
         facts: global.facts.clone(),
         inputs: b.new_inputs,
         banks: b.new_banks,
+        drafting: whole.drafting.clone(),
         ragged_axes: whole.ragged_axes.clone(),
         cover_hints: new_cover_hints,
         covers: Vec::new(),
@@ -2111,5 +2103,38 @@ mod tests {
             .expect_err("recovered block mismatch must refuse PP");
             assert_eq!(err, expected_err, "{dep_name} error message");
         }
+    }
+
+    /// A program's drafting heads (`program(..., drafting = ["mtp"])`) are
+    /// the trace's `drafting`: their own params and caches, no trunk
+    /// layer's, and not the table the head shares with the trunk.
+    #[test]
+    fn the_drafting_heads_are_what_the_trace_states_them() {
+        let whole =
+            crate::testing::deployment("qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16")
+                .recorded(Platform::Cuda)
+                .unwrap_or_else(|e| panic!("{}", e.0));
+        let params: BTreeSet<&str> = whole.params.iter().map(|p| p.name.as_str()).collect();
+        let drafted: Vec<&str> = params
+            .iter()
+            .copied()
+            .filter(|n| whole.drafting.contains(*n))
+            .collect();
+        assert!(!drafted.is_empty(), "the MTP head's params are drafting");
+        assert!(
+            drafted.iter().all(|n| n.starts_with("mtp.")),
+            "only the head's own params draft: {drafted:?}"
+        );
+        assert!(
+            params
+                .iter()
+                .filter(|n| n.starts_with("mtp."))
+                .all(|n| whole.drafting.contains(*n)),
+            "every param of the head drafts"
+        );
+        let plain = crate::testing::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
+            .recorded(Platform::Cuda)
+            .unwrap_or_else(|e| panic!("{}", e.0));
+        assert!(plain.drafting.is_empty(), "{:?}", plain.drafting);
     }
 }

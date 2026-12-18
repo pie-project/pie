@@ -91,6 +91,7 @@ fn contract(wide: usize) -> ModelContract {
         groups: Vec::new(),
         alignment: 1,
         tensors,
+        factors: Default::default(),
     }
 }
 

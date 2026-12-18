@@ -1,6 +1,8 @@
 mod ctx;
 pub(crate) mod gate;
 pub(crate) mod ordered;
+#[cfg(not(target_arch = "wasm32"))]
+mod outbound;
 mod output;
 pub(crate) mod residency;
 pub(crate) mod teardown;

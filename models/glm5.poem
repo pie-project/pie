@@ -223,6 +223,7 @@ def glm5(c, experts = None):
     return program(
         s,
         forward,
+        drafting = ["mtp"],
         parts = {"mtp": "mtp"} if drafts else {},
         meta = {"draft": {"depth": 1}} if drafts else {},
         # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's

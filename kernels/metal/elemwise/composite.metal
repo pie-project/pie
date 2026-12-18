@@ -1,4 +1,4 @@
-// Inkling 2's elementwise composites (`fused.l2_clip`, `fused.message_mix`).
+// Elementwise composites (`fused.l2_clip`, `fused.message_mix`).
 #include <metal_stdlib>
 using namespace metal;
 

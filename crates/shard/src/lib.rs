@@ -1269,6 +1269,7 @@ mod tests {
                 params: Vec::new(),
                 caches: Vec::new(),
                 banks: Vec::new(),
+                drafting: Default::default(),
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),

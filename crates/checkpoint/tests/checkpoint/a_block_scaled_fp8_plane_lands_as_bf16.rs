@@ -54,6 +54,10 @@ fn a_block_scaled_fp8_plane_lands_as_bf16() {
             Encoding::Raw(DType::Bf16),
         )],
         groups: Vec::new(),
+        // The release states its codes scaled by their block factors.
+        factors: [("w.weight", "w.weight_scale_inv")]
+            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
+            .into(),
     };
     let plan = compile_streaming(&metadata, &contract, StorageTarget::default())
         .expect("a bf16 declaration over a block-scaled FP8 source compiles");

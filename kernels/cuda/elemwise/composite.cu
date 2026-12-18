@@ -1,5 +1,5 @@
 /*
- * Inkling 2's elementwise composites (`kernels/cuda/elemwise/inkling.cu`):
+ * Elementwise composites (`kernels/cuda/elemwise/composite.cu`):
  * `fused.l2_clip` and `fused.message_mix`. Runtime-JIT'd like
  * `elemwise_k2.cu`; each kernel reads the fire's moving row window.
  */
@@ -7,7 +7,7 @@
 #include "pie_layout.cuh"
 #include "device.cuh"
 
-__device__ __forceinline__ void inkling_row_window(
+__device__ __forceinline__ void composite_row_window(
     const pie::PieWindow* win, uint32_t live_rows_fallback, uint32_t& live_rows,
     uint32_t& row_offset) {
     live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
@@ -28,7 +28,7 @@ extern "C" __global__ void pie_l2_clip_bf16(
     float threshold,
     uint32_t scaled) {
     uint32_t live_rows, row_offset;
-    inkling_row_window(win, live_rows_fallback, live_rows, row_offset);
+    composite_row_window(win, live_rows_fallback, live_rows, row_offset);
     const uint32_t row = blockIdx.x;
     const uint32_t head = blockIdx.y;
     if (row >= live_rows) return;
@@ -61,7 +61,7 @@ extern "C" __global__ void pie_message_mix(
     uint32_t live_rows_fallback,
     uint32_t width) {
     uint32_t live_rows, row_offset;
-    inkling_row_window(win, live_rows_fallback, live_rows, row_offset);
+    composite_row_window(win, live_rows_fallback, live_rows, row_offset);
     const uint32_t row = blockIdx.x;
     if (row >= live_rows) return;
     const size_t base = static_cast<size_t>(row + row_offset) * width;

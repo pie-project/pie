@@ -23,7 +23,7 @@ pub fn default_profiles_dir() -> PathBuf {
 }
 
 /// The cluster policy a controller runs when its configuration names none.
-pub const DEFAULT_CLUSTER_POLICY: &str = "default-cluster";
+pub const DEFAULT_CLUSTER_POLICY: &str = "default-cluster.wasm";
 
 /// The share directory an embedding package stated ([`set_share_dir`]).
 static SHARE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -39,7 +39,7 @@ pub fn set_share_dir(dir: impl Into<PathBuf>) {
 }
 
 /// Where pie looks for the files of `share/pie/<kind>` (`models`, `drivers`,
-/// `inferlets`, `policies`, `languages`), in order:
+/// `policies`, `languages`), in order:
 /// 1. the directory [`set_share_dir`] stated, and then nowhere else;
 /// 2. `<exe_dir>/../share/pie/<kind>` (of the executable as invoked, then
 ///    with its links resolved): an install's, and what a checkout's scripts
@@ -80,8 +80,6 @@ fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
         "policies" => "policies/target/components",
         // Filled by `scripts/build-drivers.sh`.
         "drivers" => "drivers/target/wasm32-wasip3/release",
-        // Filled by `scripts/build-inferlets.sh`.
-        "inferlets" => "inferlets/target/wasm32-wasip3/release",
         "models" => "models",
         _ => return Vec::new(),
     };
@@ -141,8 +139,8 @@ pub fn languages_dirs() -> Vec<PathBuf> {
 }
 
 /// Whether `spec` is a path to a component (one with a `/` or `\\`) and
-/// not a stock one's name: `./mine.wasm` is a file, `mine.wasm` a stock
-/// driver and `mine` a stock policy.
+/// not a stock one's file: `./mine.wasm` is a path, `mine.wasm` a stock
+/// driver's or policy's file.
 #[must_use]
 pub fn names_a_path(spec: &str) -> bool {
     spec.contains('/') || spec.contains('\\')
@@ -198,10 +196,12 @@ fn component(
     ))
 }
 
-/// The policy `spec` names: a path ([`names_a_path`]), or a stock policy's name
-/// (`share/pie/policies/<name>.wasm`, as [`share_dirs`] finds it).
+/// The policy `spec` names: a path ([`names_a_path`]), or a stock policy's
+/// file exactly (`share/pie/policies/<name>.wasm`, as [`share_dirs`] finds
+/// it). A name without its `.wasm` is refused.
 pub fn policy_component(spec: &str) -> std::io::Result<Vec<u8>> {
-    component("policies", "policy", spec, &format!("{spec}.wasm")).map(|(_, bytes)| bytes)
+    named_by_file("policy", spec)?;
+    component("policies", "policy", spec, spec).map(|(_, bytes)| bytes)
 }
 
 /// The driver `spec` names, and the file it was read from: a path
@@ -209,19 +209,20 @@ pub fn policy_component(spec: &str) -> std::io::Result<Vec<u8>> {
 /// (`share/pie/drivers/<name>.wasm`, as [`share_dirs`] finds it). A name
 /// without its `.wasm` is refused.
 pub fn driver_component(spec: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
-    if !names_a_path(spec) && !spec.ends_with(".wasm") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("driver `{spec}`: a driver is named by its file, `{spec}.wasm`"),
-        ));
-    }
+    named_by_file("driver", spec)?;
     component("drivers", "driver", spec, spec)
 }
 
-/// The runtime's own inferlet `name` (`share/pie/inferlets/<name>.wasm`, as
-/// [`share_dirs`] finds it), and the file it was read from.
-pub fn inferlet_component(name: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
-    component("inferlets", "inferlet", name, &format!("{name}.wasm"))
+/// Refuses a stock component's name without its `.wasm`: each is named by
+/// its file.
+fn named_by_file(what: &str, spec: &str) -> std::io::Result<()> {
+    if names_a_path(spec) || spec.ends_with(".wasm") {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{what} `{spec}`: a {what} is named by its file, `{spec}.wasm`"),
+    ))
 }
 
 #[cfg(test)]
@@ -240,7 +241,7 @@ mod tests {
     fn a_kind_is_looked_for_beside_the_executable_then_in_the_checkout() {
         let exe = std::env::current_exe().unwrap();
         let prefix = exe.parent().and_then(Path::parent).unwrap();
-        for kind in ["models", "drivers", "inferlets", "policies", "languages"] {
+        for kind in ["models", "drivers", "policies", "languages"] {
             let dirs = share_dirs(kind);
             assert_eq!(dirs[0], prefix.join("share").join("pie").join(kind));
         }
@@ -259,8 +260,6 @@ mod tests {
             .to_string();
         assert!(why.contains("no driver `no-such-driver.wasm`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
-        let why = inferlet_component("no-such").unwrap_err().to_string();
-        assert!(why.contains("scripts/build-inferlets.sh"), "{why}");
     }
 
     #[test]
@@ -290,11 +289,16 @@ mod tests {
         let why = driver_component(gone.to_str().unwrap()).unwrap_err();
         assert_eq!(why.kind(), std::io::ErrorKind::NotFound);
         assert!(!why.to_string().contains("share"), "{why}");
-        let why = policy_component("no-such-policy").unwrap_err().to_string();
+        let why = policy_component("no-such-policy").unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(why.to_string().contains("`no-such-policy.wasm`"), "{why}");
+        let why = policy_component("no-such-policy.wasm")
+            .unwrap_err()
+            .to_string();
         assert!(
             why.contains("share/pie/policies") || why.contains("share\\pie\\policies"),
             "{why}"
         );
-        assert!(why.contains("no-such-policy.wasm"), "{why}");
+        assert!(why.contains("no policy `no-such-policy.wasm`"), "{why}");
     }
 }

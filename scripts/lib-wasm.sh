@@ -1,4 +1,4 @@
-# Sourced by build-drivers.sh, build-policies.sh and build-inferlets.sh: builds
+# Sourced by build-drivers.sh and build-policies.sh: builds
 # a wasm cargo workspace and stages each of its components as `<crate dir>.wasm`.
 #
 #   build_workspace WORKSPACE TARGET STAGED

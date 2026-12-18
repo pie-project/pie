@@ -155,7 +155,25 @@ fn fixture_of(model: &'static str, trace: Trace) -> Fixture {
 /// The model loaded for one lane of `tokens` a fire, graphs on, under the
 /// profile `overrides` states.
 fn load(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
-    Shell::load(Boot {
+    Shell::load(boot_of(fixture, overrides, tokens))
+        .unwrap_or_else(|why| panic!("{} loads under {overrides:?}: {why}", fixture.model))
+}
+
+/// [`load`] with its kv pool kept in one run from its base, so its pages
+/// can be read where they lie ([`layer0_cells`]).
+#[cfg(feature = "cuda")]
+fn load_exporting(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
+    let mut staged = Shell::stage(boot_of(fixture, overrides, tokens))
+        .unwrap_or_else(|why| panic!("{} stages under {overrides:?}: {why}", fixture.model));
+    staged.shell.keep_contiguous();
+    staged
+        .finish()
+        .unwrap_or_else(|why| panic!("{} loads under {overrides:?}: {why}", fixture.model))
+}
+
+/// What [`load`] boots.
+fn boot_of<'a>(fixture: &'a Fixture, overrides: &str, tokens: u32) -> Boot<'a> {
+    Boot {
         trace: fixture.trace.clone(),
         contract: &fixture.contract,
         checkpoint: &fixture.container,
@@ -186,8 +204,7 @@ fn load(fixture: &Fixture, overrides: &str, tokens: u32) -> Shell {
         expert: backend_cuda::World::default(),
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
-    })
-    .unwrap_or_else(|why| panic!("{} loads under {overrides:?}: {why}", fixture.model))
+    }
 }
 
 fn argmax(logits: &[f32]) -> u32 {
@@ -381,20 +398,271 @@ fn served_from(
     along: Option<&[Vec<f32>]>,
     prompted: u32,
 ) -> Vec<Vec<f32>> {
-    let model = fixture.model;
     let mut shell = load(fixture, overrides, TOKENS);
+    served_on(
+        &mut shell,
+        fixture,
+        overrides,
+        generates,
+        along,
+        prompted,
+        |_| (),
+    )
+}
+
+/// [`served_from`], and layer 0's cache cells as the prompt left them
+/// ([`layer0_cells`]), read before any decode step writes a row.
+#[cfg(feature = "cuda")]
+fn served_with_cells(
+    fixture: &Fixture,
+    overrides: &str,
+    generates: bool,
+    along: Option<&[Vec<f32>]>,
+    prompted: u32,
+) -> (Vec<Vec<f32>>, Option<Cells>) {
+    let mut shell = load_exporting(fixture, overrides, TOKENS);
+    let mut cells = None;
+    let steps = served_on(
+        &mut shell,
+        fixture,
+        overrides,
+        generates,
+        along,
+        prompted,
+        |shell| {
+            cells = layer0_cells(shell, &fixture.trace, prompted);
+        },
+    );
+    (steps, cells)
+}
+
+/// The prompt and the decode steps on `shell`, `prompted` run once the
+/// prompt has fired.
+fn served_on(
+    shell: &mut Shell,
+    fixture: &Fixture,
+    overrides: &str,
+    generates: bool,
+    along: Option<&[Vec<f32>]>,
+    prompted: u32,
+    mut after_prompt: impl FnMut(&mut Shell),
+) -> Vec<Vec<f32>> {
+    let model = fixture.model;
     assert_eq!(
         !shell.regions().is_empty(),
         generates,
         "{model} under {overrides:?}: the load generates a kernel exactly where a chain folds"
     );
     shell.open(0).expect("slot 0 opens");
-    let mut steps = vec![step(&mut shell, &fixture.trace, &prompt(prompted))];
+    let mut steps = vec![step(shell, &fixture.trace, &prompt(prompted))];
+    after_prompt(shell);
     for at in 0..DECODES {
         let next = argmax(along.map_or_else(|| steps.last().expect("a step"), |along| &along[at]));
-        steps.push(step(&mut shell, &fixture.trace, &[next]));
+        steps.push(step(shell, &fixture.trace, &[next]));
     }
     steps
+}
+
+/// Layer 0's key cells and value cells, each plane's bytes over the
+/// prompt's full pages, as the cache holds them.
+#[cfg(feature = "cuda")]
+struct Cells {
+    dtype: Dtype,
+    planes: [Vec<u8>; 2],
+}
+
+/// Layer 0's cells of a prompt of `prompted` rows on slot 0, read where
+/// they lie: none where the load keeps any windowed layer (its pages are
+/// named by its own window list, and the export does not list it). With one slot
+/// the slot's pages are the pool's first, in order; the caller's checks
+/// catch any other layout, its cells then not the prompt's.
+#[cfg(feature = "cuda")]
+fn layer0_cells(shell: &mut Shell, trace: &Trace, prompted: u32) -> Option<Cells> {
+    use cudarc::driver::sys as dr;
+    // The export lists the full-attention rows alone: past a windowed
+    // layer its first row is not layer 0's.
+    let windowed = trace.caches.iter().any(|row| {
+        matches!(
+            row,
+            poem_ir::CacheRow::Kv {
+                window: Some(_),
+                ..
+            }
+        )
+    });
+    if windowed {
+        return None;
+    }
+    let handle = shell.export_kv(backend_cuda::World::default()).ok()?;
+    let layout = &handle.layout;
+    let element = match layout.dtype {
+        Dtype::Bf16 => 2,
+        Dtype::E4m3 => 1,
+        other => panic!("a {other:?} kv cache"),
+    };
+    let page = u64::from(layout.page_size)
+        * u64::from(layout.num_kv_heads)
+        * u64::from(layout.head_dim)
+        * element;
+    let pages = u64::from(prompted / layout.page_size);
+    assert!(pages > 0, "a prompt of {prompted} rows fills no page");
+    let stream: dr::CUstream = shell.stream().cast();
+    let planes = [0usize, 1].map(|plane| {
+        let region = &handle.regions[plane];
+        assert!(
+            page <= region.page_stride,
+            "a page's cells ({page} bytes) past the stride between pages ({})",
+            region.page_stride
+        );
+        let mut bytes = vec![0u8; usize::try_from(page * pages).expect("a host size")];
+        for (at, chunk) in bytes
+            .chunks_mut(usize::try_from(page).expect("a host size"))
+            .enumerate()
+        {
+            let from = region.base + u64::try_from(at).expect("a page index") * region.page_stride;
+            // On the shell's own stream, behind the fires that wrote it: a
+            // copy on the legacy stream would wait on every stream, and is
+            // refused while another test's load captures a graph.
+            #[allow(unsafe_code)]
+            // SAFETY: `from` lies in the exported region, `page` bytes of it
+            // within the stride; `chunk` is that many host bytes, live until
+            // the stream's sync below has landed the copy.
+            let code = unsafe {
+                dr::cuMemcpyDtoHAsync_v2(chunk.as_mut_ptr().cast(), from, chunk.len(), stream)
+            };
+            assert_eq!(code, dr::CUresult::CUDA_SUCCESS, "reading layer 0's cells");
+        }
+        backend_cuda::device::ctx::sync(stream.cast()).expect("layer 0's cells land");
+        bytes
+    });
+    Some(Cells {
+        dtype: layout.dtype,
+        planes,
+    })
+}
+
+/// The e4m3 cache each run wrote at layer 0 is its own bf16 keys and values
+/// rounded: each cell `e4m3(x)` of the bf16 `x` its run lands at a bf16
+/// cache (the weights and the prompt the same, layer 0 reads nothing either
+/// cache held), and the two runs' bf16 cells at most [`EPILOGUE_ULPS`]
+/// apart, so a cell the two e4m3 caches hold apart is one whose bf16
+/// inputs straddle an e4m3 rounding midpoint, and no other.
+#[cfg(feature = "cuda")]
+fn cells_round_their_inputs(
+    (paged, ops): (&Cells, &Cells),
+    (paged16, ops16): (&Cells, &Cells),
+    against: &str,
+) {
+    use poem_loop::minifloat::{decode_e4m3, encode_e4m3};
+    assert_eq!((paged.dtype, ops.dtype), (Dtype::E4m3, Dtype::E4m3));
+    assert_eq!((paged16.dtype, ops16.dtype), (Dtype::Bf16, Dtype::Bf16));
+    let bf16 = |bytes: &[u8]| -> Vec<u16> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect()
+    };
+    let widen = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    // A bf16's place in the order of every finite value, so two values'
+    // difference is the ulps between them across zero.
+    let ordinal = |bits: u16| -> i32 {
+        if bits & 0x8000 != 0 {
+            -i32::from(bits & 0x7fff)
+        } else {
+            i32::from(bits)
+        }
+    };
+    for (plane, name) in [(0, "key"), (1, "value")] {
+        let (want16, got16) = (bf16(&ops16.planes[plane]), bf16(&paged16.planes[plane]));
+        let (want8, got8) = (&ops.planes[plane], &paged.planes[plane]);
+        assert_eq!(
+            want16.len(),
+            want8.len(),
+            "{against}: layer 0's {name} cells"
+        );
+        assert_eq!(got16.len(), got8.len(), "{against}: layer 0's {name} cells");
+        assert!(
+            want16.iter().any(|&bits| bits & 0x7fff != 0),
+            "{against}: layer 0's {name} cells are all zero: not the prompt's"
+        );
+        let mut straddles = 0usize;
+        for at in 0..want16.len() {
+            let (a, b) = (want16[at], got16[at]);
+            let apart = (ordinal(a) - ordinal(b)).unsigned_abs();
+            assert!(
+                apart <= EPILOGUE_ULPS,
+                "{against}: layer 0's {name} cell {at} is {} at a bf16 cache, the ops' {}: \
+                 {apart} ulps apart",
+                widen(b),
+                widen(a)
+            );
+            for (run, x, cell) in [("the ops'", a, want8[at]), ("its", b, got8[at])] {
+                assert!(
+                    decode_e4m3(cell) == decode_e4m3(encode_e4m3(widen(x))),
+                    "{against}: layer 0's {name} cell {at} holds {} in {run} e4m3 cache, not \
+                     e4m3({}) of its bf16 cell",
+                    decode_e4m3(cell),
+                    widen(x)
+                );
+            }
+            straddles += usize::from(decode_e4m3(want8[at]) != decode_e4m3(got8[at]));
+        }
+        eprintln!(
+            "{against}: layer 0's {} {name} cells round their bf16 cells; {straddles} straddle an \
+             e4m3 midpoint",
+            want16.len()
+        );
+    }
+}
+
+/// The bf16 places an epilogue's result lands from the unfused leg's: its
+/// own order of the same sums (`linear::skeleton`'s bound on an epilogue of
+/// one product).
+#[cfg(feature = "cuda")]
+const EPILOGUE_ULPS: u32 = 3;
+
+/// Each step's logits within `share` of their spread, or twice the ops'
+/// own carry where that is wider; a routed model's at most a minority of
+/// steps past it ([`close_past_routing`]). No top-1 rule: at an e4m3 cache
+/// a cell its run rounds the other way moves a logit by the cache's
+/// roundoff, which no reordering of the ops carries, and the cells
+/// themselves are held to their rounding ([`cells_round_their_inputs`]).
+#[cfg(feature = "cuda")]
+fn within_spread(
+    got: &[Vec<f32>],
+    want: &[Vec<f32>],
+    carry: &[Vec<f32>],
+    against: &str,
+    share: f32,
+    routed: bool,
+) {
+    let carried = deviations(carry, want);
+    let mut apart = 0usize;
+    for (step, ((deviation, spread), (own, _))) in
+        deviations(got, want).into_iter().zip(carried).enumerate()
+    {
+        let bound = (share * spread).max(2.0 * own);
+        eprintln!(
+            "{against}, step {step}: logits at most {deviation} apart over a spread of {spread}; \
+             the ops in another order {own} apart"
+        );
+        if deviation > bound {
+            assert!(
+                routed,
+                "step {step}: a logit {deviation} from {against}'s (spread {spread}, the ops' \
+                 own carry {own})"
+            );
+            eprintln!("note: {against}, step {step}: {deviation} apart, past {bound}");
+            apart += 1;
+        }
+    }
+    assert!(
+        apart * 2 < got.len(),
+        "{apart} of {} steps past the bound: more than a routing tie apart",
+        got.len()
+    );
 }
 
 #[test]
@@ -502,10 +770,13 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
         ),
         ("qwen3(layers=2,size=0p6b)", false, &[Dtype::Bf16]),
     ] {
+        // Layer 0's bf16 cells of each prompt, the ops' and the paged
+        // epilogue's: what an e4m3 cache's cells round.
+        let mut bf16_cells: Vec<(u32, Option<(Cells, Cells)>)> = Vec::new();
         for &kv in kvs {
             let fixture = packed_fixture_kv(model, kv);
             for prompted in [37u32, 100] {
-                let ops = served_from(&fixture, OPS, false, None, prompted);
+                let (ops, ops_cells) = served_with_cells(&fixture, OPS, false, None, prompted);
                 let carry = served_from(
                     &fixture,
                     &format!("{OPS}{REORDERED}"),
@@ -513,17 +784,36 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
                     Some(&ops),
                     prompted,
                 );
-                let paged = served_from(&fixture, ROWS_OFF, true, Some(&ops), prompted);
+                let (paged, paged_cells) =
+                    served_with_cells(&fixture, ROWS_OFF, true, Some(&ops), prompted);
                 let against = format!("{model}'s unfused ops, a {kv:?} cache ({prompted} rows)");
-                let share = if kv == Dtype::E4m3 {
-                    SPREAD_FP8
-                } else {
-                    SPREAD
-                };
-                if routed {
-                    close_past_routing_within(&paged, &ops, &carry, &against, share);
-                } else {
-                    close_within(&paged, &ops, &carry, &against, share);
+                let cells = paged_cells.zip(ops_cells);
+                if kv == Dtype::Bf16 {
+                    bf16_cells.push((prompted, cells));
+                    if routed {
+                        close_past_routing(&paged, &ops, &carry, &against);
+                    } else {
+                        close(&paged, &ops, &carry, &against);
+                    }
+                    continue;
+                }
+                let inputs = bf16_cells
+                    .iter()
+                    .find(|(rows, _)| *rows == prompted)
+                    .and_then(|(_, cells)| cells.as_ref());
+                match (cells.as_ref(), inputs) {
+                    // The cells held to their rounding, the logits to the
+                    // spread their roundoff moves them by.
+                    (Some((paged8, ops8)), Some((paged16, ops16))) => {
+                        cells_round_their_inputs((paged8, ops8), (paged16, ops16), &against);
+                        within_spread(&paged, &ops, &carry, &against, SPREAD_FP8, routed);
+                    }
+                    // A cache whose cells no export reads (a windowed
+                    // layer 0) is held as its logits are, top token too.
+                    _ if routed => {
+                        close_past_routing_within(&paged, &ops, &carry, &against, SPREAD_FP8);
+                    }
+                    _ => close_within(&paged, &ops, &carry, &against, SPREAD_FP8),
                 }
             }
         }

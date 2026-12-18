@@ -399,7 +399,7 @@ pub fn plane_in(src: &ztensor::Source, name: &str) -> Option<Result<(Encoding, V
 /// The block factors of the plane `name` of `src`, where a `.zt` holds the
 /// object it is a plane of: the plane that object's type states scales it
 /// (a block-FP8 group's gain), else none. `None` where no `.zt` object
-/// holds `name`: a release's tensor, whose factors are named beside it.
+/// holds `name`: a release's tensor, whose factors its import states.
 pub fn typed_factors(src: &ztensor::Source, name: &str) -> Option<Option<String>> {
     let read = |object: &str| {
         let tensor = src.get(object)?;

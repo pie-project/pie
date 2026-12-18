@@ -78,27 +78,24 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
 const MASKLESS_RIG: &str = "glm5(size=a12b)-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
+    // The programs, by their entries: a row's own ([`program`]).
     const DECLARE: &[&str] = &[
-        "gemma4(",
-        "gemma4_diffusion(",
-        "gpt_oss(",
-        "hunyuan3_image(",
-        "mimo2(",
-        "muse_glimmer(",
-        "muse_spark(",
-        "nemotron_h(",
-        "qwen3(",
-        // The programs, by their entries.
-        "glm4(",
-        "llama3(layers=4,size=70b)-",
-        "llama3(size=70b)-",
-        "llama3(size=8b)-",
-        "minimax_m2(size=m2p5)",
-        "minimax_m2(size=m2p7)-",
-        "minimax_m3(",
-        "qwen35(",
+        "gemma4",
+        "gemma4_diffusion",
+        "glm4",
+        "gpt_oss",
+        "hunyuan3_image",
+        "llama3",
+        "mimo2",
+        "minimax_m2",
+        "minimax_m3",
+        "muse_glimmer",
+        "muse_spark",
+        "nemotron_h",
+        "qwen3",
+        "qwen35",
     ];
-    const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimi_k3("];
+    const GAPPED: [&str; 3] = ["deepseek4", "glm5", "kimi_k3"];
 
     let rows: Vec<_> = rows.collect();
     let swept =
@@ -145,8 +142,8 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         assert!(
             declaring
                 .iter()
-                .any(|(deployment, _)| deployment.starts_with(family)),
-            "no `{family}*` deployment declares `attn.masked` any more, so the \
+                .any(|(deployment, _)| program(deployment) == *family),
+            "no `{family}` deployment declares `attn.masked` any more, so the \
              axis lost a family: {declaring:?}"
         );
     }
@@ -154,19 +151,19 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
     for family in GAPPED {
         let grew: Vec<&(String, usize)> = declaring
             .iter()
-            .filter(|(deployment, _)| deployment.starts_with(family))
+            .filter(|(deployment, _)| program(deployment) == family)
             .collect();
         assert!(
             grew.is_empty(),
-            "`{family}*` grew an `attn.masked` arm in its own text, and a \
+            "`{family}` grew an `attn.masked` arm in its own text, and a \
              kernel gap was written down as the reason it could not have one — \
              the note and the text now disagree: {grew:?}"
         );
         assert!(
             maskless
                 .iter()
-                .any(|deployment| deployment.starts_with(family)),
-            "no `{family}*` deployment is in the catalog at all, so this gate asserts \
+                .any(|deployment| program(deployment) == family),
+            "no `{family}` deployment is in the catalog at all, so this gate asserts \
              nothing about it"
         );
     }
@@ -178,4 +175,11 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
          to watch a maskless model refuse a mask — pick another row that is \
          genuinely maskless and name it here: {maskless:?}"
     );
+}
+
+/// The program a row's name spells, its entry's stem: `gemma4` of
+/// `gemma4-bf16-kv-bf16` and of `gemma4(size=e4b)-bf16-kv-bf16` alike, and
+/// not of `gemma4_diffusion-bf16-kv-bf16`.
+fn program(deployment: &str) -> &str {
+    deployment.split(['(', '-']).next().unwrap_or(deployment)
 }

@@ -505,6 +505,7 @@ mod tests {
             covers,
             cover_hints: vec![],
             banks: vec![],
+            drafting: Default::default(),
             ragged_axes: vec![],
         }
     }

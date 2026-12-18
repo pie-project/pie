@@ -113,8 +113,8 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/elemwise/modulate.metal")),
     ),
     (
-        "elemwise/inkling.metal",
-        include_str!(concat!(source_root!(), "/elemwise/inkling.metal")),
+        "elemwise/composite.metal",
+        include_str!(concat!(source_root!(), "/elemwise/composite.metal")),
     ),
     (
         "elemwise/norm.metal",

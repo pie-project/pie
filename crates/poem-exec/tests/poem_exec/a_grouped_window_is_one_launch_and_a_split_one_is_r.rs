@@ -12,7 +12,9 @@ use poem_ir::{
     Attn, Collective, Conv, Elemwise, Gather, Linear, Operands, Operation, Sampling, Ssm, Trace,
 };
 
-const DEPLOYMENT: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
+/// Served with its MTP head, whose drafted rows are a class bit of their
+/// own: the classes it resolves are those of the plain model twice over.
+const DEPLOYMENT: &str = "qwen35(drafter=mtp,size=d0p8b)-mtp-bf16-kv-bf16";
 
 const CORRECTION: &str = "fused.lora_shrink_expand";
 

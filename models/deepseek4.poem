@@ -1217,6 +1217,7 @@ def deepseek4(c, kv_dtype = None):
     return program(
         s,
         forward,
+        drafting = ["mtp", "dspark"],
         parts = parts,
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if s.mtp != None else {},

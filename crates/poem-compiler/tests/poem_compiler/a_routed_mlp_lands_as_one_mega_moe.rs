@@ -116,7 +116,7 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
         // The program's own bf16 target, its routed experts held at
         // `experts` against `act`: a mix no one target spells.
         let deploy = poem_compiler::catalog::spelled_deploy(stem, "bf16-kv-bf16")
-            .unwrap_or_else(|| panic!("`{stem}` spells bf16"));
+            .unwrap_or_else(|why| panic!("`{stem}` spells bf16: {}", why.0));
         let target = poem_compiler::catalog::target(stem, deploy.clone())
             .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
         let served = target.program();

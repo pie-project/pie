@@ -1,6 +1,6 @@
 //! The shared caches' role kernels ([`super::KernelSet::Shared`]: Gemma 4 E2B / E4B):
 //! `weight.csl` (18 route slots), `cx.csl` (deferred norms, the PLE phase), `cy.csl`; and the
-//! side input's store, `ple_gemma.csl` ([`store`]). Their params from the plan ([`kernels`]) and
+//! side input's store, `ple_store.csl` ([`store`]). Their params from the plan ([`kernels`]) and
 //! their rcfg writers.
 
 use crate::kernels_cerebras::compile::abi::{Kernel, KernelBuild, Kernels, params};
@@ -83,7 +83,7 @@ params! {
 }
 
 params! {
-    /// `ple_gemma.csl`: the words a store PE holds and sends, the send delay.
+    /// `ple_store.csl`: the words a store PE holds and sends, the send delay.
     pub struct PleShared { NTW: u32, DLY: u32 }
 }
 
@@ -112,7 +112,7 @@ pub const CTL_CY_SHARED: Kernel = Kernel {
 };
 
 pub const PLE_SHARED: Kernel = Kernel {
-    source: "ple_gemma.csl",
+    source: "ple_store.csl",
     owns: &["ptab", "rcfg", "psend"],
     params: PleShared::NAMES,
     route_slots: 8,
@@ -217,7 +217,7 @@ fn store_pe(pe: &Pe) -> R<Vec<u32>> {
         top,
     } = pe.role().place
     else {
-        return Err(format!("{:?}: ple_gemma off a store PE", pe.at));
+        return Err(format!("{:?}: ple_store off a store PE", pe.at));
     };
     let tb = pe.c(TOKEN)?;
     let mut w = pe.routes(8)?;

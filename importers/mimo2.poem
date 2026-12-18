@@ -6,7 +6,7 @@
 # ([Q_0|K_0|V_0|Q_1|...]). Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("./lib/codec.poem", "notes_leaf", "told")
+load("./lib/codec.poem", "notes_leaf", "told", "fp8_factors")
 load("../models/mimo2.poem", "config")
 
 FP8 = raw(dtype.e4m3)
@@ -45,7 +45,7 @@ def readable(b, w, name, rows = None, chunks = 0):
         return part
     tag = name if rows == None else "{}.{}+{}".format(name, rows[0], rows[1])
     held = "{}.{}".format(w.name, tag)
-    b.push(tensor(held, part.cast(encoding(w.dtype), chunks = chunks), encoding(w.dtype), internal = True))
+    b.push(tensor(held, part.cast(encoding(w.dtype), chunks = chunks, factors = fp8_factors(name)), encoding(w.dtype), internal = True))
     return out(held)
 
 def read_qkv(b, c, at, name):

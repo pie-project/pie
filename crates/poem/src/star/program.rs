@@ -59,6 +59,9 @@ pub(crate) struct ModelGen<V> {
     pub(crate) media: V,
     /// The groups of parts of which at most one is served each.
     pub(crate) exclusive: V,
+    /// The fields of its state its drafting heads are (`["mtp"]`): what
+    /// they hold alone no trunk layer reads.
+    pub(crate) drafting: V,
     /// `precisions(target)`: the dtype each group of weights is imported
     /// to where a deployment imports them to `target`, or `None`.
     pub(crate) precisions: V,
@@ -92,6 +95,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             parts: self.parts.freeze(freezer)?,
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
+            drafting: self.drafting.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
             meta: self.meta.freeze(freezer)?,
@@ -116,6 +120,7 @@ where
             "parts" => Some(self.parts.to_value()),
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
+            "drafting" => Some(self.drafting.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
             "meta" => Some(self.meta.to_value()),
@@ -129,6 +134,7 @@ where
             "acts".into(),
             "args".into(),
             "checkpoints".into(),
+            "drafting".into(),
             "exclusive".into(),
             "forward".into(),
             "kv".into(),
@@ -151,7 +157,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// (`{"audio": ["codec_dec", "codec_q"]}`), which a deployment may serve
     /// without, its weights read by `read_*(..., part = "vision")`; `media`,
     /// each part's media by the part's name (`{"vision":
-    /// media.image(...)}`); `acts`,
+    /// media.image(...)}`); `drafting`, the fields of its state (a path to
+    /// one below a field, as a part's) its drafting heads are (`["mtp"]`),
+    /// whose weights and states no trunk layer reads; `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `meta`, what it
@@ -167,6 +175,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] drafting: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
@@ -180,6 +189,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         let declared = Declared::of(parts, exclusive)?;
         declared.check_by_part(state)?;
+        let drafting = drafting
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
+        drafting_of(drafting)?;
         let media = media
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
@@ -255,6 +268,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             parts,
             media,
             exclusive,
+            drafting,
             precisions,
             acts,
             meta,
@@ -1357,7 +1371,9 @@ impl Program {
                 let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
                 crate::star::paths::named(heap, root)?
             };
+            let drafting = drafting_names(m, &drafting_of(model_in(model).drafting.to_value())?);
             let states = crate::star::state::declared(m);
+            let _drafting = crate::record::Drafting::hold(drafting);
             let traced = crate::star::run::traced_root(name, states, &mut eval, m, platform)?;
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
@@ -1634,6 +1650,7 @@ impl Program {
                         alignment: 0,
                         tensors: Vec::new(),
                         groups: Vec::new(),
+                        factors: BTreeMap::new(),
                     });
                 }
                 // A weight whose values the program states is pushed from
@@ -1672,7 +1689,7 @@ impl Program {
             let formats_read = listed
                 .into_iter()
                 .map(|format| {
-                    let (eval, build, missed) = (&eval, &build, &missed);
+                    let (eval, build, missed, illegible) = (&eval, &build, &missed, &illegible);
                     let said = format.name.clone();
                     let recognizes = format.recognizes;
                     crate::import::format::Format::new(
@@ -1692,19 +1709,32 @@ impl Program {
                             formats::READS.with(|r| r.borrow_mut().clear());
                             formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
+                            crate::import::layout::forget_scaled();
                             let b = heap.alloc(formats::ReadsHandle);
+                            let named_by = |e: crate::import::Error| match e {
+                                crate::import::Error::Illegible { detail, .. } => {
+                                    crate::import::Error::Illegible {
+                                        name: said.clone(),
+                                        detail,
+                                    }
+                                }
+                                other => other,
+                            };
                             eval.borrow_mut()
                                 .eval_function(format.extra, &[b, named], &[])
-                                .map_err(|e| match missed(e) {
-                                    crate::import::Error::Illegible { detail, .. } => {
-                                        crate::import::Error::Illegible {
-                                            name: said.clone(),
-                                            detail,
-                                        }
-                                    }
-                                    other => other,
-                                })?;
-                            build(formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut())))
+                                .map_err(|e| named_by(missed(e)))?;
+                            let reads =
+                                formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+                            let layouts = layouts_of(
+                                &said,
+                                format.told,
+                                src,
+                                &reads,
+                                &mut eval.borrow_mut(),
+                                heap,
+                            )
+                            .map_err(|e| named_by(illegible(format!("{e:#}"))))?;
+                            crate::import::layout::stating(layouts, || build(reads))
                         },
                     )
                     .stating(format.states)
@@ -2592,14 +2622,22 @@ fn tell_unstated<'v>(
                         format.name
                     )
                 })?;
-            let Some(dtype) = told.downcast_ref::<crate::star::values::DtypeValue>() else {
+            // A leg its format tells nothing of states no dtype: it is
+            // refused below, as its stored type names none.
+            if told.is_none() {
+                continue;
+            }
+            let Some(layout) = told.downcast_ref::<formats::LayoutValue>() else {
                 anyhow::bail!(
-                    "`{entry}`: `{}`: its `{}` format tells `{leg}` {}, not the dtype it holds",
+                    "`{entry}`: `{}`: its `{}` format tells `{leg}` {}, not the layout it is \
+                     stored in",
                     w.name,
                     format.name,
                     told.get_type()
                 );
             };
+            let dtype = crate::star::values::DtypeValue(layout.0.dtype);
+            let dtype = &dtype;
             match held {
                 Some((was, d)) if d != dtype.0 => anyhow::bail!(
                     "`{entry}`: `{}` reads `{was}` held {d:?} and `{leg}` held {:?}; a weight \
@@ -2615,6 +2653,74 @@ fn tell_unstated<'v>(
         }
     }
     Ok(())
+}
+
+/// The layout each release leg `reads` reads as quantized codes is stored
+/// in, as the format `format` states it (`told(w, name)`): each leg a read
+/// lays out as the Builder reads it (whole, joined, cut or stacked) whose
+/// stored type states no dtype. A format reading such a leg that states no
+/// `told` is refused, the leg named.
+fn layouts_of<'v>(
+    format: &str,
+    told: Value<'v>,
+    src: &ztensor::Source,
+    reads: &[crate::star::formats::Read],
+    eval: &mut Evaluator<'v, '_, '_>,
+    heap: Heap<'v>,
+) -> anyhow::Result<BTreeMap<String, crate::import::layout::Layout>> {
+    use crate::star::formats::{LayoutValue, Read};
+    let mut layouts = BTreeMap::new();
+    for read in reads {
+        let (w, legs): (&crate::Weight, Vec<&String>) = match read {
+            Read::One(w, leg)
+            | Read::Over(w, leg, _)
+            | Read::Columns(w, leg, _, _)
+            | Read::Rows(w, leg, _, _)
+            | Read::Gathered(w, leg, _)
+            | Read::Scaled(w, leg, _) => (w, vec![leg]),
+            Read::Concat(w, legs) | Read::ConcatPadded(w, legs) => (w, legs.iter().collect()),
+            Read::Stack(w, rows) => (w, rows.iter().flatten().collect()),
+            Read::Expr(..) | Read::Own(_) | Read::Push(_) | Read::Extend(_) => continue,
+        };
+        for leg in legs {
+            // A leg the checkpoint holds under no name of its own (AWQ's
+            // codes are its `qweight`) is told too, where a format tells.
+            let absent = src.get(leg).is_none();
+            if layouts.contains_key(leg)
+                || (absent && told.is_none())
+                || (!absent && crate::import::stored_type(src, leg).is_ok())
+            {
+                continue;
+            }
+            if told.is_none() {
+                anyhow::bail!(
+                    "its `{format}` format reads `{leg}` into `{}`, codes whose stored type \
+                     states no dtype, and states no `told` to tell them by \
+                     (`checkpoint(..., told = told)`)",
+                    w.name
+                );
+            }
+            let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
+            let stated = eval
+                .eval_function(told, &[value, heap.alloc(leg.as_str())], &[])
+                .map_err(|e| {
+                    anyhow::anyhow!("`{}`: its `{format}` format tells `{leg}`: {e}", w.name)
+                })?;
+            // A leg the format tells nothing of is read as stored.
+            if stated.is_none() {
+                continue;
+            }
+            let Some(layout) = stated.downcast_ref::<LayoutValue>() else {
+                anyhow::bail!(
+                    "`{}`: its `{format}` format tells `{leg}` {}, not the layout it is stored in",
+                    w.name,
+                    stated.get_type()
+                );
+            };
+            layouts.insert(leg.clone(), layout.0.clone());
+        }
+    }
+    Ok(layouts)
 }
 
 /// The configuration values a program's format `name` states (`states`): a
@@ -3426,6 +3532,7 @@ fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
         parts: m.parts.to_value(),
         media: m.media.to_value(),
         exclusive: m.exclusive.to_value(),
+        drafting: m.drafting.to_value(),
         precisions: m.precisions.to_value(),
         acts: m.acts.to_value(),
         meta: m.meta.to_value(),
@@ -3527,6 +3634,121 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
         }
     }
     Ok(picks.len())
+}
+
+/// A model's `drafting` (`program(..., drafting = ...)`): each a path of
+/// its state's fields (`"mtp"`, `"vlm.draft"`), split at its dots.
+fn drafting_of(v: Value<'_>) -> anyhow::Result<Vec<Vec<String>>> {
+    let not_paths = || {
+        anyhow::anyhow!(
+            "`program(..., drafting = ...)` lists the fields of the state its drafting heads are \
+             (`[\"mtp\"]`), not {v}"
+        )
+    };
+    let list = ListRef::from_value(v).ok_or_else(not_paths)?;
+    list.iter()
+        .map(|item| {
+            let path = item.unpack_str().ok_or_else(not_paths)?;
+            if path.split('.').any(str::is_empty) {
+                anyhow::bail!(
+                    "`program(..., drafting = ...)`: {path:?} is no path of the state's fields"
+                );
+            }
+            Ok(path.split('.').map(str::to_string).collect())
+        })
+        .collect()
+}
+
+/// The names of the weights and states the drafting heads at `paths` of the
+/// named state `state` hold alone: those met below one of them and nowhere
+/// else in `state`.
+fn drafting_names(state: Value<'_>, paths: &[Vec<String>]) -> BTreeSet<String> {
+    fn gather<'v>(
+        v: Value<'v>,
+        at: &mut Vec<String>,
+        paths: &[Vec<String>],
+        below: bool,
+        drafter: &mut BTreeSet<String>,
+        trunk: &mut BTreeSet<String>,
+    ) {
+        let below = below || paths.iter().any(|p| p == at);
+        let mut held = |name: &str| {
+            if below {
+                drafter.insert(name.to_string());
+            } else {
+                trunk.insert(name.to_string());
+            }
+        };
+        if let Some(w) = v.downcast_ref::<crate::star::values::WeightValue>() {
+            held(&w.0.name);
+            return;
+        }
+        if let Some(a) = v.downcast_ref::<crate::star::values::AdapterWeightValue>() {
+            held(&a.0.name);
+            return;
+        }
+        if let Some(s) = v.downcast_ref::<crate::star::state::StateValue>() {
+            held(&s.0.name);
+            return;
+        }
+        use starlark::values::structs::StructRef;
+        use starlark::values::tuple::TupleRef;
+        let mut children: Vec<(Option<String>, Value<'v>)> = Vec::new();
+        if let Some(m) = crate::star::module::Module::from_value(v) {
+            match (m.primary.unpack_str(), StructRef::from_value(m.state)) {
+                (Some(p), Some(fields)) => children.extend(fields.iter().map(|(k, x)| {
+                    let k = k.as_str();
+                    ((k != p).then(|| k.to_string()), x)
+                })),
+                _ => children.push((None, m.state)),
+            }
+        } else if let Some(members) = by_part_members(v) {
+            children.extend(members.into_iter().map(|(_, x)| (None, x)));
+        } else if let Some(fields) = StructRef::from_value(v) {
+            children.extend(
+                fields
+                    .iter()
+                    .map(|(k, x)| (Some(k.as_str().to_string()), x)),
+            );
+        } else if let Some(items) = ListRef::from_value(v) {
+            children.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| (Some(i.to_string()), x)),
+            );
+        } else if let Some(items) = TupleRef::from_value(v) {
+            children.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| (Some(i.to_string()), x)),
+            );
+        } else if let Some(entries) = dict_entries(v) {
+            children.extend(entries.into_iter().map(|(k, x)| {
+                let key = k.unpack_str().map_or_else(|| k.to_string(), str::to_string);
+                (Some(key), x)
+            }));
+        }
+        for (key, x) in children {
+            let pushed = key.map(|key| at.push(key)).is_some();
+            gather(x, at, paths, below, drafter, trunk);
+            if pushed {
+                at.pop();
+            }
+        }
+    }
+    let (mut drafter, mut trunk) = (BTreeSet::new(), BTreeSet::new());
+    gather(
+        state,
+        &mut Vec::new(),
+        paths,
+        false,
+        &mut drafter,
+        &mut trunk,
+    );
+    drafter.retain(|name| !trunk.contains(name));
+    drafter
 }
 
 /// A model's `meta` (`program(..., meta = ...)`) as JSON: a dict keyed by

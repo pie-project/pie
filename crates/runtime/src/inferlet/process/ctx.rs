@@ -134,8 +134,9 @@ impl WasiHttpHooks for PieHttpHooks {
             && (*scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS)
     }
 
-    /// The default send, its response awaited as outside input: the
-    /// process's lanes leave the frame while the guest waits on it.
+    /// Sent to the addresses `network` let ([`super::outbound::send`]), its
+    /// response awaited as outside input: the process's lanes leave the
+    /// frame while the guest waits on it.
     fn send_request(
         &mut self,
         request: http::Request<wasmtime_wasi_http::WasiBody>,
@@ -157,12 +158,14 @@ impl WasiHttpHooks for PieHttpHooks {
         let network = self.network.clone();
         Box::new(async move {
             use http_body_util::BodyExt;
-            if !network.is_unrestricted() {
-                allowed(&network, request.uri()).await?;
-            }
+            let lookup = |host: String, port: u16| async move {
+                tokio::net::lookup_host((host, port))
+                    .await
+                    .map(Iterator::collect)
+            };
             let (response, io) = crate::inferlet::process::away_while(
                 pid,
-                wasmtime_wasi_http::default_send_request(request, options),
+                super::outbound::send(network, lookup, request, options),
             )
             .await?;
             Ok((
@@ -171,28 +174,6 @@ impl WasiHttpHooks for PieHttpHooks {
             ))
         })
     }
-}
-
-/// Whether every address `uri`'s host resolves to is one `network` lets,
-/// as its sockets are held to.
-#[cfg(not(target_arch = "wasm32"))]
-async fn allowed(
-    network: &crate::inferlet::sandbox::NetworkPolicy,
-    uri: &http::Uri,
-) -> Result<(), wasmtime_wasi_http::Error> {
-    use wasmtime_wasi_http::Error;
-    let host = uri.host().ok_or(Error::HttpRequestUriInvalid)?;
-    let tls = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
-    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| Error::DestinationNotFound)?
-        .collect();
-    if addrs.is_empty() || !addrs.iter().all(|addr| network.check(addr)) {
-        return Err(Error::DestinationIpProhibited);
-    }
-    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

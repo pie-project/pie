@@ -303,6 +303,12 @@ pub struct ModelContract {
     pub tensors: Vec<TensorContract>,
     #[serde(default)]
     pub groups: Vec<GroupContract>,
+    /// The block factors (or e8m0 exponents) each release's FP8 plane read
+    /// through a cast is scaled by, by the plane's name, as its import states
+    /// them: a release spells them beside its codes, and only its reader
+    /// names them. A `.zt`'s typed planes state their own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub factors: std::collections::BTreeMap<String, String>,
 }
 
 impl ModelContract {

@@ -739,12 +739,16 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
     // Each join's bias, in its first leg's bias's place.
     let mut bias_at: BTreeMap<u32, (u32, Param)> = BTreeMap::new();
     let mut bias_into: BTreeMap<u32, u32> = BTreeMap::new();
+    // The joins of the drafter's params, which the drafter holds alike.
+    let mut drafted: BTreeSet<String> = BTreeSet::new();
     for (g, group) in groups.iter().enumerate() {
         let legs: Vec<&Param> = group
             .params
             .iter()
             .map(|p| &trace.params[*p as usize])
             .collect();
+        // A join of the drafter's legs is the drafter's.
+        let drafts = legs.iter().all(|leg| trace.drafting.contains(&leg.name));
         let rank = legs[0].shape.len();
         let rows: Vec<u64> = legs.iter().map(|leg| leg.shape[group.axis]).collect();
         let mut made = vec![joined(group.name.clone(), &legs, group.axis, rank, &rows)];
@@ -769,6 +773,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 .collect();
             let at = biases[0].param;
             let rank = legs[0].shape.len();
+            if drafts {
+                drafted.insert(group.bias_name.clone());
+            }
             bias_at.insert(
                 at,
                 (
@@ -789,6 +796,9 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
                 gone.insert(*plane);
                 into.insert(*plane, (g as u32, i + 1));
             }
+        }
+        if drafts {
+            drafted.extend(made.iter().map(|p| p.name.clone()));
         }
         // A weight several sites read joins once; each site is rewritten.
         joined_at.entry(first).or_insert(made);
@@ -822,6 +832,7 @@ fn apply(mut trace: Trace, groups: &[Group]) -> Trace {
         new_index.insert(*old, bias_index[g]);
     }
     trace.params = params;
+    trace.drafting.extend(drafted);
     for decl in &mut trace.values {
         if let Def::Weight(p) = &mut decl.def {
             *p = new_index[p];

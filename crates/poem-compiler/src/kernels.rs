@@ -40,8 +40,24 @@ static PATTERNS_CEREBRAS: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
 static PATTERNS_XLA: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
     rmp_serde::from_slice(generated::BUILTIN_PATTERNS_XLA_BYTES).expect("xla patterns")
 });
+/// The retired fusion patterns the compiler's tests still fold by
+/// (`fixtures/retired_patterns.poem`), read and evaluated against the
+/// checkout's `models/lib` on first use. No backend ships them.
+#[cfg(all(feature = "star", any(test, feature = "test-support")))]
 static PATTERNS_RETIRED: LazyLock<Vec<PatternSpec>> = LazyLock::new(|| {
-    rmp_serde::from_slice(generated::BUILTIN_PATTERNS_RETIRED_BYTES).expect("retired patterns")
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/retired_patterns.poem"
+    );
+    let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let library = crate::catalog::read_library(crate::catalog::models_dir())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let libs: Vec<(&str, &str)> = library
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    poem::star::pattern::eval_pattern_source("fixtures/retired_patterns.poem", &src, &libs)
+        .unwrap_or_else(|e| panic!("evaluate {path}: {e:#}"))
 });
 
 static SPECS_CUDA: LazyLock<Vec<KernelSpec>> = LazyLock::new(|| {
@@ -144,9 +160,8 @@ pub fn builtin_patterns(target: &str) -> &'static [PatternSpec] {
     }
 }
 
-/// Union of every backend's [`builtin_patterns`] plus retired compiler-test
-/// pattern fixtures, deduplicated by `(symbol, form)`. Used by compiler-level
-/// tests and `all_catalog()`.
+/// Union of every backend's [`builtin_patterns`], deduplicated by
+/// `(symbol, form)`.
 #[must_use]
 pub fn all_builtin_patterns() -> Vec<PatternSpec> {
     let mut seen = std::collections::BTreeSet::new();
@@ -156,11 +171,6 @@ pub fn all_builtin_patterns() -> Vec<PatternSpec> {
             if seen.insert((p.symbol.clone(), p.form.clone())) {
                 out.push(p.clone());
             }
-        }
-    }
-    for p in PATTERNS_RETIRED.iter() {
-        if seen.insert((p.symbol.clone(), p.form.clone())) {
-            out.push(p.clone());
         }
     }
     out
@@ -252,11 +262,20 @@ pub fn load_catalog_with_overlay(
     }
 }
 
-/// Builds a [`CompiledCatalog`] covering every built-in pattern (used by
-/// compiler-level tests and tools, replacing `fuse::rules::all()`).
+/// Builds a [`CompiledCatalog`] covering every built-in pattern and the
+/// retired ones the compiler's tests fold by.
+#[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn all_catalog() -> CompiledCatalog {
-    let all_pats = all_builtin_patterns();
+    let mut all_pats = all_builtin_patterns();
+    for p in PATTERNS_RETIRED.iter() {
+        if !all_pats
+            .iter()
+            .any(|q| q.symbol == p.symbol && q.form == p.form)
+        {
+            all_pats.push(p.clone());
+        }
+    }
     let mut specs = Vec::with_capacity(all_pats.len());
     for pat in &all_pats {
         let mut spec = KernelSpec::builtin("all", pat.symbol.clone(), pat.form.clone());
@@ -286,6 +305,7 @@ pub fn all_catalog() -> CompiledCatalog {
 
 /// Builds a [`CompiledCatalog`] activating only the named cover `symbols`
 /// (and all their built-in forms), panicking if a symbol is unknown.
+#[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn catalog_for_symbols(symbols: &[&str]) -> CompiledCatalog {
     let all = all_catalog();
@@ -304,6 +324,7 @@ pub fn catalog_for_symbols(symbols: &[&str]) -> CompiledCatalog {
 }
 
 /// Builds a [`CompiledCatalog`] activating specific `(symbol, form)` pairs.
+#[cfg(all(feature = "star", any(test, feature = "test-support")))]
 #[must_use]
 pub fn catalog_for_forms(pairs: &[(&str, &str)]) -> CompiledCatalog {
     let all = all_catalog();
@@ -424,13 +445,27 @@ pub fn try_overlay_user_dir(
         walk_poem(&target_dir, &mut optim_files);
     }
     optim_files.sort();
+    let library = if optim_files.is_empty() {
+        Vec::new()
+    } else {
+        crate::catalog::models_dirs()
+            .into_iter()
+            .find(|dir| dir.is_dir())
+            .map(|dir| crate::catalog::read_library(&dir))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default()
+    };
+    let libs: Vec<(&str, &str)> = library
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
     for path in optim_files {
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let fname = path.to_string_lossy();
         let base_dir = path.parent().unwrap_or(dir);
-        let (user_pats, user_specs) =
-            poem::star::pattern::eval_backend_source(&fname, &src, generated::BUILTIN_MODEL_LIBS)
-                .map_err(|e| format!("{}: {e:#}", path.display()))?;
+        let (user_pats, user_specs) = poem::star::pattern::eval_backend_source(&fname, &src, &libs)
+            .map_err(|e| format!("{}: {e:#}", path.display()))?;
         for p in user_pats {
             let key = (p.symbol.clone(), p.form.clone());
             if let Some(&idx) = pat_idx.get(&key) {
@@ -507,6 +542,10 @@ fn resolve_impl_rec(
             cfg.base_dir = base_dir.to_string_lossy().into_owned();
             hasher.update(b":poem_configure:");
             hasher.update(cfg.manifest_source.as_bytes());
+            for (name, text) in &cfg.libraries {
+                hasher.update(name.as_bytes());
+                hasher.update(text.as_bytes());
+            }
             // Hash any referenced device kernel source files (`source = "..."`)
             // so mutating a `.cu`/`.hip`/`.metal`/`.slang`/`.csl` overlay file
             // deterministically changes `spec.impl_hash` and multi-rank consensus.
@@ -592,7 +631,7 @@ mod tests {
         let pats = all_builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 76, "expected 76 unique symbols");
+        assert_eq!(unique_syms.len(), 69, "expected 69 unique symbols");
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
             assert!(
                 !builtin_patterns(target).is_empty(),

@@ -43,7 +43,7 @@ use poem_ir::{CommId, Trace};
 const MICRO: &str = "qwen35(experts=32,layers=4,size=a3b)";
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
-const KV_BYTES: u64 = 64 << 20;
+const KV_BYTES: u64 = 256 << 20;
 const REBAL_COMM: CommId = CommId(300);
 const WIRE_COMM: CommId = CommId(301);
 
@@ -143,13 +143,15 @@ fn stage_micro(
         context: CEILING,
         slots: 2,
         kv_budget: Some(backend_cuda::store::KvSize::Bytes(KV_BYTES)),
-        // Each process's share of the one device. ROCm's context, modules
-        // and hipBLASLt workspace charge more of a budget than CUDA's.
+        // Each process's share of the one device: the a3b's untied embedding
+        // and head (248320 rows of 2048) are 1.9 GiB of it before a layer.
+        // ROCm's context, modules and hipBLASLt workspace charge more of a
+        // budget than CUDA's.
         allowance: engine::Allowance {
             budget: Some(if cfg!(feature = "rocm") {
-                6u64 << 30
+                8u64 << 30
             } else {
-                2u64 << 30
+                4u64 << 30
             }),
         },
         context_declared: false,

@@ -215,7 +215,13 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
             let src = std::fs::read_to_string(&args.file)
                 .with_context(|| format!("failed to read {}", args.file.display()))?;
             let path_str = args.file.to_string_lossy();
-            let (pats, specs) = poem::star::pattern::eval_backend_source(&path_str, &src, &[])?;
+            let library =
+                poem_compiler::catalog::read_library(poem_compiler::catalog::models_dir())?;
+            let libs: Vec<(&str, &str)> = library
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str()))
+                .collect();
+            let (pats, specs) = poem::star::pattern::eval_backend_source(&path_str, &src, &libs)?;
             Ok(Answer::report(SimpleReport {
                 action: "check".into(),
                 detail: format!(

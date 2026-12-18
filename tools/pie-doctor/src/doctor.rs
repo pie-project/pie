@@ -146,7 +146,8 @@ impl<'a> LoadedConfig<'a> {
             return Some(cfg.engine.kind.as_str().to_string());
         }
         let doc = self.toml_doc.as_ref()?;
-        server::config::schema::lookup(doc, "engine.type")
+        doc.get("engine")
+            .and_then(|engine| engine.get("type"))
             .and_then(toml::Value::as_str)
             .map(str::to_string)
     }
@@ -191,7 +192,6 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     );
     sections.push(("system", system));
     sections.push(("routes", check_routes(parsed_cfg)));
-    sections.push(("built-in inferlets", check_prefill()));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -370,34 +370,6 @@ fn absent_because(name: &str) -> String {
         "cerebras" => "not compiled — build with `--features cerebras`".to_string(),
         other => format!("unknown engine type `{other}`; this build knows: {KNOWN_ENGINES}"),
     }
-}
-
-/// The runtime's own inferlets, each read where the server reads it.
-fn check_prefill() -> Checks {
-    server::translate::RUNTIME_INFERLETS
-        .iter()
-        .map(|&(file, name)| {
-            let (does, without) = if file == "warm" {
-                (
-                    "times the host cover before ready",
-                    "the host cover is the estimate, measured by no warm run",
-                )
-            } else {
-                (
-                    "runs the passes other workers offload here",
-                    "this worker runs no pass another offloads to it",
-                )
-            };
-            match daemon::paths::inferlet_component(file) {
-                Ok((path, _)) => (
-                    name.to_string(),
-                    format!("{} {does}", crate::ui::short_path(&path)),
-                    Status::Pass,
-                ),
-                Err(why) => (name.to_string(), format!("{why}; {without}"), Status::Warn),
-            }
-        })
-        .collect()
 }
 
 /// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
@@ -675,15 +647,12 @@ fn check_profiles(
 }
 
 fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
-    let empty = toml::Value::Table(Default::default());
-    let file = doc.unwrap_or(&empty);
-    let set = |key: &str| server::config::schema::lookup(file, key).map(|v| v.to_string());
-
-    let frame_knobs = ["runtime.frame_size", "runtime.frame_dispatch_depth"];
+    let runtime = doc.and_then(|file| file.get("runtime"));
+    let frame_knobs = ["frame_size", "frame_dispatch_depth"];
     let pinned: Vec<&str> = frame_knobs
         .iter()
         .copied()
-        .filter(|k| set(k).is_some())
+        .filter(|k| runtime.and_then(|table| table.get(k)).is_some())
         .collect();
     vec![if pinned.is_empty() {
         (

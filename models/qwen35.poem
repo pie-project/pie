@@ -434,6 +434,7 @@ def qwen35(c, layers = None, drafters = None):
     return program(
         s,
         forward,
+        drafting = ["mtp", "dflash"],
         meta = {"draft": draft} if draft else {},
         parts = parts,
         media = media,

@@ -585,6 +585,7 @@ mod tests {
                 },
             ],
             banks: vec![],
+            drafting: Default::default(),
             ragged_axes: vec![],
         }
     }
@@ -811,6 +812,7 @@ mod tests {
             covers: vec![],
             cover_hints: vec![],
             banks: vec![],
+            drafting: Default::default(),
             ragged_axes: vec![],
         }
     }
