@@ -20,13 +20,13 @@ impl Bindings {
         device: &ProtocolObject<dyn MTLDevice>,
         words: &[u32],
     ) -> Result<Option<Self>, Failure> {
-        let Some(first) = words.first() else {
+        let [_, ..] = words else {
             return Ok(None);
         };
         // SAFETY: Metal copies the words during the call.
         let buffer = unsafe {
             device.newBufferWithBytes_length_options(
-                std::ptr::NonNull::from(first).cast(),
+                std::ptr::NonNull::from(words).cast(),
                 std::mem::size_of_val(words),
                 MTLResourceOptions::StorageModeShared,
             )
