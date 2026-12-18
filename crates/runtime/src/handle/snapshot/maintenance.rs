@@ -33,9 +33,9 @@ pub(super) fn read_manifest(dir: &Path) -> std::io::Result<Manifest> {
 pub(super) fn delete(
     root: &Path,
     dir: &Path,
-    manifest: Option<&Manifest>,
+    manifest: &Manifest,
 ) -> std::io::Result<Option<(String, PathBuf)>> {
-    let owed = if let Some(shares) = manifest.and_then(|m| m.shards.as_ref()) {
+    let owed = if let Some(shares) = &manifest.shards {
         // The id must be safe to use as the owed record’s filename.
         Uuid::parse_str(&shares.id).map_err(std::io::Error::other)?;
         let owed = root.join(format!("{OWED}{}", shares.id));
@@ -50,9 +50,7 @@ pub(super) fn delete(
     if owed.is_some() {
         sync_dir(root)?;
     }
-    if let Some(manifest) = manifest {
-        unlink_unread(&root.join(SHARED).join(&manifest.domain), &manifest.files)?;
-    }
+    unlink_unread(&root.join(SHARED).join(&manifest.domain), &manifest.files)?;
     Ok(owed)
 }
 
@@ -112,13 +110,13 @@ pub fn delete_saved(root: &Path, tenant: &str, name: &str) -> anyhow::Result<()>
             &space(&tenant),
             &shares.id,
             &shares.digests,
-            || delete(&tenant, &dir, Some(&manifest)),
+            || delete(&tenant, &dir, &manifest),
         )?;
         if let Some((_, owed)) = owed {
             let _ = std::fs::remove_file(owed);
         }
     } else {
-        delete(&tenant, &dir, Some(&manifest))?;
+        delete(&tenant, &dir, &manifest)?;
     }
     Ok(())
 }

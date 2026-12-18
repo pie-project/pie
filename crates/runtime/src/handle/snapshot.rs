@@ -1571,9 +1571,9 @@ pub(super) async fn delete(tenant: &str, name: &str) -> Result<Value, HandleErro
         return Err(no_snapshot(name));
     }
     let d = dir.clone();
-    let manifest = blocking(move || Ok(maintenance::read_manifest(&d).ok())).await?;
+    let manifest = blocking(move || maintenance::read_manifest(&d)).await?;
     let shard_space = space(&root);
-    let owed = blocking(move || maintenance::delete(&root, &dir, manifest.as_ref())).await?;
+    let owed = blocking(move || maintenance::delete(&root, &dir, &manifest)).await?;
     if let Some((id, owed)) = owed {
         scheduler::drop_slots(0, shard_space, id)
             .await
