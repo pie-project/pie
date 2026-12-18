@@ -1,5 +1,6 @@
 use image::imageops::FilterType;
-use image::{ExtendedColorType, ImageEncoder};
+use image::metadata::Orientation;
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageReader, Limits};
 
 const JPEG_QUALITY: u8 = 92;
 
@@ -20,9 +21,22 @@ pub fn jpeg(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("still decode failed on {} bytes: {e}", bytes.len()))?;
-    let rgb = img.to_rgb8();
+    let decode_error = |e| format!("still decode failed on {} bytes: {e}", bytes.len());
+    let mut decoder = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(image::ImageError::from)
+        .and_then(ImageReader::into_decoder)
+        .map_err(decode_error)?;
+    // Keep the pixel allocation check that ImageReader::decode performs.
+    let mut limits = Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+    img.apply_orientation(orientation);
+    let rgb = img.into_rgb8();
     let (width, height) = (rgb.width(), rgb.height());
     if width == 0 || height == 0 {
         return Err(format!("the decoded picture is {width}x{height}"));
@@ -124,8 +138,33 @@ mod tests {
         let back = image::load_from_memory(&j).expect("decode jpeg").to_rgb8();
         assert_eq!(back.dimensions(), (w, h));
 
+        // A little-endian EXIF directory with orientation 8 (turn left).
+        let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x08\0\0\0\0\0\0\0";
+        let mut tagged = Vec::new();
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut tagged, JPEG_QUALITY);
+        encoder.set_exif_metadata(exif.to_vec()).expect("EXIF");
+        encoder
+            .write_image(&src, w, h, ExtendedColorType::Rgb8)
+            .expect("tagged jpeg");
+        let (upright, width, height) = decode(&tagged).expect("decode tagged jpeg");
+        assert_eq!((width, height), (h, w));
+        assert_eq!(upright, image::imageops::rotate270(&back).into_raw());
+
         let wp = webp(&src, w, h).expect("webp");
         assert_eq!(&wp[..4], b"RIFF");
         assert_eq!(&wp[8..12], b"WEBP");
+
+        let mut tagged_webp = Vec::new();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut tagged_webp);
+        encoder.set_exif_metadata(exif.to_vec()).expect("WebP EXIF");
+        encoder
+            .write_image(&src, w, h, ExtendedColorType::Rgb8)
+            .expect("tagged webp");
+        tagged_webp.truncate(tagged_webp.len() - 4);
+        assert_eq!(
+            decode(&tagged_webp).expect("decode webp with truncated EXIF"),
+            (src, w, h)
+        );
     }
 }
