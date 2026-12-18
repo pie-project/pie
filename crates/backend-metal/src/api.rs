@@ -427,6 +427,9 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
     let max_patches = budgets
         .max_patches
         .unwrap_or_else(|| {
+            if trace.facts.split_picture_rows {
+                return DERIVED_PATCH_CEILING;
+            }
             let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens

@@ -1,6 +1,6 @@
 //! Where a prompt is cut into pieces: host cuts, rows of lanes, checkpoint rows.
 
-/// One indivisible media span on lane 0, relative to the current pass's rows.
+/// A picture span on lane 0, relative to the current pass's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MediaSpan {
     /// First token row of the span.
@@ -17,6 +17,7 @@ pub(super) struct MediaSpan {
 pub(super) struct MediaCutCaps {
     pub(super) max_images: u32,
     pub(super) max_patch_rows: u32,
+    pub(super) split_rows: bool,
 }
 
 /// Builds sorted lane-0 [`MediaSpan`]s from `matched` after `supplied` prefix
@@ -122,10 +123,8 @@ pub(super) fn host_cuts_from(
 }
 
 /// [`host_cuts_from`] with explicit lane-0 media spans and per-fire media caps.
-/// Never splits inside any span `[span.start, span.end)`; cuts at page
-/// boundaries before the first media span (so prefix pages seal) and at page or
-/// span boundaries thereafter so any pass whose individual spans fit is cut
-/// into fire-sized pieces.
+/// Cuts at page boundaries before the first media span (so prefix pages seal).
+/// Picture rows can share those cuts when the model allows splitting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn host_cuts_from_with_media(
     req: &crate::engine::FireRequest,
@@ -212,11 +211,13 @@ pub(super) fn host_cuts_from_with_media(
         from = pre_media_end;
     }
 
-    // Phase 2: greedily cut the media-bearing tail at page or span boundaries,
-    // never splitting inside a span and keeping each piece within `share` and
-    // `caps` whenever every single span fits.
+    // Phase 2: keep each piece within `share` and `caps` whenever each
+    // span's full tower fits. Preserve indivisible spans.
     let inside_span = |pos: u32| -> Option<MediaSpan> {
-        spans.iter().copied().find(|s| s.start < pos && pos < s.end)
+        spans
+            .iter()
+            .copied()
+            .find(|s| !caps.split_rows && s.start < pos && pos < s.end)
     };
     while from < rows {
         let row_limit = if share > 0 {
@@ -396,9 +397,7 @@ pub(crate) fn rows_of_lanes(
                 .iter()
                 .any(|&row| row >= from as i32 && row < to as i32);
             if has_in_piece {
-                for row in media.routes.iter_mut().filter(|row| **row >= 0) {
-                    *row -= from as i32;
-                }
+                crate::pipeline::media::clip_routes(&mut media.routes, from, to);
                 if !media.token_positions.is_empty()
                     && media.token_positions.len() >= 3 * to as usize
                 {
@@ -430,59 +429,26 @@ pub(crate) fn rows_of_lanes(
     req
 }
 
-/// Populates `piece_req.media` (and lagged M-RoPE `lane.positions` on text-only
-/// pieces after an earlier media span) for a cut piece `[from, to)` of a
-/// single-lane pass whose spans are described by `matched`.
+/// Keep only towers used by the piece. `rows_of_lanes` already sliced M-RoPE.
 pub(super) fn apply_piece_media(
     piece_req: &mut crate::engine::FireRequest,
-    full: &crate::engine::FireRequest,
     matched: &[crate::pipeline::media::MatchedRun],
     from: u32,
     to: u32,
 ) {
     let piece_matched: Vec<crate::pipeline::media::MatchedRun> = matched
         .iter()
-        .filter(|run| {
-            run.lane == 0 && run.anchor >= from && run.anchor.saturating_add(run.rows) <= to
-        })
-        .map(|run| crate::pipeline::media::MatchedRun {
-            lane: 0,
-            anchor: run.anchor - from,
-            rows: run.rows,
-            span: std::sync::Arc::clone(&run.span),
-        })
+        .filter(|run| run.lane == 0 && run.anchor < to && from < run.anchor + run.rows)
+        .cloned()
         .collect();
-    let full_mrope: Option<&[i32]> = full
-        .media
-        .iter()
-        .find(|m| m.lane == 0 && m.token_positions.len() >= 3 * to as usize)
-        .map(|m| m.token_positions.as_slice());
-
-    if piece_matched.is_empty() {
-        piece_req.media.clear();
-        if let Some(token_positions) = full_mrope
-            && first_media_row(full).is_some_and(|first| from > first)
-            && let Some(lane) = piece_req.lanes.first_mut()
-        {
-            lane.positions = (from as usize..to as usize)
-                .map(|r| u32::try_from(token_positions[3 * r]).unwrap_or(0))
-                .collect();
+    let mut media = crate::pipeline::media::lane_media(&piece_matched, &[], &[]);
+    if let Some(media) = media.first_mut() {
+        if let Some(previous) = piece_req.media.first_mut() {
+            media.token_positions = std::mem::take(&mut previous.token_positions);
         }
-        return;
+        crate::pipeline::media::clip_routes(&mut media.routes, from, to);
     }
-
-    let piece_rows = to.saturating_sub(from);
-    let piece_base = piece_req
-        .lanes
-        .first()
-        .map_or(0, |l| l.positions.first().copied().unwrap_or(l.kv.held));
-    piece_req.media =
-        crate::pipeline::media::lane_media(&piece_matched, &[piece_rows], &[piece_base]);
-    if let Some(token_positions) = full_mrope
-        && let Some(media) = piece_req.media.first_mut()
-    {
-        media.token_positions = token_positions[3 * from as usize..3 * to as usize].to_vec();
-    }
+    piece_req.media = media;
 }
 
 /// Several lanes are cut alike and aligned at their ends, so the last piece
