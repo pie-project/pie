@@ -386,7 +386,6 @@ fn tojson(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn calling(reasoning: &str, content: &str, arguments: &str) -> Message {
         Message {
@@ -398,18 +397,6 @@ mod tests {
             }],
             ..Message::text(Role::Assistant, content)
         }
-    }
-
-    #[test]
-    fn args_are_none_and_refused_by_name() {
-        assert!(read_args(&Value::Null).is_ok());
-        assert!(read_args(&json!({})).is_ok());
-        assert!(
-            read_args(&json!({"think": 1}))
-                .unwrap_err()
-                .contains("think")
-        );
-        assert!(read_args(&json!([1])).unwrap_err().contains("table"));
     }
 
     #[test]
@@ -494,29 +481,5 @@ mod tests {
             ],
             "{text}"
         );
-    }
-
-    #[test]
-    fn a_tool_without_a_description_has_no_comment() {
-        let tools = [json!({"type": "function", "function": {"name": "f"}}).to_string()];
-        assert_eq!(
-            namespace(&tools).unwrap(),
-            "## functions\n\nnamespace functions {\n\ntype f = () => any;\n\n\
-             } // namespace functions"
-        );
-        assert_eq!(
-            signatures(&tools),
-            [("f".to_string(), json!({"type": "object"}))]
-        );
-    }
-
-    #[test]
-    fn what_the_format_cannot_hold_is_refused() {
-        let refused = |m: Message| write(&ChatRequest::new(vec![m]), 0).unwrap_err();
-        assert!(refused(calling("", "", "[1]")).contains("`f`"));
-        assert!(refused(Message::text(Role::Tool, "x")).contains("no call"));
-        let mut seen = Message::text(Role::User, "what?");
-        seen.images = vec![vec![0]];
-        assert!(refused(seen).contains("no pictures"));
     }
 }

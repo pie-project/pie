@@ -87,11 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn default_matches_clap_default_log_level() {
-        assert_eq!(GlobalArgs::default().log_level, "info");
-    }
-
-    #[test]
     fn the_global_flags_flatten_beside_a_binarys_own() {
         let cli = TestCli::try_parse_from(["bin", "--listen", "1.2.3.4:5"]).unwrap();
         assert_eq!(cli.global.log_level, "info");

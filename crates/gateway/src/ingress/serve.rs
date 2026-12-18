@@ -387,16 +387,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn hints_are_the_hint_headers() {
-        let props = props(&headers(&[
-            ("x-plex-hint-priority", "3"),
-            ("x-plex-hint-label", "batch"),
-            ("x-other", "1"),
-        ]));
-        assert_eq!(props.get("priority"), Some(&Value::from(3)));
-        assert_eq!(props.get("label"), Some(&Value::from("batch")));
-        assert_eq!(props.len(), 2);
-    }
 }

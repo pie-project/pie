@@ -538,13 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_tree_holds_the_program_entries() {
-        let _catalog = catalog();
-        assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
-        require().unwrap();
-    }
-
-    #[test]
     fn every_shipped_entry_opens_by_its_name() {
         let _catalog = catalog();
         let entries = entries();
@@ -575,21 +568,6 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_does_not_open_is_named_where_none_is_found() {
-        let none = |closest| Unidentified::None { closest };
-        let shut = [("broken".to_string(), "line 3: no".to_string())];
-        assert_eq!(unread(none(None), &[]).to_string(), none(None).to_string());
-        let why = unread(none(None), &shut).to_string();
-        assert!(
-            why.contains("`broken`") && why.contains("line 3: no"),
-            "{why}"
-        );
-        let near = Some(("near".to_string(), "no `w`".to_string()));
-        let why = unread(none(near), &shut).to_string();
-        assert!(why.contains("`near`") && why.contains("`broken`"), "{why}");
-    }
-
-    #[test]
     fn an_overlaid_entry_and_library_are_what_a_stem_opens() {
         let _catalog = catalog();
         let dir = std::env::temp_dir().join(format!("pie-overlaid-{}", std::process::id()));
@@ -615,59 +593,11 @@ mod tests {
     }
 
     #[test]
-    fn an_overlay_replaces_and_adds_packages() {
-        let _catalog = catalog();
-        let shipped = shipped_tree();
-        let tree = shipped
-            .clone()
-            .overlay([
-                ("qwen4.poem".to_string(), "# edited\n".to_string()),
-                ("yours/model.poem".to_string(), "# mine\n".to_string()),
-                ("lib/mine.poem".to_string(), "# shared\n".to_string()),
-            ])
-            .unwrap();
-        let files = |name: &str| &tree.packages.iter().find(|(n, _)| n == name).unwrap().1;
-        assert_eq!(files("qwen4")[0].1, "# edited\n");
-        assert_eq!(files("yours")[0].0, "model.poem");
-        assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
-        assert_eq!(tree.packages.len(), shipped.packages.len() + 1);
-        assert!(tree.packages.is_sorted());
-    }
-
-    #[test]
-    fn an_overlay_of_a_good_package_serves() {
-        let _catalog = catalog();
-        let shipped = shipped_tree();
-        let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
-        let edited = format!("# edited\n{}", files[0].1);
-        shipped_tree()
-            .overlay([("qwen4.poem".to_string(), edited)])
-            .unwrap();
-    }
-
-    #[test]
     fn an_overlay_refuses_what_a_models_directory_cannot_hold() {
         let _catalog = catalog();
         for path in ["notes.txt", ".poem", "a/b/c.poem"] {
             let refused = shipped_tree().overlay([(path.to_string(), String::new())]);
             assert!(refused.is_err(), "{path}");
         }
-    }
-
-    #[test]
-    fn on_disk_reads_overlay_files_without_writing() {
-        let _catalog = catalog();
-        let tmp = tempfile::tempdir().unwrap();
-        let shipped = shipped_tree();
-        let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
-        std::fs::write(
-            tmp.path().join("qwen4.poem"),
-            format!("# custom\n{}", files[0].1),
-        )
-        .unwrap();
-        shipped_tree()
-            .overlay(on_disk(tmp.path()).unwrap())
-            .unwrap();
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

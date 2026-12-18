@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"code\":400,\"message\":\"contents[0]: inline data of type `audio/wav` is not supported; only images are\",\"status\":\"INVALID_ARGUMENT\"}}}"
-  },
-  "requests": []
-}

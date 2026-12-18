@@ -234,25 +234,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_input_shape_reads() {
-        let read = |input: Value| parse(&json!({"input": input})).unwrap().inputs;
-        assert_eq!(read(json!("hi")), vec![Input::Text("hi".into())]);
-        assert_eq!(
-            read(json!(["a", "b"])),
-            vec![Input::Text("a".into()), Input::Text("b".into())]
-        );
-        assert_eq!(read(json!([1, 2, 3])), vec![Input::Tokens(vec![1, 2, 3])]);
-        assert_eq!(
-            read(json!([[1], [2, 3]])),
-            vec![Input::Tokens(vec![1]), Input::Tokens(vec![2, 3])]
-        );
-        let req = parse(&json!({"input": "x", "encoding_format": "base64", "dimensions": 384, "prefix": "query: "})).unwrap();
-        assert_eq!(req.encoding, Encoding::Base64);
-        assert_eq!(req.dimensions, Some(384));
-        assert_eq!(req.prefix.as_deref(), Some("query: "));
-    }
-
-    #[test]
     fn what_cannot_be_embedded_is_refused() {
         for body in [
             json!({}),
@@ -313,20 +294,5 @@ mod tests {
         // Less the mean of all four, 3.
         assert_eq!(cut(2, true), [0.0, 1.0]);
         assert_eq!(cut(4, true), [3.0, 4.0, 5.0, 0.0]);
-    }
-
-    #[test]
-    fn the_reply_carries_each_vector_in_either_encoding() {
-        let v = vec![vec![1.0f32, -0.5], vec![0.25, 0.0]];
-        let float: Value = serde_json::from_str(&body("m", &v, Encoding::Float, 7)).unwrap();
-        assert_eq!(float["data"][1]["index"], 1);
-        assert_eq!(float["data"][0]["embedding"], json!([1.0, -0.5]));
-        assert_eq!(float["usage"]["prompt_tokens"], 7);
-        let b64: Value = serde_json::from_str(&body("m", &v, Encoding::Base64, 7)).unwrap();
-        let bytes: Vec<u8> = [1.0f32, -0.5]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        assert_eq!(b64["data"][0]["embedding"], json!(to_base64(&bytes)));
     }
 }

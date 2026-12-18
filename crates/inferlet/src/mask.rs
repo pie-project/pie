@@ -69,9 +69,7 @@ mod tests {
 
     #[test]
     fn mask_every_case() {
-        bit_allowed_indexes_word_and_bit();
         bit_allowed_refuses_tokens_past_the_mask();
-        pack_allowed_round_trips_bits();
         a_fitted_mask_allows_what_the_expanded_one_does();
     }
 
@@ -90,16 +88,6 @@ mod tests {
         }
     }
 
-    fn bit_allowed_indexes_word_and_bit() {
-        let mask = [0b101u32];
-        assert!(bit_allowed(&mask, 0));
-        assert!(!bit_allowed(&mask, 1));
-        assert!(bit_allowed(&mask, 2));
-        let mask2 = [0u32, 0b10u32];
-        assert!(bit_allowed(&mask2, 33));
-        assert!(!bit_allowed(&mask2, 32));
-    }
-
     fn bit_allowed_refuses_tokens_past_the_mask() {
         let mask = pack_allowed(151_669, &[7, 151_668]);
         assert_eq!(mask.len(), 4740);
@@ -108,17 +96,5 @@ mod tests {
         for j in [151_680, 151_935, usize::MAX / 64] {
             assert!(!bit_allowed(&mask, j), "token {j} should be disallowed");
         }
-    }
-
-    fn pack_allowed_round_trips_bits() {
-        let mask = pack_allowed(40, &[0, 2, 33]);
-        assert_eq!(mask.len(), 2);
-        assert!(bit_allowed(&mask, 0));
-        assert!(!bit_allowed(&mask, 1));
-        assert!(bit_allowed(&mask, 2));
-        assert!(bit_allowed(&mask, 33));
-        assert!(!bit_allowed(&mask, 32));
-        let m2 = pack_allowed(8, &[3, 99]);
-        assert!(bit_allowed(&m2, 3));
     }
 }

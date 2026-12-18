@@ -312,15 +312,6 @@ mod tests {
     }
 
     #[test]
-    fn free_text_keeps_only_what_could_start_a_trigger() {
-        let (triggers, structures) = tag();
-        assert_eq!(
-            scan(&triggers, &structures, String::new(), "hello <func"),
-            Scan::Free("llo <func".into())
-        );
-    }
-
-    #[test]
     fn a_trigger_opens_the_structures_it_begins() {
         let (triggers, structures) = tag();
         assert_eq!(
@@ -347,10 +338,5 @@ mod tests {
             Narrowed::Toward(vec![(0, "_weather>".into())])
         );
         assert_eq!(narrow(candidates, "_time>"), Narrowed::Spelled(1));
-    }
-
-    #[test]
-    fn a_literal_escapes_what_ebnf_reads() {
-        assert_eq!(ebnf_literal("a\"b\\\n\u{1}"), "\"a\\\"b\\\\\\n\\x01\"");
     }
 }

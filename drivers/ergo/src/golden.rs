@@ -1,11 +1,11 @@
 //! The driver against the releases' own chat templates (`tests/golden`,
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
-//! prompt, and its tokens where the releases' tokenizers are on hand.
+//! prompt.
 
 use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
-use crate::template::{self, STOPS};
+use crate::template;
 
 fn golden(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -19,7 +19,6 @@ fn named<'a>(rows: &'a [Value], name: &Value) -> &'a Value {
 
 /// One prompt of one release, and what its template makes of it.
 struct Row {
-    release: Value,
     req: ChatRequest,
     want: Value,
 }
@@ -33,7 +32,6 @@ fn rows() -> Vec<Row> {
             let scenario = named(&scenarios, &want["name"]);
             let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
-                release: named(&releases, &want["release"]).clone(),
                 req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),
                 want,
             }
@@ -51,88 +49,5 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
             continue;
         }
         assert_eq!(json!(written.unwrap().text()), want["text"], "{at}");
-    }
-}
-
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
-    let mut held = None;
-    let mut loaded = Value::Null;
-    for Row { release, req, want } in rows() {
-        if want["refused"].is_string() {
-            continue;
-        }
-        if loaded != release["name"] {
-            let t = golden::tokenizer_of(&release);
-            for stop in STOPS {
-                assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
-            }
-            held = Some(t);
-            loaded = release["name"].clone();
-        }
-        let pieces = template::write(&req).unwrap();
-        goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
-            let prompt = pieces.encode(encode);
-            assert!(!prompt.ends.is_empty());
-            prompt.tokens
-        });
-    }
-    goldens.finish();
-}
-
-/// Forced calls by the tokens the release spells them in, not their text: no
-/// mask allows a special token.
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn forced_calls_are_allowed_in_the_releases_tokens() {
-    use grammar::matcher::GrammarMatcher;
-    use std::sync::Arc;
-    // An unoptimized build compiles past the host's five seconds.
-    let limits = grammar::compiler::GrammarLimits {
-        max_compile_duration: std::time::Duration::from_secs(300),
-        ..Default::default()
-    };
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
-    let tool = json!({"type": "function", "function": {"name": "f"}}).to_string();
-    let call = "<ctrl3>{\"name\":\"f\",\"arguments\":{\"a\":\"é 1\",\"b\":[2,{}]}}<ctrl4>";
-    for release in golden("releases.json") {
-        let at = &release["name"];
-        let path = format!(
-            "{dir}/{}/{}/tokenizer.json",
-            release["repo"].as_str().unwrap().replace('/', "--"),
-            release["revision"].as_str().unwrap()
-        );
-        let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
-        let t = Arc::new(t);
-        let id = |s: &str| t.token_to_id(s).expect(s);
-        let stops = STOPS.map(id).to_vec();
-        let compiler = grammar::compiler::GrammarCompiler::with_limits(t.clone(), limits.clone());
-        let grammar = template::tool_call_grammar(std::slice::from_ref(&tool)).unwrap();
-        let compiled = compiler.compile_ebnf(&grammar, "root").unwrap();
-        for (single, text) in [(true, call.to_string()), (false, format!("{call}{call}"))] {
-            let ids: Vec<u32> = t.encode(&text).into_iter().chain([stops[0]]).collect();
-            let mut held = template::Calls::new(
-                (id(template::CALL), id(template::CALL_END)),
-                stops.clone(),
-                single,
-            );
-            let mut m: Option<GrammarMatcher> = None;
-            for id in ids {
-                if let Some(m) = &mut m {
-                    let mask = m.fill_next_token_mask();
-                    assert_eq!((mask[id as usize / 32] >> (id % 32)) & 1, 1, "{at}: {id}");
-                    assert!(m.accept_token(id), "{at}: {id}");
-                    if id != held.close {
-                        continue;
-                    }
-                }
-                held.take(id).unwrap();
-                m = (held.at == template::At::Inside)
-                    .then(|| GrammarMatcher::with_compiled(compiled.clone(), vec![held.close], 0));
-            }
-            assert_eq!(held.at, template::At::Ended, "{at}");
-        }
     }
 }

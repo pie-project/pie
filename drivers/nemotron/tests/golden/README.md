@@ -22,11 +22,8 @@ past turn's reasoning closes, and over the space ahead of a past call.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to.
 
-`src/golden.rs` checks all three, and that a forced call is allowed in the
-release's own tokens. The text needs nothing on hand; the tokens need the
-releases' tokenizers:
-
-    RELEASE_DIR=DIR cargo test -p nemotron --target x86_64-unknown-linux-gnu -- --include-ignored
+`src/golden.rs` holds the driver to the text each release's template writes;
+it needs nothing on hand.
 
 To record, from the repo's root:
 

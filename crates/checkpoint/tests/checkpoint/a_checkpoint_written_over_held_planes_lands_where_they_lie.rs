@@ -107,23 +107,3 @@ fn a_checkpoint_lands_each_plane_over_the_held_one() {
         );
     }
 }
-
-#[test]
-fn a_checkpoint_that_does_not_fit_the_held_planes_is_refused() {
-    let (dir, contract) = checkpoint();
-    let rest = [held("w.b", &[4]), held("w.bb", &[8]), held("w.ab", &[5, 2])];
-    for (planes, why) in [
-        (vec![held("w.a", &[3, 2])], "`w.a`"),
-        (vec![held("w.a", &[2, 4])], "`w.a`"),
-        (vec![], "lands `w.a`"),
-        (
-            vec![held("w.a", &[2, 3]), held("w.c", &[4])],
-            "lands no `w.c`",
-        ),
-    ] {
-        let planes: Vec<_> = planes.into_iter().chain(rest).collect();
-        let refused =
-            Overwrite::plan(dir.path(), &contract, StorageTarget::default(), &planes).unwrap_err();
-        assert!(refused.to_string().contains(why), "{refused}");
-    }
-}

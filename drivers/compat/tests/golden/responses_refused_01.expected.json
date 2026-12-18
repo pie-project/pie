@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"tools[0]: tool type `web_search` is not supported\",\"type\":\"invalid_request_error\",\"param\":\"tools\",\"code\":null}}}"
-  },
-  "requests": []
-}

@@ -11,6 +11,3 @@ crate-type = ["cdylib"]
 inferlet = { path = "../../crates/inferlet" }
 compat = { path = "../compat" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-
-[dev-dependencies]
-tokenizer = { path = "../../crates/tokenizer" }

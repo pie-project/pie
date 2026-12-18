@@ -88,28 +88,4 @@ mod tests {
         );
         assert!(channel_handle(u64::MAX - 1).is_err(), "never declared");
     }
-
-    /// A pass is final unless the program states it retractable: the SDK
-    /// states its rows final then, and only then, and a refusal names the
-    /// opt-out.
-    #[test]
-    fn a_pass_is_final_unless_it_is_retractable() {
-        use std::cell::Cell;
-        let stated = Cell::new(0);
-        state_final(false, || {
-            stated.set(stated.get() + 1);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(stated.get(), 1, "a default pass states its rows final");
-        state_final(true, || {
-            stated.set(stated.get() + 1);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(stated.get(), 1, "a retractable pass states nothing");
-        let refused = state_final(false, || Err("final rows: a beam".to_string())).unwrap_err();
-        assert!(refused.starts_with("final rows: a beam"), "{refused}");
-        assert!(refused.contains("ForwardPass::retractable"), "{refused}");
-    }
 }

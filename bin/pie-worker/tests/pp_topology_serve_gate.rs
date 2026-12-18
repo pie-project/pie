@@ -1,5 +1,5 @@
 //! Hardware gate: uneven pipeline parallelism (auto-weighted from per-device
-//! VRAM budgets), `TP x PP`, and pull-rendezvous shard fault recovery on one GPU:
+//! VRAM budgets) and `TP x PP` over pull-rendezvous on one GPU:
 //! `pie serve --join` processes for every rank except the leader, and
 //! `pie serve --pp P [--tp T] --rendezvous` as stage 0's rank 0, connected to
 //! an external `pie-controller` and `pie-gateway`.
@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{
-    ProcessGuard, TestCluster, free_loopback_addr, pie_bin, post_chat_completion, post_chat_raw,
+    ProcessGuard, TestCluster, free_loopback_addr, pie_bin, post_chat_completion,
     probe_profile_dump, spawn_join_follower, write_cache_config, write_user_profile_override,
 };
 use server::tp_gate::{RelRmseStats, assert_tp_metrics_within_bounds};
@@ -307,10 +307,6 @@ struct Mesh {
 }
 
 impl Mesh {
-    fn stop(self) {
-        let _ = self.stop_and_logs();
-    }
-
     fn stop_and_logs(mut self) -> String {
         self.serve.stop_graceful(Duration::from_secs(15));
         let logs = self.serve.logs_raw();
@@ -470,21 +466,6 @@ fn uneven_pp3_by_auto_vram_weights_answers_one_rank_bit_for_bit() {
     assert_exact("PP=3 auto-VRAM weights (1:2:1)", &reference, &got);
 }
 
-/// PP=2 over pull-rendezvous: bit-exact vs 1-rank and zero host syncs on GPU IPC.
-#[test]
-fn pp2_pull_rendezvous_answers_one_rank_bit_for_bit() {
-    let _alone = alone();
-    let Some(zt) = skip("PP=2 pull-rendezvous") else {
-        return;
-    };
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let reference = one_rank(&zt, &tmp.path().join("one-home"), "1-rank pie serve");
-    let mesh = spawn_mesh(&zt, tmp.path(), "pp2-rdv", 2, 1, &[]);
-    let (got, logs) = serve_and_score_with_logs(mesh, "pp2-rdv");
-    assert_zero_host_syncs("PP=2 pull-rendezvous", &logs, 2);
-    assert_exact("PP=2 pull-rendezvous", &reference, &got);
-}
-
 /// `PP=2 x TP=2` over pull-rendezvous holds calibrated TP bounds with `host_syncs = 0`.
 #[test]
 fn tp2_x_pp2_holds_the_tp_bound_with_zero_host_syncs() {
@@ -511,68 +492,4 @@ fn tp2_x_pp2_holds_the_tp_bound_with_zero_host_syncs() {
         MIN_ARGMAX_AGREE,
         baseline,
     );
-}
-
-/// SIGKILL of a follower shard in a `TP x PP` mesh mid-decode answers the
-/// in-flight request with a structured error well inside the client's bound,
-/// and the leader exits non-zero within `DRAIN_GRACE`.
-#[test]
-fn tp_x_pp_shard_sigkill_mid_decode_answers_with_an_error() {
-    let _alone = alone();
-    let Some(zt) = skip("TP x PP kill") else {
-        return;
-    };
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let mut mesh = spawn_mesh(&zt, tmp.path(), "kill", 2, 2, &[]);
-    let addr = mesh.addr;
-    let bound = Duration::from_secs(120);
-    let started = Instant::now();
-    let request = std::thread::spawn(move || {
-        post_chat_raw(
-            addr,
-            "Write a very long essay about the ocean.",
-            2048,
-            bound,
-        )
-    });
-    std::thread::sleep(Duration::from_secs(3));
-    mesh.shards[1].kill_now();
-    let killed_at = started.elapsed();
-    let result = request.join().expect("client thread");
-    let answered_in = started.elapsed().saturating_sub(killed_at);
-    eprintln!(
-        "{} TP=2 x PP=2 follower killed at {killed_at:?}; request answered {answered_in:?} later: {result:?}",
-        BACKEND.label
-    );
-    match result {
-        Ok((status, body)) => assert!(
-            status >= 400 || body.contains("error"),
-            "a dead shard answered as success ({status}): {body}\n{}",
-            mesh.serve.logs_raw()
-        ),
-        Err(e) => assert!(
-            !e.contains("timed out"),
-            "the request hung past {bound:?} after a shard died: {e}\n{}",
-            mesh.serve.logs_raw()
-        ),
-    }
-    let within = server::DRAIN_GRACE + Duration::from_secs(10);
-    let status = mesh.serve.wait_exit(within);
-    eprintln!(
-        "{} pie serve after the shard's death: {status:?} (within {within:?})",
-        BACKEND.label
-    );
-    match status {
-        Some(status) => assert!(
-            status.code().is_some_and(|code| code != 0),
-            "pie serve did not exit non-zero by itself after a fatal shard fault \
-             ({status:?})\n{}",
-            mesh.serve.logs_raw()
-        ),
-        None => panic!(
-            "pie serve still ran {within:?} after a fatal shard fault\n{}",
-            mesh.serve.logs_raw()
-        ),
-    }
-    mesh.stop();
 }

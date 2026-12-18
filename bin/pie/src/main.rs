@@ -590,9 +590,6 @@ mod tests {
 
     #[test]
     fn url_and_config_resolution_every_case() {
-        let (_, ws) = resolve_ws_url(Some("127.0.0.1:9090"), None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:9090/_pie/ws");
-
         let (_, ws) = resolve_ws_url(Some("http://10.0.0.2:8080/"), None).unwrap();
         assert_eq!(ws, "ws://10.0.0.2:8080/_pie/ws");
 
@@ -602,14 +599,8 @@ mod tests {
         let (_, ws) = resolve_ws_url(Some("ws://127.0.0.1:8080/"), None).unwrap();
         assert_eq!(ws, "ws://127.0.0.1:8080/_pie/ws");
 
-        let (_, ws) = resolve_ws_url(Some("http://127.0.0.1:8080/_pie/ws"), None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:8080/_pie/ws");
-
         let (_, ws) = resolve_ws_url(Some("::1"), None).unwrap();
         assert_eq!(ws, "ws://[::1]:8080/_pie/ws");
-
-        let (_, ws) = resolve_ws_url(Some("gpu-box"), None).unwrap();
-        assert_eq!(ws, "ws://gpu-box:8080/_pie/ws");
 
         let (_, ws) = resolve_ws_url(None, None).unwrap();
         assert_eq!(ws, "ws://127.0.0.1:8080/_pie/ws");

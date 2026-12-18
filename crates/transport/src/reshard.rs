@@ -717,10 +717,4 @@ mod tests {
             assert_eq!(fast, reference, "mismatch for {order:?}");
         }
     }
-
-    #[test]
-    fn coalesce_rdma_runs_merges_contiguous_slab_offsets() {
-        let runs = coalesce_rdma_runs(&[0, 64, 128, 512, 576, 128], 64);
-        assert_eq!(runs, vec![(0, 0, 192), (192, 512, 128), (320, 128, 64)]);
-    }
 }

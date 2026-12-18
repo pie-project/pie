@@ -117,9 +117,6 @@ checkpoint = { path = "../checkpoint", features = ["import"] }
 policy-testing = { path = "../policy-testing" }
 pool = { path = "../pool" }
 tempfile = "3"
-# The blob fetch's test builds reqwest's client, which takes its TLS provider
-# from the process.
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 
 [lints]
 workspace = true

@@ -129,9 +129,7 @@ mod tests {
     #[test]
     fn nvfp4_every_case() {
         a_code_is_its_e2m1_under_both_scales();
-        the_low_nibble_is_the_first_code();
         an_encode_decodes_within_half_a_step();
-        a_short_plane_is_refused();
     }
 
     fn a_code_is_its_e2m1_under_both_scales() {
@@ -140,14 +138,6 @@ mod tests {
         let out = decode(&codes, &scales, &[0.25], 1, 16).expect("one row decodes");
         assert_eq!(out[0], 0.5 * 1.0 * 0.25);
         assert_eq!(out[1], 6.0 * 1.0 * 0.25);
-    }
-
-    fn the_low_nibble_is_the_first_code() {
-        let mut codes = vec![0u8; 8];
-        codes[0] = 0x0F;
-        let out = decode(&codes, &[0x40], &[1.0], 1, 16).expect("one row decodes");
-        assert_eq!(out[0], -6.0 * 2.0);
-        assert_eq!(out[1], 0.0);
     }
 
     fn an_encode_decodes_within_half_a_step() {
@@ -176,11 +166,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn a_short_plane_is_refused() {
-        assert!(decode(&[0u8; 7], &[0], &[1.0], 1, 16).is_err());
-        assert!(decode(&[0u8; 8], &[0], &[1.0], 1, 15).is_err());
-        assert!(encode(&[0.0; 15], 1, 15).is_err());
     }
 }

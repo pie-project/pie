@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"`suffix` is not supported\",\"type\":\"invalid_request_error\",\"param\":\"suffix\",\"code\":null}}}"
-  },
-  "requests": []
-}

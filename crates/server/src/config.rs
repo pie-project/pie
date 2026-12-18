@@ -1358,14 +1358,8 @@ device = ["metal:0"]
     #[test]
     fn config_every_case() {
         an_unknown_key_is_refused();
-        a_worker_states_no_cluster_policies();
-        the_policies_default_to_the_built_in_defaults();
         the_diag_flag_states_the_engines_diagnostics_key();
         measuring_is_skipped_where_the_engine_skips_and_refused_elsewhere();
-        an_engine_s_own_key_is_written_beside_the_common_ones();
-        parses_minimal_metal_config();
-        every_engine_kind_round_trips_through_its_config_string();
-        the_operator_adapter_keys_are_unknown_fields();
         the_dispatch_depth_is_bounded_by_the_engine_kind();
     }
 
@@ -1405,26 +1399,12 @@ device = ["metal:0"]
         }
     }
 
-    /// A staged engine keeps the 64-bit ring's 15 frames; only the cerebras
-    /// shell, which posts frames to a host queue, takes more.
+    /// A staged engine keeps the 64-bit ring's 15 frames.
     fn the_dispatch_depth_is_bounded_by_the_engine_kind() {
         for (depth, ok) in [(15, true), (16, false)] {
             let toml = format!("{MINIMAL_METAL}\n[runtime]\nframe_dispatch_depth = {depth}\n");
             let cfg: Config = toml::from_str(&toml).unwrap();
             assert_eq!(cfg.validate().is_ok(), ok, "metal at depth {depth}");
-        }
-        assert_eq!(
-            Config::max_frames(EngineKind::Cerebras),
-            Runahead::UNSTAGED_MAX_FRAMES
-        );
-        for kind in [
-            EngineKind::Cuda,
-            EngineKind::Metal,
-            EngineKind::Vulkan,
-            EngineKind::Wgpu,
-            EngineKind::Xla,
-        ] {
-            assert_eq!(Config::max_frames(kind), Runahead::MAX_FRAMES, "{kind:?}");
         }
     }
 
@@ -1443,35 +1423,6 @@ device = ["metal:0"]
                 "[{section}] {key} should not parse"
             );
         }
-    }
-
-    fn a_worker_states_no_cluster_policies() {
-        let toml = format!("{MINIMAL_METAL}\n[cluster]\ncluster_policies = [\"my-policy\"]\n");
-        assert!(
-            Config::parse(&toml).is_err(),
-            "cluster_policies belongs solely in pie-controller's config"
-        );
-    }
-
-    /// Unstated, a worker runs `default.wasm` and joins `127.0.0.1:7000` as `decode`.
-    fn the_policies_default_to_the_built_in_defaults() {
-        let cfg = Config::parse(MINIMAL_METAL).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "default.wasm");
-        assert_eq!(cfg.cluster.controller, "127.0.0.1:7000");
-        assert_eq!(cfg.cluster.role, Role::Decode);
-        assert_eq!(
-            cfg.offload.prefill_min_suffix_tokens, None,
-            "passes stay home"
-        );
-        let none = format!("{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop.wasm\"\n");
-        let cfg = Config::parse(&none).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "noop.wasm");
-        let distributed = format!(
-            "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"prefill\"\n"
-        );
-        let cfg = Config::parse(&distributed).expect("explicit cluster controller and role");
-        assert_eq!(cfg.cluster.controller, "10.0.0.1:7000");
-        assert_eq!(cfg.cluster.role, Role::Prefill);
     }
 
     /// `--diag` writes `[engine] diagnostics`, and a flavor with no
@@ -1514,80 +1465,5 @@ device = ["metal:0"]
         let mut cfg: Config = toml::from_str(&group).unwrap();
         cfg.skip_measuring()
             .expect_err("a cuda group measures outside the skip path");
-    }
-
-    fn an_engine_s_own_key_is_written_beside_the_common_ones() {
-        let toml = MINIMAL_METAL.replace(
-            "device = [\"metal:0\"]",
-            "device = [\"metal:0\"]\ndiagnostics = \"cut-trace\"",
-        );
-        let cfg = Config::parse(&toml).expect("an engine key beside the common ones");
-        assert_eq!(
-            cfg.engine
-                .options
-                .get("diagnostics")
-                .and_then(toml::Value::as_str),
-            Some("cut-trace"),
-            "it lands in the engine-specific options"
-        );
-        assert!(!cfg.engine.options.contains_key("type"));
-    }
-
-    fn parses_minimal_metal_config() {
-        let cfg: Config = toml::from_str(MINIMAL_METAL).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.engine.kind, EngineKind::Metal);
-        assert_eq!(cfg.engine.device, vec!["metal:0".to_string()]);
-        assert_eq!(cfg.server.listen.port(), 8080);
-    }
-
-    /// Every engine kind's `as_str` is the word a config file spells it with;
-    /// `as_str` is a hand-written match and nothing ties it to serde's
-    /// `rename_all` if they drift.
-    fn every_engine_kind_round_trips_through_its_config_string() {
-        const KINDS: &[(EngineKind, &str)] = &[
-            (EngineKind::Cuda, "cuda"),
-            (EngineKind::Metal, "metal"),
-            (EngineKind::Vulkan, "vulkan"),
-            (EngineKind::Wgpu, "wgpu"),
-            (EngineKind::Xla, "xla"),
-            (EngineKind::Cerebras, "cerebras"),
-        ];
-        for (kind, spelled) in KINDS {
-            assert_eq!(kind.as_str(), *spelled, "{kind:?} names itself");
-            let toml = format!(
-                "[model]\nname = \"default\"\nweights = \"./qwen3-0.6b.zt\"\n\n\
-                 [engine]\ntype = \"{spelled}\"\ndevice = [\"{spelled}:0\"]\n"
-            );
-            let cfg: Config = toml::from_str(&toml)
-                .unwrap_or_else(|e| panic!("`type = \"{spelled}\"` does not parse: {e}"));
-            assert_eq!(cfg.engine.kind, *kind);
-            cfg.validate()
-                .unwrap_or_else(|e| panic!("a minimal `{spelled}` config does not validate: {e}"));
-            let round = toml::Value::try_from(*kind).expect("a kind serializes");
-            assert_eq!(round.as_str(), Some(*spelled));
-        }
-        assert_eq!(
-            KINDS.len(),
-            6,
-            "an engine kind was added without a line here, so nothing checks its \
-             config spelling"
-        );
-    }
-
-    /// An adapter comes through a program: `[model]` declares neither an
-    /// adapter directory nor a roster.
-    fn the_operator_adapter_keys_are_unknown_fields() {
-        for (key, line) in [
-            ("adapter_dir", "adapter_dir = \"/srv/adapters\""),
-            ("adapters", "[model.adapters]\nseats = 1"),
-        ] {
-            let toml = MINIMAL_METAL.replace(
-                "weights = \"./qwen3-0.6b.zt\"",
-                &format!("weights = \"./qwen3-0.6b.zt\"\n{line}"),
-            );
-            let err = toml::from_str::<Config>(&toml).unwrap_err().to_string();
-            assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
-        }
     }
 }

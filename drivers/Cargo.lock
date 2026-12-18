@@ -65,11 +65,9 @@ name = "chatml"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
  "inferlet",
  "marked",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -91,7 +89,6 @@ dependencies = [
  "compat",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -101,7 +98,6 @@ dependencies = [
  "compat",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -115,11 +111,8 @@ name = "ergo"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -224,11 +217,8 @@ name = "gemma"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -236,20 +226,8 @@ name = "glm"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
-]
-
-[[package]]
-name = "golden"
-version = "0.1.0"
-dependencies = [
- "inferlet",
- "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -269,11 +247,8 @@ name = "harmony"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -296,11 +271,8 @@ name = "hunyuan"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -345,11 +317,8 @@ name = "inkling"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -357,11 +326,8 @@ name = "inst"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -369,11 +335,8 @@ name = "invoke"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -387,10 +350,8 @@ name = "kimi"
 version = "0.1.0"
 dependencies = [
  "compat",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -413,11 +374,8 @@ name = "lfm"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -437,11 +395,8 @@ name = "llama"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -488,11 +443,8 @@ name = "mimo"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -506,11 +458,8 @@ name = "minimax"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -518,11 +467,8 @@ name = "nemotron"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -592,12 +538,9 @@ name = "qwen4"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
- "grammar",
  "inferlet",
  "marked",
  "serde_json",
- "tokenizer",
 ]
 
 [[package]]
@@ -761,7 +704,6 @@ name = "turns"
 version = "0.1.0"
 dependencies = [
  "compat",
- "golden",
  "inferlet",
  "serde_json",
  "tokenizer",

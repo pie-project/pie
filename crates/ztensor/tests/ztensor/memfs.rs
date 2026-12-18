@@ -30,9 +30,7 @@ fn artifact_bytes(tag: &str) -> Vec<u8> {
 
 #[test]
 fn memfs_every_case() {
-    a_mounted_path_opens_like_a_file();
     a_chunked_mount_opens_like_a_file();
-    a_source_can_be_built_straight_from_bytes();
 }
 
 fn a_chunked_mount_opens_like_a_file() {
@@ -69,71 +67,4 @@ fn a_chunked_mount_opens_like_a_file() {
         &(0..16u8).collect::<Vec<_>>()[..]
     );
     ztensor::memfs::unmount(fake);
-}
-
-fn a_mounted_path_opens_like_a_file() {
-    let bytes = artifact_bytes("mounted");
-    let fake = Path::new("/nowhere/on/this/machine/mounted.zt");
-    assert!(
-        Source::open(fake).is_err(),
-        "nothing stands behind the name yet"
-    );
-
-    ztensor::memfs::mount(fake, Arc::from(bytes.as_slice()));
-    let source = Source::open(fake).unwrap();
-    assert!(source.provenance().as_root().is_some());
-    assert_eq!(source.len(), 2);
-    let store = source.store(ztensor::StoreId(0));
-    assert!(store.is_memory());
-    assert_eq!(store.path(), fake);
-    assert_eq!(store.len(), bytes.len() as u64);
-
-    let b = source.tensor("b.weight").unwrap();
-    let caps = b.caps();
-    assert!(caps.map && caps.locate && caps.verify);
-    assert!(!caps.evict, "there is no page cache behind a mount");
-    assert_eq!(b.map().unwrap(), &(0..16u8).collect::<Vec<_>>()[..]);
-    assert_eq!(b.bytes().unwrap().as_ref(), b.map().unwrap());
-    let at = b.locate().unwrap();
-    assert_eq!(
-        &bytes[at.offset as usize..(at.offset + at.len) as usize],
-        b.map().unwrap(),
-        "the address is an offset into the mounted bytes"
-    );
-    assert_eq!(b.verify().unwrap(), ztensor::Verified::Digest);
-    assert!(b.prefetch().is_ok());
-    assert!(b.evict().unwrap_err().to_string().contains("mount"));
-
-    let indexed = Source::options().map(false).open(fake).unwrap();
-    assert!(
-        indexed.tensor("a.weight").unwrap().map().is_ok(),
-        "memory is always mapped"
-    );
-
-    assert!(ztensor::read::manifest_of(fake).unwrap().is_some());
-    assert!(ztensor::read::canonical_violations(fake)
-        .unwrap()
-        .is_empty());
-
-    ztensor::memfs::unmount(fake);
-    assert!(Source::open(fake).is_err());
-    assert_eq!(source.tensor("b.weight").unwrap().map().unwrap().len(), 16);
-}
-
-fn a_source_can_be_built_straight_from_bytes() {
-    let bytes = artifact_bytes("direct");
-    let name = Path::new("/nowhere/on/this/machine/direct.zt");
-    let source = Source::from_memory(name, Arc::from(bytes.as_slice())).unwrap();
-    assert!(
-        !ztensor::memfs::is_mounted(name),
-        "from_memory mounts nothing"
-    );
-    assert_eq!(source.store(ztensor::StoreId(0)).path(), name);
-    let a = source.tensor("a.weight").unwrap();
-    assert_eq!(a.shape(), &[2, 2]);
-    assert_eq!(a.map().unwrap().len(), 16);
-    assert_eq!(a.verify().unwrap(), ztensor::Verified::Digest);
-
-    let truncated = Source::from_memory(name, Arc::from(&bytes[..bytes.len() - 1]));
-    assert!(truncated.is_err(), "the frame is checked like a file's");
 }

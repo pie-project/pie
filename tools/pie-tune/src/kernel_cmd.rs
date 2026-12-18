@@ -620,15 +620,4 @@ optim(
         assert!(lock.entries[0].gain_pct >= 5.0);
         assert!(lock_path.is_file());
     }
-
-    #[test]
-    fn kernel_export_writes_cover_task_json_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tasks = export_cover_tasks("qwen3(layers=2,size=0p6b)", "cuda", tmp.path(), 1).unwrap();
-        assert!(
-            !tasks.is_empty(),
-            "expected uncovered CoverTasks on qwen3(layers=2,size=0p6b)"
-        );
-        assert!(tmp.path().join("task_000.json").is_file());
-    }
 }

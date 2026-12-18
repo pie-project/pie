@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,7 +5,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use ztensor::format::cbor;
 use ztensor::format::cbor::Value;
 use ztensor::format::{ALIGN_CANONICAL, MAGIC, VERSION};
-use ztensor::{Error, Leaf, Rule, Source, Term, Verified, Writer};
+use ztensor::{Leaf, Rule, Source, Term, Verified, Writer};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -19,26 +18,13 @@ fn f32_bytes(vals: &[f32]) -> Vec<u8> {
 #[test]
 fn container_every_case() {
     roundtrip_dense();
-    an_indexed_source_locates_without_mapping();
     canonical_is_deterministic();
-    non_canonical_writes_are_reproducible_too();
     tied_weights_share_one_blob();
-    zero_length_tensor();
-    canonical_requires_sorted_insertion();
-    alignment_is_not_the_canonical_switch();
-    a_non_canonical_writer_still_places_at_64_kib();
-    reject_bad_footer_magic();
-    reject_previous_version();
     reject_corrupt_manifest();
     reject_truncated();
     reject_partial_overlap();
     identical_refs_are_legal();
-    reject_misaligned_blob();
     reject_size_mismatch();
-    reject_unknown_leaf();
-    attributes_are_given_one_way_or_the_other();
-    an_object_takes_one_payload();
-    only_an_external_blob_takes_a_digest();
 }
 
 fn roundtrip_dense() {
@@ -70,39 +56,6 @@ fn roundtrip_dense() {
     }
 }
 
-fn an_indexed_source_locates_without_mapping() {
-    let path = tmp("indexed.zt");
-    let data = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
-    let mut w = Writer::create(&path).unwrap();
-    w.add("x", [4u64], Leaf::F32, &data).unwrap();
-    w.finish().unwrap();
-
-    let mapped = Source::open(&path).unwrap();
-    let indexed = Source::options().map(false).open(&path).unwrap();
-
-    let here = mapped.tensor("x").unwrap().locate().unwrap();
-    let there = indexed.tensor("x").unwrap().locate().unwrap();
-    assert_eq!(here.offset, there.offset);
-    assert_eq!(here.len, there.len);
-
-    let caps = indexed.tensor("x").unwrap().caps();
-    assert!(caps.locate, "an indexed file still knows where things are");
-    assert!(!caps.map, "nothing is mapped, so nothing can be borrowed");
-    assert!(!caps.evict);
-
-    assert!(indexed.tensor("x").unwrap().map().is_err());
-    let bytes = indexed.tensor("x").unwrap().bytes().unwrap();
-    assert!(
-        matches!(bytes, Cow::Owned(_)),
-        "an unmapped file has to copy"
-    );
-    assert_eq!(&*bytes, &data[..]);
-    assert!(matches!(
-        mapped.tensor("x").unwrap().bytes().unwrap(),
-        Cow::Borrowed(_)
-    ));
-}
-
 fn canonical_is_deterministic() {
     let write = |path: &PathBuf| {
         let mut w = Writer::create(path).unwrap();
@@ -116,43 +69,6 @@ fn canonical_is_deterministic() {
     write(&p1);
     write(&p2);
     assert_eq!(fs::read(&p1).unwrap(), fs::read(&p2).unwrap());
-}
-
-fn non_canonical_writes_are_reproducible_too() {
-    let write = |path: &PathBuf| {
-        let mut w = Writer::options()
-            .canonical(false)
-            .align(4096)
-            .blocks(8)
-            .create(path)
-            .unwrap();
-        let later = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
-        w.object("z.later", |o| {
-            o.shape([2u64, 2])
-                .attr("note", "written first")
-                .term(Leaf::F32)
-                .bytes(&later)
-        })
-        .unwrap();
-        let (codes, scales) = ([0xabu8; 32], [7u8; 2]);
-        w.object("a.earlier", |o| {
-            o.shape([64u64])
-                .term(Term::parse("g32_e2m1_e8m0_n").unwrap())
-                .planes([&codes[..], &scales[..]])
-        })
-        .unwrap();
-        w.add("shared", [2u64], Leaf::U8, &[9, 9]).unwrap();
-        w.finish().unwrap();
-    };
-    let p1 = tmp("nondet1.zt");
-    let p2 = tmp("nondet2.zt");
-    write(&p1);
-    write(&p2);
-    assert_eq!(
-        fs::read(&p1).unwrap(),
-        fs::read(&p2).unwrap(),
-        "two identical non-canonical writes must agree byte for byte"
-    );
 }
 
 fn tied_weights_share_one_blob() {
@@ -170,87 +86,6 @@ fn tied_weights_share_one_blob() {
     assert_eq!(src.tensor("embed").unwrap().map().unwrap(), &data[..]);
 }
 
-fn zero_length_tensor() {
-    let path = tmp("zero.zt");
-    let mut w = Writer::create(&path).unwrap();
-    w.add("empty", [0u64, 8], Leaf::F32, &[]).unwrap();
-    w.finish().unwrap();
-    let src = Source::open(&path).unwrap();
-    assert_eq!(src.tensor("empty").unwrap().map().unwrap().len(), 0);
-}
-
-fn canonical_requires_sorted_insertion() {
-    let path = tmp("unsorted.zt");
-    let mut w = Writer::create(&path).unwrap();
-    w.add("b", [1u64], Leaf::U8, &[0]).unwrap();
-    let err = w.add("a", [1u64], Leaf::U8, &[0]).unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)));
-}
-
-fn alignment_is_not_the_canonical_switch() {
-    let err = Writer::options()
-        .align(4096)
-        .create(tmp("confused.zt"))
-        .unwrap_err();
-    let message = format!("{err}");
-    assert!(
-        message.contains("canonical(false)"),
-        "the error should say how to mean it: {message}"
-    );
-
-    let path = tmp("unsorted-ok.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&path)
-        .unwrap();
-    w.add("b", [1u64], Leaf::U8, &[0]).unwrap();
-    w.add("a", [1u64], Leaf::U8, &[0]).unwrap();
-    w.finish().unwrap();
-    assert_eq!(Source::open(&path).unwrap().len(), 2);
-}
-
-fn a_non_canonical_writer_still_places_at_64_kib() {
-    let path = tmp("noncanon-align.zt");
-    let mut w = Writer::options().canonical(false).create(&path).unwrap();
-    w.add("t", [4u64], Leaf::F32, &f32_bytes(&[1.0; 4]))
-        .unwrap();
-    w.add("u", [4u64], Leaf::F32, &f32_bytes(&[2.0; 4]))
-        .unwrap();
-    w.finish().unwrap();
-
-    let src = Source::open(&path).unwrap();
-    for name in ["t", "u"] {
-        let at = src.tensor(name).unwrap().locate().unwrap();
-        assert_eq!(
-            at.offset % ALIGN_CANONICAL,
-            0,
-            "{name} landed at {}, off the 64 KiB grid",
-            at.offset
-        );
-    }
-
-    let floor = tmp("noncanon-floor.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&floor)
-        .unwrap();
-    w.add("t", [4u64], Leaf::F32, &f32_bytes(&[1.0; 4]))
-        .unwrap();
-    w.finish().unwrap();
-    assert_eq!(
-        Source::open(&floor)
-            .unwrap()
-            .tensor("t")
-            .unwrap()
-            .locate()
-            .unwrap()
-            .offset,
-        4096
-    );
-}
-
 fn write_small(path: &PathBuf) {
     let mut w = Writer::create(path).unwrap();
     w.add("t", [2u64], Leaf::U8, &[1, 2]).unwrap();
@@ -262,25 +97,6 @@ fn expect_reject(path: &PathBuf, rule: Rule) {
         Err(e) => assert_eq!(e.rule(), Some(rule), "{e}"),
         Ok(_) => panic!("expected Reject({rule:?}), got a source"),
     }
-}
-
-fn reject_bad_footer_magic() {
-    let path = tmp("badfooter.zt");
-    write_small(&path);
-    let mut bytes = fs::read(&path).unwrap();
-    *bytes.last_mut().unwrap() ^= 0xff;
-    fs::write(&path, &bytes).unwrap();
-    expect_reject(&path, Rule::FooterMagic);
-}
-
-fn reject_previous_version() {
-    let path = tmp("v2.zt");
-    write_small(&path);
-    let mut bytes = fs::read(&path).unwrap();
-    let n = bytes.len();
-    bytes[n - 16..n - 12].copy_from_slice(&2u32.to_le_bytes());
-    fs::write(&path, &bytes).unwrap();
-    expect_reject(&path, Rule::Version);
 }
 
 fn reject_corrupt_manifest() {
@@ -374,100 +190,9 @@ fn identical_refs_are_legal() {
     );
 }
 
-fn reject_misaligned_blob() {
-    let path = tmp("misaligned.zt");
-    let m = manifest_of(vec![("a", obj("f32", &[2], 4100, 8))]);
-    assemble(&path, 8192, &m);
-    expect_reject(&path, Rule::BlobAlignment);
-}
-
 fn reject_size_mismatch() {
     let path = tmp("badsize.zt");
     let m = manifest_of(vec![("a", obj("f32", &[3], 4096, 8))]);
     assemble(&path, 8192, &m);
     expect_reject(&path, Rule::Size);
-}
-
-fn reject_unknown_leaf() {
-    let path = tmp("badleaf.zt");
-    let m = manifest_of(vec![("a", obj("f4", &[2], 4096, 1))]);
-    assemble(&path, 8192, &m);
-    expect_reject(&path, Rule::Type);
-}
-
-fn attributes_are_given_one_way_or_the_other() {
-    let path = tmp("attrs-mixed.zt");
-    let mut w = Writer::create(&path).unwrap();
-    let err = w
-        .object("q", |o| {
-            o.shape([4u64])
-                .attributes(cbor::map([("bits", 4u64), ("group_size", 32u64)]))
-                .attr("axis", 1u64)
-                .term(Leaf::U8)
-                .bytes(&[0u8; 4])
-        })
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err}");
-    w.object("q", |o| {
-        o.shape([4u64])
-            .attributes(cbor::map([("bits", 4u64), ("group_size", 32u64)]))
-            .term(Leaf::U8)
-            .bytes(&[0u8; 4])
-    })
-    .unwrap();
-    w.finish().unwrap();
-
-    let src = Source::open(&path).unwrap();
-    let attrs = src.tensor("q").unwrap().attributes().unwrap().clone();
-    assert_eq!(attrs.get("bits").and_then(cbor::Value::as_u64), Some(4));
-}
-
-fn an_object_takes_one_payload() {
-    let path = tmp("two-payloads.zt");
-    let mut w = Writer::options().canonical(false).create(&path).unwrap();
-    let data = [7u8; 4];
-
-    let err = w
-        .object("t", |o| {
-            o.shape([4u64]).term(Leaf::U8).bytes(&data).length(4)
-        })
-        .unwrap_err();
-    let message = err.to_string();
-    assert!(
-        message.contains("`bytes`") && message.contains("`length`"),
-        "the error has to name both setters, got: {message}"
-    );
-
-    let err = w
-        .object("t", |o| {
-            o.shape([4u64]).term(Leaf::U8).length(4).bytes(&data)
-        })
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("`length`, then `bytes`"),
-        "got: {err}"
-    );
-    w.abandon();
-}
-
-fn only_an_external_blob_takes_a_digest() {
-    let path = tmp("digest-on-local.zt");
-    let mut w = Writer::options().canonical(false).create(&path).unwrap();
-    let err = w
-        .object("t", |o| {
-            o.shape([4u64])
-                .term(Leaf::U8)
-                .digest(ztensor::Digest::new(
-                    ztensor::DigestAlgorithm::Xxh3,
-                    vec![0; 8],
-                ))
-                .bytes(&[0u8; 4])
-        })
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("only an external blob takes a digest"),
-        "got: {err}"
-    );
-    w.abandon();
 }

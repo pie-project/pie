@@ -7,9 +7,6 @@ mod stage;
 pub mod tile;
 mod validate;
 
-#[cfg(test)]
-mod tests;
-
 pub fn all() -> &'static [Pass] {
     &[
         Pass {

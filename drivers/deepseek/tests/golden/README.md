@@ -3,9 +3,6 @@
 What compat did for the DeepSeek template, recorded so the driver can be
 held to it with no DeepSeek model on hand:
 
-- `render.*.json`: OpenAI chat requests (system prompts, history, thinking
-  in history, tools, tool rounds, several calls and results, a forced call)
-  and the prompt tokens compat built for each, with its stop tokens.
 - `parse.*.json`: model outputs (plain, thinking, one or two calls, text
   then a call, a call cut short, calls with no tools, nested JSON, unicode),
   each tokenized, and the events compat's demux answered for each token,
@@ -14,20 +11,12 @@ held to it with no DeepSeek model on hand:
 - `cue.expected.json`: not compat's but the releases' own. Conversations with
   thinking asked for, refused and unsaid, as the chat templates of V3, R1, an
   R1 distill, R1-0528, V3.1 and V3.2-Exp and the encoders of V3.2 and V4
-  write them, beside the `driver_args` each is served with. `harness/cue.py` renders them, at pinned revisions. One
-  test spells the driver's tokens back, so it needs no tokenizer; another
-  compares them over R1's tokenizer, not each release's own.
+  write them, beside the `driver_args` each is served with. `harness/cue.py` renders them, at pinned revisions. A
+  test spells the driver's tokens back, so it needs no tokenizer.
 
-`src/golden.rs` checks the driver against them. A prompt is its text's tokens, the
-text encoded whole as a release encodes it: the host encoded the system prompt
-and the tools apart, and split a token where they meet in two recordings. The parse test runs on the
-recorded bytes alone. The render test needs the tokenizer the goldens were
-recorded with, so it is `#[ignore]`d:
+`src/golden.rs` checks the driver against them; the parse test runs on the
+recorded bytes alone.
 
-    hf download deepseek-ai/DeepSeek-R1 tokenizer.json --revision 56d4cbbb4d29f4355bab4b9a39ccb717a14ad5ad --local-dir DIR
-    DEEPSEEK_TOKENIZER=DIR/tokenizer.json cargo test -p deepseek --target x86_64-unknown-linux-gnu -- --include-ignored
-
-(sha256 of that `tokenizer.json`: `ecb6f9fc369894346f0511f4074ca75cee5cd5f3b06d02f1ba35fcd39f8e121d`.)
 DeepSeek-R1-Distill's tokenizers lack the tool-output tokens the template
 marks results with, so the host refuses the template over them; R1's and
 V3.1's have all of them.
@@ -43,9 +32,9 @@ What is not the release's, under "switch":
 
 ## Recording
 
-The render and parse sets were recorded by building compat natively, its
+The parse set was recorded by building compat natively, its
 host boundary served by the host's own DeepSeek template, over the requests
-`harness/scenarios.py` writes. Both are gone from pie, so the two sets are a
+`harness/scenarios.py` writes. Both are gone from pie, so the set is a
 frozen record: a new case is written from a reviewed run of the driver.
 
 What compat did that the driver keeps:

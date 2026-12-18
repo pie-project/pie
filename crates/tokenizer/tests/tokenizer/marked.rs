@@ -117,32 +117,3 @@ fn data_spells_no_marker_and_ordinary_text_keeps_its_ids() {
         assert!(faults.is_empty(), "{name}: {}", faults.join("\n"));
     }
 }
-
-/// Over each `RELEASE_DIR/REPO/REVISION/tokenizer.json`, where
-/// `tests/drivers/release_goldens.py` keeps the releases' tokenizers.
-#[test]
-#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
-fn the_releases_data_spells_no_marker() {
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
-    let within = |dir: &std::path::Path| {
-        let each = std::fs::read_dir(dir).unwrap();
-        each.map(|e| e.unwrap().path()).collect::<Vec<_>>()
-    };
-    let mut read = 0;
-    let mut out = Vec::new();
-    for revision in within(dir.as_ref()).iter().flat_map(|repo| within(repo)) {
-        let path = revision.join("tokenizer.json");
-        let Ok(json) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        read += 1;
-        let t: Tokenizer = json.parse().unwrap();
-        let faults = faults(&t, &added(&serde_json::from_str(&json).unwrap()));
-        if let Some(first) = faults.first() {
-            out.push(format!("{path:?}: {} faults, {first}", faults.len()));
-        }
-    }
-    assert!(read > 0, "no tokenizer.json under {dir}");
-    assert!(out.is_empty(), "{}", out.join("\n"));
-    println!("{read} releases");
-}

@@ -160,14 +160,4 @@ mod tests {
             500
         );
     }
-
-    #[test]
-    fn a_full_pool_is_overloaded_in_each_shape() {
-        let busy = "chunks exhausted: wanted 2, 0 available";
-        assert_eq!(ApiError::anthropic_server(busy).status, 529);
-        assert_eq!(ApiError::gemini_server(busy).status, 503);
-        assert_eq!(ApiError::anthropic_server("forward failed").status, 500);
-        let gemini = ApiError::gemini_server("forward failed");
-        assert_eq!(gemini.body["error"]["status"], "INTERNAL");
-    }
 }

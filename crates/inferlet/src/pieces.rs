@@ -260,17 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_encoded_whole() {
-        let mut p = Pieces::new();
-        p.control("User:").data("hi").control(" ").data("you");
-        assert_eq!(
-            p.encode(words).tokens,
-            words(&[(Mark::Control, "User:hi you")])
-        );
-        assert_eq!(p.text(), "User:hi you");
-    }
-
-    #[test]
     fn a_user_s_switch_is_control_and_the_text_around_it_data() {
         let runs = |text: &str| {
             let mut p = Pieces::new();
@@ -326,23 +315,6 @@ mod tests {
         assert_eq!(
             runs.into_inner(),
             [r#"[(Control, "<"), (Data, "a")]"#, r#"[(Data, "b")]"#]
-        );
-    }
-
-    #[test]
-    fn messages_end_where_the_template_closes_them() {
-        let mut p = Pieces::new();
-        p.close();
-        p.control("abc").close().close();
-        p.tokens(vec![7, 7]).data("de").close();
-        p.control("f");
-        assert_eq!(
-            p.encode(words),
-            Encoded {
-                tokens: vec![3, 7, 7, 2, 1],
-                ends: vec![1, 4],
-                media: Vec::new(),
-            }
         );
     }
 

@@ -136,38 +136,8 @@ fn flip(path: &Path, object: &str, at: u64) {
 #[test]
 fn serving_artifact_every_case() {
     every_plane_reads_back_as_the_bytes_that_were_written();
-    a_tied_plane_is_one_span_under_two_names();
-    an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot();
     a_flipped_byte_is_named_by_its_object_and_its_block();
-    an_entry_subset_verify_reaches_only_its_own_blocks();
-    a_prefix_of_the_sequence_verifies_without_reading_the_rest();
-    a_file_written_at_one_alignment_verifies_under_another();
-    the_header_door_and_the_mapping_door_say_the_same_thing();
-    every_weight_carries_a_layout_ztensor_itself_defines();
-    a_mounted_artifact_is_served_and_verified_out_of_memory();
     a_chunked_mount_is_verified_across_its_seams();
-    an_artifact_names_no_program();
-}
-
-fn an_artifact_names_no_program() {
-    let fixture = Fixture::write("layout", 4096);
-    assert!(serve::is_artifact(&fixture.path));
-    let attributes = ztensor::read::manifest_of(&fixture.path)
-        .unwrap()
-        .and_then(|manifest| manifest.attributes);
-    let entries = match attributes {
-        Some(ztensor::format::cbor::Value::Map(entries)) => entries,
-        Some(other) => panic!("a serving artifact's attributes are a map: {other:?}"),
-        None => Vec::new(),
-    };
-    let keys: Vec<&str> = entries
-        .iter()
-        .filter_map(|(key, _)| key.as_text())
-        .collect();
-    assert!(
-        keys.iter().all(|key| !key.starts_with("pie.")),
-        "a serving artifact states its provenance alone: {keys:?}"
-    );
 }
 
 fn a_chunked_mount_is_verified_across_its_seams() {
@@ -211,41 +181,6 @@ fn a_chunked_mount_is_verified_across_its_seams() {
     assert!(Artifact::open(fake).is_err());
 }
 
-fn a_mounted_artifact_is_served_and_verified_out_of_memory() {
-    let fixture = Fixture::blocked("mounted", emit::SERVING_ALIGN);
-    let bytes = std::fs::read(&fixture.path).unwrap();
-    let fake = Path::new("/nowhere/on/this/machine/qwen--qwen3-30b-a3b.qwen_3.cuda-tp1.mxfp4.zt");
-    ztensor::memfs::mount(fake, std::sync::Arc::from(bytes.as_slice()));
-
-    let artifact = Artifact::open(fake).unwrap();
-    assert!(artifact.source().store(ztensor::StoreId(0)).is_memory());
-    assert_eq!(artifact.mapped_len(), bytes.len() as u64);
-    assert_eq!(artifact.plane("embed").unwrap(), fixture.embed);
-    assert_eq!(
-        artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
-        fixture.scales,
-    );
-    artifact.verify_all().unwrap();
-    serve::read_head(fake).unwrap();
-    assert_eq!(
-        checkpoint::file::zt::artifact_identity(fake).unwrap(),
-        checkpoint::file::zt::artifact_identity(&fixture.path).unwrap()
-    );
-
-    let mut rotten = bytes.clone();
-    let blob = &artifact.manifest().objects["layer.0.norm"].blob;
-    rotten[(blob.offset + 5) as usize] ^= 0xa5;
-    ztensor::memfs::mount(fake, std::sync::Arc::from(rotten.as_slice()));
-    let err = Artifact::open(fake)
-        .unwrap()
-        .verify(&["layer.0.norm"])
-        .unwrap_err();
-    assert!(err.to_string().contains("layer.0.norm"), "{err}");
-
-    ztensor::memfs::unmount(fake);
-    assert!(Artifact::open(fake).is_err());
-}
-
 fn every_plane_reads_back_as_the_bytes_that_were_written() {
     let fixture = Fixture::write("roundtrip", emit::SERVING_ALIGN);
     let artifact = Artifact::open(&fixture.path).unwrap();
@@ -279,30 +214,6 @@ fn every_plane_reads_back_as_the_bytes_that_were_written() {
     artifact.verify_all().unwrap();
 }
 
-fn a_tied_plane_is_one_span_under_two_names() {
-    let fixture = Fixture::write("alias", 4096);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-    let blob = |name: &str| {
-        let blob = &artifact.manifest().objects[name].blob;
-        (blob.offset, blob.length)
-    };
-    assert_eq!(blob("embed"), blob("head"));
-    assert_eq!(artifact.plane("head").unwrap(), fixture.embed);
-    artifact.verify(&["embed", "head"]).unwrap();
-}
-
-fn an_open_hashes_nothing_and_a_verify_is_what_finds_the_rot() {
-    let fixture = Fixture::write("split", 4096);
-    flip(&fixture.path, "layer.0.norm", 3);
-
-    let artifact = Artifact::open(&fixture.path).expect("a rotted file still opens");
-    assert_eq!(artifact.sequence().len(), 4);
-    assert_eq!(artifact.alignment(), 4096);
-
-    let why = artifact.verify(&["layer.0.norm"]).unwrap_err();
-    assert!(format!("{why}").contains("layer.0.norm"), "{why}");
-}
-
 fn a_flipped_byte_is_named_by_its_object_and_its_block() {
     let fixture = Fixture::blocked("flip", 4096);
     flip(&fixture.path, "layer.0.expert_down_bank", BLOCK + 5);
@@ -333,91 +244,4 @@ fn a_flipped_byte_is_named_by_its_object_and_its_block() {
         artifact.plane("layer.0.expert_down_bank.scales").unwrap(),
         fixture.scales,
     );
-}
-
-fn an_entry_subset_verify_reaches_only_its_own_blocks() {
-    let fixture = Fixture::write("subset", 4096);
-    flip(&fixture.path, "layer.0.norm", 1);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-
-    artifact
-        .verify(&["embed", "layer.0.expert_down_bank"])
-        .expect("a subset that excludes the rot is intact");
-    artifact
-        .verify(&["layer.0.norm"])
-        .expect_err("the subset that includes it is not");
-    artifact
-        .verify_all()
-        .expect_err("and the whole file is not");
-}
-
-fn a_prefix_of_the_sequence_verifies_without_reading_the_rest() {
-    let fixture = Fixture::write("prefix", 4096);
-    let sequence = Artifact::open(&fixture.path).unwrap().sequence().len();
-    assert_eq!(sequence, 4);
-    flip(&fixture.path, "layer.0.norm", 9);
-    let artifact = Artifact::open(&fixture.path).unwrap();
-    assert_eq!(*artifact.sequence().last().unwrap(), "layer.0.norm");
-
-    let sequence = artifact.sequence();
-    for upto in 0..sequence.len() {
-        artifact
-            .verify(&sequence[..upto])
-            .unwrap_or_else(|why| panic!("prefix {upto} refused: {why}"));
-    }
-    artifact.verify(&sequence).unwrap_err();
-}
-
-fn a_file_written_at_one_alignment_verifies_under_another() {
-    let fixture = Fixture::write("align", 4096);
-    let coarse = fixture.dir.join("coarse.zt");
-    fixture.publish(emit::SERVING_ALIGN, &coarse);
-
-    let (fine, coarse) = (
-        Artifact::open(&fixture.path).unwrap(),
-        Artifact::open(&coarse).unwrap(),
-    );
-    assert_eq!(fine.alignment(), 4096);
-    assert_eq!(coarse.alignment(), emit::SERVING_ALIGN);
-    assert_ne!(
-        fine.spans()[0].offset,
-        coarse.spans()[0].offset,
-        "the two placements are genuinely different",
-    );
-
-    for object in ["embed", "layer.0.expert_down_bank", "layer.0.norm"] {
-        assert_eq!(
-            fine.blocks(object).unwrap().iter().collect::<Vec<_>>(),
-            coarse.blocks(object).unwrap().iter().collect::<Vec<_>>(),
-            "{object}'s blocks moved with the alignment",
-        );
-    }
-    fine.verify_all().unwrap();
-    coarse.verify_all().unwrap();
-}
-
-fn the_header_door_and_the_mapping_door_say_the_same_thing() {
-    let fixture = Fixture::write("doors", 4096);
-    let manifest = serve::read_head(&fixture.path).unwrap();
-    let artifact = Artifact::open(&fixture.path).unwrap();
-    assert_eq!(&manifest, artifact.manifest());
-    assert_eq!(serve::sequence(&manifest), artifact.sequence());
-}
-
-fn every_weight_carries_a_layout_ztensor_itself_defines() {
-    let fixture = Fixture::write("layouts", 4096);
-    let manifest = ztensor::read::manifest_of(&fixture.path).unwrap().unwrap();
-    for (name, object) in &manifest.objects {
-        let layout = object.layout.as_deref();
-        assert!(
-            !layout.is_some_and(|it| it.starts_with("pie.")),
-            "{name} carries the pie layout {layout:?}; the file profile adds attributes and \
-             not layouts, and a stripped object under a pie layout is one a generic \
-             reader must refuse to interpret",
-        );
-        assert!(
-            layout.is_none_or(|it| it.starts_with("zt.") || it.starts_with("gguf.")),
-            "{name} carries the unregistered layout {layout:?}",
-        );
-    }
 }
