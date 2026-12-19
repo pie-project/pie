@@ -238,10 +238,11 @@ pub(super) fn measure(
     depth: Depth,
     say: &mut dyn FnMut(&str),
 ) -> Result<Measured, String> {
-    measure_at(device, base, cores, SHAPES, &rows(depth), say)
+    measure_at(device, base, cores, SHAPES, &rows(depth), say, &mut |_| {})
 }
 
-/// [`measure`] over `shapes` at the row counts `grid`.
+/// [`measure`] over `shapes` at the row counts `grid`; `shape_done` runs
+/// after each measured shape, with its index.
 fn measure_at(
     device: &Context,
     base: &Profile,
@@ -249,6 +250,7 @@ fn measure_at(
     shapes: &[(u32, u32)],
     grid: &[u32],
     say: &mut dyn FnMut(&str),
+    shape_done: &mut dyn FnMut(usize),
 ) -> Result<Measured, String> {
     let family = device.family();
     let candidates = candidates(family);
@@ -289,10 +291,7 @@ fn measure_at(
             ));
             continue;
         }
-        // One shape's table: a binding holds its buffer, so a table kept
-        // across the shapes held every shape's copies, activations and
-        // product until the last was measured (5.4 GB at a load of
-        // Qwen3.5-0.8B, past what the model then serves at).
+        // One table per shape so its buffers drop before the next.
         let handles = Handles::new();
         let alloc = |bytes: u64| Buffer::zeroed(device, bytes).map_err(|e| e.to_string());
         // Activations for the widest row count, and their values.
@@ -444,6 +443,7 @@ fn measure_at(
             at + 1,
             shapes.len()
         ));
+        shape_done(at);
     }
     Ok(out)
 }
@@ -975,6 +975,7 @@ pub(crate) fn at_load(
             &lacking,
             &LOAD_ROWS,
             &mut |_| {},
+            &mut |_| {},
         ) {
             Ok(m) => m,
             Err(why) => {
@@ -1104,11 +1105,8 @@ mod tests {
             device.cores(),
             &[(n, k), (n, k)],
             &grid,
-            &mut |line| {
-                if line.contains(" shapes (") {
-                    held.push(device.allocated());
-                }
-            },
+            &mut |_| {},
+            &mut |_| held.push(device.allocated()),
         )
         .expect("measures");
         let [first, second] = held[..] else {
