@@ -191,9 +191,12 @@ mod tests {
     ];
 
     /// A split, a part and each kind of drafter, each on a small program that
-    /// has it.
+    /// has it; and DeepSeek V4.1, whose window keys (no head-normed query
+    /// beside them, and its DSpark stages' alone) a program's default size
+    /// does not trace.
     #[cfg(feature = "device")]
     const ROWS: &[&str] = &[
+        "deepseek4(size=v4p1_flash)-bf16-kv-bf16",
         "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
         "qwen35(size=d9b)-vision-u4g64-kv-bf16",
         "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
