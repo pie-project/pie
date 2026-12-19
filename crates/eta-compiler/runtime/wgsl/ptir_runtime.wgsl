@@ -28,6 +28,9 @@ const CFG_OP_COUNT : u32 = 2u;
 const CFG_SEAT_AT : u32 = 4u;
 const CFG_SEAT_END : u32 = 5u;
 const CFG_SEAT_DTYPE : u32 = 6u;
+// Whether the stage reads a value where it lies: its op params are
+// followed by a chain table (b_chain), else no load consults one.
+const CFG_CHAINS : u32 = 7u;
 
 // The fault classes this runtime writes (eta-compiler codegen::fault).
 const OUT_OF_BOUNDS : u32 = 0xB5u;
@@ -292,12 +295,22 @@ fn seat_f(i : u32) -> f32 {
 const CHAIN_REGISTERS : u32 = 16u;
 const CHAIN_REGISTER : u32 = 0x80000000u;
 const CHAIN_ENTRY_WORDS : u32 = 5u;
+// What an entry computes (its second word's high half; the low half its
+// step's selector), as eta_compiler codegen::wgsl_rows::ChainKind numbers.
+const CHAIN_COPY : u32 = 0u;
+const CHAIN_SEAT : u32 = 1u;
+const CHAIN_UNARY : u32 = 2u;
+const CHAIN_ARITH : u32 = 3u;
+const CHAIN_COMPARE : u32 = 4u;
+const CHAIN_LOGIC : u32 = 5u;
+const CHAIN_SELECT : u32 = 6u;
+const CHAIN_BROADCAST : u32 = 7u;
 
 // An operand of a chain's entry: a register, or a stored value read at the
 // element its op reads (a broadcast's source by bcast_src, any other
 // operand by pick), as the op's own step reads it.
-fn chain_load(r : u32, tag : u32, o : u32, i : u32) -> f32 {
-  if (tag == 0x38u) { return ls_f(r, bcast_src(r, o, i)); }
+fn chain_load(r : u32, kind : u32, o : u32, i : u32) -> f32 {
+  if (kind == CHAIN_BROADCAST) { return ls_f(r, bcast_src(r, o, i)); }
   return ls_f(r, pick(d_len(r), i));
 }
 
@@ -313,8 +326,8 @@ fn chain_eval(k : u32, i : u32) -> f32 {
   for (var e : u32 = 0u; e < n; e = e + 1u) {
     let w = at + 1u + e * CHAIN_ENTRY_WORDS;
     let p = tables[w];
-    let which = tables[w + 1u];
-    let tag = p_tag(p);
+    let which = tables[w + 1u] & 0xFFFFu;
+    let kind = tables[w + 1u] >> 16u;
     let o = p_o0(p);
     var xs = array<f32, 3>(0.0, 0.0, 0.0);
     for (var k2 : u32 = 0u; k2 < 3u; k2 = k2 + 1u) {
@@ -322,26 +335,26 @@ fn chain_eval(k : u32, i : u32) -> f32 {
       if (r == 0xFFFFFFFFu) { continue; }
       if ((r & CHAIN_REGISTER) != 0u) {
         xs[k2] = regs[min(r & ~CHAIN_REGISTER, CHAIN_REGISTERS - 1u)];
-      } else if (tag != 0xA0u) {
-        xs[k2] = chain_load(r, tag, o, i);
+      } else if (kind != CHAIN_SEAT) {
+        xs[k2] = chain_load(r, kind, o, i);
       }
     }
     let out_bool = d_dtype(o) == DT_BOOL;
     var y = xs[0];
-    if (tag == 0xA0u) {
+    if (kind == CHAIN_SEAT) {
       y = seat_f(i);
-    } else if (tag >= 0x01u && tag <= 0x0Bu) {
+    } else if (kind == CHAIN_UNARY) {
       if (out_bool) { y = chain_bool(xs[0] != 0.0); } else { y = unary_of(which, xs[0]); }
-    } else if ((tag >= 0x10u && tag <= 0x15u) || tag == 0x1Fu) {
+    } else if (kind == CHAIN_ARITH) {
       y = arith_f(which, xs[0], xs[1]);
-    } else if (tag >= 0x16u && tag <= 0x1Bu) {
+    } else if (kind == CHAIN_COMPARE) {
       y = chain_bool(cmp_f(which, xs[0], xs[1]));
-    } else if (tag >= 0x1Cu && tag <= 0x1Eu) {
+    } else if (kind == CHAIN_LOGIC) {
       let a = chain_true(xs[0]);
       if (which == 2u) { y = chain_bool(!a); }
       else if (which == 0u) { y = chain_bool(a && chain_true(xs[1])); }
       else { y = chain_bool(a || chain_true(xs[1])); }
-    } else if (tag == 0x20u) {
+    } else if (kind == CHAIN_SELECT) {
       y = select(xs[2], xs[1], chain_true(xs[0]));
       if (out_bool) { y = chain_bool(chain_true(y)); }
     } else if (out_bool) {
@@ -832,12 +845,12 @@ const RED_PARTS : u32 = 32u;
 
 // The groups of a row the first level writes, which the levels above read:
 // the reduction's temporary cells a row (wgsl::temporary_bytes).
-fn red_stride_k(len : u32, kind : u32) -> u32 {
+fn red_stride_k(len : u32) -> u32 {
   return min(len, RED_PARTS);
 }
 
 // The values a row has left before level `level`.
-fn red_n_in(len : u32, kind : u32, level : u32) -> u32 {
+fn red_n_in(len : u32, level : u32) -> u32 {
   var n = len;
   for (var l : u32 = 0u; l < level; l = l + 1u) {
     if (l == 0u) { n = min(n, RED_PARTS); } else { n = (n + 31u) / 32u; }
@@ -893,7 +906,7 @@ fn red_level0(p : u32, kind : u32) {
   let len = rows_uniform(d_len(a) / rows);
   let grid = rows_grid();
   if (len <= 1u) { return; }
-  let n_out = red_stride_k(len, kind);
+  let n_out = red_stride_k(len);
   let arg = kind == RED_ARGMAX || kind == RED_GUMBEL;
   var seed : U64;
   if (kind == RED_GUMBEL) { seed = gumbel_seed(p); }
@@ -935,8 +948,8 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
   let a = p_a0(p);
   let rows = rows_of(a);
   let len = d_len(a) / max(rows, 1u);
-  let stride = red_stride_k(len, kind);
-  let n_in = red_n_in(len, kind, level);
+  let stride = red_stride_k(len);
+  let n_in = red_n_in(len, level);
   if (n_in <= 1u) { return; }
   let fan = 32u;
   let n_out = (n_in + fan - 1u) / fan;
@@ -949,7 +962,7 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
     let count = min(fan, n_in - c * fan);
     for (var k : u32 = 0u; k < 32u; k = k + 1u) {
       vs[k] = red_identity(kind);
-      ix[k] = 0u;
+      ix[k] = RED_NONE;
       if (k < count) {
         let at = c * fan + k;
         let cell = tmp_v(row, stride, at, red_read_buf(level), rows * stride);
@@ -961,8 +974,10 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
     for (var off : u32 = 16u; off >= 1u; off = off / 2u) {
       for (var lane : u32 = 0u; lane < off; lane = lane + 1u) {
         if (kind == RED_ARGMAX || kind == RED_GUMBEL) {
-          let takes = arg_takes(vs[lane], ix[lane], vs[lane + off], ix[lane + off], level, count, lane, off);
-          if (takes) { vs[lane] = vs[lane + off]; ix[lane] = ix[lane + off]; }
+          if (red_arg_over(vs[lane], ix[lane], vs[lane + off], ix[lane + off])) {
+            vs[lane] = vs[lane + off];
+            ix[lane] = ix[lane + off];
+          }
         } else {
           vs[lane] = red_combine(kind, vs[lane], vs[lane + off]);
         }
@@ -975,21 +990,12 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
   }
 }
 
-fn arg_takes(lv : f32, li : u32, rv : f32, ri : u32, level : u32, count : u32, lane : u32, off : u32) -> bool {
-  if (lane + off >= count) { return false; }
-  let lnan = f32_is_nan(lv);
-  let rnan = f32_is_nan(rv);
-  if (rnan) { return false; }
-  if (lnan) { return true; }
-  return rv > lv || (rv == lv && ri < li);
-}
-
 fn op_reduce_finish(p : u32, kind : u32) {
   let a = p_a0(p);
   let o = p_o0(p);
   let rows = rows_of(a);
   let len = d_len(a) / max(rows, 1u);
-  let stride = red_stride_k(len, kind);
+  let stride = red_stride_k(len);
   for (var row : u32 = tid; row < rows; row = row + lanes) {
     var v : f32;
     var idx : u32;
@@ -1004,7 +1010,7 @@ fn op_reduce_finish(p : u32, kind : u32) {
 
       var last : u32 = 0u;
       for (var l : u32 = 0u; l < PTIR_REDUCE_LEVELS; l = l + 1u) {
-        if (red_n_in(len, kind, l) <= 1u) { break; }
+        if (red_n_in(len, l) <= 1u) { break; }
         last = l;
       }
       let cell = tmp_v(row, stride, 0u, red_write_buf(last), rows * stride);

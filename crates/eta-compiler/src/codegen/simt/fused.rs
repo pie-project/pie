@@ -693,6 +693,7 @@ pub fn emit_fused_region(
     entry_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &super::rows::Rows,
 ) -> Result<String, EmitError> {
     if !valid_identifier(entry_name) {
         return Err(EmitError::EntryNameNotCIdentifier(EmitterKind::CudaFused));
@@ -866,7 +867,6 @@ pub fn emit_fused_region(
     let direct_topk = analyze_direct_topk(stage);
     // The values read where they lie this kernel evaluates: their lambdas
     // go here, once its streams have asked for them.
-    let rows = super::rows::Rows::of(stage);
     let lambdas_at = source.len();
     let streams = row_parallel.then(|| {
         let mut streams = super::stream::Streams::new(
@@ -930,10 +930,11 @@ pub fn emit_fused_region(
             let width = stage.normalized.value_types[op.args[0] as usize]
                 .dims
                 .last()
-                .map_or(0, |dim| match dim {
-                    Dimension::Static(width) => *width,
-                    _ => 0,
-                });
+                .and_then(|dim| match dim {
+                    Dimension::Static(width) => Some(*width),
+                    _ => None,
+                })
+                .expect("a value read where it lies has a static row (`rows::plane_of`)");
             let row = if split { "ptir_row" } else { "lane_row" };
             let _ = writeln!(
                 source,

@@ -32,9 +32,10 @@ pub fn emit_region(
     entry_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &rows::Rows,
 ) -> Result<String, EmitError> {
     if is_order_region(stage, region) {
-        return emit_order_region(dialect, entry_name, stage, region);
+        return emit_order_region(dialect, entry_name, stage, region, rows);
     }
     if is_scan_region(stage, region) {
         return emit_scan_region(dialect, entry_name, stage, region);
@@ -45,5 +46,5 @@ pub fn emit_region(
     if sampler::is_sampler_region(stage, region) {
         return sampler::emit_sampler_region(dialect, entry_name, stage, region);
     }
-    emit_fused_region(dialect, entry_name, stage, region)
+    emit_fused_region(dialect, entry_name, stage, region, rows)
 }

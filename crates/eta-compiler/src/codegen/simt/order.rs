@@ -828,6 +828,7 @@ pub fn emit_order_region(
     entry_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &super::rows::Rows,
 ) -> Result<String, EmitError> {
     if !valid_identifier(entry_name) {
         return Err(EmitError::EntryNameNotCIdentifier(EmitterKind::CudaOrder));
@@ -926,7 +927,6 @@ pub fn emit_order_region(
         );
         // A row read where it lies ([`super::rows::Rows`]): each element
         // evaluated where the select reads it.
-        let rows = super::rows::Rows::of(stage);
         match rows
             .read_in_place(order.args[0])
             .filter(|_| direct.is_none())

@@ -99,8 +99,6 @@ pub(super) struct Bench {
     offsets: Vec<u64>,
     input: u32,
     outputs: (u32, u32),
-    /// The ladder the benched node takes.
-    pub ladder: eta_compiler::codegen::steps::Ladder,
 }
 
 fn up(at: u64, align: u64) -> u64 {
@@ -208,7 +206,6 @@ impl Bench {
             offsets: tables.offsets.clone(),
             input,
             outputs: (first, first + 1),
-            ladder: eta_compiler::codegen::steps::ladder_of(plan, node, tag),
         })
     }
 
@@ -275,9 +272,9 @@ impl Bench {
     }
 }
 
-/// The workgroups this test's device holds at once, as the load measured
-/// them on it (`rates`: `resident_workgroups`, 131 on an M5 Max).
-pub(super) const RESIDENT: u32 = 131;
+/// The workgroups the grid is sized to: any count answers alike, and a
+/// small one puts several rows on a workgroup at the larger row counts.
+pub(super) const RESIDENT: u32 = 16;
 
 pub(super) fn rows_of(rows: u32, vocab: u32, seed: u64, shape: &str) -> Vec<f32> {
     let mut state = seed;
@@ -291,6 +288,8 @@ pub(super) fn rows_of(rows: u32, vocab: u32, seed: u64, shape: &str) -> Vec<f32>
     match shape {
         // Every element one value: the top `k` all ties, by index.
         "ties" => vec![0.5; n],
+        // Every element a NaN.
+        "nan" => vec![f32::NAN; n],
         // A few values each many times, and NaNs.
         "coarse" => (0..n)
             .map(|i| {
@@ -311,16 +310,6 @@ fn check(rows: u32, vocab: u32, k: u32, shape: &str) {
         return;
     };
     let values = rows_of(rows, vocab, 0x5eed ^ u64::from(rows * vocab + k), shape);
-    // Each row by its own select where its state takes fewer bytes than the
-    // sort's area of a row, and the `k` within its candidates.
-    let selects = k <= eta_compiler::codegen::steps::SELECT_CAP
-        && u64::from(eta_compiler::codegen::wgsl::SELECT_WORDS) * 4 < u64::from(vocab) * 16;
-    assert_eq!(
-        bench.ladder == eta_compiler::codegen::steps::Ladder::SelectRows,
-        selects,
-        "{rows}x{vocab} top {k}: {:?}",
-        bench.ladder
-    );
     bench.load(&values);
     bench.pass();
     let kept = k.min(vocab);

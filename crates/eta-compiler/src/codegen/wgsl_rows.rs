@@ -41,7 +41,9 @@ use eta_ir::Dtype;
 use eta_ir::artifact::{Dimension, LaunchOp, LaunchStagePlan, SymbolicExtent};
 use eta_ir::op::tags;
 
+use crate::codegen::rows::{plane_of, same_plane, single};
 use crate::codegen::steps::{Call, plain_of};
+use crate::codegen::wgsl_analysis::result_bases;
 
 /// The values a chain's evaluation keeps an element of at once: the
 /// runtime's register file (`CHAIN_REGISTERS` in it), a chain's length
@@ -54,6 +56,9 @@ pub const CHAIN_REGISTERS: usize = 16;
 pub const CFG_SEAT_AT: u32 = 4;
 pub const CFG_SEAT_END: u32 = 5;
 pub const CFG_SEAT_DTYPE: u32 = 6;
+/// The config table's word stating that the stage reads a value where it
+/// lies, so its steps consult the chain table ([`Rows::table`]).
+pub const CFG_CHAINS: u32 = 7;
 
 /// The bind group the steps read the seat through (binding 0 of it): beside
 /// the runtime's own group 0, which a backend caches per segment.
@@ -63,9 +68,51 @@ pub const SEAT_GROUP: u32 = 1;
 /// the register), not a stored value.
 pub const CHAIN_REGISTER: u32 = 0x8000_0000;
 
-/// The words of a chain's entry: its node, its step's selector, its three
-/// operands.
+/// The words of a chain's entry: its node, what it computes and its
+/// step's selector ([`ChainKind::word`]), its three operands.
 pub const CHAIN_ENTRY_WORDS: usize = 5;
+
+/// What a chain's entry computes, as the runtime's `chain_eval` branches
+/// (its `CHAIN_*` numbers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ChainKind {
+    /// A reshape: its source's element.
+    Copy = 0,
+    /// The seated output's element (`seat_f`).
+    Seat = 1,
+    Unary = 2,
+    Arith = 3,
+    Compare = 4,
+    Logic = 5,
+    Select = 6,
+    /// Its source's element along the row (`bcast_src`).
+    Broadcast = 7,
+}
+
+impl ChainKind {
+    /// The kind of node `tag`'s entry, and its step's selector.
+    #[must_use]
+    pub fn of(tag: u8) -> (Self, u32) {
+        match (tag, plain_of(tag)) {
+            (tags::OUTPUT, _) => (Self::Seat, 0),
+            (_, Some((Call::Unary, which))) => (Self::Unary, which),
+            (_, Some((Call::Arith, which))) => (Self::Arith, which),
+            (_, Some((Call::Compare, which))) => (Self::Compare, which),
+            (_, Some((Call::Logic, which))) => (Self::Logic, which),
+            (_, Some((Call::Select, which))) => (Self::Select, which),
+            (_, Some((Call::Broadcast, which))) => (Self::Broadcast, which),
+            (_, Some((_, which))) => (Self::Copy, which),
+            (_, None) => (Self::Copy, 0),
+        }
+    }
+
+    /// An entry's second word: the kind over the selector.
+    #[must_use]
+    pub fn word(self, selector: u32) -> u32 {
+        ((self as u32) << 16) | (selector & 0xFFFF)
+    }
+}
 
 /// The values of a stage read where they lie, by the node computing each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,7 +127,7 @@ impl Rows {
     /// The values `plan` reads where they lie (the module's rule).
     #[must_use]
     pub fn of(plan: &LaunchStagePlan) -> Self {
-        let bases = result_bases(&plan.ops);
+        let bases = result_bases(plan);
         let types = &plan.value_types;
         let mut readers: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for (node, op) in plan.ops.iter().enumerate() {
@@ -218,11 +265,11 @@ impl Rows {
     /// value (0 for one stored, else its program's first word, counted
     /// from the table's), then each program: its entries' count, and an
     /// entry ([`CHAIN_ENTRY_WORDS`]) a node of its chain in order: the
-    /// node, its step's selector, and each operand, a register
+    /// node, its kind and step's selector, and each operand, a register
     /// ([`CHAIN_REGISTER`] and the entry computing it) or the stored value.
     #[must_use]
     pub fn table(&self, plan: &LaunchStagePlan) -> Vec<u32> {
-        let bases = result_bases(&plan.ops);
+        let bases = result_bases(plan);
         let mut words = alloc::vec![0u32; plan.value_types.len()];
         for value in self.producer.keys().copied() {
             let chain = self.chain(plan, value);
@@ -233,9 +280,9 @@ impl Rows {
             words.push(u32::try_from(chain.len()).unwrap_or(u32::MAX));
             for &node in &chain {
                 let op = &plan.ops[node];
-                let selector = plain_of(op.tag).map_or(0, |(_, selector)| selector);
+                let (kind, selector) = ChainKind::of(op.tag);
                 words.push(u32::try_from(node).unwrap_or(u32::MAX));
-                words.push(selector);
+                words.push(kind.word(selector));
                 for k in 0..3 {
                     let word = op.args.get(k).map_or(u32::MAX, |&arg| {
                         match chain.iter().position(|&n| bases[n] == arg) {
@@ -258,52 +305,6 @@ impl Rows {
     pub fn table_words(plan: &LaunchStagePlan) -> usize {
         Self::of(plan).table(plan).len()
     }
-}
-
-/// Each node's first result.
-fn result_bases(ops: &[LaunchOp]) -> Vec<u32> {
-    let mut base = 0u32;
-    ops.iter()
-        .map(|op| {
-            let at = base;
-            base += u32::from(op.result_count);
-            at
-        })
-        .collect()
-}
-
-/// A value's rows and the elements of a row, where it is a plane of rows
-/// more than one element wide.
-fn plane_of(axes: &[Dimension]) -> Option<(Dimension, u32)> {
-    match axes[..] {
-        [rows, Dimension::Static(width)] if width > 1 => Some((rows, width)),
-        _ => None,
-    }
-}
-
-/// Whether two row counts are one: equal, or one of them the bind's.
-fn same_rows(a: Dimension, b: Dimension) -> bool {
-    a == b || matches!(a, Dimension::Symbolic(_)) || matches!(b, Dimension::Symbolic(_))
-}
-
-fn same_plane(types: &[eta_ir::artifact::LaunchPlanValue], value: u32, of: u32) -> bool {
-    let (Some(a), Some(b)) = (
-        types.get(value as usize).and_then(|ty| plane_of(&ty.axes)),
-        types.get(of as usize).and_then(|ty| plane_of(&ty.axes)),
-    ) else {
-        return false;
-    };
-    a.1 == b.1 && same_rows(a.0, b.0)
-}
-
-/// Whether `value` holds one element: an elementwise step reads it at 0
-/// (`pick`).
-fn single(types: &[eta_ir::artifact::LaunchPlanValue], value: u32) -> bool {
-    types.get(value as usize).is_some_and(|ty| {
-        ty.axes
-            .iter()
-            .all(|&dimension| dimension == Dimension::Static(1))
-    })
 }
 
 fn is_float(types: &[eta_ir::artifact::LaunchPlanValue], value: u32) -> bool {

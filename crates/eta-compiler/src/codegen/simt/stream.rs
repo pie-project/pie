@@ -1892,7 +1892,10 @@ pub(super) fn emit_stream(
 /// four-element (vector) or one-element (scalar) steps of the row from
 /// `lo` to `hi`, a lane past the row keeping what it computes to itself;
 /// after each tile, the block folds the runs of chunks it completed
-/// (`body.runs`). A split row's stretch starts on a run.
+/// (`body.runs`). A split row's stretch starts on a run. The block's width
+/// must be a power of two (the host asserts it): a tile then starts and ends
+/// on a run or within one, and the chunks pending in the ring
+/// ([`TILE_CHUNKS`]) are never overwritten before their run folds.
 fn emit_tiles(s: &mut String, body: &Bodies, lo: &str, hi: &str) {
     let lo = lo.trim_end_matches(" + ");
     let lo = if lo.is_empty() { "0u" } else { lo };
@@ -2136,17 +2139,9 @@ fn unnamed_values(
 /// registers, the results of the nodes it leaves out and the reshapes it
 /// reads as their sources, and what a sampler region's kernel leaves
 /// untouched.
+/// `rows` is the stage's values read where they lie.
 #[must_use]
-pub fn spent_values(stage: &CompiledStage, region: &Region) -> Vec<u32> {
-    spent_values_with(stage, region, &super::rows::Rows::of(stage))
-}
-
-/// [`spent_values`], `rows` the stage's values read where they lie.
-pub(super) fn spent_values_with(
-    stage: &CompiledStage,
-    region: &Region,
-    rows: &super::rows::Rows,
-) -> Vec<u32> {
+pub fn spent_values(stage: &CompiledStage, region: &Region, rows: &super::rows::Rows) -> Vec<u32> {
     if region.kind != crate::plan::RegionKind::Generated {
         return super::sampler::untouched_values(stage, region);
     }

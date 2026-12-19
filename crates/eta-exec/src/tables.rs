@@ -34,7 +34,10 @@ pub struct Cfg {
     /// each pass ([`seat_window`]); zero where the stage seats none
     /// (`eta_compiler::codegen::wgsl_rows`).
     pub seat: [u32; 3],
-    pub pad: u32,
+    /// 1 where the stage reads a value where it lies, so its steps consult
+    /// the chain table past its op params
+    /// ([`wgsl_rows::CFG_CHAINS`]); else 0.
+    pub chains: u32,
 }
 
 const _: () = assert!(size_of::<Cfg>() == 32);
@@ -67,7 +70,7 @@ impl Cfg {
             self.seat[0],
             self.seat[1],
             self.seat[2],
-            self.pad,
+            self.chains,
         ])
     }
 }
@@ -83,6 +86,15 @@ pub fn seat_window(at: u32, end: u32, dtype: u32) -> Vec<u8> {
     words_le(&[at, end, dtype])
 }
 
+/// A launched node's run: its tag, its first argument and whether it
+/// selects every row ([`steps::Ladder::SelectRows`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Run {
+    pub tag: u8,
+    pub argument: Option<u32>,
+    pub select_rows: bool,
+}
+
 /// How a stage runs here, which its scratch is laid over: the emitted
 /// WGSL launches one op after another in the stage's order, each alone in
 /// its launch; the host writes a root's bytes before the first and reads
@@ -94,7 +106,7 @@ pub struct Stepping {
     /// Each launched node's tag, first argument and whether it selects
     /// every row ([`steps::Ladder::SelectRows`]), what it keeps in the
     /// temporary area is stated over ([`wgsl::temporary_bytes`]).
-    pub runs: Vec<(u8, Option<u32>, bool)>,
+    pub runs: Vec<Run>,
     /// The other nodes: boundary ops and reshapes their source covers.
     pub idle: Vec<u32>,
     /// What the host may write before the first launch: an output's, a
@@ -165,8 +177,12 @@ impl Stepping {
             .iter()
             .filter_map(|&node| Some((node as usize, plan.ops.get(node as usize)?)))
             .map(|(node, op)| {
-                let rows = steps::ladder_of(plan, node, op.tag) == steps::Ladder::SelectRows;
-                (op.tag, op.args.first().copied(), rows)
+                let select_rows = steps::ladder_of(plan, node, op.tag) == steps::Ladder::SelectRows;
+                Run {
+                    tag: op.tag,
+                    argument: op.args.first().copied(),
+                    select_rows,
+                }
             })
             .collect();
         stepping.launched = launched;
@@ -182,9 +198,13 @@ impl Stepping {
     /// nothing below. No area is the stage's.
     #[must_use]
     pub fn launches(&self, descriptors: &[ValueDesc]) -> Launches<'_> {
-        let keeps = |&(tag, argument, rows): &(u8, Option<u32>, bool)| {
+        let keeps = |&Run {
+                         tag,
+                         argument,
+                         select_rows,
+                     }: &Run| {
             let argument = argument.and_then(|argument| descriptors.get(argument as usize));
-            if rows {
+            if select_rows {
                 let rows = argument.map_or(1, |argument| u64::from(argument.rows.max(1)));
                 return Some(Keeps {
                     reserve: 0,
@@ -260,6 +280,10 @@ pub fn program_table_sizes(plans: &[LaunchStagePlan]) -> Vec<u64> {
 pub struct StageTables {
     pub descriptors: Vec<ValueDesc>,
     pub offsets: Vec<u64>,
+    /// Each value's bytes of the heap: its descriptor's, but 0 for a value
+    /// read where it lies ([`wgsl_rows`]), whose descriptor states the plane
+    /// it stands for, and the seated output, whose rows lie in the seat.
+    pub bytes: Vec<u64>,
     /// Each op's temporary area's first word in the heap, 0 where it keeps
     /// none: what its steps' uniforms carry (`StepUniform::area`).
     pub areas: Vec<u32>,
@@ -308,8 +332,9 @@ pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTa
     }
     // The chain table, past the op params where the runtime reads it from
     // (`b_chain`: the params' base past `op_count` of them).
+    let rows = wgsl_rows::Rows::of(plan);
     params.resize(plan.ops.len() * size_of::<OpParams>(), 0);
-    params.extend(words_le(&wgsl_rows::Rows::of(plan).table(plan)));
+    params.extend(words_le(&rows.table(plan)));
     // Each node's area where it keeps one ([`Stepping::launches`]), else
     // none: a node that keeps none reads no area. Its steps' records carry
     // it (`StepUniform::area`).
@@ -339,10 +364,17 @@ pub fn stage_tables(plan: &LaunchStagePlan, extents: &Extents) -> Result<StageTa
         lane: 0,
         heap_words: word("heap words", heap / 4)?,
         seat: [0; 3],
-        pad: 0,
+        chains: u32::from(!rows.is_empty()),
     };
+    let mut bytes: Vec<u64> = descriptors.iter().map(ValueDesc::device_bytes).collect();
+    for value in rows.values() {
+        if let Some(laid) = bytes.get_mut(value as usize) {
+            *laid = 0;
+        }
+    }
     Ok(StageTables {
         descriptors,
+        bytes,
         tables: [
             sized(descs, 0)?,
             sized(params, 1)?,

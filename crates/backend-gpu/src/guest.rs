@@ -551,6 +551,22 @@ mod tests {
         }
     }
 
+    /// A scoring epilogue of `len` rows of `vocab`, bound and laid out at
+    /// those rows.
+    fn scoring(vocab: u32, len: u32) -> (LaunchPackage, eta_exec::tables::StageTables) {
+        let traced = shipped::score(vocab, len);
+        let package = shipped::package(&traced, vocab);
+        let extents = Extents {
+            sampled_rows: len,
+            row_count: len,
+            token_count: len,
+            ..Extents::default()
+        };
+        let tables =
+            session::stage_tables(&package.plans[0], &extents).expect("the stage lays out");
+        (package, tables)
+    }
+
     /// A scoring epilogue (prompt logprobs: the log-softmax of the logits,
     /// each row's chosen token's logprob and rank, its likeliest token)
     /// reads each value of its vocabulary where it lies
@@ -562,16 +578,8 @@ mod tests {
     fn a_scoring_epilogue_lays_no_value_of_its_vocabulary() {
         let vocab = 248_320;
         let len = 40u32;
-        let traced = shipped::score(vocab, len);
-        let package = shipped::package(&traced, vocab);
+        let (package, tables) = scoring(vocab, len);
         let plan = &package.plans[0];
-        let extents = Extents {
-            sampled_rows: len,
-            row_count: len,
-            token_count: len,
-            ..Extents::default()
-        };
-        let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
         let stepping = session::Stepping::of(plan);
         let launches = stepping.launches(&tables.descriptors);
         let lifetimes = eta_exec::value_lifetimes(plan, &launches).expect("lifetimes");
@@ -590,30 +598,20 @@ mod tests {
         );
     }
 
-    /// Every value of a scoring stage a bind checks against its heap lies
-    /// inside it: those read where they lie and the seated output stand for
-    /// planes of the vocabulary and lie in no heap
-    /// (`session::heap_values`), a heap that is smaller than such a plane
-    /// once no step keeps one.
+    /// Every value of a scoring stage lies inside its heap: those read where
+    /// they lie and the seated output stand for planes of the vocabulary and
+    /// take no bytes of it (`StageTables::bytes`), a heap that is smaller
+    /// than such a plane once no step keeps one.
     #[test]
-    fn a_scoring_stages_heap_values_lie_in_its_heap() {
+    fn a_scoring_stages_values_lie_in_its_heap() {
         for (vocab, len) in [(151_936u32, 40u32), (248_320, 8), (262_144, 64)] {
-            let traced = shipped::score(vocab, len);
-            let package = shipped::package(&traced, vocab);
-            let plan = &package.plans[0];
-            let extents = Extents {
-                sampled_rows: len,
-                row_count: len,
-                token_count: len,
-                ..Extents::default()
-            };
-            let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
-            let count = u32::try_from(tables.descriptors.len()).expect("a value count");
-            let values = session::heap_values(plan, count);
-            assert!(!values.is_empty());
-            for value in values {
-                let at = value as usize;
-                let end = tables.offsets[at] + tables.descriptors[at].device_bytes();
+            let (_, tables) = scoring(vocab, len);
+            assert!(
+                tables.bytes.contains(&0),
+                "{len} rows of {vocab}: a value laid nowhere"
+            );
+            for (value, (&at, &bytes)) in tables.offsets.iter().zip(&tables.bytes).enumerate() {
+                let end = at + bytes;
                 assert!(
                     end <= tables.scratch,
                     "{len} rows of {vocab}: value {value} ends at byte {end} of a heap of {}",
@@ -630,16 +628,8 @@ mod tests {
     #[test]
     fn a_scoring_stages_reductions_keep_32_partials_a_row() {
         let (vocab, len) = (248_320u32, 40u32);
-        let traced = shipped::score(vocab, len);
-        let package = shipped::package(&traced, vocab);
+        let (package, tables) = scoring(vocab, len);
         let plan = &package.plans[0];
-        let extents = Extents {
-            sampled_rows: len,
-            row_count: len,
-            token_count: len,
-            ..Extents::default()
-        };
-        let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
         let stepping = session::Stepping::of(plan);
         let launches = stepping.launches(&tables.descriptors);
         let partials = u64::from(len) * 32 * 16;
@@ -665,16 +655,8 @@ mod tests {
         let len = 40u32;
         let mut kept = Vec::new();
         for vocab in [151_936u32, 248_320] {
-            let traced = shipped::score(vocab, len);
-            let package = shipped::package(&traced, vocab);
+            let (package, tables) = scoring(vocab, len);
             let plan = &package.plans[0];
-            let extents = Extents {
-                sampled_rows: len,
-                row_count: len,
-                token_count: len,
-                ..Extents::default()
-            };
-            let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
             let stepping = session::Stepping::of(plan);
             let launches = stepping.launches(&tables.descriptors);
             let top = launches

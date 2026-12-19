@@ -468,6 +468,12 @@ impl Module {
                 }
             }
             let block_threads = launch_width(function);
+            // A reducing stream's tiles meet its runs of chunks only at a
+            // power-of-two width (`simt::stream::emit_tiles`'s ring).
+            assert!(
+                block_threads.is_power_of_two(),
+                "a block of {block_threads} threads"
+            );
             let mut resident: core::ffi::c_int = 0;
             // SAFETY: `function` was just resolved out of the loaded module;
             // `resident` is a live out-parameter.

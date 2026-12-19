@@ -36,7 +36,8 @@ use eta_ir::op::tags;
 
 use super::stream::{Streams, c_type, code, convert, formula, letter};
 use crate::codegen::op_view::{OpView, reads_readout_plane, result_bases};
-use crate::plan::{CompiledStage, Dimension, LibraryOp, Region, RegionKind, SymbolicType};
+use crate::codegen::rows::{Along, is_elementwise, per_row, plane_of, same_plane, single};
+use crate::plan::{CompiledStage, LibraryOp, Region, RegionKind, SymbolicType};
 
 /// The values of a stage read where they lie, by the node computing each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,7 +47,7 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// No value read where it lies: every value written, as before.
+    /// No value read where it lies: every value written.
     #[must_use]
     pub fn none() -> Self {
         Self::default()
@@ -151,7 +152,8 @@ impl Rows {
                     let value = bases[node];
                     let reads_another = ops[node].reads().any(|arg| {
                         !produced.contains(&arg)
-                            && (plane_of(&types[arg as usize]).is_some() || !written.contains(&arg))
+                            && (plane_of(&types[arg as usize].dims).is_some()
+                                || !written.contains(&arg))
                     });
                     let a_reader_writes = readers.get(&value).is_some_and(|readers| {
                         readers.iter().any(|&reader| {
@@ -264,7 +266,8 @@ impl Rows {
             if op.tag == tags::OUTPUT {
                 // The readout plane where it landed, as a stream reads the
                 // output's row (`intrinsic_read`), at the plane's row.
-                let width = plane_of(&types[value as usize]).map_or(0, |(_, width)| width);
+                let (_, width) = plane_of(&types[value as usize].dims)
+                    .expect("an output read where it lies is a plane (`plane_of`)");
                 let _ = writeln!(
                     text,
                     "  const m1_u32 ptir_ri{node} = dispatch_lane * {pitch}u + params[{node}u].intr;"
@@ -394,65 +397,8 @@ fn root_written(
         && home
             .get(&node)
             .is_some_and(|&index| stage.fused.regions[index].kind == RegionKind::Generated)
-        && !super::stream::spent_values_with(
-            stage,
-            &stage.fused.regions[home[&node]],
-            &Rows::none(),
-        )
-        .contains(&root)
-}
-
-/// Where a broadcast's source, or an op's operand, lies along the row of
-/// the plane `result`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Along {
-    /// One value a row.
-    Row,
-    /// One value for every row.
-    One,
-}
-
-/// How `source` lies along the `[rows, width]` plane `result`, where it is
-/// a row's value or one: its dims, padded to two with trailing ones as a
-/// broadcast aligns them, `[rows, 1]` or `[1, 1]`.
-fn per_row(types: &[SymbolicType], source: u32, result: u32) -> Option<Along> {
-    let source = types.get(source as usize)?;
-    let (rows, _) = plane_of(types.get(result as usize)?)?;
-    let one = Dimension::Static(1);
-    let dims: Vec<Dimension> = match source.dims.len() {
-        0 => alloc::vec![one, one],
-        1 => alloc::vec![source.dims[0], one],
-        2 => source.dims.clone(),
-        _ => return None,
-    };
-    match (dims[0], dims[1]) {
-        (first, last) if last == one && first == one => Some(Along::One),
-        (first, last) if last == one && same_rows(first, rows) => Some(Along::Row),
-        _ => None,
-    }
-}
-
-/// A value's rows and the elements of a row, where it is a plane of rows
-/// more than one element wide.
-fn plane_of(ty: &SymbolicType) -> Option<(Dimension, u32)> {
-    match ty.dims[..] {
-        [rows, Dimension::Static(width)] if width > 1 => Some((rows, width)),
-        _ => None,
-    }
-}
-
-/// Whether two row counts are one: equal, or one of them the bind's.
-fn same_rows(a: Dimension, b: Dimension) -> bool {
-    a == b || matches!(a, Dimension::Symbolic(_)) || matches!(b, Dimension::Symbolic(_))
-}
-
-/// Whether `value` holds one element.
-fn single(types: &[SymbolicType], value: u32) -> bool {
-    types.get(value as usize).is_some_and(|ty| {
-        ty.dims
-            .iter()
-            .all(|&dimension| dimension == Dimension::Static(1))
-    })
+        && !super::stream::spent_values(stage, &stage.fused.regions[home[&node]], &Rows::none())
+            .contains(&root)
 }
 
 /// Whether `op`, its result `value`, can be computed where it is read: a
@@ -468,53 +414,20 @@ fn computes_in_place(
     let Some(ty) = types.get(value as usize) else {
         return false;
     };
-    let Some(plane) = plane_of(ty) else {
+    if plane_of(&ty.dims).is_none() {
         return false;
-    };
+    }
     if op.results != 1 || !matches!(ty.dtype, Dtype::F32 | Dtype::Bool) {
         return false;
     }
-    let same_plane = |arg: u32| {
-        types
-            .get(arg as usize)
-            .and_then(plane_of)
-            .is_some_and(|(rows, width)| width == plane.1 && same_rows(rows, plane.0))
-    };
     let operands_fit = || {
         op.args
             .iter()
-            .all(|&arg| same_plane(arg) || single(types, arg))
+            .all(|&arg| same_plane(types, arg, value) || single(types, arg))
     };
     match op.tag {
         tags::OUTPUT => ty.dtype == Dtype::F32 && reads_readout_plane(stage, op, value),
-        tags::EXP
-        | tags::LOG
-        | tags::RECIP
-        | tags::SIN
-        | tags::COS
-        | tags::SQRT
-        | tags::RSQRT
-        | tags::NEG
-        | tags::ABS
-        | tags::SIGN
-        | tags::CAST
-        | tags::ADD
-        | tags::SUB
-        | tags::MUL
-        | tags::DIV
-        | tags::MAX_ELEM
-        | tags::MIN_ELEM
-        | tags::REM
-        | tags::GT
-        | tags::GE
-        | tags::EQ
-        | tags::NE
-        | tags::LT
-        | tags::LE
-        | tags::AND
-        | tags::OR
-        | tags::NOT
-        | tags::SELECT => operands_fit(),
+        tag if is_elementwise(tag) => operands_fit(),
         tags::BROADCAST => op
             .args
             .first()

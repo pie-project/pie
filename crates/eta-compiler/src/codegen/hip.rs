@@ -35,5 +35,11 @@ pub fn emit_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_region(DIALECT, entry_name, stage, region)
+    simt::emit_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }

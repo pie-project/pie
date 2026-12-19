@@ -2601,7 +2601,7 @@ mod tests {
     /// vocabulary: a long prompt's pass fits the lane's scratch.
     #[test]
     fn a_scoring_epilogue_writes_no_plane_of_its_vocabulary() {
-        // Qwen3.6's and GigaChat4's vocabularies, and a short and a long pass.
+        // Vocabularies of 248,320 and 128,256, and a short and a long pass.
         for vocab in [248_320u32, 128_256] {
             for read in [40u32, 512] {
                 let (_, package) = shipped::compiled(&shipped::score(vocab, read), vocab);

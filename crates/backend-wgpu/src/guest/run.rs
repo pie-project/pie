@@ -174,24 +174,9 @@ impl<'a> OnDevice<'a> {
                 // An output the stage reads where it lies takes no bytes:
                 // its steps read the seat over its rows' window.
                 if seated == Some(local) {
-                    let [(seat, values)] = rows[..] else {
-                        return Err(Fault::Program {
-                            at: "guest::run",
-                            why: format!(
-                                "the output root {local} is read where it lies, and its rows lie \
-                                 in {} runs of the seats, not one",
-                                rows.len()
-                            ),
-                        });
-                    };
-                    let elem = if seat.dtype == Dtype::Bf16 { 2 } else { 4 };
-                    self.session.seat(
-                        at,
-                        seat.seat,
-                        seat.at,
-                        u64::from(values) * elem,
-                        seat.dtype,
-                    )?;
+                    let (seat, bytes) = backend_gpu::guest::run::seated_rows(&rows, local)?;
+                    self.session
+                        .seat(at, seat.seat, seat.at, bytes, seat.dtype)?;
                     continue;
                 }
                 let (heap, base) = (&heap_of.0, heap_of.1);

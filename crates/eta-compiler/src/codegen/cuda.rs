@@ -46,7 +46,13 @@ pub fn emit_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_region(DIALECT, entry_name, stage, region)
+    simt::emit_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_fused_region(
@@ -54,7 +60,13 @@ pub fn emit_fused_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_fused_region(DIALECT, entry_name, stage, region)
+    simt::emit_fused_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_order_region(
@@ -62,7 +74,13 @@ pub fn emit_order_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_order_region(DIALECT, entry_name, stage, region)
+    simt::emit_order_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_scan_region(

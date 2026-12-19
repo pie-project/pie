@@ -131,4 +131,7 @@ fn a_reduction_answers_the_host_at_every_row_count() {
             }
         }
     }
+    // A row of NaNs past the first level's runs, some of its runs empty:
+    // the NaNs' first index, never an empty run's.
+    check(2, 33, "argmax", tags::REDUCE_ARGMAX, "nan");
 }

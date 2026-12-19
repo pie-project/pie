@@ -1302,7 +1302,11 @@ impl Session {
     /// offset alignment below them), and the stage's config states the
     /// window within that binding, which every read of the seat is checked
     /// against: the seat holds every lane's readout of the fire, and this
-    /// pass reads its own rows alone.
+    /// pass reads its own rows alone. The window is written to the stage's
+    /// config as the pass's roots are written to its heap
+    /// (`guest::run::OnDevice`): a session runs one pass at a time, the
+    /// next written only once the last has landed, so no pass in flight
+    /// reads a window the next one writes.
     pub fn seat(
         &mut self,
         stage: usize,
@@ -1311,42 +1315,23 @@ impl Session {
         bytes: u64,
         dtype: eta_ir::Dtype,
     ) -> Result<()> {
-        let refused = |why: String| Fault::Program {
-            at: "guest::session",
-            why,
-        };
         let limits = &self.core.limits;
-        let align = limits.min_storage_buffer_offset_alignment.max(4);
-        let from = at - at % align;
-        let end = at
-            .checked_add(bytes)
-            .ok_or_else(|| refused(format!("a seated output of {bytes} bytes at {at}")))?;
-        let size = (end - from).next_multiple_of(4);
-        if from + size > seat.bytes() || size > u64::from(limits.max_storage_buffer_range) {
-            return Err(refused(format!(
-                "a seated output's rows at bytes {at}..{end} of a {}-byte seat bind no window \
-                 of at most {} bytes",
-                seat.bytes(),
-                limits.max_storage_buffer_range
-            )));
-        }
-        let wire = match dtype {
-            eta_ir::Dtype::Bf16 => u32::from(eta_ir::types::WIRE_BF16),
-            eta_ir::Dtype::F32 => 0,
-            other => return Err(refused(format!("a seated output of {other:?} rows"))),
-        };
-        let word = |value: u64| {
-            u32::try_from(value).map_err(|_| refused(format!("a seat window's byte {value}")))
-        };
-        let stage = self
-            .stages
-            .get_mut(stage)
-            .ok_or_else(|| refused(format!("stage {stage} is past this package's")))?;
-        stage.tables[3].write(
-            eta_exec::tables::SEAT_WINDOW_BYTE,
-            &eta_exec::tables::seat_window(word(at - from)?, word(end - from)?, wire),
+        let window = backend_gpu::guest::session::seat_window(
+            at,
+            bytes,
+            dtype,
+            limits.min_storage_buffer_offset_alignment,
+            u64::from(limits.max_storage_buffer_range),
+            seat.bytes(),
         )?;
-        stage.seat.set(Some((seat.vk_buffer(), from, size)));
+        let stage = self.stages.get_mut(stage).ok_or_else(|| Fault::Program {
+            at: "guest::session",
+            why: format!("stage {stage} is past this package's"),
+        })?;
+        stage.tables[3].write(eta_exec::tables::SEAT_WINDOW_BYTE, &window.words)?;
+        stage
+            .seat
+            .set(Some((seat.vk_buffer(), window.from, window.size)));
         Ok(())
     }
 

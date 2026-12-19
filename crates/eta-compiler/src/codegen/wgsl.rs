@@ -713,7 +713,8 @@ fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
          lim_heap = tables[pie_step.cfg_base + CFG_HEAP_WORDS];\n  \
          tmp_base = pie_step.area;\n  \
          b_cfg = pie_step.cfg_base;\n  \
-         b_chain = b_params + tables[b_cfg + CFG_OP_COUNT] * PARAM_WORDS;\n",
+         b_chain = select(0u, b_params + tables[b_cfg + CFG_OP_COUNT] * PARAM_WORDS, \
+         tables[b_cfg + CFG_CHAINS] != 0u);\n",
     );
     source.push_str(call);
     source.push_str("  heap_flush();\n}\n");

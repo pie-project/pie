@@ -152,20 +152,19 @@ pub fn device_puts(package: &LaunchPackage, at: usize) -> Result<Vec<u32>> {
 fn values_in_heap(
     reads: &[u32],
     offsets: &[u64],
-    descriptors: &[ValueDesc],
+    bytes: &[u64],
     heap_bytes: u64,
 ) -> std::result::Result<(), String> {
     for &value in reads {
         let at = value as usize;
-        let (Some(&offset), Some(desc)) = (offsets.get(at), descriptors.get(at)) else {
+        let (Some(&offset), Some(&bytes)) = (offsets.get(at), bytes.get(at)) else {
             return Err(format!("value {value} has no span in its stage"));
         };
-        let end = offset.checked_add(desc.device_bytes().next_multiple_of(4));
+        let end = offset.checked_add(bytes.next_multiple_of(4));
         if end.is_none_or(|end| end > heap_bytes) {
             return Err(format!(
-                "value {value} at byte {offset} of {} runs past its heap of \
-                 {heap_bytes} bytes",
-                desc.device_bytes()
+                "value {value} at byte {offset} of {bytes} runs past its heap of \
+                 {heap_bytes} bytes"
             ));
         }
     }
@@ -835,14 +834,11 @@ impl Session {
             let tables = [(); 4].map(|()| placed.next().expect("four tables a stage"));
             let args = placed.next().expect("a stage's step uniforms");
             let reads = device_puts(package, at)?;
-            let values = backend_gpu::guest::session::heap_values(
-                &plans[at],
-                u32::try_from(resolved.descriptors.len()).unwrap_or(u32::MAX),
-            );
-            values_in_heap(&values, &resolved.offsets, &resolved.descriptors, heap.2)
-                .and_then(|()| {
-                    values_in_heap(&reads, &resolved.offsets, &resolved.descriptors, heap.2)
-                })
+            let values: Vec<u32> = (0..resolved.bytes.len())
+                .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+                .collect();
+            values_in_heap(&values, &resolved.offsets, &resolved.bytes, heap.2)
+                .and_then(|()| values_in_heap(&reads, &resolved.offsets, &resolved.bytes, heap.2))
                 .map_err(|why| Fault::Program {
                     at: "guest::session",
                     why: format!("stage {at}: {why}"),
@@ -1241,7 +1237,11 @@ impl Session {
     /// offset alignment below them), and the stage's config states the
     /// window within that binding, which every read of the seat is checked
     /// against: the seat holds every lane's readout of the fire, and this
-    /// pass reads its own rows alone.
+    /// pass reads its own rows alone. The window is written to the stage's
+    /// config as the pass's roots are written to its heap
+    /// (`guest::run::OnDevice`): a session runs one pass at a time, the
+    /// next written only once the last has landed, so no pass in flight
+    /// reads a window the next one writes.
     pub fn seat(
         &mut self,
         stage: usize,
@@ -1250,48 +1250,27 @@ impl Session {
         bytes: u64,
         dtype: eta_ir::Dtype,
     ) -> Result<()> {
-        let refused = |why: String| Fault::Program {
-            at: "guest::session",
-            why,
-        };
         let limits = &self.library.core.limits;
-        let align = u64::from(limits.min_storage_buffer_offset_alignment).max(4);
-        let from = at - at % align;
-        let end = at
-            .checked_add(bytes)
-            .ok_or_else(|| refused(format!("a seated output of {bytes} bytes at {at}")))?;
-        let size = (end - from).next_multiple_of(4);
-        if from + size > seat.bytes() || size > limits.max_storage_buffer_binding_size {
-            return Err(refused(format!(
-                "a seated output's rows at bytes {at}..{end} of a {}-byte seat bind no window \
-                 of at most {} bytes",
-                seat.bytes(),
-                limits.max_storage_buffer_binding_size
-            )));
-        }
-        let wire = match dtype {
-            eta_ir::Dtype::Bf16 => u32::from(eta_ir::types::WIRE_BF16),
-            eta_ir::Dtype::F32 => 0,
-            other => return Err(refused(format!("a seated output of {other:?} rows"))),
-        };
-        let word = |value: u64| {
-            u32::try_from(value).map_err(|_| refused(format!("a seat window's byte {value}")))
-        };
+        let window = backend_gpu::guest::session::seat_window(
+            at,
+            bytes,
+            dtype,
+            u64::from(limits.min_storage_buffer_offset_alignment),
+            limits.max_storage_buffer_binding_size,
+            seat.bytes(),
+        )?;
         let group = seat_group(
             &self.library.core,
             &self.library.seat_layout,
             seat,
-            from,
-            size,
+            window.from,
+            window.size,
         )?;
-        let stage = self
-            .stages
-            .get_mut(stage)
-            .ok_or_else(|| refused(format!("stage {stage} is past this package's")))?;
-        stage.tables[3].write(
-            eta_exec::tables::SEAT_WINDOW_BYTE,
-            &eta_exec::tables::seat_window(word(at - from)?, word(end - from)?, wire),
-        )?;
+        let stage = self.stages.get_mut(stage).ok_or_else(|| Fault::Program {
+            at: "guest::session",
+            why: format!("stage {stage} is past this package's"),
+        })?;
+        stage.tables[3].write(eta_exec::tables::SEAT_WINDOW_BYTE, &window.words)?;
         *stage.seat.lock().expect("seat lock poisoned") = Some(group);
         Ok(())
     }
@@ -1873,14 +1852,10 @@ mod tests {
         assert!(why.contains("channel 7"), "{why}");
 
         // Value 1 ends at byte 20 of a 16-byte heap; value 2 has no span.
-        let f32s = |len| eta_exec::ValueDesc {
-            len,
-            ..eta_exec::ValueDesc::default()
-        };
-        let (descriptors, offsets) = ([f32s(3), f32s(2)], [0, 12]);
-        assert!(values_in_heap(&[0], &offsets, &descriptors, 16).is_ok());
-        assert!(values_in_heap(&[1], &offsets, &descriptors, 16).is_err());
-        assert!(values_in_heap(&[2], &offsets, &descriptors, 16).is_err());
+        let (bytes, offsets) = ([12, 8], [0, 12]);
+        assert!(values_in_heap(&[0], &offsets, &bytes, 16).is_ok());
+        assert!(values_in_heap(&[1], &offsets, &bytes, 16).is_err());
+        assert!(values_in_heap(&[2], &offsets, &bytes, 16).is_err());
 
         // Stage 0 holds values 0 and 1; global value 2 is stage 1's.
         let two_stages = LaunchPackage {
@@ -2127,7 +2102,8 @@ mod tests {
             let mut output = [0u32; 16];
             output[0] = u32::from(eta_ir::op::tags::OUTPUT);
             output[4] = 0;
-            let entry = [1, 0, u32::MAX, u32::MAX, u32::MAX];
+            let seat_kind = eta_compiler::codegen::wgsl_rows::ChainKind::Seat.word(0);
+            let entry = [1, seat_kind, u32::MAX, u32::MAX, u32::MAX];
             assert_eq!(entry.len(), CHAIN_ENTRY_WORDS);
             let mut chain = vec![2, 0, 1];
             chain.extend(entry);
@@ -2142,6 +2118,7 @@ mod tests {
                         value_count: 2,
                         heap_words,
                         op_count: 2,
+                        chains: 1,
                         ..eta_exec::tables::Cfg::default()
                     }
                     .to_le_bytes(),

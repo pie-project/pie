@@ -371,11 +371,9 @@ pub struct LaunchRegion {
     /// Values its kernels read in scratch past its inputs: the per-row and
     /// single values the chains it reads where they lie are computed from,
     /// held through its launch.
-    #[cfg_attr(feature = "serde", serde(default))]
     pub holds: Vec<u32>,
     /// The reductions its streams fold as they read their rows, keeping
     /// only their second level's words ([`reduction_floats`]).
-    #[cfg_attr(feature = "serde", serde(default))]
     pub folds: Vec<u32>,
 }
 
