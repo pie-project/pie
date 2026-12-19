@@ -1728,8 +1728,12 @@ impl PreparedLoad<'_> {
         .unwrap_or(u32::MAX);
         // A ring-filled load's rings join the tables run once the pool is
         // laid (below): the weights' bytes count them then.
+        let row_host: u64 = weight_caches
+            .iter()
+            .map(|c| c.shape.row_index_bytes())
+            .sum();
         let model_bytes = std::cell::Cell::new(
-            weights.bytes() + ane_model + u64::from(tables_chunks) * rows.chunk_bytes,
+            weights.bytes() + ane_model + u64::from(tables_chunks) * rows.chunk_bytes + row_host,
         );
         let rs_room = rs_rooms(&rungs, rs_layout.as_deref(), &rows, &boot.budget);
         let snapshots = crate::rs::snapshots(&boot.trace) > 0;
@@ -2109,11 +2113,6 @@ impl PreparedLoad<'_> {
             }
             .load();
         }
-        // A load whose weights the runtime holds and whose pool cannot seat
-        // every atom beside the seats fills each commit's atoms itself, from
-        // the serving file, into a ring of its own slots in the tables run
-        // (each shape's floor), and reads no weight in place: a window over
-        // the file the GPU reads is wired, past what memory holds.
         // Each shape the pool cannot seat whole beside the seats (and the
         // shapes seated whole before it) is ring-filled: its atoms are
         // filled from the serving file, at each commit, into a ring of the
@@ -2158,15 +2157,18 @@ impl PreparedLoad<'_> {
                     .collect();
                 Pools::seats_every_atom(layout, &kept)
             };
-            let mut by_size: Vec<usize> = (0..weight_caches.len()).collect();
-            by_size.sort_by_key(|&at| std::cmp::Reverse(chunks(&weight_caches[at])));
-            // Ring the largest shapes until the rest seat whole; laying the
-            // rings takes chunks of the pool, so check again after each lay.
+            let mut by_size: Vec<_> = (0..ring.len()).filter(|&at| !ring[at]).collect();
+            by_size.sort_by_key(|&at| {
+                let cache = &weight_caches[at];
+                let cheaper_whole = cache.shape.preferred_ring_bytes(rows.chunk_bytes).is_none();
+                (cheaper_whole, std::cmp::Reverse(chunks(cache)))
+            });
+            // Try cheaper disk-backed shapes first, largest first.
+            // Their slots take pool chunks, so check the rest after each lay.
             // The rings lie in the tables run, which the pool's bytes leave
             // out: they are counted with the model's bytes, before each lay,
             // so the pool laid around them shrinks by them.
             let model_base = model_bytes.get();
-            by_size.retain(|&at| !ring[at]);
             let mut next = by_size.into_iter();
             // The shapes ringed whatever the pool seats are laid first.
             let mut forced = ring.iter().any(|ringed| *ringed);
@@ -2176,15 +2178,18 @@ impl PreparedLoad<'_> {
                     ring[at] = true;
                 }
                 forced = false;
-                let ring_bytes: u64 = weight_caches
+                let (ring_bytes, ring_host) = weight_caches
                     .iter()
                     .zip(&ring)
                     .filter(|(_, ringed)| **ringed)
-                    .map(|(cache, _)| crate::store::streamed::Cache::ring_bytes_for(&cache.shape))
-                    .sum();
+                    .fold((0, 0), |(bytes, host), (cache, _)| {
+                        let shape = &cache.shape;
+                        let ring_bytes = crate::store::streamed::Cache::ring_bytes_for(shape);
+                        (bytes + ring_bytes, host + shape.row_ring_host_bytes())
+                    });
                 let ring_chunks =
                     u32::try_from(ring_bytes.div_ceil(rows.chunk_bytes.max(1))).unwrap_or(u32::MAX);
-                model_bytes.set(model_base + u64::from(ring_chunks) * rows.chunk_bytes);
+                model_bytes.set(model_base + u64::from(ring_chunks) * rows.chunk_bytes + ring_host);
                 (paging, pool_bytes, layout) =
                     room(tables_chunks.saturating_add(ring_chunks)).lay()?;
             }

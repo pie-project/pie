@@ -14,6 +14,7 @@
 use backend_metal::serve::Seated;
 use backend_metal::{Boot, Lane, Shell};
 use engine::chunk::{Evacuation, ResidentWeight, WeightAtom, WeightKind, WeightResidency};
+use engine::rates::Measuring;
 use poem_compiler::Budget;
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, argmax, fixture_of, same, word};
@@ -266,9 +267,12 @@ fn serve(fixture: &Fixture, mode: Mode) -> (Vec<Vec<f32>>, u64) {
         rows.extend(got);
     }
     if mode != Mode::Whole {
-        let hashed: Vec<&str> = backend_metal::store::streamed::mxfp8_rows(&fixture.trace)
-            .into_iter()
-            .map(|p| fixture.trace.params[p].name.as_str())
+        use poem_ir::residency::{Residency, residency};
+        let hashed: Vec<_> = residency(&fixture.trace)
+            .iter()
+            .zip(&fixture.trace.params)
+            .filter(|(class, _)| matches!(class, Residency::Rows(rows) if rows.hashed))
+            .map(|(_, p)| p.name.as_str())
             .collect();
         let uses = shell.weight_uses().expect("the use record reads");
         for shape in &facts.weights {
@@ -572,6 +576,28 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
         "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16",
         WeightKind::Expert,
     );
+}
+
+#[test]
+fn a_joined_affine_word_table_matches_the_in_memory_table() {
+    let _device = crate::device_alone();
+    assert!(backend_metal::device::present(), "Metal required");
+    let name = "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16";
+    let (fixture, want, mut disk) = ring_filled_with(name, Measuring::Skip);
+    let facts = disk.pool_chunk_facts();
+    assert!(
+        facts
+            .weights
+            .iter()
+            .all(|w| !w.name.starts_with("ple.table,")),
+        "ple.table offers no loans"
+    );
+    // Two fires of 256 tokens can each name 16 blocks per token.
+    assert!(
+        disk.weight_rings().contains(&(2 * 256 * 16, 0)),
+        "ple.table keeps the slots for two full fires"
+    );
+    same("word table", &decode(&fixture, &mut disk), &want);
 }
 
 /// A 150-token prefill and `STEPS` greedy decodes on seat 0 of `shell`,
@@ -961,6 +987,10 @@ const DSV41: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
 /// lands), and its pool cut to the seats and half the atoms' chunks, so it
 /// ring-fills.
 fn ring_filled(name: &str) -> (Fixture, Vec<Vec<f32>>, Shell) {
+    ring_filled_with(name, Measuring::Time)
+}
+
+fn ring_filled_with(name: &str, measure: Measuring) -> (Fixture, Vec<Vec<f32>>, Shell) {
     let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
     let boot = |kv_budget: Option<u64>| Boot {
         trace: fixture.trace.clone(),
@@ -980,7 +1010,7 @@ fn ring_filled(name: &str) -> (Fixture, Vec<Vec<f32>>, Shell) {
         residency: backend_metal::ResidencyPlan::default().with_weights_held(true),
         profiles: None,
         top: backend_metal::Top::EveryRung,
-        measure: engine::rates::Measuring::Time,
+        measure,
     };
     // Room for every atom: seated by the load, no ring.
     let mut seated = Shell::load(boot(None))
