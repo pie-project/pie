@@ -104,6 +104,42 @@ impl Audio {
     }
 }
 
+/// The most blocks one picture may carry on engine 0: its patch limit over
+/// a block's patches and, where no fire may hold part of a picture, its
+/// widest fire; 0 when nothing bounds it.
+///
+/// # Errors
+///
+/// A patch limit under one block's patches: no picture fits.
+pub(crate) fn picture_blocks() -> Result<u32, String> {
+    let m = crate::model::model();
+    let (Some(spec), Ok(engine)) = (m.image(), crate::engine::get_spec(0)) else {
+        return Ok(0);
+    };
+    let limits = engine.limits;
+    let per_block = (spec.block * spec.block).max(1) as usize;
+    let patches = match limits.max_patch_rows {
+        0 => usize::MAX,
+        rows if rows < per_block => {
+            return Err(format!(
+                "no picture fits this engine: one block of {per_block} patches is more than \
+                 its limit of {rows} patches a forward step"
+            ));
+        }
+        rows => rows / per_block,
+    };
+    let split = engine.picture_row_cuts && m.splits_picture_rows();
+    let fire = match limits.max_forward_tokens {
+        0 => usize::MAX,
+        _ if split => usize::MAX,
+        tokens => tokens,
+    };
+    Ok(match patches.min(fire) {
+        usize::MAX => 0,
+        blocks => u32::try_from(blocks).unwrap_or(u32::MAX),
+    })
+}
+
 /// A still `rgb` cut as this model cuts it, at the size it arrives.
 fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
     let m = crate::model::model();
@@ -113,6 +149,7 @@ fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
+    picture_blocks()?;
     media::front::Image {
         patch: spec.patch,
         block: spec.block,

@@ -84,6 +84,11 @@ interface model {
     // The most rows one pass may bind, across all its lanes. Static.
     max-pass-rows: func() -> u32;
 
+    // The most blocks (one token each) one picture's run may carry: the
+    // engine's patch limit over a block's patches and, where no fire may
+    // hold part of a picture, its widest fire. 0 when nothing bounds it.
+    max-picture-blocks: func() -> u32;
+
     // Logits/output dimension (the model's output vocab). May EXCEED the
     // tokenizer's vocabs() token count due to padding. Use THIS for
     // sampler-program lowering and any logits-shaped op; use vocabs() only for

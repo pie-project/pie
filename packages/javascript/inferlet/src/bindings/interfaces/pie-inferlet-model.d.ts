@@ -30,6 +30,12 @@ export function lane(switches: Array<[string, string]>): LaneDecl;
  */
 export function maxPassRows(): number;
 /**
+ * The most blocks (one token each) one picture's run may carry: the
+ * engine's patch limit over a block's patches and, where no fire may
+ * hold part of a picture, its widest fire. 0 when nothing bounds it.
+ */
+export function maxPictureBlocks(): number;
+/**
  * Logits/output dimension (= hf_config.vocab_size). May EXCEED the
  * tokenizer's vocabs() token count due to padding. Use THIS for
  * sampler-program lowering and any logits-shaped op; use vocabs() only for

@@ -3136,7 +3136,7 @@ impl VmPool {
                 return self.last_pressure;
             }
             self.last_pressure_at = Some(std::time::Instant::now());
-            match source.sample() {
+            match source.sample_beside(|| engine.own_memory_in_use()) {
                 Ok(sample) => {
                     self.last_pressure_failed = false;
                     self.last_pressure = sample.pressure.clamp(0.0, 1.0);
