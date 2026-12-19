@@ -721,13 +721,6 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
-        Self::prepare_with(boot, None)
-    }
-
-    pub(crate) fn prepare_with(
-        boot: Boot<'_>,
-        reading: Option<(u64, u64)>,
-    ) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
             trace: crate::legs::a16(boot.trace),
             ..boot
@@ -740,7 +733,7 @@ impl Shell {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
         let device = Context::bind()?;
-        let load_memory = reading.unwrap_or_else(|| device.load_memory().0);
+        let load_memory = device.load_memory();
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
         let (chip, chip_report) =
@@ -912,7 +905,8 @@ pub struct PreparedLoad<'a> {
     tuning: crate::kernels_metal::Tuning,
     /// What the device held for this process before the load.
     outside: u64,
-    load_memory: (u64, u64),
+    /// What the load may take of the GPU, read once as it began.
+    load_memory: crate::device::ctx::LoadMemory,
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1719,7 +1713,9 @@ impl PreparedLoad<'_> {
             rows.chunk_bytes,
             crate::store::pool::segment_chunks(rows.chunk_bytes),
         );
-        let (working_set, startup_gpu_charge) = load_memory;
+        let crate::device::ctx::LoadMemory {
+            working_set, used, ..
+        } = load_memory;
         let parts_bound = usize::try_from(
             working_set
                 .max(boot.kv_budget.unwrap_or(0))
@@ -1772,7 +1768,7 @@ impl PreparedLoad<'_> {
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
-                startup_gpu_charge,
+                used,
                 boot.allowance.budget,
                 model_bytes.get(),
                 fire_bytes,
@@ -2307,14 +2303,11 @@ impl PreparedLoad<'_> {
             let acct = accounting(pool_bytes);
             tracing::info!(
                 working_set,
-                startup_gpu_charge,
-                startup_own = outside,
+                gpu_in_use = used,
                 floor = crate::store::accounting::DRIVER_FLOOR,
-                configured = ?acct.budget,
-                measured = crate::store::accounting::capacity(working_set, startup_gpu_charge, None),
                 capacity = acct.capacity,
-                binding = crate::store::accounting::limit(working_set, acct.budget).1,
-                "metal: load capacity"
+                "metal: capacity = the working set, less the GPU memory in use at load (every \
+                 process's where the registry says), less the floor"
             );
             acct.admit()?;
             if crate::diag::on().tier_trace {
@@ -3277,8 +3270,7 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
-        let wired = crate::device::iokit::gpu_system_in_use()?;
-        Some(wired.min(self.device.allocated()))
+        Some(self.device.allocated())
     }
 
     /// The device's memory as one ledger, read off the owners that hold it

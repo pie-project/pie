@@ -4,7 +4,7 @@ pub mod elastic;
 pub mod handles;
 pub(crate) mod host_service;
 #[cfg(target_vendor = "apple")]
-pub(crate) mod iokit;
+mod iokit;
 pub mod library;
 mod models;
 #[cfg(target_vendor = "apple")]

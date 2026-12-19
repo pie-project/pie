@@ -91,13 +91,10 @@ pub(crate) fn gpu_cores() -> Option<u32> {
     }
 }
 
-/// System GPU memory in use, including this process
-/// (`PerformanceStatistics`' `In use system memory`).
+/// The system memory every process on the GPU has in use, this one's
+/// included, in bytes (`PerformanceStatistics`' `In use system memory`), or
+/// `None` when the registry does not say.
 pub(crate) fn gpu_system_in_use() -> Option<u64> {
-    gpu_memory_stat(c"In use system memory")
-}
-
-fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
     // SAFETY: as in `gpu_cores`; the statistics dictionary and every key
     // created here are released here, and the value read from the
     // dictionary is borrowed from it (Get rule), not released.
@@ -112,7 +109,8 @@ fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
         }
         let stats_key =
             CFStringCreateWithCString(std::ptr::null(), c"PerformanceStatistics".as_ptr(), UTF8);
-        let memory_key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
+        let memory_key =
+            CFStringCreateWithCString(std::ptr::null(), c"In use system memory".as_ptr(), UTF8);
         let mut found = None;
         loop {
             let service = IOIteratorNext(iterator);

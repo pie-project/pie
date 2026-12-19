@@ -912,7 +912,7 @@ impl Engine for Metal {
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
 
-        let ((load_memory @ (working_set, used), system_reading), caches) = {
+        let (memory, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.load_memory(),
@@ -946,8 +946,8 @@ impl Engine for Metal {
         });
         let accounting = |weights: u64, scratch: u64| {
             crate::store::accounting::Accounting::of(
-                working_set,
-                used,
+                memory.working_set,
+                memory.used,
                 residency.device.budget,
                 weights,
                 scratch,
@@ -1048,7 +1048,7 @@ impl Engine for Metal {
                     top: self.boot.top(),
                     measure: self.boot.measure,
                 };
-                let prepared = Shell::prepare_with(boot, Some(load_memory)).map_err(fault)?;
+                let prepared = Shell::prepare(boot).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
@@ -1124,16 +1124,19 @@ impl Engine for Metal {
                 Err(other) => {
                     let mut error = fault(other);
                     if let Error::DoesNotFit { detail, .. } = &mut error
-                        && system_reading
-                        && used > 0
+                        && memory.system_wide
+                        && memory.used > 0
                     {
-                        let (limit, binding) =
-                            crate::store::accounting::limit(working_set, residency.device.budget);
-                        let remaining = limit.saturating_sub(used);
+                        let used = memory.used;
+                        let left = crate::store::accounting::capacity(
+                            memory.working_set,
+                            used,
+                            residency.device.budget,
+                        );
                         *detail = format!(
                             "At startup, {used} bytes of graphics memory were in use, leaving \
-                             {remaining} bytes of the {limit}-byte {binding}. If other apps are \
-                             using the GPU, try again when they are idle. {detail}"
+                             {left} bytes for this load. If other apps are using the GPU, try \
+                             again when they are idle. {detail}"
                         );
                     }
                     return Err(error);

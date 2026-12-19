@@ -3249,7 +3249,6 @@ impl VmPool {
             self.current_rung_idx = new_idx;
         }
         self.reclaim_to_budget(engine, events)?;
-        tracing::debug!(pressure, target_chunks, "shard applied memory budget");
         events.push(self.capacity_event(pressure as f32, host_room));
         Ok(())
     }
