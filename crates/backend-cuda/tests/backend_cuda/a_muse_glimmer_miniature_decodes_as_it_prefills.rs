@@ -52,7 +52,8 @@ fn still(seed: u32) -> Still {
                 for j in 0..2 {
                     let (pr, pc) = (bi * 2 + i, bj * 2 + j);
                     for at in 0..p * p * 3 {
-                        let v = (pr * 131 + pc * 71 + at * 7) as u32 ^ seed.wrapping_mul(2_654_435_761);
+                        let v =
+                            (pr * 131 + pc * 71 + at * 7) as u32 ^ seed.wrapping_mul(2_654_435_761);
                         patches.push((v % 251) as u8);
                     }
                     positions.extend_from_slice(&[0, pr as i32, pc as i32]);
@@ -73,7 +74,13 @@ fn still(seed: u32) -> Still {
 
 /// One fire of `tokens` on `slot` with `image` over its rows from [`AT`]:
 /// its last row of logits.
-fn fire_still(shell: &mut Shell, trace: &Trace, slot: u32, tokens: &[u32], image: &Still) -> Vec<f32> {
+fn fire_still(
+    shell: &mut Shell,
+    trace: &Trace,
+    slot: u32,
+    tokens: &[u32],
+    image: &Still,
+) -> Vec<f32> {
     let word = trace
         .facts
         .word(&Request::new(tokens.len() as u32, false).with_media(true));
@@ -120,7 +127,10 @@ fn a_muse_glimmer_miniature_decodes_as_it_prefills() {
     let other = fire_still(&mut shell, &trace, 1, &a, &still(2));
     let apart = drift(&other, &seen);
     eprintln!("another still: drift {apart}");
-    assert!(apart > 1e-3, "the prompt answers the same over another still");
+    assert!(
+        apart > 1e-3,
+        "the prompt answers the same over another still"
+    );
     let step = miniature::steps(0, 1);
     let decoded = miniature::fire(&mut shell, &trace, &[(0, &step)]);
     let mut prefix = a.clone();

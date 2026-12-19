@@ -168,12 +168,14 @@ def muse_glimmer(c):
     )
 
     def forward(s, inputs):
+        # The tower runs ahead of the trunk that reads its rows.
+        towered = s.tower(inputs) if s.tower != None else None
         windows = [c.window, None]
         positions = inputs.positions()
         y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
-        if s.tower != None:
+        if towered != None:
             imaged = y.on(fact.media)
-            y = ops.gather.scatter_live_rows(s.tower(inputs), inputs.patch_routes(), imaged).everywhere()
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         for blk in s.layers:
             y = blk(y, inputs, positions, windows)
         x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())

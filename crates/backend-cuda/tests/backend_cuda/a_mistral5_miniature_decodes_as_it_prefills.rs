@@ -52,10 +52,17 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
     let (mut shell, _scratch) = miniature::load(&trace, "mistral5", 4);
     let facts = shell.chunk_facts().expect("the chunk facts");
     assert!(
-        !facts.shapes.iter().any(|shape| shape.role == SlotRole::RsBuffer),
+        !facts
+            .shapes
+            .iter()
+            .any(|shape| shape.role == SlotRole::RsBuffer),
         "a load of products alone lays an rs buffer"
     );
-    assert_eq!(shell.rs_snapshots(), 0, "a load of products lands snapshots");
+    assert_eq!(
+        shell.rs_snapshots(),
+        0,
+        "a load of products lands snapshots"
+    );
 
     let a: Vec<u32> = (0..37).map(|t| (t * 7 + 3) % 1000).collect();
     let b: Vec<u32> = (0..13).map(|t| (t * 11 + 5) % 1000).collect();
@@ -70,7 +77,10 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
     let whole = miniature::fire(&mut shell, &trace, &[(3, &a)]);
     let d = drift(&chunked[0], &whole[0]);
     eprintln!("chunked prefill against whole: drift {d}");
-    assert!(d <= TOLERANCE, "a prompt in two fires answers {d} away from one");
+    assert!(
+        d <= TOLERANCE,
+        "a prompt in two fires answers {d} away from one"
+    );
 
     // A prefix of two pages written by slot 0; slot 1 resumes it from a
     // fork of slot 0's state at its end and its pages, beside slot 0
@@ -107,7 +117,11 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
         full.extend_from_slice(tail);
         let slot = 2 + lane as u32;
         let whole = shell
-            .fire_media(&[seat(&trace, slot, &own[slot as usize], 0, &full)], &[], &[])
+            .fire_media(
+                &[seat(&trace, slot, &own[slot as usize], 0, &full)],
+                &[],
+                &[],
+            )
             .expect("the whole prompt fires");
         let d = drift(&resumed[lane], &whole[0]);
         eprintln!("prefix lane {lane}: drift {d}");
@@ -119,7 +133,13 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
 }
 
 /// `tokens` on `slot` over `pages`, `held` rows of them written before.
-fn seat<'a>(trace: &Trace, slot: u32, pages: &'a [u32], held: u32, tokens: &'a [u32]) -> Seated<'a> {
+fn seat<'a>(
+    trace: &Trace,
+    slot: u32,
+    pages: &'a [u32],
+    held: u32,
+    tokens: &'a [u32],
+) -> Seated<'a> {
     Seated {
         pages,
         held: Some(held),
