@@ -1522,8 +1522,19 @@ pub fn gated_delta_committed(
     v_dim: u32,
     y: Tensor,
 ) -> Result<(), Error> {
+    let dims = (k_heads, v_heads, k_dim, v_dim);
     gated_delta_committed_landing(
-        ctx, tuning, qkv, indptr, committed, gates, state, work, k_heads, v_heads, k_dim, v_dim, y,
+        ctx,
+        tuning,
+        CommittedForm::of(tuning, dims),
+        qkv,
+        indptr,
+        committed,
+        gates,
+        state,
+        Some(work),
+        dims,
+        y,
         None,
     )
 }
@@ -1534,16 +1545,14 @@ pub fn gated_delta_committed(
 pub fn gated_delta_committed_landing(
     ctx: &Ctx<'_>,
     tuning: &crate::kernels_metal::Tuning,
+    form: CommittedForm,
     qkv: Tensor,
     indptr: Tensor,
     committed: &Committed,
     gates: Tensor,
     state: &RecurrentPool,
-    work: Tensor,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
+    work: Option<Tensor>,
+    (k_heads, v_heads, k_dim, v_dim): (u32, u32, u32, u32),
     y: Tensor,
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
@@ -1553,12 +1562,14 @@ pub fn gated_delta_committed_landing(
     debug_assert_eq!(y.dtype, Dtype::F32, "`{OP}` lands an f32 accumulator");
     let shape = Delta::of(OP, qkv, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = committed_lanes(OP, indptr)?;
-    if let Some((point, stamp, grid)) = gdn_scan_launch_at(
-        &shape,
-        lanes,
-        lanes_rows(tuning.gdn_scan()),
-        gdn_scan_committed_point,
-    ) {
+    if form == CommittedForm::Scan {
+        let (point, stamp, grid) = gdn_scan_launch_at(
+            &shape,
+            lanes,
+            lanes_rows(tuning.gdn_scan()),
+            gdn_scan_committed_point,
+        )
+        .ok_or_else(|| refuse(OP, "the tuned scan launches no grid over these lanes"))?;
         let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
         return ctx.fire(
             Fire::at(GDN_SCAN_FILE, point).stamp(stamp).apply(grid),
@@ -1582,12 +1593,15 @@ pub fn gated_delta_committed_landing(
             ],
         );
     }
+    let work = work.ok_or_else(|| {
+        refuse(
+            OP,
+            "its own kernel holds each lane's state in the work area, and none is bound",
+        )
+    })?;
     let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
     let splits = (shape.v_dim / 32).max(1);
-    let grid = Grid::of(
-        [SCAN_WIDTH, shape.v_heads, lanes.saturating_mul(splits)],
-        [SCAN_WIDTH, 1, 1],
-    );
+    let grid = committed_fallback_grid(shape.v_heads, splits, lanes);
     ctx.fire(
         Fire::at("ssm/gated_delta.metal", entry).apply(grid),
         &[
@@ -1674,12 +1688,167 @@ pub const GDN_CARRIED_WIDE: u32 = 32;
 /// (a chunk's, `kVerifyChunk`), with no per-head table launched.
 pub const GDN_CARRIED_INLINE: u32 = 16;
 
+/// The carried scan's `(simdgroups, value rows)` a threadgroup: a long
+/// carry's (a head's 128 rows a threadgroup), a short one's, and the short
+/// form a carry of one chunk runs (four rows a simdgroup).
+const CARRIED_WIDE_FORM: (u32, u32) = (8, 16);
+const CARRIED_NARROW_FORM: (u32, u32) = (8, 2);
+const CARRIED_SHORT_FORM: (u32, u32) = (8, 4);
+
+/// The carried scan's record kernels (`gated_delta_carried_prep` and
+/// `_land`): a threadgroup a (lane, value head) of `z`.
+const fn carried_record_grid(z: u32) -> Grid {
+    Grid::of([GDN_SCAN_LANES, 1, z], [GDN_SCAN_LANES, 1, 1])
+}
+
+/// The committed scan's own kernel (`gated_delta.metal`, where no staged
+/// point is stamped): a threadgroup a (value head, lane, 32 value rows).
+const fn committed_fallback_grid(v_heads: u32, splits: u32, lanes: u32) -> Grid {
+    Grid::of(
+        [SCAN_WIDTH, v_heads, lanes.saturating_mul(splits)],
+        [SCAN_WIDTH, 1, 1],
+    )
+}
+
+/// The fewest threadgroups one lane launches in a kernel that reads a
+/// seat's work area over these gated-delta heads: where the verify scan
+/// walks them, the carried scan's table forms and its record form (the
+/// table's own prepass launches a (key head, carried row) more); else the
+/// committed scan's own kernel. A lane group of the device's full-rate
+/// workgroups over it fills the device in every one of them
+/// ([`crate::rs::Layout::with_work_lanes`]).
+#[must_use]
+pub fn gdn_work_lane_groups(v_heads: u32, k_dim: u32, v_dim: u32) -> u64 {
+    if gated_delta_verify_fits(k_dim, v_dim) {
+        [CARRIED_WIDE_FORM, CARRIED_NARROW_FORM, CARRIED_SHORT_FORM]
+            .iter()
+            .map(|&(sg, vrows)| gated_delta_verify_grid(sg, vrows, v_heads).groups())
+            .chain([carried_record_grid(v_heads).groups()])
+            .min()
+            .unwrap_or(1)
+    } else {
+        committed_fallback_grid(v_heads, (v_dim / 32).max(1), 1).groups()
+    }
+}
+
+/// [`gdn_work_lane_groups`] of a committed scan launching a threadgroup a
+/// (head, lane): KDA's and the gated delta product's.
+#[must_use]
+pub fn recurrence_work_lane_groups(heads: u32) -> u64 {
+    recurrence_grid(heads, 1).groups()
+}
+
+/// Whether [`gated_delta_carried`] over `lanes` lanes, a carry of one chunk,
+/// runs the prepared form: a record a lane in the seat's work area, when it
+/// holds one (the prep makes each lane and value head's inputs once: the
+/// own row's normed q and k, its gates, its landing, the carried rows
+/// dense, which every simdgroup of the short scan otherwise makes for
+/// itself), where the profile's `kernel.gdn.carried` picks it at these
+/// lanes ([`crate::kernels_metal::tuning::GdnCarried`]).
+fn carried_prepared(
+    tuning: &crate::kernels_metal::Tuning,
+    lanes: u32,
+    k_heads: u32,
+    v_heads: u32,
+    table: DotsTable,
+) -> bool {
+    let record = short_record_floats(k_heads, v_heads);
+    let holds = u64::from(k_heads) * u64::from(table.rows) * 4 >= record;
+    holds
+        && tuning.gdn_carried(lanes, table.max_rep)
+            == crate::kernels_metal::tuning::GdnCarried::Prepared
+}
+
+/// How [`gated_delta_carried`] runs a window's lanes, chosen once for the
+/// window: whether it reads the seat's work area is its form's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarriedForm {
+    /// A carry of one chunk, each row's reductions made in the scan.
+    Short,
+    /// A carry of one chunk over a record a lane in the work area.
+    Prepared,
+    /// A longer carry whose rows the table does not hold: each chunk's
+    /// reductions made in the scan.
+    Inline,
+    /// A longer carry over the per-head table in the work area.
+    Tabled,
+}
+
+impl CarriedForm {
+    /// The form over `lanes` lanes carrying `table.max_rep` rows at most.
+    #[must_use]
+    pub fn of(
+        tuning: &crate::kernels_metal::Tuning,
+        lanes: u32,
+        k_heads: u32,
+        v_heads: u32,
+        table: DotsTable,
+    ) -> Self {
+        if table.max_rep <= GDN_CARRIED_INLINE {
+            if carried_prepared(tuning, lanes, k_heads, v_heads, table) {
+                Self::Prepared
+            } else {
+                Self::Short
+            }
+        } else if table.fits() {
+            Self::Tabled
+        } else {
+            Self::Inline
+        }
+    }
+
+    #[must_use]
+    pub fn reads_work(self) -> bool {
+        matches!(self, Self::Prepared | Self::Tabled)
+    }
+}
+
+/// Which kernel [`gated_delta_committed_landing`] runs at a shape: the
+/// tuned scan where a staged point is stamped at its heads, else its own,
+/// which holds each lane's state in the work area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommittedForm {
+    Scan,
+    Own,
+}
+
+impl CommittedForm {
+    #[must_use]
+    pub fn of(
+        tuning: &crate::kernels_metal::Tuning,
+        (k_heads, v_heads, k_dim, v_dim): (u32, u32, u32, u32),
+    ) -> Self {
+        let shape = Delta {
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+        };
+        let scan = gdn_scan_launch_at(
+            &shape,
+            1,
+            lanes_rows(tuning.gdn_scan()),
+            gdn_scan_committed_point,
+        );
+        if scan.is_some() {
+            Self::Scan
+        } else {
+            Self::Own
+        }
+    }
+
+    #[must_use]
+    pub fn reads_work(self) -> bool {
+        self == Self::Own
+    }
+}
+
 /// The per-head table [`gated_delta_carried`] reads each carried row's
-/// reductions from (`gated_delta_carried_dots`): `rows` entries a (lane, key
-/// head), at least the window's most carried rows (`max_rep`), in `table`.
+/// reductions from (`gated_delta_carried_dots`), in the seat's work area:
+/// `rows` entries a (lane, key head), at least the window's most carried
+/// rows (`max_rep`).
 #[derive(Clone, Copy, Debug)]
 pub struct DotsTable {
-    pub table: Tensor,
     pub rows: u32,
     pub max_rep: u32,
 }
@@ -1983,7 +2152,6 @@ fn gated_delta_verify_at(
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_carried(
     ctx: &Ctx<'_>,
-    tuning: &crate::kernels_metal::Tuning,
     qkv: Tensor,
     indptr: Tensor,
     committed: &Committed,
@@ -1997,8 +2165,21 @@ pub fn gated_delta_carried(
     v_dim: u32,
     y: Tensor,
     table: DotsTable,
+    form: CarriedForm,
+    work: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta_carried";
+    if form.reads_work() && work.is_none() {
+        return Err(refuse(
+            OP,
+            "its form reads the work area, and none is bound",
+        ));
+    }
+    let area = |write: bool| match work {
+        Some(work) if write => Ok(work.arg_mut()),
+        Some(work) => Ok(work.arg()),
+        None => ctx.absent(),
+    };
     let _ = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gated_delta_carried_bfloat16" });
     nonzero(OP, "the key heads this statement states", k_heads)?;
     nonzero(OP, "the value heads this statement states", v_heads)?;
@@ -2022,10 +2203,10 @@ pub fn gated_delta_carried(
     // gates, weights and values are read once a head, not once a group of
     // rows. On Qwen3.5-0.8B beam-4 over 256 steps the wide form takes the
     // step's growth from 58 to 24 us a step.
-    let (groups, vrows, name): (u32, u32, &'static str) = if table.max_rep >= GDN_CARRIED_WIDE {
-        (8, 16, "gated_delta_carried_bfloat16_s_8_v_16")
+    let ((groups, vrows), name): ((u32, u32), &'static str) = if table.max_rep >= GDN_CARRIED_WIDE {
+        (CARRIED_WIDE_FORM, "gated_delta_carried_bfloat16_s_8_v_16")
     } else {
-        (8, 2, "gated_delta_carried_bfloat16_s_8_v_2")
+        (CARRIED_NARROW_FORM, "gated_delta_carried_bfloat16_s_8_v_2")
     };
     let lanes = committed_lanes(OP, indptr)?;
     let z = v_heads
@@ -2035,23 +2216,13 @@ pub fn gated_delta_carried(
     // step's tiling, each row's scalars once a threadgroup,
     // a head's value tiles over
     // as many threadgroups as the lanes and heads leave room for.
-    if table.max_rep <= GDN_CARRIED_INLINE {
+    if matches!(form, CarriedForm::Short | CarriedForm::Prepared) {
         // Four value rows a simdgroup, as the scan step's, eight simdgroups
         // a threadgroup: a head over four threadgroups. On the M1 at c1 / c4
         // it beat 4 x 4, 8 x 2, 8 x 8, 8 x 16 and 2 x 16.
-        let (sg, vrows) = (8, 4);
-        // A record a lane in the seat's work area, when it holds one: the
-        // prep makes each lane and value head's inputs once (the own row's
-        // normed q and k, its gates, its landing, the carried rows dense),
-        // which every simdgroup of the short scan otherwise makes for itself.
-        let record = short_record_floats(k_heads, v_heads);
-        let holds = u64::from(k_heads) * u64::from(table.rows) * 4 >= record;
-        // The prepared form where the profile's `kernel.gdn.carried` picks it
-        // at these lanes ([`crate::kernels_metal::tuning::GdnCarried`]).
-        if holds
-            && tuning.gdn_carried(lanes, table.max_rep)
-                == crate::kernels_metal::tuning::GdnCarried::Prepared
-        {
+        let (sg, vrows) = CARRIED_SHORT_FORM;
+        // The prepared form: a record a lane in the seat's work area.
+        if form == CarriedForm::Prepared {
             let args = |table_arg| -> Result<Vec<_>, Error> {
                 Ok(vec![
                     qkv.arg(),
@@ -2088,8 +2259,8 @@ pub fn gated_delta_carried(
             };
             ctx.fire(
                 Fire::at(GDN_SCAN_FILE, "gated_delta_carried_prep_bfloat16")
-                    .apply(Grid::of([GDN_SCAN_LANES, 1, z], [GDN_SCAN_LANES, 1, 1])),
-                &args(table.table.arg_mut())?,
+                    .apply(carried_record_grid(z)),
+                &args(area(true)?)?,
             )?;
             ctx.fire(
                 Fire::at(
@@ -2097,12 +2268,12 @@ pub fn gated_delta_carried(
                     "gated_delta_carried_prepped_bfloat16_s_8_v_4",
                 )
                 .apply(gated_delta_verify_grid(sg, vrows, z)),
-                &args(table.table.arg_mut())?,
+                &args(area(true)?)?,
             )?;
             return ctx.fire(
                 Fire::at(GDN_SCAN_FILE, "gated_delta_carried_land_bfloat16")
-                    .apply(Grid::of([GDN_SCAN_LANES, 1, z], [GDN_SCAN_LANES, 1, 1])),
-                &args(table.table.arg())?,
+                    .apply(carried_record_grid(z)),
+                &args(area(false)?)?,
             );
         }
         let name = "gated_delta_carried_short_bfloat16_s_8_v_4";
@@ -2134,7 +2305,7 @@ pub fn gated_delta_carried(
                 corrected.u_row_bytes.arg(),
                 state.segments.arg(),
                 ba_paged.page_ints.arg(),
-                table.table.arg(),
+                area(false)?,
                 0u32.arg(),
                 committed.ext_replay.arg(),
                 corrected.scalars.arg_mut(),
@@ -2146,9 +2317,9 @@ pub fn gated_delta_carried(
     // every value head and row group of the scan reads. A carry of one
     // chunk (a decode at its lag) makes them in the scan itself, a
     // simdgroup a row, and launches no table (its rows stated 0).
-    let short = table.max_rep <= GDN_CARRIED_INLINE || !table.fits();
-    let table_rows = if short { 0 } else { table.rows };
-    if table.max_rep > 0 && !short {
+    let tabled = form == CarriedForm::Tabled;
+    let table_rows = if tabled { table.rows } else { 0 };
+    if tabled {
         let zk = k_heads
             .checked_mul(lanes)
             .ok_or_else(|| refuse(OP, "the key heads of every lane overflow a launch"))?;
@@ -2170,7 +2341,7 @@ pub fn gated_delta_carried(
                 ba_paged.page_ints.arg(),
                 stated(OP, k_heads)?.arg(),
                 stated(OP, v_heads)?.arg(),
-                table.table.arg_mut(),
+                area(true)?,
                 table.rows.arg(),
                 committed.ext_replay.arg(),
             ],
@@ -2204,7 +2375,7 @@ pub fn gated_delta_carried(
             corrected.u_row_bytes.arg(),
             state.segments.arg(),
             ba_paged.page_ints.arg(),
-            table.table.arg(),
+            area(false)?,
             table_rows.arg(),
             committed.ext_replay.arg(),
             corrected.scalars.arg_mut(),

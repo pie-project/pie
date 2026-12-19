@@ -700,12 +700,7 @@ pub fn rows_only(tokens: u32) -> ::engine::RungReplay {
     ::engine::RungReplay {
         own_max: Some(tokens),
         carried_max: Some(tokens),
-        scratch: ::engine::ScratchBytes {
-            slot_bytes: Vec::new(),
-            lane_bytes: 0,
-            room_bytes: 0,
-            pad: 1,
-        },
+        scratch: ::engine::ScratchBytes::default(),
     }
 }
 
