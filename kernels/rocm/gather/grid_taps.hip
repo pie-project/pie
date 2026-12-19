@@ -2,24 +2,33 @@
 
 // A vision tower's position-table taps for each patch, which embed_weighted
 // then gathers: bilinear (kind 0) over its image's grid stretched onto a
-// side x side table, four taps; or axes (kind 1), one unit tap on the
+// side x side table, four taps; axes (kind 1), one unit tap on the
 // column into the first `side` rows and one on the row into the next
-// `side`. One thread per patch.
+// `side`; or centered (kind 2), four bilinear taps at each patch's centre,
+// a tap off the table weighing nothing. One thread per patch.
 
 #include "prim/device.hip"
 
 namespace pie::layout {
 
 // The two taps of index `index` along a `size`-long axis stretched onto
-// `side` table entries, and their linear weights.
-__device__ __forceinline__ void grid_axis_taps(int index, int size, int side, int (&taps)[2], float (&w)[2]) {
-    const float src = static_cast<float>(index) * static_cast<float>(side - 1) /
-                      static_cast<float>(max(size - 1, 1));
+// `side` table entries, or where `centered` sampled at its centre
+// (`(index + 0.5) side / size - 0.5`, a tap off the table weighing
+// nothing), and their linear weights.
+__device__ __forceinline__ void grid_axis_taps(int index, int size, int side, bool centered, int (&taps)[2],
+                                               float (&w)[2]) {
+    const float src = centered ? (static_cast<float>(index) + 0.5f) * static_cast<float>(side) /
+                                         static_cast<float>(size) -
+                                     0.5f
+                               : static_cast<float>(index) * static_cast<float>(side - 1) /
+                                     static_cast<float>(max(size - 1, 1));
     const float fl = floorf(src);
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        taps[t] = min(max(static_cast<int>(fl) + t, 0), side - 1);
+        const int raw = static_cast<int>(fl) + t;
+        taps[t] = min(max(raw, 0), side - 1);
         w[t] = fmaxf(1.f - fabsf(src - fl - static_cast<float>(t)), 0.f);
+        if (centered && (raw < 0 || raw > side - 1)) w[t] = 0.f;
     }
 }
 
@@ -51,8 +60,8 @@ __global__ void grid_taps(const i32* __restrict__ positions, const i32* __restri
     }
     int h_taps[2], w_taps[2];
     float h_w[2], w_w[2];
-    grid_axis_taps(row, grids[lo * 3 + 1], side, h_taps, h_w);
-    grid_axis_taps(col, grids[lo * 3 + 2], side, w_taps, w_w);
+    grid_axis_taps(row, grids[lo * 3 + 1], side, kind == 2, h_taps, h_w);
+    grid_axis_taps(col, grids[lo * 3 + 2], side, kind == 2, w_taps, w_w);
 #pragma unroll
     for (int a = 0; a < 2; ++a) {
 #pragma unroll

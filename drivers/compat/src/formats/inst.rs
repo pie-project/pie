@@ -7,10 +7,11 @@ pub mod ids;
 pub mod system;
 
 use crate::args::Args;
-use crate::{ChatRequest, Message, Role, ToolCall, ToolChoice};
+use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::{Pieces, Span};
+use inferlet::stand_in::{CHARS, literal};
 use serde_json::{Value, json};
 
 use ids::Ids;
@@ -18,6 +19,9 @@ use ids::Ids;
 pub const BOS: &str = "<s>";
 const EOS: &str = "</s>";
 const TOOL_CALLS: &str = "[TOOL_CALLS]";
+const ARGS: &str = "[ARGS]";
+const THINK: &str = "[THINK]";
+const END_THINK: &str = "[/THINK]";
 
 /// A JSON value, as a grammar.
 const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
@@ -50,11 +54,17 @@ pub enum Format {
     /// V7, Mistral Small 3.1's and Devstral's: a system turn between
     /// `[SYSTEM_PROMPT]` marks; results marked by their call's id.
     V7,
+    /// `"v15"`, Mistral 5's (mistral-common's `InstructTokenizerV15`): V7's
+    /// turns; the tools and the model settings (the reasoning effort, a JSON
+    /// `response_format`'s schema) ahead of the first user turn; each call
+    /// `[TOOL_CALLS]name[ARGS]{…}`, results without ids; the answer's
+    /// reasoning between `[THINK]` marks, which the model opens itself.
+    V15,
 }
 
 impl Format {
     fn calls_tools(self) -> bool {
-        matches!(self, Self::V3 | Self::V3Tight | Self::V7)
+        matches!(self, Self::V3 | Self::V3Tight | Self::V7 | Self::V15)
     }
 
     /// What the template writes after a marker.
@@ -102,7 +112,11 @@ const FORMATS: &[Named] = &[
         default_system: system::MISTRAL_SMALL_3P1.into(),
         ..Variant::of(Format::V7)
     }),
+    ("v15", || Variant::of(Format::V15)),
 ];
+
+/// The reasoning effort the V15 releases take where a request states none.
+const V15_EFFORT: &str = "high";
 
 impl Variant {
     fn of(format: Format) -> Self {
@@ -141,7 +155,9 @@ impl Variant {
             Some("`tools` are given, but this model's template describes none")
         } else if !self.tools && req.messages.iter().any(history) {
             Some("this model's template writes no tool calls or results")
-        } else if self.format != Format::V7 && req.messages.iter().any(|m| !m.images.is_empty()) {
+        } else if !matches!(self.format, Format::V7 | Format::V15)
+            && req.messages.iter().any(|m| !m.images.is_empty())
+        {
             Some("this model's template writes no pictures")
         } else {
             None
@@ -164,7 +180,7 @@ impl Variant {
         let default = (!given && !self.default_system.is_empty()).then(|| self.default_text(time));
         let tools: &[String] = if self.tools { &req.tools } else { &[] };
         let mut p = Pieces::new();
-        if self.format == Format::V7 {
+        if matches!(self.format, Format::V7 | Format::V15) {
             p.control(BOS);
             if let Some(text) = &default {
                 p.control("[SYSTEM_PROMPT]")
@@ -172,7 +188,11 @@ impl Variant {
                     .control("[/SYSTEM_PROMPT]")
                     .close();
             }
-            self.v7(&mut p, &turns, tools)?;
+            if self.format == Format::V15 {
+                v15(&mut p, &turns, tools, &v15_settings(req)?);
+            } else {
+                self.v7(&mut p, &turns, tools)?;
+            }
             p.close();
             return Ok(p);
         }
@@ -318,12 +338,32 @@ impl Variant {
         Ok(())
     }
 
-    /// How an answer's calls are read: a list after `[TOOL_CALLS]`, to the
-    /// end of the turn.
+    /// How an answer's calls are read: a list after `[TOOL_CALLS]`, or
+    /// V15's calls each after its own, to the end of the turn.
     pub fn turn_calls(&self) -> TurnCalls {
         TurnCalls {
             opens: Opens::Marker(TOOL_CALLS.into()),
-            parse: parse_calls,
+            parse: if self.format == Format::V15 {
+                parse_v15_calls
+            } else {
+                parse_calls
+            },
+        }
+    }
+
+    /// The tokens that open and close the answer's reasoning, where the
+    /// template has any.
+    pub fn think(&self) -> Option<(&'static str, &'static str)> {
+        (self.format == Format::V15).then_some((THINK, END_THINK))
+    }
+
+    /// The special tokens [`Self::tool_call_grammar`] writes by stand-ins
+    /// ([`CHARS`], in order); none where it opens past [`Self::call_marker`].
+    pub fn stood_in(&self) -> &'static [&'static str] {
+        if self.format == Format::V15 {
+            &[THINK, END_THINK, TOOL_CALLS, ARGS]
+        } else {
+            &[]
         }
     }
 
@@ -333,10 +373,15 @@ impl Variant {
     }
 
     /// The grammar a forced call is held to past [`Self::call_marker`]:
-    /// calls to the tools named.
+    /// calls to the tools named. V15's holds the whole answer, a reasoning
+    /// block first if the model opens one, its markers by stand-ins
+    /// ([`Self::stood_in`]).
     pub fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
         if !self.tools {
             return None;
+        }
+        if self.format == Format::V15 {
+            return v15_grammar(tools, one);
         }
         let names: Vec<String> = tools
             .iter()
@@ -454,6 +499,154 @@ fn v1(p: &mut Pieces, turns: &[Turn], system: Option<&str>) {
     }
 }
 
+/// V15's turns: V7's, with the tools and the `settings` ahead of the first
+/// user turn, reasoning replayed, calls without ids and each run of results
+/// in the order of the calls they answer.
+fn v15(p: &mut Pieces, turns: &[Turn], tools: &[String], settings: &str) {
+    let first_user = turns.iter().position(|t| t.role == Role::User);
+    let mut called: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < turns.len() {
+        let turn = &turns[at];
+        match turn.role {
+            Role::System => {
+                p.control("[SYSTEM_PROMPT]")
+                    .data(&turn.text())
+                    .control("[/SYSTEM_PROMPT]")
+                    .close();
+            }
+            Role::User => {
+                if first_user == Some(at) {
+                    if !tools.is_empty() {
+                        let tools = tools.iter().map(|tool| v7_tool(tool)).collect();
+                        p.control("[AVAILABLE_TOOLS]")
+                            .data(&tojson(&Value::Array(tools)))
+                            .control("[/AVAILABLE_TOOLS]");
+                    }
+                    p.control("[MODEL_SETTINGS]")
+                        .data(settings)
+                        .control("[/MODEL_SETTINGS]");
+                }
+                p.control("[INST]");
+                for (pictures, text) in &turn.parts {
+                    for span in *pictures {
+                        p.span(span.clone());
+                    }
+                    p.data(text);
+                }
+                p.control("[/INST]");
+            }
+            Role::Assistant => {
+                let reasoning = &turn.message.reasoning;
+                let text = turn.text();
+                if reasoning.is_empty() {
+                    // Text alone loses its trailing spaces.
+                    p.data(text.trim_end_matches(' '));
+                } else {
+                    p.control(THINK)
+                        .data(reasoning)
+                        .control(END_THINK)
+                        .data(&text);
+                }
+                for call in &turn.calls {
+                    p.control(TOOL_CALLS)
+                        .data(&call.name)
+                        .control(ARGS)
+                        .data(&v15_arguments(&call.arguments));
+                }
+                p.control(EOS).close();
+                called = turn.calls.iter().map(|c| c.id.as_str()).collect();
+            }
+            Role::Tool => {
+                let run = turns[at..].iter().take_while(|t| t.role == Role::Tool);
+                let mut results: Vec<&Turn> = run.collect();
+                let place = |t: &&Turn| {
+                    let id = t.message.tool_call_id.as_deref();
+                    id.and_then(|id| called.iter().position(|c| *c == id))
+                        .unwrap_or(usize::MAX)
+                };
+                results.sort_by_key(place);
+                at += results.len();
+                for result in results {
+                    p.control("[TOOL_RESULTS]")
+                        .data(&result.text())
+                        .control("[/TOOL_RESULTS]");
+                }
+                continue;
+            }
+        }
+        at += 1;
+    }
+}
+
+/// The model settings V15 writes of `req`, top-level keys sorted: a JSON
+/// `response_format`'s schema, and the reasoning effort, `low`, `high` (where
+/// the request states none) or `max`; the release takes no other.
+fn v15_settings(req: &ChatRequest) -> Result<String, String> {
+    let effort = match req.effort {
+        _ if req.effort_none => None,
+        None | Some(Effort::High) => Some(V15_EFFORT),
+        Some(Effort::Low) => Some("low"),
+        Some(Effort::Xhigh) => Some("max"),
+        Some(Effort::Medium) => None,
+    };
+    let effort = effort
+        .ok_or("`reasoning_effort`: this model takes `low`, `high` or `max`, and no other")?;
+    let mut settings = serde_json::Map::new();
+    match &req.response_format {
+        ResponseFormat::JsonObject => {
+            let any = json!({"anyOf": [{"type": "object"}, {"type": "array"}]});
+            settings.insert("json_schema".into(), any);
+        }
+        ResponseFormat::JsonSchema(schema) => {
+            let schema =
+                serde_json::from_str(schema).map_err(|e| format!("response_format schema: {e}"))?;
+            settings.insert("json_schema".into(), schema);
+        }
+        _ => {}
+    }
+    settings.insert("reasoning_effort".into(), json!(effort));
+    Ok(tojson(&Value::Object(settings)))
+}
+
+/// A call's arguments as V15 writes them: their JSON as `tojson` writes
+/// it, `{}` for none, and text that is not JSON as a JSON string.
+fn v15_arguments(text: &str) -> String {
+    if text.is_empty() {
+        return "{}".into();
+    }
+    let value = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.into()));
+    tojson(&value)
+}
+
+/// The whole answer of a forced V15 call: a reasoning block if the model
+/// opens one, then the calls to the tools named, each marker by its
+/// stand-in.
+fn v15_grammar(tools: &[String], one: bool) -> Option<String> {
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|tool| {
+            let tool: Value = serde_json::from_str(tool).ok()?;
+            literal(function(&tool)["name"].as_str()?).ok()
+        })
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let names = names.join(" | ");
+    // Each stand-in is a literal of its own: an escape takes every hex
+    // digit behind it.
+    let [think, end_think, calls, args] = CHARS.map(|c| format!("\\x{:02x}", c as u32));
+    let more = if one { "" } else { " call*" };
+    Some(format!(
+        r#"root ::= think? call{more}
+think ::= "{think}" [^{think}-{args}]* "{end_think}"
+call ::= "{calls}" tool-name "{args}" json-object
+tool-name ::= {names}
+{JSON_GRAMMAR}"#
+    ))
+}
+
 /// A turn's calls, as the list that follows `[TOOL_CALLS]`.
 fn calls(p: &mut Pieces, calls: &[&ToolCall], ids: &mut Ids) {
     p.control("[");
@@ -536,6 +729,22 @@ fn parse_calls(text: &str) -> Option<CallList> {
             };
             arguments.as_object()?;
             Some((call["name"].as_str()?.to_string(), arguments.to_string()))
+        })
+        .collect()
+}
+
+/// V15's `name[ARGS]{…}` calls, each after its own `[TOOL_CALLS]`, and
+/// nothing else.
+fn parse_v15_calls(text: &str) -> Option<CallList> {
+    text.split(TOOL_CALLS)
+        .map(|call| {
+            let (name, arguments) = call.split_once(ARGS)?;
+            let name = name.trim();
+            let arguments: Value = serde_json::from_str(arguments.trim()).ok()?;
+            if name.is_empty() || !arguments.is_object() {
+                return None;
+            }
+            Some((name.to_string(), arguments.to_string()))
         })
         .collect()
 }

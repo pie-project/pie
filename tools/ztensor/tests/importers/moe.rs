@@ -1,6 +1,7 @@
-//! Mixture-of-experts language families: DeepSeek-V3's bf16 experts and
-//! MiniMax-M2's block-FP8 ones, each read whole from a release of its
-//! smallest size, named as its published release names its tensors.
+//! Mixture-of-experts language families: DeepSeek-V3's bf16 experts,
+//! MiniMax-M2's block-FP8 ones and Mistral 5's MXFP4 ones, each read whole
+//! from a release of its smallest size, named as its published release
+//! names its tensors.
 
 use crate::common::{Dtype, Release, Tensors, reads_whole};
 
@@ -185,6 +186,201 @@ mod minimax_m2 {
                 "size=m2p5",
             ],
             &release,
+        );
+    }
+}
+
+mod mistral5 {
+    use super::*;
+
+    /// A Mistral 5 Nano release's tensors, its first five blocks (`M-`,
+    /// `M-`, `M`, `*E`, `ME`: nine sublayers) and eight of its experts
+    /// (`experts=8,layers=5,size=nano`), and its tower: Mistral's
+    /// consolidated names, a MoE's under its mixer's index; bf16, the
+    /// MXFP8 factors and router biases f32, the experts MXFP4 bytes.
+    fn nano_cut() -> Vec<Held> {
+        let (vocab, dim, experts, latent, inter) = (262_144u64, 3072u64, 8u64, 768u64, 4096u64);
+        let mut t: Vec<Held> = Vec::new();
+        let mut put =
+            |name: String, shape: Vec<u64>, dtype: &'static str| t.push((name, shape, dtype));
+        let bf = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), n: String, s: Vec<u64>| {
+            put(n, s, "BF16")
+        };
+        let mx8 = |put: &mut dyn FnMut(String, Vec<u64>, &'static str),
+                   stem: String,
+                   out: u64,
+                   inp: u64| {
+            put(format!("{stem}.weight"), vec![out, inp], "BF16");
+            put(format!("{stem}.qscale_weight"), vec![out, inp / 32], "F32");
+        };
+        bf(&mut put, "tok_embeddings.weight".into(), vec![vocab, dim]);
+        bf(&mut put, "output.weight".into(), vec![vocab, dim]);
+        bf(&mut put, "norm.weight".into(), vec![dim]);
+        bf(&mut put, "wide_residual_readout.read_logit".into(), vec![3]);
+        let port = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), n: String| {
+            for leaf in [
+                "reader.read_logit",
+                "writer.write_logit",
+                "writer.discount.retention_logit",
+            ] {
+                put(format!("{n}.{leaf}"), vec![3], "BF16");
+            }
+        };
+        for (i, kind) in "M-M-M*EME".chars().enumerate() {
+            let n = |leaf: &str| format!("layers.{i}.{leaf}");
+            match kind {
+                'M' => {
+                    port(&mut put, n("attention_connection"));
+                    bf(&mut put, n("attention_norm.weight"), vec![dim]);
+                    let (h, k, v) = (24u64, 128u64, 64u64);
+                    for (leaf, out, inp) in [
+                        ("wq", h * k, dim),
+                        ("wk", 3 * h * k, dim),
+                        ("wv", 3 * h * v, dim),
+                        ("wo_gate", h * v, dim),
+                        ("w_decay", h, dim),
+                        ("w_beta", 3 * h, dim),
+                        ("wo", dim, h * v),
+                    ] {
+                        bf(
+                            &mut put,
+                            n(&format!("attention.{leaf}.weight")),
+                            vec![out, inp],
+                        );
+                    }
+                    for (leaf, ch) in [("q", h * k), ("k", 3 * h * k), ("v", 3 * h * v)] {
+                        bf(
+                            &mut put,
+                            n(&format!("attention.{leaf}_conv1d.weight")),
+                            vec![ch, 4],
+                        );
+                    }
+                    bf(&mut put, n("attention.decay.A_log"), vec![h]);
+                    bf(&mut put, n("attention.decay.dt_bias"), vec![h]);
+                    bf(&mut put, n("attention.o_norm.weight"), vec![h * v]);
+                }
+                '*' => {
+                    port(&mut put, n("attention_connection"));
+                    bf(&mut put, n("attention_norm.weight"), vec![dim]);
+                    for (leaf, out, inp) in [
+                        ("wq", 4096, dim),
+                        ("wk", 256, dim),
+                        ("wv", 256, dim),
+                        ("wo", dim, 4096),
+                    ] {
+                        mx8(&mut put, n(&format!("attention.{leaf}")), out, inp);
+                    }
+                    mx8(&mut put, n("attention.indexer.wq_b"), 512, dim);
+                    bf(&mut put, n("attention.indexer.wk.weight"), vec![128, dim]);
+                    bf(
+                        &mut put,
+                        n("attention.indexer.weights_proj.weight"),
+                        vec![4, dim],
+                    );
+                    for (norm, d) in [("q_input_norm", dim), ("k_norm", 128)] {
+                        bf(
+                            &mut put,
+                            n(&format!("attention.indexer.{norm}.weight")),
+                            vec![d],
+                        );
+                        bf(
+                            &mut put,
+                            n(&format!("attention.indexer.{norm}.bias")),
+                            vec![d],
+                        );
+                    }
+                }
+                '-' => {
+                    port(&mut put, n("ffn_connection"));
+                    bf(&mut put, n("ffn_norm.weight"), vec![dim]);
+                    mx8(&mut put, n("ffn.ffn.w1"), 12288, dim);
+                    mx8(&mut put, n("ffn.ffn.w2"), dim, 12288);
+                }
+                _ => {
+                    let n = |leaf: &str| format!("layers.{}.{leaf}", i - 1);
+                    port(&mut put, n("ffn_connection"));
+                    bf(&mut put, n("ffn_norm.weight"), vec![dim]);
+                    bf(&mut put, n("shortcut_moe_reader.read_logit"), vec![3]);
+                    bf(&mut put, n("shortcut_moe_pre_norm.weight"), vec![dim]);
+                    bf(&mut put, n("gate.weight"), vec![experts, dim]);
+                    put(n("router_biases"), vec![experts], "F32");
+                    bf(
+                        &mut put,
+                        n("routed_expert_down_proj.weight"),
+                        vec![latent, dim],
+                    );
+                    bf(&mut put, n("routed_expert_norm.weight"), vec![latent]);
+                    bf(
+                        &mut put,
+                        n("routed_expert_up_proj.weight"),
+                        vec![dim, latent],
+                    );
+                    for e in 0..experts {
+                        for (leg, out, inp) in [("w1", inter, latent), ("w2", latent, inter)] {
+                            put(
+                                n(&format!("experts.{e}.{leg}.weight")),
+                                vec![out, inp / 2],
+                                "U8",
+                            );
+                            put(
+                                n(&format!("experts.{e}.{leg}.weight_scale")),
+                                vec![out, inp / 32],
+                                "U8",
+                            );
+                        }
+                    }
+                    mx8(&mut put, n("shared_experts.w1"), inter, dim);
+                    mx8(&mut put, n("shared_experts.w2"), dim, inter);
+                }
+            }
+        }
+        let tw = 2048u64;
+        bf(
+            &mut put,
+            "vision_encoder.patch_conv.weight".into(),
+            vec![tw, 3, 14, 14],
+        );
+        bf(&mut put, "vision_encoder.ln_pre.weight".into(), vec![tw]);
+        for l in 0..30 {
+            let n = |leaf: &str| format!("vision_encoder.transformer.layers.{l}.{leaf}");
+            for leaf in ["wq", "wk", "wv", "wo"] {
+                bf(
+                    &mut put,
+                    n(&format!("attention.{leaf}.weight")),
+                    vec![tw, tw],
+                );
+            }
+            bf(&mut put, n("attention_norm.weight"), vec![tw]);
+            bf(&mut put, n("ffn_norm.weight"), vec![tw]);
+            bf(&mut put, n("feed_forward.w1.weight"), vec![6144, tw]);
+            bf(&mut put, n("feed_forward.w2.weight"), vec![tw, 6144]);
+            bf(&mut put, n("feed_forward.w3.weight"), vec![6144, tw]);
+        }
+        bf(&mut put, "pre_mm_projector_norm.weight".into(), vec![tw]);
+        bf(
+            &mut put,
+            "patch_merger.merging_layer.weight".into(),
+            vec![tw, 4 * tw],
+        );
+        bf(
+            &mut put,
+            "vision_language_adapter.w_in.weight".into(),
+            vec![dim, tw],
+        );
+        bf(
+            &mut put,
+            "vision_language_adapter.w_out.weight".into(),
+            vec![dim, dim],
+        );
+        t
+    }
+
+    #[test]
+    fn mistral5_reads_a_release_of_its_smallest_size_whole() {
+        reads_whole(
+            "mistral5.poem",
+            &["experts=8", "layers=5", "size=nano"],
+            &written(nano_cut()),
         );
     }
 }

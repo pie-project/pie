@@ -394,12 +394,18 @@ impl UnitKernel for State {
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
                 }) = &trace.nodes[gd as usize].op
                 else {
                     unreachable!()
                 };
+                if *householder > 1 {
+                    return Err(refuse_at(&format!(
+                        "into a gated delta rule of {householder} updates a row: its scan steps one"
+                    )));
+                }
                 // (a state column a value head; several value heads a key head share its q / k)
                 if k_dim != v_dim || *k_heads == 0 || !v_heads.is_multiple_of(*k_heads) {
                     return Err(refuse_at(&format!(

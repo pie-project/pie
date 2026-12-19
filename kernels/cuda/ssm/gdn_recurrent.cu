@@ -1367,6 +1367,120 @@ __global__ void __launch_bounds__(256) gdn_fold(
     }
 }
 
+// `x`'s `K_d` channels L2-normed (FLA's `use_qk_l2norm_in_kernel`) and
+// scaled into `dst`, by one warp.
+__device__ __forceinline__ void gdp_norm(
+    const bf16* __restrict__ x, float* __restrict__ dst, int K_d, float scale)
+{
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < K_d; i += 32) {
+        const float v = bf16_to_f32(x[i]);
+        sum += v * v;
+    }
+    const float inv = rsqrtf(warp_sum(sum) + 1e-6f) * scale;
+    for (int i = threadIdx.x; i < K_d; i += 32) dst[i] = bf16_to_f32(x[i]) * inv;
+}
+
+// The gated delta product: each row decays a head's state once, then folds
+// its `n` updates in order (`k` and `v` hold `n` heads' worth a head, `beta`
+// `n` a head, each head's run together), and reads the state after the last
+// by its `q`. A warp owns 32 value columns of a (lane, head), the column's
+// state held whole; it walks the lane's rows (`qo_indptr`), or with none a
+// lane a row. `K_d` is at most `BK`. The state stores once, where the lane
+// folds; a bf16 state rounds between rows as a stored one would.
+template <typename StateT, typename OutT, int BK>
+__global__ void __launch_bounds__(32) gdn_product(
+    const bf16* __restrict__ qkv,
+    const float* __restrict__ gates,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    OutT* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int n, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    const u32* __restrict__ win)
+{
+    const int r = blockIdx.y;
+    const int h = blockIdx.z;
+    const int v_idx = blockIdx.x * 32 + threadIdx.x;
+    const bool live = v_idx < V_d;
+    int t0 = r;
+    int T = 1;
+    if (qo_indptr == nullptr) {
+        if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    } else {
+        if (win != nullptr && r >= static_cast<int>(win[2])) return;
+        t0 = static_cast<int>(qo_indptr[r]);
+        T = static_cast<int>(qo_indptr[r + 1]) - t0;
+    }
+    if (T <= 0) return;
+    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    const i32* rid = rows.row(rl);
+    if (rid[0] < 0) return;
+    const bool fold = folds(write_state, write_state_mask, rl);
+    const int h_k = h / (V_h / K_h);
+    StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
+
+    extern __shared__ float smem[];
+    float* sq = smem;
+    float* sk = smem + K_d;
+
+    float s[BK];
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        s[k] = (live && k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
+    }
+    const int k_at = K_h * K_d;
+    const int v_at = k_at + K_h * n * K_d;
+    const int gw = V_h * (1 + n);
+    for (int t = 0; t < T; ++t) {
+        const long long row = t0 + t + row0;
+        const bf16* x = qkv + row * conv_dim;
+        gdp_norm(x + (long long)h_k * K_d, sq, K_d, q_scale);
+        for (int j = 0; j < n; ++j) {
+            gdp_norm(x + k_at + ((long long)h_k * n + j) * K_d, sk + j * K_d, K_d, 1.f);
+        }
+        __syncwarp();
+        const float* g = gates + row * gw;
+        if (live) {
+            const float decay = __expf(g[h]);
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) s[k] *= decay;
+            for (int j = 0; j < n; ++j) {
+                const float* kj = sk + j * K_d;
+                float kv = 0.f;
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    if (k < K_d) kv += s[k] * kj[k];
+                }
+                const float v = bf16_to_f32(x[v_at + ((long long)h * n + j) * V_d + v_idx]);
+                const float delta = g[V_h + h * n + j] * (v - kv);
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    if (k < K_d) s[k] += kj[k] * delta;
+                }
+            }
+            float o = 0.f;
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                if (k < K_d) o += s[k] * sq[k];
+            }
+            out[(row * V_h + h) * V_d + v_idx] = Elem<OutT>::from_f32(o);
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
+        }
+        __syncwarp();
+    }
+    if (live && fold) {
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            if (k < K_d) state_store(state + (long long)k * V_d + v_idx, s[k]);
+        }
+    }
+}
+
 }
 
 extern "C" __global__ void pie_gdn_step(

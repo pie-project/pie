@@ -5,6 +5,8 @@
 //! seeded by.
 
 mod boot;
+#[cfg(feature = "cuda")]
+pub mod miniature;
 #[path = "../../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 mod planes;

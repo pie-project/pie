@@ -5191,6 +5191,198 @@
         }
       }
     },
+    "inst/v15": {
+      "bos": {
+        "literal": "<s>"
+      },
+      "stops": [
+        "</s>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[SYSTEM_PROMPT]"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/SYSTEM_PROMPT]"
+                }
+              ],
+              [
+                {
+                  "control": "[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[SYSTEM_PROMPT]"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/SYSTEM_PROMPT]"
+                }
+              ],
+              [
+                {
+                  "control": "[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[SYSTEM_PROMPT]"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/SYSTEM_PROMPT]"
+                }
+              ],
+              [
+                {
+                  "control": "[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<s>[MODEL_SETTINGS]"
+                },
+                {
+                  "data": "{\"reasoning_effort\": \"high\"}"
+                },
+                {
+                  "control": "[/MODEL_SETTINGS][INST]"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "[/INST]"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "inst/v3": {
       "bos": {
         "literal": "<s>"

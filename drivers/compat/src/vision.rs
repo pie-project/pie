@@ -51,6 +51,12 @@ pub enum Frame {
         min_pixels: u64,
         max_pixels: u64,
     },
+    /// The grid of `factor`-pixel blocks nearest the still's aspect within
+    /// `max_blocks` of them: the still's count of blocks each side (scaled
+    /// down, aspect kept, to the budget), each floored or ceiled, the pair
+    /// of the least aspect error taken, a tie to the one first in the order
+    /// Python's set of them iterates (Muse Glimmer's processor).
+    Nearest { factor: u32, max_blocks: u64 },
     /// Aspect kept: the still scaled to lie within the canvas `canvas`
     /// frames for it, the rest of the canvas `pad`ded.
     Pad { canvas: Box<Frame>, pad: Pad },
@@ -419,6 +425,7 @@ impl Frame {
                 smart(h, w, factor, min_pixels, max_pixels)
             }
             Frame::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
+            Frame::Nearest { factor, max_blocks } => nearest(h, w, factor, max_blocks),
             Frame::Fixed { height, width } => {
                 refuse_empty()?;
                 Ok((height, width))
@@ -594,6 +601,88 @@ fn budget(h: u32, w: u32, factor: u32, max_pixels: u64) -> Result<(u32, u32), St
     }
     let side = |x: u64| u32::try_from(x).map_err(|_| format!("a side of {x} pixels"));
     Ok((side(th)?, side(tw)?))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn nearest(h: u32, w: u32, factor: u32, max_blocks: u64) -> Result<(u32, u32), String> {
+    if h == 0 || w == 0 {
+        return Err(format!("a {h} x {w} image is empty"));
+    }
+    // As the processor computes it, in floats.
+    let (hf, wf, most) = (f64::from(h), f64::from(w), max_blocks as f64);
+    let (mut tall, mut wide) = (hf / f64::from(factor), wf / f64::from(factor));
+    let ratio = wide / tall;
+    if tall * wide > most {
+        tall = (most / ratio).sqrt();
+        wide = tall * ratio;
+    }
+    let mut grids = Vec::new();
+    for rows in [tall.floor(), tall.ceil()] {
+        for cols in [wide.floor(), wide.ceil()] {
+            grids.push((rows as u64, cols as u64));
+        }
+    }
+    let mut grids: Vec<(u64, u64)> = python_set(&grids)
+        .into_iter()
+        .filter(|&(rows, cols)| rows >= 1 && cols >= 1 && rows * cols <= max_blocks)
+        .collect();
+    if grids.is_empty() {
+        let at_least_one = |x: f64| (x.round_ties_even() as u64).max(1);
+        grids.push((at_least_one(tall), at_least_one(wide)));
+    }
+    let error = |(rows, cols): (u64, u64)| (rows as f64 / cols as f64 - hf / wf).abs();
+    let mut best = grids[0];
+    for &grid in &grids[1..] {
+        if error(grid) < error(best) {
+            best = grid;
+        }
+    }
+    let side = |blocks: u64| {
+        u32::try_from(blocks * u64::from(factor)).map_err(|_| format!("a side of {blocks} blocks"))
+    };
+    Ok((side(best.0)?, side(best.1)?))
+}
+
+/// At most four pairs of small counts, each once, in the order CPython
+/// iterates a set made of them: its table of eight slots, each pair at its
+/// tuple hash's slot or the next its probe finds.
+fn python_set(pairs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    const PRIME_1: u64 = 11_400_714_785_074_694_791;
+    const PRIME_2: u64 = 14_029_467_366_897_019_727;
+    const PRIME_5: u64 = 2_870_177_450_012_600_261;
+    let hash = |(a, b): (u64, u64)| {
+        let mut acc = PRIME_5;
+        for lane in [a, b] {
+            acc = acc.wrapping_add(lane.wrapping_mul(PRIME_2));
+            acc = acc.rotate_left(31);
+            acc = acc.wrapping_mul(PRIME_1);
+        }
+        acc = acc.wrapping_add(2 ^ (PRIME_5 ^ 3_527_539));
+        if acc == u64::MAX { 1_546_275_796 } else { acc }
+    };
+    let mut table = [None; 8];
+    for &pair in pairs {
+        let h = hash(pair);
+        let (mut slot, mut perturb) = (h & 7, h);
+        loop {
+            match table[slot as usize] {
+                None => {
+                    table[slot as usize] = Some(pair);
+                    break;
+                }
+                Some(held) if held == pair => break,
+                Some(_) => {
+                    perturb >>= 5;
+                    slot = (slot * 5 + 1 + perturb) & 7;
+                }
+            }
+        }
+    }
+    table.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

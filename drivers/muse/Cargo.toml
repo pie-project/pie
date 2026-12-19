@@ -1,0 +1,13 @@
+[package]
+name = "muse"
+version = "0.1.0"
+edition = "2024"
+description = "The muse driver: Muse Glimmer 1.5 chat, its messages addressed to the model itself, the user or a tool, its atem tool calls and its pictures, over OpenAI, Anthropic and Gemini."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+compat = { path = "../compat" }
+inferlet = { path = "../../crates/inferlet" }
+serde_json = { version = "1.0", features = ["preserve_order"] }

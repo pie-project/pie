@@ -561,7 +561,7 @@ impl<B: GpuApi> Run<'_, B> {
                     vec![Some(*positions), Some(*grids), Some(*segments)],
                     vec![Some(*ids), Some(*weights)],
                     vec![
-                        poem_ir::BoundAttr::Bool(*kind == poem_ir::TapKind::Bilinear),
+                        poem_ir::BoundAttr::U32(kind.code()),
                         poem_ir::BoundAttr::U32(*side),
                     ],
                 )? {
@@ -572,7 +572,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*positions),
                     self.tensor(*grids),
                     self.tensor(*segments),
-                    *kind == poem_ir::TapKind::Bilinear,
+                    kind.code(),
                     *side,
                     self.tensor(*ids),
                     self.tensor(*weights),

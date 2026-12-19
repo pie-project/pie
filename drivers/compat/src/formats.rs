@@ -20,6 +20,7 @@ pub mod lfm;
 pub mod llama;
 pub mod mimo;
 pub mod minimax;
+pub mod muse;
 pub mod named;
 pub mod nemotron;
 pub mod qwen4;

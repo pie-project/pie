@@ -36,6 +36,9 @@ mod a_floor_launch_lands_the_rows_its_staged_window_names;
 mod a_floored_window_is_read_by_its_fused_attention_under_generated_regions;
 mod a_fragmented_window_gets_a_view_per_run;
 mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
+#[cfg(feature = "cuda")]
+mod a_gated_delta_product_answers_the_host_reference;
+mod a_grid_tap_answers_the_host_reference;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 #[cfg(feature = "cuda")]
@@ -51,9 +54,13 @@ mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
 mod a_masked_prompt_cut_to_its_staging_answers_as_whole;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
+#[cfg(feature = "cuda")]
+mod a_mistral5_miniature_decodes_as_it_prefills;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
 #[cfg(feature = "cuda")]
 mod a_module_that_spills_past_the_device_is_refused_by_name;
+#[cfg(feature = "cuda")]
+mod a_muse_glimmer_miniature_decodes_as_it_prefills;
 mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_padded_row_writes_nothing;
 #[cfg(feature = "cuda")]

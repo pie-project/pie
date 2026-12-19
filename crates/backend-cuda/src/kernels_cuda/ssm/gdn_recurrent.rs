@@ -71,6 +71,115 @@ pub fn gated_delta(
     )
 }
 
+/// The gated delta product (`householder` updates a row, Gated
+/// DeltaProduct), plain regimes only: a lane a row of `qkv` with no
+/// `qo_indptr` (a decode step), else each lane's rows in order. A warp
+/// holds 32 value columns of a head's state whole, so the key width is at
+/// most 128; the state f32 or bf16, `y` f32 or bf16.
+pub fn gated_delta_product(
+    ctx: &Ctx,
+    qkv: Tensor,
+    gates: Tensor,
+    state: &RecurrentPool,
+    qo_indptr: Option<Tensor>,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.gated_delta";
+    const BK: u32 = 128;
+    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, gates.dtype, { F32 => () });
+    nonzero(OP, "the key heads this statement states", k_heads)?;
+    nonzero(OP, "the value heads this statement states", v_heads)?;
+    nonzero(OP, "the key head width this statement states", k_dim)?;
+    nonzero(OP, "the value head width this statement states", v_dim)?;
+    let n = nonzero(OP, "the updates a row this statement states", householder)?;
+    if !v_heads.is_multiple_of(k_heads) || k_dim > BK {
+        return Err(refuse(
+            OP,
+            format!(
+                "{v_heads} value heads over {k_heads} key heads of {k_dim}: a warp holds a \
+                 value head's state columns whole, over at most {BK} keys"
+            ),
+        ));
+    }
+    let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width);
+    let conv_dim =
+        widths(k_heads, k_dim) * u64::from(1 + n) + widths(v_heads, v_dim) * u64::from(n);
+    if u64::from(qkv.width) != conv_dim
+        || u64::from(gates.width) != widths(v_heads, 1 + n)
+        || u64::from(y.width) != widths(v_heads, v_dim)
+        || gates.rows != qkv.rows
+        || y.rows != qkv.rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {} `q k v`, {} gates and {} outputs, where {n} updates a row of \
+                 {k_heads} key heads of {k_dim} and {v_heads} value heads of {v_dim} read \
+                 {conv_dim}, {} and {}",
+                qkv.width,
+                gates.width,
+                y.width,
+                widths(v_heads, 1 + n),
+                widths(v_heads, v_dim)
+            ),
+        ));
+    }
+    seated(OP, state, "gdn_product", true, false, false)?;
+    if state.snapshots.count > 0 {
+        return Err(refuse(
+            OP,
+            "this fire lands state snapshots and the gated delta product has no seat for them",
+        ));
+    }
+    let state_t = match state.slab.dtype {
+        Dtype::F32 => "float",
+        Dtype::Bf16 => "::pie::ssm::state_bf16",
+        dtype => return Err(Error::DtypeUnsupported { op: OP, dtype }),
+    };
+    let out_t = match y.dtype {
+        Dtype::F32 => "float",
+        Dtype::Bf16 => "::pie::bf16",
+        dtype => return Err(Error::DtypeUnsupported { op: OP, dtype }),
+    };
+    let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
+    let (lanes, indptr) = match qo_indptr {
+        Some(indptr) => (
+            requests(OP, RaggedTensor { data: qkv, indptr })?,
+            indptr.arg(),
+        ),
+        None => (nonzero(OP, "rows", qkv.rows)?, ArgValue::ABSENT),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let q_scale = (k_dim as f32).sqrt().recip();
+    let entry = format!("::pie::ssm::gdn_product<{state_t}, {out_t}, {BK}>");
+    ctx.fire(
+        OP,
+        Fire::at(kernel(GDN_RECURRENT, &entry)).apply(
+            Launch::grid([v_dim.div_ceil(WARP), lanes, v_heads], [WARP, 1, 1])
+                .smem((1 + n) * k_dim * FLOAT),
+        ),
+        &[
+            qkv.arg(),
+            gates.arg(),
+            rows.arg(),
+            indptr,
+            y.arg(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            stated(OP, qkv.width)?.arg(),
+            q_scale.arg(),
+            state.write_state.arg(),
+            state.write_state_mask.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 /// The shared memory a block of the carried step stages a chunk of buffered
 /// rows in, double-buffered with its state: [`crate::kernels_cuda::ssm::CARRY_CHUNK`]
 /// rows of a head's keys (at most 128 bf16), corrected values (at most 128

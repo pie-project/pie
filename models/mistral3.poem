@@ -13,6 +13,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/pixtral.poem", "image", "vision_tower")
 load("./lib/sizes.poem", "sized")
 
 # Mistral's Tekken: byte-level BPE over 131072 ids, its control tokens
@@ -37,21 +38,6 @@ TOKENIZER = tokenizer.byte_bpe(
         "[IMG_END]": 13,
     },
 )
-
-# Pixtral's normalization: CLIP's mean and deviation.
-MEAN = [0.48145466, 0.4578275, 0.40821073]
-STD = [0.26862954, 0.26130258, 0.27577711]
-
-def image(t):
-    """How a still is cut: into `t.patch`-pixel patches merged `t.merge` x
-    `t.merge`."""
-    return media.image(
-        patch = t.patch,
-        block = t.merge,
-        mrope = False,
-        mean = MEAN,
-        std = STD,
-    )
 
 def attention(c, is_global, kv):
     """Grouped-query attention, over a sliding window where not global."""
@@ -102,59 +88,6 @@ def decoder_layer(c, is_global):
         o = s.lora(x, s.attn(x, inputs, positions, scaling))
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
-
-    return module(s, forward)
-
-def pixtral_block(t):
-    """One Pixtral encoder block: RMSNorm, 2D-RoPE dense attention, SwiGLU."""
-    th = t.hidden
-    hd = t.head_dim
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        attn_norm = rmsnorm(th, eps = t.norm_eps),
-        q = linear(th, t.heads * hd, group = "tower"),
-        k = linear(th, t.heads * hd, group = "tower"),
-        v = linear(th, t.heads * hd, group = "tower"),
-        o = linear(t.heads * hd, th, group = "tower"),
-        ffn_norm = rmsnorm(th, eps = t.norm_eps),
-        mlp = swiglu(th, t.inter, group = "tower"),
-    )
-
-    def forward(s, y, segments, grid):
-        n = s.attn_norm(y)
-        q, k, v = s.q(n), s.k(n), s.v(n)
-        q, k = ops.elemwise.rope(q, grid, hd, t.theta, rotary.mrope([0, hd // 4, hd // 4], "blocked", hd), k = k)
-        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
-        y = residual_add(s.o(o), y)
-        return residual_add(s.mlp(s.ffn_norm(y)), y)
-
-    return module(s, forward)
-
-def vision_tower(c, t):
-    """Pixtral's encoder and Mistral 3's patch-merging projector."""
-    th = t.hidden
-    patch_width = 3 * t.patch * t.patch
-    merged_width = t.merge * t.merge * th
-    s = struct(
-        patch_conv = linear(patch_width, th, group = "tower"),
-        ln_pre = rmsnorm(th, eps = t.norm_eps),
-        blocks = [pixtral_block(t) for _ in range(t.depth)],
-        proj_norm = rmsnorm(th, eps = c.norm_eps),
-        patch_merger = linear(merged_width, th, group = "tower"),
-        linear_1 = linear(th, c.hidden, group = "tower"),
-        linear_2 = linear(c.hidden, c.hidden, group = "tower"),
-    )
-
-    def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
-        segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
-        y = s.ln_pre(s.patch_conv(x))
-        for blk in s.blocks:
-            y = blk(y, segments, grid)
-        folded = ops.gather.merge_rows(s.proj_norm(y), t.merge)
-        h = s.patch_merger(folded)
-        return s.linear_2(ops.elemwise.gelu(s.linear_1(h), False))
 
     return module(s, forward)
 

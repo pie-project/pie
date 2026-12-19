@@ -418,7 +418,15 @@ impl<'v> Arg<'v> for Pooling {
 impl<'v> Arg<'v> for TapKind {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         use TapKind::*;
-        spelled(v, "a tap kind", &[("bilinear", Bilinear), ("axes", Axes)])
+        spelled(
+            v,
+            "a tap kind",
+            &[
+                ("bilinear", Bilinear),
+                ("axes", Axes),
+                ("centered", Centered),
+            ],
+        )
     }
 }
 

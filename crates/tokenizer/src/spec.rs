@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{char_map, gguf, huggingface, tiktoken, vocab_list, vocab_merges};
+use crate::loader::{char_map, gguf, huggingface, tekken, tiktoken, vocab_list, vocab_merges};
 use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 /// What a model states about one of its tokenizers.
@@ -206,6 +206,9 @@ pub enum Source<'a> {
         ranks: &'a [u8],
         config: Option<&'a [u8]>,
     },
+    /// A Tekken file (`tekken.json`): it states its split and its
+    /// specials, which sit below its ranks.
+    Tekken(&'a [u8]),
     /// The tokenizer tables of a GGUF file.
     Gguf(gguf::Tables<'a>),
     /// A vocabulary list (`vocab.txt`): one token a line, its id the line's
@@ -708,6 +711,10 @@ impl Tokenizer {
     /// A tokenizer read from `source` the way `spec` states, and verified
     /// against it.
     pub fn from_spec(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
+        ensure!(
+            spec.offset == 0 || !matches!(source, Source::Tekken(_)),
+            "a tekken.json places its specials below its ranks itself; the spec states no offset"
+        );
         let unshifted;
         let source_spec = if spec.offset > 0 {
             unshifted = spec.as_its_source_states()?;
@@ -739,6 +746,18 @@ impl Tokenizer {
                 let ranks = std::str::from_utf8(ranks).context("a tiktoken rank file is text")?;
                 tiktoken::from_spec(spec, ranks, config)?
             }
+            Source::Tekken(json) => {
+                let tokenizer = tekken::from_slice(json)?;
+                ensure!(
+                    tokenizer.vocab_size() == spec.vocab as usize,
+                    "the spec states a {}-token vocabulary and the tekken.json {} (its \
+                     default_vocab_size)",
+                    spec.vocab,
+                    tokenizer.vocab_size()
+                );
+                spec.kind.check(&tokenizer.pipeline)?;
+                tokenizer
+            }
             Source::Gguf(tables) => gguf::from_spec(spec, &tables)?,
             Source::VocabList(bytes) => {
                 let text = std::str::from_utf8(bytes).context("a vocabulary list is text")?;
@@ -757,8 +776,8 @@ impl Tokenizer {
     }
 
     /// [`Tokenizer::from_spec`] over a file: a tiktoken rank file (with the
-    /// `tokenizer_config.json` beside it, if any) by its name, otherwise a
-    /// `tokenizer.json`.
+    /// `tokenizer_config.json` beside it, if any) or a `tekken.json` by its
+    /// name, otherwise a `tokenizer.json`.
     pub fn from_spec_file(spec: &TokenizerSpec, path: &Path) -> Result<Self> {
         let read = |path: &Path| {
             std::fs::read(path).with_context(|| format!("reading {}", path.display()))
@@ -778,6 +797,8 @@ impl Tokenizer {
                     config: config.as_deref(),
                 },
             )
+        } else if tekken::is_tekken_path(path) {
+            Self::from_spec(spec, Source::Tekken(&bytes))
         } else if vocab_list::is_vocab_list_path(path) {
             Self::from_spec(spec, Source::VocabList(&bytes))
         } else {

@@ -259,3 +259,54 @@ def causal_conv(channels, kernel, dtype = None, bias = False):
         return ops.ssm.causal_conv1d_dilated(x, s.w, conv_state, kernel, dilation)
 
     return module(s, forward)
+
+def window_geometry(grid, dim, heads, window):
+    """How a tower's windowed attention reads only a patch's window: the
+    stills' patches at `grid` (`(t, row, col)`) tiled from the top left into
+    `window`-patch squares. Each head of `hd = dim / heads` widens by six
+    columns, the query's `[2 L wh, -L, -L, 2 L ww, -L, -L]` and the key's
+    `[wh, hi(wh^2), lo(wh^2), ww, hi(ww^2), lo(ww^2)]` (`wh`, `ww` its
+    window's row and column, a square split so each part is exact in bf16
+    while a still is under 64 windows a side), so the product adds
+    `-L ((wh - wh')^2 + (ww - ww')^2)` up to the query's constant and a key
+    of another window weighs nothing. The query is scaled ahead of the
+    widening, the attention at 1 (`windowed_dense`)."""
+    hd = dim // heads
+    width = hd + 6
+    big = 32.0
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    wh, ww = (ph / float(window)).floor(), (pw / float(window)).floor()
+
+    def square(x):
+        sq = x * x
+        hi = (sq / 16.0).floor() * 16.0
+        return [hi, sq - hi]
+
+    neg = fill_like(ph, -big)
+    q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
+    k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
+    c = iota_like(ph, heads * width)
+    h = (c / float(width)).floor()
+    d = c - h * float(width)
+    oc = iota_like(ph, dim)
+    oh = (oc / float(hd)).floor()
+    return struct(
+        width = width,
+        q_extra = q_extra.cast(dtype.bf16),
+        k_extra = k_extra.cast(dtype.bf16),
+        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
+        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd)),
+        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(dim))),
+        o_at = oh * float(width) + (oc - oh * float(hd)),
+    )
+
+def windowed_dense(q, k, v, segments, head_dim, sm_scale, windows = None):
+    """A tower's attention over each still's patches (`segments`), within
+    each patch's window where `windows` (`window_geometry`) is given."""
+    if windows == None:
+        return ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+    w = windows
+    qx = ops.gather.concat_cols([ops.elemwise.scale(sm_scale, q), w.q_extra]).gather_cols(w.q_at)
+    kx = ops.gather.concat_cols([k, w.k_extra]).gather_cols(w.q_at)
+    vx = ops.gather.concat_cols([v, w.v_extra]).gather_cols(w.v_at)
+    return ops.attn.dense(qx, kx, vx, segments, w.width, 1.0).gather_cols(w.o_at)

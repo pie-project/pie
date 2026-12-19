@@ -716,6 +716,86 @@ pub fn gated_delta(
     )
 }
 
+/// The gated delta product (`householder` updates a row, Gated
+/// DeltaProduct): a lane a row of `qkv` where `qkv.indptr` is `None` (a
+/// decode step), else each lane's rows in order, over the plain bank. Its
+/// row is `[q | householder k a key head | householder v a value head]`,
+/// its gates `[g | householder beta a value head]`.
+pub fn gated_delta_product(
+    ctx: &Ctx<'_>,
+    qkv: Tensor,
+    indptr: Option<Tensor>,
+    gates: Tensor,
+    state: &RecurrentPool,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.gated_delta";
+    let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gdn_product_bfloat16" });
+    dtype_dispatch!(OP, gates.dtype, { F32 => () });
+    dtype_dispatch!(OP, y.dtype, { F32 => () });
+    nonzero(OP, "the key heads this statement states", k_heads)?;
+    nonzero(OP, "the value heads this statement states", v_heads)?;
+    nonzero(OP, "the key head width this statement states", k_dim)?;
+    nonzero(OP, "the value head width this statement states", v_dim)?;
+    let n = nonzero(OP, "the updates a row this statement states", householder)?;
+    if !v_heads.is_multiple_of(k_heads) {
+        return Err(refuse(
+            OP,
+            format!("the {v_heads} value heads are not a whole number of the {k_heads} key heads"),
+        ));
+    }
+    head_width(OP, k_dim, "the key head width")?;
+    let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width);
+    let row = widths(k_heads, k_dim) * u64::from(1 + n) + widths(v_heads, v_dim) * u64::from(n);
+    if u64::from(qkv.width) != row
+        || u64::from(gates.width) != widths(v_heads, 1 + n)
+        || u64::from(y.width) != widths(v_heads, v_dim)
+        || gates.rows != qkv.rows
+        || y.rows != qkv.rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows of {} `q k v`, {} gates and {} outputs, where {n} updates a row of \
+                 {k_heads} key heads of {k_dim} and {v_heads} value heads of {v_dim} read \
+                 {row}, {} and {}",
+                qkv.width,
+                gates.width,
+                y.width,
+                widths(v_heads, 1 + n),
+                widths(v_heads, v_dim)
+            ),
+        ));
+    }
+    let (lanes, rowwise, indptr) = match indptr {
+        Some(indptr) => (
+            requests(OP, RaggedTensor { data: qkv, indptr })?,
+            0i32,
+            indptr,
+        ),
+        None => (nonzero(OP, "rows", qkv.rows)?, 1i32, gates),
+    };
+    ctx.fire(
+        Fire::at("ssm/gated_delta.metal", entry).apply(recurrence_grid(v_heads, lanes)),
+        &[
+            qkv.arg(),
+            indptr.arg(),
+            gates.arg(),
+            state.state.arg_mut(),
+            state.slots.arg(),
+            y.arg_mut(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            rowwise.arg(),
+            state.segments.arg(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_chunked(
     ctx: &Ctx<'_>,

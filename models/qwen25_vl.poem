@@ -10,7 +10,7 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/nn.poem", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
@@ -62,14 +62,7 @@ def vision_block(th, ti, heads, eps):
             rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
             k = k,
         )
-        if windows == None:
-            o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
-        else:
-            w = windows
-            qx = ops.gather.concat_cols([ops.elemwise.scale(sm_scale, q), w.q_extra]).gather_cols(w.q_at)
-            kx = ops.gather.concat_cols([k, w.k_extra]).gather_cols(w.q_at)
-            vx = ops.gather.concat_cols([v, w.v_extra]).gather_cols(w.v_at)
-            o = ops.attn.dense(qx, kx, vx, segments, w.width, 1.0).gather_cols(w.o_at)
+        o = windowed_dense(q, k, v, segments, head_dim, sm_scale, windows)
         y = residual_add(s.proj(o), y)
         return residual_add(s.mlp(s.norm2(y)), y)
 
@@ -78,43 +71,6 @@ def vision_block(th, ti, heads, eps):
 # A windowed block's window: 112 pixels, 8 x 8 patches, laid from the
 # still's top left.
 WINDOW = 112 // PATCH
-
-def window_geometry(grid, th, heads):
-    """How a windowed block's heads read only their window's rows: each head
-    of `hd` widens by six columns, the query's `[2 L wh, -L, -L, 2 L ww, -L,
-    -L]` and the key's `[wh, hi(wh^2), lo(wh^2), ww, hi(ww^2), lo(ww^2)]`
-    (`wh`, `ww` its window's row and column, a square split so each part is
-    exact in bf16), so the product adds `-L ((wh - wh')^2 + (ww - ww')^2)`
-    up to the query's constant and a key of another window weighs nothing.
-    The query is scaled ahead of the widening, the attention at 1."""
-    hd = th // heads
-    width = hd + 6
-    big = 32.0
-    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
-    wh, ww = (ph / float(WINDOW)).floor(), (pw / float(WINDOW)).floor()
-
-    def square(x):
-        sq = x * x
-        hi = (sq / 16.0).floor() * 16.0
-        return [hi, sq - hi]
-
-    neg = fill_like(ph, -big)
-    q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
-    k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
-    c = iota_like(ph, heads * width)
-    h = (c / float(width)).floor()
-    d = c - h * float(width)
-    oc = iota_like(ph, th)
-    oh = (oc / float(hd)).floor()
-    return struct(
-        width = width,
-        q_extra = q_extra.cast(dtype.bf16),
-        k_extra = k_extra.cast(dtype.bf16),
-        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
-        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(th - hd)),
-        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(th))),
-        o_at = oh * float(width) + (oc - oh * float(hd)),
-    )
 
 def vision_merger(th, out, eps):
     merged = MERGE * MERGE * th
@@ -144,7 +100,7 @@ def vision_tower(v, out):
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
-        windows = window_geometry(grid, th, v.heads)
+        windows = window_geometry(grid, th, v.heads, WINDOW)
         for i, b in enumerate(s.blocks):
             y = b(y, grid, segments, None if i in v.full else windows)
         return s.merger(y)

@@ -721,6 +721,10 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        let boot = Boot {
+            trace: crate::legs::a16(boot.trace),
+            ..boot
+        };
         poem_exec::admit(&boot.trace, SERVES)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot

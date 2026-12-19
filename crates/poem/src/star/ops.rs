@@ -2288,6 +2288,48 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "ssm",
+        name: "gated_delta_product",
+        params: &[
+            "qkv",
+            "z",
+            "gates",
+            "state",
+            "k_heads",
+            "v_heads",
+            "k_dim",
+            "v_dim",
+            "householder",
+        ],
+        call: |a, heap| {
+            let qkv: Value = a.next()?;
+            let z: Value = a.next()?;
+            let gates: Value = a.next()?;
+            let state: ValueId = a.next()?;
+            let k_heads: u32 = a.next()?;
+            let v_heads: u32 = a.next()?;
+            let k_dim: u32 = a.next()?;
+            let v_dim: u32 = a.next()?;
+            let householder: u32 = a.next()?;
+            result(
+                heap,
+                dsl("ssm.gated_delta_product", || {
+                    ops::ssm::gated_delta_product(
+                        &qkv,
+                        &z,
+                        &gates,
+                        state,
+                        k_heads,
+                        v_heads,
+                        k_dim,
+                        v_dim,
+                        householder,
+                    )
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "ssm",
         name: "kda",
         params: &[
             "mixed",

@@ -27,6 +27,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_grid_tap_answers_the_host_reference;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
@@ -42,6 +43,7 @@ mod the_dense_attention_answers_its_host_reference;
 mod the_dense_routed_matmul_matches_its_dots;
 mod the_dense_tensor_op_matmuls_match_their_dots;
 mod the_folded_qmv_answers_the_reference;
+mod the_gated_delta_product_answers_its_host_reference;
 mod the_gated_delta_scans_agree;
 mod the_kv_codec_round_trips;
 mod the_partial_rope_turns_only_the_rotary_pairs;

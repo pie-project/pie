@@ -1213,7 +1213,7 @@ mod tests {
                         set_slot(&mut call, "segments", Dtype::I32, 3, 1);
                         set_slot(&mut call, "ids", Dtype::I32, 16, 4);
                         set_slot(&mut call, "weights", Dtype::F32, 16, 4);
-                        call.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
+                        call.attrs.insert("kind".into(), BoundAttr::U32(0));
                         call.attrs.insert("side".into(), BoundAttr::U32(16));
                     }
                     "gather.embed" => {

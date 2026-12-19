@@ -133,8 +133,11 @@ template of its own.
 | `mistral3(size=devstral_small_24b)` | `driver = "inst.wasm"` | `args = { format = "devstral" }` |
 | `mistral3(size=ministral_8b)` | `driver = "inst.wasm"` | `args = { format = "v3_tight" }` |
 | `mistral3(size=small_3p1_24b)` | `driver = "inst.wasm"` | `args = { format = "mistral_small_3p1" }` |
+| `mistral5(size=flash)` | `driver = "inst.wasm"` | `args = { format = "v15" }` |
+| `mistral5(size=nano)` | `driver = "inst.wasm"` | `args = { format = "v15" }` |
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
+| `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | `args = { format = "nanbeige43" }` |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
@@ -193,4 +196,9 @@ Known gaps against the release templates:
 - `deepseek3(size=v3p2)`, `deepseek4`: think unless asked not to
   (`think_default = false` flips it); no tools.
 - `mimo2_*`: template of the public `-RL`/`-MOPD` releases, assumed for the rest.
+- `mistral5`: `reasoning_effort` `minimal` and `xhigh` read as `low` and `max`,
+  which the release refuses; a JSON `response_format` is held only once the
+  model closes a `[THINK]` block.
 - `qwen3_*_2507`: the Instruct template; the Thinking releases differ.
+- `muse_glimmer(size=1p5_30b)`: no video; a forced `tool_choice` is refused,
+  and a chat's `response_format` document is stated, not grammar-held.

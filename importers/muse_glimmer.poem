@@ -1,10 +1,55 @@
 # How a release of Muse Glimmer is read onto the program
 # `models/muse_glimmer.poem` makes: Hugging Face's names (the text model
-# under `model.language_model.`) or MLX's (under `language_model.model.`,
-# its projections as stored). Each weight is read under its canonical name,
-# the path of its field in the model's state.
+# under `model.language_model.`, the tower under `model.vision_tower.` and
+# its adapter beside it) or MLX's (under `language_model.model.`, its
+# projections as stored). Each weight is read under its canonical name, the
+# path of its field in the model's state.
 
-load("./lib/codec.poem", "read_weight", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight", "told")
+
+def read_tower(b, t):
+    """The tower `t` (None where the part is cut or the model has none)."""
+    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    pick = lambda m, f: getattr(m, f) if m != None else None
+
+    def biased(p, stem):
+        weight(pick(p, "w"), stem + ".weight")
+        tensor(pick(p, "bias"), stem + ".bias")
+
+    def norm(n, stem):
+        tensor(pick(n, "w"), stem + ".weight")
+        tensor(pick(n, "bias"), stem + ".bias")
+
+    v = lambda leaf: "model.vision_tower." + leaf
+    weight(pick(t, "patch_embed"), v("patch_embedder.patch_embedding.weight"))
+    tensor(pick(t, "pos_embed"), v("patch_embedder.position_embedding_table.weight"))
+    norm(pick(t, "ln_pre"), v("ln_pre"))
+    for i, blk in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: v("layers.{}.{}".format(i, leaf))
+        norm(blk.norm1, n("norm1"))
+        biased(blk.q, n("attn.q_proj"))
+        biased(blk.k, n("attn.k_proj"))
+        biased(blk.v, n("attn.v_proj"))
+        biased(blk.proj, n("attn.proj"))
+        norm(blk.norm2, n("norm2"))
+        biased(blk.fc1, n("mlp.fc1"))
+        biased(blk.fc2, n("mlp.fc2"))
+    norm(pick(t, "ln_post"), v("ln_post"))
+
+    # The release's adapter reads a merged block channel by channel, its
+    # four patches' values side by side (`[.., channel, patch]`); the
+    # tower's lays the patches' rows end to end (`[.., patch, channel]`).
+    fc1 = "model.vision_adapter.fc1.weight"
+    w1 = pick(t, "fc1")
+
+    def by_patch():
+        out, merged = shape(fc1)
+        return src(fc1).permute([out, merged // 4, 4], [0, 2, 1], stored(fc1)).transmute([out, merged], stored(fc1))
+
+    read_expr(b, w1, fc1, by_patch, part = "vision")
+    weight(pick(t, "fc2"), "model.vision_adapter.fc2.weight")
+    weight(pick(t, "projection"), "model.vision_projection.weight")
 
 def read_glimmer(b, s, trunk, lm_head):
     t = lambda leaf: trunk + leaf
@@ -27,6 +72,10 @@ def read_glimmer(b, s, trunk, lm_head):
         rd(w.mlp.up, n("mlp.up_proj.weight"))
         rd(w.mlp.down, n("mlp.down_proj.weight"))
 
+def read_hf(b, s):
+    read_glimmer(b, s, "model.language_model.", "lm_head.weight")
+    read_tower(b, s.tower)
+
 def gated(trunk):
     """Whether the first layer under `trunk` gates its attention beside a
     dense MLP: Muse Spark's gates it beside experts, and every multimodal
@@ -41,7 +90,7 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: gated("model.language_model."),
-            extra = lambda b, s: read_glimmer(b, s, "model.language_model.", "lm_head.weight"),
+            extra = read_hf,
         ),
         checkpoint(
             "mlx",

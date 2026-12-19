@@ -48,6 +48,7 @@ pub const NAMES: &[&str] = &[
     "inst/mistral_small_3p1",
     "inst/sys",
     "inst/v1",
+    "inst/v15",
     "inst/v3",
     "inst/v3_tight",
     "invoke/dots",

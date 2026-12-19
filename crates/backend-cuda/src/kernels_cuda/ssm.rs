@@ -53,7 +53,7 @@ pub use gdn_chunk::{
 pub use gdn_prep::gdn_gates;
 pub use gdn_recurrent::{
     GdnGated, carry_split_bytes, gated_delta, gated_delta_carried, gated_delta_fold,
-    gated_delta_tail,
+    gated_delta_product, gated_delta_tail,
 };
 pub use kda::{kda, kda_carried, kda_chunked, kda_fold, kda_tail};
 pub use mamba2::{Mamba2, mamba2, mamba2_carried, mamba2_chunked, mamba2_fold, mamba2_tail};

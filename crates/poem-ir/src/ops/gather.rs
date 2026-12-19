@@ -278,14 +278,29 @@ pub enum TapKind {
     /// Two unit taps: the column into the first `side` rows, the row into
     /// the next `side`.
     Axes,
+    /// Four bilinear taps into a `side` × `side` table sampled at each
+    /// patch's centre, `(index + 0.5) · side / size - 0.5` an axis (as
+    /// `align_corners = False` samples): a tap off the table weighs nothing,
+    /// its id clamped into the table.
+    Centered,
 }
 
 impl TapKind {
     #[must_use]
     pub const fn taps(self) -> u32 {
         match self {
-            TapKind::Bilinear => 4,
+            TapKind::Bilinear | TapKind::Centered => 4,
             TapKind::Axes => 2,
+        }
+    }
+
+    /// The kernels' code for it: 0 bilinear, 1 axes, 2 centered.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            TapKind::Bilinear => 0,
+            TapKind::Axes => 1,
+            TapKind::Centered => 2,
         }
     }
 }

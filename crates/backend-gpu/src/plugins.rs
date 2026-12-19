@@ -2236,7 +2236,7 @@ mod tests {
                     set_slot(&mut c, "segments", Dtype::I32, 3, 1);
                     set_slot(&mut c, "ids", Dtype::I32, 16, 4);
                     set_slot(&mut c, "weights", Dtype::F32, 16, 4);
-                    c.attrs.insert("bilinear".into(), BoundAttr::Bool(true));
+                    c.attrs.insert("kind".into(), BoundAttr::U32(0));
                     c.attrs.insert("side".into(), BoundAttr::U32(16));
                 }
                 "gather.pack_rows" => {
