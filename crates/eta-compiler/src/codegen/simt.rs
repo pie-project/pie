@@ -6,12 +6,13 @@ pub mod fused;
 pub mod matmul;
 pub mod order;
 pub mod region_analysis;
+pub mod rows;
 pub mod runtime;
 pub mod sampler;
 pub mod scan;
 pub mod singleton;
 mod stream;
-pub use stream::{emitted_order, spent_values};
+pub use stream::{emitted_order, folded_reductions, spent_values};
 pub mod validate;
 
 pub use fused::emit_fused_region;
@@ -31,9 +32,10 @@ pub fn emit_region(
     entry_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &rows::Rows,
 ) -> Result<String, EmitError> {
     if is_order_region(stage, region) {
-        return emit_order_region(dialect, entry_name, stage, region);
+        return emit_order_region(dialect, entry_name, stage, region, rows);
     }
     if is_scan_region(stage, region) {
         return emit_scan_region(dialect, entry_name, stage, region);
@@ -44,5 +46,5 @@ pub fn emit_region(
     if sampler::is_sampler_region(stage, region) {
         return sampler::emit_sampler_region(dialect, entry_name, stage, region);
     }
-    emit_fused_region(dialect, entry_name, stage, region)
+    emit_fused_region(dialect, entry_name, stage, region, rows)
 }

@@ -1043,6 +1043,27 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
         ));
     }
     match (&ty.encoding, to) {
+        (Encoding::Quant(from), Encoding::Quant(into))
+            if from.scheme.transcodes_to(into.scheme) =>
+        {
+            let (Some((from_block, _)), Some((into_block, _))) =
+                (from.scheme.block_layout(), into.scheme.block_layout())
+            else {
+                return Err(Error::Contract(format!(
+                    "Cast transcodes {:?} as {:?}, and one of them states no block",
+                    from.scheme, into.scheme
+                )));
+            };
+            let width = ty.shape.last().copied().unwrap_or(0);
+            let block = i64::try_from(from_block.max(into_block)).unwrap_or(i64::MAX);
+            if width % block != 0 {
+                return Err(Error::Contract(format!(
+                    "Cast transcodes {:?} as {:?} along rows of {width}, which is not a \
+                     whole number of {block}-weight blocks",
+                    from.scheme, into.scheme
+                )));
+            }
+        }
         (Encoding::Quant(from), Encoding::Quant(into)) => {
             return Err(Error::Contract(format!(
                 "Cast re-encodes {:?} as {:?}; no kernel does that in one step, \

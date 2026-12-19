@@ -33,9 +33,9 @@ const STAGES: [usize; 3] = [32, 16, 8];
 /// Extract one base-3 trit from a packed byte at place `n`, exactly as the fork:
 /// `q = (byte * 3^n) mod 256; trit = (q * 3) >> 8`, yielding 0, 1 or 2.
 #[inline]
-fn trit(byte: u8, n: usize) -> i16 {
+pub(crate) fn trit(byte: u8, n: usize) -> u8 {
     let q = u16::from(byte).wrapping_mul(POW3[n]) & 0xff;
-    ((q * 3) >> 8) as i16
+    ((q * 3) >> 8) as u8
 }
 
 /// Decode one 28-byte `PTQ1_0` block into its 128 f32 weights in natural order.
@@ -60,7 +60,7 @@ pub fn decode_block(block: &[u8]) -> [f32; QK_PTQ1_0] {
         while j + c <= QS_LEN {
             for n in 0..5 {
                 for m in 0..c {
-                    out[idx] = f32::from(trit(qs[j + m], n) - 1) * d;
+                    out[idx] = f32::from(i16::from(trit(qs[j + m], n)) - 1) * d;
                     idx += 1;
                 }
             }
@@ -71,7 +71,7 @@ pub fn decode_block(block: &[u8]) -> [f32; QK_PTQ1_0] {
     // qh tail: elements 120..127, 4 trits per byte.
     for n in 0..4 {
         for &byte in qh {
-            out[idx] = f32::from(trit(byte, n) - 1) * d;
+            out[idx] = f32::from(i16::from(trit(byte, n)) - 1) * d;
             idx += 1;
         }
     }
@@ -86,6 +86,38 @@ pub fn decode_block(block: &[u8]) -> [f32; QK_PTQ1_0] {
 // `quantize_row_ptq1_0_ref`). See the module doc for the oracle provenance. The
 // file is a sibling of this one, so `#[path]` points `mod` at it directly — a
 // real declaration the mod-reachability audit can follow (an `include!` is not).
+/// Five trits, the first the most significant, as the byte ggml's packers
+/// write: `ceil(q * 256 / 243)`, whose leading base-3 digits read back as them.
+pub(crate) fn packed(trits: impl Iterator<Item = u8>) -> u8 {
+    let q = trits.fold(0u16, |q, t| q * 3 + u16::from(t));
+    debug_assert!(q < 243);
+    ((q * 256).div_ceil(243)) as u8
+}
+
+/// One PTQ1_0 block of `t` (128 trits, natural order) under the scale bits `d`.
+pub fn encode_trits(t: &[u8], d: [u8; 2]) -> [u8; BLOCK_BYTES] {
+    assert_eq!(t.len(), QK_PTQ1_0, "a PTQ1_0 block holds 128 weights");
+    let mut out = [0u8; BLOCK_BYTES];
+    // `qs[0..16]`: elements 0..79, trit `n` of byte `m` is element `n * 16 + m`;
+    // `qs[16..24]`: elements 80..119, trit `n` of byte `m` is `80 + n * 8 + m`.
+    let mut at = 0usize;
+    let mut byte = 0usize;
+    for c in [16usize, 8] {
+        for m in 0..c {
+            out[byte + m] = packed((0..5).map(|n| t[at + n * c + m]));
+        }
+        at += 5 * c;
+        byte += c;
+    }
+    // `qh[0..2]`: elements 120..127, trit `n` of byte `j` is `120 + n * 2 + j`,
+    // four trits shifted up one place so the first is the most significant.
+    for j in 0..2 {
+        out[24 + j] = packed((0..4).map(|n| t[at + n * 2 + j]).chain([0]));
+    }
+    out[26..28].copy_from_slice(&d);
+    out
+}
+
 #[cfg(test)]
 #[path = "ptq1_0_fixture.rs"]
 mod ptq1_0_fixture;
@@ -198,6 +230,30 @@ mod tests {
             for (g, want) in got.iter().zip(fb.expect_bits.iter()) {
                 assert_eq!(g.to_bits(), *want);
             }
+        }
+    }
+
+    /// The packer a TQ1_0 transcode lands its halves with writes every block
+    /// the fork's own quantizer wrote back byte for byte.
+    #[test]
+    fn the_tq1_0_transcode_packs_as_the_fork_does() {
+        for fb in FORK_BLOCKS {
+            let d = [fb.bytes[26], fb.bytes[27]];
+            let scale = half::f16::from_bits(u16::from_le_bytes(d)).to_f32();
+            if scale == 0.0 {
+                continue;
+            }
+            let trits: Vec<u8> = decode_block(&fb.bytes)
+                .iter()
+                .map(|v| (v / scale + 1.0) as u8)
+                .collect();
+            assert_eq!(
+                super::encode_trits(&trits, d),
+                fb.bytes,
+                "{} block {}",
+                fb.tensor,
+                fb.block_index
+            );
         }
     }
 }

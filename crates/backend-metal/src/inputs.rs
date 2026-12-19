@@ -362,6 +362,19 @@ impl Scales {
     }
 }
 
+/// Places `laid`'s fields one after another in ascending order of their
+/// bytes, ties in the order taken; the bytes they span.
+fn ascending(laid: &mut [(u64, u64, Scales)]) -> u64 {
+    let mut order: Vec<usize> = (0..laid.len()).collect();
+    order.sort_by_key(|&field| laid[field].1);
+    let mut at = 0u64;
+    for field in order {
+        laid[field].0 = at;
+        at += laid[field].1.next_multiple_of(ALIGN);
+    }
+    at
+}
+
 /// Where a fire's staged inputs or readout lie in the activation span:
 /// `bytes` from `local` of `view` as kernels bind them, written and read
 /// on the host through `host` (the bytes' host address, contiguous runs
@@ -864,6 +877,11 @@ impl Inputs {
             .collect())
     }
 
+    /// Reserves the fire's staged regions, smallest first: a fire stages
+    /// a prefix of each field (its rows' and lanes' share), and only the
+    /// span's heaps under what it touches are mapped
+    /// ([`crate::store::Pools::touch`]), so the small fields share the
+    /// span's first heaps and each large field's prefix adds one.
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         device: &Context,
@@ -896,13 +914,12 @@ impl Inputs {
         let window_ints = window_ints(budget, paged, page_tables, classes, gathered);
 
         let pps = u64::from(paged.pages_per_slot);
-        let mut at = 0u64;
+        // Each field is taken as its index in `laid`, and placed once all
+        // are taken ([`Inputs::place`]).
         let mut laid: Vec<(u64, u64, Scales)> = Vec::new();
         let mut take = |bytes: u64, scales: Scales| {
-            let here = at;
-            laid.push((here, bytes, scales));
-            at += bytes.next_multiple_of(ALIGN);
-            here
+            laid.push((0, bytes, scales));
+            laid.len() as u64 - 1
         };
         let tokens = take(rows * 4, Scales::rows(4));
         let positions = take(rows * 4, Scales::rows(4));
@@ -1067,11 +1084,11 @@ impl Inputs {
             }
         };
         let captures = take(lanes * 16, Scales::WHOLE);
-        let total = at;
+        let total = ascending(&mut laid);
 
         // Laid in the activation span with the fire's other staged regions
         // ([`Region::place`]); nothing of its own.
-        Ok(Inputs {
+        let mut inputs = Inputs {
             store: Region::unplaced(total, Buffer::zeroed(device, 0)?),
             laid,
             rows: budget.max_tokens,
@@ -1116,7 +1133,173 @@ impl Inputs {
             group_masks,
             beam,
             captures,
-        })
+        };
+        inputs.place();
+        Ok(inputs)
+    }
+
+    /// Turns each field's index in `laid` into its place there. Every
+    /// field is named, so one added is placed or the build fails.
+    fn place(&mut self) {
+        let Inputs {
+            store: _,
+            laid,
+            rows: _,
+            lanes: _,
+            tokens,
+            positions,
+            rotations,
+            windows,
+            window_ints: _,
+            row_valid,
+            slot_ids,
+            slot_of_row,
+            bands: _,
+            adapter_routes,
+            request_of_token,
+            readout_rows,
+            readout_positions,
+            readout_request_of_token,
+            readout_mask_enabled,
+            mask_planes,
+            mask_plane_bytes: _,
+            mask_enabled,
+            group_of_lane,
+            packings,
+            seats,
+            voxels,
+            mask_stride: _,
+            page_tables,
+            patch,
+            mrope,
+            rs_replay,
+            rs_ext_replay,
+            rs_commit,
+            rs_snaps,
+            rs_pages,
+            rs_folds,
+            rs_page_ints: _,
+            group_masks,
+            beam,
+            captures,
+        } = self;
+        let at = |field: &mut u64| *field = laid[*field as usize].0;
+        for field in [
+            tokens,
+            positions,
+            rotations,
+            windows,
+            row_valid,
+            slot_ids,
+            slot_of_row,
+            adapter_routes,
+            request_of_token,
+            readout_rows,
+            readout_positions,
+            readout_request_of_token,
+            readout_mask_enabled,
+            mask_planes,
+            mask_enabled,
+            group_of_lane,
+            rs_replay,
+            rs_ext_replay,
+            rs_commit,
+            rs_snaps,
+            rs_pages,
+            rs_folds,
+            &mut group_masks.0,
+            captures,
+        ] {
+            at(field);
+        }
+        for PackingAt {
+            group_indptr,
+            lane_indptr,
+            permutation,
+        } in packings
+        {
+            for field in [group_indptr, lane_indptr, permutation] {
+                at(field);
+            }
+        }
+        for SeatAt {
+            seat: _,
+            at: field,
+            bytes: _,
+        } in seats
+        {
+            at(field);
+        }
+        if let Some(VoxelAt {
+            payload,
+            grid,
+            token_grid,
+            slots,
+            seat: _,
+        }) = voxels
+        {
+            for field in [payload, grid, token_grid, slots] {
+                at(field);
+            }
+        }
+        for TableAt {
+            indptr,
+            indices,
+            last_page_len,
+            kv_len,
+            write_page,
+            write_offset,
+        } in page_tables
+        {
+            for field in [
+                indptr,
+                indices,
+                last_page_len,
+                kv_len,
+                write_page,
+                write_offset,
+            ] {
+                at(field);
+            }
+        }
+        if let Some(PatchAt {
+            payload,
+            segments,
+            routes,
+            positions,
+            grids,
+            seat: _,
+        }) = patch
+        {
+            for field in [payload, segments, routes, positions, grids] {
+                at(field);
+            }
+        }
+        if let Some(field) = mrope {
+            at(field);
+        }
+        let BeamAt {
+            groups,
+            lists,
+            copies,
+            planes,
+            trans,
+            bases,
+            faults,
+            lanes: _,
+            lists_cap: _,
+            planes_cap: _,
+            pages_cap: _,
+            rs_runs,
+            rs_bases,
+            rs_copies,
+            rs_entries_cap: _,
+        } = beam;
+        for field in [
+            groups, lists, copies, planes, trans, bases, faults, rs_runs, rs_bases, rs_copies,
+        ] {
+            at(field);
+        }
     }
 
     pub fn stage_group_masks(
@@ -2086,6 +2269,72 @@ mod rung_tests {
     use crate::error::Fault;
     use crate::store::kv::Paging;
     use poem_compiler::Budget;
+
+    /// A one-row fire on the widest rung of a long-context MoE load stages
+    /// a few bytes of each field, and only the span's heaps under them are
+    /// mapped: the fields a heap or smaller share the first heaps, and each
+    /// larger field past the first adds the one its prefix starts in. Laid
+    /// in name order, small fields sat past large ones, a heap past each.
+    #[test]
+    fn a_one_row_fire_stages_into_the_fewest_heaps() {
+        use crate::device::elastic::CHUNK;
+        let device = Context::bind().expect("a Metal 4 device");
+        // Qwen3.6-35B-A3B's widest rung at its 262,144-token context.
+        let budget = Budget {
+            max_lanes: 512,
+            max_tokens: 8192,
+            buckets: vec![8192],
+            max_adapters: 0,
+            readouts_per_lane: 1,
+        };
+        let paging = Paging::of(16, 262_144, 512, 1 << 20).expect("paging");
+        let inputs = Inputs::reserve(
+            &device,
+            &budget,
+            paging,
+            1,
+            1,
+            0,
+            None,
+            None,
+            true,
+            &[],
+            0,
+            &[1],
+            paging.pages_per_slot,
+            0,
+            262_145,
+        )
+        .expect("a rung's regions");
+        let heaps = |ranges: &[(u64, u64)]| {
+            let mut heaps: Vec<u64> = ranges
+                .iter()
+                .filter(|&&(_, bytes)| bytes > 0)
+                .flat_map(|&(at, bytes)| at / CHUNK..=(at + bytes - 1) / CHUNK)
+                .collect();
+            heaps.sort_unstable();
+            heaps.dedup();
+            heaps.len() as u64
+        };
+        let mask = crate::mask::row_bytes(inputs.mask_stride);
+        let touched = heaps(&inputs.touched(1, 1, mask));
+        let small: u64 = inputs
+            .laid
+            .iter()
+            .filter(|field| field.1 < CHUNK)
+            .map(|field| field.1.next_multiple_of(super::ALIGN))
+            .sum();
+        let large = inputs.laid.iter().filter(|field| field.1 >= CHUNK).count() as u64;
+        assert!(large > 1, "the rung lays fields past a heap");
+        // The smallest large field starts where the small ones end, in
+        // their last heap; each larger one's prefix adds its own.
+        assert!(
+            touched < small.div_ceil(CHUNK) + large,
+            "a one-row fire touches {touched} heaps; its small fields take {} and the {large} \
+             large fields' prefixes one each past the first",
+            small.div_ceil(CHUNK)
+        );
+    }
 
     /// A fire wider than the rung its regions were laid for is refused
     /// before a byte is staged. Staged, its rows ran on into the next

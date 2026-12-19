@@ -14,6 +14,7 @@ pub mod expert;
 pub mod fuse;
 #[cfg(feature = "star")]
 pub mod identify;
+pub mod interleave;
 pub mod kernels;
 pub mod layout;
 pub mod lowering;

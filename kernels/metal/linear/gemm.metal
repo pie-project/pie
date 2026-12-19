@@ -31,16 +31,6 @@ using namespace metal;
 #define PIE_CONST static constant constexpr const
 PIE_CONST int SIMD_SIZE = 32;
 
-constant float kMxfp4Lut[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-                                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-
-inline float mxfp4_lo(uint8_t byte) { return kMxfp4Lut[byte & 0xf]; }
-inline float mxfp4_hi(uint8_t byte) { return kMxfp4Lut[byte >> 4]; }
-
-inline float mxfp4_block_scale(uint8_t code) {
-  return code == 0xff ? NAN : metal::ldexp(1.0f, int(code) - 127);
-}
-
 #include "../prim/gemm_traits.h"
 #include "../prim/gemm_transforms.h"
 #include "../prim/gemm_mma.h"

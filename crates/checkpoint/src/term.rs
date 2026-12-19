@@ -161,6 +161,10 @@ impl QuantSpec {
             // leaves the served block untyped and self-contained, like the lattices.
             QuantScheme::Ptq1_0 => *Dtype::Ptq1_0.repr(),
 
+            // No dtype computes in TQ1_0's 256-wide ternary block: it is read
+            // only to land as PTQ1_0 (or decoded), so it states no term.
+            QuantScheme::GgufTq1_0 => return None,
+
             QuantScheme::Nvfp4E2M1E4M3 => {
                 if bits != 4 || group != 16 {
                     return None;
@@ -212,6 +216,7 @@ const GGUF: &[(QuantScheme, &str)] = &[
     (QuantScheme::GgufIq3Xxs, "iq3_xxs"),
     (QuantScheme::GgufIq3S, "iq3_s"),
     (QuantScheme::Ptq1_0, "ptq1_0"),
+    (QuantScheme::GgufTq1_0, "tq1_0"),
 ];
 
 #[must_use]

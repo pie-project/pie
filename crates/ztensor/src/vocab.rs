@@ -315,6 +315,10 @@ pub mod gguf {
         // this crate's term grammar — so it is addressed by its layout id and the
         // block geometry alone (the checkpoint side owns the ternary arithmetic).
         row("ptq1_0", 128, 28, None),
+        // TQ1_0 (ggml's ternary block): 256 weights per block, 54 bytes
+        // (`qs[48]` + `qh[4]` + fp16 scale) = 1.6875 bpw. No ztensor term, as
+        // PTQ1_0; the checkpoint side owns its arithmetic.
+        row("tq1_0", 256, 54, None),
     ];
 
     pub fn row_of(name: &str) -> Option<&'static Row> {

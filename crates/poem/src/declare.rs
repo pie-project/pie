@@ -59,18 +59,27 @@ pub struct Weight {
 
 /// A weight stored against turned inputs, `W·S·H`: a product turns its
 /// input by `H·S` first, the blockwise Hadamard `H` of `block` over the sign
-/// diagonal `signs`; a table's gathered rows turn back by `S·H`.
+/// diagonal `signs`; a table's gathered rows turn back by `S·H`. With
+/// `after`, the weight is stored `W·H·S`: the signs follow the Hadamard, a
+/// product turns its input by `S·H` and a table's rows turn back by `H·S`.
 #[derive(Clone)]
 pub struct Turn {
     pub signs: Weight,
     pub block: u32,
     /// Which layout value `signs` is, so its name follows that one's path.
     pub origin: u64,
+    /// The signs multiply the turned input, after the Hadamard.
+    pub after: bool,
 }
 
 impl std::fmt::Debug for Turn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Turn({:?}, block {})", self.signs.name, self.block)
+        let after = if self.after { ", signs after" } else { "" };
+        write!(
+            f,
+            "Turn({:?}, block {}{after})",
+            self.signs.name, self.block
+        )
     }
 }
 
@@ -91,6 +100,10 @@ pub struct Join {
 pub struct Lowering {
     pub joins: Vec<Join>,
     pub tiled: Vec<String>,
+    /// The joined `[gate | up]` weights stored with their halves' rows
+    /// interleaved, by name, with the block of rows each is laid in
+    /// (`poem_ir::ParamLayout::GateUpBlocks`).
+    pub interleaved: Vec<(String, u32)>,
     /// The params the deployment's trace reads, by name, where known: a
     /// layout weight none of them is (or is a plane of) is not stored.
     pub read: Option<Vec<String>>,

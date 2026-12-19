@@ -354,6 +354,14 @@ pub trait Engine: Send {
         None
     }
 
+    /// The device memory this engine holds now, which a host-pressure
+    /// reading counts as its own, not the system's
+    /// ([`crate::pressure::Source::sample_beside`]); `None` where it cannot
+    /// say.
+    fn own_memory_in_use(&self) -> Option<u64> {
+        None
+    }
+
     /// What it counts while it serves, read by the runtime from load on
     /// ([`crate::live`]): the fires served other than by a captured body.
     /// Nothing of arming: which rungs are armed and which eager is a load

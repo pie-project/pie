@@ -33,6 +33,22 @@ pub struct TensorReq {
     pub cols_mod_attr: Option<String>,
     /// Required backing dtype when the slot binds a `Def::Cache` row.
     pub cache_dtype: Option<Dtype>,
+    /// Required stored dtype ([`crate::Param::dtype`]) when the slot binds a
+    /// `Def::Weight` param: a pattern that holds for plain planes only (a
+    /// bf16 weight read as it lies) states it, since a quantized param's
+    /// value is typed by the dtype it computes at, not the one it is stored
+    /// in. A slot that binds anything but a weight fails it. Unstated, any
+    /// stored dtype matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_dtype: Option<Dtype>,
+    /// Required stored order of a `Def::Weight` param: a joined `[gate | up]`
+    /// weight laid in blocks of this many rows
+    /// ([`crate::ParamLayout::GateUpBlocks`]), the rows one tile of the
+    /// kernel reads of each. The compiler lays the weights such a pattern
+    /// covers in it (`poem_compiler::interleave`); a slot that binds anything
+    /// else fails it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_up_block: Option<u32>,
 }
 
 /// One traced algebraic pattern alternative inside a [`PatternSpec`].
@@ -410,6 +426,15 @@ pub enum BlasGemmKind {
     Fp8Block { gran: u32 },
     /// Microscaled FP8 (MXFP8) GEMM.
     MxFp8,
+    /// A packed `[gate | up]` product whose gated unit lands in place of it:
+    /// `b` is the `[2n, k]` gate-up weight (the gate's `n` rows, then the
+    /// up's), `out` the `[m, n]` unit, and the unit's activation is the bound
+    /// call's `act` and its parameters (`param`, `up_cap`, `limit`), as
+    /// `fused.glu` binds them. The `[m, 2n]` product itself is never laid:
+    /// an engine that takes this kind computes each gate and up column and
+    /// writes only the unit; one that does not declines the pass, and the
+    /// cover that states it must then not be unconditional on that engine.
+    Glu,
 }
 
 /// Engine-native vendor BLAS GEMM pass (`blas_gemm(...)`) composable inside

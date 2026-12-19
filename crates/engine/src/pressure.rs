@@ -96,9 +96,10 @@ pub enum Source {
     /// `1 - level / 100` ([`macos_available`]).
     MacosAvailable,
     /// macOS, beside this process: `kern.memorystatus_level` with this
-    /// process's own physical footprint counted as available (its pool,
-    /// weights and guests), so the reading is the pressure the rest of the
-    /// system puts on the machine ([`macos_available_beside`]). For a load
+    /// process's own memory counted as available (the GPU memory its engine
+    /// holds, [`Self::sample_beside`], else its physical footprint), so the
+    /// reading is the pressure the rest of the system puts on the machine
+    /// ([`macos_available_beside`]). For a load
     /// whose engine already holds its pool within the room its own host
     /// side leaves (`Engine::host_room`): the pool yields to other
     /// processes, never to its own load.
@@ -234,6 +235,16 @@ impl Source {
     ///
     /// As [`Self::read`].
     pub fn sample(&self) -> Result<Sample, String> {
+        self.sample_beside(|| None)
+    }
+
+    /// As [`Self::sample`], [`Source::MacosBesideOwn`] counting `own` bytes
+    /// as this process's where it reads them, else its footprint.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn sample_beside(&self, own: impl FnOnce() -> Option<u64>) -> Result<Sample, String> {
         match self {
             Source::Psi => {
                 let text = std::fs::read_to_string(Self::PSI)
@@ -258,7 +269,7 @@ impl Source {
             Source::MacosBesideOwn => {
                 let level = macos::sysctl_u32(macos::AVAILABLE)?;
                 let total = macos::physical_memory()?;
-                let own = macos::footprint()?;
+                let own = own().map_or_else(macos::footprint, Ok)?;
                 let pressure = macos_available_beside(level, own, total).ok_or_else(|| {
                     format!("kern.memorystatus_level is {level}, not a percentage")
                 })?;

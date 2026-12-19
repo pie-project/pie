@@ -81,12 +81,25 @@ pub enum QuantScheme {
     /// per block, one inline fp16 scale, no separate scales/biases plane. Served
     /// natively (decode-in-dot) rather than decoded-then-re-encoded.
     Ptq1_0,
+    /// ggml's ternary block (`tq1_0`, ggml type 34): 256 trits per block under
+    /// one inline fp16 scale. Its halves are PTQ1_0 blocks of the same scale,
+    /// so it lands as PTQ1_0 by a transcode that keeps every weight.
+    GgufTq1_0,
     /// NVFP4 as modelopt stores it: e2m1 codes under one e4m3 scale per 16,
     /// those under the f32 tensor scale of their row (`.global_scales`).
     Nvfp4E2M1E4M3,
     /// e4m3 codes under one f32 scale for the whole tensor (modelopt's
     /// per-tensor FP8).
     Fp8E4M3Tensor,
+}
+
+/// A block of one scheme landed as the blocks of another holding the same
+/// weights: `in_bytes` read, `out_bytes` written by `block`.
+#[derive(Clone, Copy)]
+pub struct Transcode {
+    pub in_bytes: usize,
+    pub out_bytes: usize,
+    pub block: fn(&[u8], &mut [u8]),
 }
 
 impl QuantScheme {
@@ -107,7 +120,7 @@ impl QuantScheme {
             | Self::Int4B8 => 4,
             Self::GgufQ2K | Self::GgufIq2Xxs | Self::GgufIq2Xs | Self::GgufIq2S => 2,
             // Ternary is ~1.6 bpw; the block rounds it to 2 for the bits field.
-            Self::Ptq1_0 => 2,
+            Self::Ptq1_0 | Self::GgufTq1_0 => 2,
             Self::GgufQ3K | Self::GgufIq3Xxs | Self::GgufIq3S => 3,
             Self::GgufQ5_0 | Self::GgufQ5_1 | Self::GgufQ5K => 5,
             Self::GgufQ6K => 6,
@@ -130,6 +143,27 @@ impl QuantScheme {
         gguf_name(self).is_some()
     }
 
+    /// Whether a block of `self` lands as `to` with every weight kept, its
+    /// bytes rearranged rather than quantized again.
+    #[must_use]
+    pub fn transcodes_to(self, to: QuantScheme) -> bool {
+        self.transcode_to(to).is_some()
+    }
+
+    /// How a block of `self` lands as `to` with every weight kept, where it
+    /// does: the one place each transcoded pair is named.
+    #[must_use]
+    pub fn transcode_to(self, to: QuantScheme) -> Option<Transcode> {
+        match (self, to) {
+            (Self::GgufTq1_0, Self::Ptq1_0) => Some(Transcode {
+                in_bytes: crate::codec::tq1_0::BLOCK_BYTES,
+                out_bytes: 2 * crate::codec::ptq1_0::BLOCK_BYTES,
+                block: crate::codec::tq1_0::transcode_to_ptq1_0,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn default_group_size(self) -> u32 {
         match self {
             Self::AwqInt4 | Self::GptqInt4 | Self::Mxfp4E2M1E8M0 | Self::Int4B8 => 32,
@@ -145,6 +179,7 @@ impl QuantScheme {
             | Self::GgufMxfp4 => 32,
             Self::GgufQ2K | Self::GgufQ3K | Self::GgufQ6K | Self::Nvfp4E2M1E4M3 => 16,
             Self::Ptq1_0 => 128,
+            Self::GgufTq1_0 => 256,
             Self::GgufIq2Xxs
             | Self::GgufIq2Xs
             | Self::GgufIq2S

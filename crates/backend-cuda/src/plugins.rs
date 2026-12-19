@@ -3522,6 +3522,11 @@ impl LoadedPacks {
                         )?;
                     }
                     PassOp::BlasGemm(bg) => {
+                        // No CUDA product lands a gated unit in place of its
+                        // `[gate | up]` plane (`BlasGemmKind::Glu`).
+                        if matches!(bg.kind, BlasGemmKind::Glu) {
+                            return Ok(false);
+                        }
                         let is_strided = matches!(bg.kind, BlasGemmKind::StridedBatched { .. });
                         if !is_strided && !bg.trans_b {
                             return Ok(false);
@@ -3776,7 +3781,7 @@ impl LoadedPacks {
                                     None
                                 }
                             }
-                            BlasGemmKind::Fp8Block { .. } => None,
+                            BlasGemmKind::Fp8Block { .. } | BlasGemmKind::Glu => None,
                             BlasGemmKind::MxFp8 => {
                                 #[cfg(feature = "cuda")]
                                 {

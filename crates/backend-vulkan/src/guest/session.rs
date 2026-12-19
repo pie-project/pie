@@ -40,6 +40,8 @@ pub struct Library {
     core: Arc<Core>,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
+    /// Set 1's layout: the fire's readout seat ([`super::SEAT_BINDING`]).
+    seat_layout: vk::DescriptorSetLayout,
     /// By call; why one is missing where it did not lower or build.
     pipelines: std::sync::Mutex<Vec<std::result::Result<vk::Pipeline, String>>>,
     /// Pipelines [`Library::forget`] took out, which a session may still
@@ -65,6 +67,7 @@ impl Drop for Library {
             }
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
+            d.destroy_descriptor_set_layout(self.seat_layout, None);
         }
     }
 }
@@ -93,25 +96,41 @@ impl Library {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
+        let seat_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(super::SEAT_BINDING)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let d = &core.device;
         // SAFETY: `d` is live; the create infos and what they borrow are
-        // locals that outlive their calls; the set layout is destroyed if
-        // the pipeline layout is refused.
-        let (set_layout, layout) = unsafe {
+        // locals that outlive their calls; each set layout made is
+        // destroyed if a later create is refused.
+        let (set_layout, seat_layout, layout) = unsafe {
             let set_layout = d
                 .create_descriptor_set_layout(
                     &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                     None,
                 )
                 .map_err(|e| core.fault("vkCreateDescriptorSetLayout", e))?;
-            let set_layouts = [set_layout];
+            let seat_layout = match d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&seat_bindings),
+                None,
+            ) {
+                Ok(seat_layout) => seat_layout,
+                Err(e) => {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                    return Err(core.fault("vkCreateDescriptorSetLayout", e));
+                }
+            };
+            let set_layouts = [set_layout, seat_layout];
             match d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
                 None,
             ) {
-                Ok(layout) => (set_layout, layout),
+                Ok(layout) => (set_layout, seat_layout, layout),
                 Err(e) => {
                     d.destroy_descriptor_set_layout(set_layout, None);
+                    d.destroy_descriptor_set_layout(seat_layout, None);
                     return Err(core.fault("vkCreatePipelineLayout", e));
                 }
             }
@@ -139,6 +158,7 @@ impl Library {
             core: Arc::clone(core),
             layout,
             set_layout,
+            seat_layout,
             pipelines: std::sync::Mutex::new(pipelines),
             retired: std::sync::Mutex::default(),
             serving: std::sync::atomic::AtomicU64::new(0),
@@ -347,6 +367,13 @@ struct Stage {
     /// Its heap ([`backend_gpu::guest::state`]): the side whose state it
     /// lies in, its first byte there and its bytes.
     heap: (Side, u64, u64),
+
+    /// The output it reads where it lies (`codegen::wgsl_rows`), and the seat its
+    /// next pass reads it from ([`Session::seat`]): the buffer and the
+    /// span of it set 1 binds, taken by that pass's dispatch, so no pass
+    /// reads a window an earlier fire's seat stated.
+    seated: Option<u32>,
+    seat: std::cell::Cell<Option<(vk::Buffer, u64, u64)>>,
 }
 
 /// A pass of one stage: its berth in the guest ring the load laid, which
@@ -1263,11 +1290,91 @@ impl Session {
         self.cells.restore(frame, heap, base + at, len, channel)
     }
 
+    /// Stage `stage`'s output read where it lies, if it reads one so.
+    #[must_use]
+    pub fn seated(&self, stage: usize) -> Option<u32> {
+        self.stages.get(stage).and_then(|stage| stage.seated)
+    }
+
+    /// Seats stage `stage`'s output read where it lies (`codegen::wgsl_rows`)
+    /// for this pass: its rows are `bytes` bytes at byte `at` of `seat`, of
+    /// `dtype`. Set 1 binds the seat over those bytes alone (from the
+    /// offset alignment below them), and the stage's config states the
+    /// window within that binding, which every read of the seat is checked
+    /// against: the seat holds every lane's readout of the fire, and this
+    /// pass reads its own rows alone. The window is written to the stage's
+    /// config as the pass's roots are written to its heap
+    /// (`guest::run::OnDevice`): a session runs one pass at a time, the
+    /// next written only once the last has landed, so no pass in flight
+    /// reads a window the next one writes.
+    pub fn seat(
+        &mut self,
+        stage: usize,
+        seat: &Buffer,
+        at: u64,
+        bytes: u64,
+        dtype: eta_ir::Dtype,
+    ) -> Result<()> {
+        let limits = &self.core.limits;
+        let window = backend_gpu::guest::session::seat_window(
+            at,
+            bytes,
+            dtype,
+            limits.min_storage_buffer_offset_alignment,
+            u64::from(limits.max_storage_buffer_range),
+            seat.bytes(),
+        )?;
+        let stage = self.stages.get_mut(stage).ok_or_else(|| Fault::Program {
+            at: "guest::session",
+            why: format!("stage {stage} is past this package's"),
+        })?;
+        stage.tables[3].write(eta_exec::tables::SEAT_WINDOW_BYTE, &window.words)?;
+        stage
+            .seat
+            .set(Some((seat.vk_buffer(), window.from, window.size)));
+        Ok(())
+    }
+
     pub fn dispatch(&self, frame: &Frame, at: usize) -> Result<()> {
         let stage = self.stages.get(at).ok_or_else(|| Fault::Program {
             at: "guest::session",
             why: format!("stage {at} is past this package's {}", self.stages.len()),
         })?;
+        // Set 1: the seat over this pass's window, or, where the stage
+        // seats none, the status span, which no step reads through it.
+        let seated = stage.seat.take();
+        if stage.seated.is_some() && seated.is_none() {
+            return Err(Fault::Program {
+                at: "guest::session",
+                why: format!(
+                    "stage {at} reads its output where it lies in the fire's seat, and this pass \
+                     seated none"
+                ),
+            });
+        }
+        let (seat_buffer, seat_from, seat_size) = seated.unwrap_or((
+            self.status.buffer().slab().buffer,
+            self.status.offset(),
+            STATUS_SPAN,
+        ));
+        let seat_set = frame.descriptor_set(self.library.seat_layout)?;
+        {
+            let info = [vk::DescriptorBufferInfo::default()
+                .buffer(seat_buffer)
+                .offset(seat_from)
+                .range(seat_size)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(seat_set)
+                .dst_binding(super::SEAT_BINDING)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&info)];
+            // SAFETY: the set is the frame's, fresh and used by no command
+            // yet; the write names a live buffer (the fire's seat, which
+            // lives past the frame, or the session's status) at a storage
+            // offset aligned as the device asks, with the type its layout
+            // binds, and `info` outlives the call.
+            unsafe { self.core.device.update_descriptor_sets(&write, &[]) };
+        }
         let groups = stage
             .groups
             .iter()
@@ -1324,7 +1431,7 @@ impl Session {
                     vk::PipelineBindPoint::COMPUTE,
                     self.layout,
                     0,
-                    &[stage.set],
+                    &[stage.set, seat_set],
                     &[offset],
                 );
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
@@ -1408,6 +1515,8 @@ fn build_stage(
         .map(|step| library.pipeline(device, step.call))
         .collect::<Result<Vec<_>>>()?;
     Ok(Stage {
+        seated: eta_compiler::codegen::wgsl_rows::Rows::of(plan).seated(plan),
+        seat: std::cell::Cell::new(None),
         steps,
         args,
         stride,

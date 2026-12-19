@@ -43,6 +43,8 @@ fn type_name(id: u32) -> Result<&'static str> {
         28 => "f64",
         29 => "iq1_m",
         30 => "bf16",
+        // ggml's ternary block.
+        34 => "tq1_0",
         39 => "mxfp4",
         // Prism-private ternary block (Ternary-Bonsai-2-27B-PTQ1_0). 142 (PQ2_0)
         // is deliberately left unmapped — that is M2.

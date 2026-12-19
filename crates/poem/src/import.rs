@@ -558,6 +558,90 @@ pub fn own_contract(
     Ok(b.build())
 }
 
+/// Each joined `[gate | up]` weight `interleaved` names stored with its
+/// halves' rows interleaved in its block (`poem_ir::ParamLayout::GateUpBlocks`):
+/// its plane gathered by rows, stored row `r` the logical row
+/// `poem_ir::gate_up_row` lays there.
+pub fn interleave_rows(
+    contract: &mut ModelContract,
+    interleaved: &[(String, u32)],
+) -> Result<(), String> {
+    for (name, block) in interleaved {
+        let tensor = contract
+            .tensors
+            .iter_mut()
+            .find(|t| &t.name == name)
+            .ok_or_else(|| {
+                format!("`{name}` is laid interleaved and the import states no plane of it")
+            })?;
+        let rows = match tensor.shape.as_deref() {
+            Some([rows, _]) => u64::try_from(*rows)
+                .map_err(|_| format!("`{name}` is laid interleaved and has {rows} rows"))?,
+            _ => {
+                return Err(format!(
+                    "`{name}` is laid interleaved and is not a two-axis plane"
+                ));
+            }
+        };
+        let block = u64::from(*block);
+        if block == 0 || rows % (2 * block) != 0 {
+            return Err(format!(
+                "`{name}`'s {rows} rows are not whole blocks of {block} a half"
+            ));
+        }
+        let mut indices = vec![0i64; rows as usize];
+        for row in 0..rows {
+            indices[poem_ir::gate_up_row(row, rows, block) as usize] = row as i64;
+        }
+        let expr = std::mem::replace(&mut tensor.expr, Expr::Src(String::new()));
+        // A re-encoding moves no row: the rows are gathered as the checkpoint
+        // stores them, a copy of byte runs, and re-encoded after.
+        tensor.expr = match uncast(expr) {
+            Ok((to, rows)) => Expr::Cast {
+                src: Box::new(rows.gather(0, indices)),
+                to,
+                chunks: 0,
+            },
+            Err(expr) => expr.gather(0, indices),
+        };
+    }
+    Ok(())
+}
+
+/// `expr` as one re-encoding (`Expr::Cast`, one grid over every row) of the
+/// rows it re-encodes, where it is one: a cast, or a row join of casts to
+/// one encoding.
+fn uncast(expr: Expr) -> Result<(Encoding, Expr), Expr> {
+    match expr {
+        Expr::Cast { src, to, chunks: 0 } => Ok((to, *src)),
+        Expr::Concat { axis, parts } if axis.0 == 0 && !parts.is_empty() => {
+            let same = parts.iter().all(|part| {
+                matches!(
+                    (part, &parts[0]),
+                    (Expr::Cast { to: a, chunks: 0, .. }, Expr::Cast { to: b, chunks: 0, .. })
+                        if a == b
+                )
+            });
+            if !same {
+                return Err(Expr::Concat { axis, parts });
+            }
+            let mut to = None;
+            let parts = parts
+                .into_iter()
+                .map(|part| match part {
+                    Expr::Cast { src, to: enc, .. } => {
+                        to = Some(enc);
+                        *src
+                    }
+                    other => other,
+                })
+                .collect();
+            Ok((to.expect("a part"), Expr::Concat { axis, parts }))
+        }
+        other => Err(other),
+    }
+}
+
 /// `contract` without the weights `read` (the params a trace reads, by
 /// name) holds none of: a public tensor neither a param nor a plane of one,
 /// and the internal ones only those read.
@@ -1486,7 +1570,20 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
     let blocks = expr.sources().into_iter().try_fold(true, |all, part| {
         Ok::<bool, Error>(all && stored_block(src, part)? && stored_encoding(src, part)? != want)
     })?;
-    if !blocks || !matches!(want, Encoding::Quant(_)) {
+    // Blocks that hold `w`'s weights in another layout (TQ1_0 for PTQ1_0) are
+    // moved whole, rows and all, and transcoded as the cast `declare` adds.
+    let transcoded = match &want {
+        Encoding::Quant(to) => expr.sources().into_iter().try_fold(true, |all, part| {
+            Ok::<bool, Error>(
+                all && matches!(
+                    stored_encoding(src, part)?,
+                    Encoding::Quant(from) if from.scheme.transcodes_to(to.scheme)
+                ),
+            )
+        })?,
+        Encoding::Raw(_) => false,
+    };
+    if transcoded || !blocks || !matches!(want, Encoding::Quant(_)) {
         let mut out = Vec::new();
         let mut contract = declare(src, w, expr)?;
         contract.expr = hoist_repacks(w, &contract.encoding, contract.expr, &mut out);
@@ -1695,6 +1792,14 @@ fn planes(
         // bytes — no decode to fp, no re-encode. `ladder` copies the source expr
         // through unchanged because stored == want.
         if stored_encoding(src, &from)? == encoding(w.dtype) {
+            return Ok(vec![copy(src, w, from)?]);
+        }
+        // The same weights in another block layout (TQ1_0 for PTQ1_0): `ladder`
+        // transcodes the block bytes, no decode to fp and no re-encode.
+        if let (Encoding::Quant(stored), Encoding::Quant(want)) =
+            (stored_encoding(src, &from)?, encoding(w.dtype))
+            && stored.scheme.transcodes_to(want.scheme)
+        {
             return Ok(vec![copy(src, w, from)?]);
         }
         if placed_road_covers(w) {
@@ -3584,6 +3689,17 @@ pub(crate) fn stored_type(src: &ztensor::Source, name: &str) -> Result<Dtype, Er
                         .and_then(|f| Dtype::of_fmt(&f))
                         .filter(|d| names_a_plane(*d))
                 })
+                // Blocks holding a dtype's weights in another layout (TQ1_0's
+                // halves are PTQ1_0 blocks) are held at it, transcoded on read.
+                .or_else(|| {
+                    Dtype::ALL
+                        .into_iter()
+                        .filter(|d| names_a_plane(*d))
+                        .find(|d| {
+                            matches!(encoding(*d), Encoding::Quant(q)
+                            if spec.scheme.transcodes_to(q.scheme))
+                        })
+                })
                 .ok_or_else(|| {
                     illegible(format!("`{name}` is stored {stored:?}, which no dtype is"))
                 })
@@ -3622,6 +3738,11 @@ fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<
         }),
         (Encoding::Raw(_), Encoding::Quant(_)) => Ok(expr.cast(want.clone())),
         (Encoding::Quant(_), Encoding::Raw(_)) => Ok(expr.cast(want.clone())),
+        // A block stored in another layout of the same weights (TQ1_0's halves
+        // are PTQ1_0 blocks) is transcoded: its numbers land as they are.
+        (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.transcodes_to(w.scheme) => {
+            Ok(expr.cast(want.clone()))
+        }
         (Encoding::Quant(_), Encoding::Quant(_)) => Err(Error::Incompatible {
             name: name.to_string(),
             stored: stored.clone(),
@@ -4083,6 +4204,46 @@ mod tests {
     use super::*;
     use crate::Weight;
     use checkpoint::types::Visibility;
+
+    /// A plane laid interleaved is the checkpoint's gathered by rows: stored
+    /// row `poem_ir::gate_up_row(r)` is logical row `r`, each gate block
+    /// before its up block.
+    #[test]
+    fn an_interleaved_plane_gathers_its_gate_and_up_blocks() {
+        let tensor = |name: &str, rows: i64| checkpoint::contract::TensorContract {
+            name: name.to_string(),
+            expr: Expr::Src(name.to_string()),
+            shape: Some(vec![rows, 8]),
+            encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16),
+            scales: None,
+            zero_points: None,
+            composite_axis: None,
+            visibility: checkpoint::types::Visibility::Public,
+        };
+        let mut contract = ModelContract {
+            alignment: 64,
+            tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
+            .expect("whole blocks");
+        let Expr::Gather { src, axis, indices } = &contract.tensors[0].expr else {
+            panic!("{:?}", contract.tensors[0].expr)
+        };
+        assert_eq!(**src, Expr::Src("mlp.gate_up".to_string()));
+        assert_eq!(axis.0, 0);
+        // gate 0 1 | up 4 5 | gate 2 3 | up 6 7
+        assert_eq!(indices, &[0, 1, 4, 5, 2, 3, 6, 7]);
+        assert_eq!(contract.tensors[1].expr, Expr::Src("mlp.down".to_string()));
+        let mut odd = ModelContract {
+            alignment: 64,
+            tensors: vec![tensor("mlp.gate_up", 6)],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
+    }
 
     const ROWS: u64 = 32;
 

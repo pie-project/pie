@@ -142,3 +142,22 @@ fn a_still_is_framed_within_gemma_4_s_budget() {
         }
     }
 }
+
+#[test]
+fn a_frame_is_capped_to_the_blocks_the_engine_reads_of_one_picture() {
+    let blocks = |(h, w): (u32, u32), edge: u32| (h / edge) * (w / edge);
+    // Qwen at Metal's 4,096 patches: 1,024 blocks of 32 pixels.
+    let qwen = QWEN.capped(1024).unwrap();
+    assert!(blocks(qwen.size(4096, 4096).unwrap(), 32) <= 1024);
+    assert_eq!(qwen.size(480, 640).unwrap(), (480, 640));
+    assert_eq!(GEMMA4.capped(0).unwrap(), GEMMA4);
+    assert!(blocks(GEMMA4.capped(128).unwrap().size(768, 1344).unwrap(), 48) <= 128);
+    // Its least area is 64 blocks: fewer is refused by name.
+    let refusal = QWEN.capped(63).unwrap_err();
+    assert!(refusal.contains("at this memory setting"), "{refusal}");
+    let fixed = Frame::Fixed {
+        height: 896,
+        width: 896,
+    };
+    assert_eq!(fixed.capped(1).unwrap(), fixed);
+}

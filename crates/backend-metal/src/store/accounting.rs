@@ -5,8 +5,9 @@ use crate::error::{Fault, Result};
 pub use engine::SAFETY_FLOOR_BYTES as DRIVER_FLOOR;
 
 /// What a load may place on the device: the working set Metal recommends
-/// for this process, less what the device already held for it when the
-/// load began (the context, queues and libraries: `outside`) and the
+/// for this process, less the GPU memory in use when the load began
+/// (`outside`: this process's context, queues and libraries, and every
+/// other process's where the registry says) and the
 /// driver's floor, capped by `[engine.memory] budget_device` where the
 /// operator states one. Measured, not a share of the device.
 #[must_use]
@@ -21,8 +22,8 @@ pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
 pub struct Accounting {
     /// The working set Metal recommends for this process.
     pub working_set: u64,
-    /// What the device held for this process before the load placed
-    /// anything.
+    /// The GPU memory in use before the load placed anything: every
+    /// process's where the registry says, else this process's.
     pub outside: u64,
     /// `[engine.memory] budget_device`, where stated.
     pub budget: Option<u64>,
@@ -96,7 +97,7 @@ impl Accounting {
             room: self.pool,
             why: format!(
                 "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
-             {working_set} bytes and the device held {outside} of it for this process before \
+             {working_set} bytes and {outside} of it was in use on the GPU before \
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \

@@ -1753,6 +1753,7 @@ impl Program {
         for join in &lowering.joins {
             crate::import::join_read(src, &mut contract, join).map_err(&illegible)?;
         }
+        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(&illegible)?;
         if let Some(read) = &lowering.read {
             crate::import::prune(&mut contract, read);
         }

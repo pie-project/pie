@@ -21,6 +21,16 @@ const DT_BF16 : u32 = 5u;
 // A stage's config table, by word: its values, its heap's words (no access
 // reaches past them), its ops and its lane.
 const CFG_HEAP_WORDS : u32 = 1u;
+const CFG_OP_COUNT : u32 = 2u;
+// The seated output's window in the seat (eta_compiler codegen::wgsl_rows):
+// its first byte, the byte past its last, and its dtype. The host writes
+// them at each pass; no read of the seat leaves them.
+const CFG_SEAT_AT : u32 = 4u;
+const CFG_SEAT_END : u32 = 5u;
+const CFG_SEAT_DTYPE : u32 = 6u;
+// Whether the stage reads a value where it lies: its op params are
+// followed by a chain table (b_chain), else no load consults one.
+const CFG_CHAINS : u32 = 7u;
 
 // The fault classes this runtime writes (eta-compiler codegen::fault).
 const OUT_OF_BOUNDS : u32 = 0xB5u;
@@ -50,6 +60,10 @@ const OUT_OF_BOUNDS : u32 = 0xB5u;
 @group(0) @binding(0) var<storage, read_write> status  : array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read>       tables  : array<u32>;
 @group(0) @binding(4) var<storage, read_write> heap    : array<u32>;
+// The fire's readout seat, every lane's (codegen::wgsl_rows): read only
+// inside the window the host wrote into the stage's config, an output read
+// where it lies.
+@group(1) @binding(0) var<storage, read>       seat    : array<u32>;
 
 var<private> tid : u32;
 
@@ -75,6 +89,11 @@ var<private> b_descs : u32;
 var<private> b_params : u32;
 var<private> b_offs : u32;
 var<private> b_heap : u32;
+// The stage's config table, and its chain table: past its op params, a word
+// a value (0 for one stored, else its chain program's first word, counted
+// from the table's) and the programs (codegen::wgsl_rows::Rows::table).
+var<private> b_cfg : u32;
+var<private> b_chain : u32;
 var<private> tmp_base : u32;
 
 // A fault in the runtimes' status layout (eta_exec::Status): the state
@@ -182,7 +201,7 @@ fn ld_h(v : u32, i : u32) -> f32 { return bitcast<f32>(ld_h_bits(v, i) << 16u); 
 
 fn is_float_dt(dt : u32) -> bool { return dt == DT_F32 || dt == DT_BF16; }
 
-fn ld_f(v : u32, i : u32) -> f32 {
+fn ls_f(v : u32, i : u32) -> f32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return bitcast<f32>(ld_raw(v, i)); }
   if (dt == DT_BF16) { return ld_h(v, i); }
@@ -191,7 +210,7 @@ fn ld_f(v : u32, i : u32) -> f32 {
   return select(0.0, 1.0, ld_byte(v, i) != 0u);
 }
 
-fn ld_i(v : u32, i : u32) -> i32 {
+fn ls_i(v : u32, i : u32) -> i32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return i32(bitcast<f32>(ld_raw(v, i))); }
   if (dt == DT_BF16) { return i32(ld_h(v, i)); }
@@ -200,7 +219,7 @@ fn ld_i(v : u32, i : u32) -> i32 {
   return select(0, 1, ld_byte(v, i) != 0u);
 }
 
-fn ld_u(v : u32, i : u32) -> u32 {
+fn ls_u(v : u32, i : u32) -> u32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return u32(bitcast<f32>(ld_raw(v, i))); }
   if (dt == DT_BF16) { return u32(ld_h(v, i)); }
@@ -209,11 +228,143 @@ fn ld_u(v : u32, i : u32) -> u32 {
   return select(0u, 1u, ld_byte(v, i) != 0u);
 }
 
-fn ld_b(v : u32, i : u32) -> bool {
+fn ls_b(v : u32, i : u32) -> bool {
   let dt = d_dtype(v);
   if (dt == DT_BOOL) { return ld_byte(v, i) != 0u; }
   if (dt == DT_BF16) { return ld_h_bits(v, i) != 0u; }
   return ld_raw(v, i) != 0u;
+}
+
+// A value's element, as its dtype reads: from the heap where it is stored,
+// computed from its chain where it is read where it lies (chain_eval), each
+// as the stored load reads the same element's bits.
+// A step names its chain table (wrap_step); a module that names none (the
+// whole-stage form) reads every value stored.
+fn chained(v : u32) -> u32 {
+  if (b_chain == 0u) { return 0u; }
+  return tables[b_chain + v];
+}
+
+fn ld_f(v : u32, i : u32) -> f32 {
+  let k = chained(v);
+  if (k != 0u) { return chain_eval(k, i); }
+  return ls_f(v, i);
+}
+
+fn ld_i(v : u32, i : u32) -> i32 {
+  let k = chained(v);
+  if (k != 0u) { return i32(chain_eval(k, i)); }
+  return ls_i(v, i);
+}
+
+fn ld_u(v : u32, i : u32) -> u32 {
+  let k = chained(v);
+  if (k != 0u) { return u32(chain_eval(k, i)); }
+  return ls_u(v, i);
+}
+
+fn ld_b(v : u32, i : u32) -> bool {
+  let k = chained(v);
+  if (k != 0u) { return chain_true(chain_eval(k, i)); }
+  return ls_b(v, i);
+}
+
+// A chain value's truth, as a stored load reads a value as bool: its bits
+// nonzero (a bool chain value is 1.0 or 0.0).
+fn chain_true(x : f32) -> bool { return bitcast<u32>(x) != 0u; }
+
+fn chain_bool(b : bool) -> f32 { return select(0.0, 1.0, b); }
+
+// Element i of the seated output: the seat's word at the window's first
+// byte past i elements, refused past the window.
+fn seat_f(i : u32) -> f32 {
+  let at = tables[b_cfg + CFG_SEAT_AT];
+  let end = tables[b_cfg + CFG_SEAT_END];
+  let bf16 = tables[b_cfg + CFG_SEAT_DTYPE] == DT_BF16;
+  let size = select(4u, 2u, bf16);
+  let byte = at + i * size;
+  if (byte < at || byte + size > end || (byte >> 2u) >= arrayLength(&seat)) {
+    pie_fault(OUT_OF_BOUNDS, byte, end);
+    return 0.0;
+  }
+  let w = seat[byte >> 2u];
+  if (bf16) { return bitcast<f32>(((w >> ((byte & 2u) * 8u)) & 0xFFFFu) << 16u); }
+  return bitcast<f32>(w);
+}
+
+const CHAIN_REGISTERS : u32 = 16u;
+const CHAIN_REGISTER : u32 = 0x80000000u;
+const CHAIN_ENTRY_WORDS : u32 = 5u;
+// What an entry computes (its second word's high half; the low half its
+// step's selector), as eta_compiler codegen::wgsl_rows::ChainKind numbers.
+const CHAIN_COPY : u32 = 0u;
+const CHAIN_SEAT : u32 = 1u;
+const CHAIN_UNARY : u32 = 2u;
+const CHAIN_ARITH : u32 = 3u;
+const CHAIN_COMPARE : u32 = 4u;
+const CHAIN_LOGIC : u32 = 5u;
+const CHAIN_SELECT : u32 = 6u;
+const CHAIN_BROADCAST : u32 = 7u;
+
+// An operand of a chain's entry: a register, or a stored value read at the
+// element its op reads (a broadcast's source by bcast_src, any other
+// operand by pick), as the op's own step reads it.
+fn chain_load(r : u32, kind : u32, o : u32, i : u32) -> f32 {
+  if (kind == CHAIN_BROADCAST) { return ls_f(r, bcast_src(r, o, i)); }
+  return ls_f(r, pick(d_len(r), i));
+}
+
+// Element i of the value chain program k computes: each entry, in order,
+// one node's element, as its step computes it (map_unary, bin_arith,
+// cmp_lane, logic_op, op_select, op_broadcast, a reshape's copy, the
+// seated output), its operands registers or stored values; the last the
+// value's.
+fn chain_eval(k : u32, i : u32) -> f32 {
+  let at = b_chain + k;
+  let n = min(tables[at], CHAIN_REGISTERS);
+  var regs : array<f32, CHAIN_REGISTERS>;
+  for (var e : u32 = 0u; e < n; e = e + 1u) {
+    let w = at + 1u + e * CHAIN_ENTRY_WORDS;
+    let p = tables[w];
+    let which = tables[w + 1u] & 0xFFFFu;
+    let kind = tables[w + 1u] >> 16u;
+    let o = p_o0(p);
+    var xs = array<f32, 3>(0.0, 0.0, 0.0);
+    for (var k2 : u32 = 0u; k2 < 3u; k2 = k2 + 1u) {
+      let r = tables[w + 2u + k2];
+      if (r == 0xFFFFFFFFu) { continue; }
+      if ((r & CHAIN_REGISTER) != 0u) {
+        xs[k2] = regs[min(r & ~CHAIN_REGISTER, CHAIN_REGISTERS - 1u)];
+      } else if (kind != CHAIN_SEAT) {
+        xs[k2] = chain_load(r, kind, o, i);
+      }
+    }
+    let out_bool = d_dtype(o) == DT_BOOL;
+    var y = xs[0];
+    if (kind == CHAIN_SEAT) {
+      y = seat_f(i);
+    } else if (kind == CHAIN_UNARY) {
+      if (out_bool) { y = chain_bool(xs[0] != 0.0); } else { y = unary_of(which, xs[0]); }
+    } else if (kind == CHAIN_ARITH) {
+      y = arith_f(which, xs[0], xs[1]);
+    } else if (kind == CHAIN_COMPARE) {
+      y = chain_bool(cmp_f(which, xs[0], xs[1]));
+    } else if (kind == CHAIN_LOGIC) {
+      let a = chain_true(xs[0]);
+      if (which == 2u) { y = chain_bool(!a); }
+      else if (which == 0u) { y = chain_bool(a && chain_true(xs[1])); }
+      else { y = chain_bool(a || chain_true(xs[1])); }
+    } else if (kind == CHAIN_SELECT) {
+      y = select(xs[2], xs[1], chain_true(xs[0]));
+      if (out_bool) { y = chain_bool(chain_true(y)); }
+    } else if (out_bool) {
+      // A broadcast or a reshape of a bool: its truth.
+      y = chain_bool(chain_true(xs[0]));
+    }
+    regs[min(e, CHAIN_REGISTERS - 1u)] = y;
+  }
+  if (n == 0u) { return 0.0; }
+  return regs[n - 1u];
 }
 
 fn st_raw(v : u32, i : u32, w : u32) { hst(base(v) + i, w); }
@@ -309,7 +460,10 @@ fn map_unary(p : u32, which : u32) {
 }
 
 fn unary_f(which : u32, a : u32, j : u32) -> f32 {
-  let x = ld_f(a, j);
+  return unary_of(which, ld_f(a, j));
+}
+
+fn unary_of(which : u32, x : f32) -> f32 {
   switch (which) {
     case 0u: { return exp(x); }
     case 1u: { return log(x); }
@@ -473,16 +627,7 @@ fn cmp_lane(which : u32, a : u32, b : u32, i : u32) -> bool {
   let ib = pick(d_len(b), i);
   let adt = d_dtype(a);
   if (is_float_dt(adt) || is_float_dt(d_dtype(b))) {
-    let x = ld_f(a, ia);
-    let y = ld_f(b, ib);
-    switch (which) {
-      case 0u: { return x > y; }
-      case 1u: { return x >= y; }
-      case 2u: { return x == y; }
-      case 3u: { return x != y; }
-      case 4u: { return x < y; }
-      default: { return x <= y; }
-    }
+    return cmp_f(which, ld_f(a, ia), ld_f(b, ib));
   }
   if (adt == DT_U32) {
     let x = ld_u(a, ia);
@@ -498,6 +643,18 @@ fn cmp_lane(which : u32, a : u32, b : u32, i : u32) -> bool {
   }
   let x = ld_i(a, ia);
   let y = ld_i(b, ib);
+  switch (which) {
+    case 0u: { return x > y; }
+    case 1u: { return x >= y; }
+    case 2u: { return x == y; }
+    case 3u: { return x != y; }
+    case 4u: { return x < y; }
+    default: {}
+  }
+  return x <= y;
+}
+
+fn cmp_f(which : u32, x : f32, y : f32) -> bool {
   switch (which) {
     case 0u: { return x > y; }
     case 1u: { return x >= y; }
@@ -680,25 +837,23 @@ fn red_combine(kind : u32, l : f32, r : f32) -> f32 {
 
 const PTIR_REDUCE_LEVELS : u32 = 7u;
 
-// The lanes a job of a reduction's first level folds: 32, but 8 for a
-// gumbel_argmax, whose lanes each hash the rng and take two logs, so a row
-// spreads over four times the invocations (eta_compiler::codegen::steps::
-// first_fan). Every level above folds 32.
-fn red_fan0(kind : u32) -> u32 { return select(32u, 8u, kind == RED_GUMBEL); }
+// The partials a reduction's first level leaves of a row: the row in
+// RED_PARTS runs, each a workgroup's job (red_level0), so the level above
+// folds a row's in one job of its 32 (eta_compiler::codegen::steps::
+// FIRST_PARTS); a row shorter, an element a run.
+const RED_PARTS : u32 = 32u;
 
 // The groups of a row the first level writes, which the levels above read:
 // the reduction's temporary cells a row (wgsl::temporary_bytes).
-fn red_stride_k(len : u32, kind : u32) -> u32 {
-  let fan = red_fan0(kind);
-  return (len + fan - 1u) / fan;
+fn red_stride_k(len : u32) -> u32 {
+  return min(len, RED_PARTS);
 }
 
 // The values a row has left before level `level`.
-fn red_n_in(len : u32, kind : u32, level : u32) -> u32 {
+fn red_n_in(len : u32, level : u32) -> u32 {
   var n = len;
   for (var l : u32 = 0u; l < level; l = l + 1u) {
-    let fan = select(32u, red_fan0(kind), l == 0u);
-    n = (n + fan - 1u) / fan;
+    if (l == 0u) { n = min(n, RED_PARTS); } else { n = (n + 31u) / 32u; }
   }
   return n;
 }
@@ -711,16 +866,92 @@ fn red_read_buf(level : u32) -> u32 { return level % 2u; }
 
 fn red_write_buf(level : u32) -> u32 { return (level + 1u) % 2u; }
 
+// No index: a lane of a first-level job past its row's elements.
+const RED_NONE : u32 = 0xFFFFFFFFu;
+
+// Whether an argmax fold takes (rv, ri) over (lv, li): the larger value,
+// of equal ones the smaller index, a number over a NaN, anything over no
+// index. Alike in whatever order the elements meet, so a fold in any
+// order finds the index a fold in index order does.
+fn red_arg_over(lv : f32, li : u32, rv : f32, ri : u32) -> bool {
+  if (ri == RED_NONE) { return false; }
+  if (li == RED_NONE) { return true; }
+  let lnan = f32_is_nan(lv);
+  let rnan = f32_is_nan(rv);
+  if (rnan) { return lnan && ri < li; }
+  if (lnan) { return true; }
+  return rv > lv || (rv == lv && ri < li);
+}
+
+// Folds workgroup slot `src` into slot `dst` (sel_wg_key, sel_wg_idx).
+fn red_fold_slot(kind : u32, arg : bool, dst : u32, src : u32) {
+  let lv = bitcast<f32>(sel_wg_key[dst]);
+  let rv = bitcast<f32>(sel_wg_key[src]);
+  if (!arg) {
+    sel_wg_key[dst] = bitcast<u32>(red_combine(kind, lv, rv));
+  } else if (red_arg_over(lv, sel_wg_idx[dst], rv, sel_wg_idx[src])) {
+    sel_wg_key[dst] = bitcast<u32>(rv);
+    sel_wg_idx[dst] = sel_wg_idx[src];
+  }
+}
+
+// A reduction's first level. A job is a workgroup's: a run of a row, its
+// elements strided over the invocations (a pass of the workgroup reads
+// PTIR_WG in a run), then the workgroup's invocations folded by a tree in
+// workgroup memory; the grid's workgroups walk the jobs, RED_PARTS a row. Every bound a
+// barrier sits under is uniform (rows_uniform, rows_grid).
+fn red_level0(p : u32, kind : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  if (len <= 1u) { return; }
+  let n_out = red_stride_k(len);
+  let arg = kind == RED_ARGMAX || kind == RED_GUMBEL;
+  var seed : U64;
+  if (kind == RED_GUMBEL) { seed = gumbel_seed(p); }
+  for (var job : u32 = grid.x; job < rows * n_out; job = job + grid.y) {
+    let row = job / n_out;
+    let c = job - row * n_out;
+    let span = (len + n_out - 1u) / n_out;
+    let hi = min((c + 1u) * span, len);
+    var v = red_identity(kind);
+    var ix = RED_NONE;
+    for (var i : u32 = c * span + sel_lt; i < hi; i = i + PTIR_WG) {
+      var x : f32;
+      if (kind == RED_GUMBEL) { x = gumbel_lane(p, seed, row * len + i); }
+      else { x = ld_f(a, row * len + i); }
+      if (!arg) { v = red_combine(kind, v, x); }
+      else if (red_arg_over(v, ix, x, i)) { v = x; ix = i; }
+    }
+    sel_wg_key[sel_lt] = bitcast<u32>(v);
+    sel_wg_idx[sel_lt] = ix;
+    workgroupBarrier();
+    for (var off : u32 = PTIR_WG / 2u; off > 0u; off = off / 2u) {
+      if (sel_lt < off) { red_fold_slot(kind, arg, sel_lt, sel_lt + off); }
+      workgroupBarrier();
+    }
+    if (sel_lt == 0u) {
+      let cell = tmp_v(row, n_out, c, red_write_buf(0u), rows * n_out);
+      hst(cell, sel_wg_key[0]);
+      hst(cell + 1u, sel_wg_idx[0]);
+    }
+    workgroupBarrier();
+  }
+}
+
 fn op_reduce_level(p : u32, kind : u32, level : u32) {
+  if (level == 0u) {
+    red_level0(p, kind);
+    return;
+  }
   let a = p_a0(p);
   let rows = rows_of(a);
   let len = d_len(a) / max(rows, 1u);
-  let stride = red_stride_k(len, kind);
-  let n_in = red_n_in(len, kind, level);
+  let stride = red_stride_k(len);
+  let n_in = red_n_in(len, level);
   if (n_in <= 1u) { return; }
-  var seed : U64;
-  if (kind == RED_GUMBEL && level == 0u) { seed = gumbel_seed(p); }
-  let fan = select(32u, red_fan0(kind), level == 0u);
+  let fan = 32u;
   let n_out = (n_in + fan - 1u) / fan;
   let total = rows * n_out;
   for (var job : u32 = tid; job < total; job = job + lanes) {
@@ -731,28 +962,22 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
     let count = min(fan, n_in - c * fan);
     for (var k : u32 = 0u; k < 32u; k = k + 1u) {
       vs[k] = red_identity(kind);
-      ix[k] = 0u;
+      ix[k] = RED_NONE;
       if (k < count) {
         let at = c * fan + k;
-        if (level == 0u && kind == RED_GUMBEL) {
-          vs[k] = gumbel_lane(p, seed, row * len + at);
-          ix[k] = at;
-        } else if (level == 0u) {
-          vs[k] = ld_f(a, row * len + at);
-          ix[k] = at;
-        } else {
-          let cell = tmp_v(row, stride, at, red_read_buf(level), rows * stride);
-          vs[k] = bitcast<f32>(hld(cell));
-          ix[k] = hld(cell + 1u);
-        }
+        let cell = tmp_v(row, stride, at, red_read_buf(level), rows * stride);
+        vs[k] = bitcast<f32>(hld(cell));
+        ix[k] = hld(cell + 1u);
       }
     }
 
     for (var off : u32 = 16u; off >= 1u; off = off / 2u) {
       for (var lane : u32 = 0u; lane < off; lane = lane + 1u) {
         if (kind == RED_ARGMAX || kind == RED_GUMBEL) {
-          let takes = arg_takes(vs[lane], ix[lane], vs[lane + off], ix[lane + off], level, count, lane, off);
-          if (takes) { vs[lane] = vs[lane + off]; ix[lane] = ix[lane + off]; }
+          if (red_arg_over(vs[lane], ix[lane], vs[lane + off], ix[lane + off])) {
+            vs[lane] = vs[lane + off];
+            ix[lane] = ix[lane + off];
+          }
         } else {
           vs[lane] = red_combine(kind, vs[lane], vs[lane + off]);
         }
@@ -765,21 +990,12 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
   }
 }
 
-fn arg_takes(lv : f32, li : u32, rv : f32, ri : u32, level : u32, count : u32, lane : u32, off : u32) -> bool {
-  if (lane + off >= count) { return false; }
-  let lnan = f32_is_nan(lv);
-  let rnan = f32_is_nan(rv);
-  if (rnan) { return false; }
-  if (lnan) { return true; }
-  return rv > lv || (rv == lv && ri < li);
-}
-
 fn op_reduce_finish(p : u32, kind : u32) {
   let a = p_a0(p);
   let o = p_o0(p);
   let rows = rows_of(a);
   let len = d_len(a) / max(rows, 1u);
-  let stride = red_stride_k(len, kind);
+  let stride = red_stride_k(len);
   for (var row : u32 = tid; row < rows; row = row + lanes) {
     var v : f32;
     var idx : u32;
@@ -794,7 +1010,7 @@ fn op_reduce_finish(p : u32, kind : u32) {
 
       var last : u32 = 0u;
       for (var l : u32 = 0u; l < PTIR_REDUCE_LEVELS; l = l + 1u) {
-        if (red_n_in(len, kind, l) <= 1u) { break; }
+        if (red_n_in(len, l) <= 1u) { break; }
         last = l;
       }
       let cell = tmp_v(row, stride, 0u, red_write_buf(last), rows * stride);
@@ -2155,6 +2371,329 @@ fn sel_top_k(p : u32) {
   if (sel_lt == 0u) { hst(sel_at(SEL_MODE), SEL_DECIDED); }
 }
 
+// A top-k of every row by radix select (steps::Ladder::SelectRows): no
+// sort behind it, so it answers every row itself, in the sort's order by
+// (sort_key, index). Each row's state lies in the node's temporary area,
+// SEL_WORDS a row (rows_at); a row's elements spread over `groups`
+// workgroups (rows_groups), and a step's workgroups walk its rows' groups,
+// every grid-th. Four 8-bit passes find each row's want-th smallest key,
+// the cut; a NaN is its key, past every number, as the sort orders it.
+// The keys below the cut are fewer than want and all kept; of the keys at
+// it, ties, the first by index are kept: unordered where the candidates
+// hold them all (the row's sort orders them), in index order where they do
+// not (rows_place). The candidates sorted, a row's first want indices are
+// written, then the values at them (rows_finish: a bf16 word may hold two
+// rows' values).
+
+fn rows_at(row : u32, k : u32) -> u32 { return tmp_base + row * SEL_WORDS + k; }
+fn rows_part(row : u32, g : u32, b : u32) -> u32 { return rows_at(row, 16u + g * 256u + b); }
+fn rows_count(row : u32, g : u32, which : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 256u + g * 2u + which); }
+fn rows_cand_key(row : u32, i : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 258u + i); }
+fn rows_cand_idx(row : u32, i : u32) -> u32 { return rows_at(row, 16u + SEL_GROUPS * 258u + SEL_CAP + i); }
+
+// `x` as the workgroup's first invocation holds it, uniform across it. The
+// barrier first: every invocation has read the cell's last value before
+// it is written again.
+fn rows_uniform(x : u32) -> u32 {
+  workgroupBarrier();
+  if (sel_lt == 0u) { sel_wg_skip = x; }
+  return workgroupUniformLoad(&sel_wg_skip);
+}
+
+// The workgroup and the grid's workgroups, uniform: read through
+// workgroupUniformLoad, as a private variable's load is not (WGSL's
+// uniformity analysis), and every rows_* loop that holds a barrier starts
+// and strides by them.
+fn rows_grid() -> vec2<u32> { return vec2<u32>(rows_uniform(sel_group), rows_uniform(sel_groups)); }
+
+// The workgroups a row spreads over: the grid's share a row, at least one
+// and at most SEL_GROUPS. Every step of the ladder runs on one grid
+// (wgsl::step_jobs), so each reckons it alike.
+fn rows_groups(rows : u32, grid : u32) -> u32 { return clamp(grid / max(rows, 1u), 1u, SEL_GROUPS); }
+
+// Whether `row` still runs: every row runs the first pass.
+fn rows_runs(row : u32, sweep : u32) -> bool {
+  let mode = select(hld(rows_at(row, SEL_MODE)), SEL_RUNS, sweep == 0u);
+  return rows_uniform(mode) == SEL_RUNS;
+}
+
+fn rows_span(len : u32, groups : u32, g : u32) -> vec2<u32> {
+  let chunk = (len + groups - 1u) / groups;
+  let lo = min(g * chunk, len);
+  return vec2<u32>(lo, min(lo + chunk, len));
+}
+
+fn rows_hist(p : u32, sweep : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  let shift = 24u - 8u * sweep;
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, sweep)) { continue; }
+    let span = rows_span(len, groups, g);
+    let prefix = hld(rows_at(row, SEL_PREFIX));
+    let at = row * len;
+    atomicStore(&sel_wg_hist[sel_lt], 0u);
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (sweep == 0u || (key >> (shift + 8u)) == (prefix >> (shift + 8u))) {
+        atomicAdd(&sel_wg_hist[(key >> shift) & 255u], 1u);
+      }
+    }
+    workgroupBarrier();
+    hst(rows_part(row, g, sel_lt), atomicLoad(&sel_wg_hist[sel_lt]));
+    workgroupBarrier();
+  }
+}
+
+fn rows_pick(p : u32, sweep : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var row : u32 = grid.x; row < rows; row = row + grid.y) {
+    if (!rows_runs(row, sweep)) { continue; }
+    var here : u32 = 0u;
+    for (var g : u32 = 0u; g < groups; g = g + 1u) { here = here + hld(rows_part(row, g, sel_lt)); }
+    sel_wg_key[sel_lt] = here;
+    workgroupBarrier();
+    if (sel_lt == 0u) {
+      var remaining : u32 = 0u;
+      var prefix : u32 = 0u;
+      var want : u32 = 0u;
+      if (sweep == 0u) {
+        want = min(p_imm(p), len);
+        hst(rows_at(row, SEL_WANT), want);
+        hst(rows_at(row, SEL_MODE), select(SEL_RUNS, SEL_DECIDED, want == 0u));
+        remaining = want;
+      } else {
+        want = hld(rows_at(row, SEL_WANT));
+        remaining = hld(rows_at(row, SEL_REMAINING));
+        prefix = hld(rows_at(row, SEL_PREFIX));
+      }
+      if (want != 0u) {
+        let shift = 24u - 8u * sweep;
+        var before : u32 = 0u;
+        var digit : u32 = 0u;
+        loop {
+          if (digit + 1u >= 256u) { break; }
+          let count = sel_wg_key[digit];
+          if (before + count >= remaining) { break; }
+          before = before + count;
+          digit = digit + 1u;
+        }
+        hst(rows_at(row, SEL_PREFIX), prefix | (digit << shift));
+        hst(rows_at(row, SEL_REMAINING), remaining - before);
+        if (sweep == 3u) {
+          hst(rows_at(row, SEL_TOTAL_LT), want - (remaining - before));
+        }
+      }
+    }
+    workgroupBarrier();
+  }
+}
+
+// Counts each group's keys below the cut and at it.
+fn rows_tally(p : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, 1u)) { continue; }
+    let span = rows_span(len, groups, g);
+    let cut = hld(rows_at(row, SEL_PREFIX));
+    let at = row * len;
+    if (sel_lt < 2u) { atomicStore(&sel_wg_fill[sel_lt], 0u); }
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (key < cut) { atomicAdd(&sel_wg_fill[0], 1u); }
+      else if (key == cut) { atomicAdd(&sel_wg_fill[1], 1u); }
+    }
+    workgroupBarrier();
+    if (sel_lt < 2u) { hst(rows_count(row, g, sel_lt), atomicLoad(&sel_wg_fill[sel_lt])); }
+    workgroupBarrier();
+  }
+}
+
+// Writes each row's candidates: every key below the cut, then the ties
+// at it: all of them where the candidates hold them, else the first by
+// index the want leaves room for, each group's after the groups before it
+// (groups are runs of the row in order) and within a group in index order
+// by a scan of each run of the workgroup's width.
+fn rows_place(p : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var u : u32 = grid.x; u < rows * groups; u = u + grid.y) {
+    let row = u / groups;
+    let g = u - row * groups;
+    if (!rows_runs(row, 1u)) { continue; }
+    let span = rows_span(len, groups, g);
+    let cut = hld(rows_at(row, SEL_PREFIX));
+    let below = hld(rows_at(row, SEL_TOTAL_LT));
+    let want = hld(rows_at(row, SEL_WANT));
+    var lt_at : u32 = 0u;
+    var eq_at : u32 = 0u;
+    var ties : u32 = 0u;
+    for (var h : u32 = 0u; h < groups; h = h + 1u) {
+      let eq = hld(rows_count(row, h, 1u));
+      if (h < g) {
+        lt_at = lt_at + hld(rows_count(row, h, 0u));
+        eq_at = eq_at + eq;
+      }
+      ties = ties + eq;
+    }
+    let ordered = rows_uniform(select(0u, 1u, below + ties > SEL_CAP)) != 0u;
+    // The ties this group keeps in index order: those of the first
+    // `want - below` past the groups before it.
+    let need = want - min(below, want);
+    let quota = rows_uniform(min(hld(rows_count(row, g, 1u)), need - min(eq_at, need)));
+    let at = row * len;
+    if (sel_lt < 2u) { atomicStore(&sel_wg_fill[sel_lt], 0u); }
+    workgroupBarrier();
+    for (var i : u32 = span.x + sel_lt; i < span.y; i = i + PTIR_WG) {
+      let key = sort_key(ld_f(a, at + i));
+      if (key < cut) {
+        let slot = lt_at + atomicAdd(&sel_wg_fill[0], 1u);
+        if (slot >= SEL_CAP) { pie_fault(OUT_OF_BOUNDS, slot, SEL_CAP); continue; }
+        hst(rows_cand_key(row, slot), key);
+        hst(rows_cand_idx(row, slot), i);
+      } else if (key == cut && !ordered) {
+        let slot = below + eq_at + atomicAdd(&sel_wg_fill[1], 1u);
+        if (slot >= SEL_CAP) { pie_fault(OUT_OF_BOUNDS, slot, SEL_CAP); continue; }
+        hst(rows_cand_key(row, slot), key);
+        hst(rows_cand_idx(row, slot), i);
+      }
+    }
+    if (ordered && quota > 0u) {
+      var placed : u32 = 0u;
+      for (var b : u32 = span.x; b < span.y; b = b + PTIR_WG) {
+        if (placed >= quota) { break; }
+        let i = b + sel_lt;
+        var tie : u32 = 0u;
+        if (i < span.y && sort_key(ld_f(a, at + i)) == cut) { tie = 1u; }
+        sel_wg_key[sel_lt] = tie;
+        workgroupBarrier();
+        for (var off : u32 = 1u; off < PTIR_WG; off = off * 2u) {
+          var add : u32 = 0u;
+          if (sel_lt >= off) { add = sel_wg_key[sel_lt - off]; }
+          workgroupBarrier();
+          sel_wg_key[sel_lt] = sel_wg_key[sel_lt] + add;
+          workgroupBarrier();
+        }
+        let nth = placed + sel_wg_key[sel_lt] - 1u;
+        if (tie == 1u && nth < quota) {
+          hst(rows_cand_key(row, below + eq_at + nth), cut);
+          hst(rows_cand_idx(row, below + eq_at + nth), i);
+        }
+        placed = placed + rows_uniform(sel_wg_key[PTIR_WG - 1u]);
+      }
+    }
+    workgroupBarrier();
+  }
+}
+
+// Sorts each row's candidates by (key, index) and writes its first want
+// indices.
+fn rows_top(p : u32) {
+  let a = p_a0(p);
+  let o1 = p_o1(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  let groups = rows_groups(rows, grid.y);
+  for (var row : u32 = grid.x; row < rows; row = row + grid.y) {
+    if (!rows_runs(row, 1u)) { continue; }
+    var ties : u32 = 0u;
+    for (var g : u32 = 0u; g < groups; g = g + 1u) { ties = ties + hld(rows_count(row, g, 1u)); }
+    let below = hld(rows_at(row, SEL_TOTAL_LT));
+    let want = hld(rows_at(row, SEL_WANT));
+    // Every tie where the candidates hold them, else the want's.
+    let held = select(below + ties, want, below + ties > SEL_CAP);
+    for (var i : u32 = sel_lt; i < SEL_CAP; i = i + PTIR_WG) {
+      if (i < held) {
+        sel_wg_key[i] = hld(rows_cand_key(row, i));
+        sel_wg_idx[i] = hld(rows_cand_idx(row, i));
+      } else {
+        sel_wg_key[i] = 0xFFFFFFFFu;
+        sel_wg_idx[i] = 0xFFFFFFFFu;
+      }
+    }
+    workgroupBarrier();
+    for (var size : u32 = 2u; size <= SEL_CAP; size = size * 2u) {
+      for (var stride : u32 = size / 2u; stride > 0u; stride = stride / 2u) {
+        for (var t : u32 = sel_lt; t < SEL_CAP / 2u; t = t + PTIR_WG) {
+          let lo = 2u * stride * (t / stride) + (t % stride);
+          let hi = lo + stride;
+          let ascending = (lo & size) == 0u;
+          let klo = sel_wg_key[lo];
+          let khi = sel_wg_key[hi];
+          let ilo = sel_wg_idx[lo];
+          let ihi = sel_wg_idx[hi];
+          let lo_greater = klo > khi || (klo == khi && ilo > ihi);
+          if (lo_greater == ascending) {
+            sel_wg_key[lo] = khi;
+            sel_wg_key[hi] = klo;
+            sel_wg_idx[lo] = ihi;
+            sel_wg_idx[hi] = ilo;
+          }
+        }
+        workgroupBarrier();
+      }
+    }
+    for (var j : u32 = sel_lt; j < want; j = j + PTIR_WG) {
+      let idx = sel_wg_idx[j];
+      if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+      st_u(o1, row * want + j, idx);
+    }
+    workgroupBarrier();
+  }
+}
+
+// The values at each row's indices, across the grid.
+fn rows_finish(p : u32) {
+  let a = p_a0(p);
+  let o = p_o0(p);
+  let o1 = p_o1(p);
+  let rows = max(rows_of(a), 1u);
+  let len = d_len(a) / rows;
+  let want = min(p_imm(p), len);
+  let total = rows * want;
+  if (want == 0u) { return; }
+  if (d_dtype(o) == DT_BF16) {
+    for (var w : u32 = tid; w < h_words(total); w = w + lanes) {
+      var xs = array<f32, 2>(0.0, 0.0);
+      for (var k : u32 = 0u; k < 2u; k = k + 1u) {
+        let j = w * 2u + k;
+        if (j >= total) { continue; }
+        let idx = ld_u(o1, j);
+        if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+        xs[k] = ld_f(a, (j / want) * len + idx);
+      }
+      st_h_word(o, w, total, xs[0], xs[1]);
+    }
+    return;
+  }
+  for (var j : u32 = tid; j < total; j = j + lanes) {
+    let idx = ld_u(o1, j);
+    if (idx >= len) { pie_fault(OUT_OF_BOUNDS, idx, len); continue; }
+    st_as_f(o, j, ld_f(a, (j / want) * len + idx));
+  }
+}
+
 fn op_matmul(p : u32) {
   let a = p_a0(p);
   let b = p_a1(p);
@@ -2251,8 +2790,10 @@ fn ptir_step(p : u32) {
   }
 }
 
+// The tag read uniform: a first level's job is a workgroup's, under
+// barriers (red_level0).
 fn ptir_reduce_level(p : u32, level : u32) {
-  let tag = p_tag(p);
+  let tag = rows_uniform(p_tag(p));
   switch (tag) {
     case 0x30u: { op_reduce_level(p, RED_SUM, level); }
     case 0x31u: { op_reduce_level(p, RED_MAX, level); }

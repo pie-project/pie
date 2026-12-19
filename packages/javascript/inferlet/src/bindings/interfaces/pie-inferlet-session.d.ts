@@ -90,8 +90,8 @@ export function setProps(props: string): void;
  * cached.
  */
 export function cachedTokens(): number;
-export type Blob = import('./pie-inferlet-types.js').Blob;
 export type Error = import('./pie-inferlet-types.js').Error;
+export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Frames = import('./pie-inferlet-frames.js').Frames;
 export type Pcm = import('./pie-inferlet-frames.js').Pcm;
 export type ImageFormat = import('./pie-inferlet-frames.js').ImageFormat;

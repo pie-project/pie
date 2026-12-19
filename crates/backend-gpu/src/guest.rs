@@ -136,10 +136,11 @@ fn scratch_holds_the_hosts_values(package: &LaunchPackage) -> Result<(), Refused
         let Some((stage, value)) = local(global as u32) else {
             continue;
         };
-        if !steppings
-            .get(stage)
-            .is_some_and(|stepping| stepping.staged.contains(&value))
-        {
+        // An output read where it lies the host writes no bytes of: it
+        // states the output's window in the seat.
+        if !steppings.get(stage).is_some_and(|stepping| {
+            stepping.staged.contains(&value) || stepping.seated == Some(value)
+        }) {
             return Err(Refused::Scratch {
                 stage,
                 value,
@@ -222,7 +223,11 @@ pub fn plan_tables_valid(
             plan.ops.len()
         )));
     }
-    Ok(())
+    eta_compiler::codegen::wgsl_rows::check_table(
+        plan,
+        &eta_compiler::codegen::wgsl_rows::Rows::of(plan).table(plan),
+    )
+    .map_err(refused)
 }
 
 pub fn step_source(stage: usize, plan: &LaunchStagePlan) -> Result<wgsl::Stepwise, Refused> {
@@ -508,6 +513,27 @@ mod tests {
             b.build().expect("the beam decode epilogue traces")
         }
 
+        pub fn score(vocab: u32, len: u32) -> Traced {
+            let (mut b, _) = builder(vocab);
+            b.bind_port(Port::Readout, leak(Channel::seeded([len], dtype::u32)));
+            let targets = leak(Channel::seeded([len], dtype::i32));
+            let chosen_out = leak(Channel::new([len], dtype::f32));
+            let rank_out = leak(Channel::new([len], dtype::f32));
+            let tv = leak(Channel::new([len, 1], dtype::f32));
+            let ti = leak(Channel::new([len, 1], dtype::i32));
+            b.stage(Stage::Epilogue, move || {
+                let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+                let chosen = scalar_gather(&lp, targets.take());
+                let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
+                rank_out.put(reduce_sum(cast(&likelier, dtype::f32)) + 1.0f32);
+                chosen_out.put(&chosen);
+                let (v, i) = top_k(&lp, 1);
+                tv.put(&v);
+                ti.put(cast(&i, dtype::i32));
+            });
+            b.build().expect("score traces")
+        }
+
         /// Every program here, by name.
         pub fn all(vocab: u32) -> Vec<(&'static str, Traced)> {
             vec![("top-p", top_p(vocab)), ("greedy", greedy(vocab))]
@@ -523,6 +549,133 @@ mod tests {
             let stages = compile_bound(&bound);
             eta_compiler::codegen::launch::build(&bound, &stages)
         }
+    }
+
+    /// A scoring epilogue of `len` rows of `vocab`, bound and laid out at
+    /// those rows.
+    fn scoring(vocab: u32, len: u32) -> (LaunchPackage, eta_exec::tables::StageTables) {
+        let traced = shipped::score(vocab, len);
+        let package = shipped::package(&traced, vocab);
+        let extents = Extents {
+            sampled_rows: len,
+            row_count: len,
+            token_count: len,
+            ..Extents::default()
+        };
+        let tables =
+            session::stage_tables(&package.plans[0], &extents).expect("the stage lays out");
+        (package, tables)
+    }
+
+    /// A scoring epilogue (prompt logprobs: the log-softmax of the logits,
+    /// each row's chosen token's logprob and rank, its likeliest token)
+    /// reads each value of its vocabulary where it lies
+    /// (`codegen::wgsl_rows`): the logits in the seat, the rest computed from
+    /// them in each reader. At 40 rows of a 248,320 vocabulary no value of
+    /// the stage holds bytes, where a plane is 39.7 MB and the stage's
+    /// segment of the pool 64 MiB.
+    #[test]
+    fn a_scoring_epilogue_lays_no_value_of_its_vocabulary() {
+        let vocab = 248_320;
+        let len = 40u32;
+        let (package, tables) = scoring(vocab, len);
+        let plan = &package.plans[0];
+        let stepping = session::Stepping::of(plan);
+        let launches = stepping.launches(&tables.descriptors);
+        let lifetimes = eta_exec::value_lifetimes(plan, &launches).expect("lifetimes");
+        // Elements of a row of the vocabulary, a byte each at the least.
+        let plane = u64::from(len) * u64::from(vocab);
+        let laid: Vec<(usize, u64)> = tables
+            .descriptors
+            .iter()
+            .enumerate()
+            .map(|(value, desc)| (value, desc.device_bytes()))
+            .filter(|&(value, bytes)| bytes >= plane && !lifetimes[value].dead)
+            .collect();
+        assert!(
+            laid.is_empty(),
+            "values laid at a plane of {len} rows of {vocab} or more, (value, bytes): {laid:?}"
+        );
+    }
+
+    /// Every value of a scoring stage lies inside its heap: those read where
+    /// they lie and the seated output stand for planes of the vocabulary and
+    /// take no bytes of it (`StageTables::bytes`), a heap that is smaller
+    /// than such a plane once no step keeps one.
+    #[test]
+    fn a_scoring_stages_values_lie_in_its_heap() {
+        for (vocab, len) in [(151_936u32, 40u32), (248_320, 8), (262_144, 64)] {
+            let (_, tables) = scoring(vocab, len);
+            assert!(
+                tables.bytes.contains(&0),
+                "{len} rows of {vocab}: a value laid nowhere"
+            );
+            for (value, (&at, &bytes)) in tables.offsets.iter().zip(&tables.bytes).enumerate() {
+                let end = at + bytes;
+                assert!(
+                    end <= tables.scratch,
+                    "{len} rows of {vocab}: value {value} ends at byte {end} of a heap of {}",
+                    tables.scratch
+                );
+            }
+        }
+    }
+
+    /// A scoring epilogue's row reductions (the log-softmax's max and sum,
+    /// the rank's count) keep 32 partials a row at any vocabulary, two
+    /// buffers of two words each: at 40 rows of 248,320, 20 KB a
+    /// reduction, where a partial a 32 elements kept 5 MB.
+    #[test]
+    fn a_scoring_stages_reductions_keep_32_partials_a_row() {
+        let (vocab, len) = (248_320u32, 40u32);
+        let (package, tables) = scoring(vocab, len);
+        let plan = &package.plans[0];
+        let stepping = session::Stepping::of(plan);
+        let launches = stepping.launches(&tables.descriptors);
+        let partials = u64::from(len) * 32 * 16;
+        let mut reductions = 0;
+        for launch in &launches.each {
+            let tag = plan.ops[launch.nodes[0] as usize].tag;
+            if !eta_compiler::codegen::steps::is_reduce(tag) {
+                continue;
+            }
+            reductions += 1;
+            let keeps = launch.keeps.expect("a reduction's partials");
+            assert_eq!(keeps.bytes, partials, "reduction {tag:#x}: {keeps:?}");
+        }
+        assert!(reductions >= 3, "the stage's reductions: {reductions}");
+    }
+
+    /// A scoring epilogue's top-k of every row selects each row on its own
+    /// (`steps::Ladder::SelectRows`): its temporary area is each row's
+    /// select state, the same at every vocabulary, where a sort of its rows
+    /// kept 16 bytes an element of them (159 MB at 40 rows of 248,320).
+    #[test]
+    fn a_scoring_top_k_keeps_a_rows_state_and_no_sort_of_its_vocabulary() {
+        let len = 40u32;
+        let mut kept = Vec::new();
+        for vocab in [151_936u32, 248_320] {
+            let (package, tables) = scoring(vocab, len);
+            let plan = &package.plans[0];
+            let stepping = session::Stepping::of(plan);
+            let launches = stepping.launches(&tables.descriptors);
+            let top = launches
+                .each
+                .iter()
+                .find(|launch| plan.ops[launch.nodes[0] as usize].tag == eta_ir::op::tags::TOP_K)
+                .expect("a top-k launch");
+            kept.push((vocab, top.keeps));
+        }
+        // The same area at every vocabulary, and less than a word an element
+        // of the narrower's rows.
+        assert_eq!(kept[0].1, kept[1].1, "{len} rows: {kept:?}");
+        let keeps = kept[0].1.expect("a temporary area");
+        assert_eq!(keeps.reserve, 0, "{keeps:?}");
+        assert!(
+            keeps.bytes < u64::from(len) * u64::from(kept[0].0) * 4,
+            "{len} rows of {}: {keeps:?}",
+            kept[0].0
+        );
     }
 
     /// Laid over the shipped programs, no two values alive together share a

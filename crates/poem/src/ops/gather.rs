@@ -47,8 +47,10 @@ pub fn embed(ids: &Value, table: &Weight, vocab: u32) -> Value {
         &[ids],
     );
     // A table stored turned, `row·S·H`, turns its rows back by `S·H`:
-    // `H·(H·S·(H·y))`, as `H·H` is one.
+    // `H·(H·S·(H·y))`, as `H·H` is one. One stored `row·H·S` (signs after)
+    // turns back by `H·S`, the signed Hadamard itself.
     match &table.turn {
+        Some(t) if t.after => super::elemwise::hadamard_signed(&y, t.block, &t.signs),
         Some(t) => {
             let hy = super::elemwise::hadamard_plain(&y, t.block);
             let hshy = super::elemwise::hadamard_signed(&hy, t.block, &t.signs);

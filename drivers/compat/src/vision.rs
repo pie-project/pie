@@ -319,7 +319,8 @@ impl Vision {
             frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
         }
         let size = (frames.height(), frames.width());
-        let laid = self.laid(size.0, size.1)?;
+        let frame = self.frame.capped(inferlet::model::max_picture_blocks())?;
+        let laid = frame.laid(size.0, size.1)?;
         let (sh, sw) = laid.still;
         if (sh, sw) != (frames.height(), frames.width()) {
             frames = frames
@@ -389,6 +390,68 @@ impl Frame {
         Ok(match self {
             Frame::Pad { pad, .. } => pad.laid(h, w, canvas),
             _ => Laid::stretched(canvas),
+        })
+    }
+
+    /// This frame within `blocks` of its `factor`-pixel blocks, each one
+    /// token (0: as it is): its most pixels lowered to them. A fixed size
+    /// is as it is, the engine left to refuse what it cannot read.
+    ///
+    /// # Errors
+    ///
+    /// A least size past them: the model reads no picture so small.
+    pub fn capped(&self, blocks: u32) -> Result<Frame, String> {
+        if blocks == 0 {
+            return Ok(self.clone());
+        }
+        let most = |factor: u32, max_pixels: u64| {
+            max_pixels.min(u64::from(blocks) * u64::from(factor).pow(2))
+        };
+        let within = |factor: u32, min_pixels: u64, max_pixels: u64| {
+            let max_pixels = most(factor, max_pixels);
+            if min_pixels > max_pixels {
+                return Err(format!(
+                    "this model cannot read a picture at this memory setting: it reads none \
+                     under {min_pixels} pixels, and the engine reads at most {blocks} blocks of \
+                     {factor} x {factor} pixels of one"
+                ));
+            }
+            Ok(max_pixels)
+        };
+        Ok(match self {
+            Frame::Smart {
+                factor,
+                min_pixels,
+                max_pixels,
+                min_side,
+            } => Frame::Smart {
+                factor: *factor,
+                min_pixels: *min_pixels,
+                max_pixels: within(*factor, *min_pixels, *max_pixels)?,
+                min_side: *min_side,
+            },
+            Frame::Ceil {
+                factor,
+                min_pixels,
+                max_pixels,
+            } => Frame::Ceil {
+                factor: *factor,
+                min_pixels: *min_pixels,
+                max_pixels: within(*factor, *min_pixels, *max_pixels)?,
+            },
+            Frame::Budget { factor, max_pixels } => Frame::Budget {
+                factor: *factor,
+                max_pixels: most(*factor, *max_pixels),
+            },
+            Frame::Nearest { factor, max_blocks } => Frame::Nearest {
+                factor: *factor,
+                max_blocks: (*max_blocks).min(u64::from(blocks)),
+            },
+            Frame::Fixed { .. } => self.clone(),
+            Frame::Pad { canvas, pad } => Frame::Pad {
+                canvas: Box::new(canvas.capped(blocks)?),
+                pad: pad.clone(),
+            },
         })
     }
 
