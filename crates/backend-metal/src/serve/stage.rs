@@ -1897,8 +1897,18 @@ impl Shell {
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
         // What the fire touches on the device: its rows of the carve, its
-        // rung's planes, and the own-row chunks its windowed lanes took.
-        let mut touched = self.arena.touched(fire);
+        // rung's planes, the rs scratch its recurrent seat lays (its own rows
+        // and the rows its lanes carry in, each lane's work), and the own-row
+        // chunks its windowed lanes took.
+        let rs_bytes = match (&self.rs_layout, rs_active) {
+            (Some(layout), true) => crate::rs::Seat::scratch_bytes(
+                layout,
+                rows_ext,
+                lane_count.max(u32::try_from(rs_plans.len()).unwrap_or(u32::MAX)),
+            ),
+            _ => 0,
+        };
+        let mut touched = self.arena.touched(fire, rs_bytes);
         // Of the rung's kernel scratch plane, what the plane laid for the
         // fire's own rows takes of each room.
         let tokens = self.arena.current_tokens();
