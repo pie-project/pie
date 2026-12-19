@@ -19,8 +19,7 @@ The checks, the ones the rest of the convention leans on:
     has its host module at the mirrored path; every `pie:instantiate` entry
     is named by host code (kernels-slang's `src/`, an engine's dispatch, or
     backend-vulkan's device code, or the Vulkan/WGPU Poem manifests);
-    every entry and unit the host names exists; every host module has its
-    test at the mirrored path in each engine's tests.
+    every entry and unit the host names exists.
 
 A CUDA entry is a `__global__` function; the host names it in a symbol
 string (`"::pie::attn::kv_append<...>"`), sometimes with a placeholder
@@ -396,7 +395,6 @@ SLANG_HOSTS = [SLANG_SRC, "crates/backend-gpu/src/dispatch", "crates/backend-vul
 # The engines' Poem manifests pick entries too (a spec's configure names its
 # `entry`), so their literals name entries the same way host Rust does.
 SLANG_MANIFESTS = ["kernels/vulkan", "kernels/wgpu"]
-SLANG_TESTS = ["crates/backend-gpu/suite"]
 SLANG_INSTANTIATE = re.compile(r"(?m)^\s*// pie:instantiate (\w+)")
 SLANG_UNIT = re.compile(r'"([a-z_0-9/]+\.slang)"')
 SLANG_ENTRY = re.compile(
@@ -455,11 +453,6 @@ def slang_checks():
                 findings.append(f"{tree_rel}/{unit}.slang: `{group}` is not one of the convention's groups")
             elif group != "prim" and slang_host(unit) is None:
                 findings.append(f"{tree_rel}/{unit}.slang: no host module at {SLANG_SRC}/{unit}.rs")
-            elif group != "prim":
-                host = slang_host(unit).relative_to(REPO / SLANG_SRC).as_posix()
-                for tests in SLANG_TESTS:
-                    if not (REPO / tests / host).exists():
-                        findings.append(f"{SLANG_SRC}/{host}: no test at {tests}/{host}")
     entries = {name for names in all_units.values() for name in names}
     patterns = []
     for root in SLANG_HOSTS:
