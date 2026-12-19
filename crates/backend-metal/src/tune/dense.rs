@@ -277,7 +277,6 @@ fn measure_at(
         .collect::<Result<_, _>>()?;
     let today = tuning("")?;
     let widest = *grid.iter().max().ok_or("no rows to measure at")?;
-    let handles = Handles::new();
     let pipelines = Pipelines::new();
     let mut out = Measured {
         candidates: candidates.clone(),
@@ -292,6 +291,11 @@ fn measure_at(
             ));
             continue;
         }
+        // One shape's table: a binding holds its buffer, so a table kept
+        // across the shapes held every shape's copies, activations and
+        // product until the last was measured (5.4 GB at a load of
+        // Qwen3.5-0.8B, past what the model then serves at).
+        let handles = Handles::new();
         let alloc = |bytes: u64| Buffer::zeroed(device, bytes).map_err(|e| e.to_string());
         // Activations for the widest row count, and their values.
         let mut act_bytes = vec![0u8; widest as usize * kk * 2];
@@ -1069,5 +1073,55 @@ pub(crate) fn at_load(
         // A composition the registry refuses (a profile rung the measured
         // ones leave unreachable): the measured ladder alone serves.
         Err(_) => over(&ladder).map_err(|e| format!("kernel.dense fitted at load: {e}")),
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod tests {
+    use super::*;
+
+    /// A shape's weight copies, activations and product are gone when the
+    /// next shape is measured: measuring a shape twice holds the device no
+    /// more than one shape's buffers past what the first measure held.
+    #[test]
+    fn a_measured_shape_lets_its_buffers_go_before_the_next() {
+        let Ok(device) = Context::bind() else {
+            return;
+        };
+        let (n, k) = (1024u32, 1024u32);
+        let grid = [2u32, 8];
+        let widest = u64::from(*grid.iter().max().unwrap());
+        let weight_bytes = u64::from(n) * u64::from(k) * 2;
+        let copies = STREAM_BYTES
+            .div_ceil(weight_bytes)
+            .clamp(1, (SHAPE_BYTES / weight_bytes).max(1));
+        let one_shape = weight_bytes.next_multiple_of(WEIGHT_ALIGN) * copies
+            + widest * u64::from(k) * 2
+            + widest * u64::from(n) * 2;
+        let base = crate::chip::registry().with_overrides("");
+        let mut held = Vec::new();
+        measure_at(
+            &device,
+            &base,
+            device.cores(),
+            &[(n, k), (n, k)],
+            &grid,
+            &mut |line| {
+                if line.contains(" shapes (") {
+                    held.push(device.allocated());
+                }
+            },
+        )
+        .expect("measures");
+        let [first, second] = held[..] else {
+            panic!("two shapes measured, {} said", held.len())
+        };
+        assert!(
+            second < first + one_shape,
+            "the second shape's measure holds {} MiB past the first's; one shape's buffers \
+             are {} MiB",
+            second.saturating_sub(first) >> 20,
+            one_shape >> 20
+        );
     }
 }
