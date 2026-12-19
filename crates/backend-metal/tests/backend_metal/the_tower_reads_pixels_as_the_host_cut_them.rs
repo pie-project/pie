@@ -195,7 +195,7 @@ fn run(
         positions_t,
         grids,
         segments,
-        bilinear,
+        u32::from(!bilinear),
         side,
         ids,
         weights,

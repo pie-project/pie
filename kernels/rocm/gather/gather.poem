@@ -819,9 +819,9 @@ def _grid_taps(call, dev):
         return None
     if call.cols("positions") != 3 or call.cols("grids") != 3:
         return None
-    bilinear = call.attr("bilinear", False)
+    kind = call.attr("kind", 1)
     side = call.attr("side", 0)
-    taps = 4 if bilinear else 2
+    taps = 2 if kind == 1 else 4
     patches = call.rows("positions")
     images = call.rows("segments") - 1
     if patches <= 0 or images <= 0 or side <= 0:
@@ -830,7 +830,6 @@ def _grid_taps(call, dev):
         return None
     if call.rows("ids") < patches or call.rows("weights") < patches:
         return None
-    kind = 0 if bilinear else 1
     return launch(
         source = "grid_taps.hip",
         entry = "::pie::layout::grid_taps",
@@ -855,7 +854,7 @@ kernel(
     stage = "pre",
     ins = ["positions", "grids", "segments"],
     outs = ["ids", "weights"],
-    attrs = ["bilinear", "side"],
+    attrs = ["kind", "side"],
     variants = [
         variant(when = {"positions.dtype": dtype.i32}, configure = _grid_taps),
     ],

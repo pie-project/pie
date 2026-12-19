@@ -1,5 +1,5 @@
-//! Florence-2: read whole from a release of one of its sizes, named as its
-//! published release names its tensors.
+//! Florence-2 and Muse Glimmer 1.5: each read whole from a release of one of
+//! its sizes, named as its published release names its tensors.
 
 use crate::common::{Dtype, Release, Tensors, reads_whole};
 
@@ -101,4 +101,67 @@ fn florence2_reads_microsoft_s_release_whole() {
     put("image_projection".into(), vec![last, d]);
     biased(&mut put, "image_proj_norm".into(), vec![d]);
     reads_whole("florence2.poem", &["layers=2", "size=base"], &written(held));
+}
+
+#[test]
+fn muse_glimmer_1p5_reads_meta_s_release_whole() {
+    // Muse Glimmer 1.5 cut to two trunk layers, its tower whole: the trunk
+    // under `model.language_model.`, the tower, its adapter and projection
+    // beside it, the head apart.
+    let (vocab, h, q, kv, hd, inter) = (202_048, 6656, 32, 2, 128, 19_968);
+    let (th, ti, depth, table, adapter) = (1536, 8960, 50, 1024, 4096);
+    let mut t = Tensors::new("");
+    t.linear("lm_head", vocab, h);
+    let lm = "model.language_model.";
+    t.put(format!("{lm}embed_tokens.weight"), &[vocab, h]);
+    t.put(format!("{lm}norm.weight"), &[h]);
+    for l in 0..2 {
+        let s = format!("{lm}layers.{l}.");
+        for norm in [
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ] {
+            t.put(format!("{s}{norm}.weight"), &[h]);
+        }
+        t.linear(format!("{s}self_attn.q_proj"), q * hd, h);
+        t.linear(format!("{s}self_attn.k_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.v_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.gate_proj"), q * hd, h);
+        t.linear(format!("{s}self_attn.o_proj"), h, q * hd);
+        t.linear(format!("{s}mlp.gate_proj"), inter, h);
+        t.linear(format!("{s}mlp.up_proj"), inter, h);
+        t.linear(format!("{s}mlp.down_proj"), h, inter);
+    }
+    let v = "model.vision_tower.";
+    t.linear(
+        format!("{v}patch_embedder.patch_embedding"),
+        th,
+        2 * 3 * 14 * 14,
+    );
+    t.put(
+        format!("{v}patch_embedder.position_embedding_table.weight"),
+        &[table, th],
+    );
+    t.norm(format!("{v}ln_pre"), th);
+    t.norm(format!("{v}ln_post"), th);
+    for l in 0..depth {
+        let s = format!("{v}layers.{l}.");
+        t.norm(format!("{s}norm1"), th);
+        t.norm(format!("{s}norm2"), th);
+        for proj in ["q_proj", "k_proj", "v_proj", "proj"] {
+            t.biased(format!("{s}attn.{proj}"), th, th);
+        }
+        t.biased(format!("{s}mlp.fc1"), ti, th);
+        t.biased(format!("{s}mlp.fc2"), th, ti);
+    }
+    t.linear("model.vision_adapter.fc1", adapter, 4 * th);
+    t.linear("model.vision_adapter.fc2", adapter, adapter);
+    t.linear("model.vision_projection", h, adapter);
+    reads_whole(
+        "muse_glimmer.poem",
+        &["layers=2", "size=1p5_30b"],
+        &t.release(),
+    );
 }
