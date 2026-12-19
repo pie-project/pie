@@ -747,6 +747,7 @@ pub struct RoutedBank {
 /// `block_rows` rows, the atom of row `r` being `r / block_rows`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowBank {
+    pub cache: ShapeId,
     /// The atom of the table's first row block in its shape.
     pub first_atom: u32,
     pub rows: u64,
@@ -2627,9 +2628,11 @@ impl Pools {
     /// Seats atoms in every ring-filled cache's empty slots, from the
     /// serving file: a slot the budget gave a ring holds nothing until a
     /// commit names an atom, and every first read of an atom would wait on
-    /// the file. No atom is evicted; a commit that names one seated here
-    /// reads it, and the rings' eviction weighs it as one read once.
-    /// Answers the atoms seated.
+    /// the file. An expert ring evicts no atom for this; a table's ring
+    /// takes its free slots in turn, so it evicts none only where the empty
+    /// slots come first, as in a ring that is all empty. A commit that names
+    /// an atom seated here reads it, and the rings' eviction weighs it as
+    /// one read once. Answers the atoms seated.
     pub fn ring_warm(&self) -> Result<usize> {
         // Atoms a seat: enough for the fill's reads to run side by side,
         // and at least a fill's read window of bytes, so a table's small
@@ -2669,6 +2672,7 @@ impl Pools {
             .find(|plane| plane.param == param)?;
         let block_rows = plane.piece_rows.max(1);
         Some(RowBank {
+            cache: cache.shape.id,
             first_atom: plane.atom,
             rows: u64::from(plane.entries) * u64::from(block_rows),
             block_rows,
@@ -2868,8 +2872,8 @@ impl Pools {
                     if let Some((floor, lent)) = cache.ring_size() {
                         tracing::info!(
                             "{}: a ring of {} slots of {} bytes, its floor's {floor} and {lent} \
-                             lent of the pool's chunks: the least recently read atom is \
-                             evicted, a miss filled from the serving file",
+                             lent of the pool's chunks: a miss takes a free slot, filled from \
+                             the serving file",
                             shape.name,
                             floor + lent,
                             shape.slot_bytes,

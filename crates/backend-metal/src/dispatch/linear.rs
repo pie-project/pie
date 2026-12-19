@@ -1,4 +1,5 @@
 use crate::kernels_metal::linear;
+use engine::chunk::ShapeId;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Linear, Operands, ValueId};
 
@@ -1703,6 +1704,7 @@ impl Run<'_> {
         &self,
         op: &'static str,
         value: poem_ir::ValueId,
+        cache: Option<ShapeId>,
     ) -> Result<Option<Vec<i32>>, crate::kernels_metal::Error> {
         let t = self.tensor(value)?;
         let count = t.rows as usize * t.width as usize;
@@ -1720,7 +1722,7 @@ impl Run<'_> {
             self.host_read_dry(staged)?;
             return Ok(None);
         }
-        if self.seat_once(value) {
+        if self.seat_once(value, cache) {
             return Ok(None);
         }
         let bytes = self.host_read(op, t, count * 4)?;
@@ -1827,7 +1829,7 @@ impl Run<'_> {
         }
         // The layer's other bank over the same routes finds its experts
         // seated with the first (a slot holds every bank of its layer).
-        let Some(picked) = self.ring_ids(OP, routes)? else {
+        let Some(picked) = self.ring_ids(OP, routes, None)? else {
             return Ok(());
         };
         let named = engine::chunk::routed_experts(&picked, experts);
@@ -1929,7 +1931,11 @@ impl Run<'_> {
         self.drain_fills(self.ctx().queue_full())?;
         let t = self.tensor(routes)?;
         let bytes = t.rows as usize * t.width as usize * 4;
-        if bytes == 0 || self.seat_once(routes) {
+        let cache = match held {
+            crate::run::Held::Routed => None,
+            crate::run::Held::Rows { cache, .. } => Some(cache),
+        };
+        if bytes == 0 || self.seat_once(routes, cache) {
             return Ok(());
         }
         let device = self
@@ -2081,7 +2087,7 @@ impl Run<'_> {
         let Some(param) = self.weight_param(table) else {
             return Ok(());
         };
-        let Some(rows) = fill.rows(param) else {
+        let Some((rows, cache)) = fill.rows(param) else {
             return Ok(());
         };
         let start = crate::kernels_metal::gather::band_start(
@@ -2103,13 +2109,16 @@ impl Run<'_> {
             _ => None,
         };
         if let Some(seated) = seated {
-            let first = seated.first;
             if self.fills_ahead() {
-                return self.hold_fill_on(OP, ids, param, crate::run::Held::Rows { first }, seated);
+                let held = crate::run::Held::Rows {
+                    first: seated.first,
+                    cache,
+                };
+                return self.hold_fill_on(OP, ids, param, held, seated);
             }
             self.fire_fill_await_dry(OP, ids, seated)?;
         }
-        let Some(picked) = self.ring_ids(OP, ids)? else {
+        let Some(picked) = self.ring_ids(OP, ids, Some(cache))? else {
             return Ok(());
         };
         let picked: Vec<i32> = match i32::try_from(start) {
