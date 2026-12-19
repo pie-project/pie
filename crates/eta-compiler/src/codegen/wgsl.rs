@@ -61,16 +61,21 @@ fn runtime() -> alloc::borrow::Cow<'static, str> {
 pub const WORKGROUP: u32 = 256;
 
 /// Words the runtime's one-row select keeps just below the temporary area
-/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free.
+/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free;
+/// and a row's state in the temporary area of the select of every row
+/// ([`steps::Ladder::SelectRows`]).
 pub const SELECT_WORDS: u32 = 10320;
+
+/// The workgroups a row's select spreads over at most (`SEL_GROUPS`).
+pub const SELECT_GROUPS: u64 = 32;
 
 /// The bytes the runtime keeps in a lane's temporary area while it runs a
 /// node of `tag` whose first argument holds `len` elements in `rows` rows,
 /// as its cells lay them: a sort, a top-k or a pivot two buffers of two
 /// words an element of that argument (`sort_cell`; a pivot's `pivot_*`
 /// lie within them), a reduction two buffers of two words a group of each
-/// row its first level folds (`tmp_v`; 32 elements, a `gumbel_argmax`'s 8:
-/// `steps::first_fan`), any other node none. Saturates past a
+/// row its first level leaves (`tmp_v`; [`steps::FIRST_PARTS`], or the row's
+/// elements if fewer), any other node none. Saturates past a
 /// `u64`, which no scratch holds.
 #[must_use]
 pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
@@ -78,8 +83,13 @@ pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
         len.saturating_mul(16)
     } else if is_reduce(tag) {
         let rows = if rows == 0 { 1 } else { rows };
-        rows.saturating_mul((len / rows).div_ceil(steps::first_fan(tag)))
-            .saturating_mul(16)
+        let row = len / rows;
+        rows.saturating_mul(if row < steps::FIRST_PARTS {
+            row
+        } else {
+            steps::FIRST_PARTS
+        })
+        .saturating_mul(16)
     } else {
         0
     }
@@ -195,15 +205,17 @@ pub fn is_boundary(tag: u8) -> bool {
 }
 
 /// The nodes of `plan` its WGSL launches, in the order it runs them: every
-/// op but a boundary one (the host stages or reads its value) and a
-/// reshape its source covers (its result is its source's bytes).
+/// op but a boundary one (the host stages or reads its value), a reshape
+/// its source covers (its result is its source's bytes), and one whose
+/// result is read where it lies ([`crate::codegen::wgsl_rows`]).
 #[must_use]
 pub fn launched_nodes(plan: &crate::codegen::launch::LaunchStagePlan) -> Vec<u32> {
     let fusion = crate::codegen::wgsl_analysis::analyze_stage(plan);
+    let rows = crate::codegen::wgsl_rows::Rows::of(plan);
     plan.ops
         .iter()
         .enumerate()
-        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at))
+        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at) && !rows.computes(at))
         .map(|(at, _)| at as u32)
         .collect()
 }
@@ -472,7 +484,14 @@ pub struct Stepwise {
 /// through, sees no other way out of a switch whose cases all return).
 /// 14: the stepwise modules as emitted since the distributed-serving merge
 /// (a01199c32), which changed their text without a bump.
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 14;
+/// 15: values read where they lie (`wgsl_rows`): every load through the
+/// chain table, and the seat at group 1.
+/// 16: a top-k of every row selects each row on its own
+/// (`Ladder::SelectRows`, the `rows_*` steps).
+/// 17: a reduction's first level leaves `steps::FIRST_PARTS` partials a
+/// row, each run of the row a workgroup's job (`red_level0`), every kind's:
+/// not one per 32 elements (a `gumbel_argmax`'s 8).
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 17;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
@@ -506,24 +525,36 @@ pub fn step_jobs(call: u32, rung: u32, len: u32, rows: u32) -> Option<u64> {
     let rows = rows.max(1);
     let row = len / rows;
     match calls().get(call as usize)? {
-        Call::ReduceLevel(reduce) => {
+        // The first level a workgroup a job (`red_level0`): a row's
+        // `FIRST_PARTS` runs.
+        Call::ReduceLevel(_) if rung == 0 => {
+            if row <= 1 {
+                return Some(0);
+            }
+            Some(u64::from(rows) * u64::from(row).min(steps::FIRST_PARTS) * u64::from(WORKGROUP))
+        }
+        Call::ReduceLevel(_) => {
             // `red_n_in`: the row folded by each level below this one.
-            let fan0 = if matches!(reduce, Reduce::GumbelArgmax) {
-                8
-            } else {
-                32
-            };
-            let fan_at = |level: u32| if level == 0 { fan0 } else { 32 };
-            let mut n_in = row;
+            let mut n_in = u64::from(row);
             for level in 0..rung {
-                n_in = n_in.div_ceil(fan_at(level));
+                n_in = if level == 0 {
+                    n_in.min(steps::FIRST_PARTS)
+                } else {
+                    n_in.div_ceil(32)
+                };
             }
             if n_in <= 1 {
                 return Some(0);
             }
-            Some(u64::from(rows) * u64::from(n_in.div_ceil(fan_at(rung))))
+            Some(u64::from(rows) * n_in.div_ceil(32))
         }
         Call::ReduceFinish(_) => Some(u64::from(rows)),
+        // Every row's select across `SEL_GROUPS` workgroups a row, as many
+        // as the grid holds: each step of the ladder on one grid, so each
+        // reckons a row's groups alike (`rows_groups` in the runtime).
+        Call::RowsHist | Call::RowsPick | Call::RowsTally | Call::RowsPlace | Call::RowsTop => {
+            Some(u64::from(rows) * SELECT_GROUPS * u64::from(WORKGROUP))
+        }
         _ => None,
     }
 }
@@ -567,6 +598,12 @@ fn call_text(call: Call) -> String {
         Call::SelPlace => alloc::format!("sel_place({p})"),
         Call::SelWalk => alloc::format!("sel_walk({p})"),
         Call::SelTopK => alloc::format!("sel_top_k({p})"),
+        Call::RowsHist => alloc::format!("rows_hist({p}, {k})"),
+        Call::RowsPick => alloc::format!("rows_pick({p}, {k})"),
+        Call::RowsTally => alloc::format!("rows_tally({p})"),
+        Call::RowsPlace => alloc::format!("rows_place({p})"),
+        Call::RowsTop => alloc::format!("rows_top({p})"),
+        Call::RowsFinish => alloc::format!("rows_finish({p})"),
         _ if !named => alloc::format!("ptir_step({p})"),
         Call::Unary => alloc::format!("map_unary({p}, {j})"),
         Call::Arith => alloc::format!("bin_arith({p}, {j})"),
@@ -674,7 +711,10 @@ fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
          b_params = pie_step.params_base;\n  b_offs = pie_step.offs_base;\n  \
          b_heap = pie_step.heap_base;\n  \
          lim_heap = tables[pie_step.cfg_base + CFG_HEAP_WORDS];\n  \
-         tmp_base = pie_step.area;\n",
+         tmp_base = pie_step.area;\n  \
+         b_cfg = pie_step.cfg_base;\n  \
+         b_chain = select(0u, b_params + tables[b_cfg + CFG_OP_COUNT] * PARAM_WORDS, \
+         tables[b_cfg + CFG_CHAINS] != 0u);\n",
     );
     source.push_str(call);
     source.push_str("  heap_flush();\n}\n");
@@ -906,6 +946,35 @@ mod stepwise_tests {
                 .expect("emits")
                 .contains("storageBarrier()"),
             "the one-workgroup shape still orders its steps in the shader"
+        );
+    }
+
+    /// The select of every row reads the workgroup and the grid only through
+    /// `rows_grid` (a `workgroupUniformLoad` of each): a private variable's
+    /// load is not uniform to WGSL's uniformity analysis, so a barrier under
+    /// a loop bounded by one is refused by a strict compiler (the browser's)
+    /// over the whole runtime, which every step module carries.
+    #[test]
+    fn the_select_of_every_row_bounds_its_barriers_uniformly() {
+        let mut functions = 0;
+        for function in RUNTIME.split("\nfn ").skip(1) {
+            let name = function.split('(').next().unwrap_or_default();
+            if !name.starts_with("rows_") || name == "rows_grid" {
+                continue;
+            }
+            functions += 1;
+            let body = function.split("\n}\n").next().unwrap_or_default();
+            for private in ["sel_group", "sel_groups"] {
+                let reads = body.match_indices(private).any(|(at, _)| {
+                    !body[at + private.len()..]
+                        .starts_with(|c: char| c == '_' || c.is_alphanumeric())
+                });
+                assert!(!reads, "{name} reads {private} outside rows_grid");
+            }
+        }
+        assert!(
+            functions >= 6,
+            "the rows_* functions this reads: {functions}"
         );
     }
 }

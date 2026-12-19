@@ -87,7 +87,7 @@ struct Uses {
     consumers: Vec<u32>,
 }
 
-fn result_bases(plan: &LaunchStagePlan) -> Vec<u32> {
+pub(crate) fn result_bases(plan: &LaunchStagePlan) -> Vec<u32> {
     let mut bases = Vec::with_capacity(plan.ops.len());
     let mut next = 0u32;
     for op in &plan.ops {

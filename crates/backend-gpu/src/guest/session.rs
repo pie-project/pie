@@ -62,6 +62,61 @@ pub fn instance_table_sizes(
     sizes
 }
 
+/// A seated output's binding of the seat and its window in it
+/// ([`seat_window`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatWindow {
+    /// The binding's first byte of the seat: the offset alignment at or
+    /// below the rows.
+    pub from: u64,
+    /// The binding's bytes, whole words.
+    pub size: u64,
+    /// The config table's window words (`eta_exec::tables::seat_window`),
+    /// at `eta_exec::tables::SEAT_WINDOW_BYTE` of it.
+    pub words: Vec<u8>,
+}
+
+/// The binding and window of a seated output's rows: `bytes` bytes at byte
+/// `at` of a seat of `seat_bytes`, of `dtype`, bound from an `align`ed
+/// offset in a binding of at most `max_binding` bytes.
+pub fn seat_window(
+    at: u64,
+    bytes: u64,
+    dtype: eta_ir::Dtype,
+    align: u64,
+    max_binding: u64,
+    seat_bytes: u64,
+) -> Result<SeatWindow> {
+    let refused = |why: String| Fault::Program {
+        at: "guest::session",
+        why,
+    };
+    let from = at - at % align.max(4);
+    let end = at
+        .checked_add(bytes)
+        .ok_or_else(|| refused(format!("a seated output of {bytes} bytes at {at}")))?;
+    let size = (end - from).next_multiple_of(4);
+    if from + size > seat_bytes || size > max_binding {
+        return Err(refused(format!(
+            "a seated output's rows at bytes {at}..{end} of a {seat_bytes}-byte seat bind no \
+             window of at most {max_binding} bytes"
+        )));
+    }
+    let wire = match dtype {
+        eta_ir::Dtype::Bf16 => u32::from(eta_ir::types::WIRE_BF16),
+        eta_ir::Dtype::F32 => 0,
+        other => return Err(refused(format!("a seated output of {other:?} rows"))),
+    };
+    let word = |value: u64| {
+        u32::try_from(value).map_err(|_| refused(format!("a seat window's byte {value}")))
+    };
+    Ok(SeatWindow {
+        from,
+        size,
+        words: eta_exec::tables::seat_window(word(at - from)?, word(end - from)?, wire),
+    })
+}
+
 /// A stage's step records, `stride` apart, in dispatch order, each with its
 /// node's area of `areas` (`StageTables::areas`) and the instance's
 /// `bases`.

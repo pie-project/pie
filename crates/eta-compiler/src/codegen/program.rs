@@ -130,9 +130,10 @@ fn emit_simt_stage(
     out: &mut Vec<EmittedKernel>,
 ) {
     let signature = signature(stage);
+    let rows = crate::codegen::simt::rows::Rows::of(stage);
     for (region_index, region) in stage.fused.regions.iter().enumerate() {
         let entry = format!("ptir_fused_{signature}_r{region_index}");
-        let emitted = crate::codegen::simt::emit_region(dialect, &entry, stage, region);
+        let emitted = crate::codegen::simt::emit_region(dialect, &entry, stage, region, &rows);
         out.push(make_emitted_kernel(
             KernelKind::Fused,
             stage_index,

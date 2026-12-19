@@ -2,9 +2,9 @@
 //! warp is the 32-lane chunk.
 
 pub use super::simt::{
-    emitted_order, fused, is_matmul_region, is_order_region, is_scan_region, matmul, order,
-    region_analysis, runtime, sampler, scan, second_party_region_supported, singleton,
-    spent_values, validate, validate_generated_region,
+    emitted_order, folded_reductions, fused, is_matmul_region, is_order_region, is_scan_region,
+    matmul, order, region_analysis, rows, runtime, sampler, scan, second_party_region_supported,
+    singleton, spent_values, validate, validate_generated_region,
 };
 
 use super::simt::{self, Dialect};
@@ -12,7 +12,7 @@ use crate::codegen::error::EmitError;
 use crate::plan::{CompiledStage, Region};
 use alloc::string::String;
 
-pub const CUDA_GENERATED_EMITTER_VERSION: u16 = 91;
+pub const CUDA_GENERATED_EMITTER_VERSION: u16 = 92;
 
 /// The line a region carries where it holds the exact cut's state, which on
 /// CUDA sits in [`CUT_STATE_BYTES`] of the launch's dynamic shared memory
@@ -46,7 +46,13 @@ pub fn emit_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_region(DIALECT, entry_name, stage, region)
+    simt::emit_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_fused_region(
@@ -54,7 +60,13 @@ pub fn emit_fused_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_fused_region(DIALECT, entry_name, stage, region)
+    simt::emit_fused_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_order_region(
@@ -62,7 +74,13 @@ pub fn emit_order_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_order_region(DIALECT, entry_name, stage, region)
+    simt::emit_order_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }
 
 pub fn emit_scan_region(

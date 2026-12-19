@@ -329,6 +329,49 @@ fn beam(beams: u32) -> Suite {
     }
 }
 
+/// A scoring epilogue (prompt logprobs) over `rows` rows: each row's
+/// target's logprob, its rank and the likeliest token, whose log-softmax
+/// the device reads where it lies (`simt::rows`) and writes nowhere.
+fn score(rows: u32) -> Suite {
+    let vocab = 248_320u32;
+    let targets: Vec<i32> = (0..rows).map(|r| (r * 7_919 % vocab) as i32).collect();
+    let target_in = named("targets", Channel::from(targets.clone()));
+    let chosen_out = named("chosen", Channel::new([rows], dtype::f32).capacity(4));
+    let rank_out = named("rank", Channel::new([rows], dtype::f32).capacity(4));
+    let top_out = named("top", Channel::new([rows, 1], dtype::i32).capacity(4));
+    let mut b = builder(vocab, rows);
+    b.stage(Stage::Epilogue, move || {
+        let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [rows, vocab]));
+        // The targets stay for the next fire's step.
+        let targets = target_in.take();
+        target_in.put(&targets);
+        let chosen = scalar_gather(&lp, &targets);
+        let likelier = gt(&lp, broadcast(reshape(&chosen, [rows, 1]), [rows, vocab]));
+        rank_out.put(reduce_sum(cast(&likelier, dtype::f32)) + 1.0f32);
+        chosen_out.put(&chosen);
+        let (_, i) = top_k(&lp, 1);
+        top_out.put(cast(&i, dtype::i32));
+    });
+    for channel in [chosen_out, rank_out, top_out] {
+        channel.note_host_take();
+    }
+    let mut seeds = port_seeds(rows);
+    seeds.push(("targets", Value::I32(targets)));
+    Suite {
+        names: take_names(),
+        name: format!("score ({rows} row(s))"),
+        traced: b.build().expect("the scoring epilogue traces"),
+        rows,
+        vocab,
+        seeds,
+        outputs: vec![
+            ("chosen", Dtype::F32, Check::Scaled(64)),
+            ("rank", Dtype::F32, Check::Exact),
+            ("top", Dtype::I32, Check::Exact),
+        ],
+    }
+}
+
 struct Noise(u64);
 
 impl Noise {
@@ -643,6 +686,8 @@ fn every_suite_step_agrees_with_the_host_interpreter() {
         guidance(false),
         beam(1),
         beam(4),
+        score(1),
+        score(8),
     ];
     let failures: Vec<String> = suites
         .iter()
