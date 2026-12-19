@@ -50,6 +50,8 @@ class AsyncQueue {
 }
 
 const CHUNK_SIZE = 256 * 1024; // 256 KiB
+/** Writes an ArrayBuffer as msgpack `bin`: a Uint8Array goes out as `bin` only through a Buffer. */
+const BIN = msgpack.createCodec({ binarraybuffer: true });
 
 function hashBytes(bytes) {
     return bytesToHex(blake3(bytes));
@@ -408,6 +410,7 @@ export class PieClient {
         this.ws = null;
         this.corrIdCounter = 0;
         this.pendingRequests = new Map();
+        this.pendingServes = new Map();
         this.processEventQueues = new Map();
         this.pendingDownloads = new Map();
         this.orphanEvents = new Map();
@@ -540,6 +543,29 @@ export class PieClient {
             }
         } else if (msgType === 'file') {
             await this._handleFileChunk(message);
+        } else if (msgType.startsWith('serve_')) {
+            this._handleServed(message);
+        }
+    }
+
+    /** @private */
+    _handleServed(message) {
+        const served = this.pendingServes.get(message.corr_id);
+        if (!served) return;
+        if (message.type === 'serve_head') {
+            served.status = message.status;
+            served.headers = message.headers;
+        } else if (message.type === 'serve_chunk') {
+            served.chunks.push(message.data);
+        } else if (message.type === 'serve_end' || message.type === 'serve_abort') {
+            this.pendingServes.delete(message.corr_id);
+            this.pendingRequests.delete(message.corr_id);
+            if (message.type === 'serve_abort') {
+                served.reject(new Error(`serve aborted: ${message.reason}`));
+            } else {
+                const { status, headers } = served;
+                served.resolve({ status, headers, body: concatBytes(served.chunks) });
+            }
         }
     }
 
@@ -856,6 +882,57 @@ export class PieClient {
     // =========================================================================
     // Process Lifecycle
     // =========================================================================
+
+    /**
+     * Sends an HTTP request to the driver its path's route mounts
+     * (`[routes]`), as the gateway relays one, and resolves to the whole
+     * response: `{ status, headers, body }`, `headers` as `[name, value]`
+     * pairs and `body` its bytes. `body` goes inline: bytes, a string, or
+     * an object sent as JSON.
+     * @param {string} path e.g. `/v1/chat/completions?stream=false`
+     * @param {{method?: string, headers?: Object<string, string>, body?: Uint8Array|string|Object}} [request]
+     * @returns {Promise<{status: number, headers: Array<[string, string]>, body: Uint8Array}>}
+     */
+    serve(path, { method = "POST", headers = {}, body = "" } = {}) {
+        const bytes = body instanceof Uint8Array
+            ? body
+            : new TextEncoder().encode(typeof body === "string" ? body : JSON.stringify(body));
+        const at = path.indexOf("?");
+        return new Promise((resolve, reject) => {
+            if (!this.ws || this.ws.readyState !== this.Socket.OPEN) {
+                return reject(new Error("WebSocket is not connected."));
+            }
+            const corr_id = this._getNextCorrId();
+            this.pendingServes.set(corr_id, { status: 0, headers: [], chunks: [], resolve, reject });
+            // A request no route takes is refused with a response.
+            const settle = (error) => {
+                this.pendingServes.delete(corr_id);
+                reject(error);
+            };
+            this.pendingRequests.set(corr_id, {
+                resolve: ({ result }) => settle(new Error(`serve refused: ${result}`)),
+                reject: settle,
+            });
+            try {
+                this.ws.send(msgpack.encode({
+                    type: "serve",
+                    corr_id,
+                    method,
+                    path: at < 0 ? path : path.slice(0, at),
+                    query: at < 0 ? "" : path.slice(at + 1),
+                    headers: Object.entries(headers),
+                    // An ArrayBuffer, which `BIN` writes as `bin` with or
+                    // without a Buffer (a tab has none).
+                    body: { inline: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) },
+                    props: {},
+                    session: null,
+                }, { codec: BIN }));
+            } catch (error) {
+                this.pendingRequests.delete(corr_id);
+                settle(error);
+            }
+        });
+    }
 
     /**
      * Launches a process. Returns a Process object for interaction.

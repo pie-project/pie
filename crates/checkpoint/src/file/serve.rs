@@ -317,10 +317,11 @@ impl Work<'_> {
 }
 
 /// Whether the file at `path` is a `.zt` container, its tensors bound by
-/// name at load.
+/// name at load: a file, or one mounted in memory (a browser's).
 #[must_use]
 pub fn is_artifact(path: &Path) -> bool {
-    path.is_file() && matches!(ztensor::read::manifest_of(path), Ok(Some(_)))
+    (path.is_file() || ztensor::memfs::is_mounted(path))
+        && matches!(ztensor::read::manifest_of(path), Ok(Some(_)))
 }
 
 /// The manifest of the artifact at `path`, read without opening its

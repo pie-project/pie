@@ -144,7 +144,11 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     anyhow::ensure!(
         names.iter().any(|shipped| shipped == name),
         "driver `{spec}`: no such driver; the page ships {}",
-        names.join(", ")
+        names
+            .iter()
+            .map(|name| format!("{name}.wasm"))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let known = FETCHED
         .lock()
