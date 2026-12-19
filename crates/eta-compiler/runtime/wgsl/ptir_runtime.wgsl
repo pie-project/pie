@@ -940,8 +940,11 @@ fn red_level0(p : u32, kind : u32) {
   }
 }
 
+// The level read uniform: a step reads it from a read_write binding,
+// which WGSL's uniformity analysis holds non-uniform, and the first
+// level's barriers sit under it.
 fn op_reduce_level(p : u32, kind : u32, level : u32) {
-  if (level == 0u) {
+  if (rows_uniform(level) == 0u) {
     red_level0(p, kind);
     return;
   }
