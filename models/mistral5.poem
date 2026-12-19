@@ -218,7 +218,7 @@ def gdp_mixer(c):
         if c.decay_floor != None:
             g = g.max(fill_like(g, c.decay_floor))
         gates = ops.gather.concat_cols([g, s.beta(x).cast(dtype.f32).sigmoid()])
-        core = ops.ssm.gated_delta(qkv, z, gates, inputs.state(s.delta_state), c.gdp_heads, c.gdp_heads, c.gdp_k_dim, c.gdp_v_dim, householder = n)
+        core = ops.ssm.gated_delta_product(qkv, z, gates, inputs.state(s.delta_state), c.gdp_heads, c.gdp_heads, c.gdp_k_dim, c.gdp_v_dim, n)
         # The output gated by `silu(z)`, then RMS-normed a head.
         o = core.cast(z.dtype).cast(dtype.f32) * z.cast(dtype.f32).silu()
         ss = (o * o).sum_head(c.gdp_v_dim)
