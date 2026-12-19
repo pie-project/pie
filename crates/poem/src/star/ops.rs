@@ -1673,6 +1673,22 @@ pub(crate) static OPS: &[Op] = &[
         },
     },
     Op {
+        module: "elemwise",
+        name: "hadamard_signed_after",
+        params: &["x", "block", "signs"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let block: u32 = a.next()?;
+            let signs: Weight = a.next()?;
+            result(
+                heap,
+                dsl("elemwise.hadamard_signed_after", || {
+                    ops::elemwise::hadamard_signed_after(&x, block, &signs)
+                })?,
+            )
+        },
+    },
+    Op {
         module: "gather",
         name: "embed_concat",
         params: &["ids", "table", "vocab"],
