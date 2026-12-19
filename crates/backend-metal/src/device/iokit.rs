@@ -98,7 +98,12 @@ pub(crate) fn gpu_system_allocated() -> Option<u64> {
     gpu_memory_stat(c"Alloc system memory")
 }
 
-pub(crate) fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
+/// System GPU memory in use, including this process.
+pub(crate) fn gpu_system_in_use() -> Option<u64> {
+    gpu_memory_stat(c"In use system memory")
+}
+
+fn gpu_memory_stat(key: &std::ffi::CStr) -> Option<u64> {
     // SAFETY: as in `gpu_cores`; the statistics dictionary and every key
     // created here are released here, and the value read from the
     // dictionary is borrowed from it (Get rule), not released.
