@@ -453,6 +453,8 @@ fn expand(source: &str) -> String {
 pub struct Region {
     pub region_index: u32,
     pub steps: Arc<Vec<StreamedStep>>,
+    #[cfg(target_vendor = "apple")]
+    pub(super) bindings: Option<super::streamed_bindings::Bindings>,
     pub form: Form,
     pub module: Arc<Module>,
     /// A streamed region's nodes as its dispatches compute them, a list a
@@ -924,6 +926,8 @@ impl Builder<'_> {
             regions.push(Region {
                 region_index,
                 steps: Arc::new(Vec::new()),
+                #[cfg(target_vendor = "apple")]
+                bindings: None,
                 form: Form::Fused,
                 module,
                 launches: Arc::default(),
@@ -1036,6 +1040,8 @@ impl Builder<'_> {
         Ok(GroupedAnswer::Served(Region {
             region_index,
             steps: Arc::new(Vec::new()),
+            #[cfg(target_vendor = "apple")]
+            bindings: None,
             form: if library {
                 Form::GroupedLibrary
             } else {
@@ -1069,6 +1075,8 @@ impl Builder<'_> {
                 } => (source, entry, steps),
                 _ => return Ok(None),
             };
+        #[cfg(target_vendor = "apple")]
+        let (_, bindings) = eta_compiler::codegen::metal::split_streamed_bindings(table);
         let (table, published) = eta_compiler::codegen::metal::step_node_table(table);
         let launches = published
             .map(|published| step_launches(published, &plan.fused[region_index as usize].nodes))
@@ -1101,6 +1109,8 @@ impl Builder<'_> {
         Ok(Some(Region {
             region_index,
             steps: Arc::new(steps),
+            #[cfg(target_vendor = "apple")]
+            bindings: super::streamed_bindings::Bindings::new(&self.device.device, bindings)?,
             form: Form::Streamed,
             module,
             launches: Arc::new(launches),
