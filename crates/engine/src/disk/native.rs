@@ -8,6 +8,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::{Room, SlotFile, geometry};
 
 impl SlotFile {
+    /// Physical bytes allocated to this file, even after it is unlinked.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> Option<u64> {
+        allocated(&self.file).ok()
+    }
+
     /// `dir/<name>` (`r<rank>.kv`, `r<rank>.rs`) with as many slots of
     /// `slot_bytes` as `budget` holds; `None` when that is none. The path is unlinked once the file
     /// is open and locked: what it holds means nothing to the next run, and
@@ -574,13 +580,13 @@ mod tests {
             SlotFile::open_kept(&dir, "r1.kv", slot, 64 * slot, "a"),
         ] {
             let file = file.unwrap().unwrap();
-            let opened = allocated(&file.file).unwrap();
+            let opened = file.allocated_bytes().unwrap();
             assert_eq!(opened, 0, "bytes taken as the file is opened");
             let mut stage = Aligned::zeroed(file.stride());
             stage.as_mut_slice().fill(7);
             file.write(40, stage.as_slice()).unwrap();
             file.file.sync_all().unwrap();
-            let written = allocated(&file.file).unwrap();
+            let written = file.allocated_bytes().unwrap();
             assert!((slot..2 * slot).contains(&written), "{written}");
         }
         let left: Vec<_> = std::fs::read_dir(&dir)

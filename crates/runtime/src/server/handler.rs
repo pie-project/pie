@@ -1,3 +1,5 @@
+mod spill;
+
 use bytes::Bytes;
 use client::message::ServerMessage;
 
@@ -55,6 +57,7 @@ impl Session {
 
     pub(super) async fn handle_query(&mut self, corr_id: u32, subject: String, _record: String) {
         match subject.as_str() {
+            spill::SUBJECT => self.send_response(corr_id, true, spill::wire()).await,
             client::message::QUERY_MODEL_STATUS => {
                 let mut stats = serde_json::Map::new();
 

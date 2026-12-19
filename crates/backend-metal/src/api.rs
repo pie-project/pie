@@ -1331,6 +1331,7 @@ impl Engine for Metal {
         );
         // Counted from ready on: what the load's own fires read is not.
         shell.take_weights_read();
+        self.live.set_spill_file(shell.spill_file());
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {

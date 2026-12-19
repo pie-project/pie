@@ -27,6 +27,7 @@ pub struct Live(Arc<Record>);
 struct Record {
     /// Counts of [`Tally`] events since load, in its order.
     tallies: [AtomicU64; Tally::ALL.len()],
+    spill_file: std::sync::OnceLock<Option<std::sync::Weak<crate::disk::SlotFile>>>,
 }
 
 /// What an engine counts while it serves, each a per-fire event: a way a
@@ -183,6 +184,7 @@ impl Live {
     pub fn armed() -> Live {
         Live(Arc::new(Record {
             tallies: Default::default(),
+            spill_file: Default::default(),
         }))
     }
 
@@ -219,6 +221,19 @@ impl Live {
             .iter()
             .map(|&tally| (tally.name().to_string(), self.tallied(tally)))
             .collect()
+    }
+    /// Lets status read the spill file without extending its lifetime.
+    pub fn set_spill_file(&self, file: Option<&Arc<crate::disk::SlotFile>>) {
+        let _ = self.0.spill_file.set(file.map(Arc::downgrade));
+    }
+
+    /// Physical bytes, zero for a published absence, or None when unavailable.
+    #[must_use]
+    pub fn spill_allocated_bytes(&self) -> Option<u64> {
+        match self.0.spill_file.get()? {
+            Some(file) => file.upgrade()?.allocated_bytes(),
+            None => Some(0),
+        }
     }
 }
 
