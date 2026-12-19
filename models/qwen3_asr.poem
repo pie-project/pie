@@ -259,7 +259,7 @@ def qwen3_asr(c):
     def precisions(target):
         return {"tower": compute(target)}
 
-    # What the asr driver hears a clip by and spells a transcription with:
+    # What a clip is heard by and its transcription spelled with:
     # Whisper's log-mel (the host computes it from `audio`), the encoder's
     # chunks and attention windows, and the chat turn a clip sits in, its
     # `{context}` the request's prompt and `{language}` the language said.
