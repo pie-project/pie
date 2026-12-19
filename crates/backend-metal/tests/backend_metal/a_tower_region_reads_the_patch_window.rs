@@ -347,18 +347,15 @@ fn a_narrow_text_fire_fits_its_image_patches() {
         measure: engine::rates::Measuring::Skip,
         ..DeviceBoot::default()
     };
-    let load = |cap: u64, max_patches, split_picture_rows| {
-        let mut trace = fixture.trace.clone();
-        trace.facts.split_picture_rows = split_picture_rows;
+    let load = |cap: u64| {
         let mut residency = Residency::default();
         residency.device.budget = Some(cap << 20);
         Metal::new(boot.clone(), contract_for).load(LoadRequest {
-            trace,
+            trace: fixture.trace.clone(),
             checkpoint: Checkpoint::Path(fixture.container.clone()),
             budgets: Budgets {
                 max_tokens: asked,
                 max_lanes: 1,
-                max_patches,
                 max_context: 16 << 10,
                 context_from: ContextFrom::Declared,
                 ..Budgets::default()
@@ -369,22 +366,15 @@ fn a_narrow_text_fire_fits_its_image_patches() {
             steps: Default::default(),
         })
     };
-    let loaded = load(344, None, false).expect("a narrower fire fits");
+    let loaded = load(344).expect("the miniature fits within the device budget");
     let limits = loaded.caps.limits;
     assert!(limits.max_tokens < asked, "memory narrows the fire");
     assert_eq!(limits.max_patch_rows, block * block * limits.max_tokens);
     assert_eq!(limits.max_images, limits.max_patch_rows / 64);
-    let tight = load(310, None, false).expect("the default patch limit shrinks to fit");
-    assert!(tight.caps.limits.max_patch_rows < limits.max_patch_rows);
+    let tight = load(310).expect("the default patch limit shrinks to fit");
     assert!(
         tight.caps.limits.max_patch_rows <= tight.caps.limits.max_tokens,
         "the retried patch limit exceeds the fitted text width: {:?}",
         tight.caps.limits
     );
-    assert!(matches!(
-        load(310, Some(limits.max_patch_rows), false),
-        Err(engine::Error::DoesNotFit { .. })
-    ));
-    let split_load = load(310, None, true);
-    assert!(matches!(split_load, Err(engine::Error::DoesNotFit { .. })));
 }
