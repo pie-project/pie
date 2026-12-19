@@ -63,8 +63,6 @@ impl Session {
 
                 {
                     let model_name = model::model().name().to_string();
-                    let key = format!("{model_name}.spill_allocated_bytes");
-                    stats.insert(key, spill::bytes());
                     let (used, total) = {
                         let (mut u, mut t) = (0u64, 0u64);
                         for stores in crate::store::registry::all_for_model(0) {
