@@ -466,14 +466,14 @@ pub fn emit_streamed_topk(
             .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedTopK))?;
         let _ = writeln!(
             source,
-            "#define M4_TOPK_IN(at) float(m4_r@n{from}(m4_rows, (at) / last, (at) % last))"
+            "#define M4_TOPK_IN(at) float(m4_r\u{1}n{from}(m4_rows, (at) / last, (at) % last))"
         );
     }
-    let _ = writeln!(source, "  const uint kInput = @v{input};");
-    let _ = writeln!(source, "  const uint kValues = @v{};", bases[topk_node]);
+    let _ = writeln!(source, "  const uint kInput = \u{1}v{input};");
+    let _ = writeln!(source, "  const uint kValues = \u{1}v{};", bases[topk_node]);
     let _ = writeln!(
         source,
-        "  const uint kIndices = @v{};",
+        "  const uint kIndices = \u{1}v{};",
         bases[topk_node] + 1
     );
     let _ = writeln!(source, "  constexpr uint kK = {}u;", topk.imm);
@@ -509,7 +509,7 @@ pub fn emit_streamed_topk(
             streamed_step(input, StepKind::Wide),
             streamed_step(input, StepKind::Single),
         ];
-        return Ok(finish(source, published(steps, topk_node, &chain)));
+        return finish(source, published(steps, topk_node, &chain));
     }
     let steps = alloc::vec![
         streamed_step(input, StepKind::Single),
@@ -524,7 +524,7 @@ pub fn emit_streamed_topk(
         streamed_step(input, StepKind::Wide),
         streamed_step(input, StepKind::Single),
     ];
-    Ok(finish(source, published(steps, topk_node, &chain)))
+    finish(source, published(steps, topk_node, &chain))
 }
 
 /// The step table: `steps` alone where the input is stored; where it is

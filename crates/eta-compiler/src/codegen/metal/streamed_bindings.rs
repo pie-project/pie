@@ -4,6 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use crate::codegen::error::EmitError;
+
 pub const STREAMED_BINDINGS_BUFFER: usize = 13;
 // Node words have their own low-byte tags. This word opens a tail of raw IDs.
 const BINDINGS: u32 = 0xF5;
@@ -20,26 +22,37 @@ pub fn split_streamed_bindings(steps: &[u32]) -> (&[u32], &[u32]) {
     }
 }
 
+/// What opens a reference in the emitted source, `MARK` then its kind (`v`,
+/// `p`, `n` or `r`) then its id: a control character no MSL text holds, so
+/// no template or comment is read as one.
+const MARK: char = '\u{1}';
+
 pub(super) fn value_ref(value: u32) -> String {
-    format!("@v{value}")
+    format!("{MARK}v{value}")
 }
 
 /// Assign slots only after scheduling has discarded unused code. Values and
 /// op parameters each have their own first-use order in the uploaded table.
-pub(super) fn finish(source: String, mut steps: Vec<u32>) -> (String, Vec<u32>) {
+pub(super) fn finish(source: String, mut steps: Vec<u32>) -> Result<(String, Vec<u32>), EmitError> {
     let mut output = String::with_capacity(source.len());
     let (mut values, mut params, mut names) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let (mut value_ids, mut param_ids) = (Vec::new(), Vec::new());
     let mut rest = source.as_str();
-    // @v and @p read value and parameter slots. @n and @r name node and value locals.
-    while let Some((prefix, marker)) = rest.split_once('@') {
+    // v and p read value and parameter slots; n and r name node and value locals.
+    while let Some((prefix, marker)) = rest.split_once(MARK) {
         output.push_str(prefix);
+        let kind = marker
+            .bytes()
+            .next()
+            .ok_or(EmitError::StreamedReferenceMalformed)?;
         let digits = &marker[1..];
         let count = digits.bytes().take_while(u8::is_ascii_digit).count();
-        let id = digits[..count].parse::<u32>().expect("streamed reference");
+        let id = digits[..count]
+            .parse::<u32>()
+            .map_err(|_| EmitError::StreamedReferenceMalformed)?;
         rest = &digits[count..];
-        match marker.as_bytes()[0] {
-            kind @ (b'v' | b'r') => {
+        match kind {
+            b'v' | b'r' => {
                 let slot = values.entry(id).or_insert_with(|| {
                     value_ids.push(id);
                     value_ids.len() - 1
@@ -61,7 +74,7 @@ pub(super) fn finish(source: String, mut steps: Vec<u32>) -> (String, Vec<u32>) 
                 let next = names.len();
                 let _ = write!(output, "{}", names.entry(id).or_insert(next));
             }
-            _ => unreachable!("streamed marker kind"),
+            _ => return Err(EmitError::StreamedReferenceMalformed),
         }
     }
     output.push_str(rest);
@@ -73,5 +86,5 @@ pub(super) fn finish(source: String, mut steps: Vec<u32>) -> (String, Vec<u32>) 
         steps.extend(value_ids);
         steps.extend(param_ids);
     }
-    (output, steps)
+    Ok((output, steps))
 }

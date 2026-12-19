@@ -180,6 +180,10 @@ fn streamed_sum_after_reshape_fits_and_reads_every_row() {
     check_reshaped_rows(1025, StepKind::Reduce, 0, 1.0);
 }
 
+/// The rows a reshape hands a streamed `kind` step are each read, beside
+/// `copies` top-k taps of the input scaled `(i / 2 + 2) * sign`, alternating
+/// in sign, whose regions share one module a form: each reads its own scale
+/// through its binding table. Returns the modules' entries.
 fn check_reshaped_rows(width: u32, kind: StepKind, copies: usize, sign: f32) -> Vec<String> {
     const ROWS: u32 = 128;
     let Ok(context) = Context::bind() else {
@@ -257,6 +261,9 @@ fn check_reshaped_rows(width: u32, kind: StepKind, copies: usize, sign: f32) -> 
         instance: &instance,
         rings: &rings,
     };
+    // Off the argmax, every value is the floor: positive, so a tap scaled
+    // below zero ranks the floor first and its expected scores are the
+    // floor's alone.
     let floor = if argmax { 0.5_f32 } else { 0.0 };
     let mut values = vec![floor; (ROWS * width) as usize];
     let mut expected = Vec::new();

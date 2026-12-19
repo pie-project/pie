@@ -6,8 +6,8 @@
 //! with its up. The block is the kernel's to state (the rows one tile reads
 //! of each half); this pass lays exactly the weights such a pattern is then
 //! the realization of, on the platform whose catalog holds it, and
-//! [`interleaved`] is what an import stores so, so the trace and the
-//! artifact agree.
+//! [`interleaved`] is what a load gathers the canonical artifact's rows
+//! into, so the trace and the planes it reads agree.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,21 +15,21 @@ use poem_ir::{Def, Operands, ParamLayout, RealizeGuard, Trace};
 
 use crate::fuse::select::CompiledCatalog;
 
-/// The params of `trace` [`interleave`] lays out, by name, with the block
-/// each is laid in.
+/// The params of `trace` [`interleave`] lays out over `tp` ranks, by name,
+/// with the block each is laid in.
 #[must_use]
-pub fn interleaved(trace: &Trace) -> Vec<(String, u32)> {
-    laid(trace)
+pub fn interleaved(trace: &Trace, tp: u32) -> Vec<(String, u32)> {
+    laid(trace, tp)
         .into_iter()
         .map(|(p, block)| (trace.params[p as usize].name.clone(), block))
         .collect()
 }
 
-/// `trace` with each joined `[gate | up]` weight its platform's gated-unit
-/// kernel reads interleaved stored so: a trace one rank holds whole.
+/// `trace` over `tp` ranks with each joined `[gate | up]` weight its
+/// platform's gated-unit kernel reads interleaved stored so.
 #[must_use]
-pub fn interleave(mut trace: Trace) -> Trace {
-    for (p, block) in laid(&trace) {
+pub fn interleave(mut trace: Trace, tp: u32) -> Trace {
+    for (p, block) in laid(&trace, tp) {
         trace.params[p as usize].layout = ParamLayout::GateUpBlocks { block };
     }
     trace
@@ -130,8 +130,10 @@ fn read_as_stated(
 
 /// `(param, block)`: each weight a pattern stating `gate_up_block` is the
 /// realization of wherever the weight is read, once laid in that block.
-fn laid(trace: &Trace) -> Vec<(u32, u32)> {
-    if crate::kernels::reference_floor_enabled() {
+/// None over more than one rank: one rank holds each weight whole, and a cut
+/// one is read by its rank's rows.
+fn laid(trace: &Trace, tp: u32) -> Vec<(u32, u32)> {
+    if tp != 1 || crate::kernels::reference_floor_enabled() {
         return Vec::new();
     }
     let catalog = crate::kernels::load_catalog(trace.platform.backend());

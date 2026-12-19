@@ -575,7 +575,8 @@ pub fn interleave_rows(
                 format!("`{name}` is laid interleaved and the import states no plane of it")
             })?;
         let rows = match tensor.shape.as_deref() {
-            Some([rows, _]) => u64::try_from(*rows).unwrap_or(0),
+            Some([rows, _]) => u64::try_from(*rows)
+                .map_err(|_| format!("`{name}` is laid interleaved and has {rows} rows"))?,
             _ => {
                 return Err(format!(
                     "`{name}` is laid interleaved and is not a two-axis plane"
@@ -4163,6 +4164,10 @@ pub fn constant(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::Weight;
+    use checkpoint::types::Visibility;
+
     /// A plane laid interleaved is the checkpoint's gathered by rows: stored
     /// row `poem_ir::gate_up_row(r)` is logical row `r`, each gate block
     /// before its up block.
@@ -4182,6 +4187,7 @@ mod tests {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
             .expect("whole blocks");
@@ -4197,13 +4203,10 @@ mod tests {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 6)],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
     }
-
-    use super::*;
-    use crate::Weight;
-    use checkpoint::types::Visibility;
 
     const ROWS: u64 = 32;
 

@@ -16,7 +16,7 @@ use super::fused::{
 use super::intrinsics::{M3_INTRINSIC_TABLE_BUFFER, addressed_slot};
 use super::preamble::{RUNTIME_TEMPLATE, grouped_preamble};
 use super::rows::Rows;
-use super::streamed_bindings::{argument, finish, split_streamed_bindings, value_ref};
+use super::streamed_bindings::{argument, finish, value_ref};
 use super::validate::{library_region_valid, outputs_bindable, used_channel_slots};
 use crate::codegen::alias::AliasTable;
 use crate::codegen::fault::M3_THREADS_EXCEEDED;
@@ -82,13 +82,13 @@ pub struct StepNodes {
     pub rows: Vec<u32>,
 }
 
-/// A streamed region's step table split into its dispatch words and, where
+/// A streamed region's step table, its binding table split off
+/// ([`super::split_streamed_bindings`]), split into its dispatch words and, where
 /// the emitter published them, the nodes each step computes and the views
 /// none does (`None` for a table with no node lists, or one that names a
 /// step out of order).
 #[must_use]
 pub fn step_node_table(table: &[u32]) -> (&[u32], Option<StepNodes>) {
-    let (table, _) = split_streamed_bindings(table);
     let split = table
         .iter()
         .position(|&word| {
@@ -301,8 +301,8 @@ pub(super) fn direct_wide(
     let d1 = dt(arg(1));
     let d2 = dt(arg(2));
     let dout = wire_dtype(value_types, base)?;
-    let pa = |k: usize| format!("pa{k}_@n{node}");
-    let po0 = format!("po0_@n{node}");
+    let pa = |k: usize| format!("pa{k}_\u{1}n{node}");
+    let po0 = format!("po0_\u{1}n{node}");
     let mut pre = String::new();
     for (k, slot) in [&slots.a0, &slots.a1, &slots.a2].into_iter().enumerate() {
         if k == 0 || k < op.args.len() {
@@ -310,16 +310,16 @@ pub(super) fn direct_wide(
         }
     }
     let _ = writeln!(pre, "    device uchar* {po0} = {};", slots.o0);
-    let n = format!("m4_n_@n{node}");
-    let _ = writeln!(pre, "    const uint {n} = descriptors[@v{base}].len;");
+    let n = format!("m4_n_\u{1}n{node}");
+    let _ = writeln!(pre, "    const uint {n} = descriptors[\u{1}v{base}].len;");
     let stride = |k: usize, pre: &mut String| -> String {
-        let name = format!("s{k}_@n{node}");
+        let name = format!("s{k}_\u{1}n{node}");
         if let Some(value) = arg(k)
             && !regs.contains_key(&value)
         {
             let _ = writeln!(
                 pre,
-                "    const uint {name} = descriptors[@v{value}].len == 1u ? 0u : 1u;"
+                "    const uint {name} = descriptors[\u{1}v{value}].len == 1u ? 0u : 1u;"
             );
         }
         name
@@ -330,7 +330,7 @@ pub(super) fn direct_wide(
             None => typed_load(want, &pa(k), &format!("i * {stride_name}"), own),
         }
     };
-    let v = format!("v_@n{node}");
+    let v = format!("v_\u{1}n{node}");
     let decl = format!("      {} {v} = {}(0);\n", msl_type(dout), msl_type(dout));
     let store_fn = match dout {
         0 => "m1_store_f",
@@ -490,7 +490,7 @@ pub(super) fn direct_wide(
             // the text: a request's knob (a temperature, a top-p) is a
             // constant of its trace, and a region whose text held it would
             // be one module per value (CUDA's regions read `p.lit_bits` too).
-            let bits = format!("lane_params[@p{node}].lit_bits");
+            let bits = format!("lane_params[\u{1}p{node}].lit_bits");
             let literal = match op.lit_dtype {
                 0 => format!("as_type<float>({bits})"),
                 1 => format!("int({bits})"),
@@ -517,27 +517,27 @@ pub(super) fn direct_wide(
             if let Some(bits) = regs.get(&src) {
                 let _ = writeln!(compute, "{v} = {};", typed_from_bits(dout, bits, d0));
             } else {
-                let mode = format!("bc_@n{node}");
+                let mode = format!("bc_\u{1}n{node}");
                 let _ = writeln!(
                     pre,
-                    "    const uint {mode} = descriptors[@v{shaped}].len == 1u ? 0u : 2u;"
+                    "    const uint {mode} = descriptors[\u{1}v{shaped}].len == 1u ? 0u : 2u;"
                 );
                 let _ = writeln!(
                     pre,
-                    "    const M1ValueDesc bd0_@n{node} = descriptors[@v{shaped}];"
+                    "    const M1ValueDesc bd0_\u{1}n{node} = descriptors[\u{1}v{shaped}];"
                 );
                 let _ = writeln!(
                     pre,
-                    "    const M1ValueDesc bo0_@n{node} = descriptors[@v{base}];"
+                    "    const M1ValueDesc bo0_\u{1}n{node} = descriptors[\u{1}v{base}];"
                 );
                 let _ = writeln!(
                     pre,
-                    "    const M4Spread sp_@n{node} = m4_spread_of(bd0_@n{node}, bo0_@n{node});"
+                    "    const M4Spread sp_\u{1}n{node} = m4_spread_of(bd0_\u{1}n{node}, bo0_\u{1}n{node});"
                 );
                 let _ = writeln!(compute, "uint x = {mode} == 0u ? 0u : i;");
                 let _ = writeln!(
                     compute,
-                    "if ({mode} == 2u) x = m4_spread_index(sp_@n{node}, bd0_@n{node}, bo0_@n{node}, i);"
+                    "if ({mode} == 2u) x = m4_spread_index(sp_\u{1}n{node}, bd0_\u{1}n{node}, bo0_\u{1}n{node}, i);"
                 );
                 let _ = writeln!(compute, "{v} = {};", typed_load(dout, &pa(0), "x", d0));
             }
@@ -552,12 +552,12 @@ pub(super) fn direct_wide(
                 return None;
             }
             let s1 = stride(1, &mut pre);
-            let len = format!("descriptors[@v{src}].len");
-            let _ = writeln!(pre, "    const uint n0_@n{node} = {len};");
+            let len = format!("descriptors[\u{1}v{src}].len");
+            let _ = writeln!(pre, "    const uint n0_\u{1}n{node} = {len};");
             let index = load(1, 1, d1, &s1);
             let _ = writeln!(
                 compute,
-                "{{ const int idx = {index}; {v} = (idx >= 0 && uint(idx) < n0_@n{node}) ? {} : {}(0); }}",
+                "{{ const int idx = {index}; {v} = (idx >= 0 && uint(idx) < n0_\u{1}n{node}) ? {} : {}(0); }}",
                 typed_load(dout, &pa(0), "uint(idx)", d0),
                 msl_type(dout)
             );
@@ -938,7 +938,7 @@ impl Scheduler<'_> {
             let forwarded = forwards(at);
             let dead = self.sunk.contains(&base)
                 || (forwarded > 0 && forwarded == uses && !self.escapes.contains(&base));
-            let output = format!("po0_@n{node} ");
+            let output = format!("po0_\u{1}n{node} ");
             let forwarded_reader = reads_at_own_index(&self.ops[node as usize]);
             for line in code.pre.lines() {
                 // Its result takes no bytes where never written, and a value
@@ -950,20 +950,20 @@ impl Scheduler<'_> {
                 }
             }
             body.push_str(&code.decl);
-            let _ = writeln!(body, "      if (i < m4_n_@n{node}) {{");
+            let _ = writeln!(body, "      if (i < m4_n_\u{1}n{node}) {{");
             for line in code.compute.lines() {
                 let _ = writeln!(body, "        {line}");
             }
             if dead {
                 folds.push(node);
-                unwritten.push(format!("= scratch + offsets[@v{base}];"));
+                unwritten.push(format!("= scratch + offsets[\u{1}v{base}];"));
             } else {
                 let _ = writeln!(body, "        {}", code.store);
             }
             body.push_str("      }\n");
             if forwarded > 0 {
                 let dout = wire_dtype(self.value_types, base).unwrap_or(0);
-                held.insert(base, bits_of(dout, &format!("v_@n{node}")));
+                held.insert(base, bits_of(dout, &format!("v_\u{1}n{node}")));
             }
         }
         let o = self.open.as_mut().expect("open");
@@ -972,7 +972,7 @@ impl Scheduler<'_> {
         o.passes.push_str(&pre);
         let _ = writeln!(
             o.passes,
-            "    for (uint i = m4_gtid; i < m4_n_@n{first}; i += m4_gthreads) {{"
+            "    for (uint i = m4_gtid; i < m4_n_\u{1}n{first}; i += m4_gthreads) {{"
         );
         o.passes.push_str(&body);
         o.passes.push_str("    }\n");
@@ -993,10 +993,10 @@ impl Scheduler<'_> {
         let mut text = String::new();
         let mut writes = BTreeSet::new();
         for f in core::mem::take(&mut self.pending_finals) {
-            let r = format!("r_@r{}", f.result);
+            let r = format!("r_\u{1}r{}", f.result);
             let _ = writeln!(
                 text,
-                "    const uint {r} = m4_reduce_final({}u, {}u, {}, descriptors[@v{}].len, reinterpret_cast<const device uint*>(m4_planes + {}u * m4_plane_bytes), status, m3_threads, m4_simd_lane, m4_simd_id, m3_tgbuf);",
+                "    const uint {r} = m4_reduce_final({}u, {}u, {}, descriptors[\u{1}v{}].len, reinterpret_cast<const device uint*>(m4_planes + {}u * m4_plane_bytes), status, m3_threads, m4_simd_lane, m4_simd_id, m3_tgbuf);",
                 f.tag, f.dtype, f.input_ptr, f.input, f.plane
             );
             let _ = writeln!(
@@ -1025,11 +1025,11 @@ impl Scheduler<'_> {
             let _ = writeln!(text, "      {line}");
         }
         let _ = writeln!(text, "      if (m4_gtid == 0u) {} }}", code.store);
-        let r = format!("r_@r{base}");
+        let r = format!("r_\u{1}r{base}");
         let _ = writeln!(
             text,
             "    const uint {r} = {};",
-            bits_of(dout, &format!("v_@n{node}"))
+            bits_of(dout, &format!("v_\u{1}n{node}"))
         );
         self.regs.insert(base, r);
         text
@@ -1379,7 +1379,7 @@ pub fn emit_streamed_region(
             nodes
         })
         .collect();
-    let value_ptr = |value: u32| format!("scratch + offsets[@v{value}]");
+    let value_ptr = |value: u32| format!("scratch + offsets[\u{1}v{value}]");
     let argmax_over_f32 = |op: &OpView| -> bool {
         op.args
             .first()
@@ -1461,7 +1461,7 @@ pub fn emit_streamed_region(
                     split: false,
                     // Its level-0 load evaluates the chain where it lies.
                     two_level: format!(
-                        "    m4_reduce_two_levels_by({}u, M4Load@n{from}{{m4_rows}}, {}, temporary, descriptors[@v{input}], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
+                        "    m4_reduce_two_levels_by({}u, M4Load\u{1}n{from}{{m4_rows}}, {}, temporary, descriptors[\u{1}v{input}], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
                         op.tag, slots.o0
                     ),
                 },
@@ -1473,17 +1473,17 @@ pub fn emit_streamed_region(
                         .get(1)
                         .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedFused))?;
                     let store = if wire_dtype(value_types, base) == Some(3) {
-                        format!("m1_store_b(go, r, ok && m4_r@n{from}(m4_rows, r, uint(c)))")
+                        format!("m1_store_b(go, r, ok && m4_r\u{1}n{from}(m4_rows, r, uint(c)))")
                     } else {
                         format!(
-                            "m1_store_fd(go, r, ok ? float(m4_r@n{from}(m4_rows, r, uint(c))) : 0.0f, descriptors[@v{base}].dtype)"
+                            "m1_store_fd(go, r, ok ? float(m4_r\u{1}n{from}(m4_rows, r, uint(c))) : 0.0f, descriptors[\u{1}v{base}].dtype)"
                         )
                     };
                     let mut reads = rows.roots(stage, chain);
                     reads.push(alias.resolve(index));
                     Plan::Generic {
                         text: format!(
-                            "    {{ const M1ValueDesc gd = descriptors[@v{input}]; const uint gx = descriptors[@v{index}].dtype; device uchar* go = {};\n      for (uint r = m4_gtid; r < gd.dims[0]; r += m4_gthreads) {{ const long c = m1_load_index({}, r, gx); const bool ok = c >= 0 && uint(c) < gd.dims[1]; {store}; }} }}\n",
+                            "    {{ const M1ValueDesc gd = descriptors[\u{1}v{input}]; const uint gx = descriptors[\u{1}v{index}].dtype; device uchar* go = {};\n      for (uint r = m4_gtid; r < gd.dims[0]; r += m4_gthreads) {{ const long c = m1_load_index({}, r, gx); const bool ok = c >= 0 && uint(c) < gd.dims[1]; {store}; }} }}\n",
                             slots.o0, slots.a1
                         ),
                         reads,
@@ -1507,7 +1507,7 @@ pub fn emit_streamed_region(
             let node_u32 = u32::try_from(node)
                 .map_err(|_| EmitError::RegionNodeOutOfRange(RegionForm::GroupedFused))?;
             let (x, m, s) = (value_ptr(chain.x), value_ptr(chain.m), value_ptr(chain.s));
-            let row_desc = format!("descriptors[lane_params[@p{}].a0]", chain.max);
+            let row_desc = format!("descriptors[lane_params[\u{1}p{}].a0]", chain.max);
             if chain.sum == node {
                 // sum(exp(x - max[row])) from x itself: its level-0 load
                 // centres and exponentiates, so neither is written.
@@ -1521,7 +1521,7 @@ pub fn emit_streamed_region(
                         len: key_of(chain.x),
                         split: false,
                         two_level: format!(
-                            "    m4_reduce_two_levels({}u, {x}, {s}, temporary, {row_desc}, step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id, {m}, descriptors[@v{}].dtype);\n",
+                            "    m4_reduce_two_levels({}u, {x}, {s}, temporary, {row_desc}, step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id, {m}, descriptors[\u{1}v{}].dtype);\n",
                             tags::REDUCE_SUM,
                             chain.m
                         ),
@@ -1536,7 +1536,7 @@ pub fn emit_streamed_region(
                 let (added_decl, added) = match chain.added {
                     Some(added) => (
                         format!(
-                            " const device uchar* la = {}; const M1ValueDesc la_from = descriptors[@v{}]; const M1ValueDesc la_to = descriptors[@v{}]; const M4Spread la_spread = m4_spread_of(la_from, la_to);",
+                            " const device uchar* la = {}; const M1ValueDesc la_from = descriptors[\u{1}v{}]; const M1ValueDesc la_to = descriptors[\u{1}v{}]; const M4Spread la_spread = m4_spread_of(la_from, la_to);",
                             value_ptr(added.row),
                             added.row,
                             added.spread
@@ -1562,7 +1562,7 @@ pub fn emit_streamed_region(
                     node_u32,
                     Plan::Generic {
                         text: format!(
-                            "    {{ const device uchar* lx = {x}; const device uchar* lm = {m}; const device uchar* ls = {s};{added_decl} device uchar* ly = {y};\n      const uint lxd = descriptors[@v{xv}].dtype, lmd = descriptors[@v{mv}].dtype, lsd = descriptors[@v{sv}].dtype;\n      const uint m4_n_@n{node} = descriptors[@v{out}].len; const uint m4_last_@n{node} = {row_desc}.last;\n      uint lrow = 0xFFFFFFFFu; float lmax = 0.0f, llog = 0.0f;\n      for (uint i = m4_gtid; i < m4_n_@n{node}; i += m4_gthreads) {{ const uint row = i / m4_last_@n{node}; if (row != lrow) {{ lrow = row; lmax = m1_load_f(lm, row, lmd); llog = precise::log(m1_load_f(ls, row, lsd)); }} m1_store_f(ly, i, {open_add}(m1_load_f(lx, i, lxd) - lmax) - llog{close_add}); }} }}\n",
+                            "    {{ const device uchar* lx = {x}; const device uchar* lm = {m}; const device uchar* ls = {s};{added_decl} device uchar* ly = {y};\n      const uint lxd = descriptors[\u{1}v{xv}].dtype, lmd = descriptors[\u{1}v{mv}].dtype, lsd = descriptors[\u{1}v{sv}].dtype;\n      const uint m4_n_\u{1}n{node} = descriptors[\u{1}v{out}].len; const uint m4_last_\u{1}n{node} = {row_desc}.last;\n      uint lrow = 0xFFFFFFFFu; float lmax = 0.0f, llog = 0.0f;\n      for (uint i = m4_gtid; i < m4_n_\u{1}n{node}; i += m4_gthreads) {{ const uint row = i / m4_last_\u{1}n{node}; if (row != lrow) {{ lrow = row; lmax = m1_load_f(lm, row, lmd); llog = precise::log(m1_load_f(ls, row, lsd)); }} m1_store_f(ly, i, {open_add}(m1_load_f(lx, i, lxd) - lmax) - llog{close_add}); }} }}\n",
                             xv = chain.x,
                             mv = chain.m,
                             sv = chain.s
@@ -1627,7 +1627,7 @@ pub fn emit_streamed_region(
         }
         let kind = op_step_kind(op.tag, op.pred_tag, argmax_over_f32(op));
         let generic_wide = format!(
-            "    ptir_m1_execute_part({}u, status, descriptors, lane_params + @p{node}, {}, {}, {}, {}, {}, temporary, m4_gtid, m4_gthreads);\n",
+            "    ptir_m1_execute_part({}u, status, descriptors, lane_params + \u{1}p{node}, {}, {}, {}, {}, {}, temporary, m4_gtid, m4_gthreads);\n",
             op.tag, slots.a0, slots.a1, slots.a2, slots.o0, slots.o1
         );
         // Reductions dispatch and size scratch from the descriptor the shader reads.
@@ -1644,11 +1644,11 @@ pub fn emit_streamed_region(
             StepKind::Single if matches!(op.tag, tags::SCATTER_ADD | tags::SCATTER_SET) => {
                 Plan::Scatter {
                     copy: format!(
-                        "    m1_copy_typed_range({}, {}, descriptors[lane_params[@p{node}].a0].len, descriptors[lane_params[@p{node}].a0].dtype, m4_gtid, m4_gthreads);\n",
+                        "    m1_copy_typed_range({}, {}, descriptors[lane_params[\u{1}p{node}].a0].len, descriptors[lane_params[\u{1}p{node}].a0].dtype, m4_gtid, m4_gthreads);\n",
                         slots.a0, slots.o0
                     ),
                     rmw: format!(
-                        "    if (m4_group.x != 0) return;\n    if (m3_tid == 0) m1_scatter_rmw({}u, {}, {}, {}, descriptors[lane_params[@p{node}].a0], descriptors[lane_params[@p{node}].a1], descriptors[lane_params[@p{node}].a2]);\n",
+                        "    if (m4_group.x != 0) return;\n    if (m3_tid == 0) m1_scatter_rmw({}u, {}, {}, {}, descriptors[lane_params[\u{1}p{node}].a0], descriptors[lane_params[\u{1}p{node}].a1], descriptors[lane_params[\u{1}p{node}].a2]);\n",
                         op.tag, slots.a1, slots.a2, slots.o0
                     ),
                     base_len: reads.first().map_or_else(Vec::new, |&v| key_of(v)),
@@ -1707,7 +1707,7 @@ pub fn emit_streamed_region(
                 let mut body = String::from("    if (m4_group.x != 0) return;\n");
                 let _ = writeln!(
                     body,
-                    "    ptir_m1_execute_mt({}u, status, descriptors, lane_params + @p{node}, {}, {}, {}, {}, {}, temporary, m3_tid, m3_threads, m3_tgbuf);",
+                    "    ptir_m1_execute_mt({}u, status, descriptors, lane_params + \u{1}p{node}, {}, {}, {}, {}, {}, temporary, m3_tid, m3_threads, m3_tgbuf);",
                     op.tag, slots.a0, slots.a1, slots.a2, slots.o0, slots.o1
                 );
                 if op.tag == tags::CHAN_PUT {
@@ -1723,7 +1723,7 @@ pub fn emit_streamed_region(
                 let dtype = wire_dtype(value_types, input).unwrap_or(3);
                 let len = key_of(input);
                 let two_level = format!(
-                    "    m4_reduce_two_levels({}u, {}, {}, temporary, descriptors[lane_params[@p{node}].a0], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
+                    "    m4_reduce_two_levels({}u, {}, {}, temporary, descriptors[lane_params[\u{1}p{node}].a0], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
                     op.tag, slots.a0, slots.o0
                 );
                 planned_slots.insert(node_u32, slots);
@@ -1739,14 +1739,14 @@ pub fn emit_streamed_region(
             }
             StepKind::Argmax if op.tag == tags::GUMBEL_ARGMAX => Plan::Argmax {
                 text: format!(
-                    "    if (step.level == 0u) m4_gumbel_partial({}, {}, {}, {}, temporary, descriptors[lane_params[@p{node}].a0], descriptors[lane_params[@p{node}].a1], descriptors[lane_params[@p{node}].a2], descriptors[lane_params[@p{node}].imm], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[@p{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
+                    "    if (step.level == 0u) m4_gumbel_partial({}, {}, {}, {}, temporary, descriptors[lane_params[\u{1}p{node}].a0], descriptors[lane_params[\u{1}p{node}].a1], descriptors[lane_params[\u{1}p{node}].a2], descriptors[lane_params[\u{1}p{node}].imm], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[\u{1}p{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.a1, slots.a2, slots.o1, slots.o0
                 ),
                 input,
             },
             StepKind::Argmax => Plan::Argmax {
                 text: format!(
-                    "    if (step.level == 0u) m4_argmax_partial({}, temporary, descriptors[lane_params[@p{node}].a0], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[@p{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
+                    "    if (step.level == 0u) m4_argmax_partial({}, temporary, descriptors[lane_params[\u{1}p{node}].a0], m4_group.x, m4_groups.x, m3_tid, m3_threads, m3_tgbuf);\n    else {{ if (m4_group.x != 0) return; m4_argmax_final(temporary, {}, descriptors[lane_params[\u{1}p{node}].a0], step.groups, m3_tid, m3_threads, m3_tgbuf); }}\n",
                     slots.a0, slots.o0
                 ),
                 input,
@@ -2023,7 +2023,7 @@ pub fn emit_streamed_region(
                     o.nodes.push(node);
                     let _ = writeln!(
                         o.passes,
-                        "    m4_reduce_partial({tag}u, {dtype}u, {input_ptr}, reinterpret_cast<device uint*>(m4_planes + {plane}u * m4_plane_bytes), descriptors[@v{input}].len, m4_gtid, m4_gthreads, m4_simd_lane);"
+                        "    m4_reduce_partial({tag}u, {dtype}u, {input_ptr}, reinterpret_cast<device uint*>(m4_planes + {plane}u * m4_plane_bytes), descriptors[\u{1}v{input}].len, m4_gtid, m4_gthreads, m4_simd_lane);"
                     );
                     sched.flush_open();
                     sched.pending_nodes.push(node);
@@ -2060,8 +2060,8 @@ pub fn emit_streamed_region(
                 let q = select_used;
                 select_used += 1;
                 let base = format!("temporary + {}u", q * SELECT_BYTES);
-                let d0 = format!("descriptors[lane_params[@p{node}].a0]");
-                let d1 = format!("descriptors[lane_params[@p{node}].a1]");
+                let d0 = format!("descriptors[lane_params[\u{1}p{node}].a0]");
+                let d1 = format!("descriptors[lane_params[\u{1}p{node}].a1]");
                 let mut case = |text: String, kind: StepKind| {
                     let _ = writeln!(sched.cases, "  case {}u: {{", sched.steps.len());
                     sched.cases.push_str(&text);
@@ -2074,7 +2074,7 @@ pub fn emit_streamed_region(
                 // cut key's ties in index order where only some are taken.
                 case(
                     format!(
-                        "    m4_sel_init({base}, {o0}, {d0}, {d1}, {a1}, {mode}u, m4_gtid, m4_gthreads, status, lane_params[@p{node}]);\n"
+                        "    m4_sel_init({base}, {o0}, {d0}, {d1}, {a1}, {mode}u, m4_gtid, m4_gthreads, status, lane_params[\u{1}p{node}]);\n"
                     ),
                     StepKind::Wide,
                 );
@@ -2250,7 +2250,7 @@ pub fn emit_streamed_region(
             .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedFused))?;
         source.insert_str(at, &rows.functions(stage, &read_chain, &loads));
     }
-    Ok(finish(source, table))
+    finish(source, table)
 }
 
 /// A row-wise log-softmax in a region's nodes:

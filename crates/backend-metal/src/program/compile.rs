@@ -1075,8 +1075,9 @@ impl Builder<'_> {
                 } => (source, entry, steps),
                 _ => return Ok(None),
             };
-        #[cfg(target_vendor = "apple")]
-        let (_, bindings) = eta_compiler::codegen::metal::split_streamed_bindings(table);
+        let (table, bindings) = eta_compiler::codegen::metal::split_streamed_bindings(table);
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = bindings;
         let (table, published) = eta_compiler::codegen::metal::step_node_table(table);
         let launches = published
             .map(|published| step_launches(published, &plan.fused[region_index as usize].nodes))
@@ -1188,7 +1189,9 @@ fn rows_run_streamed(
             continue;
         };
         if let Slot::Kernel { steps, .. } = index.get(KernelKind::Streamed, stage_index, at)
-            && let (_, Some(published)) = eta_compiler::codegen::metal::step_node_table(steps)
+            && let (_, Some(published)) = eta_compiler::codegen::metal::step_node_table(
+                eta_compiler::codegen::metal::split_streamed_bindings(steps).0,
+            )
         {
             in_place.extend(published.rows);
         }

@@ -658,12 +658,7 @@ pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<
     let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard(trace, deploy.tp).map_err(|why| why.to_string())?;
     let trace = crate::tile::tile(trace);
-    // One rank holds each weight whole: a cut one is read by its rank's rows.
-    let trace = if deploy.tp == 1 {
-        crate::interleave::interleave(trace)
-    } else {
-        trace
-    };
+    let trace = crate::interleave::interleave(trace, deploy.tp);
     crate::expert::lower(trace, deploy.ep, replicas).map_err(|why| why.to_string())
 }
 
@@ -713,11 +708,7 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
             tiled.extend(join.legs.iter().cloned());
         }
     }
-    let interleaved = if tp == 1 {
-        crate::interleave::interleaved(&lowered)
-    } else {
-        Vec::new()
-    };
+    let interleaved = crate::interleave::interleaved(&lowered, tp);
     let read = Some(lowered.params.iter().map(|p| p.name.clone()).collect());
     poem::Lowering {
         joins,

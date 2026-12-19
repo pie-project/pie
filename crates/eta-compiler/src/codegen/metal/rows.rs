@@ -241,7 +241,7 @@ impl Rows {
             let own = wire_dtype(types, value).unwrap_or(0);
             let _ = writeln!(
                 text,
-                "inline {} m4_r@n{node}(const thread M4Rows& e, uint row, uint col) {{",
+                "inline {} m4_r\u{1}n{node}(const thread M4Rows& e, uint row, uint col) {{",
                 msl_type(own)
             );
             if op.tag == tags::OUTPUT {
@@ -262,13 +262,16 @@ impl Rows {
             );
             let _ = writeln!(
                 text,
-                "  const uint i = row * descriptors[@v{value}].last + col;"
+                "  const uint i = row * descriptors[\u{1}v{value}].last + col;"
             );
             let mut regs: BTreeMap<u32, String> = BTreeMap::new();
             for read in op.reads() {
                 if let Some(from) = self.read_in_place(read) {
                     let dtype = wire_dtype(types, read).unwrap_or(0);
-                    regs.insert(read, bits_of(dtype, &format!("m4_r@n{from}(e, row, col)")));
+                    regs.insert(
+                        read,
+                        bits_of(dtype, &format!("m4_r\u{1}n{from}(e, row, col)")),
+                    );
                 }
             }
             let row_scalar = (op.tag == tags::BROADCAST)
@@ -290,20 +293,20 @@ impl Rows {
                 };
                 let _ = writeln!(
                     text,
-                    "  return {load}(scratch + offsets[@v{}], {index}, {dtype}u);\n}}",
+                    "  return {load}(scratch + offsets[\u{1}v{}], {index}, {dtype}u);\n}}",
                     stored(source)
                 );
                 continue;
             }
             let slots = Slots::of(op, value, |read| {
-                format!("scratch + offsets[@v{}]", stored(read))
+                format!("scratch + offsets[\u{1}v{}]", stored(read))
             });
             let code = direct_wide(op, node, value, &slots, types, &AliasTable::new(), &regs)
                 .expect("a node read where it lies is one the direct pass computes");
             for line in code.pre.lines() {
                 // The direct pass names its own result's bytes: this one has
                 // none.
-                if line.contains(&format!("po0_@n{node} ")) {
+                if line.contains(&format!("po0_\u{1}n{node} ")) {
                     continue;
                 }
                 let _ = writeln!(text, "{line}");
@@ -312,16 +315,16 @@ impl Rows {
             for line in code.compute.lines() {
                 let _ = writeln!(text, "  {line}");
             }
-            let _ = writeln!(text, "  return v_@n{node};\n}}");
+            let _ = writeln!(text, "  return v_\u{1}n{node};\n}}");
         }
         for &node in loads {
             let value = bases[node];
             let own = wire_dtype(types, value).unwrap_or(0);
             let _ = writeln!(
                 text,
-                "struct M4Load@n{node} {{\n  M4Rows e;\n  uint bits(uint row, uint at) const {{ \
+                "struct M4Load\u{1}n{node} {{\n  M4Rows e;\n  uint bits(uint row, uint at) const {{ \
                  return {}; }}\n}};",
-                bits_of(own, &format!("m4_r@n{node}(e, row, at)"))
+                bits_of(own, &format!("m4_r\u{1}n{node}(e, row, at)"))
             );
         }
         text
@@ -339,7 +342,7 @@ impl Rows {
         for plane in self.planes(stage, chain) {
             let _ = writeln!(
                 text,
-                "  {{ const M1ValueDesc rd = descriptors[@v{plane}]; const uint rv = layout->vocab; \
+                "  {{ const M1ValueDesc rd = descriptors[\u{1}v{plane}]; const uint rv = layout->vocab; \
                  const uint rw = rd.last == 0u ? rv : rd.last;\n    \
                  if (rv == 0u || rw == 0u || rv < rw || rd.len % rw != 0u || rd.len / rw > \
                  row_meta.count) {{ if (m4_group.x == 0u && m3_tid == 0u) m1_fault(status, \

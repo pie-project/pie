@@ -27,8 +27,8 @@ def _pat_matmul_softcap(p):
 # The kernels read the weight stored with the gate's and the up's rows
 # interleaved in blocks of `_GATE_UP_BLOCK` rows (the gate's block `j`, then
 # the up's), which the compiler lays the weights this pattern covers in and
-# the import stores: each simdgroup's run over contiguous stored rows is then
-# one gate block and its up block, as the product's run is. The block is the
+# a load gathers the canonical artifact's rows into: each simdgroup's run
+# over contiguous stored rows is then one gate block and its up block, as the product's run is. The block is the
 # kernels' tile, half the rows one simdgroup of the thin block reads
 # (`gemm::GATE_UP_BLOCK`, which a test holds this to).
 _GATE_UP_BLOCK = 16

@@ -18,8 +18,8 @@ using namespace metal;
 // fragment of the stage is read once a 16-deep step, and four 16x16 sums stay in registers
 // across the whole of K. Nothing is folded a group at a time, so the matmul needs no input
 // sums. A simdgroup whose 16 rows begin with padding skips its steps (an expert's rows fill
-// its tiles from the front). The decode and the activation loads are macros, as the dense
-// kernel measured lambdas over the same state slower.
+// its tiles from the front). The decode and the activation loads are macros: lambdas over the
+// same state measure slower.
 
 inline float nax_mxfp4_scale(uchar code) {
   return code == 0xff ? NAN : metal::ldexp(1.0f, int(code) - 127);
@@ -95,6 +95,8 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
   {                                                                                                \
     const int at = (k) + int(bj);                                                                  \
     words[0] = *reinterpret_cast<const device uint4 *>(run_codes + (BYTES ? (k) : (k) / 2));      \
+    /* A byte code's run is two words; `words` then has two. The index is written `BYTES ? 1 : 0` \
+       so the discarded branch of a nibble format (one word) still indexes in bounds. */          \
     if constexpr (BYTES)                                                                           \
       words[BYTES ? 1 : 0] = *reinterpret_cast<const device uint4 *>(run_codes + (k) + 16);        \
     scale2 = 0;                                                                                    \
