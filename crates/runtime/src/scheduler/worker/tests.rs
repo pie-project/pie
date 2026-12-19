@@ -235,6 +235,26 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
     })
 }
 
+fn refused_limits() -> SchedulerLimits {
+    SchedulerLimits {
+        max_forward_requests: 8,
+        max_forward_tokens: 64,
+        max_page_refs: 64,
+        max_context: 0,
+        prefill_rows: 0,
+        prefill_lanes: 0,
+        max_readouts: 0,
+        readout_store: 0,
+        max_replayed_rows: 0,
+        max_images: 0,
+        max_patch_rows: 0,
+        max_clips: 0,
+        max_voxel_rows: 0,
+        max_mask_bits: 0,
+        shapes: None,
+    }
+}
+
 #[test]
 fn worker_every_case() {
     a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight();
