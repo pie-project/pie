@@ -63,8 +63,9 @@ pub struct BufferedConv {
 /// The causal convs of `trace` the rs buffer covers, in node order: every
 /// one whose state is a cache row, except one that feeds a recurrence
 /// committing as it runs (a Mamba-2 scan where the backend does not replay
-/// Mamba-2, `rs_mamba2` false, or a gated delta rule of several updates a
-/// row, which no backend replays), whose conv then commits with it.
+/// Mamba-2, `rs_mamba2` false), whose conv then commits with it. A gated
+/// delta rule of several updates a row (Gated DeltaProduct) buffers as one
+/// of one does; an engine that replays none refuses it by name.
 pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = BufferedConv> + '_ {
     let mut feeds: HashMap<u32, Option<Feeds>> = HashMap::new();
     let mut record_feed = |id: ValueId, kind: Option<Feeds>| {
@@ -80,10 +81,8 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
     for node in &trace.nodes {
         if let Operation::Ssm(op) = &node.op {
             match op {
-                Ssm::GatedDelta {
-                    qkv, householder, ..
-                } => {
-                    record_feed(*qkv, (*householder == 1).then_some(Feeds::GatedDelta));
+                Ssm::GatedDelta { qkv, .. } => {
+                    record_feed(*qkv, Some(Feeds::GatedDelta));
                 }
                 Ssm::Kda { mixed, .. } => {
                     record_feed(*mixed, Some(Feeds::Kda));

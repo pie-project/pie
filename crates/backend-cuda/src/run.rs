@@ -1221,17 +1221,6 @@ impl<'c> Run<'c> {
         rows: Tensor,
         plane: Option<crate::store::rs::Plane>,
     ) -> Result<u32, crate::kernels_cuda::Error> {
-        if let Some(plane) = plane
-            && plane.width != u64::from(rows.width)
-        {
-            return Err(crate::kernels_cuda::Error::Backend {
-                op,
-                detail: format!(
-                    "a buffered plane reserved at {} elements a token is bound {} wide this fire",
-                    plane.width, rows.width
-                ),
-            });
-        }
         let elem = poem_compiler::arena::elem_bytes(rows.dtype).ok_or_else(|| {
             crate::kernels_cuda::Error::Backend {
                 op,
@@ -1239,6 +1228,20 @@ impl<'c> Run<'c> {
             }
         })?;
         let bytes = u64::from(rows.width) * elem;
+        // A plane counts bf16 elements: an f32 row (a gated delta product's
+        // gates) takes two a value.
+        if let Some(plane) = plane
+            && plane.width * 2 != bytes
+        {
+            return Err(crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!(
+                    "a buffered plane reserved at {} elements a token is bound {} wide ({:?}) \
+                     this fire",
+                    plane.width, rows.width, rows.dtype
+                ),
+            });
+        }
         u32::try_from(bytes)
             .ok()
             .filter(|bytes| bytes % 2 == 0)

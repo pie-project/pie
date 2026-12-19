@@ -27,6 +27,17 @@ pub enum Role {
     Ids,
     KdaF,
     KdaB,
+    /// A gated delta product's (several updates a row) gates (f32, each
+    /// value head's log-decay, then its `householder` betas): what a
+    /// replayed row is re-stepped by and a beam group's fold decays by.
+    ProductGates,
+    /// A gated delta product's row keys (the conv output's `householder`
+    /// key heads a key head, bf16, as convolved): what a beam group's fold
+    /// reads a buffered row's keys by.
+    ProductKeys,
+    /// A gated delta product's row corrected values `u` (f32, `householder`
+    /// a value head): what a beam group's fold adds.
+    ProductU,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,7 +185,7 @@ pub fn snapshots(trace: &Trace) -> u32 {
                     coeff: None,
                     dilation: 1,
                     ..
-                } | Ssm::GatedDelta { householder: 1, .. }
+                } | Ssm::GatedDelta { .. }
             )
         )
     });
@@ -324,9 +335,6 @@ impl Layout {
                 .collect();
         for node in &trace.nodes {
             match &node.op {
-                // A rule of several updates a row commits as it runs
-                // (`poem_compiler::rs::buffered_convs`): no plane.
-                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {}
                 Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. })
                     if deferred.contains(&y.0) =>
                 {
@@ -335,18 +343,54 @@ impl Layout {
                     region(&mut layout, cache, "conv", *y)?;
                 }
                 Operation::Ssm(Ssm::GatedDelta {
+                    qkv,
                     gates,
                     state,
                     k_heads,
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
                 }) => {
                     let cache = cache_of(trace, *state)?;
-                    let _ = k_heads;
                     gates_cache.insert(gates.0, cache);
+                    // A gated delta product (several updates a row) reads
+                    // no gate prep: its rows keep their gates themselves,
+                    // and (`rs_corrected`) their keys and corrected values,
+                    // as the chunk plan lays them
+                    // (`poem_compiler::chunk::census::rs_rows`). Both arms
+                    // of a layer read the planes by their own values.
+                    if *householder > 1 && deferred.contains(&qkv.0) {
+                        let n = *householder;
+                        let gate_width = v_heads * (1 + n);
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::ProductGates,
+                            *gates,
+                            Some((gate_width, Dtype::F32, u64::from(gate_width) * 4)),
+                        )?;
+                        if poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_corrected {
+                            let keys = k_heads * k_dim * n;
+                            let values = v_heads * v_dim * n;
+                            plane(
+                                &mut layout,
+                                cache,
+                                Role::ProductKeys,
+                                *qkv,
+                                Some((keys, Dtype::Bf16, u64::from(keys) * 2)),
+                            )?;
+                            plane(
+                                &mut layout,
+                                cache,
+                                Role::ProductU,
+                                *y,
+                                Some((values, Dtype::F32, u64::from(values) * 4)),
+                            )?;
+                        }
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems
