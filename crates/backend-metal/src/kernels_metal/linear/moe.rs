@@ -1097,6 +1097,10 @@ fn block_mpp_point(
     fits.then_some((format, tile, 64, 4))
 }
 
+/// The columns of a bank one threadgroup of the routed tensor-op kernel multiplies
+/// (`linear/moe/qmm_nax.metal`'s `RN_BN`); [`nax_point`] takes an output width of whole slices.
+const NAX_COLUMNS: u32 = 64;
+
 /// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
 /// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
 /// bank, of an NVFP4 bank or of an MXFP8 one, either with or without an expert bias.
@@ -1125,7 +1129,7 @@ fn nax_point(
         && (affine || block)
         && tile == MOE_TILE_ROWS[3]
         && x.width.is_multiple_of(64)
-        && y.width.is_multiple_of(64);
+        && y.width.is_multiple_of(NAX_COLUMNS);
     fits.then_some(tile)
 }
 
@@ -1394,7 +1398,7 @@ pub fn matmul_select_batched(
         ));
         ctx.fire(
             Fire::at(FILE, entry).stamp(stamp).apply(Grid::of(
-                [2 * bm * y.width.div_ceil(128), padded / bm, 1],
+                [2 * bm * (y.width / NAX_COLUMNS), padded / bm, 1],
                 [2 * bm, 1, 1],
             )),
             &[

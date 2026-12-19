@@ -2485,7 +2485,7 @@ def _metal_hadamard(call, dev):
     elif dt == dtype.f32:
         dt_suf = "float32"
     else:
-        return None
+        fail("fused.hadamard: no Metal turn takes {} rows".format(dt))
     block = call.attr("block", 64)
     if block == 64 or block == 128 or block == 256:
         entry = "fwht_simd_{}_n_{}".format(dt_suf, block)
@@ -2494,18 +2494,20 @@ def _metal_hadamard(call, dev):
         entry = "fwht_tg_{}_n_{}".format(dt_suf, block)
         threads = 256
     else:
-        return None
+        fail("fused.hadamard: no Metal turn takes a block of {}".format(block))
     rows = _rows(call)
     width = call.cols("x")
-    if rows <= 0 or width <= 0 or width % block != 0:
+    if width <= 0 or width % block != 0:
+        fail("fused.hadamard: a row of {} is not whole blocks of {}".format(width, block))
+    if rows <= 0:
         return None
     signs_width = 0
     if call.has("signs"):
         if call.dtype("signs") != dt:
-            return None
+            fail("fused.hadamard: signs at {} turn no {} rows".format(call.dtype("signs"), dt))
         signs_width = call.rows("signs") * call.cols("signs")
         if signs_width <= 0 or signs_width % block != 0:
-            return None
+            fail("fused.hadamard: {} signs are not whole blocks of {}".format(signs_width, block))
     nblocks = (rows * width) // block
     if nblocks <= 0:
         return None
@@ -2521,6 +2523,11 @@ kernel(
     "fused.hadamard",
     target = "metal",
     stage = "pre",
+    # Every turn the patterns match (blocks 64-1024, rows of whole blocks)
+    # has a launch, and `_metal_hadamard` refuses the load by name for any
+    # other rather than declining: the cover never falls back to the
+    # butterfly, so its f32 intermediates hold no arena rows of their own.
+    unconditional = True,
     ins = ["x", "signs"],
     outs = ["y"],
     attrs = ["block"],

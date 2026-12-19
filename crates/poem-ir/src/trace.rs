@@ -89,6 +89,28 @@ pub enum ParamLayout {
         c_in: u32,
         taps: u32,
     },
+    /// A joined `[gate | up]` weight (its gate's rows, then its up's, as
+    /// many of each) stored with the two interleaved in `block`-row blocks:
+    /// the gate's block `j`, then the up's block `j`. Its logical rows are
+    /// still `[gate | up]`; the stored order is the one the gated unit's
+    /// kernel reads, one contiguous run a tile ([`gate_up_row`]), as that
+    /// kernel's pattern states it (`TensorReq::gate_up_block`).
+    GateUpBlocks {
+        block: u32,
+    },
+}
+
+/// The stored row of logical row `row` of a `[gate | up]` weight of `rows`
+/// rows laid in `block`-row blocks ([`ParamLayout::GateUpBlocks`]).
+#[must_use]
+pub fn gate_up_row(row: u64, rows: u64, block: u64) -> u64 {
+    let half = rows / 2;
+    let (unit, up) = if row < half {
+        (row, 0)
+    } else {
+        (row - half, 1)
+    };
+    (unit / block) * 2 * block + up * block + unit % block
 }
 
 /// Where a plane may be served from. `Host`: read only by row gathers (a
