@@ -439,8 +439,9 @@ impl Layout {
     /// `seats` seat-addressed lanes of `pages` kv pages each and a fire's
     /// `rows_pages` pages landing past them, fired directly with no runtime
     /// (`pie tune --check-estimate`'s shells): their pages in list chunks and
-    /// their records' pieces in fixed chunks, at least one working set
-    /// ([`Layout::least_chunks`]). The null chunk, the tables run and that
+    /// their records' pieces in fixed chunks, a recurrent model's state rows
+    /// in its rs chunks, each window list's slots, at least one working set ([`Layout::least_chunks`]
+    /// and its state rows). The null chunk, the tables run and that
     /// state are rounded up to whole segments, and one more segment absorbs
     /// what a buffer's mapped tail takes back: they all lie in bottom
     /// segments a direct caller backs, none in the segment the activation
@@ -451,17 +452,43 @@ impl Layout {
             shape.map_or(0, |shape| slots.div_ceil(u64::from(shape.per_chunk.max(1))))
         };
         let seats = u64::from(seats);
+        // Each window list's slots a seat: its context over the list's
+        // tokens a slot, or the ring's rows where they are more, as the
+        // serve seats a direct caller's windows (`PoolRoom::lay_at`'s
+        // `window_pages`).
+        let context = pages * u64::from(self.page_size);
+        let windows = |seats: u64| -> u64 {
+            self.window_lists()
+                .map(|w| {
+                    let tokens = u64::from(w.tokens.max(1));
+                    let ring = self.ring.map_or(0, |_| {
+                        u64::from(crate::chunks::MetalRing::rows(w.rows, w.tokens.max(1))) / tokens
+                    });
+                    chunks(
+                        seats * context.div_ceil(tokens).max(1).max(ring),
+                        Some(w.slots),
+                    )
+                })
+                .sum()
+        };
+        // A recurrent model's state rows: a row a seat's kv page, as the
+        // serve seats them (`rs.seat_slots`) and its least counts them
+        // (`Pools::least_chunks`).
         let held = chunks(seats * pages + rows_pages, self.list)
-            + chunks(seats * u64::from(self.pieces), self.fixed);
-        let least = u64::from(Self::least_chunks(
-            self.chunk_bytes,
-            [
-                self.list.map_or(0, |list| list.slot_bytes),
-                self.fixed.map_or(0, |fixed| fixed.slot_bytes),
-            ],
-            self.pieces,
-            u32::try_from(pages).unwrap_or(u32::MAX),
-        ));
+            + chunks(seats * u64::from(self.pieces), self.fixed)
+            + chunks(seats * pages, self.rs)
+            + windows(seats);
+        let least = chunks(pages, self.rs)
+            + windows(1)
+            + u64::from(Self::least_chunks(
+                self.chunk_bytes,
+                [
+                    self.list.map_or(0, |list| list.slot_bytes),
+                    self.fixed.map_or(0, |fixed| fixed.slot_bytes),
+                ],
+                self.pieces,
+                u32::try_from(pages).unwrap_or(u32::MAX),
+            ));
         let segment = u64::from(self.segment_chunks.max(1));
         let below = 1 + u64::from(self.tables);
         let state = (below + held.max(least)).next_multiple_of(segment) + segment - below;
@@ -646,5 +673,48 @@ impl Layout {
             record_bytes: 0,
             windowed: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A kv list of 64 KiB slots, records of one 4 KiB piece, in 1 MiB
+    /// chunks of 8-chunk segments: two seats of 64 pages.
+    fn kv() -> Layout {
+        Layout::new(MIB, 1 << 12, 8, 16, [64 << 10, 4 << 10], 1, 2, 64).expect("lays")
+    }
+
+    /// The check's shells seat a recurrent model's state rows and a
+    /// windowed model's window lists as the serve does: a shell's room
+    /// holds them beside its kv pages and records, at least one working set
+    /// of each.
+    #[test]
+    fn a_shells_room_holds_its_state_rows_and_window_lists() {
+        let (seats, pages) = (2u32, 64u64);
+        let bare = kv().shell_room(seats, pages, 0);
+        // State rows of 256 KiB, a row a page: 2 x 64 rows, 4 a chunk.
+        let recurrent = kv().with_rs(256 << 10, 16, 64).expect("lays rs");
+        let room = recurrent.shell_room(seats, pages, 0);
+        assert!(
+            room >= bare + 32 * MIB,
+            "{} MiB holds no more than {} MiB without the state rows",
+            room / MIB,
+            bare / MIB
+        );
+        // A window list of 128 KiB slots of 16 tokens: 2 x 64 slots, 8 a chunk.
+        let windowed = kv()
+            .with_window(128 << 10, 512, 16, 64)
+            .expect("lays window");
+        let room = windowed.shell_room(seats, pages, 0);
+        assert!(
+            room >= bare + 16 * MIB,
+            "{} MiB holds no more than {} MiB without the window list",
+            room / MIB,
+            bare / MIB
+        );
     }
 }
