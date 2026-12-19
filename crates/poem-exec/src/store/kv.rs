@@ -127,6 +127,25 @@ pub fn width_of(trace: &Trace, value: ValueId) -> Result<u64> {
     Ok(width)
 }
 
+/// The query and the kv cache of an attention that reads every key of its
+/// extent ([`reads`]'s, and a paged attention whose scores take a bias
+/// and state their log-sum-exp beside its output: Inkling's relative
+/// attention): what a key costs it does not hang on either.
+fn attends(op: &Operation) -> Option<(ValueId, ValueId)> {
+    if let Some(read) = reads(op) {
+        return Some((read.q, read.cache));
+    }
+    match op {
+        Operation::Attn(Attn::Paged {
+            q,
+            cache,
+            selection: None,
+            ..
+        }) => Some((*q, *cache)),
+        _ => None,
+    }
+}
+
 /// What a key an attention attends costs a row, all layers together: `(the
 /// flops, the kv bytes read)`. Four flops a query element (the scores'
 /// product and the values'), the widest query a kv row is read by (a row
@@ -135,13 +154,13 @@ pub fn width_of(trace: &Trace, value: ValueId) -> Result<u64> {
 pub fn attention_counts(trace: &Trace) -> Result<(u64, u64)> {
     let mut query = std::collections::BTreeMap::new();
     for node in &trace.nodes {
-        let Some(read) = reads(&node.op) else {
+        let Some((q, cache)) = attends(&node.op) else {
             continue;
         };
-        let Some(row) = row_of(trace, read.cache) else {
+        let Some(row) = row_of(trace, cache) else {
             continue;
         };
-        let width = width_of(trace, read.q)?;
+        let width = width_of(trace, q)?;
         let seat = query.entry(row).or_insert(0u64);
         *seat = (*seat).max(width);
     }
@@ -522,6 +541,22 @@ mod tests {
 
     fn paging() -> Paging {
         Paging::of(16, 64, 4, 16).expect("a page size of 16 spells geometry")
+    }
+
+    /// Inkling's attention scores take its relative bias and state their
+    /// log-sum-exp: each key its layers attend still costs flops and kv
+    /// bytes, which the fire estimate weighs a rung by.
+    #[test]
+    fn a_relative_attention_counts_its_keys() {
+        let name = "inkling2-mini-u4g64-nvfp4-mxfp8-kv-bf16";
+        let deployment = poem_compiler::catalog::deployment(name).expect("listed");
+        let trace = poem_compiler::catalog::lowered(
+            deployment.trace(poem_ir::Platform::Metal),
+            &deployment.deploy,
+        )
+        .expect("lowers");
+        let (flops, kv) = attention_counts(&trace).expect("counts");
+        assert!(flops > 0 && kv > 0, "flops {flops} and kv bytes {kv} a key");
     }
 
     #[test]
