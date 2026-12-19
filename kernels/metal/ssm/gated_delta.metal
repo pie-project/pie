@@ -318,7 +318,7 @@ template <typename T, int WIDTH, int KMAX>
   const size_t head = size_t(dv) * size_t(dk);
   device float* bank = pie_state_atom(rstate, map, ids, uint(hv), ulong(head));
   device float* carry =
-      work + (size_t(lane0 + r) * size_t(v_heads) + size_t(hv)) * head;
+      work + (size_t(r) * size_t(v_heads) + size_t(hv)) * head;
   // A lane that snapshots folds its own rows, none replayed.
   const device int* snap =
       snap_lane0 >= 0

@@ -703,6 +703,7 @@ pub fn rows_only(tokens: u32) -> ::engine::RungReplay {
         scratch: ::engine::ScratchBytes {
             slot_bytes: Vec::new(),
             lane_bytes: 0,
+            lane_cap: None,
             room_bytes: 0,
             pad: 1,
         },

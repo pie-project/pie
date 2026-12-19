@@ -794,6 +794,7 @@ mod tests {
             scratch: engine::ScratchBytes {
                 slot_bytes: vec![1],
                 lane_bytes: 0,
+                lane_cap: None,
                 room_bytes: 300,
                 pad: 1,
             },

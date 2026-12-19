@@ -957,6 +957,7 @@ mod tests {
             scratch: ::engine::ScratchBytes {
                 slot_bytes: vec![12288, 64, 4096, 12288, 128, 128, 8192, 8192],
                 lane_bytes: 262_144 * 4,
+                lane_cap: None,
                 room_bytes: 291_667_968,
                 pad: 256,
             },
