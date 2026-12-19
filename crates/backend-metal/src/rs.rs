@@ -868,9 +868,15 @@ pub struct Seat {
     pub page_bytes: u64,
     pub per_chunk: u32,
     pub ids: crate::store::pool::PageIds,
-    pub ext_in: Vec<Tensor>,
-    pub ext_out: Vec<Tensor>,
-    pub work: Tensor,
+    /// Each plane's extended rows, each region's and the work area, with
+    /// the bytes each takes of the span: bound by [`Seat::plane`],
+    /// [`Seat::region`] and [`Seat::work`] alone, which mark what the fire
+    /// maps ([`Seat::touched`]).
+    ext_in: Vec<(Tensor, (u64, u64))>,
+    ext_out: Vec<(Tensor, (u64, u64))>,
+    work: (Tensor, (u64, u64)),
+    /// What the fire's kernels were handed of the rs scratch.
+    taken: RefCell<Vec<(u64, u64)>>,
     pub rows_ext: u32,
     /// Each lane's [`page_table`] row, when every lane's rows fit one: a
     /// verify arm then reads the replayed rows from the buffer and lands the
@@ -950,13 +956,21 @@ impl Seat {
                 here
             })
             .collect();
-        let take = |slot: usize, row_bytes: u64, width: u32, dtype: Dtype| -> Result<Tensor> {
-            let bytes = rows * row_bytes;
-            Ok(Tensor::new(
-                handles.bind(scratch, base + slot_at[slot], bytes.max(4))?,
-                rows_ext.max(1),
-                width,
-                dtype,
+        let take = |slot: usize,
+                    row_bytes: u64,
+                    width: u32,
+                    dtype: Dtype|
+         -> Result<(Tensor, (u64, u64))> {
+            let bytes = (rows * row_bytes).max(4);
+            let at = base + slot_at[slot];
+            Ok((
+                Tensor::new(
+                    handles.bind(scratch, at, bytes)?,
+                    rows_ext.max(1),
+                    width,
+                    dtype,
+                ),
+                (at, bytes),
             ))
         };
         let mut ext_in = Vec::with_capacity(layout.planes.len());
@@ -968,12 +982,15 @@ impl Seat {
             ext_out.push(take(slot, region.row_bytes, region.width, region.dtype)?);
         }
         let work_lanes = layout.work_lanes(lane_count).max(1);
-        let work_bytes = u64::from(work_lanes) * layout.work_elems * 4;
-        let work = Tensor::new(
-            handles.bind(scratch, base + at, work_bytes.max(4))?,
-            work_lanes,
-            u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
-            Dtype::F32,
+        let work_bytes = (u64::from(work_lanes) * layout.work_elems * 4).max(4);
+        let work = (
+            Tensor::new(
+                handles.bind(scratch, base + at, work_bytes)?,
+                work_lanes,
+                u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
+                Dtype::F32,
+            ),
+            (base + at, work_bytes),
         );
         Ok(Seat {
             lanes,
@@ -993,6 +1010,7 @@ impl Seat {
             ext_in,
             ext_out,
             work,
+            taken: RefCell::new(Vec::new()),
             rows_ext,
             pages,
             page_ints,
@@ -1001,6 +1019,44 @@ impl Seat {
             ext: RefCell::new(HashMap::new()),
             prepped: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Plane `plane`'s extended rows, as a kernel binds them: what the fire
+    /// maps of them is what this hands out ([`Seat::touched`]).
+    #[must_use]
+    pub fn plane(&self, plane: usize) -> Tensor {
+        self.take(self.ext_in[plane])
+    }
+
+    /// Region `region`'s extended rows ([`Seat::plane`]'s, of a region).
+    #[must_use]
+    pub fn region(&self, region: usize) -> Tensor {
+        self.take(self.ext_out[region])
+    }
+
+    /// The work area, for a kernel that reads it ([`Seat::plane`]'s, of the
+    /// area).
+    #[must_use]
+    pub fn work(&self) -> Tensor {
+        self.take(self.work)
+    }
+
+    /// The lanes the work area holds ([`Layout::work_lanes`]).
+    #[must_use]
+    pub fn work_rows(&self) -> u32 {
+        self.work.0.rows
+    }
+
+    fn take(&self, (tensor, range): (Tensor, (u64, u64))) -> Tensor {
+        self.taken.borrow_mut().push(range);
+        tensor
+    }
+
+    /// What the fire's kernels were handed of the rs scratch, in the span's
+    /// view, merged and ascending: what the fire maps before it runs.
+    #[must_use]
+    pub fn touched(&self) -> Vec<(u64, u64)> {
+        crate::arena::merged(self.taken.borrow().clone())
     }
 
     /// The buffer of the plane `value` is read into, as a verify arm reads

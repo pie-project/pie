@@ -3950,6 +3950,11 @@ impl engine::frame::Shell for Shell {
         // What the fire touches of the carve is mapped before it runs.
         self.pools.touch(&prepared.touched)?;
         let walked = self.walk_once(&prepared)?;
+        // What its kernels were handed of the rs scratch, mapped before the
+        // frame is committed: the slots the fire's path binds, at its rows.
+        if let Some(seat) = prepared.bindings.rs.as_ref() {
+            self.pools.touch(&seat.touched())?;
+        }
         fire_trace(|| "forward-encoded".to_string());
         let profile = crate::encode::kernel_profile();
         if !profile.is_empty() {
