@@ -341,16 +341,16 @@ fn a_narrow_text_fire_fits_its_image_patches() {
     let fixture = fixture_from(deployment.trace(Platform::Metal), name);
     let block = fixture.trace.facts.image_block.expect("a patch block");
     // Leave room for the declared context beside the weights, but force a narrower fire.
-    let mut residency = Residency::default();
-    residency.device.budget = Some(344 << 20);
     let asked = 4096;
     let boot = DeviceBoot {
         top: Some(Top::EveryRung),
         measure: engine::rates::Measuring::Skip,
         ..DeviceBoot::default()
     };
-    let loaded = Metal::new(boot, contract_for)
-        .load(LoadRequest {
+    let load = |cap: u64| {
+        let mut residency = Residency::default();
+        residency.device.budget = Some(cap << 20);
+        Metal::new(boot.clone(), contract_for).load(LoadRequest {
             trace: fixture.trace.clone(),
             checkpoint: Checkpoint::Path(fixture.container.clone()),
             budgets: Budgets {
@@ -365,9 +365,16 @@ fn a_narrow_text_fire_fits_its_image_patches() {
             frames_in_flight: 1,
             steps: Default::default(),
         })
-        .expect("the miniature fits within the device budget");
+    };
+    let loaded = load(344).expect("the miniature fits within the device budget");
     let limits = loaded.caps.limits;
     assert!(limits.max_tokens < asked, "memory narrows the fire");
     assert_eq!(limits.max_patch_rows, block * block * limits.max_tokens);
     assert_eq!(limits.max_images, limits.max_patch_rows / 64);
+    let tight = load(310).expect("the default patch limit shrinks to fit");
+    assert!(
+        tight.caps.limits.max_patch_rows <= tight.caps.limits.max_tokens,
+        "the retried patch limit exceeds the fitted text width: {:?}",
+        tight.caps.limits
+    );
 }
