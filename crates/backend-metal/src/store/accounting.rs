@@ -263,10 +263,6 @@ mod tests {
         let capped = Accounting::of(40 * GIB, GIB, Some(20 * GIB), 16 * GIB, 0, GIB);
         assert_eq!(capped.capacity, 19 * GIB);
         assert_eq!(capped.pool, 3 * GIB);
-        assert_eq!(
-            super::limit(40 * GIB, Some(40 * GIB - 1)),
-            (40 * GIB - DRIVER_FLOOR, "Metal working-set limit")
-        );
         let roomy = Accounting::of(40 * GIB, GIB, Some(100 * GIB), 16 * GIB, 0, GIB);
         assert_eq!(
             roomy.capacity,

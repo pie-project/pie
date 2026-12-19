@@ -332,9 +332,7 @@ fn a_patch_rectangle_is_carved_at_the_compositions_own_patch_rows() {
 fn a_narrow_text_fire_fits_its_image_patches() {
     use super::a_refused_lane_is_refused_alone::contract_for;
     use super::a_scattered_pool_serves_the_same_logits::fixture_from;
-    use backend_metal::device::ctx::wired_limit;
-    use backend_metal::store::accounting::DRIVER_FLOOR;
-    use backend_metal::{Context, DeviceBoot, Metal, Top};
+    use backend_metal::{DeviceBoot, Metal, Top};
     use engine::Engine;
     use engine::load::{Budgets, Checkpoint, ContextFrom, LoadRequest, Residency};
     let _device = crate::device_alone();
@@ -342,13 +340,9 @@ fn a_narrow_text_fire_fits_its_image_patches() {
     let deployment = poem_compiler::catalog::deployment(name).expect("the vision miniature");
     let fixture = fixture_from(deployment.trace(Platform::Metal), name);
     let block = fixture.trace.facts.image_block.expect("a patch block");
-    let device = Context::bind().expect("the Metal device");
-    let limit = i64::try_from(wired_limit().unwrap_or(device.recommended_working_set())).unwrap();
     // Leave room for the declared context beside the weights, but force a narrower fire.
-    let room = Context::host_room().expect("the Metal device's available room");
-    let startup = u64::try_from(limit - room).unwrap() - DRIVER_FLOOR;
     let mut residency = Residency::default();
-    residency.device.budget = Some((344 << 20) + startup);
+    residency.device.budget = Some(344 << 20);
     let asked = 4096;
     let boot = DeviceBoot {
         top: Some(Top::EveryRung),
