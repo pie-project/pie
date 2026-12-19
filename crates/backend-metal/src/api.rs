@@ -984,6 +984,7 @@ impl Engine for Metal {
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
+        let fit_patches = budgets.max_patches.is_none() && !trace.facts.split_picture_rows;
         let mut cut: Option<engine::chunk::FitShort> = None;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
@@ -996,7 +997,7 @@ impl Engine for Metal {
             charge.admit()
         };
         let mut shell = loop {
-            let mut prepared = loop {
+            let (mut prepared, patch_rows) = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
                 let mut fitted = poem_compiler::fit_voxels(
                     &trace,
@@ -1023,14 +1024,14 @@ impl Engine for Metal {
                     ),
                     slots => slots,
                 };
-                let voxels = fitted.voxels;
+                let patch_rows = fitted.max_patches();
                 let boot = Boot {
                     trace: trace.clone(),
                     contract: &contract,
                     checkpoint: &path,
                     budget: bake_budgets(&budgets, &trace),
-                    patches: patch_ladder(&trace, &budgets),
-                    voxels,
+                    patches: fitted.patches,
+                    voxels: fitted.voxels,
                     profile: None::<DeviceProfile>,
                     page_size: budgets.page_size,
                     context: budgets.max_context,
@@ -1052,7 +1053,7 @@ impl Engine for Metal {
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || (!fits && fire_admission(0).is_err())
                 {
-                    break prepared;
+                    break (prepared, patch_rows);
                 }
                 tracing::warn!(
                     "the arena scratch for {} forward tokens ({} bytes) does not fit beside the \
@@ -1075,15 +1076,14 @@ impl Engine for Metal {
                 }
             }
 
-            fire_admission(scratch).map_err(fault)?;
-
             prepared.set_residency(
                 experts::Plan::default()
                     .with_weights_held(residency.weights_held)
                     .with_partition(self.tp.0, self.tp.1),
             );
             prepared.set_ane_cache(self.boot.cache.clone());
-            match prepared.load_for_runtime() {
+            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
                 // again at it: prepared again at the context it lays, so
@@ -1099,14 +1099,24 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) => {
-                    let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                    if narrower >= budgets.max_tokens {
-                        return Err(fault(Fault::FitShort(short)));
-                    }
+                Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
                     cut = Some(short);
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
+                }
+                Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
+                    if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
+                {
+                    // The default picture budget must leave room for chat state.
+                    let reduced = (patch_rows / 2)
+                        .min(budgets.max_tokens)
+                        .max(PATCH_LATTICE_FLOOR);
+                    tracing::warn!(
+                        patch_rows,
+                        reduced,
+                        "reducing picture patches to fit device memory"
+                    );
+                    budgets.max_patches = Some(reduced);
                 }
                 Err(other) => {
                     let mut error = fault(other);
