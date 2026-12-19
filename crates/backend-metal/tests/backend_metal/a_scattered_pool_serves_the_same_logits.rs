@@ -444,10 +444,18 @@ impl Default for Load {
 impl Load {
     /// `fixture` loaded under these settings.
     pub(super) fn boot(self, fixture: &Fixture) -> backend_metal::Result<Shell> {
+        self.boot_from(fixture, &fixture.container)
+    }
+
+    pub(super) fn boot_from(
+        self,
+        fixture: &Fixture,
+        checkpoint: &Path,
+    ) -> backend_metal::Result<Shell> {
         Shell::load(Boot {
             trace: fixture.trace.clone(),
             contract: &fixture.contract,
-            checkpoint: &fixture.container,
+            checkpoint,
             budget: self.budget,
             patches: None,
             voxels: None,
@@ -465,6 +473,13 @@ impl Load {
             measure: self.measure,
         })
     }
+}
+
+/// Read the room once so every load in a comparison has the same state budget.
+pub(super) fn comparison_pool_budget() -> u64 {
+    u64::try_from(backend_metal::Context::host_room().expect("the device's available room"))
+        .expect("the device has free memory")
+        / 2
 }
 
 pub(super) fn word(trace: &Trace, rows: u32) -> u64 {
@@ -809,7 +824,11 @@ fn check_placed(
 ) -> Vec<Vec<f32>> {
     let fixture = fixture(model);
     const STEPS: usize = 12;
-    let kv_budget = spread.as_ref().map(|spread| spread.kv_budget);
+    let kv_budget = Some(
+        spread
+            .as_ref()
+            .map_or_else(comparison_pool_budget, |spread| spread.kv_budget),
+    );
     let load = |fixture: &Fixture| {
         let residency = backend_metal::ResidencyPlan::default();
         Load {

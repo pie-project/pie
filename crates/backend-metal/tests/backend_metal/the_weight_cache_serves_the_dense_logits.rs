@@ -16,29 +16,21 @@ use backend_metal::{Boot, Lane, Shell};
 use engine::chunk::{Evacuation, ResidentWeight, WeightAtom, WeightKind, WeightResidency};
 use poem_compiler::Budget;
 
-use super::a_scattered_pool_serves_the_same_logits::{Fixture, argmax, fixture_of, same, word};
+use super::a_scattered_pool_serves_the_same_logits::{
+    Fixture, Load, argmax, comparison_pool_budget, fixture_of, same, word,
+};
 
 const PAGE: u32 = 16;
 const CONTEXT: u32 = 256;
 const SEATS: u32 = 4;
 const STEPS: usize = 12;
 
-fn load(fixture: &Fixture, whole: bool) -> Shell {
-    load_as(fixture, whole, false, &fixture.container)
-}
-
-/// The shell over `checkpoint`, told the runtime holds its weights where
-/// `held`.
-fn load_as(fixture: &Fixture, whole: bool, held: bool, checkpoint: &std::path::Path) -> Shell {
-    let residency = backend_metal::ResidencyPlan::default().with_weights_held(held);
+fn load(fixture: &Fixture) -> Shell {
     load_planned(
         fixture,
-        if whole {
-            residency.with_whole_weights()
-        } else {
-            residency
-        },
-        checkpoint,
+        backend_metal::ResidencyPlan::default(),
+        &fixture.container,
+        None,
     )
 }
 
@@ -47,27 +39,14 @@ fn load_planned(
     fixture: &Fixture,
     residency: backend_metal::ResidencyPlan,
     checkpoint: &std::path::Path,
+    kv_budget: Option<u64>,
 ) -> Shell {
-    Shell::load(Boot {
-        trace: fixture.trace.clone(),
-        contract: &fixture.contract,
-        checkpoint,
-        budget: Budget::new(SEATS, 256),
-        patches: None,
-        voxels: None,
-        profile: None,
-        page_size: PAGE,
-        context: CONTEXT,
-        context_fits: false,
-        slots: SEATS,
-        kv_budget: None,
-        allowance: engine::Allowance::WHOLE,
-        runahead: engine::runahead::Runahead::F1,
+    Load {
+        kv_budget,
         residency,
-        profiles: None,
-        top: backend_metal::Top::EveryRung,
-        measure: engine::rates::Measuring::Time,
-    })
+        ..Load::default()
+    }
+    .boot_from(fixture, checkpoint)
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
     .unwrap_or_else(|why| panic!("the shell loads: {why}"))
 }
@@ -136,19 +115,21 @@ fn lay(shell: &Shell, first: u32, keep: impl Fn(u32) -> bool) -> (Vec<ResidentWe
 
 /// A 150-token prefill and `STEPS` greedy decodes on seat 0: every logit
 /// row, and the tokens fed.
-fn serve(fixture: &Fixture, mode: Mode) -> (Vec<Vec<f32>>, u64) {
+fn serve(fixture: &Fixture, mode: Mode, pool_budget: u64) -> (Vec<Vec<f32>>, u64) {
     let told = matches!(mode, Mode::Seated { .. } | Mode::Reseated);
     let warm = matches!(mode, Mode::Seated { warm: true } | Mode::Reseated);
-    let mut shell = if told {
-        let checkpoint = if warm {
-            serving(fixture)
-        } else {
-            fixture.container.clone()
-        };
-        load_as(fixture, false, true, &checkpoint)
+    let checkpoint = if warm {
+        serving(fixture)
     } else {
-        load(fixture, mode == Mode::Whole)
+        fixture.container.clone()
     };
+    let residency = backend_metal::ResidencyPlan::default().with_weights_held(told);
+    let residency = if mode == Mode::Whole {
+        residency.with_whole_weights()
+    } else {
+        residency
+    };
+    let mut shell = load_planned(fixture, residency, &checkpoint, Some(pool_budget));
     assert_eq!(
         shell.weights_warm(),
         warm || is_serving(fixture),
@@ -364,7 +345,8 @@ fn check(model: &str) {
 }
 
 fn check_fixture(model: &str, fixture: &Fixture) {
-    let (whole, _) = serve(fixture, Mode::Whole);
+    let pool_budget = comparison_pool_budget();
+    let (whole, _) = serve(fixture, Mode::Whole, pool_budget);
     for mode in [
         Mode::Host,
         Mode::Resident,
@@ -375,7 +357,7 @@ fn check_fixture(model: &str, fixture: &Fixture) {
         Mode::Seated { warm: true },
         Mode::Reseated,
     ] {
-        let (got, _) = serve(fixture, mode);
+        let (got, _) = serve(fixture, mode, pool_budget);
         // A dropped shell gives the device back what it held, its
         // weight-cache tables in the residency set too: the next load
         // measures what the device holds before it as held outside.
@@ -422,7 +404,7 @@ fn experts(model: &str) {
         return;
     }
     let fixture = fixture_of(model, None);
-    let shell = load(&fixture, false);
+    let shell = load(&fixture);
     let facts = shell.pool_chunk_facts();
     drop(shell);
     assert!(
@@ -488,7 +470,7 @@ fn quantized(name: &str, kind: WeightKind) {
         return;
     }
     let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
-    let shell = load(&fixture, false);
+    let shell = load(&fixture);
     let facts = shell.pool_chunk_facts();
     drop(shell);
     assert!(
@@ -535,7 +517,12 @@ fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     if backend_metal::device::present() {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(NAME);
         for held in [false, true] {
-            let shell = load_as(&fixture, false, held, &fixture.container);
+            let shell = load_planned(
+                &fixture,
+                backend_metal::ResidencyPlan::default().with_weights_held(held),
+                &fixture.container,
+                None,
+            );
             let facts = shell.pool_chunk_facts();
             drop(shell);
             assert!(
@@ -636,6 +623,7 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
             &fixture,
             backend_metal::ResidencyPlan::default(),
             &fixture.container,
+            None,
         );
         assert!(
             claimed
@@ -650,6 +638,7 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
             &fixture,
             backend_metal::ResidencyPlan::default().with_unclaimed_weights(),
             &fixture.container,
+            None,
         );
         assert!(
             unclaimed.pool_chunk_facts().weights.is_empty(),
@@ -690,6 +679,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
             &fixture,
             backend_metal::ResidencyPlan::default(),
             &fixture.container,
+            None,
         );
         let read = whole.read_in_place();
         assert!(
@@ -709,6 +699,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
             &fixture,
             backend_metal::ResidencyPlan::default().with_window_ceiling(ceiling),
             &fixture.container,
+            None,
         );
         let read = cut.read_in_place();
         assert!(
