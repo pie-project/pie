@@ -2267,6 +2267,29 @@ pub(crate) static OPS: &[Op] = &[
         module: "ssm",
         name: "gated_delta",
         params: &[
+            "qkv", "z", "gates", "state", "k_heads", "v_heads", "k_dim", "v_dim",
+        ],
+        call: |a, heap| {
+            let qkv: Value = a.next()?;
+            let z: Value = a.next()?;
+            let gates: Value = a.next()?;
+            let state: ValueId = a.next()?;
+            let k_heads: u32 = a.next()?;
+            let v_heads: u32 = a.next()?;
+            let k_dim: u32 = a.next()?;
+            let v_dim: u32 = a.next()?;
+            result(
+                heap,
+                dsl("ssm.gated_delta", || {
+                    ops::ssm::gated_delta(&qkv, &z, &gates, state, k_heads, v_heads, k_dim, v_dim)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "ssm",
+        name: "gated_delta_product",
+        params: &[
             "qkv",
             "z",
             "gates",
@@ -2286,11 +2309,10 @@ pub(crate) static OPS: &[Op] = &[
             let v_heads: u32 = a.next()?;
             let k_dim: u32 = a.next()?;
             let v_dim: u32 = a.next()?;
-            let householder: Option<u32> = a.next()?;
-            let householder = householder.unwrap_or(1);
+            let householder: u32 = a.next()?;
             result(
                 heap,
-                dsl("ssm.gated_delta", || {
+                dsl("ssm.gated_delta_product", || {
                     ops::ssm::gated_delta_product(
                         &qkv,
                         &z,
