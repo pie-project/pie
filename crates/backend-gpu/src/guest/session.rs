@@ -62,6 +62,21 @@ pub fn instance_table_sizes(
     sizes
 }
 
+/// The values of a stage that lie in its heap, which a bind checks lie
+/// inside it: every value but those read where they lie
+/// ([`eta_compiler::codegen::wgsl_rows`]), which take no bytes of it, and
+/// the seated output, whose rows lie in the seat. Their descriptors
+/// still state the plane they stand for, which can be larger than the
+/// stage's heap.
+#[must_use]
+pub fn heap_values(plan: &eta_compiler::codegen::launch::LaunchStagePlan, count: u32) -> Vec<u32> {
+    let rows = eta_compiler::codegen::wgsl_rows::Rows::of(plan);
+    let seated = rows.seated(plan);
+    (0..count)
+        .filter(|&value| rows.read_in_place(value).is_none() && Some(value) != seated)
+        .collect()
+}
+
 /// A stage's step records, `stride` apart, in dispatch order, each with its
 /// node's area of `areas` (`StageTables::areas`) and the instance's
 /// `bases`.
