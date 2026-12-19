@@ -128,6 +128,13 @@ def max_pass_rows() -> int:
     The most rows one pass may bind, across all its lanes. Static.
     """
     raise NotImplementedError
+def max_picture_blocks() -> int:
+    """
+    The most blocks (one token each) one picture's run may carry: the
+    engine's patch limit over a block's patches and, where no fire may
+    hold part of a picture, its widest fire. 0 when nothing bounds it.
+    """
+    raise NotImplementedError
 def output_vocab_size() -> int:
     """
     Logits/output dimension (= hf_config.vocab_size). May EXCEED the

@@ -102,6 +102,11 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(u32::try_from(limits.max_forward_tokens).unwrap_or(u32::MAX))
     }
 
+    async fn max_picture_blocks(&mut self) -> Result<u32> {
+        // Where no picture fits, one block: the cut refuses it by name.
+        Ok(super::media::picture_blocks().unwrap_or(1))
+    }
+
     async fn output_vocab_size(&mut self) -> Result<u32> {
         Ok(model::model().vocab_size())
     }
