@@ -289,12 +289,14 @@ impl Context {
     /// The Metal limit, startup charge, and whether the charge is system-wide.
     pub(crate) fn load_memory(&self) -> ((u64, u64), bool) {
         #[cfg(target_vendor = "apple")]
-        let in_use = super::iokit::gpu_system_in_use();
+        let (held, system_reading) = {
+            let in_use = super::iokit::gpu_system_in_use();
+            (in_use.unwrap_or_else(|| self.allocated()), in_use.is_some())
+        };
         #[cfg(not(target_vendor = "apple"))]
-        let in_use = None;
+        let (held, system_reading) = (self.allocated(), false);
         let limit = wired_limit().unwrap_or(self.working_set);
-        let held = in_use.unwrap_or_else(|| self.allocated());
-        ((limit, held), in_use.is_some())
+        ((limit, held), system_reading)
     }
 
     /// The bytes this device holds for the process now
