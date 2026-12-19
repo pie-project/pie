@@ -417,6 +417,7 @@ pub(super) struct Load {
     pub(super) context: u32,
     pub(super) slots: u32,
     pub(super) kv_budget: Option<u64>,
+    pub(super) allowance: engine::Allowance,
     pub(super) runahead: engine::runahead::Runahead,
     pub(super) residency: backend_metal::ResidencyPlan,
     pub(super) profiles: Option<PathBuf>,
@@ -431,6 +432,7 @@ impl Default for Load {
             context: CONTEXT,
             slots: SEATS,
             kv_budget: None,
+            allowance: engine::Allowance::WHOLE,
             runahead: engine::runahead::Runahead::F1,
             residency: backend_metal::ResidencyPlan::default(),
             profiles: None,
@@ -442,10 +444,18 @@ impl Default for Load {
 impl Load {
     /// `fixture` loaded under these settings.
     pub(super) fn boot(self, fixture: &Fixture) -> backend_metal::Result<Shell> {
+        self.boot_from(fixture, &fixture.container)
+    }
+
+    pub(super) fn boot_from(
+        self,
+        fixture: &Fixture,
+        checkpoint: &Path,
+    ) -> backend_metal::Result<Shell> {
         Shell::load(Boot {
             trace: fixture.trace.clone(),
             contract: &fixture.contract,
-            checkpoint: &fixture.container,
+            checkpoint,
             budget: self.budget,
             patches: None,
             voxels: None,
@@ -455,7 +465,7 @@ impl Load {
             context_fits: false,
             slots: self.slots,
             kv_budget: self.kv_budget,
-            allowance: engine::Allowance::WHOLE,
+            allowance: self.allowance,
             runahead: self.runahead,
             residency: self.residency,
             profiles: self.profiles,
@@ -463,6 +473,26 @@ impl Load {
             measure: self.measure,
         })
     }
+}
+
+pub(super) fn comparison_pool_budget() -> u64 {
+    u64::try_from(backend_metal::Context::host_room().expect("the device's available room"))
+        .expect("the device has free memory")
+        / 2
+}
+
+pub(super) fn match_pool(load: impl Fn(u64) -> Shell, budget: u64, target: u32) -> Shell {
+    let mut shell = load(budget);
+    let layout = shell.pool_layout();
+    if target != layout.total_chunks {
+        let delta = i64::from(target) - i64::from(layout.total_chunks);
+        let bytes = layout.chunk_bytes as i64;
+        drop(shell);
+        shell = load(budget.checked_add_signed(delta * bytes).unwrap());
+    }
+    let actual = shell.pool_layout().total_chunks;
+    assert_eq!(actual, target, "matched pool size");
+    shell
 }
 
 pub(super) fn word(trace: &Trace, rows: u32) -> u64 {
@@ -807,8 +837,10 @@ fn check_placed(
 ) -> Vec<Vec<f32>> {
     let fixture = fixture(model);
     const STEPS: usize = 12;
-    let kv_budget = spread.as_ref().map(|spread| spread.kv_budget);
-    let load = |fixture: &Fixture| {
+    let budget = spread
+        .as_ref()
+        .map_or_else(comparison_pool_budget, |spread| spread.kv_budget);
+    let load = |budget| {
         let residency = backend_metal::ResidencyPlan::default();
         Load {
             residency: match chunk {
@@ -816,10 +848,10 @@ fn check_placed(
                 None => residency,
             },
             profiles: Some(profiles.path()),
-            kv_budget,
+            kv_budget: Some(budget),
             ..Load::default()
         }
-        .boot(fixture)
+        .boot(&fixture)
         .and_then(|mut shell| shell.raise_whole().map(|()| shell))
         .unwrap_or_else(|why| panic!("the shell loads: {why}"))
     };
@@ -827,12 +859,12 @@ fn check_placed(
     // the pool's in one: the second starts at segment `above`.
     let (_over, above) = match &spread {
         Some(spread) => {
-            let facts = load(&fixture).pool_chunk_facts();
+            let facts = load(budget).pool_chunk_facts();
             let per = facts.segments.max.div_ceil(spread.buffers);
             let over = OverBuffers::segments(
                 u64::from(per) * u64::from(facts.segment_chunks) * facts.chunk_bytes,
             );
-            let facts = load(&fixture).pool_chunk_facts();
+            let facts = load(budget).pool_chunk_facts();
             let buffers = facts.total_chunks.div_ceil(per * facts.segment_chunks);
             assert!(
                 (2..=spread.buffers).contains(&buffers),
@@ -843,7 +875,7 @@ fn check_placed(
         None => (None, 0),
     };
 
-    let mut shell = load(&fixture);
+    let mut shell = load(budget);
     let facts = shell.pool_chunk_facts();
     facts.validate().expect("the facts hang together");
     assert!(facts.shapes.iter().all(|s| s.pinned.is_none()));
@@ -860,7 +892,7 @@ fn check_placed(
 
     // Scattered over a segment of their own above the seats' runs, then
     // evacuated below it and that segment given back, mid-decode.
-    let mut shell = load(&fixture);
+    let mut shell = match_pool(load, budget, facts.total_chunks);
     let facts = shell.pool_chunk_facts();
     let layout = shell.pool_layout();
     let segment = facts.segment_chunks;

@@ -91,10 +91,8 @@ pub(crate) fn gpu_cores() -> Option<u32> {
     }
 }
 
-/// The system memory the AGX driver has allocated for every process on the
-/// GPU, in bytes (`PerformanceStatistics`' `Alloc system memory`), or
-/// `None` when the registry does not say.
-pub(crate) fn gpu_system_allocated() -> Option<u64> {
+/// System GPU memory in use, including this process.
+pub(crate) fn gpu_system_in_use() -> Option<u64> {
     // SAFETY: as in `gpu_cores`; the statistics dictionary and every key
     // created here are released here, and the value read from the
     // dictionary is borrowed from it (Get rule), not released.
@@ -109,8 +107,8 @@ pub(crate) fn gpu_system_allocated() -> Option<u64> {
         }
         let stats_key =
             CFStringCreateWithCString(std::ptr::null(), c"PerformanceStatistics".as_ptr(), UTF8);
-        let alloc_key =
-            CFStringCreateWithCString(std::ptr::null(), c"Alloc system memory".as_ptr(), UTF8);
+        let memory_key =
+            CFStringCreateWithCString(std::ptr::null(), c"In use system memory".as_ptr(), UTF8);
         let mut found = None;
         loop {
             let service = IOIteratorNext(iterator);
@@ -123,7 +121,7 @@ pub(crate) fn gpu_system_allocated() -> Option<u64> {
                 continue;
             }
             if CFGetTypeID(stats) == CFDictionaryGetTypeID() {
-                let value = CFDictionaryGetValue(stats, alloc_key);
+                let value = CFDictionaryGetValue(stats, memory_key);
                 let mut bytes: i64 = 0;
                 if !value.is_null()
                     && CFGetTypeID(value) == CFNumberGetTypeID()
@@ -137,7 +135,7 @@ pub(crate) fn gpu_system_allocated() -> Option<u64> {
                 break;
             }
         }
-        for key in [stats_key, alloc_key] {
+        for key in [stats_key, memory_key] {
             if !key.is_null() {
                 CFRelease(key);
             }
