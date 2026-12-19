@@ -116,6 +116,7 @@ pattern_def(
 # `[gate | up]` plane between them.
 pattern_def(
     symbol = "fused.matmul_glu",
+    form = "interleaved",
     patterns = _MATMUL_GLU_ALTS,
     ins = ["act", "w", "in_s", "sc"],
     outs = ["y"],
@@ -222,6 +223,7 @@ def _metal_matmul_glu_bf16(call, dev):
 
 kernel(
     "fused.matmul_glu",
+    form = "interleaved",
     target = "metal",
     stage = "pre",
     unconditional = True,
