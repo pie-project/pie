@@ -6,6 +6,7 @@
 //! `sync_for_host` drained the queue, so every earlier part has landed.
 
 use crate::store::Pools;
+use engine::chunk::ShapeId;
 
 /// [`crate::run::ExpertFill`] over a load's pools.
 pub(crate) struct PoolFill<'a> {
@@ -43,11 +44,11 @@ impl crate::run::ExpertFill for PoolFill<'_> {
         Ok(())
     }
 
-    fn rows(&self, param: usize) -> Option<u64> {
+    fn rows(&self, param: usize) -> Option<(u64, ShapeId)> {
         self.pools
             .row_bank(param)
             .filter(|bank| bank.ring)
-            .map(|bank| bank.rows)
+            .map(|bank| (bank.rows, bank.cache))
     }
 
     fn fill_rows(&self, param: usize, ids: &[i32]) -> Result<(), String> {
