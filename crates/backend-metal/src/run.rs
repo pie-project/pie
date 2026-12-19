@@ -3,6 +3,7 @@ use crate::kernels_metal::linear::moe::RoutedScratch;
 use crate::kernels_metal::{
     Bank, Ctx, DecodePlan, KvPool, PrefillPlan, RaggedTensor, RecurrentPool, Tensor,
 };
+use engine::chunk::ShapeId;
 use poem_exec::fire::At;
 use poem_ir::{Def, Dim, GeomKind, Node, RuntimeInput, StructKind, Ty, ValueDecl, ValueId};
 use poem_ir::{NormAxis, NormWeight};
@@ -250,9 +251,8 @@ pub(crate) trait ExpertFill {
     /// a select whose routes name none finds every expert seated and need
     /// not wait on the fill.
     fn vacant(&self, param: usize) -> Option<u64>;
-    /// The rows of table `param`, where a gather must have the rows its ids
-    /// name seated first (a ring-filled table); `None` otherwise.
-    fn rows(&self, param: usize) -> Option<u64>;
+    /// The row count and cache of ring-filled table `param`, or `None`.
+    fn rows(&self, param: usize) -> Option<(u64, ShapeId)>;
     /// Seats the blocks of table `param` the rows `ids` name, refusing by
     /// name where any is left without a slot.
     fn fill_rows(&self, param: usize, ids: &[i32]) -> std::result::Result<(), String>;
@@ -279,7 +279,7 @@ pub(crate) fn seat_routed(
 
 #[cfg(test)]
 mod seat_tests {
-    use super::{ExpertFill, seat_routed};
+    use super::{At, ExpertFill, LastFill, ShapeId, ValueId, seat_routed};
 
     /// A fill that seats every expert but `drops`.
     struct Fill {
@@ -299,7 +299,7 @@ mod seat_tests {
         fn vacant(&self, _: usize) -> Option<u64> {
             None
         }
-        fn rows(&self, _: usize) -> Option<u64> {
+        fn rows(&self, _: usize) -> Option<(u64, ShapeId)> {
             None
         }
         fn fill_rows(&self, _: usize, _: &[i32]) -> std::result::Result<(), String> {
@@ -317,6 +317,32 @@ mod seat_tests {
         );
         // An expert the fire does not route to is not asked after.
         assert!(seat_routed(&Fill { drops: Some(4) }, 7, &[1, 3, 6]).is_ok());
+
+        let last = LastFill::default();
+        let place = At::new();
+        let ids = ValueId(3);
+        for cache in [ShapeId(7), ShapeId(8)] {
+            assert!(!last.seen(&place, ids, Some(cache)));
+            assert!(last.seen(&place, ids, Some(cache)));
+        }
+    }
+}
+
+type FillKey = (ValueId, Option<ShapeId>, u32, u32, bool);
+
+#[derive(Default)]
+struct LastFill(std::cell::Cell<Option<FillKey>>);
+
+impl LastFill {
+    fn seen(&self, place: &At, ids: ValueId, cache: Option<ShapeId>) -> bool {
+        let key = (
+            ids,
+            cache,
+            place.region.get(),
+            place.run.get(),
+            place.tail.get(),
+        );
+        self.0.replace(Some(key)) == Some(key)
     }
 }
 
@@ -363,10 +389,9 @@ pub struct Run<'c> {
     /// What seats a routed bank's experts by this fire's routes
     /// ([`ExpertFill`]); `None` where the pool seats every expert.
     expert_fill: Option<&'c dyn ExpertFill>,
-    /// The routes (value, region, run, tail) whose experts were seated last:
-    /// a slot holds every bank of its layer, so the layer's other selects
-    /// over the same routes need no second readback.
-    seated_routes: std::cell::Cell<Option<(u32, u32, u32, bool)>>,
+    /// The last ids seated at a walk position, keyed by the cache for tables.
+    /// A routed slot holds every expert bank of its layer.
+    last_fill: LastFill,
     /// The tensor-parallel group this walk's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<&'c crate::tp::TpGroup>,
@@ -437,7 +462,7 @@ pub(crate) enum Held {
     /// A routed bank's experts: the routes of its select.
     Routed,
     /// A table's rows: ids of its gather, read past its band's `first` row.
-    Rows { first: i32 },
+    Rows { first: i32, cache: ShapeId },
 }
 
 /// The values a segment launch landed at `rows` of region `region` ahead of
@@ -607,7 +632,7 @@ impl<'c> Run<'c> {
             host_comm: None,
             host_staging: None,
             expert_fill: None,
-            seated_routes: std::cell::Cell::new(None),
+            last_fill: LastFill::default(),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -680,16 +705,9 @@ impl<'c> Run<'c> {
         self.expert_fill
     }
 
-    /// Marks `routes` seated at the walk's place, answering whether they
-    /// already were (see `seated_routes`).
-    pub(crate) fn seat_once(&self, routes: ValueId) -> bool {
-        let key = (
-            routes.0,
-            self.place.region.get(),
-            self.place.run.get(),
-            self.place.tail.get(),
-        );
-        self.seated_routes.replace(Some(key)) == Some(key)
+    /// Marks `ids` seated here, answering whether they already were.
+    pub(crate) fn seat_once(&self, ids: ValueId, cache: Option<ShapeId>) -> bool {
+        self.last_fill.seen(self.place, ids, cache)
     }
 
     /// A shared (host-visible) buffer of at least `bytes`, bound: the handle
@@ -883,7 +901,7 @@ impl<'c> Run<'c> {
             .iter()
             .map(|b| i32::from_le_bytes(*b))
             .collect();
-        if let Held::Rows { first } = held.held {
+        if let Held::Rows { first, .. } = held.held {
             let picked: Vec<i32> = picked.iter().map(|id| id.saturating_sub(first)).collect();
             return fill.fill_rows(held.param, &picked).map_err(fault);
         }

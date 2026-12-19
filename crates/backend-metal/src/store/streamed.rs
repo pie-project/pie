@@ -206,19 +206,17 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
         .filter(|&at| {
             let param = &trace.params[at];
             matches!(classes[at], Residency::Rows(_))
-                && matches!(
-                    param.dtype,
-                    Dtype::Bf16 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64
-                )
+                && (param.dtype == Dtype::Bf16 || affine_rows(param.dtype))
                 && param.shape.len() == 2
                 && read_only_by(trace, at, |op| {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
                         scales: None,
-                        concat: false,
+                        concat,
                         vocab,
                         ..
-                    }) if u64::from(*vocab) == param.shape[0])
+                    }) if u64::from(*vocab) == param.shape[0]
+                        && (!*concat || affine_rows(param.dtype)))
                 })
         })
         .collect();
@@ -235,6 +233,11 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
     tables.extend(companions);
     tables.sort_unstable();
     tables
+}
+
+fn affine_rows(dtype: poem_ir::Dtype) -> bool {
+    use poem_ir::Dtype::{U4g32, U4g64, U8g64};
+    matches!(dtype, U4g32 | U4g64 | U8g64)
 }
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
@@ -363,7 +366,7 @@ pub fn resident_demand(trace: &Trace, recipe: &ChunkRecipe, plane_bytes: &[u64])
         .sum();
     let floor: u64 = shapes
         .iter()
-        .map(|shape| u64::from(shape.floor) * shape.slot_bytes)
+        .map(|s| s.minimum_bytes(recipe.chunk_bytes))
         .sum();
     let streamable: u64 = streamed.iter().map(|&at| aligned(at)).sum();
     (kept + floor, streamable)
@@ -551,6 +554,8 @@ pub struct Shape {
     /// The atoms: row blocks, or every layer's experts.
     pub count: u32,
     pub floor: u32,
+    /// Hashed affine tables keep only their own ring slots.
+    pub(super) floor_only: bool,
     /// Slots an expert is cut into (1 for rows): atom `group * pieces +
     /// piece`.
     pub pieces: u32,
@@ -569,11 +574,12 @@ impl Shape {
     pub fn of(trace: &Trace, recipe: &ChunkRecipe) -> Vec<Shape> {
         let mut out = Vec::new();
         let rows = streamed_rows(trace);
+        let classes = poem_ir::residency::residency(trace);
         for slot in &recipe.weights {
             if slot.kind != poem_compiler::chunk::WeightKind::Rows || slot.pieces != 1 {
                 continue;
             }
-            if let Some(shape) = Shape::rows(trace, recipe, slot, &rows, out.len()) {
+            if let Some(shape) = Shape::rows(trace, recipe, slot, &rows, &classes, out.len()) {
                 out.push(shape);
             }
         }
@@ -601,6 +607,7 @@ impl Shape {
         recipe: &ChunkRecipe,
         slot: &poem_compiler::chunk::WeightSlot,
         streamed: &[usize],
+        classes: &[poem_ir::residency::Residency],
         at: usize,
     ) -> Option<Shape> {
         let [bank] = slot.banks.as_slice() else {
@@ -608,7 +615,18 @@ impl Shape {
         };
         let params: Vec<usize> = bank.params.iter().map(|&p| p as usize).collect();
         let rows = bank.atoms;
-        let block_rows = u32::try_from(slot.atoms_per_slot).ok()?;
+        let hashed = params.first().is_some_and(|&p| {
+            params.len() == 3
+                && affine_rows(trace.params[p].dtype)
+                && matches!(classes[p], poem_ir::residency::Residency::Rows(rows) if rows.hashed)
+        });
+        // Qwen4 35B A3B's hashed rows use power-of-two blocks of at least 4 KiB.
+        let (mut per, mut slot_bytes) = (slot.atoms_per_slot, slot.bytes);
+        if hashed {
+            per = 4096u64.div_ceil(slot.atom_bytes.max(1)).next_power_of_two();
+            slot_bytes = (per * slot.atom_bytes).next_multiple_of(recipe.profile.align());
+        }
+        let block_rows = u32::try_from(per).ok()?;
         if params.is_empty()
             || block_rows == 0
             || rows == 0
@@ -644,16 +662,17 @@ impl Shape {
             });
             used += stride;
         }
-        if used > slot.bytes || slot.bytes > recipe.chunk_bytes {
+        if used > slot_bytes || slot_bytes > recipe.chunk_bytes {
             return None;
         }
         Some(Shape {
             id: ShapeId(WEIGHTS + u32::try_from(at).ok()?),
             kind: WeightKind::Rows,
-            slot_bytes: slot.bytes,
-            per_chunk: u32::try_from(recipe.chunk_bytes / slot.bytes).ok()?.max(1),
+            slot_bytes,
+            per_chunk: u32::try_from(recipe.chunk_bytes / slot_bytes).ok()?.max(1),
             count: blocks,
             floor: u32::try_from(slot.floor).unwrap_or(u32::MAX).min(blocks),
+            floor_only: hashed,
             pieces: 1,
             name: Shape::named(trace, params.iter().copied()),
             planes,
@@ -762,10 +781,41 @@ impl Shape {
             per_chunk: u32::try_from(recipe.chunk_bytes / slot.bytes).ok()?.max(1),
             count,
             floor: u32::try_from(slot.floor).unwrap_or(u32::MAX).min(count),
+            floor_only: false,
             pieces,
             name: Shape::named(trace, planes.iter().map(|plane| plane.param)),
             planes,
         })
+    }
+
+    pub(crate) fn minimum_bytes(&self, chunk_bytes: u64) -> u64 {
+        if self.kind == WeightKind::Rows {
+            let whole = u64::from(self.count.div_ceil(self.per_chunk)) * chunk_bytes;
+            let payload = self.preferred_ring_bytes(chunk_bytes).unwrap_or(whole);
+            Cache::table_bytes_for(self) + self.row_index_bytes() + payload
+        } else {
+            u64::from(self.floor) * self.slot_bytes
+        }
+    }
+
+    pub(crate) fn preferred_ring_bytes(&self, chunk_bytes: u64) -> Option<u64> {
+        let whole = u64::from(self.count.div_ceil(self.per_chunk)) * chunk_bytes;
+        let ring = Cache::ring_bytes_for(self) + self.row_ring_host_bytes();
+        (self.kind != WeightKind::Rows || Cache::rings_only(self) || ring < whole).then_some(ring)
+    }
+
+    pub(crate) fn row_index_bytes(&self) -> u64 {
+        match self.kind {
+            WeightKind::Rows => 8 * u64::from(self.count),
+            WeightKind::Expert => 0,
+        }
+    }
+
+    pub(crate) fn row_ring_host_bytes(&self) -> u64 {
+        if self.kind != WeightKind::Rows {
+            return 0;
+        }
+        20 * u64::from(self.count) + 17 * u64::from(Cache::ring_slots(self))
     }
 
     #[must_use]
@@ -1000,8 +1050,8 @@ pub struct Cache {
 /// slot an atom no ring slot holds is addressed to; past the floor, the
 /// slots of pool chunks the runtime lends it (`WeightShape::lendable`):
 /// ring slot `floor + k` is lent slot ref `lent[k]`, or none where that
-/// slot was taken back. The ring is a cache over all of them, the least
-/// recently read evicted ([`Ring::reserve`]).
+/// slot was taken back. The ring is a cache over all of them;
+/// [`Ring::reserve`] says which atom a miss evicts.
 #[derive(Debug)]
 struct CacheRing {
     ring: std::cell::RefCell<Ring>,
@@ -1460,13 +1510,12 @@ impl Cache {
         shape.planes.iter().any(|plane| plane.share.is_some())
     }
 
-    /// The slots of pool chunks this ring-filled cache can take on loan
-    /// past its floor: every atom its floor does not hold (0 for a cache
-    /// the runtime names).
+    /// The slots of pool chunks this cache can take on loan past its floor.
     #[must_use]
     pub fn lendable(&self) -> u32 {
         self.ring
             .as_ref()
+            .filter(|_| !self.shape.floor_only)
             .map_or(0, |ring| self.shape.count.saturating_sub(ring.floor))
     }
 
@@ -1488,6 +1537,9 @@ impl Cache {
     /// or [`Cache::ring_relend`] does it for the unseated atoms alone. No
     /// commit that read a slot given back is in flight.
     pub fn ring_lend(&mut self, lent: &[u32]) -> Vec<u32> {
+        if self.shape.floor_only {
+            return Vec::new();
+        }
         let Some(ring) = &mut self.ring else {
             return Vec::new();
         };
@@ -1632,7 +1684,8 @@ impl Cache {
         };
         // The mutable borrow reserves the selected slots until the fill returns.
         let mut slots = ring.ring.borrow_mut();
-        let seated = match slots.reserve(atoms, seq, landed) {
+        let in_turn = self.shape.kind == WeightKind::Rows;
+        let seated = match slots.reserve(atoms, seq, landed, in_turn) {
             Ok(seated) => seated,
             Err(short) => return Ok(Err(short)),
         };
@@ -1959,11 +2012,18 @@ impl Ring {
     /// a slot held evicted. Answers each newly seated `(atom, slot,
     /// evicted)` for the caller to fill and address. All or nothing: a
     /// short ring changes nothing.
+    ///
+    /// `in_turn` (a row-streamed table) takes the first free slots from
+    /// `next` on, whatever they hold. A table has close to a million slots
+    /// and a token reads a few small rows of it: weighing every slot costs
+    /// more than the rows it saves, and a row read often is evicted at most
+    /// once a round, then read again.
     fn reserve(
         &mut self,
         atoms: &[u32],
         seq: u64,
         landed: u64,
+        in_turn: bool,
     ) -> std::result::Result<Vec<(u32, u32, Option<u32>)>, RingShort> {
         let mut named: Vec<u32> = atoms
             .iter()
@@ -1972,13 +2032,6 @@ impl Ring {
             .collect();
         named.sort_unstable();
         named.dedup();
-        let slots = self.live_slots();
-        if named.len() > slots as usize {
-            return Err(RingShort::Never {
-                named: u32::try_from(named.len()).unwrap_or(u32::MAX),
-                slots,
-            });
-        }
         let kept: std::collections::BTreeSet<u32> = named
             .iter()
             .filter_map(|&atom| self.slot_of(atom))
@@ -2004,9 +2057,8 @@ impl Ring {
         // read would evict each atom just before its next read; and of atoms
         // due alike, the ones the routes name most.
         // No held atom is worth less than an empty slot, so the walk stops
-        // once it has an empty slot for every missing atom: a ring warmed
-        // from the file, or one larger than its reads, is not walked whole
-        // for each commit.
+        // once it has an empty slot for every missing atom. `in_turn` counts
+        // every free slot as an empty one.
         let count = self.holder.len();
         let mut free: Vec<(f64, usize, usize)> = Vec::new();
         let mut oldest = u64::MAX;
@@ -2022,8 +2074,8 @@ impl Ring {
             }
             if self.used[slot] <= landed {
                 let worth = match self.holder[slot] {
-                    Some(atom) => self.worth(atom, seq),
-                    None => {
+                    Some(atom) if !in_turn => self.worth(atom, seq),
+                    _ => {
                         empty += 1;
                         -1.0
                     }
@@ -2034,6 +2086,13 @@ impl Ring {
             }
         }
         if free.len() < missing.len() {
+            let slots = self.live_slots();
+            if named.len() > slots as usize {
+                return Err(RingShort::Never {
+                    named: u32::try_from(named.len()).unwrap_or(u32::MAX),
+                    slots,
+                });
+            }
             return Err(RingShort::Wait { until: oldest });
         }
         let order = |a: &(f64, usize, usize), b: &(f64, usize, usize)| {
@@ -2143,7 +2202,7 @@ mod ring {
             seq: u64,
             landed: u64,
         ) -> std::result::Result<Vec<(u32, u32, Option<u32>)>, RingShort> {
-            let seated = self.reserve(atoms, seq, landed)?;
+            let seated = self.reserve(atoms, seq, landed, false)?;
             self.finish(&seated, seq, true);
             Ok(seated)
         }
@@ -2292,6 +2351,27 @@ mod ring {
         assert_eq!(seated[0].2, Some(7));
         // The atoms read again stayed.
         assert!([0, 2, 3].iter().all(|&atom| ring.slot_of(atom).is_some()));
+    }
+
+    /// A table's rows take the slots in turn: past a slot this commit reads
+    /// and one a commit in flight reads, whatever the others are worth.
+    #[test]
+    fn a_tables_rows_take_the_free_slots_in_turn() {
+        let mut ring = Ring::new(4, 10);
+        let mut seat = |atoms: &[u32], seq, landed| {
+            let seated = ring.reserve(atoms, seq, landed, true)?;
+            ring.finish(&seated, seq, true);
+            Ok(seated)
+        };
+        seat(&[0, 1, 2, 3], 1, 0).expect("empty slots");
+        seat(&[0], 2, 1).expect("a hit");
+        // Slot 0 goes first though its atom is read most; 1 is this commit's.
+        let seated = seat(&[1, 7], 3, 2).expect("landed");
+        assert_eq!(seated, vec![(7, 0, Some(0))]);
+        // Commit 3 in flight still reads slots 0 and 1.
+        let seated = seat(&[8, 9], 4, 2).expect("two free");
+        assert_eq!(seated, vec![(8, 2, Some(2)), (9, 3, Some(3))]);
+        assert_eq!(seat(&[5], 5, 2), Err(RingShort::Wait { until: 3 }));
     }
 
     #[test]

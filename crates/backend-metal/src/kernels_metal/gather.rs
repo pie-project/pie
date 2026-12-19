@@ -303,13 +303,14 @@ pub fn embed_concat_mb_4bit(
     ctx: &Ctx<'_>,
     ids: Tensor,
     table: Bank,
+    rows: Option<BankRows>,
     vocab: u32,
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let (slices, width) = concat_slices(OP, ids, y)?;
-    gather_mb_4bit(ctx, OP, ids, table, None, vocab, y, slices, width)
+    gather_mb_4bit(ctx, OP, ids, table, rows, vocab, y, slices, width)
 }
 
 pub fn split_qkv(

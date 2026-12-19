@@ -2640,17 +2640,15 @@ mod held_tables {
             .iter()
             .flat_map(|shape| shape.planes.iter().map(|plane| aligned(plane.param)))
             .sum();
-        let floor: u64 = shapes
-            .iter()
-            .map(|shape| u64::from(shape.floor) * shape.slot_bytes)
-            .sum();
+        let minimum = |shape: &Shape| shape.minimum_bytes(recipe.chunk_bytes);
+        let floor: u64 = shapes.iter().map(minimum).sum();
         assert_eq!(streamable, streamed);
         assert_eq!(held, whole - streamed + floor);
         let table: u64 = host.iter().map(|&p| aligned(p)).sum();
         let table_floor: u64 = shapes
             .iter()
             .filter(|shape| shape.planes.iter().any(|plane| host.contains(&plane.param)))
-            .map(|shape| u64::from(shape.floor) * shape.slot_bytes)
+            .map(minimum)
             .sum();
         assert!(
             held + table <= whole + table_floor,
