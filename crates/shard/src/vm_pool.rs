@@ -3136,7 +3136,7 @@ impl VmPool {
                 return self.last_pressure;
             }
             self.last_pressure_at = Some(std::time::Instant::now());
-            match source.sample() {
+            match source.sample_beside(|| engine.own_memory_in_use()) {
                 Ok(sample) => {
                     self.last_pressure_failed = false;
                     self.last_pressure = sample.pressure.clamp(0.0, 1.0);
@@ -3249,6 +3249,7 @@ impl VmPool {
             self.current_rung_idx = new_idx;
         }
         self.reclaim_to_budget(engine, events)?;
+        tracing::debug!(pressure, target_chunks, "shard applied memory budget");
         events.push(self.capacity_event(pressure as f32, host_room));
         Ok(())
     }
