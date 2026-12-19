@@ -3781,7 +3781,7 @@ impl LoadedPacks {
                                     None
                                 }
                             }
-                            BlasGemmKind::Fp8Block { .. } => None,
+                            BlasGemmKind::Fp8Block { .. } | BlasGemmKind::Glu => None,
                             BlasGemmKind::MxFp8 => {
                                 #[cfg(feature = "cuda")]
                                 {

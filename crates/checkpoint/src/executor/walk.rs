@@ -943,6 +943,10 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
 /// `bytes`, whole `in_bytes` blocks, mapped block for block into
 /// `out_bytes` blocks by `run` (given a run of source blocks and the output
 /// they land in), across the host's threads where there are many.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope; off wasm32 threads are the host's"
+)]
 fn par_blocks(
     bytes: &[u8],
     in_bytes: usize,
@@ -2241,10 +2245,6 @@ impl Walk<'_, '_> {
         Ok(out)
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
-    )]
     fn decode_bytes(
         &self,
         output: Option<BufferId>,
