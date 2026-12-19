@@ -176,7 +176,9 @@ pub fn verify_point_rows(
         "every proposal needs its residual draw"
     );
     for (j, &c) in chances.iter().enumerate() {
-        if uniform.uniform() >= f64::from(c) {
+        // An empty row can land a NaN chance, which must reject the proposal.
+        let accept = uniform.uniform() < f64::from(c);
+        if !accept {
             return Verdict {
                 kept: j,
                 next: residuals[j],
@@ -466,6 +468,10 @@ mod tests {
             text[..2].to_vec()
         }));
         assert!(gap < TOLERANCE, "{gap}");
+        assert_eq!(
+            verify_point_rows(&[f32::NAN], &[0], 2, &mut uniform),
+            Verdict { kept: 0, next: 0 }
+        );
     }
 
     #[test]
@@ -514,7 +520,12 @@ mod tests {
 
     /// The interpreter's run of `point_rows` over fixed logits: each step's
     /// chances, and each row's draw, over `steps` steps of one Gumbel stream.
-    fn landed(logits: &[f32], proposals: [i32; 3], steps: usize) -> (Vec<f32>, Vec<[u32; 3]>) {
+    fn landed(
+        logits: &[f32],
+        proposals: [i32; 3],
+        steps: usize,
+        knobs: impl Fn() -> eta_dsl::sampler::Knobs + 'static,
+    ) -> (Vec<f32>, Vec<[u32; 3]>) {
         use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
         use eta_dsl::eta::registry::{Axis, EngineCaps, OutputDecl};
         use eta_dsl::eta::validate::bind;
@@ -552,7 +563,8 @@ mod tests {
             positions.put(positions.take());
             let r = rng.take();
             let logits = reshape(intrinsics::output(0, "logits"), [ROWS, vocab]);
-            let (c, d) = point_rows(&logits, &props.read(), ROWS, vocab, &r);
+            let sampling = eta_dsl::sampler::sampling_logits(&logits, &knobs());
+            let (c, d) = point_rows(&sampling, &props.read(), ROWS, vocab, &r);
             chances.put(c);
             draws.put(d);
             rng.put(&r + Tensor::constant([0u32, 1u32]));
@@ -600,8 +612,13 @@ mod tests {
         (first, out)
     }
 
-    #[test]
-    fn a_verify_fire_lands_each_rows_chance_and_its_struck_out_draw() {
+    fn check_verify_fire(
+        top_k: Option<u32>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+        keep: [u8; 3],
+    ) {
+        use eta_dsl::{prelude::Tensor, sampler::Knobs};
         const STEPS: usize = 20_000;
         const LOOSE: f64 = 0.02;
         let logits: [f32; 12] = [
@@ -609,14 +626,27 @@ mod tests {
             1.5, 0.5, 0.0, 0.25, //
             -0.5, 0.0, 0.5, 1.0,
         ];
-        let proposals = [2, 0, 3];
-        let softmax = |row: &[f32]| -> Vec<f64> {
-            let total: f64 = row.iter().map(|&v| f64::from(v).exp()).sum();
-            row.iter().map(|&v| f64::from(v).exp() / total).collect()
-        };
-        let (chances, draws) = landed(&logits, proposals, STEPS);
-        for row in 0..3 {
-            let p = softmax(&logits[row * 4..row * 4 + 4]);
+        let proposals = [2, 2, 3];
+        let (chances, draws) = landed(&logits, proposals, STEPS, move || Knobs {
+            temperature: Some(Tensor::constant(2.0f32)),
+            top_k: top_k.map(Tensor::constant),
+            top_p: top_p.map(Tensor::constant),
+            min_p: min_p.map(Tensor::constant),
+            repetition: None,
+            frequency: None,
+            presence: None,
+            logprobs: None,
+        });
+        for (row, keep) in keep.into_iter().enumerate() {
+            let weights: [f64; 4] = std::array::from_fn(|v| {
+                if keep & (1 << v) != 0 {
+                    (2.0 * f64::from(logits[row * 4 + v])).exp()
+                } else {
+                    0.0
+                }
+            });
+            let total: f64 = weights.iter().sum();
+            let p = weights.map(|v| v / total);
             let x = proposals[row] as usize;
             assert!((f64::from(chances[row]) - p[x]).abs() < 1e-5, "{chances:?}");
             // The last row strikes nothing: its draw is the plain one.
@@ -635,5 +665,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_verify_fire_lands_each_rows_chance_and_its_struck_out_draw() {
+        check_verify_fire(None, None, None, [0b1111; 3]);
+        check_verify_fire(Some(2), None, None, [0b0110, 0b0011, 0b1100]);
+        check_verify_fire(None, Some(0.95), None, [0b0110, 0b1011, 0b1110]);
+        check_verify_fire(None, None, Some(0.1), [0b0110, 0b0011, 0b1110]);
+        check_verify_fire(Some(2), Some(0.95), Some(0.1), [0b0110, 0b0011, 0b1100]);
     }
 }

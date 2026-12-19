@@ -36,15 +36,9 @@ use crate::prompt::{Prompt, attach_images};
 /// no truncation, no penalties.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
-    /// Draft with the model's block drafter where it pays (greedy, or
-    /// sampled under `speculative_sampled`; alone); on unless the request
-    /// turns it off.
     pub speculative: bool,
-    /// Draft above temperature zero too, verifying by speculative
-    /// sampling's acceptance rule (temperature alone, no truncation). Off
-    /// unless the request asks for speculation outright: which rounds draft
-    /// follows the lane's clock, and with it which noise a seeded request's
-    /// tokens draw, so a seed no longer pins the text.
+    /// Sampled drafting defaults off with a named seed because the rounds
+    /// that draft depend on timing and change which random draws are used.
     pub speculative_sampled: bool,
     pub temperature: f32,
     pub top_p: f32,
@@ -124,7 +118,7 @@ impl Default for Sampling {
     fn default() -> Self {
         Self {
             speculative: true,
-            speculative_sampled: false,
+            speculative_sampled: true,
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
@@ -140,11 +134,7 @@ impl Default for Sampling {
     }
 }
 
-/// A seed for a request that names none: drawn fresh from the host's
-/// entropy each time, so unseeded requests sample independently and only an
-/// explicit seed reproduces. `RandomState` keys from the OS random source
-/// (WASI `random` in a guest); the counter keeps draws within one instance
-/// distinct.
+/// Mix a counter into the host's entropy for requests that name no seed.
 fn fresh_seed() -> u32 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -160,11 +150,7 @@ impl Sampling {
     /// The API's 64-bit seed folded into the sampler's 32-bit state.
     pub fn set_seed(&mut self, seed: i64) {
         self.seed = (seed as u64 as u32) ^ ((seed as u64 >> 32) as u32);
-    }
-
-    /// Whether temperature alone shapes the distribution sampled from.
-    fn untruncated(&self) -> bool {
-        self.top_k == 0 && self.top_p == 1.0 && self.min_p == 0.0
+        self.speculative_sampled = false;
     }
 
     fn penalized(&self) -> bool {
@@ -201,9 +187,8 @@ impl Sampling {
     }
 }
 
-/// The channels a pass's knobs are seeded in: the temperature as its
-/// reciprocal (`sampler::inverse_temperature`).
-struct KnobChannels {
+#[derive(Clone, Copy)]
+pub(super) struct KnobChannels {
     temperature: Option<Channel>,
     top_p: Option<Channel>,
     top_k: Option<Channel>,
@@ -216,7 +201,7 @@ struct KnobChannels {
 }
 
 impl KnobChannels {
-    fn new(s: &Sampling) -> Self {
+    pub(super) fn new(s: &Sampling) -> Self {
         let f = |on: bool, v: f32| on.then(|| Channel::from([v]));
         let sampled = s.temperature > 0.0;
         let penalized = s.penalized();
@@ -238,7 +223,7 @@ impl KnobChannels {
     }
 
     /// Read without consuming: the seeded values stay for every fire.
-    fn read(&self) -> Knobs {
+    pub(super) fn read(&self) -> Knobs {
         let t = |c: &Option<Channel>| c.as_ref().map(|c| reshape(c.read(), []));
         Knobs {
             temperature: t(&self.temperature),
@@ -250,6 +235,20 @@ impl KnobChannels {
             presence: t(&self.presence),
             logprobs: self.logprobs,
         }
+    }
+
+    pub(super) fn channels(self) -> impl Iterator<Item = Channel> {
+        [
+            self.temperature,
+            self.top_p,
+            self.top_k,
+            self.min_p,
+            self.repetition,
+            self.frequency,
+            self.presence,
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -442,25 +441,21 @@ pub async fn generate(
     if sampling.prompt_logprobs.is_some() && !images.is_empty() {
         return Err("prompt logprobs score a text prompt; this one carries pictures".into());
     }
-    let sampled = sampling.temperature > 0.0;
     let pipe = Pipeline::new();
     if sampling.speculative
-        && (!sampled || (sampling.speculative_sampled && sampling.untruncated()))
+        && (sampling.temperature == 0.0 || sampling.speculative_sampled)
         && !sampling.penalized()
         && guide.is_none()
         && sampling.logprobs.is_none()
         && sampling.prompt_logprobs.is_none()
         && !prompt.tokens.is_empty()
-        // Beside other requests the run-ahead decode below batches with
-        // theirs; drafting would cost all of them.
         && pipe.speculation_advised()
         && let Some(draft) = model::draft_block()
         && draft.proposals_from <= 1
         && (2..=16).contains(&draft.rows)
     {
-        let sampled = sampled.then_some((sampling.temperature, sampling.seed));
         let sampled =
-            crate::speculative::generate(pipe, prompt, max_tokens, draft, sampled, &mut |t| {
+            crate::speculative::generate(pipe, prompt, max_tokens, draft, sampling, &mut |t| {
                 on_token(t, None)
             })
             .await?;
