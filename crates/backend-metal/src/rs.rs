@@ -68,6 +68,14 @@ pub struct Layout {
     pub out_of: HashMap<u32, usize>,
     pub token_bytes: u64,
     pub work_elems: u64,
+    /// The fewest threadgroups a lane launches in any kernel that reads the
+    /// work area (`kernels_metal::ssm::gdn_work_lane_groups`); `None` where
+    /// none reads it.
+    pub work_lane_groups: Option<u64>,
+    /// The lanes the work area holds: a kernel that reads it runs a fire's
+    /// lanes in groups of so many ([`Layout::with_work_lanes`]); `None`, a
+    /// fire's every lane.
+    pub work_lanes: Option<u32>,
     /// Whether every op that reads a state slot runs the paged forms (the
     /// verify conv and the gated-delta verify and carried scans): then a
     /// decode lane reads its carried rows from its buffer pages wherever it
@@ -345,6 +353,9 @@ impl Layout {
                     layout.work_elems = layout
                         .work_elems
                         .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
+                    layout.read_work(crate::kernels_metal::ssm::gdn_work_lane_groups(
+                        *v_heads, *k_dim, *v_dim,
+                    ));
                 }
                 Operation::Ssm(Ssm::Kda {
                     f,
@@ -362,6 +373,7 @@ impl Layout {
                     layout.work_elems = layout
                         .work_elems
                         .max(u64::from(*heads) * u64::from(*head_dim) * u64::from(*head_dim));
+                    layout.read_work(crate::kernels_metal::ssm::kda_work_lane_groups(*heads));
                 }
                 Operation::Gather(Gather::NgramIds {
                     ids,
@@ -499,6 +511,38 @@ impl Layout {
         layout.share(trace);
         layout.compact = compact(trace);
         Ok(Some(layout))
+    }
+
+    /// Counts a kernel that reads the work area, launching `groups`
+    /// threadgroups a lane.
+    fn read_work(&mut self, groups: u64) {
+        self.work_lane_groups = Some(self.work_lane_groups.map_or(groups, |had| had.min(groups)));
+    }
+
+    /// The layout whose work area holds the lanes that fill the device in
+    /// the narrowest kernel reading it: the device's full-rate workgroups
+    /// (`full_rate`, its cores times the workgroups a core holds at once, as
+    /// its profile measures them) over that kernel's threadgroups a lane.
+    /// More lanes at once run in later waves of the same launch, so a kernel
+    /// running a fire's lanes in groups of so many keeps the device as full,
+    /// and the area holds so many lanes, not a fire's every one. Unchanged
+    /// where the profile states no rate or no kernel reads the area.
+    #[must_use]
+    pub fn with_work_lanes(mut self, full_rate: Option<f64>) -> Layout {
+        self.work_lanes = match (full_rate, self.work_lane_groups) {
+            (Some(workgroups), Some(groups)) if workgroups.is_finite() && workgroups > 0.0 => {
+                let lanes = (workgroups / groups.max(1) as f64).ceil();
+                Some(if lanes >= f64::from(u32::MAX) { u32::MAX } else { (lanes as u32).max(1) })
+            }
+            _ => None,
+        };
+        self
+    }
+
+    /// The lanes of a fire of `lanes` the work area holds at once.
+    #[must_use]
+    pub fn work_lanes(&self, lanes: u32) -> u32 {
+        self.work_lanes.map_or(lanes, |held| lanes.min(held))
     }
 
     /// Lays the planes and regions in scratch slots: one of a role (a
@@ -805,7 +849,7 @@ impl Seat {
         for &slot in &layout.slots {
             at += (rows * slot).max(4).next_multiple_of(256);
         }
-        at += (u64::from(lanes.max(1)) * layout.work_elems * 4)
+        at += (u64::from(layout.work_lanes(lanes).max(1)) * layout.work_elems * 4)
             .max(4)
             .next_multiple_of(256);
         at.max(256)
@@ -866,10 +910,11 @@ impl Seat {
         for (region, &slot) in layout.regions.iter().zip(&layout.region_slot) {
             ext_out.push(take(slot, region.row_bytes, region.width, region.dtype)?);
         }
-        let work_bytes = u64::from(lane_count.max(1)) * layout.work_elems * 4;
+        let work_lanes = layout.work_lanes(lane_count).max(1);
+        let work_bytes = u64::from(work_lanes) * layout.work_elems * 4;
         let work = Tensor::new(
             handles.bind(scratch, base + at, work_bytes.max(4))?,
-            lane_count.max(1),
+            work_lanes,
             u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
             Dtype::F32,
         );
@@ -946,5 +991,68 @@ impl Seat {
             at + self.plane_at[plane] + u64::from(in_page) * row_bytes,
             self.page_tokens - in_page,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Qwen3.5-4B load's work area holds the lanes that fill the device in
+    /// the narrowest kernel reading it, not a fire's every lane: its 32
+    /// value heads launch 32 threadgroups a lane in the carried scan's wide
+    /// and record forms, so a device of `full` full-rate workgroups holds
+    /// `ceil(full / 32)` lanes' work, and the widest rung's room is so many
+    /// lanes past its row slots whatever lanes a fire takes. The engine's
+    /// own reserve formula states the same bytes for every lane count.
+    #[test]
+    fn a_work_area_holds_the_lanes_that_fill_the_device() {
+        let trace = poem_compiler::catalog::deployment("qwen35-d4b-bf16-kv-bf16")
+            .expect("the deployment is listed")
+            .trace(poem_ir::Platform::Metal);
+        let read = Layout::read(&trace).expect("a layout").expect("a recurrent load");
+        assert_eq!(read.work_lane_groups, Some(32), "the carried scan's wide form, a head's rows a threadgroup");
+        assert_eq!(read.work_elems, 32 * 128 * 128, "a lane's state");
+        // Unstated, every lane's.
+        let whole = Layout::read(&trace).unwrap().unwrap().with_work_lanes(None);
+        assert_eq!(whole.work_lanes(4096), 4096);
+        let full = 132.0;
+        let layout = read.with_work_lanes(Some(full));
+        assert_eq!(layout.work_lanes, Some(5), "ceil(132 / 32)");
+        let rows = scratch_rows(4096, 4096);
+        let slots: u64 = layout
+            .slots
+            .iter()
+            .map(|&slot| (u64::from(rows) * slot).next_multiple_of(256))
+            .sum();
+        let work = 5 * layout.work_elems * 4;
+        for lanes in [5, 8, 512, 4096] {
+            assert_eq!(
+                Seat::scratch_bytes(&layout, rows, lanes),
+                slots + work,
+                "a fire of {lanes} lanes binds a group's work"
+            );
+        }
+        assert!(
+            Seat::scratch_bytes(&whole, rows, 4096) - Seat::scratch_bytes(&layout, rows, 4096)
+                >= 4091 * layout.work_elems * 4,
+            "the area no longer holds a fire's every lane"
+        );
+        let engine = engine::ScratchBytes {
+            slot_bytes: layout.slots.clone(),
+            lane_bytes: layout.work_elems * 4,
+            lane_cap: layout.work_lanes,
+            room_bytes: 0,
+            pad: 256,
+        };
+        for lanes in 1..=600 {
+            for rows in [1, 17, 4096, rows] {
+                assert_eq!(
+                    engine.bytes(rows, lanes),
+                    Seat::scratch_bytes(&layout, rows, lanes),
+                    "the engine's formula at {rows} rows, {lanes} lanes"
+                );
+            }
+        }
     }
 }

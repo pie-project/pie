@@ -444,6 +444,7 @@ impl Layout {
                     scratch: engine::ScratchBytes {
                         slot_bytes: Vec::new(),
                         lane_bytes: 0,
+                        lane_cap: None,
                         room_bytes: 0,
                         pad: 1,
                     },

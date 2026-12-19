@@ -855,7 +855,8 @@ PIE_GDN_VERIFY(32, 8, 4)
 // The per-head table the carried scan reads: for each lane's carried row
 // `t` and key head `hk`, the row's key norm and its normed key's dots with
 // the own row's normed q and k, as float4(kinv, k.q, k.k, 0) at
-// `table[((lane) * k_heads + hk) * table_rows + t]`. One simdgroup a (lane,
+// `table[(r * k_heads + hk) * table_rows + t]`, `r` the launch's lane (its
+// lane group's: the table holds a group's lanes). One simdgroup a (lane,
 // key head, row): every value head and row group of the scan reads a row's
 // reductions made once.
 template <typename T>
@@ -926,7 +927,7 @@ template <typename T>
   dq = gdn_row_sum<32>(dq);
   dk = gdn_row_sum<32>(dk);
   if (lane == 0) {
-    table[(size_t(lane0 + r) * size_t(k_heads) + size_t(hk)) * table_rows + size_t(t)] =
+    table[(size_t(r) * size_t(k_heads) + size_t(hk)) * table_rows + size_t(t)] =
         float4(rinv, dq, dk, 0.0f);
   }
 }
@@ -1195,7 +1196,7 @@ template <typename T, int SG, int VROWS>
     } else {
       // Each row's reductions from the per-head table (made once a lane
       // and key head); a row that folds stages its normed key.
-      const device float4* dots = table + (size_t(lane0 + r) * size_t(k_heads) + size_t(hk)) * table_rows;
+      const device float4* dots = table + (size_t(r) * size_t(k_heads) + size_t(hk)) * table_rows;
       if (tid < rows) {
         const float4 kd = dots[c0 + tid];
         kinv_c[tid] = kd.x;
@@ -1779,7 +1780,7 @@ template <typename T>
   const size_t vh = size_t(v_heads);
   const GdnShortRecord at = gdn_short_record(k_heads, v_heads);
   device float* rec = reinterpret_cast<device float*>(table) +
-                      size_t(lane0 + r) * size_t(k_heads) * size_t(table_rows) * 4;
+                      size_t(r) * size_t(k_heads) * size_t(table_rows) * 4;
 
   // The carried rows, dense: read before the own row's landing writes the
   // slabs they lie in.
@@ -1949,7 +1950,7 @@ template <typename T, int SG, int VROWS>
   }
   const GdnShortRecord at = gdn_short_record(k_heads, v_heads);
   const device float* rec = reinterpret_cast<const device float*>(table) +
-                            size_t(lane0 + r) * size_t(k_heads) * size_t(table_rows) * 4;
+                            size_t(r) * size_t(k_heads) * size_t(table_rows) * 4;
   const device int* facts = reinterpret_cast<const device int*>(rec + at.facts);
   const int begin = facts[0];
   const int rep = facts[1];
@@ -2001,7 +2002,7 @@ template <typename T, int SG, int VROWS>
   // a lane into the buffer's page cost the scan as much as its carried
   // steps; `gated_delta_carried_land` copies it whole, a row at a time.
   device float* urow = lands ? reinterpret_cast<device float*>(table) +
-                                   size_t(lane0 + r) * size_t(k_heads) * size_t(table_rows) * 4 + at.uown
+                                   size_t(r) * size_t(k_heads) * size_t(table_rows) * 4 + at.uown
                              : nullptr;
   (void)uoff;
   float4 o4, u4o;
@@ -2096,7 +2097,7 @@ template <typename T>
   }
   const GdnShortRecord at = gdn_short_record(k_heads, v_heads);
   const device float* rec = reinterpret_cast<const device float*>(table) +
-                            size_t(lane0 + r) * size_t(k_heads) * size_t(table_rows) * 4;
+                            size_t(r) * size_t(k_heads) * size_t(table_rows) * 4;
   const device int* facts = reinterpret_cast<const device int*>(rec + at.facts);
   if (facts[3] == 0) {
     return;

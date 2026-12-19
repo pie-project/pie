@@ -349,6 +349,7 @@ impl Shell {
                     scratch: engine::ScratchBytes {
                         slot_bytes: vec![row],
                         lane_bytes: 0,
+                        lane_cap: None,
                         room_bytes: rows.saturating_mul(row),
                         pad: 1,
                     },
