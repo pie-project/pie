@@ -707,6 +707,11 @@ impl Body<'_, '_> {
                 };
                 self.mixer(op, Some(kind), &acts, &outs)
             }
+            Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
+                Err(format!(
+                    "{name}: a gated delta rule of {householder} updates a row: a stream unit steps one"
+                ))
+            }
             Operation::Ssm(Ssm::GatedDelta {
                 k_heads,
                 v_heads,

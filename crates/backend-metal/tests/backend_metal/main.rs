@@ -42,6 +42,7 @@ mod the_dense_attention_answers_its_host_reference;
 mod the_dense_routed_matmul_matches_its_dots;
 mod the_dense_tensor_op_matmuls_match_their_dots;
 mod the_folded_qmv_answers_the_reference;
+mod the_gated_delta_product_answers_its_host_reference;
 mod the_gated_delta_scans_agree;
 mod the_kv_codec_round_trips;
 mod the_partial_rope_turns_only_the_rotary_pairs;

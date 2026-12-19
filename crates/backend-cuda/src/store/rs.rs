@@ -281,7 +281,12 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
             // (`dispatch::ssm`), its conv's carried outputs a plane of the
             // run.
             Operation::Ssm(Ssm::GatedDelta {
-                qkv, z, gates, y, ..
+                qkv,
+                z,
+                gates,
+                y,
+                householder: 1,
+                ..
             }) => {
                 let mut total =
                     row_bytes(*qkv)? + row_bytes(*z)? + row_bytes(*gates)? + row_bytes(*y)?;
@@ -411,6 +416,9 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             }
             let chunked = !poem_compiler::regime::is_step_arm(trace, node);
             let reads = match &node.op {
+                // A rule of several updates a row commits as it runs
+                // (`poem_compiler::rs::buffered_convs`).
+                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => continue,
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
                     gates,
@@ -866,8 +874,9 @@ pub fn snapshots(trace: &Trace, gdn_lands: impl Fn(u32) -> bool) -> u32 {
 fn lands_snapshots(op: &Operation, _gdn_lands: &impl Fn(u32) -> bool) -> bool {
     matches!(
         op,
-        Operation::Ssm(Ssm::CausalConv1d { .. } | Ssm::GatedDelta { .. } | Ssm::Kda { .. })
-            | Operation::Gather(poem_ir::Gather::NgramIds { .. })
+        Operation::Ssm(
+            Ssm::CausalConv1d { .. } | Ssm::GatedDelta { householder: 1, .. } | Ssm::Kda { .. }
+        ) | Operation::Gather(poem_ir::Gather::NgramIds { .. })
     )
 }
 
@@ -882,9 +891,12 @@ fn lands_snapshots(op: &Operation, gdn_lands: &impl Fn(u32) -> bool) -> bool {
             epilogue: poem_ir::ConvOut::Silu,
             ..
         }) => conv_width.saturating_sub(1).saturating_mul(*dilation) <= 32,
-        Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
-            *k_dim == 128 && *v_dim == 128 && gdn_lands(*k_dim)
-        }
+        Operation::Ssm(Ssm::GatedDelta {
+            k_dim,
+            v_dim,
+            householder: 1,
+            ..
+        }) => *k_dim == 128 && *v_dim == 128 && gdn_lands(*k_dim),
         _ => false,
     }
 }

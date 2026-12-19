@@ -490,6 +490,8 @@ fn rs_rows(
             // (`crate::rs::gdn_scalars_bytes`), keyed by the gate prep's
             // output: the `[b | a]` plane stays for a reader that recomputes
             // them.
+            // A rule of several updates a row keeps none: its conv commits
+            // with it (`crate::rs::buffered_convs`).
             Operation::Ssm(Ssm::GatedDelta {
                 qkv,
                 gates,
@@ -499,6 +501,7 @@ fn rs_rows(
                 k_dim,
                 v_heads,
                 v_dim,
+                householder: 1,
                 ..
             }) if !crate::regime::is_step_arm(trace, node) => {
                 let ba = poem_ir::gdn_gates_of(trace, *gates).map(|(_, m)| m.ba);

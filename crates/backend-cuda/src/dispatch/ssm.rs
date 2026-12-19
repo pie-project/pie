@@ -353,6 +353,24 @@ impl Run<'_> {
             }),
             Ssm::GatedDelta {
                 qkv,
+                gates,
+                state,
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                householder,
+                y,
+                ..
+            } if *householder > 1 => self.gated_delta_product(
+                *qkv,
+                *gates,
+                *state,
+                (*k_heads, *v_heads, *k_dim, *v_dim, *householder),
+                *y,
+            ),
+            Ssm::GatedDelta {
+                qkv,
                 z,
                 gates,
                 state,
@@ -361,6 +379,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } => {
                 if self.is_step_window() {
                     if self.rs_buffering() {
@@ -1031,6 +1050,11 @@ impl Run<'_> {
                 }) if first(*state) => {
                     self.conv1d_group_fold(*x, *state, *conv_width, *dilation)?;
                 }
+                Operation::Ssm(Ssm::GatedDelta { householder, .. })
+                    if *householder > 1 && self.rs_buffering() =>
+                {
+                    return Err(product_unbuffered(*householder));
+                }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
                     state,
@@ -1157,6 +1181,54 @@ impl Run<'_> {
 
     /// The beam groups' gated-delta folds before the layer's step.
     #[allow(clippy::too_many_arguments)]
+    /// The gated delta product (`householder` updates a row) of a plain
+    /// fire: a decode step's lanes a row each, a prompt's lanes their rows
+    /// in order. A fire that buffers, replays or cuts a lane's rows is
+    /// refused by name.
+    fn gated_delta_product(
+        &self,
+        qkv: ValueId,
+        gates: ValueId,
+        state: ValueId,
+        dims: (u32, u32, u32, u32, u32),
+        y: ValueId,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        if self.rs_buffering() || self.rs_extended() {
+            return Err(product_unbuffered(dims.4));
+        }
+        if self.is_step_window() {
+            return crate::kernels_cuda::ssm::gated_delta_product(
+                self.ctx(),
+                self.tensor(qkv),
+                self.tensor(gates),
+                &one_token(self.recurrent_absolute(state)),
+                None,
+                dims,
+                &mut self.tensor(y),
+            );
+        }
+        if self.recurrent_tail_absolute(state).is_some() {
+            return Err(crate::kernels_cuda::Error::Backend {
+                op: "ssm.gated_delta",
+                detail: format!(
+                    "{} updates a row (a gated delta product) in a fire that cuts a lane at a \
+                     fold boundary: the product scans a lane's rows whole",
+                    dims.4
+                ),
+            });
+        }
+        let lanes = self.ragged_lanes(qkv);
+        crate::kernels_cuda::ssm::gated_delta_product(
+            self.ctx(),
+            lanes.data,
+            self.tensor(gates),
+            &self.recurrent_absolute(state),
+            Some(lanes.indptr),
+            dims,
+            &mut self.tensor(y),
+        )
+    }
+
     pub(crate) fn gated_delta_group_fold(
         &self,
         (ba, dt_bias, a_log): (ValueId, ValueId, ValueId),
@@ -1804,4 +1876,16 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
         }
     }
     folds
+}
+
+/// The refusal of a gated delta product (`householder` updates a row) in a
+/// fire whose lanes buffer or replay rows: no carried arm steps more than one.
+fn product_unbuffered(householder: u32) -> crate::kernels_cuda::Error {
+    crate::kernels_cuda::Error::Backend {
+        op: "ssm.gated_delta",
+        detail: format!(
+            "{householder} updates a row (a gated delta product) in a fire whose lanes buffer or \
+             replay rows: the carried arms step one"
+        ),
+    }
 }

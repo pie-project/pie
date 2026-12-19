@@ -523,6 +523,11 @@ pub fn shape(trace: &Trace) -> R<Shape> {
                     bias.is_some() || scale.is_some() || hint.is_some() || table.is_some()
                 )));
             }
+            Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
+                return Err(refuse(format!(
+                    "ssm.gated_delta of {householder} updates a row: the scan kernel steps one"
+                )));
+            }
             Operation::Attn(Attn::KvAppend { cache, .. }) => y.owns = Some(*cache),
             Operation::Attn(Attn::Paged {
                 plan,
