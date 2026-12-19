@@ -1237,23 +1237,19 @@ impl PoolRoom<'_> {
             .rows
             .windows
             .iter()
-            .map(|w| {
-                if self.addressing == Addressing::Refs {
-                    return 0;
-                }
-                let context = seated.context().div_ceil(w.tokens.max(1)).max(1);
-                let ring = self.rows.ring.as_ref().map_or(0, |_| {
-                    crate::chunks::MetalRing::rows(w.rows, w.tokens.max(1)) / w.tokens.max(1)
-                });
-                context.max(ring)
+            .map(|w| match self.addressing {
+                Addressing::Refs => 0,
+                Addressing::Seats => Layout::window_seat_pages(
+                    seated.context(),
+                    w.rows,
+                    w.tokens,
+                    self.rows.ring.is_some(),
+                ),
             })
             .collect();
         let least = match self.addressing {
             Addressing::Refs => self.rows.sequence_chunks(seated),
-            Addressing::Seats => {
-                self.rows.least_chunks(seated.pages_per_slot)
-                    + self.rows.window_chunks(window_pages.iter().copied())
-            }
+            Addressing::Seats => self.rows.least_chunks(seated.pages_per_slot, &window_pages),
         };
         let total = engine::chunk::fit(self.room, chunk, 0, least)
             .map_err(Fault::FitShort)?
@@ -4667,7 +4663,7 @@ mod tables {
         let mut layout = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, 16)
             .expect("a ref-addressed sequence")
             .with_tables(2);
-        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0], 1, 16);
+        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0, 0], 1, 16, []);
         // Null, two table chunks and sixteen KV pages leave eight chunks for weights.
         assert!(Pools::seats_every_atom(&layout, &[(8, 1)]));
         assert!(!Pools::seats_every_atom(&layout, &[(9, 1)]));
