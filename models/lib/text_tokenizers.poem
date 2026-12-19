@@ -159,30 +159,37 @@ CLIP_G_TOKENIZER = clip_tokenizer("!", specials = {"!": 0}, text = ["!"])
 # three at a time, a slash kept with the punctuation before it.
 MUSE_SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
-def muse_tokenizer(vocab, roles):
+def muse_tokenizer(vocab, roles, media = {}):
     """Muse's, of `vocab` ids: byte-level BPE over 200000 pieces, a word the
     vocabulary holds whole its token, then the added tokens, of which a
-    release ships its own count."""
+    release ships its own count; `media`, the markers a still is spelled
+    with."""
+    specials = {
+        "<|begin_of_text|>": 200000,
+        "<|end_of_text|>": 200001,
+        "<|eom|>": 200007,
+        "<|eot|>": 200008,
+        "<|finetune_right_pad|>": 200018,
+        "<|start|>": 200022,
+        "<|message|>": 200023,
+    }
+    specials.update(media)
     return tokenizer.byte_bpe(
         vocab = vocab,
         split = MUSE_SPLIT_REGEX,
         prefer_whole_token = True,
-        specials = {
-            "<|begin_of_text|>": 200000,
-            "<|end_of_text|>": 200001,
-            "<|eom|>": 200007,
-            "<|eot|>": 200008,
-            "<|finetune_right_pad|>": 200018,
-            "<|start|>": 200022,
-            "<|message|>": 200023,
-        },
+        specials = specials,
         roles = roles,
     )
 
 # Glimmer's puts `<|begin_of_text|>` first; Spark Open's file adds nothing.
 # UNCONFIRMED for Meta's own Spark Open releases, which are gated: Spark
 # Open's is read from AMD's Quark MXFP4 release, which this family serves.
-MUSE_GLIMMER_TOKENIZER = muse_tokenizer(202048, {"bos": "<|begin_of_text|>", "pad": "<|finetune_right_pad|>"})
+MUSE_GLIMMER_TOKENIZER = muse_tokenizer(
+    202048,
+    {"bos": "<|begin_of_text|>", "pad": "<|finetune_right_pad|>"},
+    media = {"<|image_start|>": 200080, "<|image_end|>": 200081, "<|patch|>": 200092},
+)
 MUSE_SPARK_TOKENIZER = muse_tokenizer(201818, {"pad": "<|finetune_right_pad|>"})
 
 # HunyuanImage 3's: byte-level BPE over 127957 pieces, split as Qwen 2's, a

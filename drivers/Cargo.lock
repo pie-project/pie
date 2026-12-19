@@ -463,6 +463,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "muse"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde_json",
+]
+
+[[package]]
 name = "nemotron"
 version = "0.1.0"
 dependencies = [

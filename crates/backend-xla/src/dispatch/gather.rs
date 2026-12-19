@@ -422,11 +422,12 @@ impl Run<'_> {
             } => crate::lower::lower(self.ctx(), |l| {
                 let positions_v = l.read(self.tensor(*positions))?;
                 let (grids, segments) = (self.tensor(*grids), self.tensor(*segments));
-                let bilinear = if *kind == poem_ir::TapKind::Bilinear {
+                let bilinear = if *kind != poem_ir::TapKind::Axes {
                     let segments = l.read(segments)?;
                     Some(gather::Bilinear {
                         segments,
                         grids: l.read(grids)?,
+                        centered: *kind == poem_ir::TapKind::Centered,
                     })
                 } else {
                     None

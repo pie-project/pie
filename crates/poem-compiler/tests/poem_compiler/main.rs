@@ -24,6 +24,7 @@ mod every_precision_entry_names_the_dtype_a_target_states;
 mod every_published_qwen_gguf_holds_what_its_entry_reads;
 mod hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent;
 mod legs_join_into_what_a_package_once_packed;
+mod muse_glimmer_1p5_s_tower_reads_its_table_at_patch_centres;
 mod programs;
 mod qwen3_vl_s_fused_fp8_experts_keep_each_block_s_factor;
 mod release_values;

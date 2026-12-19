@@ -135,6 +135,7 @@ template of its own.
 | `mistral3(size=small_3p1_24b)` | `driver = "inst.wasm"` | `args = { format = "mistral_small_3p1" }` |
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
+| `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | `args = { format = "nanbeige43" }` |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |
@@ -194,3 +195,5 @@ Known gaps against the release templates:
   (`think_default = false` flips it); no tools.
 - `mimo2_*`: template of the public `-RL`/`-MOPD` releases, assumed for the rest.
 - `qwen3_*_2507`: the Instruct template; the Thinking releases differ.
+- `muse_glimmer(size=1p5_30b)`: no video; a forced `tool_choice` is refused,
+  and a chat's `response_format` document is stated, not grammar-held.
