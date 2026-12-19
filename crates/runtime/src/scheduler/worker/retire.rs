@@ -354,7 +354,10 @@ impl BatchScheduler {
         progress
     }
 
-    pub(super) fn retire_ready_control(in_flight_control: &mut InFlightControls) -> bool {
+    pub(super) fn retire_ready_control(
+        in_flight_control: &mut InFlightControls,
+        queue: &mut PendingQueue,
+    ) -> bool {
         let mut retired = false;
         let mut index = 0;
         while index < in_flight_control.settling.len() {
@@ -379,6 +382,19 @@ impl BatchScheduler {
                 );
                 if let Some(logical) = pending.logical_completion.as_ref() {
                     logical.reject_unsubmitted(format!("pre-launch {operation} failed: {err:#}"));
+                }
+            } else if let Some(logical) = pending.logical_completion.as_ref()
+                && logical.cancel_requested()
+            {
+                queue.retain(|item| match item {
+                    QueuedItem::Launch(launch) => !launch.completion.same_request(logical),
+                    QueuedItem::PreLaunchCopy {
+                        logical_completion, ..
+                    } => !logical_completion.same_request(logical),
+                    _ => true,
+                });
+                if !logical.is_settled() {
+                    logical.reject_unsubmitted("logical fire cancelled during pre-launch copy");
                 }
             }
             retired = true;
