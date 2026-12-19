@@ -950,7 +950,8 @@ impl Run<'_> {
     }
 
     /// A gated-delta layer's buffered planes, as its kernels read them: the
-    /// rows' `[b | a]`, keys and corrected values.
+    /// rows' `[b | a]` (a gated delta product's gates themselves, `ba`
+    /// then naming them), keys and corrected values.
     pub(crate) fn gdn_planes(
         &self,
         op: &'static str,
@@ -1050,10 +1051,23 @@ impl Run<'_> {
                 }) if first(*state) => {
                     self.conv1d_group_fold(*x, *state, *conv_width, *dilation)?;
                 }
-                Operation::Ssm(Ssm::GatedDelta { householder, .. })
-                    if *householder > 1 && self.rs_buffering() =>
-                {
-                    return Err(product_unbuffered(*householder));
+                Operation::Ssm(Ssm::GatedDelta {
+                    gates,
+                    state,
+                    k_heads,
+                    v_heads,
+                    k_dim,
+                    v_dim,
+                    householder,
+                    y,
+                    ..
+                }) if *householder > 1 && first(*state) => {
+                    self.gated_delta_product_group_fold(
+                        *gates,
+                        *state,
+                        (*k_heads, *v_heads, *k_dim, *v_dim, *householder),
+                        *y,
+                    )?;
                 }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
@@ -1179,12 +1193,11 @@ impl Run<'_> {
         )
     }
 
-    /// The beam groups' gated-delta folds before the layer's step.
-    #[allow(clippy::too_many_arguments)]
-    /// The gated delta product (`householder` updates a row) of a plain
-    /// fire: a decode step's lanes a row each, a prompt's lanes their rows
-    /// in order. A fire that buffers, replays or cuts a lane's rows is
-    /// refused by name.
+    /// The gated delta product (`householder` updates a row): a decode
+    /// step's lanes a row each (a buffering fire's folding the rows each
+    /// carries first), a prompt's lanes their rows in order, an extended
+    /// run's lanes their carried rows then their own. Its buffered planes
+    /// are the rows' gates, keys and corrected values.
     fn gated_delta_product(
         &self,
         qkv: ValueId,
@@ -1193,42 +1206,96 @@ impl Run<'_> {
         dims: (u32, u32, u32, u32, u32),
         y: ValueId,
     ) -> Result<(), crate::kernels_cuda::Error> {
-        if self.rs_buffering() || self.rs_extended() {
-            return Err(product_unbuffered(dims.4));
-        }
+        const OP: &str = "ssm.gated_delta";
+        let pool = self.recurrent_absolute(state);
+        let carry = |pool: &crate::kernels_cuda::RecurrentPool| {
+            if self.rs_planes().is_some() {
+                self.rs_carry(OP, &self.gdn_planes(OP, gates, y)?, pool)
+            } else {
+                Ok(crate::kernels_cuda::ssm::Carry::NONE)
+            }
+        };
         if self.is_step_window() {
+            let carry = carry(&pool)?;
             return crate::kernels_cuda::ssm::gated_delta_product(
                 self.ctx(),
                 self.tensor(qkv),
                 self.tensor(gates),
-                &one_token(self.recurrent_absolute(state)),
+                &pool,
                 None,
                 dims,
                 &mut self.tensor(y),
+                &carry,
+                false,
             );
         }
-        if self.recurrent_tail_absolute(state).is_some() {
-            return Err(crate::kernels_cuda::Error::Backend {
-                op: "ssm.gated_delta",
-                detail: format!(
-                    "{} updates a row (a gated delta product) in a fire that cuts a lane at a \
-                     fold boundary: the product scans a lane's rows whole",
-                    dims.4
-                ),
-            });
+        if self.rs_extended() {
+            self.rs_begin();
+            let qkv_ext = self.rs_ext_of(OP, qkv)?;
+            let gates_ext = self.rs_extend(OP, gates, true)?;
+            let csr = self.rs_ext_csr(OP)?;
+            let mut y_ext = self.rs_out(OP, y)?;
+            let carry = carry(&pool)?;
+            crate::kernels_cuda::ssm::gated_delta_product(
+                self.rs_ext_ctx(OP)?,
+                qkv_ext,
+                gates_ext,
+                &pool,
+                Some(csr),
+                dims,
+                &mut y_ext,
+                &carry,
+                true,
+            )?;
+            self.rs_land(OP, y_ext, y)?;
+            self.rs_layer_done();
+            return Ok(());
         }
+        // The rows' gates land in their lanes' buffers; a lane cut at its
+        // commit (`recurrent_tail_absolute`) is stepped whole, its state
+        // stored at the cut.
+        self.rs_move(OP, gates, self.tensor(gates))?;
+        let carry = carry(&pool)?;
         let lanes = self.ragged_lanes(qkv);
         crate::kernels_cuda::ssm::gated_delta_product(
             self.ctx(),
             lanes.data,
             self.tensor(gates),
-            &self.recurrent_absolute(state),
+            &pool,
             Some(lanes.indptr),
             dims,
             &mut self.tensor(y),
+            &carry,
+            false,
         )
     }
 
+    /// The beam groups' folds of a gated delta product's state before the
+    /// layer's step.
+    fn gated_delta_product_group_fold(
+        &self,
+        gates: ValueId,
+        state: ValueId,
+        dims: (u32, u32, u32, u32, u32),
+        y: ValueId,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        const OP: &str = "ssm.gated_delta";
+        let Some((carry, folds, groups)) =
+            self.rs_group_folds(OP, &self.gdn_planes(OP, gates, y)?)?
+        else {
+            return Ok(());
+        };
+        crate::kernels_cuda::ssm::gated_delta_product_fold(
+            self.ctx(),
+            &one_token(self.recurrent_absolute(state)),
+            dims,
+            &carry,
+            folds,
+            groups,
+        )
+    }
+
+    /// The beam groups' gated-delta folds before the layer's step.
     pub(crate) fn gated_delta_group_fold(
         &self,
         (ba, dt_bias, a_log): (ValueId, ValueId, ValueId),
@@ -1858,6 +1925,15 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
                 epilogue: poem_ir::ConvOut::Silu,
                 ..
             }) => add(FoldKernel::Conv1d),
+            Operation::Ssm(Ssm::GatedDelta {
+                state, householder, ..
+            }) if *householder > 1 => {
+                if let Some(poem_ir::Ty::Tensor { dtype, .. }) =
+                    trace.values.get(state.0 as usize).map(|value| &value.ty)
+                {
+                    add(FoldKernel::GatedDeltaProduct { state: *dtype });
+                }
+            }
             Operation::Ssm(Ssm::GatedDelta { .. }) => add(FoldKernel::GatedDelta),
             Operation::Ssm(Ssm::Kda { head_dim, .. }) => add(FoldKernel::Kda {
                 head_dim: *head_dim,
@@ -1876,16 +1952,4 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
         }
     }
     folds
-}
-
-/// The refusal of a gated delta product (`householder` updates a row) in a
-/// fire whose lanes buffer or replay rows: no carried arm steps more than one.
-fn product_unbuffered(householder: u32) -> crate::kernels_cuda::Error {
-    crate::kernels_cuda::Error::Backend {
-        op: "ssm.gated_delta",
-        detail: format!(
-            "{householder} updates a row (a gated delta product) in a fire whose lanes buffer or \
-             replay rows: the carried arms step one"
-        ),
-    }
 }

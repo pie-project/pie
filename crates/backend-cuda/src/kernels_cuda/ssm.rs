@@ -29,8 +29,16 @@ pub use conv1d::{
 pub enum FoldKernel {
     Conv1d,
     GatedDelta,
-    Mamba2 { head_dim: u32 },
-    Kda { head_dim: u32 },
+    /// The gated delta product's fold, by its state's dtype.
+    GatedDeltaProduct {
+        state: Dtype,
+    },
+    Mamba2 {
+        head_dim: u32,
+    },
+    Kda {
+        head_dim: u32,
+    },
 }
 
 impl FoldKernel {
@@ -40,6 +48,7 @@ impl FoldKernel {
         match self {
             FoldKernel::Conv1d => conv1d::fold_kernel(),
             FoldKernel::GatedDelta => gdn_recurrent::fold_kernel(),
+            FoldKernel::GatedDeltaProduct { state } => gdn_recurrent::product_fold_kernel(state)?,
             FoldKernel::Mamba2 { head_dim } => mamba2::fold_kernel(head_dim),
             FoldKernel::Kda { head_dim } => kda::fold_kernel(head_dim),
         }
@@ -53,7 +62,7 @@ pub use gdn_chunk::{
 pub use gdn_prep::gdn_gates;
 pub use gdn_recurrent::{
     GdnGated, carry_split_bytes, gated_delta, gated_delta_carried, gated_delta_fold,
-    gated_delta_product, gated_delta_tail,
+    gated_delta_product, gated_delta_product_fold, gated_delta_tail,
 };
 pub use kda::{kda, kda_carried, kda_chunked, kda_fold, kda_tail};
 pub use mamba2::{Mamba2, mamba2, mamba2_carried, mamba2_chunked, mamba2_fold, mamba2_tail};

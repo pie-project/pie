@@ -281,12 +281,7 @@ fn ext_row_bytes(trace: &Trace) -> Result<u64> {
             // (`dispatch::ssm`), its conv's carried outputs a plane of the
             // run.
             Operation::Ssm(Ssm::GatedDelta {
-                qkv,
-                z,
-                gates,
-                y,
-                householder: 1,
-                ..
+                qkv, z, gates, y, ..
             }) => {
                 let mut total =
                     row_bytes(*qkv)? + row_bytes(*z)? + row_bytes(*gates)? + row_bytes(*y)?;
@@ -343,11 +338,14 @@ enum Reads {
         qkv: ValueId,
         gates: ValueId,
         /// Its output, which names its corrected planes, and the elements
-        /// a row of its keys and of its values.
+        /// a row of its keys and of its values (`householder` of each a
+        /// head), and the channel of `qkv` its keys start at.
         y: ValueId,
         keys: u64,
         values: u64,
         key_head: u32,
+        k_off: u64,
+        householder: u32,
     },
     Kda {
         mixed: ValueId,
@@ -416,9 +414,6 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
             }
             let chunked = !poem_compiler::regime::is_step_arm(trace, node);
             let reads = match &node.op {
-                // A rule of several updates a row commits as it runs
-                // (`poem_compiler::rs::buffered_convs`).
-                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => continue,
                 Operation::Ssm(Ssm::GatedDelta {
                     qkv,
                     gates,
@@ -427,14 +422,17 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     k_dim,
                     v_heads,
                     v_dim,
+                    householder,
                     ..
                 }) => Reads::GatedDelta {
                     qkv: *qkv,
                     gates: *gates,
                     y: *y,
-                    keys: u64::from(k_heads * k_dim),
-                    values: u64::from(v_heads * v_dim),
+                    keys: u64::from(k_heads * k_dim) * u64::from(*householder),
+                    values: u64::from(v_heads * v_dim) * u64::from(*householder),
                     key_head: *k_dim,
+                    k_off: u64::from(k_heads * k_dim),
+                    householder: *householder,
                 },
                 Operation::Ssm(Ssm::Kda {
                     mixed,
@@ -500,9 +498,17 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     })
             };
             // The planes read beside the conv's rows, each with the node that
-            // writes it when one does: the gate prep's `[b | a]`, or the KDA
-            // scan's forget and beta projections.
+            // writes it when one does: the gate prep's `[b | a]` (a product's
+            // gates themselves, f32), or the KDA scan's forget and beta
+            // projections.
             let others: Option<Vec<(&str, ValueId, Option<usize>)>> = match reads {
+                Reads::GatedDelta {
+                    gates, householder, ..
+                } if householder > 1 => Some(vec![(
+                    "the product's gates",
+                    gates,
+                    written(gates).map(|(n, _)| n),
+                )]),
                 Reads::GatedDelta { gates, .. } => {
                     poem_ir::gdn_gates_of(trace, gates).map(|(range, m)| {
                         vec![("the gate prep's `[b | a]`", m.ba, Some(*range.end()))]
@@ -556,8 +562,9 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                 Reads::GatedDelta {
                     gates,
                     qkv,
-                    keys,
+                    k_off,
                     key_head,
+                    householder: 1,
                     ..
                 },
                 false,
@@ -567,7 +574,7 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     gates.0,
                     StepGates {
                         qkv,
-                        k_heads: u32::try_from(keys).unwrap_or(0) / key_head.max(1),
+                        k_heads: u32::try_from(k_off).unwrap_or(0) / key_head.max(1),
                         k_dim: key_head,
                     },
                 );
@@ -598,8 +605,9 @@ pub fn read(trace: &Trace, page_tokens: u32) -> Result<Option<(Planes, Vec<u64>)
                     keys,
                     values,
                     y,
+                    k_off,
                     ..
-                } => (qkv, keys, Some((y, values)), keys),
+                } => (qkv, keys, Some((y, values)), k_off),
                 Reads::Kda {
                     mixed, width, y, ..
                 } => (mixed, width, Some((y, width)), width),
@@ -828,16 +836,20 @@ fn unsized_plane(what: &str, id: ValueId) -> Fault {
     }
 }
 
+/// A row of `id` in the buffer's elements: a bf16 row its own width, an
+/// f32 row (a gated delta product's gates) two elements a value.
 fn width_of(trace: &Trace, id: ValueId) -> Option<u64> {
     let decl = trace.values.get(id.0 as usize)?;
     let Ty::Tensor { shape, dtype } = &decl.ty else {
         return None;
     };
-    if *dtype != PLANE_DTYPE {
-        return None;
-    }
+    let per = match *dtype {
+        PLANE_DTYPE => 1,
+        Dtype::F32 => 2,
+        _ => return None,
+    };
     match shape.last()? {
-        Dim::Const(width) => Some(*width),
+        Dim::Const(width) => Some(*width * per),
         _ => None,
     }
 }
@@ -881,7 +893,9 @@ fn lands_snapshots(op: &Operation, _gdn_lands: &impl Fn(u32) -> bool) -> bool {
 }
 
 /// CUDA's arms that land a snapshot: the causal conv's row-tiled commit
-/// (a reach of at most 32 rows) and the gated delta rule's scans.
+/// (a reach of at most 32 rows), the gated delta rule's scans and the gated
+/// delta product's walk (a key head of at most 128, at most 8 updates a
+/// row).
 #[cfg(not(feature = "rocm"))]
 fn lands_snapshots(op: &Operation, gdn_lands: &impl Fn(u32) -> bool) -> bool {
     match op {
@@ -897,6 +911,9 @@ fn lands_snapshots(op: &Operation, gdn_lands: &impl Fn(u32) -> bool) -> bool {
             householder: 1,
             ..
         }) => *k_dim == 128 && *v_dim == 128 && gdn_lands(*k_dim),
+        Operation::Ssm(Ssm::GatedDelta {
+            k_dim, householder, ..
+        }) => *k_dim <= 128 && *householder <= 8,
         _ => false,
     }
 }

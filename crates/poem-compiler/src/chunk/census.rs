@@ -490,8 +490,6 @@ fn rs_rows(
             // (`crate::rs::gdn_scalars_bytes`), keyed by the gate prep's
             // output: the `[b | a]` plane stays for a reader that recomputes
             // them.
-            // A rule of several updates a row keeps none: its conv commits
-            // with it (`crate::rs::buffered_convs`).
             Operation::Ssm(Ssm::GatedDelta {
                 qkv,
                 gates,
@@ -513,6 +511,35 @@ fn rs_rows(
                         if rs_scalars {
                             planes.push((*gates, Some(crate::rs::gdn_scalars_bytes(*v_heads))));
                         }
+                    }
+                    recurrences.push((planes, *state, fallback_group));
+                }
+            }
+            // A rule of several updates a row (Gated DeltaProduct) reads no
+            // gate prep: a row keeps its gates themselves (f32, each value
+            // head's log-decay then its `householder` betas), and with
+            // `rs_corrected` its keys (`householder` a key head) and
+            // corrected values (`householder` a value head). No scalars: a
+            // reader recomputes its keys' norms.
+            Operation::Ssm(Ssm::GatedDelta {
+                qkv,
+                gates,
+                state,
+                y,
+                k_heads,
+                k_dim,
+                v_heads,
+                v_dim,
+                householder,
+                ..
+            }) if !crate::regime::is_step_arm(trace, node) => {
+                if let Some(x) = conv_x(*qkv) {
+                    let n = u64::from(*householder);
+                    let mut planes =
+                        vec![(x, None), (*gates, Some(u64::from(*v_heads) * (1 + n) * 4))];
+                    if rs_corrected {
+                        planes.push((*qkv, Some(u64::from(k_heads * k_dim) * n * RS_ELEMENT)));
+                        planes.push((*y, Some(u64::from(v_heads * v_dim) * n * 4)));
                     }
                     recurrences.push((planes, *state, fallback_group));
                 }
