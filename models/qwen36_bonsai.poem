@@ -8,7 +8,9 @@
 # states. It drafts by itself (the part `self`) where it ends in an
 # attention. How a release is read onto it (Prism's GGUF, the signs decoded
 # from its `prism.hadamard.*` metadata, or the MLX pack of its loaded
-# weights) is `importers/qwen36_bonsai.poem`.
+# weights) is `importers/qwen36_bonsai.poem`. Loyal 6GB (`27b_loyal`) is the
+# same trunk stored `W·H·S`, its signs after the Hadamard (an input turns by
+# `S·H`), its embedding and head unturned.
 # Its weights state no dtype: the deployment's precisions hold them, the
 # table and the recurrences' beta and alpha at the compute dtype, as
 # `precisions(target)` lays them out. `yarn` (a factor) stretches its
@@ -20,18 +22,25 @@ load("./lib/nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN35_TOKENIZER")
 
 NATIVE = 262144
 
+def turn_of(c, signs):
+    """The `turn` of a weight stored against `signs`: signed before the
+    Hadamard (`W·S·H`), or after it where `c.signs_after` (`W·H·S`)."""
+    if c.signs_after:
+        return (signs, c.bonsai_block, "after")
+    return (signs, c.bonsai_block)
+
 def gated_attn(c, kv, bonsai, scaling):
     """Gated GQA with plus-one per-head q/k norms and Bonsai input rotations."""
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
-    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    hidden_turn = turn_of(c, bonsai.hidden)
+    ssm_turn = turn_of(c, bonsai.ssm)
     s = struct(
         qg_proj = linear(c.hidden, 2 * c.q_heads * hd, turn = hidden_turn, group = "proj"),
         k_proj = linear(c.hidden, c.kv_heads * hd, turn = hidden_turn, group = "proj"),
@@ -66,8 +75,8 @@ def gdn(c, conv_state, delta_state, bonsai):
     k_w = c.k_heads * c.k_dim
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
-    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    hidden_turn = turn_of(c, bonsai.hidden)
+    ssm_turn = turn_of(c, bonsai.ssm)
     s = struct(
         in_qkv = linear(c.hidden, qkv, turn = hidden_turn, group = "proj"),
         in_z = linear(c.hidden, v_w, turn = hidden_turn, group = "proj"),
@@ -113,8 +122,8 @@ def decoder_layer(l, c, bonsai, scaling):
         mlp = swiglu(
             c.hidden,
             c.inter,
-            turn_in = (bonsai.hidden, c.bonsai_block),
-            turn_out = (bonsai.ffn_down, c.bonsai_block),
+            turn_in = turn_of(c, bonsai.hidden),
+            turn_out = turn_of(c, bonsai.ffn_down),
             group = "proj",
         ),
         lora = residual_lora(c.hidden),
@@ -142,14 +151,14 @@ def qwen36_bonsai(c, yarn = None):
         ssm = weight([1, c.v_heads * c.v_dim]),
         ffn_down = weight([1, c.inter]),
     )
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ends_turn = None if c.plain_ends else turn_of(c, bonsai.hidden)
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
 
     # Its token embedding is gathered whole, so it is served decoded; the
     # recurrences' beta and alpha stay unrotated.
     s = struct(
-        embed = embed(c.vocab, c.hidden, turn = hidden_turn, group = "table"),
-        head = linear(c.hidden, c.vocab, turn = hidden_turn, group = "head"),
+        embed = embed(c.vocab, c.hidden, turn = ends_turn, group = "table"),
+        head = linear(c.hidden, c.vocab, turn = ends_turn, group = "head"),
         layers = [decoder_layer(l, c, bonsai, scaling) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         draft_kv = state([tokens, 2, c.kv_heads, c.head_dim]) if ends_in_attn else None,
@@ -170,11 +179,15 @@ def qwen36_bonsai(c, yarn = None):
         output("logits", logits)
 
     # Imported to `target`: the table and the recurrences' beta and alpha at
-    # the compute dtype, the head at it under FP8, the rest at `target`.
+    # the compute dtype, the head at it under FP8, the rest at `target`. An
+    # unturned head (Loyal's), which every decoded token reads whole, is
+    # held in 8 bits.
     def precisions(target):
         fp8 = target in [dtype.e4m3tile128, dtype.e4m3tile128a8]
         held = {"table": compute(target), "ba": compute(target)}
-        if fp8:
+        if c.plain_ends:
+            held["head"] = dtype.u8g64
+        elif fp8:
             held["head"] = compute(target)
         return held
 
@@ -209,8 +222,16 @@ SIZES = {
         inter = 17408,
         norm_eps = 1e-6,
         bonsai_block = 1024,
+        signs_after = False,
+        plain_ends = False,
     ),
 }
+
+# Loyal 6GB (LoyalAI's GGUF): Bonsai's trunk in ggml's TQ1_0 blocks (served
+# as PTQ1_0, every weight kept), signed after the Hadamard
+# (`prism.hadamard.sign_mode` `explicit-post`), its embedding (Q2_K) and
+# head (Q3_K) unturned.
+SIZES["27b_loyal"] = amended(SIZES["27b_2p5"], signs_after = True, plain_ends = True)
 
 def config(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

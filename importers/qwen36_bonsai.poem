@@ -9,7 +9,8 @@ load("./lib/gguf.poem", "v_head_order")
 # How a Ternary-Bonsai checkpoint is read: Prism's GGUF, its three rotation
 # sign diagonals decoded from `prism.hadamard.sign_{widths,values}`; or the
 # MLX pack of the vendor runtime's loaded weights, the signs stored beside
-# them.
+# them. Loyal 6GB's GGUF states its signs `explicit-post` (after the
+# Hadamard), and comes in no MLX pack.
 
 BLOCK_SIZE_KEY = "prism.hadamard.block_size"
 SIGN_MODE_KEY = "prism.hadamard.sign_mode"
@@ -25,11 +26,14 @@ def read_over(b, w, name, over):
         return
     b.read_over(w, name, over)
 
-def decode_signs(block_size):
+def decode_signs(block_size, after):
     mode = attribute_value(SIGN_MODE_KEY)
-    if mode == "identity":
+    if after:
+        if mode != "explicit-post":
+            fail("{} `{}` is not explicit-post".format(SIGN_MODE_KEY, mode))
+    elif mode == "identity":
         return {}
-    if mode not in [None, "explicit"]:
+    elif mode not in [None, "explicit"]:
         fail("{} `{}` is not identity|explicit".format(SIGN_MODE_KEY, mode))
     block = attribute_value(BLOCK_SIZE_KEY)
     if block != block_size:
@@ -150,7 +154,7 @@ def read_gguf(b, s, c):
 
     if not b.reads_weights:
         return
-    signs = decode_signs(c.bonsai_block)
+    signs = decode_signs(c.bonsai_block, c.signs_after)
     for sign in [s.bonsai.hidden, s.bonsai.ssm, s.bonsai.ffn_down]:
         w_sign = sign.shape[1]
         if w_sign not in signs:
@@ -205,13 +209,18 @@ def checkpoints(b, s, m):
     dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
+    # A GGUF signed after the Hadamard is Loyal's; any other is Bonsai's.
+    gguf = checkpoint(
+        "gguf",
+        told = told,
+        recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None and
+                                  (attribute_value(SIGN_MODE_KEY) == "explicit-post") == c.signs_after,
+        extra = lambda b, s: read_gguf(b, s, c),
+    )
+    if c.signs_after:
+        return [gguf]
     return [
-        checkpoint(
-            "gguf",
-            told = told,
-            recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None,
-            extra = lambda b, s: read_gguf(b, s, c),
-        ),
+        gguf,
         checkpoint(
             "mlx",
             told = told,

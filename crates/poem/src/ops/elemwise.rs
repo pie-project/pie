@@ -844,3 +844,23 @@ pub fn hadamard_signed(x: &Value, block: u32, signs: &Weight) -> Value {
     let sv = weight_val(x, signs);
     hadamard(x, block, Some(&sv))
 }
+
+/// `S·H·x`: the plain blockwise Hadamard (the one FWHT kernel every backend
+/// covers), then the sign diagonal, which is as wide as the row.
+pub fn hadamard_signed_after(x: &Value, block: u32, signs: &Weight) -> Value {
+    let turned = hadamard(x, block, None);
+    let sv = weight_val(&turned, signs);
+    assert_eq!(
+        sv.dtype(),
+        turned.dtype(),
+        "the sign diagonal is {:?} and the activation is {:?}",
+        sv.dtype(),
+        turned.dtype()
+    );
+    assert_eq!(
+        sv.width(),
+        turned.width(),
+        "signs after a Hadamard multiply the whole row, one a column"
+    );
+    mul(&turned, &sv)
+}

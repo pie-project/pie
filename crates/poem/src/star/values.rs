@@ -238,6 +238,7 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             signs: weight(signs)?,
             block,
             origin: crate::star::paths::origin(signs),
+            after: false,
         }));
         Ok(WeightValue::new(w))
     }

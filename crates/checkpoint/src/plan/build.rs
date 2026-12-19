@@ -618,6 +618,20 @@ impl Builder<'_> {
                 let metadata = self.quant_metadata_outputs(&out)?;
                 self.encode(value, &out, target.scheme, &metadata, chunks)?
             }
+            (Encoding::Quant(source), Encoding::Quant(target))
+                if source.scheme.transcodes_to(target.scheme) =>
+            {
+                self.transform(
+                    value,
+                    &out,
+                    TileMapKind::Transcode,
+                    TransformSpec {
+                        from: Some(source.scheme),
+                        to: Some(target.scheme),
+                        ..TransformSpec::default()
+                    },
+                )?
+            }
             (Encoding::Quant(_), Encoding::Quant(_)) => {
                 return Err(Error::Internal(
                     "Cast between quantized schemes should have been rejected by infer".to_string(),
