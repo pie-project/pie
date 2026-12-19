@@ -210,6 +210,7 @@ fn deferred_leaf_methods(builder: &mut MethodsBuilder) {
             signs: crate::star::values::weight(signs)?,
             block,
             origin: crate::star::paths::origin(signs),
+            after: false,
         }));
         Ok(out)
     }
@@ -641,9 +642,9 @@ fn parse_turn<'v>(turn: NoneOr<Value<'v>>) -> anyhow::Result<Option<Box<crate::T
             v.get_type()
         )
     })?;
-    if tup.len() != 2 {
+    if !(2..=3).contains(&tup.len()) {
         anyhow::bail!(
-            "`turn` must be a `(signs, block)` pair, got {} items",
+            "`turn` must be `(signs, block)` or `(signs, block, \"after\")`, got {} items",
             tup.len()
         );
     }
@@ -652,10 +653,18 @@ fn parse_turn<'v>(turn: NoneOr<Value<'v>>) -> anyhow::Result<Option<Box<crate::T
         .unpack_i32()
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| anyhow::anyhow!("`turn` block size must be a positive integer"))?;
+    let after = match tup.content().get(2).map(|v| v.unpack_str()) {
+        None => false,
+        Some(Some("after")) => true,
+        Some(other) => anyhow::bail!(
+            "`turn`'s third item is \"after\" (the signs after the Hadamard), not {other:?}"
+        ),
+    };
     Ok(Some(Box::new(crate::Turn {
         signs: crate::star::values::weight(signs)?,
         block,
         origin: crate::star::paths::origin(signs),
+        after,
     })))
 }
 
