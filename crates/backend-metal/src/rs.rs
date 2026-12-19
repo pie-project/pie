@@ -861,12 +861,14 @@ impl Seat {
         at.max(256)
     }
 
+    /// Binds the seat in `scratch` from `base`, in the `bytes` the caller
+    /// sized for `lanes` ([`Seat::scratch_bytes`]).
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         handles: &Handles,
         layout: &Arc<Layout>,
         buffers: &Buffers,
-        (scratch, (base, have)): (&Buffer, (u64, u64)),
+        (scratch, (base, bytes)): (&Buffer, (u64, u64)),
         lanes: Vec<LanePlan>,
         (ext_replay, ext_replay_table): (Vec<u32>, Tensor),
         replay: Tensor,
@@ -878,14 +880,11 @@ impl Seat {
         folds: Option<(Tensor, u32)>,
     ) -> Result<Seat> {
         let lane_count = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
-        let need = Seat::scratch_bytes(layout, rows_ext, lane_count);
-        if have < need {
-            return Err(Fault::Ceiling {
-                what: "recurrent buffer scratch bytes",
-                need,
-                have,
-            });
-        }
+        assert_eq!(
+            Seat::scratch_bytes(layout, rows_ext, lane_count),
+            bytes,
+            "the rs scratch is sized for the lanes the seat binds"
+        );
         let rows = u64::from(rows_ext.max(1));
         // Each scratch slot's place; a plane or region binds its own rows
         // at its slot's.

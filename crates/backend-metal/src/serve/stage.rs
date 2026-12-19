@@ -1584,12 +1584,19 @@ impl Shell {
                 &addresses,
             )?;
         }
-        if rs_active {
+        // The rs scratch the recurrent seat binds (its own rows, the rows
+        // its lanes carry in, each lane's work): checked against the rung's
+        // region, touched, and bound at this size.
+        let rs_bytes = if rs_active {
             let layout = self
                 .rs_layout
                 .as_ref()
                 .expect("rs_active implies a layout, checked at the lane");
-            let need = crate::rs::Seat::scratch_bytes(layout, rows_ext, lane_count);
+            let need = crate::rs::Seat::scratch_bytes(
+                layout,
+                rows_ext,
+                u32::try_from(rs_plans.len()).unwrap_or(u32::MAX),
+            );
             let have = self.arena.rs_region().1;
             if need > have {
                 return Err(Fault::Ceiling {
@@ -1598,7 +1605,10 @@ impl Shell {
                     have,
                 });
             }
-        }
+            need
+        } else {
+            0
+        };
 
         let mut merge_lands: Vec<MergeLand> = Vec::new();
         for (at_lane, row) in composition.lanes().iter().enumerate() {
@@ -1897,17 +1907,8 @@ impl Shell {
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
         // What the fire touches on the device: its rows of the carve, its
-        // rung's planes, the rs scratch its recurrent seat lays (its own rows
-        // and the rows its lanes carry in, each lane's work), and the own-row
-        // chunks its windowed lanes took.
-        let rs_bytes = match (&self.rs_layout, rs_active) {
-            (Some(layout), true) => crate::rs::Seat::scratch_bytes(
-                layout,
-                rows_ext,
-                lane_count.max(u32::try_from(rs_plans.len()).unwrap_or(u32::MAX)),
-            ),
-            _ => 0,
-        };
+        // rung's planes, the rs scratch its recurrent seat binds, and the
+        // own-row chunks its windowed lanes took.
         let mut touched = self.arena.touched(fire, rs_bytes);
         // Of the rung's kernel scratch plane, what the plane laid for the
         // fire's own rows takes of each room.
@@ -2060,7 +2061,7 @@ impl Shell {
                     &self.handles,
                     layout,
                     buffers,
-                    (self.arena.store(), self.arena.rs_region()),
+                    (self.arena.store(), (self.arena.rs_region().0, rs_bytes)),
                     rs_plans,
                     (rs_ext_replay, ext_table),
                     replay,

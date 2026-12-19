@@ -362,19 +362,17 @@ impl Scales {
     }
 }
 
-/// Where each of `laid`'s fields (in the order taken) lies when they are
-/// laid one after another in ascending order of their bytes, ties in the
-/// order taken.
-fn ascending(laid: &[(u64, u64, Scales)]) -> Vec<u64> {
+/// Places `laid`'s fields one after another in ascending order of their
+/// bytes, ties in the order taken; the bytes they span.
+fn ascending(laid: &mut [(u64, u64, Scales)]) -> u64 {
     let mut order: Vec<usize> = (0..laid.len()).collect();
     order.sort_by_key(|&field| laid[field].1);
-    let mut at_of = vec![0; laid.len()];
     let mut at = 0u64;
     for field in order {
-        at_of[field] = at;
+        laid[field].0 = at;
         at += laid[field].1.next_multiple_of(ALIGN);
     }
-    at_of
+    at
 }
 
 /// Where a fire's staged inputs or readout lie in the activation span:
@@ -879,16 +877,11 @@ impl Inputs {
             .collect())
     }
 
-    /// Reserves the fire's staged regions ([`Inputs::lay`]), its fields
-    /// laid in ascending order of their bytes. A fire stages a prefix of
-    /// each field (its rows' and lanes' share), and only the span's heaps
-    /// under what it touches are mapped ([`crate::store::Pools::touch`]).
-    /// Laid in the order they are named, small fields sat past large ones
-    /// (at a long context's widest rung the page tables and the rs page
-    /// tables run to hundreds of MiB), so a one-row fire mapped a heap past
-    /// each large field for the few bytes it wrote there; smallest first,
-    /// the small fields share the span's first heaps and each large field's
-    /// prefix adds one.
+    /// Reserves the fire's staged regions, smallest first: a fire stages
+    /// a prefix of each field (its rows' and lanes' share), and only the
+    /// span's heaps under what it touches are mapped
+    /// ([`crate::store::Pools::touch`]), so the small fields share the
+    /// span's first heaps and each large field's prefix adds one.
     #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         device: &Context,
@@ -907,51 +900,6 @@ impl Inputs {
         ragged: usize,
         rs_page_ints: u32,
     ) -> Result<Inputs> {
-        let lay = |at_of: Option<&[u64]>| {
-            Inputs::lay(
-                device,
-                budget,
-                paging,
-                page_tables,
-                classes,
-                gathered,
-                patch,
-                voxel,
-                mrope,
-                seats,
-                selections,
-                bands,
-                pages_per_lane,
-                ragged,
-                rs_page_ints,
-                at_of,
-            )
-        };
-        let named = lay(None)?;
-        lay(Some(&ascending(&named.laid)))
-    }
-
-    /// The fields' regions, each where `at_of` places it (by the order
-    /// they are taken), or one after another where it is `None`.
-    #[allow(clippy::too_many_arguments)]
-    fn lay(
-        device: &Context,
-        budget: &Budget,
-        paging: Paging,
-        page_tables: usize,
-        classes: usize,
-        gathered: usize,
-        patch: Option<PatchSeat>,
-        voxel: Option<VoxelSeat>,
-        mrope: bool,
-        seats: &[Seat],
-        selections: usize,
-        bands: &[u32],
-        pages_per_lane: u32,
-        ragged: usize,
-        rs_page_ints: u32,
-        at_of: Option<&[u64]>,
-    ) -> Result<Inputs> {
         let width = u64::from(bands.iter().sum::<u32>().max(1));
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(budget.max_lanes);
@@ -966,15 +914,12 @@ impl Inputs {
         let window_ints = window_ints(budget, paged, page_tables, classes, gathered);
 
         let pps = u64::from(paged.pages_per_slot);
-        let mut at = 0u64;
+        // Each field is taken as its index in `laid`, and placed once all
+        // are taken ([`Inputs::place`]).
         let mut laid: Vec<(u64, u64, Scales)> = Vec::new();
         let mut take = |bytes: u64, scales: Scales| {
-            let here = at_of
-                .and_then(|at_of| at_of.get(laid.len()).copied())
-                .unwrap_or(at);
-            laid.push((here, bytes, scales));
-            at += bytes.next_multiple_of(ALIGN);
-            here
+            laid.push((0, bytes, scales));
+            laid.len() as u64 - 1
         };
         let tokens = take(rows * 4, Scales::rows(4));
         let positions = take(rows * 4, Scales::rows(4));
@@ -1139,11 +1084,11 @@ impl Inputs {
             }
         };
         let captures = take(lanes * 16, Scales::WHOLE);
-        let total = at;
+        let total = ascending(&mut laid);
 
         // Laid in the activation span with the fire's other staged regions
         // ([`Region::place`]); nothing of its own.
-        Ok(Inputs {
+        let mut inputs = Inputs {
             store: Region::unplaced(total, Buffer::zeroed(device, 0)?),
             laid,
             rows: budget.max_tokens,
@@ -1188,7 +1133,173 @@ impl Inputs {
             group_masks,
             beam,
             captures,
-        })
+        };
+        inputs.place();
+        Ok(inputs)
+    }
+
+    /// Turns each field's index in `laid` into its place there. Every
+    /// field is named, so one added is placed or the build fails.
+    fn place(&mut self) {
+        let Inputs {
+            store: _,
+            laid,
+            rows: _,
+            lanes: _,
+            tokens,
+            positions,
+            rotations,
+            windows,
+            window_ints: _,
+            row_valid,
+            slot_ids,
+            slot_of_row,
+            bands: _,
+            adapter_routes,
+            request_of_token,
+            readout_rows,
+            readout_positions,
+            readout_request_of_token,
+            readout_mask_enabled,
+            mask_planes,
+            mask_plane_bytes: _,
+            mask_enabled,
+            group_of_lane,
+            packings,
+            seats,
+            voxels,
+            mask_stride: _,
+            page_tables,
+            patch,
+            mrope,
+            rs_replay,
+            rs_ext_replay,
+            rs_commit,
+            rs_snaps,
+            rs_pages,
+            rs_folds,
+            rs_page_ints: _,
+            group_masks,
+            beam,
+            captures,
+        } = self;
+        let at = |field: &mut u64| *field = laid[*field as usize].0;
+        for field in [
+            tokens,
+            positions,
+            rotations,
+            windows,
+            row_valid,
+            slot_ids,
+            slot_of_row,
+            adapter_routes,
+            request_of_token,
+            readout_rows,
+            readout_positions,
+            readout_request_of_token,
+            readout_mask_enabled,
+            mask_planes,
+            mask_enabled,
+            group_of_lane,
+            rs_replay,
+            rs_ext_replay,
+            rs_commit,
+            rs_snaps,
+            rs_pages,
+            rs_folds,
+            &mut group_masks.0,
+            captures,
+        ] {
+            at(field);
+        }
+        for PackingAt {
+            group_indptr,
+            lane_indptr,
+            permutation,
+        } in packings
+        {
+            for field in [group_indptr, lane_indptr, permutation] {
+                at(field);
+            }
+        }
+        for SeatAt {
+            seat: _,
+            at: field,
+            bytes: _,
+        } in seats
+        {
+            at(field);
+        }
+        if let Some(VoxelAt {
+            payload,
+            grid,
+            token_grid,
+            slots,
+            seat: _,
+        }) = voxels
+        {
+            for field in [payload, grid, token_grid, slots] {
+                at(field);
+            }
+        }
+        for TableAt {
+            indptr,
+            indices,
+            last_page_len,
+            kv_len,
+            write_page,
+            write_offset,
+        } in page_tables
+        {
+            for field in [
+                indptr,
+                indices,
+                last_page_len,
+                kv_len,
+                write_page,
+                write_offset,
+            ] {
+                at(field);
+            }
+        }
+        if let Some(PatchAt {
+            payload,
+            segments,
+            routes,
+            positions,
+            grids,
+            seat: _,
+        }) = patch
+        {
+            for field in [payload, segments, routes, positions, grids] {
+                at(field);
+            }
+        }
+        if let Some(field) = mrope {
+            at(field);
+        }
+        let BeamAt {
+            groups,
+            lists,
+            copies,
+            planes,
+            trans,
+            bases,
+            faults,
+            lanes: _,
+            lists_cap: _,
+            planes_cap: _,
+            pages_cap: _,
+            rs_runs,
+            rs_bases,
+            rs_copies,
+            rs_entries_cap: _,
+        } = beam;
+        for field in [
+            groups, lists, copies, planes, trans, bases, faults, rs_runs, rs_bases, rs_copies,
+        ] {
+            at(field);
+        }
     }
 
     pub fn stage_group_masks(
