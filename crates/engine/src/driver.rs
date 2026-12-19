@@ -85,6 +85,10 @@ pub trait DeviceDriver: Send {
         None
     }
 
+    fn own_memory_in_use(&self) -> Option<u64> {
+        None
+    }
+
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         None
     }
@@ -286,6 +290,9 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn host_room(&self) -> Option<HostRoom> {
         (**self).host_room()
+    }
+    fn own_memory_in_use(&self) -> Option<u64> {
+        (**self).own_memory_in_use()
     }
     fn fire_ceiling(&self) -> Option<FireCeiling> {
         (**self).fire_ceiling()
@@ -516,6 +523,9 @@ macro_rules! impl_device_driver_for_engine {
             }
             fn host_room(&self) -> Option<$crate::HostRoom> {
                 $crate::Engine::host_room(self)
+            }
+            fn own_memory_in_use(&self) -> Option<u64> {
+                $crate::Engine::own_memory_in_use(self)
             }
             fn fire_ceiling(&self) -> Option<$crate::load::FireCeiling> {
                 $crate::Engine::fire_ceiling(self)
