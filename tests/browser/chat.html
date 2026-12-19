@@ -12,11 +12,11 @@
   const finish = (status) => window.__pie_done?.(status);
   const params = new URLSearchParams(location.search);
   const model = params.get("model") ?? "models/tiny.zt";
-  const driver = params.get("driver") ?? "chatml";
+  const driver = params.get("driver") ?? "chatml.wasm";
   // The release whose template it writes, as drivers/README.md gives each model's.
   const args = JSON.parse(params.get("route_args") ?? '{"format":"qwen35"}');
   const config = (named) => {
-    const config = { budget_device: "1GiB", measure: params.get("measure") !== "false", routes: { "/": { driver: named, args } } };
+    const config = { budget_device: "2GiB", measure: params.get("measure") !== "false", routes: { "/": { driver: named, args } } };
     // `arch` and `args` (JSON): the architecture the artifact was imported
     // for; `packages` (JSON): the poem files it is served over.
     if (params.get("arch")) config.arch = params.get("arch");
@@ -27,7 +27,7 @@
   try {
     const packages = await packagesOf(params);
     let refused = null;
-    await Server.start({ model, config: config("no_such_driver"), packages }).catch((e) => { refused = String(e?.message ?? e); });
+    await Server.start({ model, config: config("no_such_driver.wasm"), packages }).catch((e) => { refused = String(e?.message ?? e); });
     if (!refused?.includes("no_such_driver") || !refused.includes(driver)) throw new Error(`an unknown driver: ${refused}`);
     log(`refused: ${refused}`);
     await load({ fresh: true });
@@ -42,18 +42,12 @@
       max_tokens: 4,
       chat_template_kwargs: { enable_thinking: false },
     };
-    const proc = await client.launchProcess("compat-openai", {
-      path: "/v1/chat/completions",
-      query: {},
+    const { status, body: answer } = await client.serve("/v1/chat/completions", {
+      headers: { "content-type": "application/json" },
       body,
-      time: Math.floor(Date.now() / 1000),
     });
-    let reply = null;
-    for (;;) {
-      const { event, value } = await proc.recv();
-      if (event === "return") { reply = value; break; }
-      if (event === "error") throw new Error(`process: ${value}`);
-    }
+    const reply = new TextDecoder().decode(answer);
+    if (status !== 200) throw new Error(`status ${status}: ${reply}`);
     log(`reply: ${reply}`);
     if (!reply.includes("chat.completion")) throw new Error("the reply is no chat completion");
 

@@ -13,7 +13,7 @@
   const finish = (status) => window.__pie_done?.(status);
   const params = new URLSearchParams(location.search);
   const model = params.get("model") ?? "models/tiny.zt";
-  const config = { budget_device: "1GiB", measure: params.get("measure") !== "false" };
+  const config = { budget_device: "2GiB", measure: params.get("measure") !== "false" };
   // `arch` and `args` (JSON): the architecture the artifact was imported
   // for; `packages` (JSON): the poem files it is served over.
   if (params.get("arch")) config.arch = params.get("arch");

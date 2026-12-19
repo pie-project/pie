@@ -969,7 +969,7 @@ impl Session {
         // session that can take no more of it ends the driver.
         let out = self.out_tx.clone();
         let serving = self.serving.clone();
-        tokio::spawn(async move {
+        crate::rt::spawn(async move {
             let gone = || {
                 let ours = {
                     let mut serving = serving.lock().unwrap();
