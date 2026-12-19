@@ -6375,12 +6375,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         #[cfg(target_os = "macos")]
         {
-            let total = std::process::Command::new("/usr/sbin/sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .unwrap();
-            let total = std::str::from_utf8(&total.stdout).unwrap().trim();
-            eng.own_bytes.set(Some(total.parse().unwrap()));
+            eng.own_bytes.set(Some(u64::MAX));
             pool.set_pressure_source(Some(engine::pressure::Source::MacosBesideOwn));
             let pressure = pool.sample_pressure(&eng, true);
             assert_eq!(eng.own_bytes.get(), None, "the pool must ask its driver");
