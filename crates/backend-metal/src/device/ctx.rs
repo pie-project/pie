@@ -286,23 +286,17 @@ impl Context {
         self.working_set
     }
 
-    /// The GPU memory every other process holds now: the system memory the
-    /// GPU driver has allocated for all of them together (IORegistry,
-    /// `Alloc system memory`) less what this process holds
-    /// ([`Self::allocated`]). The working set Metal recommends is shared
-    /// with it: a load that takes the whole of it beside them is refused for
-    /// memory at the edge. 0 where the registry does not say.
-    #[must_use]
-    pub fn others_allocated(&self) -> u64 {
+    /// The Metal limit, startup charge, and whether the charge is system-wide.
+    pub(crate) fn load_memory(&self) -> ((u64, u64), bool) {
         #[cfg(target_vendor = "apple")]
-        {
-            super::iokit::gpu_system_allocated()
-                .map_or(0, |system| system.saturating_sub(self.allocated()))
-        }
+        let (held, system_reading) = {
+            let in_use = super::iokit::gpu_system_in_use();
+            (in_use.unwrap_or_else(|| self.allocated()), in_use.is_some())
+        };
         #[cfg(not(target_vendor = "apple"))]
-        {
-            0
-        }
+        let (held, system_reading) = (self.allocated(), false);
+        let limit = wired_limit().unwrap_or(self.working_set);
+        ((limit, held), system_reading)
     }
 
     /// The bytes this device holds for the process now
@@ -321,21 +315,15 @@ impl Context {
         }
     }
 
-    /// What the host can still give this process's GPU memory now (the
-    /// governor's `host_room`, read on its tick): [`Context::working_set`]'s
-    /// rule over a fresh read of the device, less what every process's GPU
-    /// memory holds of it and the driver's floor. Negative where they
-    /// already hold more: the pool gives the difference back.
+    /// Space for the live pool after current GPU use and the driver floor.
     pub fn host_room() -> std::result::Result<i64, String> {
         #[cfg(target_vendor = "apple")]
         {
             let device = MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| "no Metal device to read the room of".to_string())?;
             let mine = device.currentAllocatedSize() as u64;
-            let all = super::iokit::gpu_system_allocated()
-                .unwrap_or(mine)
-                .max(mine);
-            let usable = derived_working_set(device.recommendedMaxWorkingSetSize(), mine);
+            let all = super::iokit::gpu_system_in_use().unwrap_or(0).max(mine);
+            let usable = wired_limit().unwrap_or_else(|| device.recommendedMaxWorkingSetSize());
             let held = all.saturating_add(crate::store::accounting::DRIVER_FLOOR);
             Ok(i64::try_from(usable).unwrap_or(i64::MAX) - i64::try_from(held).unwrap_or(i64::MAX))
         }

@@ -4,25 +4,25 @@ use crate::error::{Fault, Result};
 /// stated safety margin ([`engine::SAFETY_FLOOR_BYTES`]).
 pub use engine::SAFETY_FLOOR_BYTES as DRIVER_FLOOR;
 
-/// What a load may place on the device: the working set Metal recommends
-/// for this process, less what the device already held for it when the
-/// load began (the context, queues and libraries: `outside`) and the
-/// driver's floor, capped by `[engine.memory] budget_device` where the
-/// operator states one. Measured, not a share of the device.
+/// The load fits beside existing GPU use. Metal's limit keeps the driver floor.
 #[must_use]
 pub fn capacity(working_set: u64, outside: u64, budget: Option<u64>) -> u64 {
-    let measured = working_set
-        .saturating_sub(outside)
-        .saturating_sub(DRIVER_FLOOR);
-    budget.map_or(measured, |budget| measured.min(budget))
+    limit(working_set, budget).0.saturating_sub(outside)
+}
+
+pub(crate) fn limit(working_set: u64, budget: Option<u64>) -> (u64, &'static str) {
+    let metal = working_set.saturating_sub(DRIVER_FLOOR);
+    match budget {
+        Some(cap) if cap <= metal => (cap, "configured memory share"),
+        _ => (metal, "Metal working-set limit"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Accounting {
     /// The working set Metal recommends for this process.
     pub working_set: u64,
-    /// What the device held for this process before the load placed
-    /// anything.
+    /// GPU memory charged before the load placed anything.
     pub outside: u64,
     /// `[engine.memory] budget_device`, where stated.
     pub budget: Option<u64>,
@@ -96,7 +96,7 @@ impl Accounting {
             room: self.pool,
             why: format!(
                 "the device does not hold this deployment: recommendedMaxWorkingSetSize is \
-             {working_set} bytes and the device held {outside} of it for this process before \
+             {working_set} bytes and the startup GPU charge was {outside} bytes before \
              the load{budget}, leaving {capacity}; the weights that stay in device memory take \
              {weights} (every dense plane{streamable}) and one fire's activations, staged \
              inputs, readout and kernel scratch take {fire} (sized by the widest fire), leaving \
@@ -261,8 +261,8 @@ mod tests {
             "no share of the device is taken, only the floor"
         );
         let capped = Accounting::of(40 * GIB, GIB, Some(20 * GIB), 16 * GIB, 0, GIB);
-        assert_eq!(capped.capacity, 20 * GIB);
-        assert_eq!(capped.pool, 4 * GIB);
+        assert_eq!(capped.capacity, 19 * GIB);
+        assert_eq!(capped.pool, 3 * GIB);
         let roomy = Accounting::of(40 * GIB, GIB, Some(100 * GIB), 16 * GIB, 0, GIB);
         assert_eq!(
             roomy.capacity,
