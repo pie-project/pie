@@ -36,7 +36,7 @@ export function maxPassRows(): number;
  */
 export function maxPictureBlocks(): number;
 /**
- * Logits/output dimension (= hf_config.vocab_size). May EXCEED the
+ * Logits/output dimension (the model's output vocab). May EXCEED the
  * tokenizer's vocabs() token count due to padding. Use THIS for
  * sampler-program lowering and any logits-shaped op; use vocabs() only for
  * token-space work. Sourced from the model (not hardcoded) so the
@@ -138,7 +138,7 @@ export interface RowCountMultiple {
 /**
  * One input the model reads from its guest: `width` values of `dtype`
  * per `axis` entry; `rows` is set when the family fixes the row count
- * (Wan 2.2 attends its reference's 512 zero-padded context rows).
+ * (a model that attends a fixed number of zero-padded context rows).
  */
 export interface InputDecl {
   name: string,

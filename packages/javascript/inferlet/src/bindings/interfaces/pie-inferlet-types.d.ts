@@ -1,6 +1,5 @@
 /** @module Interface pie:inferlet/types@0.3.0 **/
 export type Error = string;
-export type Blob = Uint8Array;
 /**
  * ── Shape-typed tensor primitives, shared with the `forward` interface
  * via `use types.{shape, dtype, data}`. These are pure type aliases;
