@@ -89,6 +89,60 @@ pub enum ParamLayout {
         c_in: u32,
         taps: u32,
     },
+    /// A joined `[gate | up]` weight (its gate's rows, then its up's, as
+    /// many of each) stored with the two interleaved in `block`-row blocks:
+    /// the gate's block `j`, then the up's block `j`. Its logical rows are
+    /// still `[gate | up]`; the stored order is the one the gated unit's
+    /// kernel reads, one contiguous run a tile ([`gate_up_row`]), as that
+    /// kernel's pattern states it (`TensorReq::gate_up_block`).
+    GateUpBlocks {
+        block: u32,
+    },
+}
+
+impl ParamLayout {
+    /// Whether the plane is stored in this order, so an artifact written
+    /// under another lays its bytes elsewhere: a convolution weight is
+    /// stored as it lies and relabelled at load.
+    #[must_use]
+    pub fn stored(self) -> bool {
+        matches!(self, ParamLayout::GateUpBlocks { .. })
+    }
+
+    /// The text an artifact's stamp states the stored order by.
+    #[must_use]
+    pub fn word(self) -> Option<String> {
+        match self {
+            ParamLayout::GateUpBlocks { block } => Some(format!("gate_up_blocks:{block}")),
+            ParamLayout::Natural | ParamLayout::ConvTapsMajor { .. } => None,
+        }
+    }
+}
+
+/// The stored row of logical row `row` of a `[gate | up]` weight of `rows`
+/// rows laid in `block`-row blocks ([`ParamLayout::GateUpBlocks`]).
+#[must_use]
+pub fn gate_up_row(row: u64, rows: u64, block: u64) -> u64 {
+    let half = rows / 2;
+    let (unit, up) = if row < half {
+        (row, 0)
+    } else {
+        (row - half, 1)
+    };
+    (unit / block) * 2 * block + up * block + unit % block
+}
+
+/// The params `params` stores in an order of their own, as an artifact's
+/// stamp states them: `name=order`, by name, `;` between. Empty where every
+/// plane is stored as it lies.
+#[must_use]
+pub fn stored_layouts(params: &[Param]) -> String {
+    let mut laid: Vec<String> = params
+        .iter()
+        .filter_map(|p| p.layout.word().map(|w| format!("{}={w}", p.name)))
+        .collect();
+    laid.sort();
+    laid.join(";")
 }
 
 /// Where a plane may be served from. `Host`: read only by row gathers (a

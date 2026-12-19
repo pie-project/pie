@@ -525,6 +525,89 @@ pub fn own_contract(
 /// `contract` without the weights `read` (the params a trace reads, by
 /// name) holds none of: a public tensor neither a param nor a plane of one,
 /// and the internal ones only those read.
+/// Each joined `[gate | up]` weight `interleaved` names stored with its
+/// halves' rows interleaved in its block (`poem_ir::ParamLayout::GateUpBlocks`):
+/// its plane gathered by rows, stored row `r` the logical row
+/// `poem_ir::gate_up_row` lays there.
+pub fn interleave_rows(
+    contract: &mut ModelContract,
+    interleaved: &[(String, u32)],
+) -> Result<(), String> {
+    for (name, block) in interleaved {
+        let tensor = contract
+            .tensors
+            .iter_mut()
+            .find(|t| &t.name == name)
+            .ok_or_else(|| {
+                format!("`{name}` is laid interleaved and the import states no plane of it")
+            })?;
+        let rows = match tensor.shape.as_deref() {
+            Some([rows, _]) => u64::try_from(*rows).unwrap_or(0),
+            _ => {
+                return Err(format!(
+                    "`{name}` is laid interleaved and is not a two-axis plane"
+                ));
+            }
+        };
+        let block = u64::from(*block);
+        if block == 0 || rows % (2 * block) != 0 {
+            return Err(format!(
+                "`{name}`'s {rows} rows are not whole blocks of {block} a half"
+            ));
+        }
+        let mut indices = vec![0i64; rows as usize];
+        for row in 0..rows {
+            indices[poem_ir::gate_up_row(row, rows, block) as usize] = row as i64;
+        }
+        let expr = std::mem::replace(&mut tensor.expr, Expr::Src(String::new()));
+        // A re-encoding moves no row: the rows are gathered as the checkpoint
+        // stores them, a copy of byte runs, and re-encoded after.
+        tensor.expr = match uncast(expr) {
+            Ok((to, rows)) => Expr::Cast {
+                src: Box::new(rows.gather(0, indices)),
+                to,
+                chunks: 0,
+            },
+            Err(expr) => expr.gather(0, indices),
+        };
+    }
+    Ok(())
+}
+
+/// `expr` as one re-encoding (`Expr::Cast`, one grid over every row) of the
+/// rows it re-encodes, where it is one: a cast, or a row join of casts to
+/// one encoding.
+fn uncast(expr: Expr) -> Result<(Encoding, Expr), Expr> {
+    match expr {
+        Expr::Cast { src, to, chunks: 0 } => Ok((to, *src)),
+        Expr::Concat { axis, parts } if axis.0 == 0 && !parts.is_empty() => {
+            let same = parts.iter().all(|part| {
+                matches!(
+                    (part, &parts[0]),
+                    (Expr::Cast { to: a, chunks: 0, .. }, Expr::Cast { to: b, chunks: 0, .. })
+                        if a == b
+                )
+            });
+            if !same {
+                return Err(Expr::Concat { axis, parts });
+            }
+            let mut to = None;
+            let parts = parts
+                .into_iter()
+                .map(|part| match part {
+                    Expr::Cast { src, to: enc, .. } => {
+                        to = Some(enc);
+                        *src
+                    }
+                    other => other,
+                })
+                .collect();
+            Ok((to.expect("a part"), Expr::Concat { axis, parts }))
+        }
+        other => Err(other),
+    }
+}
+
 pub fn prune(contract: &mut ModelContract, read: &[String]) {
     let read: std::collections::BTreeSet<&str> = read.iter().map(String::as_str).collect();
     let held = |name: &str| {
@@ -3862,6 +3945,44 @@ pub fn constant(
 
 #[cfg(test)]
 mod tests {
+    /// A plane laid interleaved is the checkpoint's gathered by rows: stored
+    /// row `poem_ir::gate_up_row(r)` is logical row `r`, each gate block
+    /// before its up block.
+    #[test]
+    fn an_interleaved_plane_gathers_its_gate_and_up_blocks() {
+        let tensor = |name: &str, rows: i64| checkpoint::contract::TensorContract {
+            name: name.to_string(),
+            expr: Expr::Src(name.to_string()),
+            shape: Some(vec![rows, 8]),
+            encoding: checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16),
+            scales: None,
+            zero_points: None,
+            composite_axis: None,
+            visibility: checkpoint::types::Visibility::Public,
+        };
+        let mut contract = ModelContract {
+            alignment: 64,
+            tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
+            groups: Vec::new(),
+        };
+        super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
+            .expect("whole blocks");
+        let Expr::Gather { src, axis, indices } = &contract.tensors[0].expr else {
+            panic!("{:?}", contract.tensors[0].expr)
+        };
+        assert_eq!(**src, Expr::Src("mlp.gate_up".to_string()));
+        assert_eq!(axis.0, 0);
+        // gate 0 1 | up 4 5 | gate 2 3 | up 6 7
+        assert_eq!(indices, &[0, 1, 4, 5, 2, 3, 6, 7]);
+        assert_eq!(contract.tensors[1].expr, Expr::Src("mlp.down".to_string()));
+        let mut odd = ModelContract {
+            alignment: 64,
+            tensors: vec![tensor("mlp.gate_up", 6)],
+            groups: Vec::new(),
+        };
+        assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
+    }
+
     use super::*;
     use crate::Weight;
     use checkpoint::types::Visibility;

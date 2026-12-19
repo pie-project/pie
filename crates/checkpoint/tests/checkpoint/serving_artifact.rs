@@ -24,6 +24,7 @@ fn stamp() -> Stamp {
         deployment: "qwen_3".to_string(),
         layout_revision: 1,
         adapters_zeroed: true,
+        layouts: String::new(),
         package: "qwen_3".to_string(),
         package_digest: "0".repeat(64),
     }
@@ -152,6 +153,7 @@ fn serving_artifact_every_case() {
     the_header_door_and_the_mapping_door_say_the_same_thing();
     a_deployment_built_the_same_way_accepts_the_artifact();
     an_artifact_for_another_shell_is_refused_naming_the_field();
+    an_artifact_written_before_its_planes_order_is_imported_again();
     a_tp1_artifact_stripped_of_its_serving_key_is_an_ordinary_checkpoint();
     every_weight_carries_a_layout_ztensor_itself_defines();
     a_mounted_artifact_is_served_and_verified_out_of_memory();
@@ -464,6 +466,40 @@ fn a_deployment_built_the_same_way_accepts_the_artifact() {
     let deployment = Stamp::of("cuda", "qwen_3");
     mine.check(&deployment)
         .expect("a deployment built from the same facts accepts it");
+}
+
+/// A deployment that stores a plane in an order of its own (a gated unit's
+/// interleaved `[gate | up]`) refuses an artifact that states no order, as
+/// every artifact written before orders were stated does, naming the field
+/// and the import that writes it again, rather than reading its rows
+/// misplaced; one that states the same order serves.
+fn an_artifact_written_before_its_planes_order_is_imported_again() {
+    let mut old = Stamp::of("metal", "gemma3-1b-bf16-kv-bf16").encode();
+    let Value::Map(outer) = &mut old else {
+        panic!("a stamp encodes as a map")
+    };
+    let Value::Map(fields) = &mut outer[0].1 else {
+        panic!("the profile's fields are a map")
+    };
+    fields.retain(|(key, _)| key != &Value::Text(Field::Layouts.key().to_string()));
+    let old = Stamp::decode(&old).expect("an artifact stating no order still reads");
+    assert_eq!(old.layouts, "");
+    let wanted = Stamp::of("metal", "gemma3-1b-bf16-kv-bf16")
+        .with_layouts("layers.0.mlp.gate_up=gate_up_blocks:16");
+    let why = old
+        .check(&wanted)
+        .expect_err("its rows lie in another order");
+    assert_eq!(why.field, Field::Layouts);
+    let said = why.refuse("/srv/pie/gemma.zt");
+    for wanted in ["layouts", "gate_up_blocks:16", "ztensor import --force"] {
+        assert!(
+            said.contains(wanted),
+            "the refusal does not say {wanted:?}: {said}"
+        );
+    }
+    let new = Stamp::decode(&wanted.encode()).expect("reads back");
+    assert_eq!(new, wanted);
+    new.check(&wanted).expect("the same order serves");
 }
 
 fn an_artifact_for_another_shell_is_refused_naming_the_field() {

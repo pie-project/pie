@@ -91,6 +91,10 @@ pub struct Join {
 pub struct Lowering {
     pub joins: Vec<Join>,
     pub tiled: Vec<String>,
+    /// The joined `[gate | up]` weights stored with their halves' rows
+    /// interleaved, by name, with the block of rows each is laid in
+    /// (`poem_ir::ParamLayout::GateUpBlocks`).
+    pub interleaved: Vec<(String, u32)>,
     /// The params the deployment's trace reads, by name, where known: a
     /// layout weight none of them is (or is a plane of) is not stored.
     pub read: Option<Vec<String>>,

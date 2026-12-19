@@ -21,6 +21,25 @@ use poem_ir::{
 use crate::kernels_metal::encode::{ArgValue, Fire};
 use crate::run::{Run, StructSlot};
 
+/// The gated unit a `blas_gemm(kind = "glu")` call binds: its `act`, `param`,
+/// `up_cap` and `limit` attrs, in `fused.glu`'s order (`fuse::bound`'s
+/// `glu_attrs`).
+fn glu_of(call: &BoundCall) -> Option<crate::kernels_metal::linear::gemm::Glu> {
+    let act = match call.attr(0).as_opt_str()? {
+        "swiglu" => poem_ir::GluAct::Swiglu,
+        "swiglu_alpha" => poem_ir::GluAct::SwigluAlpha {
+            alpha: call.attr(1).as_opt_f32()?,
+        },
+        "geglu_tanh" => poem_ir::GluAct::GegluTanh,
+        "situ" => poem_ir::GluAct::Situ {
+            beta: call.attr(1).as_opt_f32()?,
+            up_cap: call.attr(2).as_opt_f32(),
+        },
+        _ => return None,
+    };
+    crate::kernels_metal::linear::gemm::Glu::of(act, call.attr(3).as_opt_f32())
+}
+
 /// Per-call metadata passed by primitive dispatchers when runtime context
 /// beyond `BoundCall` slots/attrs is needed (e.g. window clip grid bases,
 /// runtime-table buffers like `request_of_token`).
@@ -418,13 +437,35 @@ impl LoadedMetalPacks {
                     let a = run.tensor(a_id).map_err(crate::error::kernel)?;
                     let b = run.tensor(b_id).map_err(crate::error::kernel)?;
                     let out = run.tensor(out_id).map_err(crate::error::kernel)?;
-                    let r = crate::kernels_metal::linear::gemm::matmul(
-                        run.ctx(),
-                        run.tuning(),
-                        a,
-                        b,
-                        out,
-                    );
+                    let r = match bg.kind {
+                        // The gated unit in place of its `[gate | up]` plane,
+                        // which no fire lays: its cover is unconditional, so a
+                        // unit no launch lands is refused, never declined.
+                        poem_ir::kernel::BlasGemmKind::Glu => {
+                            let unit = glu_of(call).ok_or_else(|| KernelError::Backend {
+                                op: "linear.matmul_glu",
+                                detail: format!(
+                                    "`{}` binds a gated unit no packed launch lands",
+                                    call.symbol
+                                ),
+                            })?;
+                            crate::kernels_metal::linear::gemm::matmul_glu(
+                                run.ctx(),
+                                run.tuning(),
+                                a,
+                                b,
+                                out,
+                                unit,
+                            )
+                        }
+                        _ => crate::kernels_metal::linear::gemm::matmul(
+                            run.ctx(),
+                            run.tuning(),
+                            a,
+                            b,
+                            out,
+                        ),
+                    };
                     run.settled(r).map_err(crate::error::kernel)?;
                 }
                 PassOp::MemsetZero(_) => return Ok(false),

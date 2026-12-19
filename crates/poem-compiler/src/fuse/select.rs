@@ -132,6 +132,33 @@ impl CompiledCatalog {
     }
 }
 
+/// Whether each weight `m` binds that is stored in an order of its own
+/// ([`poem_ir::ParamLayout::GateUpBlocks`]) is bound to a slot whose
+/// requirement states that order: a pattern that states none reads its
+/// weights as the checkpoint lays them, so it does not match a weight laid
+/// otherwise.
+fn reads_stored_orders(
+    trace: &Trace,
+    m: &Match,
+    slots: &[String],
+    reqs: &[&[(String, TensorReq)]],
+) -> bool {
+    slots.iter().all(|slot| {
+        let Some(v) = m.get(slot) else {
+            return true;
+        };
+        let Def::Weight(at) = trace.values[v.0 as usize].def else {
+            return true;
+        };
+        let poem_ir::ParamLayout::GateUpBlocks { block } = trace.params[at as usize].layout else {
+            return true;
+        };
+        reqs.iter()
+            .flat_map(|reqs| reqs.iter())
+            .any(|(named, req)| named == slot && req.gate_up_block == Some(block))
+    })
+}
+
 /// Validates all declarative [`TensorReq`] constraints for a candidate match.
 pub(super) fn check_tensor_reqs(
     trace: &Trace,
@@ -190,6 +217,29 @@ pub(super) fn check_tensor_reqs(
                     trace.caches.get(row as usize),
                     Some(CacheRow::Kv { dtype, .. }) if *dtype == want_cache_dt
                 ),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(want_param_dt) = req.param_dtype {
+            let ok = match decl.def {
+                Def::Weight(at) => trace
+                    .params
+                    .get(at as usize)
+                    .is_some_and(|param| param.dtype == want_param_dt),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(block) = req.gate_up_block {
+            let ok = match decl.def {
+                Def::Weight(at) => trace.params.get(at as usize).is_some_and(|param| {
+                    param.layout == poem_ir::ParamLayout::GateUpBlocks { block }
+                }),
                 _ => false,
             };
             if !ok {
@@ -376,6 +426,12 @@ pub fn annotate_specs_where(
                 check_tensor_reqs(&trace, &views, m, &pat.require)
                     && check_tensor_reqs(&trace, &views, m, alt_reqs)
                     && check_tensor_reqs(&trace, &views, m, &spec.require)
+                    && reads_stored_orders(
+                        &trace,
+                        m,
+                        &pat.ins,
+                        &[&pat.require, alt_reqs, &spec.require],
+                    )
                     && alt_half.iter().all(|(half, full)| {
                         matches!(
                             (m.get_u32(half), m.get_u32(full)),

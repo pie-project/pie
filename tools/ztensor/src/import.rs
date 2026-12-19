@@ -1362,8 +1362,16 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The stamp an artifact of `deployment` is written with.
 fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoint::serving::Stamp> {
     let row = runtime::engine::load::deployment(deployment)?;
+    // The orders the lowered deployment stores its planes in, which the
+    // import's contract writes them in.
+    let layouts = runtime::engine::load::trace(deployment, platform)
+        .ok()
+        .and_then(|trace| poem_compiler::catalog::lowered(trace, &row.deploy).ok())
+        .map(|trace| poem_ir::stored_layouts(&trace.params))
+        .unwrap_or_default();
     Ok(
         checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
+            .with_layouts(&layouts)
             .with_package(row.package.name(), &row.package.digest()),
     )
 }

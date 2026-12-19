@@ -25,6 +25,13 @@ pub struct Stamp {
     pub deployment: String,
     pub layout_revision: u64,
     pub adapters_zeroed: bool,
+    /// The planes the artifact stores in an order of their own (a joined
+    /// `[gate | up]` weight interleaved for the kernel that reads it), as
+    /// `name=order` by name, `;` between (`poem_ir::stored_layouts`); empty
+    /// where every plane lies as the checkpoint lays it. An artifact written
+    /// before an order was stated states none, so a load that stores one
+    /// refuses it rather than reading its rows in the wrong order.
+    pub layouts: String,
     /// The model package the deployment is of, by name.
     pub package: String,
     /// The package's digest at import; a later edit serves, and `pie model
@@ -39,6 +46,7 @@ pub enum Field {
     Deployment,
     LayoutRevision,
     AdaptersZeroed,
+    Layouts,
     Package,
     PackageDigest,
 }
@@ -52,6 +60,7 @@ impl Field {
             Field::Deployment => "deployment",
             Field::LayoutRevision => "layout_revision",
             Field::AdaptersZeroed => "adapters_zeroed",
+            Field::Layouts => "layouts",
             Field::Package => "package",
             Field::PackageDigest => "package_digest",
         }
@@ -67,6 +76,7 @@ impl Field {
             Field::Deployment,
             Field::LayoutRevision,
             Field::AdaptersZeroed,
+            Field::Layouts,
         ]
     }
 }
@@ -188,6 +198,7 @@ impl Stamp {
                     text(Field::AdaptersZeroed.key()),
                     Value::Bool(self.adapters_zeroed),
                 ),
+                (text(Field::Layouts.key()), text(&self.layouts)),
                 (text(Field::Package.key()), text(&self.package)),
                 (text(Field::PackageDigest.key()), text(&self.package_digest)),
             ]),
@@ -202,9 +213,18 @@ impl Stamp {
             deployment: deployment.to_string(),
             layout_revision: LAYOUT_REVISION,
             adapters_zeroed: true,
+            layouts: String::new(),
             package: String::new(),
             package_digest: String::new(),
         }
+    }
+
+    /// The stamp of a deployment storing the planes `layouts` names in
+    /// orders of their own ([`Stamp::layouts`]).
+    #[must_use]
+    pub fn with_layouts(mut self, layouts: &str) -> Stamp {
+        self.layouts = layouts.to_string();
+        self
     }
 
     #[must_use]
@@ -246,6 +266,7 @@ impl Stamp {
             deployment: required_text(attributes, Field::Deployment)?.to_string(),
             layout_revision: required_uint(attributes, Field::LayoutRevision)?,
             adapters_zeroed,
+            layouts: optional_text(attributes, Field::Layouts),
             package: optional_text(attributes, Field::Package),
             package_digest: optional_text(attributes, Field::PackageDigest),
         })
@@ -279,6 +300,7 @@ impl Stamp {
             Field::Deployment => self.deployment.clone(),
             Field::LayoutRevision => self.layout_revision.to_string(),
             Field::AdaptersZeroed => self.adapters_zeroed.to_string(),
+            Field::Layouts => self.layouts.clone(),
             Field::Package => self.package.clone(),
             Field::PackageDigest => self.package_digest.clone(),
         }

@@ -140,7 +140,7 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -483,7 +483,7 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace)?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1181,7 +1181,9 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+/// Whether the artifact at `path` serves `trace`: its stamp states the
+/// deployment, and the order each plane is stored in, that `trace` reads.
+pub(crate) fn serves_this_deployment(path: &Path, trace: &Trace) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
@@ -1190,7 +1192,8 @@ pub(crate) fn serves_this_deployment(path: &Path, backend: &str, deployment: &st
         Ok(Some(stamp)) => stamp,
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
+    let wanted = Stamp::of(trace.platform.backend(), &trace.name)
+        .with_layouts(&poem_ir::stored_layouts(&trace.params));
     artifact
         .check(&wanted)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))

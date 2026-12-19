@@ -22,6 +22,7 @@ fn a_stamped_artifact_lands_by_its_package_and_a_raw_checkpoint_by_its_import() 
         deployment: MODEL.to_string(),
         layout_revision: serving::LAYOUT_REVISION,
         adapters_zeroed: true,
+        layouts: String::new(),
         package: "no_such_package".to_string(),
         package_digest: "0".repeat(64),
     };

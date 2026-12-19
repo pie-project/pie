@@ -188,30 +188,49 @@ thread_local! {
     static RECORDED: std::cell::RefCell<Option<Recorded>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Recorded shapes, `(columns, contraction, f32 columns)`, to the most rows
+/// Recorded shapes, `(columns, contraction, what lands)`, to the most rows
 /// each took.
-type Recorded = std::collections::BTreeMap<(u32, u32, bool), u32>;
+type Recorded = std::collections::BTreeMap<(u32, u32, Out), u32>;
+
+/// What a dense product lands: its own columns as bf16 or as f32, or the
+/// gated unit of a `[gate | up]` product, `columns` its unit's columns and
+/// the activation [`Glu::form`] ([`matmul_glu`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Out {
+    Bf16,
+    F32,
+    Glu(u32),
+}
 
 /// Starts (`true`) or stops (`false`) keeping every shape [`act_x_wt`]
 /// dispatches on this thread, and returns what was kept since the last
-/// start, `(columns, contraction, f32 columns, most rows)`: what a load's
-/// walk checks the kernels it built against ([`route`] at every row count
-/// up to the most).
-pub fn record_shapes(on: bool) -> Vec<(u32, u32, bool, u32)> {
+/// start, `(columns, contraction, what lands, most rows)`: what a load's
+/// walk checks the kernels it built against ([`route_of`] at every row
+/// count up to the most).
+pub fn record_shapes(on: bool) -> Vec<(u32, u32, Out, u32)> {
     RECORDED.with(|recorded| {
         let kept = recorded.replace(on.then(std::collections::BTreeMap::new));
         kept.unwrap_or_default()
             .into_iter()
-            .map(|((columns, contraction, f32_out), rows)| (columns, contraction, f32_out, rows))
+            .map(|((columns, contraction, out), rows)| (columns, contraction, out, rows))
             .collect()
     })
 }
 
 /// Records a dense bf16 matmul shape when pipeline warm-up shape recording is active.
 pub(crate) fn note_shape(rows: u32, columns: u32, contraction: u32, f32_out: bool) {
+    note(
+        rows,
+        columns,
+        contraction,
+        if f32_out { Out::F32 } else { Out::Bf16 },
+    );
+}
+
+fn note(rows: u32, columns: u32, contraction: u32, out: Out) {
     RECORDED.with(|recorded| {
         if let Some(recorded) = recorded.borrow_mut().as_mut() {
-            let most = recorded.entry((columns, contraction, f32_out)).or_insert(0);
+            let most = recorded.entry((columns, contraction, out)).or_insert(0);
             *most = (*most).max(rows);
         }
     });
@@ -242,14 +261,7 @@ pub fn act_x_wt(
     if rows == 0 {
         return Ok(());
     }
-    RECORDED.with(|recorded| {
-        if let Some(recorded) = recorded.borrow_mut().as_mut() {
-            let most = recorded
-                .entry((columns, contraction, y.dtype == dtype::Dtype::F32))
-                .or_insert(0);
-            *most = (*most).max(rows);
-        }
-    });
+    note_shape(rows, columns, contraction, y.dtype == dtype::Dtype::F32);
     let (entry, grid) = if y.dtype == dtype::Dtype::F32 {
         // f32 columns (`matmul_f32`), a threadgroup each.
         (KSPLIT_F32_ENTRY, ksplit_grid(op, rows, columns)?)
@@ -418,6 +430,14 @@ const THIN: Thin = Thin {
     ks: 4,
 };
 
+/// The rows of each half a gated unit's tile reads of a `[gate | up]` weight
+/// stored interleaved (`poem_ir::ParamLayout::GateUpBlocks`): half the rows
+/// one simdgroup of the thin block reads, `16 UN`, so each simdgroup's run
+/// over contiguous stored rows is one gate block and its up block, as the
+/// product's run is. The Metal catalog's `fused.matmul_glu` pattern states it
+/// (`gate_up_block`); every unit form's run is a whole number of `2` of it.
+pub const GATE_UP_BLOCK: u32 = 16 * THIN.un / 2;
+
 /// The thin tensor-op matmul's blocks, where the tensor-op rung holds this
 /// shape and its rows are a decode batch's ([`MPP_NARROW_ROWS`] or fewer).
 fn thin_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Option<Thin> {
@@ -486,6 +506,237 @@ fn mpp(
     )
 }
 
+/// A gated unit's activation, as `glu_packed.metal`'s launches land it over
+/// a packed `[gate | up]` plane: what [`matmul_glu`] applies to each gate and
+/// up column pair in place of writing them (`glu_unit.h`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Glu {
+    /// `silu(gate) . up`.
+    Swiglu,
+    /// The same, gate and up clamped at `limit`.
+    SwigluClamp { limit: f32 },
+    /// `gate . sigmoid(alpha . gate) . (up + 1)`, gate and up clamped at
+    /// `limit` (the largest finite f32 where the model states none, as the
+    /// packed launch takes it).
+    SwigluAlpha { alpha: f32, limit: f32 },
+    /// `gelu_tanh(gate) . up`.
+    GegluTanh,
+    /// `situ_beta(gate) . up`, up capped at `up_cap` where it is past 0.
+    Situ { beta: f32, up_cap: f32 },
+}
+
+impl Glu {
+    /// The unit `act` clamped at `limit` lands, where a packed launch lands
+    /// it; `None` where none does.
+    #[must_use]
+    pub fn of(act: poem_ir::GluAct, limit: Option<f32>) -> Option<Self> {
+        use poem_ir::GluAct;
+        Some(match (act, limit) {
+            (GluAct::Swiglu, None) => Self::Swiglu,
+            (GluAct::Swiglu, Some(limit)) => Self::SwigluClamp { limit },
+            (GluAct::SwigluAlpha { alpha }, limit) => Self::SwigluAlpha {
+                alpha,
+                limit: limit.unwrap_or(f32::MAX),
+            },
+            (GluAct::GegluTanh, None) => Self::GegluTanh,
+            (GluAct::Situ { beta, up_cap }, None) => Self::Situ {
+                beta,
+                up_cap: up_cap.unwrap_or(0.0),
+            },
+            _ => return None,
+        })
+    }
+
+    /// The activation's number in `glu_unit.h` (its kernels' `G`).
+    #[must_use]
+    pub const fn form(self) -> u32 {
+        match self {
+            Self::Swiglu => 0,
+            Self::SwigluClamp { .. } => 1,
+            Self::SwigluAlpha { .. } => 2,
+            Self::GegluTanh => 3,
+            Self::Situ { .. } => 4,
+        }
+    }
+
+    /// `glu_unit.h`'s `p0`, `p1`, `p2`.
+    const fn params(self) -> [f32; 3] {
+        match self {
+            Self::Swiglu | Self::GegluTanh => [0.0; 3],
+            Self::SwigluClamp { limit } => [limit, 0.0, 0.0],
+            Self::SwigluAlpha { alpha, limit } => [limit, alpha, 0.0],
+            Self::Situ { beta, up_cap } => [0.0, beta, up_cap],
+        }
+    }
+}
+
+const GLU_FILE: &str = "linear/gemm_glu.metal";
+
+/// The simdgroups of a vector form's threadgroup ([`vector_grid`]'s), which
+/// a unit's vector forms pair their gate and up rows within.
+const VECTOR_SIMDGROUPS: u32 = VECTOR_GROUP / LANES_PER_COLUMN;
+
+const GLU_MPP_FILE: &str = "linear/gemm_glu_mpp.metal";
+
+/// The kernel [`route_of`] names for a product of `rows` rows landing
+/// `columns` columns over `contraction`, as `out` says they land: a gated
+/// unit's is the `[gate | up]` product's own route ([`route`] at twice the
+/// unit's columns, as the unfused product takes it) in its unit form.
+#[must_use]
+pub fn route_of(tuning: &Tuning, rows: u32, columns: u32, contraction: u32, out: Out) -> String {
+    match out {
+        Out::Bf16 => route(tuning, rows, columns, contraction, false),
+        Out::F32 => route(tuning, rows, columns, contraction, true),
+        Out::Glu(form) => format!(
+            "{}_glu{form}",
+            route(tuning, rows, columns.saturating_mul(2), contraction, false)
+        ),
+    }
+}
+
+/// The fire that builds a unit form `entry` ([`route_of`] under
+/// [`Out::Glu`]), or `None` for no such form: each is stamped per
+/// activation from the `[gate | up]` product's own form.
+#[must_use]
+pub fn glu_kernel(entry: &str) -> Option<Fire> {
+    let (base, form) = entry.rsplit_once("_glu")?;
+    let form: u32 = form.parse().ok()?;
+    let symbol = crate::kernels_metal::linear::qmm::symbol;
+    let name = symbol(entry);
+    let at = |file: &'static str, stamp: String| Some(Fire::at(file, name).stamp(symbol(&stamp)));
+    if let Some(thin) = Thin::parse(base) {
+        return at(
+            GLU_MPP_FILE,
+            format!(
+                "PIE_GLU_THIN_POINT(\"{name}\",{},{},{},{},{GATE_UP_BLOCK},{form})",
+                thin.um, thin.un, thin.sn, thin.ks
+            ),
+        );
+    }
+    if let Some(tile) = base.strip_prefix("dense_gemm_mpp_m") {
+        let (bm, rest) = tile.split_once("_n")?;
+        let (bn, _) = rest.split_once("_s")?;
+        let (bm, bn) = (bm.parse::<u32>().ok()?, bn.parse::<u32>().ok()?);
+        return at(
+            GLU_MPP_FILE,
+            format!("PIE_GLU_MPP_POINT(\"{name}\",{bm},{bn},{GATE_UP_BLOCK},{form})"),
+        );
+    }
+    let unrolled_rows = |entries: &[&str; 3]| {
+        entries
+            .iter()
+            .position(|e| *e == base)
+            .map(|at| [2u32, 4, 8][at])
+    };
+    let stamp = if base == VECTOR_ENTRY {
+        format!("PIE_GLU_GEMV_POINT(\"{name}\",{VECTOR_SIMDGROUPS},{GATE_UP_BLOCK},{form})")
+    } else if base == KSPLIT_ENTRY {
+        format!("PIE_GLU_GEMV_KSPLIT_POINT(\"{name}\",{GATE_UP_BLOCK},{form})")
+    } else if let Some(r) = unrolled_rows(&ROWS_ENTRY) {
+        format!(
+            "PIE_GLU_GEMV_ROWS_POINT(\"{name}\",{r},{VECTOR_SIMDGROUPS},{GATE_UP_BLOCK},{form})"
+        )
+    } else if let Some(r) = unrolled_rows(&KSPLIT_ROWS_ENTRY) {
+        format!("PIE_GLU_GEMV_KSPLIT_ROWS_POINT(\"{name}\",{r},{GATE_UP_BLOCK},{form})")
+    } else if base == TILE_ENTRY {
+        format!("PIE_GLU_GEMM_POINT(\"{name}\",32,32,32,2,2,{GATE_UP_BLOCK},{form})")
+    } else if base == NARROW_ENTRY {
+        format!("PIE_GLU_GEMM_POINT(\"{name}\",8,64,32,1,2,{GATE_UP_BLOCK},{form})")
+    } else {
+        return None;
+    };
+    at(GLU_FILE, stamp)
+}
+
+/// The gated unit of `act . w^T`, `w` a dense bf16 `[gate | up]` weight of
+/// twice `y`'s columns stored with the gate's and the up's rows interleaved
+/// in [`GATE_UP_BLOCK`]-row blocks (the gate's block `j`, then the up's;
+/// `poem_ir::ParamLayout::GateUpBlocks`), into `y`, without
+/// the `[rows, 2 columns]` product between them: the product's own route
+/// ([`route`] at its columns, as [`act_x_wt`] takes it), each tile or dot
+/// landing its unit's columns from the gate and up sums it holds. `y`
+/// lands what the product then the packed launch of `glu` land, bit for bit.
+pub fn matmul_glu(
+    ctx: &Ctx<'_>,
+    tuning: &Tuning,
+    act: Tensor,
+    w: Tensor,
+    y: Tensor,
+    glu: Glu,
+) -> Result<(), Error> {
+    const OP: &str = "linear.matmul_glu";
+    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, w.dtype, { Bf16 => () });
+    let (rows, columns, contraction) = extent(OP, act, y)?;
+    let packed = columns
+        .checked_mul(2)
+        .ok_or_else(|| refuse(OP, "the gate and up columns will not count"))?;
+    if !columns.is_multiple_of(GATE_UP_BLOCK) {
+        return Err(refuse(
+            OP,
+            format!("{columns} unit columns are not whole {GATE_UP_BLOCK}-row blocks"),
+        ));
+    }
+    if w.rows != packed || w.width != contraction {
+        return Err(refuse(
+            OP,
+            format!(
+                "the gate-up weight is {} x {}, and a unit of {columns} columns over \
+                 {contraction} takes {packed} x {contraction}",
+                w.rows, w.width
+            ),
+        ));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let form = glu.form();
+    note(rows, columns, contraction, Out::Glu(form));
+    let entry = route_of(tuning, rows, columns, contraction, Out::Glu(form));
+    let fire =
+        glu_kernel(&entry).ok_or_else(|| refuse(OP, format!("{entry} names no unit form")))?;
+    let grid = if rows == 1 && packed <= KSPLIT_MAX_COLUMNS {
+        ksplit_grid(OP, rows, columns)?
+    } else if rows == 1 {
+        // A simdgroup a stored row, as the product's.
+        vector_grid(OP, rows, packed)?
+    } else if few_rows(tuning, rows, packed, contraction) && packed <= KSPLIT_MAX_COLUMNS {
+        ksplit_grid(OP, 1, columns)?
+    } else if few_rows(tuning, rows, packed, contraction) {
+        vector_grid(OP, 1, packed)?
+    } else if let Some(thin) = thin_fit(tuning, rows, packed, contraction) {
+        let groups = rows.div_ceil(16 * thin.um) * (packed / (16 * thin.un * thin.sn));
+        let threads = 32 * thin.sn * thin.ks;
+        Grid::of([threads * groups, 1, 1], [threads, 1, 1])
+    } else if let Some((bm, bn)) = mpp_fit(tuning, rows, packed, contraction) {
+        let simdgroups = 4;
+        Grid::of(
+            [32 * simdgroups * (packed / bn), rows.div_ceil(bm), 1],
+            [32 * simdgroups, 1, 1],
+        )
+    } else if rows < TILE_M {
+        tile_grid(OP, rows, packed, NARROW_M, NARROW_GROUP)?
+    } else {
+        tile_grid(OP, rows, packed, TILE_M, TILE_GROUP)?
+    };
+    let [p0, p1, p2] = glu.params();
+    ctx.fire(
+        fire.apply(grid),
+        &[
+            act.arg(),
+            w.arg(),
+            y.arg_mut(),
+            stated(OP, rows)?.arg(),
+            stated(OP, columns)?.arg(),
+            stated(OP, contraction)?.arg(),
+            p0.arg(),
+            p1.arg(),
+            p2.arg(),
+        ],
+    )
+}
+
 fn extent(op: &'static str, act: Tensor, y: Tensor) -> Result<(u32, u32, u32), Error> {
     if y.width == 0 {
         return Err(refuse(op, "the columns this projection lands are zero"));
@@ -548,7 +799,7 @@ fn vector_grid(op: &'static str, rows: u32, columns: u32) -> Result<Grid, Error>
 
 #[cfg(test)]
 mod walk_tests {
-    use super::{kernel, route, row_bands};
+    use super::{Out, glu_kernel, kernel, route, route_of, row_bands};
     use crate::kernels_metal::Tuning;
 
     /// Today's default and a measured-looking `kernel.dense` whose picks
@@ -636,6 +887,33 @@ mod walk_tests {
                             )
                         });
                         assert_eq!(fire.entrypoint, entry);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every row count's gated unit names a fire that builds it, of the
+    /// `[gate | up]` product's own form at twice the unit's columns: the
+    /// unit takes the product's measured route, and a form it could not
+    /// stamp would refuse the load. Its fires are not the product's.
+    #[test]
+    fn every_routed_unit_names_a_fire_of_the_products_form() {
+        let shapes = [(1152u32, 6912u32), (2048, 6144), (1024, 3072), (640, 96)];
+        for tuning in tunings() {
+            for &(k, n) in &shapes {
+                for form in 0..5 {
+                    for rows in 1..=600 {
+                        let entry = route_of(&tuning, rows, n, k, Out::Glu(form));
+                        let product = route(&tuning, rows, 2 * n, k, false);
+                        assert_eq!(entry, format!("{product}_glu{form}"));
+                        let fire = glu_kernel(&entry).unwrap_or_else(|| {
+                            panic!(
+                                "rows {rows} at K={k} N={n} route to {entry}, which names no fire"
+                            )
+                        });
+                        assert_eq!(fire.entrypoint, entry);
+                        assert_ne!(Some(fire.file), kernel(&product).map(|f| f.file));
                     }
                 }
             }

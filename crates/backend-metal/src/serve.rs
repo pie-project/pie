@@ -791,6 +791,17 @@ impl Shell {
             ),
             ..boot
         };
+        // A weight the deployment stores interleaved for its gated unit is
+        // read in that order only by the unit: a profile that turns the unit
+        // off would read its rows misplaced.
+        if let Some((name, at)) = poem_compiler::interleave::misread(&boot.trace, &catalog) {
+            return Err(Fault::Param {
+                name: format!("{name} (node {at})"),
+                why: "is stored with its gate and up rows interleaved for `fused.matmul_glu`, \
+                      and this load's catalog leaves it to another kernel: keep \
+                      `fuse.matmul_glu` on in the device profile",
+            });
+        }
         // What the device holds for this process before the load places
         // anything: the context, queues and libraries (`outside`).
         let outside = device.allocated();
