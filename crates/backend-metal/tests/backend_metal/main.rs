@@ -30,6 +30,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 mod a_buffered_fold_is_the_fold_it_replaces;
 mod a_column_cut_of_a_bank_multiplies_as_its_copy;
 mod a_copied_window_is_one_encode_over_the_same_rows;
+mod a_dense_gate_up_lands_its_unit_and_lays_no_plane;
 mod a_dspark_window_reads_its_blocks_last_keys;
 mod a_fenced_frame_lands_both_sides;
 mod a_gate_and_an_up_apart_land_what_they_land_packed;
@@ -62,6 +63,7 @@ mod an_airborne_pass_samples_its_own_row;
 mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;
 mod an_operator_declared_adapter_is_refused;
 mod common;
+mod dense_glu_rate;
 mod dense_matmul_rate;
 mod each_checked_in_profile_runs_its_familys_old_tuning;
 mod every_catalog_deployment_dispatches;

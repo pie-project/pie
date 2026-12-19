@@ -480,6 +480,12 @@ impl Package {
                 }
             })?;
         }
+        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(|detail| {
+            crate::import::Error::Illegible {
+                name: id.to_string(),
+                detail,
+            }
+        })?;
         if let Some(read) = &lowering.read {
             crate::import::prune(&mut contract, read);
         }

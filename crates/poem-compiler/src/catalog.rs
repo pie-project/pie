@@ -190,8 +190,10 @@ pub fn whole(tp: u32) -> Result<(), poem::import::Error> {
 /// the cuts it leaves to the compiler inferred ([`crate::shard::infer`]),
 /// its products of one activation joined ([`crate::pack`]), split across its
 /// tensor ranks ([`crate::shard`]), its u4 projections tiled orthogonally
-/// after sharding where the platform reads them so ([`crate::tile`]), and its
-/// experts across its expert ranks.
+/// after sharding where the platform reads them so ([`crate::tile`]), its
+/// joined `[gate | up]` weights interleaved where the platform's gated-unit
+/// kernel reads them so ([`crate::interleave`]), and its experts across its
+/// expert ranks.
 pub fn lowered(trace: Trace, deploy: &Deploy) -> Result<Trace, String> {
     lowered_with(trace, deploy, 0)
 }
@@ -203,6 +205,12 @@ pub fn lowered_with(mut trace: Trace, deploy: &Deploy, replicas: u32) -> Result<
     let trace = crate::pack::pack_as(trace, &shape);
     let trace = crate::shard::shard(trace, deploy.tp).map_err(|why| why.to_string())?;
     let trace = crate::tile::tile(trace);
+    // One rank holds each weight whole: a cut one is read by its rank's rows.
+    let trace = if deploy.tp == 1 {
+        crate::interleave::interleave(trace)
+    } else {
+        trace
+    };
     crate::expert::lower(trace, deploy.ep, replicas).map_err(|why| why.to_string())
 }
 
@@ -240,10 +248,16 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
             tiled.extend(join.legs.iter().cloned());
         }
     }
+    let interleaved = if tp == 1 {
+        crate::interleave::interleaved(&lowered)
+    } else {
+        Vec::new()
+    };
     let read = Some(lowered.params.iter().map(|p| p.name.clone()).collect());
     poem::Lowering {
         joins,
         tiled,
+        interleaved,
         read,
         cuts,
     }

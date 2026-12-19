@@ -53,7 +53,8 @@ pub(super) fn write_serving(path: &Path, trace: &Trace) {
         .collect();
     emit::write(
         path,
-        &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
+        &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name)
+            .with_layouts(&poem_ir::stored_layouts(&trace.params)),
         &std::collections::BTreeMap::new(),
         16384,
         &objects,
@@ -218,7 +219,8 @@ pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
         checkpoint::testkit::artifact::import(
             &floats,
             &imported,
-            &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
+            &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name)
+                .with_layouts(&poem_ir::stored_layouts(&trace.params)),
             &tiled,
             &container,
         )
