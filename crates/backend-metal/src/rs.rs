@@ -119,9 +119,12 @@ pub fn compact(trace: &Trace) -> bool {
             }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
-            Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
-                crate::kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim)
-            }
+            Operation::Ssm(Ssm::GatedDelta {
+                k_dim,
+                v_dim,
+                householder: 1,
+                ..
+            }) => crate::kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim),
             _ => false,
         }
     });
@@ -171,7 +174,7 @@ pub fn snapshots(trace: &Trace) -> u32 {
                     coeff: None,
                     dilation: 1,
                     ..
-                } | Ssm::GatedDelta { .. }
+                } | Ssm::GatedDelta { householder: 1, .. }
             )
         )
     });
@@ -321,6 +324,9 @@ impl Layout {
                 .collect();
         for node in &trace.nodes {
             match &node.op {
+                // A rule of several updates a row commits as it runs
+                // (`poem_compiler::rs::buffered_convs`): no plane.
+                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {}
                 Operation::Ssm(Ssm::CausalConv1d { x, state, y, .. })
                     if deferred.contains(&y.0) =>
                 {

@@ -14,6 +14,7 @@ use compat::turn::{Named, Opened};
 use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
+use inferlet::stand_in::StandIns;
 
 use crate::template::{BOS, Variant};
 
@@ -36,6 +37,10 @@ struct Model {
     stops: Vec<u32>,
     /// The token its calls open on, where its template has any.
     calls: Option<u32>,
+    /// The tokens that open and close its reasoning, where it has any.
+    think: Option<(u32, u32)>,
+    /// The special tokens its call grammar writes by stand-ins.
+    stood_in: Vec<u32>,
     bos: u32,
     /// When the request arrived, in unix seconds.
     time: u64,
@@ -56,6 +61,15 @@ impl Model {
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,
             calls: variant.call_marker().map(id).transpose()?,
+            think: match variant.think() {
+                Some((open, close)) => Some((id(open)?, id(close)?)),
+                None => None,
+            },
+            stood_in: variant
+                .stood_in()
+                .iter()
+                .map(|t| id(t))
+                .collect::<Result<_, _>>()?,
             bos: id(BOS)?,
             variant,
             time,
@@ -66,13 +80,25 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    compat::guide::guide(req, stops, |callable, one| {
+    let guide = compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = compat::guide::calls(&source)?;
-        Ok(Guide::whole(&grammar, stops).opening(model.calls))
+        if model.stood_in.is_empty() {
+            return Ok(Guide::whole(&grammar, stops).opening(model.calls));
+        }
+        let stand_ins = StandIns::of_model(&model.stood_in)?;
+        Ok(Guide::standing_in(&grammar, stops, stand_ins))
+    })?;
+    // The model opens its reasoning itself: a JSON document is held once
+    // the block closes. A forced call's grammar holds the block itself.
+    Ok(match model.think {
+        Some((_, close)) if !req.forces_tool_call() => {
+            compat::demux::past_thinking(req, guide, Some(close))
+        }
+        _ => guide,
     })
 }
 
@@ -100,10 +126,15 @@ impl Model {
             self.variant.write(req, self.time, &spans)
         })
         .map_err(|e| protocol.invalid(e))?;
-        // No thinking block, and calls that run to the turn's end.
+        // A thinking block the model opens, where it has one, and calls
+        // that run to the turn's end.
+        let (think_open, think_close) = match self.think {
+            Some((open, close)) => (vec![open], close),
+            None => (Vec::new(), 0),
+        };
         let protocol = Protocol {
-            think_open: Vec::new(),
-            think_close: 0,
+            think_open,
+            think_close,
             starts_inside: false,
             call_open: String::new(),
             call_close: String::new(),

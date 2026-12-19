@@ -513,7 +513,9 @@ fn gguf_weights(weights: &Path) -> Result<Option<PathBuf>> {
 fn file_of(dir: &Path) -> Option<PathBuf> {
     [dir.to_path_buf(), dir.join("tokenizer")]
         .iter()
-        .flat_map(|dir| ["tokenizer.json", "tiktoken.model"].map(|file| dir.join(file)))
+        .flat_map(|dir| {
+            ["tokenizer.json", "tekken.json", "tiktoken.model"].map(|file| dir.join(file))
+        })
         .find(|path| path.is_file())
 }
 
@@ -528,7 +530,7 @@ pub fn may_hold(weights: &Path) -> bool {
 #[must_use]
 pub fn wanted(weights: &Path) -> String {
     format!(
-        "put the release's tokenizer.json or tiktoken.model in {}",
+        "put the release's tokenizer.json, tekken.json or tiktoken.model in {}",
         directory(weights).display()
     )
 }

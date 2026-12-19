@@ -49,6 +49,45 @@ impl Run<'_> {
 
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_metal::Error> {
         match op {
+            // The gated delta product (several updates a row): the plain
+            // fire's decode step or prompt; a fire that buffers rows or lands
+            // snapshots is refused by name.
+            Ssm::GatedDelta {
+                qkv,
+                gates,
+                state,
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                householder,
+                y,
+                ..
+            } if *householder > 1 => {
+                if self.rs_seat().is_some() || self.rs_snapshots(*state)?.is_some() {
+                    return Err(crate::kernels_metal::Error::Backend {
+                        op: "ssm.gated_delta",
+                        detail: format!(
+                            "{householder} updates a row (a gated delta product) in a fire that \
+                             buffers rows or lands snapshots: those arms step one"
+                        ),
+                    });
+                }
+                let indptr = if self.is_step_window() {
+                    None
+                } else {
+                    Some(self.qo_indptr()?)
+                };
+                ssm::gated_delta_product(
+                    self.ctx(),
+                    self.tensor(*qkv)?,
+                    indptr,
+                    self.tensor(*gates)?,
+                    &self.recurrent(*state)?,
+                    (*k_heads, *v_heads, *k_dim, *v_dim, *householder),
+                    self.tensor(*y)?,
+                )
+            }
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
@@ -168,6 +207,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.gated_delta_committed";
                 let seat = self.rs_seat().expect("guarded");
@@ -536,6 +576,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } => {
                 let snaps = self.rs_snapshots(*state)?;
                 if snaps.is_none() {

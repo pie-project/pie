@@ -1093,6 +1093,23 @@ impl Delta {
     }
 }
 
+/// The gated delta product (`householder` updates a row): no ROCm kernel
+/// steps more than one, so it is refused by name.
+pub fn gated_delta_product(
+    _ctx: &Ctx,
+    _qkv: Tensor,
+    _gates: Tensor,
+    _state: &RecurrentPool,
+    _qo_indptr: Option<Tensor>,
+    (_, _, _, _, householder): (u32, u32, u32, u32, u32),
+    _y: &mut Tensor,
+) -> Result<(), Error> {
+    Err(refuse(
+        "ssm.gated_delta",
+        format!("{householder} updates a row (a gated delta product): the ROCm scan steps one"),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta(
     ctx: &Ctx,
