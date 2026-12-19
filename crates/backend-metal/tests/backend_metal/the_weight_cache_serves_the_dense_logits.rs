@@ -17,7 +17,7 @@ use engine::chunk::{Evacuation, ResidentWeight, WeightAtom, WeightKind, WeightRe
 use poem_compiler::Budget;
 
 use super::a_scattered_pool_serves_the_same_logits::{
-    Fixture, Load, argmax, comparison_pool_budget, fixture_of, same, word,
+    Fixture, Load, argmax, comparison_pool_budget, fixture_of, match_pool, same, word,
 };
 
 const PAGE: u32 = 16;
@@ -114,8 +114,8 @@ fn lay(shell: &Shell, first: u32, keep: impl Fn(u32) -> bool) -> (Vec<ResidentWe
 }
 
 /// A 150-token prefill and `STEPS` greedy decodes on seat 0: every logit
-/// row, and the tokens fed.
-fn serve(fixture: &Fixture, mode: Mode, pool_budget: u64) -> (Vec<Vec<f32>>, u64) {
+/// row, and the pool's total chunk count.
+fn serve(fixture: &Fixture, mode: Mode, pool: (u64, Option<u32>)) -> (Vec<Vec<f32>>, u32) {
     let told = matches!(mode, Mode::Seated { .. } | Mode::Reseated);
     let warm = matches!(mode, Mode::Seated { warm: true } | Mode::Reseated);
     let checkpoint = if warm {
@@ -129,7 +129,11 @@ fn serve(fixture: &Fixture, mode: Mode, pool_budget: u64) -> (Vec<Vec<f32>>, u64
     } else {
         residency
     };
-    let mut shell = load_planned(fixture, residency, &checkpoint, Some(pool_budget));
+    let load = |budget| load_planned(fixture, residency.clone(), &checkpoint, Some(budget));
+    let mut shell = match pool {
+        (budget, Some(chunks)) => match_pool(load, budget, chunks),
+        (budget, None) => load(budget),
+    };
     assert_eq!(
         shell.weights_warm(),
         warm || is_serving(fixture),
@@ -333,7 +337,7 @@ fn serve(fixture: &Fixture, mode: Mode, pool_budget: u64) -> (Vec<Vec<f32>>, u64
             "a seat-addressed fire over a weight slot in a seat run"
         );
     }
-    (rows, tokens)
+    (rows, facts.total_chunks)
 }
 
 fn check(model: &str) {
@@ -346,7 +350,7 @@ fn check(model: &str) {
 
 fn check_fixture(model: &str, fixture: &Fixture) {
     let pool_budget = comparison_pool_budget();
-    let (whole, _) = serve(fixture, Mode::Whole, pool_budget);
+    let (whole, chunks) = serve(fixture, Mode::Whole, (pool_budget, None));
     for mode in [
         Mode::Host,
         Mode::Resident,
@@ -357,7 +361,7 @@ fn check_fixture(model: &str, fixture: &Fixture) {
         Mode::Seated { warm: true },
         Mode::Reseated,
     ] {
-        let (got, _) = serve(fixture, mode, pool_budget);
+        let (got, _) = serve(fixture, mode, (pool_budget, Some(chunks)));
         // A dropped shell gives the device back what it held, its
         // weight-cache tables in the residency set too: the next load
         // measures what the device holds before it as held outside.
