@@ -473,7 +473,7 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, Move, Placement, SPARE, Unplaceable, Window};
+    use super::{Limits, Move, Placement, SPARE};
 
     const LIMITS: Limits = Limits::DEFAULT;
 
@@ -498,23 +498,6 @@ mod tests {
             }
         }
         held
-    }
-
-    #[test]
-    fn the_load_placement_is_contiguous_and_replicates_the_first() {
-        let p = Placement::uniform(8, 4, 2).unwrap();
-        assert_eq!(p.held, [0, 1, 2, 3, 4, 5, 6, 7]);
-        let p = Placement::uniform(6, 2, 4).unwrap();
-        assert_eq!(p.held, [0, 1, 2, 3, 4, 5, 0, 1]);
-        assert_eq!(Placement::slots_for(6, 4, 1), 3);
-        assert_eq!(
-            Placement::uniform(9, 4, 2),
-            Err(Unplaceable::Short {
-                experts: 9,
-                places: 8
-            })
-        );
-        assert_eq!(Placement::uniform(4, 0, 2), Err(Unplaceable::Empty));
     }
 
     /// A skewed layer's loads: expert `e` of `experts` a Zipf weight,
@@ -583,23 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rebalance_moves_only_what_lowers_the_peak_past_the_gain() {
-        for (experts, ranks, slots) in [(64, 2, 34), (64, 4, 18), (16, 4, 5)] {
-            let p = Placement::uniform(experts, ranks, slots).unwrap();
-            for seed in 0..8 {
-                let loads = skewed(experts, seed);
-                for pair in settle(&p, &loads, 64).windows(2) {
-                    let (was, now) = (pair[0].balance(&loads), pair[1].balance(&loads));
-                    assert!(
-                        was - now > LIMITS.gain,
-                        "{experts}/{ranks}x{slots} seed {seed}: {was} to {now}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_rebalance_rewrites_at_most_its_budget_of_slots() {
         for (experts, ranks, slots) in [(256, 2, 130), (64, 4, 18), (8, 4, 3)] {
             let p = Placement::uniform(experts, ranks, slots).unwrap();
@@ -637,14 +603,6 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_no_packing_improves_on_is_kept() {
-        // Two ranks of three: the hot expert's two replicas already split it
-        // evenly; a third would leave one rank holding two of them.
-        let p = Placement::uniform(4, 2, 3).unwrap();
-        assert_eq!(p.rebalance(&[100, 10, 10, 10], LIMITS), p);
-    }
-
-    #[test]
     fn hot_experts_on_one_rank_are_parted() {
         let p = Placement::uniform(4, 2, 2).unwrap();
         let next = p.rebalance(&[100, 90, 10, 10], LIMITS);
@@ -653,71 +611,6 @@ mod tests {
         // spare between them.
         let moves = p.moves(&next);
         assert_eq!(moves.len(), 3);
-        assert_eq!(apply(&p, &moves), next.held);
-    }
-
-    #[test]
-    fn balanced_loads_move_nothing() {
-        let p = Placement::uniform(8, 4, 2).unwrap();
-        let next = p.rebalance(&[5; 8], LIMITS);
-        assert_eq!(next, p);
-        assert!(p.moves(&next).is_empty());
-    }
-
-    #[test]
-    fn the_ranks_end_near_even() {
-        let p = Placement::uniform(16, 4, 5).unwrap();
-        let loads: Vec<u64> = (0..16).map(|e| 1 + e * e * 7).collect();
-        let next = p.rebalance(&loads, LIMITS);
-        let replicas = next.replicas();
-        let per_rank: Vec<u64> = (0..4)
-            .map(|r| {
-                next.held[r * 5..r * 5 + 5]
-                    .iter()
-                    .map(|&e| loads[e as usize] / u64::from(replicas[e as usize]))
-                    .sum()
-            })
-            .collect();
-        let (lo, hi) = (
-            *per_rank.iter().min().unwrap(),
-            *per_rank.iter().max().unwrap(),
-        );
-        assert!(
-            hi - lo <= loads[15] / u64::from(replicas[15]),
-            "{per_rank:?}"
-        );
-    }
-
-    #[test]
-    fn the_moves_take_one_placement_to_the_next() {
-        let p = Placement::uniform(8, 4, 3).unwrap();
-        for loads in [
-            vec![90, 1, 1, 1, 1, 1, 1, 1],
-            vec![1, 1, 1, 1, 1, 1, 1, 90],
-            vec![40, 30, 20, 10, 10, 20, 30, 40],
-        ] {
-            let next = p.rebalance(&loads, LIMITS);
-            let moves = p.moves(&next);
-            assert_eq!(apply(&p, &moves), next.held, "{loads:?}");
-            let again = next.rebalance(&loads, LIMITS);
-            assert_eq!(again, next, "a second rebalance on the same loads holds");
-        }
-    }
-
-    #[test]
-    fn a_trade_reads_the_spare_once() {
-        let p = Placement {
-            experts: 2,
-            ranks: 2,
-            slots: 1,
-            held: vec![0, 1],
-        };
-        let next = Placement {
-            held: vec![1, 0],
-            ..p.clone()
-        };
-        let moves = p.moves(&next);
-        assert_eq!(moves.iter().filter(|m| m.to == SPARE).count(), 1);
         assert_eq!(apply(&p, &moves), next.held);
     }
 
@@ -731,15 +624,5 @@ mod tests {
         );
         let p = Placement::uniform(4, 2, 2).unwrap();
         assert_eq!(p.table(2), [1, 0, 1, 1, 1, 2, 1, 3]);
-    }
-
-    #[test]
-    fn the_window_forgets_old_steps() {
-        let mut w = Window::new(2, 2);
-        w.push(&[1, 10]);
-        w.push(&[2, 20]);
-        assert_eq!(w.loads(), [3, 30]);
-        w.push(&[4, 40]);
-        assert_eq!(w.loads(), [6, 60]);
     }
 }

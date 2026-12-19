@@ -1,0 +1,182 @@
+//! A program's `checkpoints(b, s)` may list the formats its checkpoints come
+//! in: each recognized by the tensors a checkpoint holds and read by its
+//! `extra(b, s)`. The one format a checkpoint is reads each of its tensors;
+//! a dimension the checkpoint disagrees on fails
+//! on the extents its tensors are read at.
+
+use std::collections::BTreeSet;
+
+use poem::Platform;
+use poem::star::{Knobs, Program, Source};
+
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
+
+const ENTRY: &str = r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    if s.vision != None:
+        output("vision", s.vision(x))
+    output("logits", s.head(x))
+
+def read_hf(b, s):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    b.read(s.head, "lm_head.weight")
+    read_weight(b, s.vision, "model.visual.proj.weight", part = "vision")
+
+def read_mlx(b, s):
+    read_weight(b, s.embed, "language_model.model.embed_tokens.weight")
+    b.read(s.head, "language_model.lm_head.weight")
+    read_weight(b, s.vision, "vision_tower.proj.weight", part = "vision")
+
+def checkpoints(b, s):
+    return [
+        checkpoint("hf", recognizes = lambda ckpt: has("model.embed_tokens.weight"), extra = read_hf),
+        checkpoint("mlx", recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"), extra = read_mlx),
+    ]
+
+def model():
+    return program(
+    struct(embed = embed(64, 16), head = linear(16, 64), vision = linear(16, 16)),
+    forward,
+    checkpoints = checkpoints,
+    parts = {"vision": "vision"},
+)
+"#;
+
+fn program(entry: &str) -> anyhow::Result<Program> {
+    let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;
+    Program::open(&source, "m.poem")
+}
+
+fn checkpoint(dir: &std::path::Path, tensors: &[(&str, [u64; 2])]) -> ztensor::Source {
+    let path = dir.join("model.zt");
+    let mut writer = ztensor::Writer::create(&path).unwrap();
+    let mut tensors = tensors.to_vec();
+    tensors.sort_unstable_by_key(|(name, _)| *name);
+    for (name, shape) in tensors {
+        let bytes = vec![0u8; (shape[0] * shape[1]) as usize * 2];
+        writer
+            .add(name, shape.to_vec(), ztensor::Leaf::BF16, &bytes)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    ztensor::Source::open(&path).unwrap()
+}
+
+const HF: [(&str, [u64; 2]); 3] = [
+    ("model.embed_tokens.weight", [64, 16]),
+    ("lm_head.weight", [64, 16]),
+    ("model.visual.proj.weight", [16, 16]),
+];
+const MLX: [(&str, [u64; 2]); 3] = [
+    ("language_model.model.embed_tokens.weight", [64, 16]),
+    ("language_model.lm_head.weight", [64, 16]),
+    ("vision_tower.proj.weight", [16, 16]),
+];
+
+/// Whether the contract `said` reads each of `tensors`.
+fn reads_each(said: &str, tensors: &[(&str, [u64; 2])]) {
+    for (name, _) in tensors {
+        assert!(said.contains(name), "{name} is read: {said}");
+    }
+}
+
+fn serving(parts: &[&str]) -> Knobs {
+    Knobs {
+        parts: Some(
+            parts
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect::<BTreeSet<_>>(),
+        ),
+        ..Knobs::default()
+    }
+}
+
+#[test]
+fn the_format_a_checkpoint_is_reads_each_of_its_tensors() {
+    let p = program(ENTRY).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(p.parts().collect::<Vec<_>>(), ["vision"]);
+    for tensors in [&HF[..], &MLX[..]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = checkpoint(dir.path(), tensors);
+        let live = p.live_parts(&src).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(live, BTreeSet::from(["vision".to_string()]));
+        let new = p
+            .import(&src, Platform::Cuda, &serving(&["vision"]))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        reads_each(&format!("{new:?}"), tensors);
+    }
+}
+
+#[test]
+fn a_checkpoint_two_formats_or_none_recognize_is_refused() {
+    let p = program(ENTRY).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let both = checkpoint(dir.path(), &[&HF[..], &MLX[..]].concat());
+    let why = format!(
+        "{}",
+        p.import(&both, Platform::Cuda, &serving(&["vision"]))
+            .unwrap_err()
+    );
+    assert!(why.contains("hf and mlx all recognize"), "{why}");
+    let why = format!("{:#}", p.live_parts(&both).unwrap_err());
+    assert!(why.contains("hf and mlx all recognize"), "{why}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let neither = checkpoint(dir.path(), &[("embed", [64, 16])]);
+    let why = format!(
+        "{}",
+        p.import(&neither, Platform::Cuda, &serving(&[]))
+            .unwrap_err()
+    );
+    assert!(why.contains("recognizes this checkpoint"), "{why}");
+}
+
+#[test]
+fn a_checkpoint_whose_configuration_disagrees_with_the_format_is_refused() {
+    use ztensor::format::cbor::Value;
+    let stating = |states: &str| {
+        ENTRY.replace(
+            "extra = read_hf)",
+            &format!("extra = read_hf, states = {states})"),
+        )
+    };
+    let p = program(&stating(r#"{"rope_theta": 1e6, "rope.theta": 1e6}"#)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let import = |config: Option<Value>| {
+        let src = checkpoint(dir.path(), &HF);
+        let src = match config {
+            Some(config) => src.with_attribute("config", config),
+            None => src,
+        };
+        p.import(&src, Platform::Cuda, &serving(&["vision"]))
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    };
+    let map = |key: &str, value| Value::Map(vec![(Value::Text(key.into()), value)]);
+    assert_eq!(import(None), Ok(()), "no configuration");
+    assert_eq!(import(Some(map("eps", Value::Uint(1)))), Ok(()), "silent");
+    assert_eq!(
+        import(Some(map("rope_theta", Value::Uint(1_000_000)))),
+        Ok(())
+    );
+    for (config, key) in [
+        (map("rope_theta", Value::Uint(5_000_000)), "`rope_theta`"),
+        (map("rope", map("theta", Value::Float(5e6))), "`rope.theta`"),
+    ] {
+        let why = import(Some(config)).unwrap_err();
+        assert!(
+            why.contains(key) && why.contains("5000000") && why.contains("built for 1000000"),
+            "{why}"
+        );
+    }
+
+    // Refused when it is opened: its formats are probed then.
+    for states in [r#"{"rope_theta": "theta"}"#, "{1: 1.0}", "[1.0]"] {
+        let why = format!("{:#}", program(&stating(states)).unwrap_err());
+        assert!(why.contains("format states"), "{why}");
+    }
+}

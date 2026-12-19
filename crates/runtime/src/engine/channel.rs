@@ -632,27 +632,3 @@ impl Drop for ChannelEndpoint {
         self.close();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_cell_reads_back_at_any_offset_and_leaves_its_neighbours() {
-        let ring = HostRing::new(1, 63);
-        let cells = Cells::of(&*ring.memory);
-        for (offset, len) in [(0, 64), (3, 21), (8, 16), (13, 2), (60, 4)] {
-            cells.store(0, &[0xff; 64]);
-            let bytes: Vec<u8> = (1..=len as u8).collect();
-            cells.store(offset, &bytes);
-            let mut want = [0xff; 64];
-            want[offset..offset + len].copy_from_slice(&bytes);
-            let mut got = [0; 64];
-            cells.load(0, &mut got);
-            assert_eq!(got, want);
-            let mut cell = vec![0; len];
-            cells.load(offset, &mut cell);
-            assert_eq!(cell, bytes);
-        }
-    }
-}

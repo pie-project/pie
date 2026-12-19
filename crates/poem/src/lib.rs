@@ -1,10 +1,9 @@
-#![allow(clippy::too_many_arguments)]
-
+pub mod args;
 pub mod declare;
 pub mod fact;
 pub mod forward;
-pub mod generative;
 pub mod import;
+pub mod meta;
 pub mod numpy;
 pub mod ops;
 pub mod pattern;
@@ -17,14 +16,16 @@ pub mod rope;
 )]
 pub mod star;
 
+pub use args::{Arg, Args};
 pub use declare::*;
 pub use fact::Predicate;
 pub use forward::*;
+#[cfg(any(test, feature = "test-support"))]
 pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, ConvOut, Def, Dim, Dtype, Elemwise, GateActivation,
     Gather, GeomKind, Guard, IndexScore, InputAxis, KernelSpec, KernelStage, Linear, MropeForm,
-    Operands, Operation, Param, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform,
+    Operands, Operation, Param, PatternAlt, PatternSpec, PixelOrder, PlanDigest, Platform, Pooling,
     RaggedMask, RopeForm, RuntimeInput, Sampling, Selection, Split, TapKind, TensorReq, Trace, Ty,
     ValueId, VoxelSegment, resolve_classes,
 };

@@ -806,6 +806,7 @@ impl Run<'_> {
                             *w0,
                             &mut self.tensor(*left),
                             &mut self.tensor(*right),
+                            self.plane_fan(*left).max(1),
                         )
                     }
                     ([q_width, kv_width, kv_width2], [q, k, v])
@@ -838,6 +839,7 @@ impl Run<'_> {
                             &mut self.tensor(*q),
                             &mut self.tensor(*k),
                             &mut self.tensor(*v),
+                            self.plane_fan(*q).max(1),
                         )
                     }
                     _ => {
@@ -913,6 +915,24 @@ impl Run<'_> {
                     *side,
                     &mut self.tensor(*y),
                 )
+            }
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                if self.try_gather_primitive(
+                    "gather.segment_pool",
+                    vec![Some(*x), Some(*csr)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(pooling.code())],
+                    crate::plugins::PrimitiveMeta {
+                        unwindowed: true,
+                        ..Default::default()
+                    },
+                )? {
+                    return Ok(());
+                }
+                // (ROCm ships no `gather.segment_pool` kernel)
+                Err(crate::kernels_cuda::Error::Unsupported {
+                    op: "gather.segment_pool",
+                })
             }
             Gather::MergeRows { x, side, y } => {
                 if self.try_gather_primitive(
@@ -1157,7 +1177,7 @@ impl Run<'_> {
                     vec![Some(*positions), Some(*grids), Some(*segments)],
                     vec![Some(*ids), Some(*weights)],
                     vec![
-                        poem_ir::BoundAttr::Bool(*kind == poem_ir::TapKind::Bilinear),
+                        poem_ir::BoundAttr::U32(kind.code()),
                         poem_ir::BoundAttr::U32(*side),
                     ],
                     crate::plugins::PrimitiveMeta {
@@ -1174,7 +1194,7 @@ impl Run<'_> {
                         self.tensor(*positions),
                         self.tensor(*grids),
                         self.tensor(*segments),
-                        *kind == poem_ir::TapKind::Bilinear,
+                        kind.code(),
                         *side,
                         &mut self.tensor(*ids),
                         &mut self.tensor(*weights),

@@ -9,7 +9,7 @@ pub mod session;
 pub mod worker;
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, watch};
 
 use crate::admission::AdmissionDecision;
-use crate::blob::{BlobStore, GatewayOriginStore};
+use crate::blob::GatewayOriginStore;
 use crate::policy::By;
 use crate::route::RoutingHandle;
 use crate::session::{AdmitReject, DispatchFail, Facts, Sessions, TurnRouter};
@@ -40,6 +40,11 @@ pub struct Config {
     pub worker_listen: SocketAddr,
     #[serde(default = "default_controller")]
     pub controller: String,
+    /// The address workers reach this gateway at, where a listener binds
+    /// every interface: its blob origin and worker-facing address name it.
+    /// Unset, it is this host's address on the route to the controller.
+    #[serde(default)]
+    pub advertise: Option<IpAddr>,
 }
 
 fn default_listen() -> SocketAddr {
@@ -58,6 +63,7 @@ impl Default for Config {
             listen: default_listen(),
             worker_listen: default_worker_listen(),
             controller: default_controller(),
+            advertise: None,
         }
     }
 }
@@ -73,6 +79,11 @@ pub struct GatewayState {
     pub sessions: Sessions,
     pub workers: WorkerRegistry,
     pub router: Arc<policy::Cluster>,
+    /// The bodies of this replica's in-flight requests too large to send
+    /// inline.
+    pub blobs: Arc<GatewayOriginStore>,
+    /// The routing table, for what model a request is for.
+    pub routing: RoutingHandle,
 }
 
 struct RouteBackend {
@@ -85,8 +96,7 @@ struct RouteBackend {
 impl RouteBackend {
     /// The cluster policies, for a launch while any run.
     fn router_for(&self, req: &Request) -> Option<&policy::Cluster> {
-        let launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
-        Some(self.router.as_ref()).filter(|router| launch && router.active())
+        Some(self.router.as_ref()).filter(|router| req.message.starts_work() && router.active())
     }
 }
 
@@ -128,7 +138,7 @@ impl TurnRouter for RouteBackend {
     ) -> std::result::Result<WorkerId, DispatchFail> {
         let router = self.router_for(req);
         let placed: Request;
-        let is_launch = matches!(req.message, client::ClientMessage::LaunchProcess { .. });
+        let is_launch = req.message.starts_work();
         let (req, preferred) = match router {
             Some(router) => {
                 let (workers, cluster_props, mut executors) = router.placement(req);
@@ -385,6 +395,33 @@ impl GatewayHandle {
     }
 }
 
+/// This host's address on the route to `controller`, of `unspecified`'s
+/// family: where a cluster's other hosts reach it. Loopback where the
+/// controller is no address of that family, or no route reaches it.
+fn toward(controller: &str, unspecified: IpAddr) -> IpAddr {
+    use std::net::ToSocketAddrs;
+    let loopback = match unspecified {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    };
+    let Some(target) = controller
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv4() == unspecified.is_ipv4()))
+    else {
+        return loopback;
+    };
+    std::net::UdpSocket::bind(SocketAddr::new(unspecified, 0))
+        .and_then(|socket| {
+            socket.connect(target)?;
+            socket.local_addr()
+        })
+        .map(|local| local.ip())
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+        .unwrap_or(loopback)
+}
+
 pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gateway> {
     let routing_rx = control.routing_watch();
 
@@ -402,7 +439,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         workers.clone(),
     );
     let sessions = Sessions::new(Arc::new(RouteBackend {
-        routing,
+        routing: routing.clone(),
         workers: workers.clone(),
         located: Mutex::default(),
         router: router.clone(),
@@ -437,28 +474,31 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
     let listen_addr = listener
         .local_addr()
         .context("client listener local_addr")?;
-    let origin_addr = match listen_addr {
-        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
-            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), v4.port())
+    let reach = |bound: SocketAddr| {
+        if bound.ip().is_unspecified() {
+            let ip = config
+                .advertise
+                .unwrap_or_else(|| toward(&config.controller, bound.ip()));
+            SocketAddr::new(ip, bound.port())
+        } else {
+            bound
         }
-        SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
-            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), v6.port())
-        }
-        other => other,
     };
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(GatewayOriginStore::new(format!("http://{origin_addr}")));
+    let origin_addr = reach(listen_addr);
+    let blobs = GatewayOriginStore::new(format!("http://{origin_addr}"));
     let state = GatewayState {
         sessions: sessions.clone(),
         workers: workers.clone(),
         router,
+        blobs: blobs.clone(),
+        routing,
     };
 
     let worker_server = worker::serve(config.worker_listen, sessions, workers)
         .await
         .context("start worker-facing data-plane server")?;
     aux.0.push(worker_server.task.abort_handle());
-    let worker_addr = worker_server.bound;
+    let worker_addr = reach(worker_server.bound);
     tracing::info!(%worker_addr, "gateway worker-facing listener up (workers dial in)");
 
     let info = GatewayInfo {

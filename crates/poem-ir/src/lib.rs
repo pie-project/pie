@@ -8,12 +8,14 @@ pub mod distributed;
 pub mod fact;
 pub mod guard;
 pub mod kernel;
+pub mod lane;
 pub mod operands;
 pub mod ops;
 pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
+pub mod tree;
 pub mod value;
 
 pub use check::classes::{
@@ -45,10 +47,11 @@ pub use kernel::{
 };
 pub use operands::{Operands, Part, Slot};
 pub use ops::{
-    ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
+    ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
-    NormWeight, Operation, PixelOrder, RaggedMask, ReduceAxis, ReduceOp, Relative, RopeForm,
-    RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment, Yarn,
+    NormWeight, Operation, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp, Relative,
+    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, Tiling, TimePad, Turn, UnaryOp,
+    VoxelSegment, Yarn,
 };
 pub use poem_ir_macros::Op;
 pub use regime::{
@@ -58,7 +61,7 @@ pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    Platform, RaggedAxisDecl, RowCount, Split, Trace,
+    Platform, RaggedAxisDecl, RowCount, Split, Trace, gate_up_row,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

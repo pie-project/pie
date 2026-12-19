@@ -666,7 +666,7 @@ def _wgpu_residual_add_bf16(call, dev):
             block = [256, 1, 1],
             args = [
                 OUT("y_out"),
-                IN("g", offset = not has_lanes),
+                IN_WIDE("g") if has_lanes else IN("g"),
                 IN("x"),
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 w,
@@ -1201,7 +1201,7 @@ def _wgpu_modulate_bf16(call, dev):
         block = [256, 1, 1],
         args = [
             IN("x"),
-            IN("m", offset = not has_lanes),
+            IN_WIDE("m") if has_lanes else IN("m"),
             IN("lane_of_row") if has_lanes else NULL_PTR,
             OUT("y"),
             w,
@@ -2011,7 +2011,7 @@ def _wgpu_elemwise_rope(call, dev):
             ),
         ])
 
-    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split", "mrope_sections"):
         if not has_k or call.cols("positions") != 3:
             return None
         if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
@@ -2022,6 +2022,9 @@ def _wgpu_elemwise_rope(call, dev):
         if mode == "mrope_interleaved":
             pairs = rotary_dim // 2
             entry = "elemwise_rope_mrope_interleaved_bf16"
+        elif mode == "mrope_sections":
+            pairs = rotary_dim // 2
+            entry = "elemwise_rope_mrope_sections_bf16"
         else:
             if total <= 0:
                 return None

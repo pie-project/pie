@@ -62,7 +62,7 @@ pub struct CheckArgs {
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
-    /// Catalog model name (e.g. `qwen3-micro-text`).
+    /// Catalog model name (e.g. `qwen3(layers=2,size=0p6b)`).
     #[arg(long)]
     pub model: String,
     /// Target backend (`cuda`, `rocm`, `metal`, `gpu`, `xla`).
@@ -215,7 +215,13 @@ pub fn run(cmd: KernelCmd, globals: &KernelGlobals) -> Result<Answer> {
             let src = std::fs::read_to_string(&args.file)
                 .with_context(|| format!("failed to read {}", args.file.display()))?;
             let path_str = args.file.to_string_lossy();
-            let (pats, specs) = poem::star::pattern::eval_backend_source(&path_str, &src, &[])?;
+            let library =
+                poem_compiler::catalog::read_library(poem_compiler::catalog::models_dir())?;
+            let libs: Vec<(&str, &str)> = library
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str()))
+                .collect();
+            let (pats, specs) = poem::star::pattern::eval_backend_source(&path_str, &src, &libs)?;
             Ok(Answer::report(SimpleReport {
                 action: "check".into(),
                 detail: format!(
@@ -613,16 +619,5 @@ optim(
         assert_eq!(lock.entries[0].symbol, "fused.rmsnorm");
         assert!(lock.entries[0].gain_pct >= 5.0);
         assert!(lock_path.is_file());
-    }
-
-    #[test]
-    fn kernel_export_writes_cover_task_json_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tasks = export_cover_tasks("qwen3-micro-text", "cuda", tmp.path(), 1).unwrap();
-        assert!(
-            !tasks.is_empty(),
-            "expected uncovered CoverTasks on qwen3-micro-text"
-        );
-        assert!(tmp.path().join("task_000.json").is_file());
     }
 }

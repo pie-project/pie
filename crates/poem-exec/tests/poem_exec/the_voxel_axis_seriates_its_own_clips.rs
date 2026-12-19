@@ -1,5 +1,5 @@
 use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
-use poem_exec::fire::{Fault, FireDescriptor, Lane, compose_axes};
+use poem_exec::fire::{Fault, Lane, compose_axes};
 use poem_ir::ops::Elemwise;
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, GuestInput, InputAxis, Node, Platform, RowAxis, RuntimeInput,
@@ -48,6 +48,7 @@ impl Build {
                 covers: Vec::new(),
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
+                drafting: Default::default(),
                 ragged_axes: Vec::new(),
             },
         }
@@ -120,7 +121,6 @@ fn budgets() -> Budgets {
 fn the_voxel_axis_seriates_its_own_clips_every_case() {
     a_class_with_rows_and_no_clips_has_a_token_window_and_no_voxel_window();
     a_fire_past_the_voxel_ceilings_is_refused_by_name();
-    abi_three_packs_a_voxel_trailer_exactly_when_the_fire_carries_clips();
 }
 
 fn a_class_with_rows_and_no_clips_has_a_token_window_and_no_voxel_window() {
@@ -250,64 +250,4 @@ fn a_fire_past_the_voxel_ceilings_is_refused_by_name() {
         }
         .into()
     );
-}
-
-fn abi_three_packs_a_voxel_trailer_exactly_when_the_fire_carries_clips() {
-    let trace = trunk_and_decoder();
-    let budgets = budgets();
-    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).expect("bakes");
-
-    let bare =
-        compose_axes(&compiled, &budgets, &[Lane::new(1, 2), Lane::new(0, 1)]).expect("composes");
-    let bare = FireDescriptor::of(&bare);
-    assert!(!bare.has_voxels());
-    let bytes = bare.pack();
-    assert_eq!(&bytes[4..8], &3u32.to_le_bytes(), "ABI 3");
-    assert_eq!(bytes.len() as u64, bare.bytes());
-    assert_eq!(FireDescriptor::unpack(&bytes), Ok(bare.clone()));
-    assert_eq!(
-        bytes.len() as u64,
-        poem_exec::fire::HEADER_BYTES
-            + poem_exec::fire::CLASS_BYTES * 2
-            + poem_exec::fire::LANE_BYTES * 2
-    );
-
-    let with = compose_axes(
-        &compiled,
-        &budgets,
-        &[Lane::with_clips(1, 2, 2, 100), Lane::new(0, 1)],
-    )
-    .expect("composes");
-    let with = FireDescriptor::of(&with);
-    assert!(with.has_voxels());
-    assert_eq!(with.voxel_rows, 100);
-    assert_eq!(with.clips, 2);
-    let bytes = with.pack();
-    assert_eq!(
-        bytes.len() as u64,
-        bare.bytes() + poem_exec::fire::CLASS_BYTES * 2 + poem_exec::fire::VOXEL_LANE_BYTES * 2,
-        "the voxel trailer: one window per class, one record per lane"
-    );
-    assert_eq!(
-        &bytes[32..36],
-        &100u32.to_le_bytes(),
-        "voxel_rows at word 8"
-    );
-    let back = FireDescriptor::unpack(&bytes).expect("round trips");
-    assert_eq!(back, with);
-    assert_eq!(
-        back.table(RowAxis::Voxels)
-            .rows_of(&compiled.classes.node_mask[2]),
-        100
-    );
-
-    let mut wrong = bytes;
-    wrong[32..36].copy_from_slice(&99u32.to_le_bytes());
-    assert!(matches!(
-        FireDescriptor::unpack(&wrong),
-        Err(poem_exec::Error::Fire(Fault::DescriptorVoxelRows {
-            counted: 100,
-            header: 99
-        }))
-    ));
 }

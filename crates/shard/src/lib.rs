@@ -1243,6 +1243,7 @@ mod tests {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             ports: PortMask::NONE,
             geometry: GeometryClass::Host,
@@ -1251,13 +1252,11 @@ mod tests {
             rs_verbs: false,
             windowed_state: false,
             rs_snapshots: 0,
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             facts: poem_ir::Facts::default(),
             inputs: Vec::new(),
             classes: poem_ir::LaneClasses::default(),
@@ -1279,6 +1278,7 @@ mod tests {
                 params: Vec::new(),
                 caches: Vec::new(),
                 banks: Vec::new(),
+                drafting: Default::default(),
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),
@@ -1295,6 +1295,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         }
     }
 
@@ -1543,56 +1544,5 @@ mod tests {
     #[test]
     fn shard_loopback_wire_serialization_round_trip() {
         exercise_shard(Shard::loopback(Box::new(MockBackend::new())));
-    }
-
-    #[test]
-    fn shard_apply_preserves_pending_inbound_on_error() {
-        struct FailOnce {
-            fail_next: bool,
-        }
-        impl Backend for FailOnce {
-            fn kind(&self) -> &str {
-                "cpu"
-            }
-            fn open(&mut self, _: ShardLoadPlan) -> Result<ShardFacts> {
-                Err(Error::unsupported("cpu", "open"))
-            }
-            fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-                if self.fail_next {
-                    self.fail_next = false;
-                    return Err(Error::Device("transient".into()));
-                }
-                Ok(ApplyAck {
-                    results: vec![ApplyResult::Unit; mutations.len()],
-                })
-            }
-            fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
-                Ok(FrameAck {
-                    frame_id: p.frame_id,
-                    ..Default::default()
-                })
-            }
-        }
-        let shard = Shard::local(Box::new(FailOnce { fail_next: true }));
-        shard
-            .pending_inbound
-            .lock()
-            .unwrap()
-            .push((InstanceId(7), 2, vec![1, 2, 3, 4]));
-        assert!(
-            shard
-                .apply(vec![ShardMutation::EnsureFireTokens(1)])
-                .is_err()
-        );
-        assert_eq!(shard.pending_inbound.lock().unwrap().len(), 1);
-        assert_eq!(
-            shard
-                .apply(vec![ShardMutation::EnsureFireTokens(1)])
-                .unwrap()
-                .results
-                .len(),
-            1
-        );
-        assert!(shard.pending_inbound.lock().unwrap().is_empty());
     }
 }

@@ -209,6 +209,7 @@ fn contract(banks: usize) -> ModelContract {
         alignment: 256,
         tensors,
         groups: Vec::new(),
+        factors: Default::default(),
     }
 }
 

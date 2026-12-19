@@ -887,7 +887,7 @@ def _metal_residual_add_bf16(call, dev):
             block = _cols_bounded(w, _rows(call))[1],
             args = [
                 IN("y"),
-                IN("g", offset = not has_lanes),
+                IN_WIDE("g") if has_lanes else IN("g"),
                 IN("x"),
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 OUT("y_out"),
@@ -1455,7 +1455,7 @@ def _metal_modulate_bf16(call, dev):
         block = _cols_bounded(w, _rows(call))[1],
         args = [
             IN("x"),
-            IN("m", offset = not has_lanes),
+            IN_WIDE("m") if has_lanes else IN("m"),
             IN("lane_of_row") if has_lanes else NULL_PTR,
             OUT("y"),
             w,
@@ -1485,7 +1485,7 @@ def _metal_l2_clip_bf16(call, dev):
         return None
     heads = w // hd
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = "l2_clip_bfloat16",
         grid = [call.bucket_rows * heads, 1, 1],
         block = [32, 1, 1],
@@ -1506,7 +1506,7 @@ def _metal_message_mix(call, dev):
     if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = "message_mix",
         grid = [(w + 255) // 256, call.bucket_rows, 1],
         block = [256, 1, 1],
@@ -1539,7 +1539,7 @@ def _metal_res_blend(call, dev):
     entry = "res_blend_blocks_bfloat16" if dt == dtype.bf16 else "res_blend_blocks_float32"
     blocks = [IN("b{}".format(i) if i < k else "b0") for i in range(12)]
     return launch(
-        source = "inkling.metal",
+        source = "composite.metal",
         entry = entry,
         grid = [call.bucket_rows, 1, 1],
         block = [256, 1, 1],
@@ -2322,7 +2322,7 @@ def _metal_elemwise_rope(call, dev):
             ),
         ])
 
-    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split", "mrope_sections"):
         if not has_k or call.cols("positions") != 3:
             return None
         if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
@@ -2333,6 +2333,9 @@ def _metal_elemwise_rope(call, dev):
         if mode == "mrope_interleaved":
             pairs = rotary_dim // 2
             entry = "rope_mrope_interleaved_bfloat16"
+        elif mode == "mrope_sections":
+            pairs = rotary_dim // 2
+            entry = "rope_mrope_sections_bfloat16"
         else:
             if total <= 0:
                 return None
@@ -2482,7 +2485,7 @@ def _metal_hadamard(call, dev):
     elif dt == dtype.f32:
         dt_suf = "float32"
     else:
-        return None
+        fail("fused.hadamard: no Metal turn takes {} rows".format(dt))
     block = call.attr("block", 64)
     if block == 64 or block == 128 or block == 256:
         entry = "fwht_simd_{}_n_{}".format(dt_suf, block)
@@ -2491,18 +2494,20 @@ def _metal_hadamard(call, dev):
         entry = "fwht_tg_{}_n_{}".format(dt_suf, block)
         threads = 256
     else:
-        return None
+        fail("fused.hadamard: no Metal turn takes a block of {}".format(block))
     rows = _rows(call)
     width = call.cols("x")
-    if rows <= 0 or width <= 0 or width % block != 0:
+    if width <= 0 or width % block != 0:
+        fail("fused.hadamard: a row of {} is not whole blocks of {}".format(width, block))
+    if rows <= 0:
         return None
     signs_width = 0
     if call.has("signs"):
         if call.dtype("signs") != dt:
-            return None
+            fail("fused.hadamard: signs at {} turn no {} rows".format(call.dtype("signs"), dt))
         signs_width = call.rows("signs") * call.cols("signs")
         if signs_width <= 0 or signs_width % block != 0:
-            return None
+            fail("fused.hadamard: {} signs are not whole blocks of {}".format(signs_width, block))
     nblocks = (rows * width) // block
     if nblocks <= 0:
         return None
@@ -2518,6 +2523,11 @@ kernel(
     "fused.hadamard",
     target = "metal",
     stage = "pre",
+    # Every turn the patterns match (blocks 64-1024, rows of whole blocks)
+    # has a launch, and `_metal_hadamard` refuses the load by name for any
+    # other rather than declining: the cover never falls back to the
+    # butterfly, so its f32 intermediates hold no arena rows of their own.
+    unconditional = True,
     ins = ["x", "signs"],
     outs = ["y"],
     attrs = ["block"],

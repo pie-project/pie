@@ -198,12 +198,34 @@ try {
 
     Write-Ok "Installed $($installedBins -join ', ') to $installDir"
 
-    # Python and JavaScript inferlets run under a language component per
-    # language. Each archive extracts into `<prefix>\share\pie\languages\`
-    # adjacent to `<prefix>\bin\` so Pie remains 100% stateless.
-    Write-Step "Installing Python and JavaScript support"
+    # What pie loads at run time lives in `<prefix>\share\pie\` adjacent to
+    # `<prefix>\bin\` so Pie remains 100% stateless.
     $prefixDir = Split-Path -Parent $installDir
     $shareDir = Join-Path $prefixDir "share\pie"
+
+    # In the binary archive: the scheduling policies and the drivers
+    # (`<name>.wasm`), the models (`<entry>.poem` and the `lib\` they load), and
+    # the importers `ztensor import` reads a release by (`<family>.poem`).
+    foreach ($kind in @("policies", "drivers", "models", "importers")) {
+        Write-Step "Installing $kind"
+        $kindSrc = Join-Path $extractDir "share\pie\$kind"
+        $kindDir = Join-Path $shareDir $kind
+        if (Test-Path $kindSrc) {
+            New-Item -ItemType Directory -Force -Path $kindDir | Out-Null
+            Copy-Item -Force -Recurse -Path (Join-Path $kindSrc "*") -Destination $kindDir
+            Write-Ok "$kind were installed to $kindDir"
+        } elseif ($kind -eq "importers") {
+            Write-Detail "The archive carries no importers"
+        } elseif ($kind -eq "policies") {
+            Write-Warn "the archive carries no policies; pie-server needs $(Join-Path $kindDir "default.wasm") (or [runtime] worker_policy naming a .wasm path)"
+        } else {
+            Write-Detail "The archive carries no ${kind}: this release has them in its binaries"
+        }
+    }
+
+    # Python and JavaScript inferlets run under a language component per
+    # language. Each archive extracts into `<prefix>\share\pie\languages\`.
+    Write-Step "Installing Python and JavaScript support"
     foreach ($language in @("python", "javascript")) {
         $langArchive = Join-Path $tmp "pie-language-$language.tar.gz"
         $langUrl = "$downloadBase/pie-language-$language.tar.gz"

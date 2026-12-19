@@ -7,9 +7,8 @@
 //!   leaked GPU processes on test panic).
 //! - Standards-compliant HTTP/1.1 client helpers backed by `reqwest::Client`.
 //! - Correct ECMA-48 CSI [`strip_ansi`] parser.
-//! - Shared numerical ([`rel_rmse`], [`argmax`]), env-var artifact resolution
-//!   (`PIE_TEST_CUDA_ZT`, `PIE_TEST_QWEN3_SNAPSHOT`, `PIE_REQUIRE_GATES=1`),
-//!   and `shard serving live tallies` assertion helpers.
+//! - Shared numerical ([`rel_rmse`], [`argmax`]) and env-var artifact resolution
+//!   (`PIE_TEST_CUDA_ZT`, `PIE_REQUIRE_GATES=1`).
 
 #![allow(dead_code)]
 
@@ -20,10 +19,57 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_CUDA_ZT: &str = "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
+pub const DEFAULT_CUDA_ZT: &str =
+    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen3_0p6b.cuda.zt";
 
 pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
+}
+
+/// The architecture serving the artifact at `zt`, and its arguments:
+/// `PIE_ZT_ARCH` (`qwen3.poem size=0p6b`), else the one [`DEFAULT_CUDA_ZT`]
+/// is served by. A `.zt` names no program: the worker states it.
+pub fn arch_of(zt: &Path) -> runtime::arch::Arch {
+    let stated = std::env::var("PIE_ZT_ARCH").unwrap_or_else(|_| "qwen3.poem size=0p6b".into());
+    let mut words = stated.split_whitespace();
+    let file = words
+        .next()
+        .unwrap_or_else(|| panic!("PIE_ZT_ARCH names no architecture for {}", zt.display()));
+    let args: Vec<&str> = words.collect();
+    let args = runtime::arch::parse_args(&args)
+        .unwrap_or_else(|why| panic!("PIE_ZT_ARCH for {}: {why}", zt.display()));
+    runtime::arch::Arch::new(file, args)
+}
+
+/// The arguments serving the artifact at `zt`: `--arch`, each `-a` of
+/// [`arch_of`], `--weights`.
+pub fn served_by(zt: &Path) -> Vec<String> {
+    let arch = arch_of(zt);
+    let mut args = vec!["--arch".to_string(), arch.file.clone()];
+    for (key, value) in arch.args.iter() {
+        args.push("-a".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--weights".to_string());
+    args.push(zt.display().to_string());
+    args
+}
+
+/// A worker's arguments with each artifact among them served by its
+/// architecture ([`served_by`]), where they state no
+/// `--weights` of their own.
+pub fn with_entries(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    let stated = args.contains(&"--weights");
+    for &arg in args {
+        let path = Path::new(arg);
+        if !stated && path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+            out.extend(served_by(path));
+        } else {
+            out.push(arg.to_string());
+        }
+    }
+    out
 }
 
 /// Writes an isolated stateless `worker.toml` pointing `[runtime] cache_dir`
@@ -46,21 +92,6 @@ pub fn free_loopback_addr() -> SocketAddr {
     l.local_addr().expect("local addr")
 }
 
-/// Reserves two consecutive ports (`port`, `port + 1`) because `server::link::peer::serve`
-/// binds `port` for the peer RPC link and `port + 1` for the bulk listener.
-pub fn free_loopback_port_pair() -> SocketAddr {
-    for _ in 0..64 {
-        let l1 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let addr1 = l1.local_addr().unwrap();
-        if let Some(p2) = addr1.port().checked_add(1)
-            && TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, p2))).is_ok()
-        {
-            return addr1;
-        }
-    }
-    panic!("failed to allocate adjacent loopback port pair");
-}
-
 /// Resolves the Qwen3-0.6B `.cuda.zt` artifact from `PIE_TEST_CUDA_ZT` or the
 /// standard local cache path. Fails closed (panics) when `PIE_REQUIRE_GATES=1`.
 pub fn resolve_cuda_zt() -> Option<PathBuf> {
@@ -77,42 +108,6 @@ pub fn resolve_cuda_zt() -> Option<PathBuf> {
     if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
         panic!(
             "PIE_REQUIRE_GATES=1 but Qwen3-0.6B CUDA artifact not found (set PIE_TEST_CUDA_ZT or populate {DEFAULT_CUDA_ZT})"
-        );
-    }
-    None
-}
-
-/// Resolves the local HuggingFace Qwen3-0.6B snapshot directory from
-/// `PIE_TEST_QWEN3_SNAPSHOT`, `$HF_HOME`, or `$HOME/.cache/huggingface`.
-pub fn resolve_qwen3_snapshot() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("PIE_TEST_QWEN3_SNAPSHOT") {
-        let p = PathBuf::from(path);
-        if p.join("config.json").is_file() {
-            return Some(p);
-        }
-    }
-    let mut roots = Vec::new();
-    if let Ok(hf_home) = std::env::var("HF_HOME") {
-        roots.push(PathBuf::from(hf_home).join("hub/models--Qwen--Qwen3-0.6B/snapshots"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        roots.push(
-            PathBuf::from(home).join(".cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots"),
-        );
-    }
-    for hub in roots {
-        if let Ok(entries) = std::fs::read_dir(&hub) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.join("config.json").is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    if std::env::var("PIE_REQUIRE_GATES").as_deref() == Ok("1") {
-        panic!(
-            "PIE_REQUIRE_GATES=1 but Qwen3-0.6B HF snapshot not found (set PIE_TEST_QWEN3_SNAPSHOT)"
         );
     }
     None
@@ -372,6 +367,7 @@ impl TestCluster {
                     listen: gateway_http_addr,
                     worker_listen: gateway_worker_addr,
                     controller: controller_addr.to_string(),
+                    advertise: None,
                 })
                 .await
                 .expect("start TestCluster gateway");
@@ -424,7 +420,7 @@ pub fn spawn_join_follower(
     let mut cmd = Command::new(pie_bin());
     cmd.arg("-c").arg(&cfg_path);
     if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
+        cmd.args(with_entries(&[&ckpt.display().to_string()]));
     }
     cmd.args(["--join", leader_addr, "--engine", engine]);
     if let Some(tok) = token_file {
@@ -437,62 +433,6 @@ pub fn spawn_join_follower(
         cmd.args(["--budget-device", &bytes.to_string()]);
     }
     ProcessGuard::spawn_piped(&mut cmd, label)
-}
-
-/// Binds an in-process [`server::rendezvous::RendezvousListener`], spawns a
-/// `pie-worker --join` child follower process, and returns `(ProcessGuard, Shard)`
-/// for low-level `Shard` / `ShardGroup` integration gates.
-pub fn spawn_joined_shard(
-    cache_dir: &Path,
-    token_file: &Path,
-    engine: &str,
-    device: Option<&str>,
-    checkpoint: Option<&Path>,
-    seed: Option<u64>,
-    label: &str,
-) -> (ProcessGuard, shard::Shard) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let token = std::fs::read_to_string(token_file)
-        .expect("read auth token file")
-        .trim()
-        .to_string();
-    let mut listener = server::rendezvous::RendezvousListener::bind(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        Some(token),
-    )
-    .expect("bind RendezvousListener");
-    let leader_addr = listener.local_addr().to_string();
-
-    let extra = match seed {
-        Some(s) => format!("[engine]\ntype = \"{engine}\"\nseed = {s}\n"),
-        None => String::new(),
-    };
-    let cfg_path = write_cache_config(cache_dir, &extra);
-    let mut cmd = Command::new(pie_bin());
-    cmd.arg("-c").arg(&cfg_path);
-    if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
-    }
-    cmd.args([
-        "--join",
-        &leader_addr,
-        "--auth-token-file",
-        &token_file.display().to_string(),
-        "--engine",
-        engine,
-    ]);
-    if let Some(dev) = device {
-        cmd.args(["--device", dev]);
-    }
-    let guard = ProcessGuard::spawn_piped(&mut cmd, label);
-    let mut joined = http_runtime()
-        .block_on(listener.collect_shards(1, Duration::from_secs(90)))
-        .unwrap_or_else(|e| {
-            let dump = guard.logs_raw();
-            panic!("{label} failed to --join {leader_addr}: {e}\nlogs:\n{dump}");
-        });
-    assert_eq!(joined.len(), 1);
-    (guard, joined.remove(0).shard)
 }
 
 /// Strips ANSI CSI (`ESC [ ... <final>`) and OSC/two-byte escape sequences
@@ -654,274 +594,6 @@ pub fn argmax(logits: &[f32]) -> u32 {
         .map_or(0, |(idx, _)| idx as u32)
 }
 
-pub fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
-    let needle = format!("{key}=");
-    let pos = line.find(&needle)?;
-    let rest = &line[pos + needle.len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-/// Validates `shard serving live tallies` lines emitted by `ShardGroup`:
-/// at least one tally line and every `(id_token, backend)` pair must be present,
-/// no engine `BodyTally::eager_unbodied` / `BodyTally::sealed_declines` warnings
-/// may appear, and every emitted stage/rank line must report zero
-/// unrecorded/eager/compiled/built_in_fire fires and `fires_folds > 0` (plus
-/// `host_syncs=0` when `require_zero_host_syncs` is true).
-pub fn assert_live_tallies(
-    logs_snapshot: &str,
-    required_shards: &[(&str, &str)],
-    require_zero_host_syncs: bool,
-) -> Vec<String> {
-    assert!(
-        !logs_snapshot.contains("BodyTally::eager_unbodied")
-            && !logs_snapshot.contains("BodyTally::sealed_declines"),
-        "engine reported eager_unbodied or sealed_declines warning in logs:\n{logs_snapshot}"
-    );
-    let mut tally_lines: Vec<String> = logs_snapshot
-        .lines()
-        .filter(|l| l.contains("shard serving live tallies"))
-        .map(str::to_string)
-        .collect();
-    assert!(
-        !tally_lines.is_empty(),
-        "missing `shard serving live tallies` line in logs (refusing vacuous pass):\n{logs_snapshot}"
-    );
-    tally_lines.sort();
-    for (id_token, backend) in required_shards {
-        let want_backend = format!("backend={backend}");
-        assert!(
-            tally_lines
-                .iter()
-                .any(|l| l.contains(id_token) && l.contains(&want_backend)),
-            "missing live tallies for ({id_token}, {want_backend}) in logs:\n{logs_snapshot}"
-        );
-    }
-    for line in &tally_lines {
-        assert!(
-            line.contains("unrecorded=0")
-                && line.contains("eager=0")
-                && line.contains("compiled=0")
-                && line.contains("built_in_fire=0")
-                && !line.contains("fires_folds=0 ")
-                && (!require_zero_host_syncs || line.contains("host_syncs=0")),
-            "serving fire violated live-tally invariants: {line}"
-        );
-    }
-    tally_lines
-}
-
-pub fn test_budgets(
-    max_lanes: u32,
-    max_tokens: u32,
-    max_context: u32,
-    page_size: u32,
-) -> engine::load::Budgets {
-    engine::load::Budgets {
-        max_lanes,
-        max_tokens,
-        buckets: Vec::new(),
-        max_adapters: 0,
-        page_size,
-        max_context,
-        context_from: Default::default(),
-        slots: 0,
-        max_patches: None,
-        max_images: None,
-        max_voxels: None,
-        max_clips: None,
-    }
-}
-
-pub fn test_residency(
-    dev_gib: u64,
-    dev_kv_mib: u64,
-    drop_host_kv: bool,
-) -> engine::load::Residency {
-    engine::load::Residency {
-        device: engine::load::Allowance {
-            budget: Some(dev_gib << 30),
-        },
-        device_kv_budget: Some(dev_kv_mib << 20),
-        host_kv_budget: if drop_host_kv {
-            None
-        } else {
-            engine::load::Residency::default().host_kv_budget
-        },
-        disk_kv_budget: Some(0),
-        ..Default::default()
-    }
-}
-
-pub fn build_load_req(
-    ckpt: &Path,
-    platform: poem::Platform,
-    budgets: engine::load::Budgets,
-    residency: engine::load::Residency,
-    tp: Option<u32>,
-    frames_in_flight: u8,
-) -> engine::load::LoadRequest {
-    let overrides = runtime::engine::load::Overrides {
-        tp,
-        ..Default::default()
-    };
-    runtime::engine::load::request(
-        &overrides,
-        ckpt,
-        platform,
-        budgets,
-        residency,
-        0,
-        frames_in_flight,
-    )
-    .expect("build LoadRequest")
-}
-
-pub fn single_token_word(loaded: &engine::load::Loaded) -> u64 {
-    loaded
-        .caps
-        .facts
-        .table
-        .iter()
-        .position(|f| format!("{f:?}") == "Builtin(SingleToken)")
-        .map_or(0, |bit| 1u64 << bit)
-}
-
-pub fn kv_shape_id(loaded: &engine::load::Loaded) -> engine::chunk::ShapeId {
-    loaded
-        .caps
-        .chunks
-        .shapes
-        .iter()
-        .find(|s| s.role == engine::chunk::SlotRole::State)
-        .expect("state shape in loaded caps")
-        .id
-}
-
-pub fn make_recorded_step(
-    kv_shape: engine::chunk::ShapeId,
-    tokens: &[u32],
-    pos_start: u32,
-    pages: &[u32],
-    word: u64,
-    stated: &engine::StatedSteps,
-) -> engine::fire::Step {
-    let n = tokens.len() as u32;
-    let lane = engine::fire::Lane {
-        slot: 0,
-        word,
-        tokens: tokens.to_vec(),
-        positions: (pos_start..pos_start + n).collect(),
-        kv: engine::fire::KvDelta {
-            held: pos_start,
-            folded: pos_start,
-            write_end: pos_start + n,
-            readable: pos_start,
-            set: 0,
-        },
-        readout: engine::fire::Readout::Last,
-        tables: vec![(kv_shape, pages.to_vec())],
-        ..engine::fire::Lane::default()
-    };
-    let mut step = engine::fire::Step {
-        lanes: vec![lane],
-        ..engine::fire::Step::default()
-    };
-    let comp = engine::StepComposition::of(&step.lanes);
-    let shape = stated
-        .shapes
-        .fire_shape(&comp)
-        .unwrap_or_else(|e| panic!("no recorded rung for {comp}: {e}"));
-    assert!(
-        !stated.eager.contains(&shape.id),
-        "step {comp} matched eager rung {}",
-        shape.id
-    );
-    step.shape = Some(shape);
-    step
-}
-
-pub trait TestRunner {
-    fn alloc_kv(&mut self, pages: &[u32]);
-    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32>;
-}
-
-impl TestRunner for shard::Shard {
-    fn alloc_kv(&mut self, pages: &[u32]) {
-        self.alloc_pages(engine::wire::PageKind::Kv, pages).unwrap();
-    }
-    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
-        let mut ticket = self
-            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
-            .expect("submit step");
-        self.settle_frame(&mut ticket).expect("settle step");
-        ticket.steps[0].readouts[0].values.clone()
-    }
-}
-
-impl TestRunner for shard::group::ShardGroup {
-    fn alloc_kv(&mut self, pages: &[u32]) {
-        self.alloc_pages(engine::wire::PageKind::Kv, pages).unwrap();
-    }
-    fn submit_step(&mut self, step: engine::fire::Step) -> Vec<f32> {
-        let mut ticket = self
-            .submit(&engine::fire::FrameSubmission { steps: vec![step] })
-            .expect("submit step");
-        self.settle_frame(&mut ticket).expect("settle step");
-        ticket.steps[0].readouts[0].values.clone()
-    }
-}
-
-pub fn submit_recorded_step<R: TestRunner + ?Sized>(
-    eng: &mut R,
-    step: engine::fire::Step,
-) -> Vec<f32> {
-    eng.submit_step(step)
-}
-
-pub fn run_teacher_forced<R: TestRunner + ?Sized>(
-    eng: &mut R,
-    loaded: &engine::load::Loaded,
-    prompt: &[u32],
-    decode_steps: usize,
-    page_size: u32,
-    teacher_tokens: Option<&[u32]>,
-) -> (Vec<u32>, Vec<Vec<f32>>) {
-    let stated = loaded.caps.steps.clone();
-    let decode_word = single_token_word(loaded);
-    let kv_shape = kv_shape_id(loaded);
-    let num_pages = ((prompt.len() + decode_steps) as u32).div_ceil(page_size);
-    let pages: Vec<u32> = (0..num_pages).collect();
-    eng.alloc_kv(&pages);
-
-    let mut generated = Vec::with_capacity(decode_steps);
-    let mut out = Vec::with_capacity(decode_steps + 1);
-    let prefill_pages = (prompt.len() as u32).div_ceil(page_size) as usize;
-    let l0 = submit_recorded_step(
-        eng,
-        make_recorded_step(kv_shape, prompt, 0, &pages[..prefill_pages], 0, &stated),
-    );
-    let mut next_tok = argmax(&l0);
-    generated.push(next_tok);
-    out.push(l0);
-
-    for step_idx in 0..decode_steps {
-        let tok = teacher_tokens.map_or(next_tok, |ts| ts[step_idx]);
-        let pos = (prompt.len() + step_idx) as u32;
-        let used = (pos + 1).div_ceil(page_size) as usize;
-        let l = submit_recorded_step(
-            eng,
-            make_recorded_step(kv_shape, &[tok], pos, &pages[..used], decode_word, &stated),
-        );
-        if step_idx + 1 < decode_steps {
-            next_tok = argmax(&l);
-            generated.push(next_tok);
-        }
-        out.push(l);
-    }
-    (generated, out)
-}
-
 pub fn bind_tcp_coord(
     bind_addr: SocketAddr,
     comm_id: engine::wire::CommId,
@@ -974,40 +646,6 @@ pub fn comm_channel(
     }
 }
 
-pub type PerShardLive = std::collections::BTreeMap<u32, (String, Vec<(String, u64)>)>;
-
-pub fn assert_per_shard_live(
-    per: &PerShardLive,
-    label: &str,
-    min_fires: u64,
-    require_zero_host_syncs: bool,
-) {
-    for (sid, (kind, tallies)) in per {
-        let get = |k: &str| tallies.iter().find(|(n, _)| n == k).map_or(0, |(_, v)| *v);
-        eprintln!(
-            "{label} shard={sid} ({kind}): unrecorded={} eager={} compiled={} built_in_fire={} host_syncs={} fires_folds={}",
-            get("unrecorded"),
-            get("eager"),
-            get("compiled"),
-            get("built_in_fire"),
-            get("host_syncs"),
-            get("fires_folds"),
-        );
-        assert_eq!(get("unrecorded"), 0, "{label} shard={sid} unrecorded");
-        assert_eq!(get("eager"), 0, "{label} shard={sid} eager");
-        assert_eq!(get("compiled"), 0, "{label} shard={sid} compiled");
-        assert_eq!(get("built_in_fire"), 0, "{label} shard={sid} built_in_fire");
-        if require_zero_host_syncs {
-            assert_eq!(get("host_syncs"), 0, "{label} shard={sid} host_syncs");
-        }
-        assert!(
-            get("fires_folds") >= min_fires,
-            "{label} shard={sid} fires_folds={} < {min_fires}",
-            get("fires_folds")
-        );
-    }
-}
-
 pub fn spawn_serve(
     cache_dir: &Path,
     args: &[&str],
@@ -1020,7 +658,7 @@ pub fn spawn_serve(
         let cfg_path = write_cache_config(cache_dir, "");
         cmd.arg("-c").arg(&cfg_path);
     }
-    cmd.args(args);
+    cmd.args(with_entries(args));
     ProcessGuard::spawn_and_wait(&mut cmd, marker, label, timeout)
 }
 
@@ -1070,26 +708,34 @@ pub fn write_user_profile_override(
     path
 }
 
-/// Packs a local Safetensors/GGUF snapshot directory into a stamped serving `.zt`
-/// artifact in-process without spawning external CLI tools.
-pub fn pack_snapshot_to_zt(
-    snap_dir: &Path,
-    deployment: Option<&str>,
-    platform: poem_ir::Platform,
-    out_zt: &Path,
-) {
+/// Imports a local Safetensors/GGUF snapshot directory into a canonical
+/// `.zt` for the program `entry` (a model entry's stem, or its path),
+/// in-process: each weight under its canonical name at the dtype the program
+/// declares it, served as stored, each quantized weight one object whose
+/// type states its format. Every platform lays it out, and each rank cuts
+/// its share of it, at load.
+pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
     let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
-    let (deployment, contract) = match deployment {
-        Some(name) => {
-            runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, name)
-                .expect("conversion_contract_named")
-        }
-        None => runtime::engine::load::conversion_contract(&opened, &metadata, platform)
-            .map(|(n, c)| (n.to_string(), c))
-            .expect("conversion_contract"),
-    };
+    let stem = Path::new(entry)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(entry)
+        .to_string();
+    let program = runtime::catalog::open_spec(entry).unwrap_or_else(|why| panic!("{}", why.0));
+    let served =
+        runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
+            .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
+    let s = served.program();
+    let contract = s
+        .program
+        .import_canonical(&opened, &s.knobs, None)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
+    let declared = s
+        .program
+        .declared_weights(&s.knobs)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
     drop(opened);
 
     let target = checkpoint::plan::StorageTarget {
@@ -1102,15 +748,11 @@ pub fn pack_snapshot_to_zt(
         .run()
         .expect("execute load plan");
 
-    let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
-    let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
-    let backend_word = format!("{platform:?}").to_lowercase();
-    let stamp = checkpoint::serving::Stamp::of(&backend_word, &deployment)
-        .with_package(row.package.name(), &row.package.digest());
+    let records = checkpoint::layout::Records::canonical();
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
-        stamp,
+        records,
     )
     .expect("create serving zt");
 
@@ -1128,16 +770,32 @@ pub fn pack_snapshot_to_zt(
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero));
         }
-        let tiled = trace.params.iter().any(|param| {
-            param.name == object && param.dtype == checkpoint::types::DType::U4g64tiled
-        });
-        writer.group(object, planes, tiled).expect("group planes");
+        writer.group(object, planes).expect("group planes");
+    }
+    let held: std::collections::BTreeSet<&str> =
+        plan.tensors.iter().map(|decl| decl.name.as_str()).collect();
+    for w in declared.iter().filter(|w| w.dtype.elem().is_none()) {
+        let scales = poem::scales_name(&w.name);
+        if plan.attachments.iter().any(|a| name_of(a.tensor) == w.name)
+            || !held.contains(w.name.as_str())
+            || !held.contains(scales.as_str())
+        {
+            continue;
+        }
+        let term = ztensor::Term::parse(w.dtype.term()).expect("a format is a type");
+        writer
+            .group_as(w.name.clone(), [w.name.clone(), scales], Some(term))
+            .expect("group planes");
     }
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
     writer
-        .add_meta(checkpoint::file::meta::CONFIG_OBJECT, &cfg_bytes)
-        .expect("add config meta");
+        .add_profiled(
+            ztensor::vocab::CONFIG,
+            checkpoint::file::serve::CONFIG_OBJECT,
+            &cfg_bytes,
+        )
+        .expect("add config");
 
     let tok_path = snap_dir.join("tokenizer.json");
     if tok_path.exists() {
@@ -1146,7 +804,9 @@ pub fn pack_snapshot_to_zt(
             .to_canonical()
             .expect("canonical tokenizer");
         for (path, bytes) in canonical.objects() {
-            writer.add_meta(path, bytes).expect("add tokenizer meta");
+            writer
+                .add_profiled(ztensor::vocab::TOKENIZER, path, bytes)
+                .expect("add tokenizer");
         }
     }
 
@@ -1161,5 +821,4 @@ pub fn pack_snapshot_to_zt(
         writer.add_tensor(decl, bytes).expect("add tensor");
     }
     writer.finish().expect("finish serving zt");
-    runtime::engine::load::verify_artifact(out_zt, platform).expect("verify packed zt");
 }

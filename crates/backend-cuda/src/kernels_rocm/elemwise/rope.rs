@@ -633,6 +633,33 @@ pub fn blocked(
     )
 }
 
+/// Pair `i` turns at the head's own frequency, `theta^(-2i / rotary_dim)`,
+/// by the temporal position for the first `s0` pairs, the row's for the
+/// next `s1`, the column's for the next `s2`, the temporal one past them.
+#[allow(clippy::too_many_arguments)]
+pub fn sections(
+    ctx: &Ctx,
+    q: &mut Tensor,
+    k: &mut Tensor,
+    positions: Tensor,
+    sections: [u32; AXES as usize],
+    rotary_dim: u32,
+    head_dim: u32,
+    theta: f32,
+) -> Result<(), Error> {
+    fire_mrope(
+        ctx,
+        "::pie::elemwise::rope_mrope_sections",
+        q,
+        k,
+        positions,
+        sections,
+        rotary_dim,
+        head_dim,
+        theta,
+    )
+}
+
 /// Gemma's per-block form: axis `a` owns its own `2·sections[a]`-wide block,
 /// a rotate_half over that block.
 #[allow(clippy::too_many_arguments)]

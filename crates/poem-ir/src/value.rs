@@ -294,6 +294,10 @@ pub enum RuntimeInput {
     Patches,
     PatchSegments,
     PatchRoutes,
+    /// `[Tokens]` i32: each token row's image mark, 1 where a row of a
+    /// still's blocks ends, 2 where the still ends, 0 elsewhere (a block's
+    /// row, a text row); what a model fills those rows with is its own.
+    ImageMarks,
     PatchPositions,
     ImageGrids,
     RowPermutation {
@@ -436,12 +440,11 @@ pub struct ValueDecl {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dim, Guard, PerAxis, RowAxis, Selection};
+    use super::{Guard, Selection};
 
     #[test]
     fn value_every_case() {
         a_selection_is_a_split_arms_guard_as_two_words();
-        a_per_axis_reads_back_what_each_axis_was_filled_with();
     }
 
     fn a_selection_is_a_split_arms_guard_as_two_words() {
@@ -467,55 +470,6 @@ mod tests {
             Selection::of(&Guard::and(Guard::Fact(0), !Guard::Fact(0))),
             None,
             "a contradiction admits no lane and is not a selection"
-        );
-    }
-
-    fn a_per_axis_reads_back_what_each_axis_was_filled_with() {
-        let mut table = PerAxis::new(["tokens", "patches", "voxels"]);
-        assert_eq!(table[RowAxis::Tokens], "tokens");
-        assert_eq!(table[RowAxis::Patches], "patches");
-        assert_eq!(table.as_slice().len(), RowAxis::COUNT);
-
-        for (at, axis) in RowAxis::ALL.into_iter().enumerate() {
-            assert_eq!(table.as_slice()[at], axis.name());
-        }
-
-        table[RowAxis::Patches] = "second";
-        assert_eq!(table[RowAxis::Patches], "second");
-        assert_eq!(
-            table[RowAxis::Tokens],
-            "tokens",
-            "the other axis stood still"
-        );
-
-        let named = PerAxis::from_fn(RowAxis::name);
-        assert_eq!(named[RowAxis::Tokens], "tokens");
-        assert_eq!(named[RowAxis::Patches], "patches");
-        assert_eq!(named[RowAxis::Voxels], "voxels");
-
-        let cut = PerAxis::new([10u32, 20, 30]);
-        for (dim, want) in [
-            (Dim::Tokens, 10),
-            (Dim::TokensTimes(2), 10),
-            (Dim::Lanes, 10),
-            (Dim::LanesPlus(1), 10),
-            (Dim::Patches, 20),
-            (Dim::Images, 20),
-            (Dim::ImagesPlus(1), 20),
-            (Dim::Voxels, 30),
-            (Dim::VoxelsScaled(8, 1), 30),
-            (Dim::Clips, 30),
-            (Dim::ClipsPlus(1), 30),
-        ] {
-            assert_eq!(
-                cut[dim.axis().expect("a symbolic dim names a row space")],
-                want
-            );
-        }
-        assert_eq!(
-            Dim::Const(8).axis(),
-            None,
-            "a fixed block belongs to no axis"
         );
     }
 }

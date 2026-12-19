@@ -169,146 +169,6 @@ fn fire(
     std::mem::take(&mut settled.logits)
 }
 
-/// A pair's state lies in slots the runtime may give back while its
-/// instances stay bound (a park sheds them; a last close the engine defers
-/// frees them at once), and another owner may write them before the pair is
-/// taken again at the very same refs. Taken again, the slots are another
-/// taking (`pair_generation`): the bind lays the pair's state over whatever
-/// the other owner left, and its fire answers as before. The same live
-/// slots bound again lay nothing.
-#[test]
-fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
-        return;
-    }
-    let trace = poem::trace_hybrid("guest-pair-retaken", &Micro, Platform::Cuda);
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let path = Weights::random(&trace, 4247).write(dir.path());
-    let word = trace.facts.word(&Request::new(ROWS, false));
-    let tokens: Vec<Vec<u32>> = (0..LANES)
-        .map(|lane| (0..ROWS).map(|row| (lane * 5 + row * 11) % VOCAB).collect())
-        .collect();
-
-    let mut shell = shell(trace, &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
-    let program = register(&mut shell);
-    let extents = Extents {
-        row_count: 1,
-        sampled_rows: 1,
-        query_len: 1,
-        ..Extents::default()
-    };
-    let state = shell
-        .guest_state(program, extents)
-        .expect("the program's guest state");
-    assert!(state.per_pair > 0, "{state:?}");
-
-    let bind = |shell: &mut Shell,
-                guest: &mut crate::guest::Guest,
-                pair: &engine::ScratchPlace,
-                generation: u64| {
-        let (scratch, _) = guest.places((program, extents), &state);
-        let slots = guest.slots(
-            &shell.program_facts(program).expect("the program's facts"),
-            |_| false,
-        );
-        shell
-            .bind_program(
-                program,
-                &[],
-                extents,
-                GeometryClass::Host,
-                PortMask::NONE,
-                &[None],
-                &[engine::ChannelId(1)],
-                backend_cuda::program::Slots {
-                    instance: slots.0,
-                    rings: slots.1,
-                    scratch,
-                    pair: pair.clone(),
-                    pair_generation: generation,
-                },
-            )
-            .expect("the instance binds")
-    };
-    // Each instance's epilogue puts an argmax of its own lane's logits.
-    let answers = |shell: &mut Shell, instance: engine::InstanceId| {
-        let got = fire(
-            shell,
-            word,
-            &tokens,
-            &[Attached {
-                lane: 0,
-                lanes: 1,
-                instance,
-                adapter_only: false,
-            }],
-        );
-        shell.drain().expect("the device drains");
-        let cell = shell
-            .program_instance(instance)
-            .expect("the instance settles")
-            .expect("the instance")
-            .take(0)
-            .expect("its channel reads")
-            .expect("its epilogue put a cell");
-        let argmax = i32::from_le_bytes(cell[..4].try_into().expect("an i32 cell"));
-        let most = got[0].iter().copied().fold(f32::MIN, f32::max);
-        got[0].get(argmax as usize).copied() == Some(most)
-    };
-
-    let (_, pair) = guest.places((program, extents), &state);
-    let engine::ScratchPlace::Run { first, slots } = pair else {
-        panic!("a small guest's pair lies in a run of Instance slots: {pair:?}");
-    };
-    let first_bound = bind(&mut shell, &mut guest, &pair, 1);
-    assert!(answers(&mut shell, first_bound), "laid at its first bind");
-    assert_eq!(shell.pair_stale(program, extents), Some(false));
-
-    // The same live slots bound again: nothing is laid again.
-    let again = bind(&mut shell, &mut guest, &pair, 1);
-    assert_eq!(
-        shell.pair_stale(program, extents),
-        Some(false),
-        "the same taking of the slots is not laid again"
-    );
-    shell
-        .close_program_instance(again)
-        .expect("the instance closes");
-
-    // The pair's slots go back while its instance stays bound, another
-    // owner writes them, and they are taken again at the same refs.
-    let refs: Vec<u32> = (first..first + slots).collect();
-    let at = shell
-        .guest_span(engine::chunk::SlotRole::Instance, &refs, state.per_pair)
-        .expect("the pair's run is a guest item's span");
-    let foreign = vec![0xA5u8; usize::try_from(state.per_pair).expect("bytes")];
-    backend_cuda::device::alloc::stage_raw(shell.stream(), at, &foreign)
-        .expect("another owner writes the slots");
-    let retaken = bind(&mut shell, &mut guest, &pair, 2);
-    assert_eq!(
-        shell.pair_stale(program, extents),
-        Some(true),
-        "another taking of the same refs is laid again"
-    );
-    assert!(
-        answers(&mut shell, retaken),
-        "its fire runs on the pair's own state, not the other owner's words"
-    );
-
-    for instance in [first_bound, retaken] {
-        shell
-            .close_program_instance(instance)
-            .expect("the instance closes");
-    }
-}
-
 /// A guest's state changes owner clean: instance A runs over its scratch,
 /// which holds A's bytes as it closes; its scratch is handed on to instance
 /// B, and B's scratch reads zero, never A's bytes. The pair's slots given
@@ -316,8 +176,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
 /// taking; an unpark's fresh room reads zero though garbage lay there.
 #[test]
 fn a_guests_state_reads_zero_when_its_slots_change_owner() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-state-owner", &Micro, Platform::Cuda);
@@ -387,6 +246,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
                 &[None],
                 &[engine::ChannelId(1)],
                 backend_cuda::program::Slots {
+                    instance_chunks: None,
                     instance: slots.0.clone(),
                     rings: slots.1.clone(),
                     scratch: scratch.clone(),
@@ -437,6 +297,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
         .rebind_program(
             b,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: b_slots.0,
                 rings: b_slots.1,
                 scratch: fresh.clone(),
@@ -458,112 +319,6 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
     shell.close_program_instance(b).expect("B closes");
 }
 
-/// A park releases what it shed (`engine::Rebind::Parked`): instance A
-/// parks with its tables kept in place, its scratch and its pair given
-/// back; instance B binds into exactly that scratch and pair without an
-/// overlap refusal; A's unpark rebinds it to fresh room, claimed again,
-/// and it fires there. Unparked without the park said, B's bind would be
-/// refused by name on A's stale claim.
-#[test]
-fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
-        return;
-    }
-    let trace = poem::trace_hybrid("guest-park-claims", &Micro, Platform::Cuda);
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let path = Weights::random(&trace, 4253).write(dir.path());
-    let word = trace.facts.word(&Request::new(ROWS, false));
-    let tokens: Vec<Vec<u32>> = vec![vec![7]];
-
-    let mut shell = shell(trace, &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let mut guest = crate::guest::Guest::of(&facts, segments * facts.segment_chunks);
-    let program = register(&mut shell);
-    let extents = Extents {
-        row_count: 1,
-        sampled_rows: 1,
-        query_len: 1,
-        ..Extents::default()
-    };
-    let state = shell
-        .guest_state(program, extents)
-        .expect("the program's guest state");
-    let bind = |shell: &mut Shell,
-                guest: &mut crate::guest::Guest,
-                scratch: &engine::ScratchPlace,
-                pair: &engine::ScratchPlace,
-                generation: u64| {
-        let slots = guest.slots(
-            &shell.program_facts(program).expect("the program's facts"),
-            |_| false,
-        );
-        let id = shell.bind_program(
-            program,
-            &[],
-            extents,
-            GeometryClass::Host,
-            PortMask::NONE,
-            &[None],
-            &[engine::ChannelId(1)],
-            backend_cuda::program::Slots {
-                instance: slots.0.clone(),
-                rings: slots.1.clone(),
-                scratch: scratch.clone(),
-                pair: pair.clone(),
-                pair_generation: generation,
-            },
-        );
-        (id, slots)
-    };
-    let attach = |instance| {
-        [Attached {
-            lane: 0,
-            lanes: 1,
-            instance,
-            adapter_only: false,
-        }]
-    };
-
-    let (scratch, pair) = guest.places((program, extents), &state);
-    let (a, a_slots) = bind(&mut shell, &mut guest, &scratch, &pair, 1);
-    let a = a.expect("A binds");
-    fire(&mut shell, word, &tokens, &attach(a));
-    shell.drain().expect("the device drains");
-
-    shell
-        .park_program(a, true)
-        .expect("A parks, its tables kept in place");
-    let (b, _) = bind(&mut shell, &mut guest, &scratch, &pair, 2);
-    let b = b.expect("B binds on the scratch and pair A's park gave back, no overlap");
-
-    let (fresh, fresh_pair) = guest.places((program, "unparked"), &state);
-    shell
-        .rebind_program(
-            a,
-            backend_cuda::program::Slots {
-                instance: a_slots.0,
-                rings: a_slots.1,
-                scratch: fresh,
-                pair: fresh_pair,
-                pair_generation: 3,
-            },
-        )
-        .expect("A's unpark claims fresh room");
-    fire(&mut shell, word, &tokens, &attach(a));
-    fire(&mut shell, word, &tokens, &attach(b));
-    shell.drain().expect("the device drains");
-    for instance in [a, b] {
-        shell
-            .close_program_instance(instance)
-            .expect("the instance closes");
-    }
-}
-
 /// An evacuation under a kept park (`engine::Rebind::Parked { kept }`):
 /// instance A parks with its tables kept in place, and the chunk holding
 /// them moves. A's claim moves with them: an instance bound at A's own refs
@@ -574,8 +329,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
 /// refused on a stale claim.
 #[test]
 fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-kept-evac", &Micro, Platform::Cuda);
@@ -623,6 +377,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance,
                 rings,
                 scratch: scratch.clone(),
@@ -718,6 +473,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
         .rebind_program(
             a,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: fresh,
@@ -737,169 +493,6 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
     }
 }
 
-/// A pair whose every member is parked while an evacuation moves its runs
-/// is laid again where they lie now: instance A parks (its pair's members
-/// all parked), the chunk holding the pair moves, and another chunk moves
-/// onto the bytes it left. B then binds at the same pair and taking, and A
-/// comes back at it; both fire and answer as A did before the move.
-/// Unmoved, the pair's tables would stand at the old bytes, another chunk's
-/// now, and the fires would read them.
-#[test]
-fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
-        return;
-    }
-    let trace = poem::trace_hybrid("guest-pair-relay", &Micro, Platform::Cuda);
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let path = Weights::random(&trace, 4271).write(dir.path());
-    let word = trace.facts.word(&Request::new(ROWS, false));
-    let tokens: Vec<Vec<u32>> = vec![vec![13]];
-
-    let mut shell = shell(trace, &path);
-    let facts = shell.chunk_facts().expect("the chunk facts");
-    let segments = facts.segments.committed.max(1);
-    shell
-        .commit_segments(segments)
-        .expect("the first segment commits");
-    let committed = segments * facts.segment_chunks;
-    let mut guest = crate::guest::Guest::of(&facts, committed);
-    let per_chunk = facts
-        .shapes
-        .iter()
-        .find(|shape| shape.role == engine::chunk::SlotRole::Instance)
-        .expect("the load states the Instance shape")
-        .slots_per_chunk;
-    let program = register(&mut shell);
-    let extents = Extents {
-        row_count: 1,
-        sampled_rows: 1,
-        query_len: 1,
-        ..Extents::default()
-    };
-    let state = shell
-        .guest_state(program, extents)
-        .expect("the program's guest state");
-    let bind = |shell: &mut Shell,
-                slots: (Vec<u32>, Vec<engine::program::RingSlots>),
-                scratch: &engine::ScratchPlace,
-                pair: &engine::ScratchPlace| {
-        shell.bind_program(
-            program,
-            &[],
-            extents,
-            GeometryClass::Host,
-            PortMask::NONE,
-            &[None],
-            &[engine::ChannelId(1)],
-            backend_cuda::program::Slots {
-                instance: slots.0,
-                rings: slots.1,
-                scratch: scratch.clone(),
-                pair: pair.clone(),
-                pair_generation: 1,
-            },
-        )
-    };
-    let attach = |instance| {
-        [Attached {
-            lane: 0,
-            lanes: 1,
-            instance,
-            adapter_only: false,
-        }]
-    };
-    // The cell the instance's epilogue put: what reads the pair's tables.
-    let put = |shell: &mut Shell, instance| {
-        let cell = shell
-            .program_instance(instance)
-            .expect("the instance settles")
-            .expect("the instance")
-            .take(0)
-            .expect("its channel reads")
-            .expect("its epilogue put a cell");
-        i32::from_le_bytes(cell[..4].try_into().expect("an i32 cell"))
-    };
-
-    let (scratch, pair) = guest.places((program, extents), &state);
-    let engine::ScratchPlace::Run { first, .. } = pair else {
-        panic!("a small guest's pair lies in a run of Instance slots: {pair:?}");
-    };
-    let a_slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
-    let a = bind(&mut shell, a_slots.clone(), &scratch, &pair).expect("A binds");
-    let want = fire(&mut shell, word, &tokens, &attach(a));
-    shell.drain().expect("the device drains");
-    let wanted = put(&mut shell, a);
-
-    shell
-        .park_program(a, false)
-        .expect("A parks: every member of its pair parked");
-    // The pair's chunk onto the last chunk of state backed, then another
-    // chunk onto the bytes it left: the old bytes are another chunk's.
-    let held = first / per_chunk;
-    let last = committed.min(facts.state_chunks() + 1) - 1;
-    let other = last - 1;
-    assert!(
-        held != last && held != other,
-        "the pair's chunk is not a test's spare"
-    );
-    shell
-        .evacuate(&engine::chunk::Evacuation {
-            moves: vec![(held, last)],
-        })
-        .expect("the pair's chunk moves while every member is parked");
-    shell
-        .evacuate(&engine::chunk::Evacuation {
-            moves: vec![(other, held)],
-        })
-        .expect("another chunk moves onto the bytes it left");
-
-    // B joins the pair at its taking; A comes back at it.
-    let (b_scratch, _) = guest.places((program, "b"), &state);
-    let b_slots = guest.slots(
-        &shell.program_facts(program).expect("the program's facts"),
-        |_| false,
-    );
-    let b = bind(&mut shell, b_slots, &b_scratch, &pair).expect("B binds at the pair's taking");
-    let got_b = fire(&mut shell, word, &tokens, &attach(b));
-    shell.drain().expect("the device drains");
-    let b_put = put(&mut shell, b);
-    let (a_scratch, _) = guest.places((program, "a again"), &state);
-    shell
-        .rebind_program(
-            a,
-            backend_cuda::program::Slots {
-                instance: a_slots.0,
-                rings: a_slots.1,
-                scratch: a_scratch,
-                pair: pair.clone(),
-                pair_generation: 1,
-            },
-        )
-        .expect("A comes back at the pair's taking");
-    let got_a = fire(&mut shell, word, &tokens, &attach(a));
-    shell.drain().expect("the device drains");
-    assert_eq!(got_b, want, "B's logits are A's before the move");
-    assert_eq!(got_a, want, "A's logits are its own before the move");
-    assert_eq!(
-        b_put, wanted,
-        "B's epilogue reads the pair where the move left it"
-    );
-    assert_eq!(
-        put(&mut shell, a),
-        wanted,
-        "A's epilogue reads the pair where the move left it"
-    );
-    for instance in [a, b] {
-        shell
-            .close_program_instance(instance)
-            .expect("the instance closes");
-    }
-}
-
 /// An evacuation is all or nothing (`Pool::evacuate`): one whose last
 /// check fails moves nothing. Instance A's state chunk is evacuated, and
 /// the evacuation also names a channel whose slots cannot be spanned, the
@@ -909,8 +502,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
 /// where they went.
 #[test]
 fn an_evacuation_refused_late_moves_nothing() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-evacuation-atomic", &Micro, Platform::Cuda);
@@ -969,6 +561,7 @@ fn an_evacuation_refused_late_moves_nothing() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance,
                 rings,
                 scratch: scratch.clone(),

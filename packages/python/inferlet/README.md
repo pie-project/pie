@@ -2,13 +2,20 @@
 
 Python SDK for writing Pie inferlets.
 
+```bash
+pip install inferlet
+```
+
+Greedy completion, one forward pass per token:
+
 ```python
-from inferlet import chat, model
+from inferlet import model
 from inferlet.eta import ForwardPass, Pipeline, StateGeometry, WorkingSet, intrinsics, reduce_argmax
 
 
 async def main(input: dict) -> dict:
-    tokens = chat.prefix() + model.encode(input.get("prompt", "The capital of France is"))
+    bos = model.role("bos")
+    tokens = ([] if bos is None else [bos]) + model.encode(input.get("prompt", "Hello"))
     max_tokens = int(input.get("max_tokens", 8))
     ws = WorkingSet()
     pipe = Pipeline()
@@ -27,19 +34,15 @@ async def main(input: dict) -> dict:
     return {"text": model.decode(tokens[-max_tokens:])}
 ```
 
-## Modules
+```bash
+pie run main.py -- --prompt "The capital of France is"
+```
 
-- `inferlet.eta`: tensor eDSL (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`); emits trace bytes identical to the Rust [`inferlet`](../../../crates/inferlet) crate.
-- `inferlet.model` / `inferlet.tokenizer`: model metadata and tokenization.
-- `inferlet.grammar` / `inferlet.mask`: JSON Schema, regex, and EBNF constraints.
-- `inferlet.chat` / `inferlet.reasoning` / `inferlet.tools`: chat templates, thinking blocks, and tool calls.
-- `inferlet.media`: multimodal image, video, and audio spans.
-- `inferlet.frames`: pictures and sound the host encodes (PNG, WAV, ...).
-- `inferlet.session`: client streaming and messaging, files, and `send_frames` / `send_pcm`.
+Modules: `eta` (forward passes and device epilogues), `model`, `tokenizer`,
+`grammar`, `mask`, `chat`, `media`, `frames`, `session`.
 
-## Run & test
+## Test
 
 ```bash
-pie run main.py
 PYTHONPATH=src python -m pytest tests
 ```

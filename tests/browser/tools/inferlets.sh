@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-(cd inferlets && cargo build -q --release -p text-completion)
+(cd examples && cargo build -q --release -p text-completion)
 mkdir -p tests/browser/inferlets
-cp inferlets/target/wasm32-wasip3/release/text_completion.wasm tests/browser/inferlets/
+cp examples/target/wasm32-wasip3/release/text_completion.wasm tests/browser/inferlets/
 lang_dir="${1:-target/languages}"
 mkdir -p tests/browser/languages
 for lang in python javascript; do

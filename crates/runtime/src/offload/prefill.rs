@@ -247,8 +247,9 @@ pub(crate) async fn before_pass(
         return;
     };
     // A run's keys name it from token 0: a pass that starts there can be
-    // found whole in another worker's cache. Skip the legacy runtime-proxied
-    // directory fetch when direct `Shard -> Pool -> Shard` offload is active.
+    // found whole in another worker's cache. The runtime-proxied directory
+    // fetch serves where no pool is set (`Shard -> Pool -> Shard` offload
+    // otherwise).
     if held == 0
         && super::pool_addr().is_none()
         && let Some(directory) = super::directory::directory()

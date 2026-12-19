@@ -1,80 +1,107 @@
-# Amazon Ergo (`Amazon-FMR/Ergo`, 1.1T / 55B active): hybrid local-sliding
-# (window 512) and global GQA with per-head QK RMSNorm, learned orthogonal
-# residual gates (`sigmoid(w) * branch + sqrt(1 - sigmoid(w)^2) * residual`),
-# a leading dense ReLU² MLP, and 256-expert ReLU² MoE (MXFP4) with per-expert
-# output RMSNorm beside a shared normed ReLU² expert.
+# Amazon Ergo as a program: `model(size)` is the model of a size
+# (`SIZES`), `ergo(c)` that of dimensions `c`; importers/ergo.poem reads
+# its releases. Hybrid local-sliding and global
+# GQA with per-head QK RMSNorm, learned orthogonal residual gates
+# (`sigmoid(w) * branch + sqrt(1 - sigmoid(w)^2) * residual`), leading dense
+# ReLU² MLPs, then ReLU² experts with per-expert output RMSNorm beside a
+# shared normed ReLU² expert. Its weights state no dtype: the deployment's
+# precisions hold them (the release's experts MXFP4, served as stored); its
+# kv rows are kept at the deployment's kv dtype.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/mlp.poem", "relu2")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
-load("//lib/norm.poem", "rmsnorm_no_scale")
-load("//pie/codec.poem", read_fused = "fused")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "relu2")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
-TEMPLATE = template("ergo")
-TOKENIZER = tokenizer(markers = [["<ctrl100>", "<eos>"], ["<ctrl0>", "<ctrl1>", "<ctrl2>", "<ctrl3>", "<ctrl4>"]])
+# Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
+# marker), its 262144 pieces, of which the release's 249 added tokens are
+# pinned where it spells them: control tokens, runs of newlines, spaces and
+# tabs, and markup tags among them.
+SPECIALS = dict(
+    {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "<mask>": 4,
+        "<2mass>": 5,
+        "[@BOS@]": 6,
+        "<start_of_turn>": 106,
+        "<end_of_turn>": 107,
+        "<table>": 169,
+        "<caption>": 170,
+        "<thead>": 171,
+        "<tbody>": 172,
+        "<tfoot>": 173,
+        "<tr>": 174,
+        "<th>": 175,
+        "<td>": 176,
+        "</table>": 177,
+        "</caption>": 178,
+        "</thead>": 179,
+        "</tbody>": 180,
+        "</tfoot>": 181,
+        "</tr>": 182,
+        "</th>": 183,
+        "</td>": 184,
+        "<h1>": 185,
+        "<h2>": 186,
+        "<h3>": 187,
+        "<h4>": 188,
+        "<h5>": 189,
+        "<h6>": 190,
+        "<blockquote>": 191,
+        "</h1>": 192,
+        "</h2>": 193,
+        "</h3>": 194,
+        "</h4>": 195,
+        "</h5>": 196,
+        "</h6>": 197,
+        "</blockquote>": 198,
+        "<strong>": 199,
+        "<em>": 200,
+        "<b>": 201,
+        "<i>": 202,
+        "<u>": 203,
+        "<s>": 204,
+        "<sub>": 205,
+        "<sup>": 206,
+        "<code>": 207,
+        "</strong>": 208,
+        "</em>": 209,
+        "</b>": 210,
+        "</i>": 211,
+        "</u>": 212,
+        "</s>": 213,
+        "</sub>": 214,
+        "</sup>": 215,
+        "</code>": 216,
+        "<ctrl99>": 247,
+        "<ctrl100>": 248,
+    },
+    **dict(
+        {"<ctrl{}>".format(i): 7 + i for i in range(99)},
+        **dict(
+            {"\n" * k: 107 + k for k in range(1, 32)},
+            **dict(
+                {"▁" * k: 137 + k for k in range(2, 32)},
+                **{"\t" * k: 215 + k for k in range(2, 32)}
+            )
+        )
+    )
+)
 
-SPECS = [
-    spec(
-        "ergo-1.1t",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "ergo",
-        layers = 64,
-        vocab = 262144,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-        hidden = 8192,
-        q_heads = 64,
-        kv_heads = 8,
-        head_dim = 128,
-        window = 512,
-        global_every = 4,
-        dense_layers = 1,
-        dense_inter = 32768,
-        experts = 256,
-        top_k = 8,
-        moe_inter = 4096,
-        shared_inter = 8192,
-        scaling = 2.8284271247461903,
-        theta = 1000000.0,
-        eps = 1e-12,
-    ),
-    spec(
-        "ergo-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "ergo",
-        layers = 4,
-        vocab = 32768,
-        schema = [
-            schema(weights = [dtype.bf16, dtype.mxfp4], kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 128,
-        window = 512,
-        global_every = 4,
-        dense_layers = 1,
-        dense_inter = 4096,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 1024,
-        shared_inter = 2048,
-        scaling = 2.8284271247461903,
-        theta = 1000000.0,
-        eps = 1e-12,
-    ),
-]
-
-# Submodules: orthogonal residual gate, hybrid local/global GQA with per-head
-# QK norms, dense ReLU² MLP, and ReLU² MoE with per-expert output RMSNorm.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262144,
+    prepend = "none",
+    unk_id = 3,
+    specials = SPECIALS,
+    text = markup(TEXT_TAGS),
+)
 
 def residual_gate(hidden, scale_w, residual):
     """Ergo's learned residual mix `s * hidden + sqrt(1 - s^2) * residual`,
@@ -85,17 +112,17 @@ def residual_gate(hidden, scale_w, residual):
     r = ((b * -1.0 + 1.0) * (b + 1.0)).max(0.0).sqrt()
     return (b * hidden.cast(dtype.f32) + r * rf).cast(residual.dtype)
 
-def ergo_attention(c, is_global, proj, kv):
+def ergo_attention(c, is_global):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.q_heads * hd, proj),
-        k = linear(c.hidden, c.kv_heads * hd, proj),
-        v = linear(c.hidden, c.kv_heads * hd, proj),
-        o = lora(linear(c.q_heads * hd, c.hidden, proj)),
+        q = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o = lora(linear(c.q_heads * hd, c.hidden, group = "proj")),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        kv = kv,
+        kv = state([tokens, 2, c.kv_heads, c.head_dim]),
     )
 
     def forward(s, x, inputs, positions):
@@ -122,10 +149,10 @@ def ergo_attention(c, is_global, proj, kv):
 
     return module(s, forward)
 
-def ergo_dense_mlp(c, proj):
+def ergo_dense_mlp(c):
     s = struct(
-        up = linear(c.hidden, c.dense_inter, proj),
-        down = linear(c.dense_inter, c.hidden, proj),
+        up = linear(c.hidden, c.dense_inter, group = "proj"),
+        down = linear(c.dense_inter, c.hidden, group = "proj"),
     )
 
     def forward(s, x):
@@ -133,22 +160,23 @@ def ergo_dense_mlp(c, proj):
 
     return module(s, forward)
 
-def ergo_moe(c, n_experts, top_k, weights_dt, experts_dt):
+def ergo_moe(c):
     s = struct(
-        router = linear(c.hidden, n_experts, weights_dt),
-        bias = weight([n_experts], dtype.f32),
-        up = expert_bank(n_experts, c.moe_inter, c.hidden, experts_dt),
-        down = expert_bank(n_experts, c.hidden, c.moe_inter, experts_dt),
-        expert_norm = embed(n_experts, c.hidden, dtype.bf16),
-        shared_up = linear(c.hidden, c.shared_inter, weights_dt),
-        shared_down = linear(c.shared_inter, c.hidden, weights_dt),
+        router = linear(c.hidden, c.experts, group = "router"),
+        bias = weight([c.experts], dtype.f32),
+        up = expert_bank(c.experts, c.moe_inter, c.hidden, None, group = "experts"),
+        down = expert_bank(c.experts, c.hidden, c.moe_inter, None, group = "experts"),
+        expert_norm = embed(c.experts, c.hidden, dtype.bf16),
+        shared_up = linear(c.hidden, c.shared_inter, group = "shared"),
+        shared_down = linear(c.shared_inter, c.hidden, group = "shared"),
         shared_norm = rmsnorm(c.hidden, eps = c.eps),
     )
+    top_k = min(c.top_k, c.experts)
 
     def forward(s, x):
         routes, scores = ops.linear.moe_route(
             ops.linear.matmul_f32(x, s.router),
-            n_experts,
+            c.experts,
             top_k,
             routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = s.bias,
@@ -164,15 +192,15 @@ def ergo_moe(c, n_experts, top_k, weights_dt, experts_dt):
 
     return module(s, forward)
 
-def decoder_layer(l, c, n_experts, top_k, weights_dt, experts_dt, kv_dt):
+def decoder_layer(l, c):
     is_global = (l + 1) % c.global_every == 0
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = ergo_attention(c, is_global, weights_dt, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt)),
+        attn = ergo_attention(c, is_global),
         post_attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn_res_scale = weight([c.hidden], dtype.f32),
         ffn_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = ergo_dense_mlp(c, weights_dt) if l < c.dense_layers else ergo_moe(c, n_experts, top_k, weights_dt, experts_dt),
+        mlp = ergo_dense_mlp(c) if l < c.dense_layers else ergo_moe(c),
         post_ffn_norm = rmsnorm(c.hidden, eps = c.eps),
         ffn_res_scale = weight([c.hidden], dtype.f32),
     )
@@ -186,20 +214,14 @@ def decoder_layer(l, c, n_experts, top_k, weights_dt, experts_dt, kv_dt):
 
     return module(s, forward)
 
-# Root model: Amazon Ergo.
-
-def model(c, deploy):
-    r = roles(deploy, "weights", "experts")
-    weights_dt, experts_dt = r.weights, r.experts
-    n_layers = deploy.layers or c.layers
-    n_experts = deploy.experts or c.experts
-    top_k = min(c.top_k, n_experts)
-
+def ergo(c):
+    """The Ergo model of dimensions `c`, reading by the release's tokenizer."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, weights_dt),
-        head = linear(c.hidden, c.vocab, weights_dt),
-        layers = [decoder_layer(l, c, n_experts, top_k, weights_dt, experts_dt, deploy.kv) for l in range(n_layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -210,70 +232,44 @@ def model(c, deploy):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+        )
 
-# How an Amazon Ergo checkpoint is laid out (`Amazon-FMR/Ergo` stacked MXFP4
-# experts and BF16 trunk).
+# The sizes `model(size)` names, each the dimensions `ergo(c)` is made of.
+SIZES = {
+    # Amazon Ergo 1.1T (Amazon-FMR/Ergo, 55B active): 64 layers, every fourth
+    # global; one dense layer, then 256 routed experts, eight a token, beside a
+    # shared one.
+    "1p1t": struct(
+        vocab = 262144,
+        hidden = 8192,
+        layers = 64,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 128,
+        window = 512,
+        global_every = 4,
+        dense_layers = 1,
+        dense_inter = 32768,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 4096,
+        shared_inter = 8192,
+        scaling = 2.8284271247461903,
+        theta = 1000000.0,
+        eps = 1e-12,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
-    n_experts = len(moe_layers[0].bias) if moe_layers else c.experts
+def config(size = "1p1t", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Ergo", SIZES, size, layers = layers, overrides = overrides)
 
-    states = {
-        "hidden_size": c.hidden,
-        "num_hidden_layers": len(m.layers),
-        "num_experts": n_experts,
-    }
-
-    def read_mxfp4_bank(reads, w, codes_name, scale_name):
-        if w.dtype == dtype.mxfp4 and has(scale_name):
-            reads.extend([
-                tensor(w.name, src(codes_name).transmute(w.shape, encoding(dtype.mxfp4)), encoding(dtype.mxfp4)),
-                tensor(scales_name(w.name), src(scale_name).transmute(scales_shape(w), encoding(dtype.e8m0)), encoding(dtype.e8m0), shape = scales_shape(w), scaling = w),
-            ])
-        else:
-            reads.read(w, codes_name)
-
-    def read(reads, m):
-        reads.read(m.embed, "tok_embeddings.weight")
-        reads.read(m.final_norm.w, "norm.weight")
-        reads.read(m.head, "output.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "layers.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, n("attention_norm.weight"))
-            reads.read(w.post_attn_norm.w, n("post_attention_norm.weight"))
-            reads.read(w.attn_res_scale, n("post_attention_residual.scale"))
-            reads.read(w.ffn_norm.w, n("ffn_norm.weight"))
-            reads.read(w.post_ffn_norm.w, n("post_ffn_norm.weight"))
-            reads.read(w.ffn_res_scale, n("post_ffn_residual.scale"))
-            a = w.attn
-            read_fused(reads, [a.q, a.k, a.v], n("attention.wqkv.weight"))
-            reads.read(a.o, n("attention.wo.weight"))
-            reads.read(a.q_norm.w, n("attention.q_norm.weight"))
-            reads.read(a.k_norm.w, n("attention.k_norm.weight"))
-            f = w.mlp
-            if not hasattr(f, "router"):
-                reads.read(f.up, n("feed_forward.up.weight"))
-                reads.read(f.down, n("feed_forward.down.weight"))
-            else:
-                gate_name = n("feed_forward.gate_kernel")
-                reads.read_expr(f.router, src(gate_name).permute([c.hidden, n_experts], [1, 0], stored(gate_name)))
-                reads.read(f.bias, n("feed_forward.router_bias"))
-                read_mxfp4_bank(reads, f.up, n("feed_forward.up_proj"), n("feed_forward.up_proj_scale"))
-                read_mxfp4_bank(reads, f.down, n("feed_forward.down_proj"), n("feed_forward.down_proj_scale"))
-                reads.read(f.expert_norm, n("feed_forward.expert_output_norm.scale"))
-                # Stored as [in, out], like the router's kernel.
-                up_name, down_name = n("feed_forward.shared_up_proj"), n("feed_forward.shared_down_proj")
-                reads.read_expr(f.shared_up, src(up_name).permute([c.hidden, c.shared_inter], [1, 0], stored(up_name)))
-                reads.read_expr(f.shared_down, src(down_name).permute([c.shared_inter, c.hidden], [1, 0], stored(down_name)))
-                reads.read(f.shared_norm.w, n("feed_forward.shared_expert_output_norm.scale"))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("tok_embeddings.weight") and has("layers.0.post_attention_residual.scale"),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "1p1t", layers = None, **overrides):
+    """Ergo of the size `size` names (`SIZES`), `layers` deep where given
+    (reading its checkpoint's first layers)."""
+    return ergo(config(size = size, layers = layers, **overrides))

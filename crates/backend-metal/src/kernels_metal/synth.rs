@@ -298,6 +298,8 @@ fn emit_op_msl(
             }
             Unary::Sign => format!("((v{a} > 0.0f) ? 1.0f : ((v{a} < 0.0f) ? -1.0f : 0.0f))"),
             Unary::Not => format!("(!v{a})"),
+            // No Metal kernel computes an arctangent yet: refused by name.
+            Unary::Atan => return Err(refuse(OP, "no Metal kernel computes atan")),
         },
         Op::Binary(b, a, c) => match b {
             Binary::Add => format!("(v{a} + v{c})"),

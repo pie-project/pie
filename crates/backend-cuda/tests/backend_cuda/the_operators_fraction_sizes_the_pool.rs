@@ -111,7 +111,7 @@ fn a_sliding_row_holds_its_window_and_not_the_context() {
     // 901120 bytes a token: 31373393920 for one sequence at 34816 cells.
     const GLOBAL: u64 = 10 * 2 * 4 * 512 * 2;
     const SLIDING: u64 = 50 * 2 * 16 * 256 * 2;
-    let trace = poem_compiler::catalog::deployment("gemma4-31b-u4g64-kv-bf16")
+    let trace = poem_compiler::catalog::deployment("gemma4(size=31b)-u4g64-kv-bf16")
         .expect("the catalog ships gemma-4-31b")
         .trace(poem::Platform::Cuda);
     let window = window_of(&trace).expect("every sliding read looks through the window");
@@ -403,10 +403,7 @@ fn a_stated_budget_caps_what_the_load_takes() {
 }
 
 fn a_stated_budget_counts_the_weights_the_load_took() {
-    let check_room = !cfg!(feature = "cuda") || backend_cuda::device::present();
-    if !check_room {
-        eprintln!("skipping room_under checks: no CUDA device on this machine");
-    }
+    let check_room = !cfg!(feature = "cuda") || crate::common::require_device();
     macro_rules! assert_room {
         ($($args:tt)*) => {
             if check_room {

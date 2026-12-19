@@ -115,7 +115,8 @@ impl OrderedSemaphore {
                 let key = |pid| schedule.as_ref().map_or(0, |s| s.key(pid));
                 // Past it and not yet here (setting up between a program's
                 // bind and its first fire, which takes this gate): it is
-                // on its way. An idle process gives up both seats at once.
+                // on its way, unless the schedule holds it: this gate would
+                // not start it. An idle process gives up both seats at once.
                 let on_the_way = state
                     .holders
                     .iter()

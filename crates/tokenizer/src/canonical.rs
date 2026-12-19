@@ -2,7 +2,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::bpe::BpeTable;
-use crate::loader::{QWEN_SPLIT_REGEX, QWEN2_SPLIT_REGEX};
 use crate::{AddedToken, BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 pub const VERSION: &str = "pie.tokenizer/1";
@@ -26,38 +25,10 @@ pub const OBJECTS: [&str; 5] = [
 
 pub const OPTIONAL_OBJECTS: [&str; 1] = [UNIGRAM_SCORES];
 
-pub fn descriptor_for_model(config: &[u8], descriptor: &[u8]) -> Result<Option<Vec<u8>>> {
-    let config: serde_json::Value = serde_json::from_slice(config)?;
-    if !matches!(
-        config["model_type"].as_str(),
-        Some("qwen3_5" | "qwen3_5_moe" | "qwen3_5_text" | "qwen3_5_moe_text")
-    ) {
-        return Ok(None);
-    }
-    let mut descriptor: Descriptor = serde_json::from_slice(descriptor)?;
-    ensure!(
-        descriptor.version == VERSION,
-        "unsupported tokenizer descriptor version"
-    );
-    let PipelineDescriptor::ByteLevelRegex {
-        nfc: true,
-        collapse_whitespace: false,
-        lowercase: false,
-        prefer_whole_token: false,
-        end_of_word_suffix: None,
-        splitters,
-    } = &mut descriptor.pipeline
-    else {
-        return Ok(None);
-    };
-    let [SplitterDescriptor::Isolated(pattern)] = splitters.as_mut_slice() else {
-        return Ok(None);
-    };
-    if pattern != QWEN2_SPLIT_REGEX {
-        return Ok(None);
-    }
-    QWEN_SPLIT_REGEX.clone_into(pattern);
-    Ok(Some(serde_json::to_vec(&descriptor)?))
+/// The object `name` of the tokenizer that goes by `prefix`.
+#[must_use]
+pub fn under(prefix: &str, name: &str) -> String {
+    format!("{prefix}/{}", name.trim_start_matches("tokenizer/"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +75,23 @@ impl CanonicalTokenizer {
         })
     }
 
+    /// [`Self::objects`], each under `prefix` in place of `tokenizer`: the
+    /// names one of several tokenizers of an artifact goes by.
+    #[must_use]
+    pub fn objects_under(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
+        (self.objects().into_iter())
+            .map(|(name, bytes)| (under(prefix, name), bytes.to_vec()))
+            .collect()
+    }
+
+    /// [`Self::from_objects`] of those [`Self::objects_under`] names.
+    pub fn from_objects_under(
+        prefix: &str,
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::from_objects(|name| read(&under(prefix, name)))
+    }
+
     pub fn byte_size(&self) -> usize {
         self.objects().iter().map(|(_, bytes)| bytes.len()).sum()
     }
@@ -114,6 +102,9 @@ struct Descriptor {
     version: String,
     pipeline: PipelineDescriptor,
     added_tokens: Vec<AddedTokenDescriptor>,
+    /// The added tokens matched after the normalizer, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    normalized_tokens: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -145,6 +136,7 @@ enum DummyPrefixDescriptor {
     #[default]
     None,
     EverySegment,
+    EveryUnmarkedSegment,
     FirstSegment,
 }
 
@@ -167,6 +159,8 @@ enum PipelineDescriptor {
         unk_token_id: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_with_space: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<u32>,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -176,12 +170,24 @@ enum PipelineDescriptor {
         dummy_prefix: DummyPrefixDescriptor,
         #[serde(default)]
         strip_decoder_marker: bool,
+        /// The normalizer's steps before spaces become markers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        normalizers: Vec<crate::normalize::StepDescriptor>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_markers: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
     Unigram {
         replacement: String,
         prepend_always: bool,
-        eos_id: Option<u32>,
         unk_id: u32,
+        /// The normalizer's steps.
+        normalizers: Vec<crate::normalize::StepDescriptor>,
+        /// `whole`, `metaspace`, `whitespace` or `words` ([`crate::UnigramSplit`]).
+        split: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        byte_fallback: bool,
     },
     WordPiece {
         prefix: String,
@@ -205,6 +211,9 @@ struct AddedTokenDescriptor {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
+    /// Whether the model states it as text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    text: bool,
 }
 
 impl Tokenizer {
@@ -247,6 +256,7 @@ impl Tokenizer {
             version: VERSION.to_string(),
             pipeline: describe_pipeline(&self.pipeline),
             added_tokens: self.added_token_descriptors(),
+            normalized_tokens: self.matched_after_normalizer(),
         };
         let descriptor = serde_json::to_vec(&descriptor).context("encoding the descriptor")?;
 
@@ -286,6 +296,7 @@ impl Tokenizer {
                 special: self.special_token_ids.binary_search(&token.id).is_ok(),
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect()
     }
@@ -296,13 +307,25 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
         Pipeline::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             scores,
+            normalizers,
+            split,
         } => PipelineDescriptor::Unigram {
             replacement: replacement.clone(),
             prepend_always: *prepend_always,
-            eos_id: *eos_id,
             unk_id: scores.unk_id(),
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::describe)
+                .collect(),
+            split: match split {
+                crate::UnigramSplit::Whole => "whole",
+                crate::UnigramSplit::Metaspace => "metaspace",
+                crate::UnigramSplit::Whitespace => "whitespace",
+                crate::UnigramSplit::Words => "words",
+            }
+            .to_string(),
+            byte_fallback: scores.byte_fallback(),
         },
         Pipeline::WordPiece {
             prefix,
@@ -342,10 +365,12 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => PipelineDescriptor::CharBpe {
             splitters: describe_splitters(splitters),
             unk_token_id: *unk_token_id,
             join_with_space: *join_with_space,
+            space_id: *space_id,
         },
         Pipeline::ByteFallbackReplace {
             normalizer_from,
@@ -353,6 +378,9 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
+            split_cjk,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -360,9 +388,16 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             dummy_prefix: match dummy_prefix {
                 DummyPrefix::None => DummyPrefixDescriptor::None,
                 DummyPrefix::EverySegment => DummyPrefixDescriptor::EverySegment,
+                DummyPrefix::EveryUnmarkedSegment => DummyPrefixDescriptor::EveryUnmarkedSegment,
                 DummyPrefix::FirstSegment => DummyPrefixDescriptor::FirstSegment,
             },
             strip_decoder_marker: *strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::describe)
+                .collect(),
+            split_markers: *split_markers,
+            split_cjk: *split_cjk,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -446,9 +481,11 @@ impl Tokenizer {
                 special: token.special,
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect();
-        Tokenizer::new(bpe, pipeline, added_tokens)
+        Tokenizer::new(bpe, pipeline, added_tokens)?
+            .match_after_normalizer(&descriptor.normalized_tokens)
     }
 }
 
@@ -461,8 +498,10 @@ fn rebuild_pipeline(
         PipelineDescriptor::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             unk_id,
+            normalizers,
+            split,
+            byte_fallback,
         } => {
             let raw = scores.context(
                 "this artifact's tokenizer is a Unigram and carries no \
@@ -486,11 +525,23 @@ fn rebuild_pipeline(
                     Ok((piece, score))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let normalizers = normalizers
+                .iter()
+                .map(crate::normalize::Step::rebuild)
+                .collect::<Result<Vec<_>>>()?;
+            let split = match split.as_str() {
+                "whole" => crate::UnigramSplit::Whole,
+                "metaspace" => crate::UnigramSplit::Metaspace,
+                "whitespace" => crate::UnigramSplit::Whitespace,
+                "words" => crate::UnigramSplit::Words,
+                other => anyhow::bail!("a Unigram split {other:?}"),
+            };
             Pipeline::Unigram {
-                scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id)?,
+                scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id, byte_fallback)?,
                 replacement,
                 prepend_always,
-                eos_id,
+                normalizers,
+                split,
             }
         }
         PipelineDescriptor::ByteLevelRegex {
@@ -519,10 +570,12 @@ fn rebuild_pipeline(
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => Pipeline::CharBpe {
             splitters: rebuild_splitters(&splitters)?,
             unk_token_id,
             join_with_space,
+            space_id,
         },
         PipelineDescriptor::ByteFallbackReplace {
             normalizer_from,
@@ -530,6 +583,9 @@ fn rebuild_pipeline(
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
+            split_cjk,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -537,9 +593,16 @@ fn rebuild_pipeline(
             dummy_prefix: match dummy_prefix {
                 DummyPrefixDescriptor::None => DummyPrefix::None,
                 DummyPrefixDescriptor::EverySegment => DummyPrefix::EverySegment,
+                DummyPrefixDescriptor::EveryUnmarkedSegment => DummyPrefix::EveryUnmarkedSegment,
                 DummyPrefixDescriptor::FirstSegment => DummyPrefix::FirstSegment,
             },
             strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::rebuild)
+                .collect::<Result<Vec<_>>>()?,
+            split_markers,
+            split_cjk,
         },
         PipelineDescriptor::WordPiece {
             prefix,

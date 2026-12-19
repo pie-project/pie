@@ -1,4 +1,4 @@
-use super::{DecodePlan, Paged};
+use super::{DecodePlan, Front, Paged};
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, stated};
 use crate::kernels_metal::tuning::SdpaMppRows;
 use crate::kernels_metal::{Error, KvPool, Tensor};
@@ -33,11 +33,11 @@ pub(super) fn mpp_fits(
     q: Tensor,
     pool: &KvPool,
     dim: u32,
-    causal: bool,
+    front: Front,
     lse: bool,
     rows: SdpaMppRows,
 ) -> bool {
-    causal
+    front.causal()
         && (!lse || dim == 64)
         && q.rows >= rows.from
         && (mpp_serves(dim, pool.page_size) || register_only(dim, pool.page_size, rows.register))
@@ -56,7 +56,7 @@ pub(super) fn attention(
     pool: &KvPool,
     plan: &DecodePlan,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     dim: u32,
     scale: f32,
     out: Tensor,
@@ -64,7 +64,7 @@ pub(super) fn attention(
     allow_mpp: bool,
     rows: SdpaMppRows,
 ) -> Result<(), Error> {
-    let shape = Paged::of(op, q, pool, window, causal, dim)?;
+    let shape = Paged::of(op, q, pool, window, front, dim)?;
     let q8 = enabled(pool, dim);
     let SdpaMppRows {
         from,
@@ -74,7 +74,7 @@ pub(super) fn attention(
     } = rows;
     let wide = !q8 && register_only(dim, pool.page_size, register);
     let mpp = allow_mpp
-        && causal
+        && front.causal()
         && (lse.is_none() || (dim == 64 && !q8))
         // A q8 pool's kernels read 32-token pages; a bf16 pool's, 32 or 16.
         && (pool.page_size == 32 || (!q8 && mpp_serves(dim, pool.page_size)) || wide)
@@ -106,7 +106,7 @@ pub(super) fn attention(
         && shape.rows < paired_below
         && shape.gqa.is_multiple_of(2)
         && pool.page_size == 32
-        && causal
+        && front.causal()
         && window.is_none()
         && lse.is_none();
     let entry = if paired {

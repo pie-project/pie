@@ -939,6 +939,7 @@ fn expr(e: &Expr, at: At, elem: Elem) -> String {
                 Unary::Tanh => format!("tanhf({a})"),
                 Unary::Erf => format!("erff({a})"),
                 Unary::Floor => format!("floorf({a})"),
+                Unary::Atan => format!("atanf({a})"),
                 Unary::Recip => format!("(1.0f / {a})"),
                 Unary::Neg => format!("(-{a})"),
                 Unary::Abs => format!("fabsf({a})"),

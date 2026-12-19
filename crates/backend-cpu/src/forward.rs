@@ -31,8 +31,9 @@ use std::sync::Arc;
 
 use engine::placement::Placement;
 use poem_ir::{
-    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, Guard, Linear, Operands,
-    Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty, ValueId,
+    Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
+    Operands, Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
+    ValueId,
 };
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
@@ -72,6 +73,8 @@ struct Reach {
     window: Option<usize>,
     /// Every key of the lane, past the row's position too (an encoder's attention).
     both: bool,
+    /// Of those past the row's position, how many it reads (None: every one).
+    ahead: Option<usize>,
     rel: Option<(Vec<f32>, poem_ir::Relative)>,
 }
 
@@ -623,10 +626,15 @@ impl Forward {
                     v.len()
                 ));
             }
+            // A plane declared f32 is read at f32; any other at bf16.
+            let v = match param.dtype {
+                Dtype::F32 => v,
+                _ => v.into_iter().map(bf16).collect(),
+            };
             weights[id] = Some(Held::Floats {
                 rows,
                 width: each,
-                v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
+                v: std::sync::Arc::new(laid(param.layout, v)),
             });
         }
         let mut pre_allreduce = vec![false; trace.values.len()];
@@ -867,6 +875,19 @@ impl Forward {
                     } else {
                         Vec::new()
                     },
+                },
+                // one lane: its rows in order, packed whole where it is selected
+                Def::Input(RuntimeInput::RowPermutation { .. }) => Held::Ints {
+                    rows: n,
+                    width: 1,
+                    v: (0..n as i32).collect(),
+                },
+                Def::Input(RuntimeInput::Geometry {
+                    kind: GeomKind::LaneIndptr { select },
+                }) => Held::Ints {
+                    rows: 2,
+                    width: 1,
+                    v: vec![0, if select.holds(word) { n as i32 } else { 0 }],
                 },
                 Def::Input(RuntimeInput::Mask | RuntimeInput::Geometry { .. }) | Def::Cache(_) => {
                     Held::Opaque
@@ -1437,6 +1458,7 @@ impl Run<'_> {
                 window,
                 head_dim,
                 causal,
+                ahead,
                 sm_scale,
                 selected: None,
                 rel,
@@ -1450,6 +1472,7 @@ impl Run<'_> {
                 let reach = Reach {
                     window: window.map(|w| w as usize),
                     both: !causal,
+                    ahead: ahead.map(|keys| keys as usize),
                     rel: match (bias, rel) {
                         (Some(b), Some(rel)) => Some((self.floats(b)?.v.to_vec(), rel)),
                         (None, None) => None,
@@ -1516,12 +1539,7 @@ impl Run<'_> {
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
-                // (both ways under a window: the keys within half of it, either side)
-                let first = match (reach.both, reach.window) {
-                    (true, Some(w)) => p.saturating_sub(w / 2),
-                    (false, Some(w)) => (p + 1).saturating_sub(w),
-                    (_, None) => 0,
-                };
+                let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
@@ -1533,11 +1551,12 @@ impl Run<'_> {
                     }
                     _ => 1.0,
                 };
-                // (both ways: every key the lane holds)
-                let last = match (reach.both, reach.window) {
-                    (true, Some(w)) => lane.k.len().saturating_sub(1).max(p).min(p + w / 2),
-                    (true, None) => lane.k.len().saturating_sub(1).max(p),
-                    (false, _) => p,
+                // (both ways: every key the lane holds, `ahead` of them past the row's own)
+                let last = if reach.both {
+                    let held = lane.k.len().saturating_sub(1).max(p);
+                    reach.ahead.map_or(held, |keys| held.min(p + keys))
+                } else {
+                    p
                 };
                 let mut scores = Vec::with_capacity(last + 1 - first);
                 for at in first..=last {
@@ -2014,6 +2033,46 @@ impl Run<'_> {
                                 acc += a_h[ki] * w_val;
                             }
                             out.push(acc);
+                        }
+                    }
+                }
+                let rows = a.rows;
+                self.put(y, rows, out)
+            }
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => {
+                let (a, wb) = (self.floats(act)?, self.floats(w)?);
+                let (h_cnt, n_len, d_len) = (heads as usize, n as usize, d as usize);
+                if a.width != h_cnt * d_len || wb.v.len() != h_cnt * n_len {
+                    return Err(format!(
+                        "mix_heads: act {} wide and weight {} long, not {h_cnt} heads x {d_len} \
+                         and {n_len} x {h_cnt}",
+                        a.width,
+                        wb.v.len()
+                    ));
+                }
+                let mut out = vec![0.0f32; a.rows * n_len * d_len];
+                for t in 0..a.rows {
+                    let a_row = a.row(t);
+                    let y_row = &mut out[t * n_len * d_len..(t + 1) * n_len * d_len];
+                    for o in 0..n_len {
+                        let y_o = &mut y_row[o * d_len..(o + 1) * d_len];
+                        for h in 0..h_cnt {
+                            let w_val = if w_transposed {
+                                wb.v[o * h_cnt + h]
+                            } else {
+                                wb.v[h * n_len + o]
+                            };
+                            for (yi, ai) in y_o.iter_mut().zip(&a_row[h * d_len..(h + 1) * d_len]) {
+                                *yi += w_val * ai;
+                            }
                         }
                     }
                 }
@@ -2556,6 +2615,7 @@ mod tests {
             covers: Vec::new(),
             cover_hints: Vec::new(),
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         };
         let w = 8u64;
@@ -2567,6 +2627,7 @@ mod tests {
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,
             experts: None,
+            format: None,
         });
         let push_val =
             |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {

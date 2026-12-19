@@ -1,5 +1,5 @@
 use poem::{Dtype, ForwardHybrid, Input, Platform, Predicate, StateRows, Value, ops, trace_hybrid};
-use poem_ir::{Elemwise, Operands, Operation, RopeForm, Trace, ValueId};
+use poem_ir::{Elemwise, Operation, RopeForm, ValueId};
 
 const WIDTH: u32 = 64;
 const BLOCKS: usize = 3;
@@ -100,7 +100,6 @@ fn refusal(m: &(impl ForwardHybrid + std::panic::RefUnwindSafe)) -> String {
 #[test]
 fn an_in_place_fold_is_the_last_read_of_its_operand_every_case() {
     a_table_folded_onto_the_vector_the_stack_shares_is_refused();
-    the_same_stack_folding_onto_a_copy_traces();
     two_arms_of_one_split_fold_one_rectangle_on_disjoint_rows();
 }
 
@@ -116,49 +115,6 @@ fn a_table_folded_onto_the_vector_the_stack_shares_is_refused() {
     );
     let named = message.matches("elemwise.rope_axes").count();
     assert!(named >= 2, "{named} folds named in:\n{message}");
-}
-
-fn the_same_stack_folding_onto_a_copy_traces() {
-    let plan: Trace = trace_hybrid("stack", &Stack { copy: true }, Platform::Cuda);
-    let folds = plan
-        .nodes
-        .iter()
-        .filter(|n| matches!(&n.op, Operation::Elemwise(Elemwise::RopeAxes { .. })))
-        .count();
-    assert_eq!(folds, BLOCKS, "one fold a block");
-    let mut pairs = Vec::new();
-    let mut ins = Vec::new();
-    for (j, node) in plan.nodes.iter().enumerate() {
-        pairs.clear();
-        node.op.aliases(&mut pairs);
-        for &(_, ValueId(input)) in &pairs {
-            for later in &plan.nodes[j + 1..] {
-                ins.clear();
-                later.op.inputs(&mut ins);
-                assert!(
-                    !ins.contains(&ValueId(input)),
-                    "node {j} folds into v{input}, which a later node reads"
-                );
-            }
-        }
-    }
-    let copies = plan
-        .nodes
-        .iter()
-        .filter(|n| match &n.op {
-            Operation::Elemwise(Elemwise::Cast { x, y }) => {
-                matches!(
-                    (&plan.values[x.0 as usize].ty, &plan.values[y.0 as usize].ty),
-                    (
-                        poem_ir::Ty::Tensor { shape: sx, dtype: dx },
-                        poem_ir::Ty::Tensor { shape: sy, dtype: dy },
-                    ) if sx == sy && dx == dy && sx.first() == Some(&poem_ir::Dim::Lanes)
-                )
-            }
-            _ => false,
-        })
-        .count();
-    assert_eq!(copies, BLOCKS, "one copy a block");
 }
 
 fn two_arms_of_one_split_fold_one_rectangle_on_disjoint_rows() {

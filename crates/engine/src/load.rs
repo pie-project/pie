@@ -270,6 +270,11 @@ pub struct LoadRequest {
     /// ([`crate::StepShapes::of`], CONTRACT-BC 24).
     #[serde(default)]
     pub steps: crate::StepRules,
+    /// How the checkpoint lands as the trace's params, where the process
+    /// opening it cannot make it: a stage a joined process serves, which
+    /// holds no program. `None`: the backend makes it from the trace and
+    /// the checkpoint.
+    pub contract: Option<checkpoint::contract::ModelContract>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

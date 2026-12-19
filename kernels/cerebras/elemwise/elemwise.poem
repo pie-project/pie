@@ -193,6 +193,10 @@ kernel(
 )
 
 def _csl_residual_add(call, dev):
+    # `combinec` adds x and y and reads no gate: a gated match is
+    # declined, to the ops it covers, rather than served without its gate.
+    if call.attr("gated", False):
+        return None
     w = call.cols("x")
     return launch(
         source = "../prim/cpe.csl",

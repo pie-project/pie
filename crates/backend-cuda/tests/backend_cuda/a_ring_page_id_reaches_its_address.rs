@@ -15,12 +15,11 @@ const SLOTS: u32 = 2;
 // fill copy at.
 #[test]
 fn a_ring_page_id_reaches_its_address() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "gemma4-e4b-mini-l6",
+        "gemma4(layers=6,size=e4b,vision=false)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -33,6 +32,7 @@ fn a_ring_page_id_reaches_its_address() {
             backend_cuda::store::window_of(&trace).expect("the trace's window"),
             256,
         );
+    let _turn = crate::common::budgeted_load();
     let (free, total) = backend_cuda::store::device_memory().expect("the card reports its memory");
     let mut pools = Pools::reserve(
         0,

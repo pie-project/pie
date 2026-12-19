@@ -384,6 +384,7 @@ impl<B: GpuApi> Run<'_, B> {
             // tcgen05 GEMMs.
             Linear::RelBias { .. }
             | Linear::BatchedMatmul { .. }
+            | Linear::MixHeads { .. }
             | Linear::MoeRoute {
                 score: poem_ir::RouteScore::SigmoidSink { .. },
                 ..

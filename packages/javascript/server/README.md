@@ -1,6 +1,6 @@
 # @pie-project/server
 
-Embeds `pie serve` inside Node.js (native GPU backends) or the browser (WebGPU via bundler).
+Runs Pie inside Node.js (native GPU backends) or a browser (WebGPU, through a bundler).
 
 ```bash
 npm install @pie-project/server
@@ -11,8 +11,11 @@ import { Server } from '@pie-project/server';
 import '@pie-project/language-python';
 
 const server = await Server.start({
-  model: 'Qwen/Qwen3.5-0.8B',                    // Node: imported model; browser: URL to .wgpu.zt
-  config: { server: { listen: '127.0.0.1:0' } },
+  model: './qwen35-0.8b.zt',                     // Node: a path; browser: a URL
+  config: {
+    model: { arch: 'qwen35.poem', args: { size: 'd0p8b' } },
+    routes: { '/': { driver: 'chatml.wasm', args: { format: 'qwen35' } } },
+  },
 });
 
 const client = await server.connect();
@@ -21,7 +24,11 @@ console.log(await proc.result());
 await server.shutdown();
 ```
 
-Under Node.js, platform packages supply CUDA, Metal, Vulkan, and WebGPU engines, and `server.httpUrl` exposes the OpenAI, Anthropic, and Gemini HTTP routes. Under a bundler (Vite, webpack 5), the `browser` export resolves to `@pie-project/server-web` (requires a cross-origin isolated page with WebGPU and JSPI, Chrome 137+).
+`config` takes the same keys as `pie serve`'s config file; `routes` mounts the
+HTTP APIs ([drivers](https://github.com/pie-project/pie/blob/main/drivers/README.md)).
+In a browser the page must be cross-origin isolated with WebGPU and JSPI, and
+the app serves `@pie-project/server-web`'s `dist` directory (its `drivers/`) with
+its bundle.
 
 ## Build from source
 

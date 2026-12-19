@@ -13,12 +13,10 @@ const CONTEXT: u32 = 320;
 /// A prompt and three decodes: each step's logits, the load's records
 /// (fires taken, held) and where they lie.
 #[allow(clippy::type_complexity)]
-pub(crate) fn served(
-    context: u32,
-) -> (Vec<Vec<f32>>, (u64, bool, u64), Option<std::path::PathBuf>) {
+fn served(context: u32) -> (Vec<Vec<f32>>, (u64, bool, u64), Option<std::path::PathBuf>) {
     // a context no other test loads at: a scope of the test's own, whose
     // records no other test's load reads while this one makes them stale
-    let mut model = Model::load_with("qwen3-micro-text", None, context, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, context, 7, None);
     // the programs loading behind serving, all loaded (a record's that
     // does not load mended) before the first fire
     model
@@ -89,7 +87,7 @@ fn make_stale(dir: &std::path::Path) -> usize {
     files.len()
 }
 
-pub(crate) fn argmax(row: &[f32]) -> usize {
+fn argmax(row: &[f32]) -> usize {
     (0..row.len())
         .max_by(|&a, &b| row[a].total_cmp(&row[b]))
         .unwrap_or(0)

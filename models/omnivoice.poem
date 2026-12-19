@@ -1,74 +1,34 @@
-# OmniVoice (`k2-fsa/OmniVoice`): non-autoregressive masked discrete diffusion
-# TTS on a 28-layer bidirectional Qwen3-0.6B backbone (`llm.*`) with 8 parallel
-# audio codebooks (`audio_embeddings` / `audio_heads`, 8 x 1025 = 8200) and an
-# optional HiggsAudioV2 DAC 24kHz audio tokenizer (`parts = ["audio"]`).
+# OmniVoice as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). Masked discrete diffusion TTS on a bidirectional Qwen3 backbone
+# over 8 parallel audio codebooks, and the HiggsAudioV2 DAC audio tokenizer's
+# quantizer and decoder, together the part `audio`, which a deployment may
+# serve without. Its unmasking schedule (how many codes a step commits) is its
+# caller's.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "omnivoice",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "omnivoice",
-        layers = 28,
-        vocab = 151676,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        parts = ["audio"],
-        hidden = 1024,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 3072,
-        theta = 1000000.0,
-        eps = 1e-6,
-        codebooks = 8,
-        audio_vocab = 1025,
-        codec_book = 1024,
-        codec_dim = 64,
-        codec_proj = 1024,
-        codec_latent = 256,
-        codec_width = 1024,
-        codec_rates = [8, 5, 4, 2, 3],
-    ),
-    spec(
-        "omnivoice-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "omnivoice",
-        layers = 2,
-        vocab = 4096,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["audio"]),
-        ],
-        parts = ["audio"],
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 512,
-        theta = 1000000.0,
-        eps = 1e-6,
-        codebooks = 8,
-        audio_vocab = 1025,
-        codec_book = 1024,
-        codec_dim = 64,
-        codec_proj = 256,
-        codec_latent = 128,
-        codec_width = 256,
-        codec_rates = [4, 2],
-    ),
-]
+# OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
+# 151643 merges' vocabulary then 33 added tokens.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151676,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|denoise|>": 151669,
+        "<|lang_start|>": 151670,
+        "<|lang_end|>": 151671,
+        "<|instruct_start|>": 151672,
+        "<|instruct_end|>": 151673,
+        "<|text_start|>": 151674,
+        "<|text_end|>": 151675,
+    },
+)
 
 # Submodules: HiggsAudioV2 DAC audio decoder (Voxel) & RVQ quantizer (Token),
 # and bidirectional Qwen3 masked-diffusion backbone (Token).
@@ -159,19 +119,19 @@ def codec_quantizer(c):
 
     return module(s, forward)
 
-def qwen3_bidir_layer(c, dt):
+def qwen3_bidir_layer(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        q = linear(c.hidden, c.q_heads * hd, dt),
-        k = linear(c.hidden, c.kv_heads * hd, dt),
-        v = linear(c.hidden, c.kv_heads * hd, dt),
-        o = linear(c.q_heads * hd, c.hidden, dt),
+        q = linear(c.hidden, c.q_heads * hd),
+        k = linear(c.hidden, c.kv_heads * hd),
+        v = linear(c.hidden, c.kv_heads * hd),
+        o = linear(c.q_heads * hd, c.hidden),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, dt),
+        mlp = swiglu(c.hidden, c.inter),
     )
 
     def forward(s, y, positions, g):
@@ -195,18 +155,16 @@ def qwen3_bidir_layer(c, dt):
 
     return module(s, forward)
 
-# Root model: OmniVoice.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
-    has_audio = "audio" in deploy.parts
+def omnivoice(c):
+    """The OmniVoice model of dimensions `c`."""
     audio_total = c.codebooks * c.audio_vocab
     s = struct(
-        codec_dec = codec_decoder(c) if has_audio else None,
-        codec_q = codec_quantizer(c) if has_audio else None,
+        tokenizer = TOKENIZER,
+        codec_dec = codec_decoder(c),
+        codec_q = codec_quantizer(c),
         text_embed = embed(c.vocab, c.hidden, dtype.bf16),
         audio_embed = embed(audio_total, c.hidden, dtype.bf16),
-        layers = [qwen3_bidir_layer(c, dt) for _ in range(c.layers)],
+        layers = [qwen3_bidir_layer(c) for _ in range(c.layers)],
         norm = rmsnorm(c.hidden, eps = c.eps),
         audio_heads = linear(c.hidden, audio_total, dtype.bf16),
     )
@@ -237,81 +195,44 @@ def model(c, deploy):
         x = ops.gather.rows(s.norm(y), lm_arm.readout_rows())
         output("audio_logits", ops.linear.lm_head(x, s.audio_heads))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+        parts = {"audio": ["codec_dec", "codec_q"]},
+    )
 
-def checkpoints(m):
-    c = m.spec
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # OmniVoice (`k2-fsa/OmniVoice`): masked discrete diffusion TTS on a
+    # 28-layer bidirectional Qwen3 backbone, and its audio tokenizer, the part
+    # `audio`.
+    "0p6b": struct(
+        layers = 28,
+        vocab = 151676,
+        hidden = 1024,
+        q_heads = 16,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 3072,
+        theta = 1000000.0,
+        eps = 1e-6,
+        codebooks = 8,
+        audio_vocab = 1025,
+        codec_book = 1024,
+        codec_dim = 64,
+        codec_proj = 1024,
+        codec_latent = 256,
+        codec_width = 1024,
+        codec_rates = [8, 5, 4, 2, 3],
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def config(size = "0p6b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("OmniVoice", SIZES, size, overrides = overrides)
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
-
-    def read_snake(reads, sn, name):
-        reads.read_expr(sn.alpha, src(name).transmute(sn.alpha.shape, stored(name)))
-
-    def read(reads, m):
-        reads.read(m.text_embed, "llm.embed_tokens.weight")
-        reads.read(m.audio_embed, "audio_embeddings.weight")
-        for l, layer in enumerate(m.layers):
-            p = lambda leaf: "llm.layers.{}.{}".format(l, leaf)
-            reads.read(layer.attn_norm.w, p("input_layernorm.weight"))
-            reads.read(layer.q, p("self_attn.q_proj.weight"))
-            reads.read(layer.k, p("self_attn.k_proj.weight"))
-            reads.read(layer.v, p("self_attn.v_proj.weight"))
-            reads.read(layer.o, p("self_attn.o_proj.weight"))
-            reads.read(layer.q_norm.w, p("self_attn.q_norm.weight"))
-            reads.read(layer.k_norm.w, p("self_attn.k_norm.weight"))
-            reads.read(layer.mlp_norm.w, p("post_attention_layernorm.weight"))
-            reads.read(layer.mlp.gate, p("mlp.gate_proj.weight"))
-            reads.read(layer.mlp.up, p("mlp.up_proj.weight"))
-            reads.read(layer.mlp.down, p("mlp.down_proj.weight"))
-        reads.read(m.norm.w, "llm.norm.weight")
-        reads.read(m.audio_heads, "audio_heads.weight")
-
-        if m.codec_q != None:
-            for i in range(c.codebooks):
-                qp = "quantizer.quantizers.{}.".format(i)
-                reads.read(m.codec_q.books[i], qp + "codebook.embed")
-                read_b(reads, m.codec_q.proj_out[i], qp + "project_out")
-            read_b(reads, m.codec_q.fc2, "fc2")
-
-        if m.codec_dec != None:
-            d = m.codec_dec
-            read_conv(reads, d.conv1, "acoustic_decoder.conv1")
-            ch = c.codec_width
-            for i, (blk, r) in enumerate(zip(d.blocks, c.codec_rates)):
-                bp = "acoustic_decoder.block.{}.".format(i)
-                c_out = ch // 2
-                read_snake(reads, blk.snake, bp + "snake1.alpha")
-                up_w = bp + "conv_t1.weight"
-                reads.read_expr(
-                    blk.up.w,
-                    src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)),
-                )
-                reads.read_expr(blk.up.bias, src(bp + "conv_t1.bias").gather(0, [o // r for o in range(r * c_out)]))
-                for j, u in enumerate(blk.units):
-                    up = bp + "res_unit{}.".format(j + 1)
-                    read_snake(reads, u.snake1, up + "snake1.alpha")
-                    read_conv(reads, u.conv1, up + "conv1")
-                    read_snake(reads, u.snake2, up + "snake2.alpha")
-                    read_conv(reads, u.conv2, up + "conv2")
-                ch = c_out
-            read_snake(reads, d.snake, "acoustic_decoder.snake1.alpha")
-            read_conv(reads, d.conv2, "acoustic_decoder.conv2")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("audio_embeddings.weight") and has("audio_heads.weight") and has("llm.embed_tokens.weight"),
-            states = {
-                "audio_vocab_size": c.audio_vocab,
-                "num_audio_codebook": c.codebooks,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "0p6b", **overrides):
+    """OmniVoice of the size `size` names (`SIZES`)."""
+    return omnivoice(config(size = size, **overrides))

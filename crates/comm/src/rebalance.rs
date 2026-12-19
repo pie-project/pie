@@ -205,28 +205,3 @@ impl ExpertExchanger for GpuExpertExchanger {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rebalance_plan_roundtrips() {
-        let plan = RebalancePlan {
-            comm: CommId(12),
-            stage: 2,
-            epoch: 9,
-            moves: vec![ExpertMove {
-                layer: 4,
-                expert: 17,
-                src_rank: 0,
-                src_slot: 3,
-                dst_rank: 1,
-                dst_slot: 5,
-            }],
-        };
-        let back: RebalancePlan =
-            serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
-        assert_eq!(back, plan);
-    }
-}

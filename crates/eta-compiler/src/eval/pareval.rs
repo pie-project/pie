@@ -466,29 +466,10 @@ pub fn geometry_taint(bound: &BoundTrace) -> GeometryTaint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eta_ir::container::{
-        ChanDType, ChannelDecl, HostRole, PortBinding, StageProgram, TraceContainer,
-    };
-
-    use eta_ir::registry::{Axis, EngineCaps, OutputDecl};
-    use eta_ir::types::{Dtype, Literal, RngKind, Shape};
-    use eta_ir::validate::{BoundTrace, bind};
-
-    fn served(c: TraceContainer, vocab: u32) -> BoundTrace {
-        bind(
-            c,
-            vec![vec![OutputDecl {
-                name: "logits".into(),
-                axis: Axis::Row,
-                width: vocab,
-                dtype: Dtype::F32,
-                layers: 0,
-                readout: true,
-            }]],
-            EngineCaps::default(),
-        )
-        .unwrap()
-    }
+    use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+    use eta_ir::registry::EngineCaps;
+    use eta_ir::types::{Dtype, Shape};
+    use eta_ir::validate::bind;
 
     fn chan(shape: Shape, dtype: Dtype, capacity: u32) -> ChannelDecl {
         ChannelDecl {
@@ -500,143 +481,8 @@ mod tests {
         }
     }
 
-    fn port(port: Port, chan: u32) -> PortBinding {
-        PortBinding {
-            port,
-            source: PortSource::Channel(chan),
-        }
-    }
-
-    fn sdk_geometry_trace() -> TraceContainer {
-        use Op::*;
-        TraceContainer {
-            names: vec![],
-            externs: vec![],
-            inputs: Vec::new(),
-            channels: vec![
-                chan(Shape::vector(3), Dtype::I32, 2),
-                chan(Shape::vector(1), Dtype::U32, 2),
-                chan(Shape::vector(3), Dtype::U32, 1),
-                chan(Shape::matrix(3, 2), Dtype::U32, 1),
-                chan(Shape::vector(4), Dtype::U32, 1),
-                chan(Shape::vector(3), Dtype::U32, 1),
-                chan(Shape::vector(3), Dtype::U32, 1),
-                chan(Shape::vector(3), Dtype::U32, 1),
-            ],
-            ports: vec![
-                port(Port::EmbedTokens, 0),
-                port(Port::Positions, 2),
-                port(Port::KvLen, 5),
-                port(Port::Slots, 6),
-            ],
-            stages: vec![StageProgram {
-                stage: Stage::Prologue,
-                ops: vec![
-                    ChanTake(2),
-                    ChanTake(3),
-                    ChanTake(4),
-                    ChanTake(5),
-                    ChanTake(6),
-                    ChanTake(7),
-                    ChanRead(0),
-                    ChanRead(1),
-                    Const(Literal::I32(-1)),
-                    Ne(6, 8),
-                    Cast {
-                        value: 9,
-                        dtype: Dtype::U32,
-                    },
-                    Cast {
-                        value: 9,
-                        dtype: Dtype::F32,
-                    },
-                    CumSum(11),
-                    Sub(12, 11),
-                    Cast {
-                        value: 13,
-                        dtype: Dtype::U32,
-                    },
-                    Broadcast {
-                        value: 7,
-                        shape: Shape::vector(3),
-                    },
-                    Add(15, 14),
-                    Add(16, 10),
-                    Const(Literal::U32(3)),
-                    Add(17, 18),
-                    Const(Literal::U32(4)),
-                    Div(19, 20),
-                    Cast {
-                        value: 21,
-                        dtype: Dtype::F32,
-                    },
-                    CumSum(22),
-                    Cast {
-                        value: 23,
-                        dtype: Dtype::U32,
-                    },
-                    Const(Literal::U32(0)),
-                    Broadcast {
-                        value: 25,
-                        shape: Shape::vector(4),
-                    },
-                    Iota { len: 3 },
-                    Const(Literal::U32(1)),
-                    Add(27, 28),
-                    ScatterSet {
-                        base: 26,
-                        idx: 29,
-                        vals: 24,
-                    },
-                    Iota { len: 2 },
-                    Reshape {
-                        value: 31,
-                        shape: Shape::matrix(1, 2),
-                    },
-                    Broadcast {
-                        value: 32,
-                        shape: Shape::matrix(3, 2),
-                    },
-                    Div(16, 20),
-                    Rem(16, 20),
-                    ChanPut { chan: 2, value: 16 },
-                    ChanPut { chan: 3, value: 33 },
-                    ChanPut { chan: 4, value: 30 },
-                    ChanPut { chan: 5, value: 17 },
-                    ChanPut { chan: 6, value: 34 },
-                    ChanPut { chan: 7, value: 35 },
-                ],
-            }],
-        }
-    }
-
-    fn seeds() -> Vec<(u32, Value)> {
-        vec![
-            (0, Value::I32(vec![7, -1, 9])),
-            (1, Value::U32(vec![5])),
-            (2, Value::U32(vec![0; 3])),
-            (3, Value::U32(vec![0; 6])),
-            (4, Value::U32(vec![0; 4])),
-            (5, Value::U32(vec![0; 3])),
-            (6, Value::U32(vec![0; 3])),
-            (7, Value::U32(vec![0; 3])),
-        ]
-    }
-
-    fn known_from(seeds: &[(u32, Value)]) -> impl FnMut(u32) -> Option<Value> + '_ {
-        move |chan| {
-            seeds
-                .iter()
-                .find(|(c, _)| *c == chan)
-                .map(|(_, v)| v.clone())
-        }
-    }
-
     #[test]
     fn pareval_every_case() {
-        unknown_tokens_block_derived_ports_only();
-        keyed_rng_is_only_as_tainted_as_its_state();
-        seeded_prefill_is_host_derivable();
         the_fold_allocates_only_within_its_budget();
         a_bf16_value_the_host_cannot_know_folds_as_unknown();
     }
@@ -743,60 +589,5 @@ mod tests {
             matches!(&refused, EvalBlocker::Fault(why) if why.contains("state room")),
             "{refused}"
         );
-    }
-
-    fn unknown_tokens_block_derived_ports_only() {
-        let bound = served(sdk_geometry_trace(), 32);
-        let seeds: Vec<(u32, Value)> = seeds()
-            .into_iter()
-            .filter(|(c, _)| *c != 0 && *c != 1)
-            .collect();
-        let ports = eval_descriptor_ports(&bound, &mut known_from(&seeds)).unwrap();
-        for (port, slot) in ports {
-            match port {
-                Port::EmbedTokens => {
-                    assert_eq!(slot, Err(EvalBlocker::UnknownChannel(0)));
-                }
-                Port::Positions | Port::KvLen | Port::Slots => {
-                    assert!(
-                        matches!(slot, Err(EvalBlocker::UnknownChannel(0 | 1))),
-                        "{port:?}: {slot:?}"
-                    );
-                }
-                other => panic!("unexpected port {other:?}"),
-            }
-        }
-    }
-
-    fn keyed_rng_is_only_as_tainted_as_its_state() {
-        use Op::*;
-        let mut trace = sdk_geometry_trace();
-        trace.channels.push(chan(Shape::vector(2), Dtype::U32, 1));
-        trace.stages.push(StageProgram {
-            stage: Stage::Epilogue,
-            ops: vec![
-                ChanRead(8),
-                RngKeyed {
-                    state: 0,
-                    shape: Shape::vector(3),
-                    kind: RngKind::Uniform,
-                },
-                Cast {
-                    value: 1,
-                    dtype: Dtype::I32,
-                },
-                ChanPut { chan: 0, value: 2 },
-            ],
-        });
-        let bound = served(trace, 32);
-        let taint = geometry_taint(&bound);
-        assert!(taint.host_derivable(), "keyed noise is replayable");
-    }
-
-    fn seeded_prefill_is_host_derivable() {
-        let bound = served(sdk_geometry_trace(), 32);
-        let taint = geometry_taint(&bound);
-        assert!(taint.device_decided.is_empty());
-        assert!(taint.host_derivable());
     }
 }

@@ -617,7 +617,8 @@ impl Builder<'_> {
             | Expr::Cast { .. }
             | Expr::Scale { .. }
             | Expr::Bias { .. }
-            | Expr::Unary { .. } => Err(Error::Contract(format!(
+            | Expr::Unary { .. }
+            | Expr::Sum { .. } => Err(Error::Contract(format!(
                 "{} needs a kernel and cannot be lowered to byte runs",
                 expr.node_name()
             ))),
@@ -645,6 +646,14 @@ impl Builder<'_> {
     }
 
     fn lower(&mut self, root: usize, max_runs: usize) -> Result<Lowering, Error> {
+        // A gather that repeats a source block (a broadcast: a row's one
+        // scale over its spans) is a run a repeat as a copy list; it is
+        // one gather.
+        if self.repeats(root)
+            && let Some(gather) = self.gather(root)?
+        {
+            return Ok(gather);
+        }
         if let Some(runs) = self.walk(root, max_runs)? {
             return Ok(Lowering::Copy(CopyList {
                 leaves: std::mem::take(&mut self.leaves),
@@ -660,6 +669,19 @@ impl Builder<'_> {
             )));
         };
         Ok(gather)
+    }
+
+    /// Whether `root` (read back at any shape) gathers some source block
+    /// twice in a row.
+    fn repeats(&self, root: usize) -> bool {
+        let mut root = root;
+        while let Kind::Transmute { src } = self.nodes[root].kind {
+            root = src;
+        }
+        match &self.nodes[root].kind {
+            Kind::Gather { indices, .. } => indices.windows(2).any(|pair| pair[0] == pair[1]),
+            _ => false,
+        }
     }
 
     fn gather(&mut self, root: usize) -> Result<Option<Lowering>, Error> {

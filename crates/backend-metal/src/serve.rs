@@ -120,17 +120,7 @@ fn declared_width(trace: &Trace, want: RuntimeInput) -> u64 {
 }
 
 fn patch_fold(trace: &Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            Operation::Gather(Gather::PoolRows { side, .. } | Gather::MergeRows { side, .. }) => {
-                Some(side.saturating_mul(side))
-            }
-            _ => None,
-        })
-        .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) -> Option<u32> {
@@ -496,6 +486,11 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
     /// with has compiled, and refuses the load if the compiler refused one
@@ -726,6 +721,11 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        let boot = Boot {
+            trace: crate::legs::a16(boot.trace),
+            ..boot
+        };
+        poem_exec::admit(&boot.trace, SERVES)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -733,6 +733,7 @@ impl Shell {
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
         let device = Context::bind()?;
+        let load_memory = device.load_memory();
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
         let (chip, chip_report) =
@@ -791,6 +792,17 @@ impl Shell {
             ),
             ..boot
         };
+        // A weight the deployment stores interleaved for its gated unit is
+        // read in that order only by the unit: a profile that turns the unit
+        // off would read its rows misplaced.
+        if let Some((name, at)) = poem_compiler::interleave::misread(&boot.trace, &catalog) {
+            return Err(Fault::Param {
+                name: format!("{name} (node {at})"),
+                why: "is stored with its gate and up rows interleaved for `fused.matmul_glu`, \
+                      and this load's catalog leaves it to another kernel: keep \
+                      `fuse.matmul_glu` on in the device profile",
+            });
+        }
         // What the device holds for this process before the load places
         // anything: the context, queues and libraries (`outside`).
         let outside = device.allocated();
@@ -827,6 +839,7 @@ impl Shell {
             chip,
             tuning,
             outside,
+            load_memory,
             keepalive,
             budgets: budgets.clone(),
             compiled,
@@ -903,6 +916,8 @@ pub struct PreparedLoad<'a> {
     tuning: crate::kernels_metal::Tuning,
     /// What the device held for this process before the load.
     outside: u64,
+    /// What the load may take of the GPU, read once as it began.
+    load_memory: crate::device::ctx::LoadMemory,
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1377,6 +1392,7 @@ impl PreparedLoad<'_> {
             chip,
             tuning,
             outside,
+            load_memory,
             keepalive,
             mut budgets,
             compiled,
@@ -1505,6 +1521,7 @@ impl PreparedLoad<'_> {
             })
         });
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
+
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
             .trace
@@ -1707,9 +1724,11 @@ impl PreparedLoad<'_> {
             rows.chunk_bytes,
             crate::store::pool::segment_chunks(rows.chunk_bytes),
         );
+        let crate::device::ctx::LoadMemory {
+            working_set, used, ..
+        } = load_memory;
         let parts_bound = usize::try_from(
-            device
-                .working_set()
+            working_set
                 .max(boot.kv_budget.unwrap_or(0))
                 .div_ceil(u64::from(part_chunks.max(1)) * rows.chunk_bytes.max(1))
                 + 1,
@@ -1757,21 +1776,10 @@ impl PreparedLoad<'_> {
             .collect();
         let span = act.last().map_or(0, |&(_, chunks)| chunks);
         let fire_bytes = u64::from(span) * rows.chunk_bytes + ane_fire;
-        // What every other process's GPU memory takes of the working set
-        // they share with this one: none of the load's capacity.
-        let others = device.others_allocated();
-        // The working set, read once: the pool is sized to fill it and
-        // admitted against the same reading. `working_set()` derives from
-        // what the process holds now, which the load's own allocations on
-        // the way (the pool layout's host tables, sized by the pool) grow;
-        // read again at admission it came out a few MB below the pool sized
-        // to fill the first reading, and a load that timed nothing was
-        // refused for the bytes it had just allocated itself.
-        let working_set = device.working_set();
         let accounting = |pool: u64| {
             crate::store::accounting::Accounting::of(
                 working_set,
-                outside.saturating_add(others),
+                used,
                 boot.allowance.budget,
                 model_bytes.get(),
                 fire_bytes,
@@ -1863,6 +1871,7 @@ impl PreparedLoad<'_> {
                             chip,
                             tuning,
                             outside,
+                            load_memory,
                             keepalive,
                             budgets,
                             compiled,
@@ -2029,6 +2038,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
+                    load_memory,
                     keepalive,
                     budgets,
                     compiled,
@@ -2095,6 +2105,7 @@ impl PreparedLoad<'_> {
                 chip,
                 tuning,
                 outside,
+                load_memory,
                 keepalive,
                 budgets,
                 compiled,
@@ -2247,6 +2258,7 @@ impl PreparedLoad<'_> {
                     chip,
                     tuning,
                     outside,
+                    load_memory,
                     keepalive,
                     budgets,
                     compiled,
@@ -2300,16 +2312,15 @@ impl PreparedLoad<'_> {
 
         {
             let acct = accounting(pool_bytes);
-            acct.admit()?;
             tracing::info!(
-                working_set = acct.working_set,
-                this_process = outside,
-                other_processes = others,
+                working_set,
+                gpu_in_use = used,
                 floor = crate::store::accounting::DRIVER_FLOOR,
                 capacity = acct.capacity,
-                "metal: capacity = the working set Metal recommends, less what this process and \
-                 every other process's GPU memory hold of it at load, less the floor"
+                "metal: capacity = the working set, less the GPU memory in use at load (every \
+                 process's where the registry says), less the floor"
             );
+            acct.admit()?;
             if crate::diag::on().tier_trace {
                 eprintln!(
                     "residency: model {} fire {} kv {} of capacity {} (working set {}, outside {})",
@@ -3266,6 +3277,11 @@ impl Shell {
     #[must_use]
     pub fn working_set(&self) -> u64 {
         self.device.working_set()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
+        Some(self.device.allocated())
     }
 
     /// The device's memory as one ledger, read off the owners that hold it

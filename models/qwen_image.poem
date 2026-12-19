@@ -1,94 +1,27 @@
-# Qwen-Image 2.1: Alibaba's single-stream 32-layer flow-matching image DiT
-# (`Qwen/Qwen-Image-2.1`) with 3-axis RoPE `[16, 56, 56]`, shared 4x AdaNorm
-# modulation, SwiGLU MLP, Qwen3-VL 8B text encoder, and AutoencoderKLQwenImage21 VAE.
+# Qwen-Image 2.1 as a program: `def model(size, kv_dtype)` is the program its
+# arguments name (`-a size=2p1`), `qwen_image(c)` the model of dimensions `c`.
+# A single-stream flow-matching image DiT (`Qwen/Qwen-Image-2.1`) with 3-axis
+# RoPE, shared 4x AdaNorm modulation and SwiGLU MLPs, a Qwen3-VL text encoder
+# and the AutoencoderKLQwenImage21 VAE. Its readings: `text`, `denoise`,
+# `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
+# under (the release's resolution-dependent shift). Its DiT's and text encoder's
+# projections and table are the group `proj`, held at the deployment's
+# precision; the VAE states its own dtypes. Read from a diffusers pipeline
+# (`dit.`, `te.`, `vae.`) or a bare transformer.
 
-load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/norm.poem", "layernorm_no_scale")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "resolution_shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "qwen-image-2.1",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen_image_21",
-        layers = 36,
-        vocab = 151936,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        dim = 4096,
-        heads = 32,
-        head_dim = 128,
-        inter = 12288,
-        in_ch = 64,
-        context_in = 4096,
-        dit_layers = 32,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        te_hidden = 4096,
-        te_vocab = 151936,
-        te_q_heads = 32,
-        te_kv_heads = 8,
-        te_head_dim = 128,
-        te_inter = 12288,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 36,
-        vae_dec_blocks = [1152, 1152, 576, 288, 144],
-        vae_enc_blocks = [96, 192, 384, 768, 768],
-        vae_dec_resnets = 3,
-        vae_enc_resnets = 2,
-        vae_img_ch = 4,
-    ),
-    spec(
-        "qwen-image-2.1-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen_image_21",
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        in_ch = 64,
-        context_in = 256,
-        dit_layers = 2,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        te_hidden = 256,
-        te_vocab = 151936,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 512,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 2,
-        vae_dec_blocks = [32, 32],
-        vae_enc_blocks = [32, 32],
-        vae_dec_resnets = 1,
-        vae_enc_resnets = 1,
-        vae_img_ch = 4,
-    ),
-]
-
-# Submodules: Qwen-Image 2.1 single-stream DiT block, text connector, denoiser,
-# Qwen3-VL text encoder, and AutoencoderKLQwenImage21 RMSNorm VAE.
-
-def embedder(dim, banks):
+def embedder(dim):
     s = struct(
-        linear_1 = linear(256, dim, banks),
-        linear_2 = linear(dim, dim, banks),
+        linear_1 = linear(256, dim, group = "proj"),
+        linear_2 = linear(dim, dim, group = "proj"),
     )
 
     def forward(s, x):
@@ -96,20 +29,20 @@ def embedder(dim, banks):
 
     return module(s, forward)
 
-def dit_block(c, banks):
+def dit_block(c):
     dim = c.dim
     hd = c.head_dim
     thetas = [c.rope_theta] * 4
     s = struct(
-        q = linear(dim, dim, banks),
-        k = linear(dim, dim, banks),
-        v = linear(dim, dim, banks),
+        q = linear(dim, dim, group = "proj"),
+        k = linear(dim, dim, group = "proj"),
+        v = linear(dim, dim, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(dim, dim, banks),
-        mlp_gate = linear(dim, c.inter, banks),
-        mlp_up = linear(dim, c.inter, banks),
-        mlp_out = linear(c.inter, dim, banks),
+        out = linear(dim, dim, group = "proj"),
+        mlp_gate = linear(dim, c.inter, group = "proj"),
+        mlp_up = linear(dim, c.inter, group = "proj"),
+        mlp_out = linear(c.inter, dim, group = "proj"),
     )
 
     def forward(s, x, a_scale, a_gate, m_scale, m_gate, lanes, positions, attention):
@@ -124,21 +57,21 @@ def dit_block(c, banks):
 
     return module(s, forward)
 
-def denoiser(c, banks):
+def denoiser(c):
     dim = c.dim
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     patch = [1, 1, 1]
     s = struct(
-        img_in = linear(c.in_ch, dim, banks),
+        img_in = linear(c.in_ch, dim, group = "proj"),
         txt_norm = rmsnorm(c.context_in, eps = c.eps),
-        txt_in_1 = linear(c.context_in, dim, banks),
-        txt_in_2 = linear(dim, dim, banks),
-        t_embed = embedder(dim, banks),
-        modulation = linear(dim, 4 * dim, banks),
-        blocks = [dit_block(c, banks) for _ in range(c.dit_layers)],
-        norm_out = linear(dim, dim, banks),
-        proj_out = linear(dim, c.in_ch, banks),
+        txt_in_1 = linear(c.context_in, dim, group = "proj"),
+        txt_in_2 = linear(dim, dim, group = "proj"),
+        t_embed = embedder(dim),
+        modulation = linear(dim, 4 * dim, group = "proj"),
+        blocks = [dit_block(c) for _ in range(c.dit_layers)],
+        norm_out = linear(dim, dim, group = "proj"),
+        proj_out = linear(dim, c.in_ch, group = "proj"),
     )
 
     def forward(s, arm):
@@ -188,7 +121,7 @@ def denoiser(c, banks):
 
     return module(s, forward)
 
-def te_layer(c, banks, kv):
+def te_layer(c, kv):
     hidden = c.te_hidden
     hd = c.te_head_dim
     q_w = c.te_q_heads * hd
@@ -196,14 +129,14 @@ def te_layer(c, banks, kv):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        q = linear(hidden, q_w, banks),
-        k = linear(hidden, kv_w, banks),
-        v = linear(hidden, kv_w, banks),
-        o = linear(q_w, hidden, banks),
+        q = linear(hidden, q_w, group = "proj"),
+        k = linear(hidden, kv_w, group = "proj"),
+        v = linear(hidden, kv_w, group = "proj"),
+        o = linear(q_w, hidden, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.te_eps),
         k_norm = rmsnorm_head(hd, eps = c.te_eps),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
-        mlp = swiglu(hidden, c.te_inter, banks),
+        mlp = swiglu(hidden, c.te_inter, group = "proj"),
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
@@ -218,11 +151,10 @@ def te_layer(c, banks, kv):
 
     return module(s, forward)
 
-def text_encoder(c, banks, kv):
+def text_encoder(c, kv):
     s = struct(
-        embed = embed(c.te_vocab, c.te_hidden, banks),
-        layers = [te_layer(c, banks, kv) for _ in range(c.te_layers)],
-        norm = rmsnorm(c.te_hidden, eps = c.te_eps),
+        embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
+        layers = [te_layer(c, kv) for _ in range(c.te_layers)],
     )
 
     def forward(s, arm):
@@ -231,46 +163,10 @@ def text_encoder(c, banks, kv):
         y = s.embed(arm.tokens())
         for layer in s.layers:
             y = layer(y, arm, plan, positions)
-        h = s.norm(y)
-        output("hidden", h)
-        return h
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = rmsnorm(c_in, dtype.f32, eps = eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = rmsnorm(c_out, dtype.f32, eps = eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(ops.elemwise.silu(s.norm1(x)), grid, shape3)[0]
-        h = s.conv2(ops.elemwise.silu(s.norm2(h)), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, eps):
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, eps),
-        norm = rmsnorm(ch, dtype.f32, eps = eps),
-        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
-        proj = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(h)), ch, ch)
-        h = ops.elemwise.add(h, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
-        return s.res1(h, grid)
+        # Before the encoder's final norm: the rows the denoiser was trained on
+        # (diffusers' `QwenImage21Pipeline` takes its norm out for the call).
+        output("hidden", y)
+        return y
 
     return module(s, forward)
 
@@ -337,135 +233,85 @@ def vae(c):
 
     return module(s, forward)
 
-# Root model: Qwen-Image 2.1.
-
-def model(c, deploy):
+def qwen_image(c, kv = dtype.bf16):
+    """The Qwen-Image model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
         fail("plain MHA: heads * head_dim must equal dim")
-    banks = roles(deploy, "banks", exact = True).banks
     s = struct(
-        dit = denoiser(c, banks),
-        te = text_encoder(c, banks, dtype.bf16),
+        tokenizer = QWEN3_TEXT_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(c, kv),
         vae = vae(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The release's resolution-dependent shift, a token a latent cell.
+        resolution_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 1, c.shift_seq, c.shift_range, TRAIN_STEPS, terminal = c.shift_terminal)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    return module(s, forward)
-
-def generative(m):
-    return generation(
-        latent = latent_space(channels = 64, spatial_compression = 16, temporal_compression = 1, first_frames = 1),
-        schedule = schedule("flow", shift = f32(3.0), train_steps = 1000),
+    return program(
+        s,
+        forward,
+        meta = {
+            "latent": {
+                "channels": 64,
+                "spatial_compression": 16,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
+        },
     )
 
-def checkpoints(m):
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
+    # encoder and the AutoencoderKLQwenImage21 VAE.
+    "2p1": struct(
+        layers = 36,
+        vocab = 151936,
+        dim = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 12288,
+        in_ch = 64,
+        context_in = 4096,
+        dit_layers = 32,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        te_hidden = 4096,
+        te_vocab = 151936,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 12288,
+        te_theta = 5000000.0,
+        te_eps = 1e-6,
+        te_layers = 36,
+        vae_dec_blocks = [1152, 1152, 576, 288, 144],
+        vae_enc_blocks = [96, 192, 384, 768, 768],
+        vae_dec_resnets = 3,
+        vae_enc_resnets = 2,
+        vae_img_ch = 4,
+        shift_seq = [256, 8192],
+        shift_range = [0.5, 0.9],
+        shift_terminal = 0.02,
+    ),
+}
 
-    def read_gamma(reads, w, name):
-        reads.read_expr(w, src(name).transmute(w.shape, stored(name)))
+def config(size = "2p1", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen-Image", SIZES, size, overrides = overrides)
 
-    def read_resnet(reads, r, stem):
-        read_gamma(reads, r.norm1.w, stem + ".norm1.gamma")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_gamma(reads, r.norm2.w, stem + ".norm2.gamma")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
-
-    def read_mid(reads, mid, stem):
-        read_resnet(reads, mid.res0, stem + ".resnets.0")
-        n = lambda s: stem + ".attentions.0." + s
-        read_gamma(reads, mid.norm.w, n("norm.gamma"))
-        for leg, nm in [(mid.to_qkv, "to_qkv"), (mid.proj, "proj")]:
-            wname = n(nm) + ".weight"
-            reads.read_expr(leg.w, src(wname).transmute(leg.w.shape, stored(wname)))
-            reads.read(leg.bias, n(nm) + ".bias")
-        read_resnet(reads, mid.res1, stem + ".resnets.1")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        read_conv(reads, v.dec_in, at("decoder.conv_in"))
-        read_mid(reads, v.dec_mid, at("decoder.mid_block"))
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
-            for r, block in enumerate(stage):
-                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
-            if upc != None:
-                read_conv(reads, upc, at("decoder.up_blocks.{}.upsampler.resample.1".format(i)))
-        read_gamma(reads, v.dec_norm.w, at("decoder.norm_out.gamma"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv_in"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if dnc != None:
-                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsampler.resample.1".format(i)))
-        read_mid(reads, v.enc_mid, at("encoder.mid_block"))
-        read_gamma(reads, v.enc_norm.w, at("encoder.norm_out.gamma"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out"))
-
-    def read_te(reads, te):
-        prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
-        reads.read(te.embed, prefix + "embed_tokens.weight")
-        for l, w in enumerate(te.layers):
-            n = lambda s: "{}layers.{}.{}".format(prefix, l, s)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.q, n("self_attn.q_proj.weight"))
-            reads.read(w.k, n("self_attn.k_proj.weight"))
-            reads.read(w.v, n("self_attn.v_proj.weight"))
-            reads.read(w.o, n("self_attn.o_proj.weight"))
-            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-        reads.read(te.norm.w, prefix + "norm.weight")
-
-    def read_dit(reads, d, p):
-        reads.read(d.img_in, p + "img_in.weight")
-        reads.read(d.txt_norm.w, p + "txt_in.text_norm.weight")
-        reads.read(d.txt_in_1, p + "txt_in.in_layer.weight")
-        reads.read(d.txt_in_2, p + "txt_in.out_layer.weight")
-        reads.read(d.t_embed.linear_1, p + "time_text_embed.timestep_embedder.linear_1.weight")
-        reads.read(d.t_embed.linear_2, p + "time_text_embed.timestep_embedder.linear_2.weight")
-        reads.read(d.modulation, p + "modulation.1.weight")
-        for i, b in enumerate(d.blocks):
-            bp = p + "transformer_blocks.{}.".format(i)
-            reads.read(b.q, bp + "attn.to_q.weight")
-            reads.read(b.k, bp + "attn.to_k.weight")
-            reads.read(b.v, bp + "attn.to_v.weight")
-            reads.read(b.q_norm.w, bp + "attn.norm_q.weight")
-            reads.read(b.k_norm.w, bp + "attn.norm_k.weight")
-            reads.read(b.out, bp + "attn.to_out.0.weight")
-            reads.read(b.mlp_gate, bp + "img_mlp.gate_layer.weight")
-            reads.read(b.mlp_up, bp + "img_mlp.proj.weight")
-            reads.read(b.mlp_out, bp + "img_mlp.out.weight")
-        reads.read(d.norm_out, p + "norm_out.linear.weight")
-        reads.read(d.proj_out, p + "proj_out.weight")
-
-    def read(reads, m, p):
-        read_dit(reads, m.dit, p)
-        if has_prefix("te."):
-            read_te(reads, m.te)
-        if has_prefix("vae."):
-            read_vae(reads, m.vae)
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("dit.txt_in.text_norm.weight") or has("txt_in.text_norm.weight"),
-            extra = lambda reads, m: read(reads, m, "dit." if has("dit.txt_in.text_norm.weight") else ""),
-        ),
-    ]
+def model(size = "2p1", kv_dtype = None, **overrides):
+    """Qwen-Image of the size `size` names (`SIZES`), its text encoders' kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
+    return qwen_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

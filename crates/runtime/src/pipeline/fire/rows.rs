@@ -407,7 +407,10 @@ pub(super) fn mask_share(
     if lane.mask.is_none() || lane.kv_less {
         return share;
     }
-    let context = crate::engine::get_spec(engine).map_or(0, |spec| spec.limits.max_context) as u64;
+    let (context, stated) = crate::engine::get_spec(engine).map_or((0, 0), |spec| {
+        (spec.limits.max_context, spec.limits.max_mask_bits)
+    });
+    let (context, stated) = (context as u64, stated as u64);
     let rows = lane.tokens.len() as u64;
     let span = u64::from(lane.kv.held.saturating_sub(lane.kv.folded)) + rows;
     let rung = |r: u32| -> u64 {
@@ -417,15 +420,23 @@ pub(super) fn mask_share(
             .map_or(r, |shared| shared.lock().unwrap().rung_for(r).max(r))
             .into()
     };
-    mask_rows(share, span, context, rung)
+    mask_rows(share, span, context, stated, rung)
 }
 
-/// The largest `r <= share` with `r * span <= max(rung(r)^2, context)`, at
-/// least one row: [`mask_share`] apart from the stores.
-pub(super) fn mask_rows(share: u32, span: u64, context: u64, rung: impl Fn(u32) -> u64) -> u32 {
+/// The largest `r <= share` with `r * span <= max(rung(r)^2, context)`, and
+/// no more than the `stated` bits a fire's staging holds (0: no bound
+/// stated), at least one row: [`mask_share`] apart from the stores.
+pub(super) fn mask_rows(
+    share: u32,
+    span: u64,
+    context: u64,
+    stated: u64,
+    rung: impl Fn(u32) -> u64,
+) -> u32 {
     let room = |r: u32| {
         let t = rung(r);
-        t.saturating_mul(t).max(context)
+        let room = t.saturating_mul(t).max(context);
+        if stated == 0 { room } else { room.min(stated) }
     };
     let mut r = share.max(1);
     while r > 1 && u64::from(r).saturating_mul(span) > room(r) {
@@ -456,17 +467,26 @@ pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
 /// a few rows for each, so that a step's prompt work stays in proportion
 /// to the decode batch it holds up (a deep batch, already a long step,
 /// takes wide pieces; a shallow one, whose step is short, takes narrow
-/// ones), and never below [`MIXED_PIECE_FLOOR`]. A lone lane takes its
-/// whole share.
+/// ones), and never below [`MIXED_PIECE_FLOOR`]. A lone prompt takes
+/// [`LONE_PIECE_ROWS`].
 pub(super) fn mixed_piece(live: usize, page: u32) -> u32 {
-    if live <= 1 {
-        return u32::MAX;
-    }
-    let per_lane = MIXED_PIECE_PER_LANE;
     let page = page.max(1) as usize;
-    let rows = (live - 1).saturating_mul(per_lane).max(MIXED_PIECE_FLOOR);
+    let rows = if live <= 1 {
+        LONE_PIECE_ROWS as usize
+    } else {
+        (live - 1)
+            .saturating_mul(MIXED_PIECE_PER_LANE)
+            .max(MIXED_PIECE_FLOOR)
+    };
     u32::try_from(rows.div_ceil(page) * page).unwrap_or(u32::MAX)
 }
+
+/// The rows a piece of a lone prompt takes. What arrives while it runs waits
+/// for the piece in flight, so it is the narrowest the device still runs at
+/// nearly its full rate: narrower ones cost a larger model more of its rate
+/// than the turnaround between them does, which is why it is stated and not
+/// derived from the measured cover.
+pub(crate) const LONE_PIECE_ROWS: u32 = 4096;
 
 const MIXED_PIECE_PER_LANE: usize = 8;
 const MIXED_PIECE_FLOOR: usize = 1024;

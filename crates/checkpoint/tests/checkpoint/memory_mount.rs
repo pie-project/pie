@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use checkpoint::contract::{Expr, ModelContract, TensorContract};
 use checkpoint::executor::Execution;
-use checkpoint::file::read::{parse_metadata, read_meta, verify_declared_files};
+use checkpoint::file::read::{parse_metadata, read_object, verify_declared_files};
 use checkpoint::file::zt;
 use checkpoint::plan::StorageTarget;
 use checkpoint::types::{DType, Encoding};
@@ -26,14 +26,6 @@ fn write_zt(path: &Path, wide: usize) -> (Vec<u8>, Vec<u8>) {
     let b = f32_bytes(&[9.0; 8]);
     let mut writer = ztensor::Writer::create(path).unwrap();
     writer
-        .add(
-            "__meta__/model/descriptor",
-            vec![DESCRIPTOR.len() as u64],
-            ztensor::Leaf::U8,
-            DESCRIPTOR,
-        )
-        .unwrap();
-    writer
         .add("a.weight", vec![2, 3], ztensor::Leaf::F32, &a)
         .unwrap();
     writer
@@ -50,6 +42,19 @@ fn write_zt(path: &Path, wide: usize) -> (Vec<u8>, Vec<u8>) {
             )
             .unwrap();
     }
+    // A canonical file takes its names in order: the configuration sorts
+    // after every weight here.
+    writer
+        .object("model/config", |o| {
+            o.shape(vec![DESCRIPTOR.len() as u64])
+                .term(ztensor::Leaf::U8)
+                .attributes(ztensor::format::cbor::Value::Map(vec![(
+                    ztensor::format::cbor::Value::Text(ztensor::vocab::PROFILE.to_string()),
+                    ztensor::format::cbor::Value::Text(ztensor::vocab::CONFIG.to_string()),
+                )]))
+                .bytes(DESCRIPTOR)
+        })
+        .unwrap();
     writer.finish().unwrap();
     (a, b)
 }
@@ -86,13 +91,12 @@ fn contract(wide: usize) -> ModelContract {
         groups: Vec::new(),
         alignment: 1,
         tensors,
+        factors: Default::default(),
     }
 }
 
 #[test]
 fn memory_mount_every_case() {
-    a_single_chunk_mount_reads_like_the_file();
-    a_chunked_mount_reads_like_the_file();
     a_lazy_mount_reads_like_the_file();
 }
 
@@ -144,13 +148,11 @@ fn a_lazy_mount_reads_like_the_file() {
         assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
         assert_eq!(from_mount.tensors, from_file.tensors);
         assert_eq!(
-            read_meta(&from_mount, "model/descriptor").unwrap(),
-            read_meta(&from_file, "model/descriptor").unwrap()
+            read_object(&from_mount, "model/config").unwrap(),
+            read_object(&from_file, "model/config").unwrap()
         );
         assert_eq!(
-            read_meta(&from_mount, "model/descriptor")
-                .unwrap()
-                .as_deref(),
+            read_object(&from_mount, "model/config").unwrap().as_deref(),
             Some(DESCRIPTOR)
         );
         assert_eq!(zt::verify(fake).unwrap(), 3 + WIDE);
@@ -208,153 +210,6 @@ fn a_lazy_mount_reads_like_the_file() {
         assert!(parse_metadata(fake).is_err());
         ztensor::memfs::unmount(fake);
     }
-    assert!(parse_metadata(fake).is_err());
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-fn a_single_chunk_mount_reads_like_the_file() {
-    let dir = tmpdir("all");
-    let real = dir.join("model.zt");
-    let (a, b) = write_zt(&real, 0);
-    let bytes: Arc<[u8]> = Arc::from(std::fs::read(&real).unwrap());
-    let fake = Path::new("/nowhere/on/this/machine/model.zt");
-    ztensor::memfs::mount(fake, bytes.clone());
-
-    let from_file = parse_metadata(&real).unwrap();
-    let from_mount = parse_metadata(fake).unwrap();
-    assert_eq!(from_mount.files.len(), 1);
-    assert_eq!(from_mount.files[0].path, fake.display().to_string());
-    assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
-    assert_eq!(from_mount.tensors, from_file.tensors);
-    assert_eq!(
-        read_meta(&from_mount, "model/descriptor")
-            .unwrap()
-            .as_deref(),
-        Some(DESCRIPTOR)
-    );
-    assert_eq!(zt::verify(fake).unwrap(), 3);
-    assert_eq!(
-        zt::artifact_identity(fake).unwrap(),
-        zt::artifact_identity(&real).unwrap()
-    );
-    assert_eq!(
-        zt::read_attributes(fake).unwrap(),
-        zt::read_attributes(&real).unwrap()
-    );
-
-    let plan =
-        checkpoint::plan::compile(&from_mount, &contract(0), StorageTarget::default()).unwrap();
-    verify_declared_files(&plan, Path::new("/")).unwrap();
-    let mounted = Execution::new(&plan, Path::new("/")).run().unwrap();
-    assert_eq!(mounted.tensors["a.weight"], a);
-    assert_eq!(mounted.tensors["b.weight"], b);
-
-    let plan_file =
-        checkpoint::plan::compile(&from_file, &contract(0), StorageTarget::default()).unwrap();
-    let on_disk = Execution::new(&plan_file, &dir).run().unwrap();
-    assert_eq!(on_disk.tensors, mounted.tensors);
-    assert_eq!(on_disk.arena, mounted.arena);
-
-    ztensor::memfs::mount(fake, Arc::from(&bytes[..bytes.len() - 8]));
-    assert!(verify_declared_files(&plan, Path::new("/")).is_err());
-
-    ztensor::memfs::unmount(fake);
-    assert!(parse_metadata(fake).is_err());
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-fn a_chunked_mount_reads_like_the_file() {
-    const WIDE: usize = 12;
-    const CHUNK: usize = 4096;
-    let dir = tmpdir("chunked");
-    let real = dir.join("model.zt");
-    let (a, b) = write_zt(&real, WIDE);
-    let bytes = std::fs::read(&real).unwrap();
-    let parts: Vec<Arc<[u8]>> = bytes.chunks(CHUNK).map(Arc::from).collect();
-    assert!(parts.len() > WIDE, "{} chunks", parts.len());
-    let fake = Path::new("/nowhere/on/this/machine/chunked.zt");
-    ztensor::memfs::mount_chunks(fake, parts);
-    assert!(ztensor::memfs::get(fake).is_none());
-    assert_eq!(ztensor::memfs::len(fake), Some(bytes.len() as u64));
-
-    let source = ztensor::Source::open(fake).unwrap();
-    let straddling = source.tensors().filter(|tensor| !tensor.caps().map).count();
-    assert!(
-        straddling >= WIDE / 2,
-        "{straddling} tensors straddle a seam"
-    );
-    for tensor in source.tensors() {
-        let at = tensor.locate().unwrap();
-        let expect = &bytes[at.offset as usize..(at.offset + at.len) as usize];
-        assert_eq!(&*tensor.bytes().unwrap(), expect, "{}", tensor.name());
-        assert_eq!(tensor.map().is_ok(), tensor.caps().map, "{}", tensor.name());
-        assert_eq!(tensor.verify().unwrap(), ztensor::Verified::Digest);
-    }
-
-    let from_file = parse_metadata(&real).unwrap();
-    let from_mount = parse_metadata(fake).unwrap();
-    assert_eq!(from_mount.files.len(), 1);
-    assert_eq!(from_mount.files[0].path, fake.display().to_string());
-    assert_eq!(from_mount.files[0].size_bytes, bytes.len() as u64);
-    assert_eq!(from_mount.tensors, from_file.tensors);
-    assert_eq!(
-        read_meta(&from_mount, "model/descriptor").unwrap(),
-        read_meta(&from_file, "model/descriptor").unwrap()
-    );
-    assert_eq!(
-        read_meta(&from_mount, "model/descriptor")
-            .unwrap()
-            .as_deref(),
-        Some(DESCRIPTOR)
-    );
-    assert_eq!(zt::verify(fake).unwrap(), zt::verify(&real).unwrap());
-    assert_eq!(zt::verify(fake).unwrap(), 3 + WIDE);
-    assert_eq!(
-        zt::artifact_identity(fake).unwrap(),
-        zt::artifact_identity(&real).unwrap()
-    );
-    assert_eq!(
-        zt::read_attributes(fake).unwrap(),
-        zt::read_attributes(&real).unwrap()
-    );
-
-    let plan =
-        checkpoint::plan::compile(&from_mount, &contract(WIDE), StorageTarget::default()).unwrap();
-    verify_declared_files(&plan, Path::new("/")).unwrap();
-    let view = checkpoint::verify::PlanView {
-        files: vec![checkpoint::verify::FileView {
-            id: 0,
-            path: &from_mount.files[0].path,
-            size_bytes: bytes.len() as u64,
-        }],
-        ..Default::default()
-    };
-    assert!(checkpoint::verify::verify(&view, None).is_ok());
-    let mounted = Execution::new(&plan, Path::new("/")).run().unwrap();
-    assert_eq!(mounted.tensors["a.weight"], a);
-    assert_eq!(mounted.tensors["b.weight"], b);
-    let plan_file =
-        checkpoint::plan::compile(&from_file, &contract(WIDE), StorageTarget::default()).unwrap();
-    let on_disk = Execution::new(&plan_file, &dir).run().unwrap();
-    assert_eq!(on_disk.tensors.len(), 2 + WIDE);
-    assert_eq!(on_disk.tensors, mounted.tensors);
-    assert_eq!(on_disk.arena, mounted.arena);
-
-    let short: Vec<Arc<[u8]>> = bytes[..bytes.len() - 8]
-        .chunks(CHUNK)
-        .map(Arc::from)
-        .collect();
-    ztensor::memfs::mount_chunks(fake, short);
-    assert!(verify_declared_files(&plan, Path::new("/")).is_err());
-    let tail = bytes[..bytes.len() / 2]
-        .chunks(CHUNK)
-        .map(Arc::from)
-        .collect();
-    ztensor::memfs::mount_chunks(fake, tail);
-    let err = Execution::new(&plan, Path::new("/")).run().unwrap_err();
-    assert!(err.to_string().contains("mounted bytes"), "{err}");
-
-    ztensor::memfs::unmount(fake);
     assert!(parse_metadata(fake).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }

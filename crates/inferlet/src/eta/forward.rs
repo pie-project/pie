@@ -84,6 +84,13 @@ impl ForwardPass {
         Ok(())
     }
 
+    /// The rows one fire of this pass binds, as the host counts them when
+    /// the program attaches: in all (against `model::max_pass_rows()`) and
+    /// in its widest lane (against `model::max_sequence_tokens()`).
+    pub fn rows(&self) -> Result<crate::pie::inferlet::forward::PassRows, String> {
+        self.wit.rows()
+    }
+
     /// Binds `ch` to lane `lane`'s model input `name`, its committed cell read every submit.
     pub fn input(&self, lane: u32, name: &str, ch: &Channel) -> Result<(), String> {
         {
@@ -238,7 +245,9 @@ impl ForwardPass {
         Ok(())
     }
 
-    pub fn media(&self, lane: u32, spans: &[wit_forward::MediaSpan<'_>]) -> Result<(), String> {
+    /// Lane `lane`'s media spans, each at the row of the lane's tokens its
+    /// run starts at.
+    pub fn media(&self, lane: u32, spans: &[wit_forward::MediaAt<'_>]) -> Result<(), String> {
         self.wit.media(lane, spans)
     }
 
@@ -458,7 +467,11 @@ fn lane_outputs(inner: &ForwardInner) -> Result<Vec<Vec<OutputDecl>>, String> {
         .iter()
         .map(|(lane, _, _)| lane + 1)
         .chain(inner.inputs.iter().map(|(lane, _, _)| lane + 1))
-        .chain([u32::try_from(inner.lanes.len()).unwrap_or(u32::MAX), 1])
+        .chain([
+            u32::try_from(inner.lanes.len()).unwrap_or(u32::MAX),
+            embedded_lanes(&inner.ports),
+            1,
+        ])
         .max()
         .unwrap_or(1);
     (0..lanes)
@@ -485,6 +498,17 @@ fn lane_outputs(inner: &ForwardInner) -> Result<Vec<Vec<OutputDecl>>, String> {
             Ok(outputs)
         })
         .collect()
+}
+
+/// How many lanes the pass's tokens are split over (their row bounds, one
+/// more than the lanes): all that counts them where a model keeps no state
+/// and the pass binds no working set.
+fn embedded_lanes(ports: &[(Port, DslChannel)]) -> u32 {
+    ports
+        .iter()
+        .find(|(port, _)| *port == Port::EmbedIndptr)
+        .and_then(|(_, indptr)| indptr.shape().dims().first().copied())
+        .map_or(0, |bounds| bounds.saturating_sub(1))
 }
 
 /// An output as the program reads it.
@@ -541,5 +565,20 @@ impl ForwardPass {
     /// stated.
     pub fn is_final(&self) -> bool {
         !self.inner.borrow().retractable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DslChannel, Port, embedded_lanes};
+
+    #[test]
+    fn a_pass_of_no_working_set_counts_its_lanes_by_its_tokens_bounds() {
+        let ports = [
+            (Port::EmbedTokens, DslChannel::from(vec![7i32, 8, 9])),
+            (Port::EmbedIndptr, DslChannel::from(vec![0u32, 2, 3])),
+        ];
+        assert_eq!(embedded_lanes(&ports), 2);
+        assert_eq!(embedded_lanes(&ports[..1]), 0);
     }
 }

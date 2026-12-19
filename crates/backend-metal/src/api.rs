@@ -1,8 +1,6 @@
 #![allow(unsafe_code)]
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -27,7 +25,7 @@ use crate::serve::{Attached, Boot, Landed, Lane, Seated, Shell, StepView};
 use crate::settle::Done;
 use crate::weights::AdapterPlane;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceBoot {
@@ -742,6 +740,11 @@ impl Engine for Metal {
         Some(std::sync::Arc::new(crate::device::Context::host_room))
     }
 
+    #[cfg(target_os = "macos")]
+    fn own_memory_in_use(&self) -> Option<u64> {
+        self.shell.as_ref()?.own_memory_in_use()
+    }
+
     fn cover_fingerprint(&self) -> Option<String> {
         self.shell
             .as_ref()
@@ -888,7 +891,9 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
+            contract,
         } = request;
+        let trace = crate::legs::a16(trace);
 
         if ordinal > 0 {
             return Err(Error::unsupported("metal", "device ordinal selection"));
@@ -902,13 +907,15 @@ impl Engine for Metal {
                     .into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
-        let (working_set, outside, caches) = {
+        let (memory, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
-                device.working_set(),
-                device.allocated(),
+                device.load_memory(),
                 // The weight cache runs where the queue keeps a residency set.
                 device
                     .hold_resident(std::iter::empty(), true)
@@ -939,8 +946,8 @@ impl Engine for Metal {
         });
         let accounting = |weights: u64, scratch: u64| {
             crate::store::accounting::Accounting::of(
-                working_set,
-                outside,
+                memory.working_set,
+                memory.used,
                 residency.device.budget,
                 weights,
                 scratch,
@@ -980,6 +987,7 @@ impl Engine for Metal {
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
+        let fit_patches = budgets.max_patches.is_none() && !trace.facts.split_picture_rows;
         let mut cut: Option<engine::chunk::FitShort> = None;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
@@ -992,7 +1000,7 @@ impl Engine for Metal {
             charge.admit()
         };
         let mut shell = loop {
-            let mut prepared = loop {
+            let (mut prepared, patch_rows) = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
                 let mut fitted = poem_compiler::fit_voxels(
                     &trace,
@@ -1019,14 +1027,14 @@ impl Engine for Metal {
                     ),
                     slots => slots,
                 };
-                let voxels = fitted.voxels;
-                let prepared = Shell::prepare(Boot {
+                let patch_rows = fitted.max_patches();
+                let boot = Boot {
                     trace: trace.clone(),
                     contract: &contract,
                     checkpoint: &path,
                     budget: bake_budgets(&budgets, &trace),
-                    patches: patch_ladder(&trace, &budgets),
-                    voxels,
+                    patches: fitted.patches,
+                    voxels: fitted.voxels,
                     profile: None::<DeviceProfile>,
                     page_size: budgets.page_size,
                     context: budgets.max_context,
@@ -1039,8 +1047,8 @@ impl Engine for Metal {
                     profiles: self.boot.profiles.clone(),
                     top: self.boot.top(),
                     measure: self.boot.measure,
-                })
-                .map_err(fault)?;
+                };
+                let prepared = Shell::prepare(boot).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
@@ -1048,7 +1056,7 @@ impl Engine for Metal {
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || (!fits && fire_admission(0).is_err())
                 {
-                    break prepared;
+                    break (prepared, patch_rows);
                 }
                 tracing::warn!(
                     "the arena scratch for {} forward tokens ({} bytes) does not fit beside the \
@@ -1071,15 +1079,14 @@ impl Engine for Metal {
                 }
             }
 
-            fire_admission(scratch).map_err(fault)?;
-
             prepared.set_residency(
                 experts::Plan::default()
                     .with_weights_held(residency.weights_held)
                     .with_partition(self.tp.0, self.tp.1),
             );
             prepared.set_ane_cache(self.boot.cache.clone());
-            match prepared.load_for_runtime() {
+            let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
+            match fire_admission(scratch).and_then(|()| prepared.load_for_runtime()) {
                 // The pool's lay shortened a fitted context by the chunks
                 // its tiles round to, and the load could not lay itself
                 // again at it: prepared again at the context it lays, so
@@ -1095,16 +1102,45 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) => {
-                    let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                    if narrower >= budgets.max_tokens {
-                        return Err(fault(Fault::FitShort(short)));
-                    }
+                Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
                     cut = Some(short);
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
-                Err(other) => return Err(fault(other)),
+                Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
+                    if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
+                {
+                    // The default picture budget must leave room for chat state.
+                    let reduced = (patch_rows / 2)
+                        .min(budgets.max_tokens)
+                        .max(PATCH_LATTICE_FLOOR);
+                    tracing::warn!(
+                        patch_rows,
+                        reduced,
+                        "reducing picture patches to fit device memory"
+                    );
+                    budgets.max_patches = Some(reduced);
+                }
+                Err(other) => {
+                    let mut error = fault(other);
+                    if let Error::DoesNotFit { detail, .. } = &mut error
+                        && memory.system_wide
+                        && memory.used > 0
+                    {
+                        let used = memory.used;
+                        let left = crate::store::accounting::capacity(
+                            memory.working_set,
+                            used,
+                            residency.device.budget,
+                        );
+                        *detail = format!(
+                            "At startup, {used} bytes of graphics memory were in use, leaving \
+                             {left} bytes for this load. If other apps are using the GPU, try \
+                             again when they are idle. {detail}"
+                        );
+                    }
+                    return Err(error);
+                }
             }
         };
         if let Some(short) = cut {
@@ -1200,6 +1236,7 @@ impl Engine for Metal {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: 0,
             },
             has_lora: true,
             pages_per_lane: false,
@@ -1209,9 +1246,6 @@ impl Engine for Metal {
             // first one's (one frame of prompts goes at a time).
             hold_for_arrivals: true,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)
@@ -1224,6 +1258,9 @@ impl Engine for Metal {
             // with any states the rings and the window buffer in its facts.
             windowed_state: shell.pool_ring().is_some(),
             rs_snapshots: crate::rs::snapshots(shell.trace()),
+            // A piece carries each picture's whole tower input and routes
+            // the rows it holds.
+            picture_row_cuts: true,
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -2609,12 +2646,8 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let trace = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
-            .trace(poem_ir::Platform::Metal);
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
@@ -2665,19 +2698,10 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let dep = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
-            .package
-            .trace(
-                &dep.model.id,
-                &dep.deploy,
-                &dep.name,
-                poem_ir::Platform::Metal,
-            )
+            .recorded(poem_ir::Platform::Metal)
             .expect("the miniature traces");
         let one = project_all_stages(&whole, &MeshPlan::new(1, 1, 1)).expect("one rank");
         let two = project_all_stages(&whole, &MeshPlan::new(1, 2, 1)).expect("two ranks");

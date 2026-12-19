@@ -125,9 +125,8 @@ detect_cuda_flavor() {
     PIE_FLAVOR_REASON="NVIDIA driver $driver supports CUDA 13"
     PIE_DETECTED_FLAVOR=cuda13.0
   else
-    # CUDA 12 builds (driver floor 525) were published through 0.4.x and are
-    # no longer: pie ships the 13 ABI only, which needs the r580 driver.
-    PIE_FLAVOR_REASON="NVIDIA driver $driver is older than 580 (CUDA 13 minimum; CUDA 12 builds are no longer published)"
+    # pie ships the CUDA 13 ABI only, which needs the r580 driver.
+    PIE_FLAVOR_REASON="NVIDIA driver $driver is below 580 (the CUDA 13 minimum)"
   fi
 }
 
@@ -232,12 +231,33 @@ done
 
 ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 
-# Python and JavaScript inferlets run under a language component per
-# language. Each archive extracts into `<prefix>/share/pie/languages/`
-# adjacent to `<prefix>/bin/` (`<exe_dir>/../share/pie/languages/`), so
-# Pie remains 100% stateless with no `~/.pie` directory.
+# What pie loads at run time lives in `<prefix>/share/pie/` adjacent to
+# `<prefix>/bin/` (`<exe_dir>/../share/pie/`), so Pie remains 100%
+# stateless with no `~/.pie` directory.
 PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
+
+# In the binary archive: the scheduling policies and the drivers
+# (`<name>.wasm`), the models (`<entry>.poem` and the `lib/` they load), and
+# the importers `ztensor import` reads a release by (`<family>.poem`).
+for kind in policies drivers models importers; do
+  step "Installing ${kind}"
+  if [ -d "${tmp}/share/pie/${kind}" ]; then
+    mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
+    cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
+      || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
+    ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
+  elif [ "$kind" = importers ]; then
+    detail "The archive carries no importers"
+  elif [ "$kind" = policies ]; then
+    warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
+  else
+    detail "The archive carries no ${kind}: this release has them in its binaries"
+  fi
+done
+
+# Python and JavaScript inferlets run under a language component per
+# language. Each archive extracts into `<prefix>/share/pie/languages/`.
 step "Installing Python and JavaScript support"
 for language in python javascript; do
   lang_url="${PIE_DOWNLOAD_BASE}/pie-language-${language}.tar.gz"
@@ -300,4 +320,5 @@ esac
 heading "Next steps"
 detail "pie --version && pie-server --version"
 detail "pie-doctor"
-detail "ztensor import ./checkpoint -o ./model.zt && pie-server ./model.zt"
+detail "ztensor import --arch <family>.poem -a size=... ./checkpoint -o ./model.zt"
+detail "pie-server --arch <family>.poem -a size=... --weights ./model.zt --driver chatml.wasm"

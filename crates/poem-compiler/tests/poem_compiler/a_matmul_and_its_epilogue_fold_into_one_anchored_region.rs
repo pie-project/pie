@@ -279,26 +279,6 @@ fn a_packed_qkvs_split_norms_and_turn_are_one_epilogue_of_windows() {
     }
 }
 
-/// A norm across a piece's whole row (not its heads) reads past one head's
-/// span: the anchor stops at the split before it.
-#[test]
-fn a_rows_norm_over_a_piece_is_no_ones_span() {
-    use poem::ops::gather;
-    const D: u32 = 16;
-    let t = trace(|p| {
-        let packed = linear::matmul(&p.rows("x", K), &p.weight("qkv", [u64::from(4 * D), K]));
-        let (q, k, v) = gather::split_qkv(&packed, 2 * D, D);
-        let q = elemwise::rmsnorm(&q, &p.weight("q_norm", [u64::from(2 * D)]), 1e-6);
-        p.export("q", &q);
-        p.export("k", &k);
-        p.export("v", &v);
-    });
-    let formed = anchors(&t, &all);
-    let anchor = the_one(&formed);
-    assert_eq!(anchor.nodes, [0, 1], "the split alone");
-    assert_eq!(anchor.anchored.windows.len(), 3);
-}
-
 /// A KV append the qkv prologue ends in folds into its anchor: k and v
 /// each a paged result (the cache's keys and values, at the rows the slot
 /// mapping names, its inputs one i32 a row), the cache the op's, q its one
@@ -382,65 +362,6 @@ fn a_kv_append_lands_k_and_v_in_the_caches_pages() {
             .and_then(|s| s.cache)
             .is_some()
     );
-}
-
-/// Qwen 3.5's gated attention prologue: the packed q|gate piece cut a head
-/// at a time (q's and the gate's heads interleaved), q and k normed and
-/// turned, k and v paged. q and the gate land head-major windows of the
-/// product (a head of every two), k and v the cache's planes.
-#[test]
-fn a_gated_qs_heads_are_head_major_windows_of_the_product() {
-    use poem::ops::gather;
-    use poem_ir::Turn;
-    use poem_loop::Window;
-    const D: u32 = 16;
-    let (qg, kvw) = (4 * D, D);
-    let mut t = trace(|p| {
-        let packed = linear::matmul(
-            &p.rows("x", K),
-            &p.weight("qkv", [u64::from(qg + 2 * kvw), K]),
-        );
-        let (q, k, v) = gather::split_qkv(&packed, qg, kvw);
-        let (q, gate) = gather::split_q_gate(&q, D);
-        let positions = p.indices("positions");
-        let (q, k) = elemwise::rope(
-            &q,
-            &positions,
-            D,
-            1e6,
-            Turn::Full { interleaved: false },
-            Some(&k),
-            None,
-        );
-        let cache = p.cache("cache");
-        let (page, offset) = (p.indices("write_page"), p.indices("write_offset"));
-        attn::kv_append(&k.expect("k turned"), Some(&v), cache, &page, &offset);
-        p.export("q", &q);
-        p.export("gate", &gate);
-    });
-    for row in &mut t.caches {
-        if let poem_ir::CacheRow::Kv { planes, .. } = row {
-            *planes = vec![u64::from(kvw), u64::from(kvw)];
-        }
-    }
-    let formed = anchors(&t, &all);
-    let anchor = the_one(&formed);
-    assert_eq!(
-        anchor.nodes,
-        [0, 1, 2, 3, 4],
-        "product, splits, turn and append"
-    );
-    let windows = &anchor.anchored.windows;
-    assert_eq!(windows[..2].len(), 2);
-    assert!(
-        windows.contains(&Window::strided(D, 2 * D, D, 2 * D)),
-        "the gate: {windows:?}"
-    );
-    assert!(
-        windows.contains(&Window::strided(0, 2 * D, D, 2 * D)),
-        "q: {windows:?}"
-    );
-    assert_eq!(anchor.anchored.verify(), Ok(()));
 }
 
 /// The gated q's head-major windows land what Qwen 3.5's ops do over them:

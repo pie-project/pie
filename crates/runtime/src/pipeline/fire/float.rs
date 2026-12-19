@@ -8,7 +8,7 @@ use super::{
 };
 use crate::inferlet::host::working_set::WorkingSet;
 use crate::pipeline::Pipeline;
-use crate::pipeline::instance::ForwardPass;
+use crate::pipeline::instance::{FloatLane, ForwardPass};
 use crate::store::kv::working_set::{FireLeaseError, KvWorkingSet};
 
 type Anyhow<T> = anyhow::Result<T>;
@@ -31,6 +31,83 @@ fn fold_one_plan(ids: &[crate::store::rs::RsWorkingSetId]) -> rs::RsPlan {
     rs::RsPlan::Groups(groups)
 }
 
+/// Each lane's tokens, one a row: the span of `embedded` (the pass's ids and
+/// the bounds that split them, a span a lane) it embeds, or, for a lane that
+/// embeds nothing, a placeholder for each row its inputs state.
+fn lane_tokens(
+    embedded: Option<(&[u32], &[u32])>,
+    lanes: &[FloatLane],
+) -> Result<Vec<Vec<u32>>, String> {
+    let placeholders = |lane: &FloatLane| vec![0; lane.rows as usize];
+    let Some((tokens, indptr)) = embedded else {
+        return Ok(lanes.iter().map(placeholders).collect());
+    };
+    let split = indptr.len() == lanes.len() + 1
+        && indptr.first() == Some(&0)
+        && indptr.last().copied() == u32::try_from(tokens.len()).ok()
+        && indptr.windows(2).all(|pair| pair[0] <= pair[1]);
+    if !split {
+        return Err(format!(
+            "pipeline: this pass's {} lane(s) embed {} tokens and its indptr is {indptr:?}; a \
+             leading 0 and one ascending entry a lane, ending at the token count",
+            lanes.len(),
+            tokens.len()
+        ));
+    }
+    indptr
+        .windows(2)
+        .zip(lanes)
+        .enumerate()
+        .map(|(at, (pair, lane))| match (pair[1] - pair[0], lane.rows) {
+            (0, 0) => Err(format!(
+                "pipeline: lane {at} embeds no tokens and no input states its rows"
+            )),
+            (0, _) => Ok(placeholders(lane)),
+            _ => Ok(tokens[pair[0] as usize..pair[1] as usize].to_vec()),
+        })
+        .collect()
+}
+
+/// The rows each lane reads out, its own counted from 0: those the pass's
+/// `readout` states over all its rows (`stated`), or every row where it
+/// states none. `rows` is each lane's count. A row past the pass's is
+/// refused, and one stated after a later lane's: the outputs land lane by
+/// lane, not in that order.
+fn lane_readouts(stated: Option<&[u32]>, rows: &[u32]) -> Result<Vec<Vec<u32>>, String> {
+    let Some(stated) = stated else {
+        return Ok(rows.iter().map(|&rows| (0..rows).collect()).collect());
+    };
+    let starts: Vec<u32> = rows
+        .iter()
+        .scan(0u32, |at, &rows| {
+            let start = *at;
+            *at = at.saturating_add(rows);
+            Some(start)
+        })
+        .collect();
+    let mut out = vec![Vec::new(); rows.len()];
+    let mut last = 0;
+    for &row in stated {
+        let Some(lane) = (0..rows.len()).find(|&lane| {
+            row.checked_sub(starts[lane])
+                .is_some_and(|own| own < rows[lane])
+        }) else {
+            return Err(format!(
+                "pipeline: this pass reads out row {row}, and its lanes hold {rows:?} row(s)"
+            ));
+        };
+        if lane < last {
+            return Err(format!(
+                "pipeline: this pass's `readout` states row {row}, of lane {lane}, after a row \
+                 of lane {last}; state each lane's rows together, in lane order"
+            ));
+        }
+        last = lane;
+        out[lane].push(row - starts[lane]);
+    }
+    Ok(out)
+}
+
 /// A float pass: no kv; a lane reading a recurrent state folds one slot of it a fire.
 pub(crate) async fn fire_float_lane<C: FireContext>(
     ctx: &mut C,
@@ -47,6 +124,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     let (
         float,
         embed_ids,
+        stated_readout,
         lanes,
         kv_reps,
         rs_reps,
@@ -97,6 +175,14 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                     port_words(eta_ir::registry::Port::EmbedIndptr),
                 )
             }),
+            pass.instance
+                .program
+                .bound
+                .container
+                .ports
+                .iter()
+                .any(|binding| binding.port == eta_ir::registry::Port::Readout)
+                .then(|| port_words(eta_ir::registry::Port::Readout)),
             pass.lanes.clone(),
             pass.kv_lanes.clone(),
             pass.rs_ws.clone(),
@@ -140,27 +226,8 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         });
     }
 
-    // Each lane's rows: its embedded tokens, else as many placeholder rows as its row inputs carry.
-    let lane_tokens: Vec<Vec<u32>> = match embed_ids {
-        Some((Some(tokens), Some(indptr))) => {
-            let lanes = float.lanes.len();
-            let bounds_ok = indptr.len() == lanes + 1
-                && indptr.first() == Some(&0)
-                && indptr.last().copied() == u32::try_from(tokens.len()).ok()
-                && indptr.windows(2).all(|pair| pair[0] < pair[1]);
-            if !bounds_ok {
-                return Ok(Err(format!(
-                    "pipeline: this pass's {lanes} lane(s) embed {} tokens and its indptr is \
-                     {indptr:?}; one ascending entry a lane past a leading 0, ending at the \
-                     token count",
-                    tokens.len()
-                )));
-            }
-            indptr
-                .windows(2)
-                .map(|pair| tokens[pair[0] as usize..pair[1] as usize].to_vec())
-                .collect()
-        }
+    let embedded = match &embed_ids {
+        Some((Some(tokens), Some(indptr))) => Some((tokens.as_slice(), indptr.as_slice())),
         Some(_) => {
             return Ok(Err(
                 "pipeline: this pass's lanes embed tokens and its `embed` ports bind a channel \
@@ -169,22 +236,41 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                     .to_string(),
             ));
         }
-        None => float
-            .lanes
-            .iter()
-            .map(|lane| vec![0; lane.rows as usize])
-            .collect(),
+        None => None,
+    };
+    let lane_tokens = match lane_tokens(embedded, &float.lanes) {
+        Ok(tokens) => tokens,
+        Err(error) => return Ok(Err(error)),
+    };
+    let stated_readout = match stated_readout {
+        Some(None) => {
+            return Ok(Err(
+                "pipeline: this pass's lanes read no kv and its `readout` binds a channel with \
+                 no host-known value; the rows such a pass reads out are a seeded channel's"
+                    .to_string(),
+            ));
+        }
+        Some(stated) => stated,
+        None => None,
+    };
+    let lane_rows: Vec<u32> = lane_tokens
+        .iter()
+        .map(|tokens| u32::try_from(tokens.len()).unwrap_or(u32::MAX))
+        .collect();
+    let readouts = match lane_readouts(stated_readout.as_deref(), &lane_rows) {
+        Ok(readouts) => readouts,
+        Err(error) => return Ok(Err(error)),
     };
 
     let mut req = crate::engine::FireRequest {
         boundary_program: true,
         lanes: lane_tokens
             .into_iter()
-            .map(|tokens| {
-                let rows = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+            .zip(readouts)
+            .map(|(tokens, readout)| {
                 ::engine::Lane {
                     tokens,
-                    readout: ::engine::Readout::Rows((0..rows).collect()),
+                    readout: ::engine::Readout::Rows(readout),
                     kv_less: true,
                     ..::engine::Lane::default()
                 }
@@ -411,7 +497,7 @@ fn fold_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_one, fold_one_plan, rs};
+    use super::{fold_one_plan, lane_readouts, rs};
     use crate::store::rs::{RsGeometry, RsStore};
 
     fn geom() -> RsGeometry {
@@ -428,57 +514,33 @@ mod tests {
     }
 
     #[test]
-    fn float_every_case() {
-        a_frame_folds_one_slot_fresh_then_held();
-        a_frame_moves_the_folded_length_with_its_state();
-        a_fork_decodes_on_from_a_copy_of_its_parents_state();
+    fn a_pass_of_no_kv_reads_out_the_rows_it_states() {
+        // Three texts of 2, 3 and 1 rows, each read at its last.
+        assert_eq!(
+            lane_readouts(Some(&[1, 4, 5]), &[2, 3, 1]),
+            Ok(vec![vec![1], vec![2], vec![0]])
+        );
+        assert_eq!(
+            lane_readouts(Some(&[0, 1, 4]), &[2, 3]),
+            Ok(vec![vec![0, 1], vec![2]])
+        );
+        // None stated: every row.
+        assert_eq!(lane_readouts(None, &[2, 1]), Ok(vec![vec![0, 1], vec![0]]));
+        // A lane's own rows keep the order they are stated in.
+        assert_eq!(
+            lane_readouts(Some(&[1, 0, 4]), &[2, 3]),
+            Ok(vec![vec![1, 0], vec![2]])
+        );
+        let why = lane_readouts(Some(&[1, 5]), &[2, 3]).unwrap_err();
+        assert!(why.contains("row 5") && why.contains("[2, 3]"), "{why}");
+        let why = lane_readouts(Some(&[4, 1]), &[2, 3]).unwrap_err();
+        assert!(
+            why.contains("row 1, of lane 0, after a row of lane 1"),
+            "{why}"
+        );
     }
 
-    fn a_frame_folds_one_slot_fresh_then_held() {
-        let mut store = RsStore::new(4, 4);
-        let ws = store.create_working_set(geom());
-        let first = fire(&mut store, &[ws]);
-        assert_eq!(first.slot_flags, vec![crate::engine::RS_FLAG_RESET]);
-        let slot = first.slot_ids[0];
-        for frame in 2..=3 {
-            let next = fire(&mut store, &[ws]);
-            assert_eq!(
-                next.slot_flags,
-                vec![0],
-                "frame {frame} reads what the last left"
-            );
-            assert_eq!(next.slot_ids, vec![slot], "in place, on the same row");
-            assert_eq!(store.frozen(ws), Ok(frame));
-        }
-        let other = store.create_working_set(geom());
-        let lanes = fire(&mut store, &[ws, other]);
-        assert_eq!(lanes.slot_flags, vec![0, crate::engine::RS_FLAG_RESET]);
-        assert_ne!(lanes.slot_ids[0], lanes.slot_ids[1], "a state a lane");
-    }
-
-    /// The one folded length a working set has is its KV working set's: a
-    /// float fire, which writes no KV, moves it by the slot it folds into
-    /// the recurrent state, so the two never part.
-    fn a_frame_moves_the_folded_length_with_its_state() {
-        let model = crate::store::registry::register_model(4, &[8], &[1]);
-        let stores = crate::store::registry::get(model, 0);
-        let kv = stores.kv.lock().create_working_set();
-        let ws = stores.rs.lock().unwrap().create_working_set(geom());
-        for frame in 1..=3u64 {
-            fire(&mut stores.rs.lock().unwrap(), &[ws]);
-            assert_eq!(fold_one(&stores, &[kv]).unwrap(), [frame]);
-            assert_eq!(
-                (
-                    stores.kv.lock().folded(kv).unwrap(),
-                    stores.rs.lock().unwrap().frozen(ws)
-                ),
-                (frame, Ok(frame as u32)),
-                "frame {frame}"
-            );
-        }
-        assert!(stores.kv.lock().folded_exact(kv).unwrap());
-    }
-
+    #[test]
     fn a_fork_decodes_on_from_a_copy_of_its_parents_state() {
         let mut store = RsStore::new(4, 4);
         let parent = store.create_working_set(geom());

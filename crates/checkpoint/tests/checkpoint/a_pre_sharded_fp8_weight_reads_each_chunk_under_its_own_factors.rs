@@ -59,8 +59,8 @@ fn a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors() {
         .flat_map(|block_row| (0..COLS / 128).map(move |block_col| factor(block_row, block_col)))
         .flat_map(f32::to_le_bytes)
         .collect();
-    let mut writer =
-        ztensor::Writer::create(dir.path().join("model.zt")).expect("the container opens");
+    let mut writer = crate::release::Release::create(dir.path().join("model.safetensors"))
+        .expect("the release opens");
     writer
         .add(
             "qkv.weight",
@@ -77,7 +77,7 @@ fn a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors() {
             &factors,
         )
         .expect("the factors land");
-    writer.finish().expect("the container closes");
+    writer.finish().expect("the release is written");
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
 
     let bf16 = Encoding::Raw(DType::Bf16);
@@ -103,6 +103,10 @@ fn a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors() {
             ),
         ],
         groups: Vec::new(),
+        // The release states its codes scaled by their block factors.
+        factors: [("qkv.weight", "qkv.weight_scale_inv")]
+            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
+            .into(),
     };
 
     for streamed in [false, true] {

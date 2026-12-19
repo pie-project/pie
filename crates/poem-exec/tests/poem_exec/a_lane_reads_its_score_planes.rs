@@ -7,7 +7,7 @@ use poem_compiler::{Budget, Budgets, DeviceProfile, compile_axes};
 
 #[test]
 fn a_lane_reads_its_score_planes() {
-    let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
+    let row = poem_compiler::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
         .expect("the catalog lists Qwen3-0.6B");
     let trace = row.trace(Platform::Metal);
     let compiled = compile_axes(

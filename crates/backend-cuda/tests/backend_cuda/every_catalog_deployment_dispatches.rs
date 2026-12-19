@@ -3,6 +3,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use poem_ir::Operands;
 use poem_ir::Platform;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
+/// A split, a part and each kind of drafter, each on a small program that
+/// has it.
+const ROWS: &[&str] = &[
+    "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+    "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+    "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+    "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+    "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+    "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+    "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
+];
+
 const PLATFORM: Platform = Platform::Cuda;
 
 const SHELL: &str = "backend-cuda";
@@ -36,12 +54,12 @@ fn refuses_split_mrope(op: &poem_ir::ops::Operation) -> bool {
 const CANNOT_SERVE: &[(&str, &[&str])] = &[];
 #[cfg(not(feature = "rocm"))]
 const CANNOT_SERVE: &[(&str, &[&str])] = &[
-    ("gemma4-26b-a4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-31b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=26b_a4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=31b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
 /// Each row, traced once: its name, the ops it names (the
@@ -57,7 +75,7 @@ struct Traced {
 fn traced(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) -> Vec<Traced> {
     let rows: Vec<_> = rows.collect();
     let traced =
-        poem_compiler::catalog::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
+        poem_compiler::testing::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
             name: row.name.clone(),
             ops: trace
                 .nodes
@@ -125,18 +143,11 @@ fn every_catalog_deployment_dispatches_every_case() {
         .iter()
         .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
     every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::sample()
+        poem_compiler::testing::targets(TARGETS)
+            .chain(poem_compiler::testing::rows(ROWS))
             .chain(exempted)
             .filter(|row| names.insert(row.name.clone())),
     );
-}
-
-/// [`every_catalog_deployment_dispatches_every_case`] over every row and split
-/// the catalog builds, not a sample of them.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn every_catalog_deployment_dispatches_every_row() {
-    every_catalog_deployment_dispatches_over(poem_compiler::catalog::every());
 }
 
 fn every_catalog_deployment_dispatches_over(

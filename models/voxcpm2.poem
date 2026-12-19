@@ -1,73 +1,44 @@
-# VoxCPM2 (`openbmb/VoxCPM2`): hierarchical continuous-latent TTS with 28-layer
-# MiniCPM causal GQA base LM (`base_lm.*`), FSQ latent bottleneck (`fsq_layer`),
-# 8-layer no-RoPE residual acoustic LM (`residual_lm.*`), stop predictor,
-# 12-layer local audio feature encoder (`feat_encoder.*`), and 12-layer local
-# DiT flow-matching estimator (`feat_decoder.estimator.*`).
+# VoxCPM2 as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A MiniCPM causal base LM with an FSQ bottleneck and stop head, a
+# residual acoustic LM, a local feature encoder and a local DiT flow-matching
+# estimator, each its own reading. Their projections state no dtype: the
+# deployment's precisions hold them.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add", "sinusoid")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add", "sinusoid")
+load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/audio_schedules.poem", "falling_sway_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>", "</s>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "</s>"]])
-
-SPECS = [
-    spec(
-        "voxcpm2",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "voxcpm2",
-        layers = 28,
-        vocab = 73448,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 6144,
-        fsq_dim = 512,
-        res_layers = 8,
-        feat_dim = 64,
-        dit_dim = 1024,
-        dit_heads = 16,
-        dit_kv_heads = 2,
-        dit_head_dim = 128,
-        dit_ffn = 4096,
-        enc_layers = 12,
-        dit_layers = 12,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-    spec(
-        "voxcpm2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "voxcpm2",
-        layers = 2,
-        vocab = 4096,
-        hidden = 512,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 1024,
-        fsq_dim = 128,
-        res_layers = 2,
-        feat_dim = 64,
-        dit_dim = 256,
-        dit_heads = 4,
-        dit_kv_heads = 2,
-        dit_head_dim = 64,
-        dit_ffn = 512,
-        enc_layers = 2,
-        dit_layers = 2,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-]
+# VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
+# span between specials, bytes it cannot spell as `<0xNN>` pieces, and each
+# piece of CJK characters encoded as its characters' pieces (the release's
+# `tokenization_voxcpm2.py`); 73440 pieces, the audio markers among them,
+# then its chat markers.
+#
+# Literal marker text in a prompt (`<|audio_start|>`) is encoded as plain
+# text, unlike the release, whose `tokenizer_config.json` makes the markers
+# whole tokens: a prompt reaches them by name. `bos` is what the release's
+# `tokenizer.json` puts before a text; OpenBMB's own inference code does not
+# add it, so nothing wraps a text by role for this model.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 73448,
+    prepend = "always",
+    unk_id = 0,
+    split_cjk = True,
+    roles = {"bos": "<s>"},
+    specials = {
+        "<s>": 1,
+        "</s>": 2,
+        "<|audio_start|>": 101,
+        "<|audio_end|>": 102,
+        "<|ref_audio_start|>": 103,
+        "<|ref_audio_end|>": 104,
+        "<|im_end|>": 73440,
+        "<|im_start|>": 73441,
+    },
+)
 
 # Submodules: causal GQA layer (with or without RoPE), bidirectional GQA layer
 # for local feature encoder and DiT estimator, FSQ bottleneck, and time MLP.
@@ -244,86 +215,66 @@ def feat_decoder(c, dt):
 
     return module(s, forward)
 
-# Root model: VoxCPM2.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def voxcpm2(c, kv_dt = None):
+    """The model of dimensions `c`, its kv rows kept at `kv_dt`, the
+    deployment's kv dtype where None."""
+    # The weights stating no dtype the deployment's precisions hold; its kv
+    # rows are kept at its kv dtype.
+    dt = None
     s = struct(
-        base = base_lm(c, dt, deploy.kv),
-        res = residual_lm(c, dt, deploy.kv),
+        tokenizer = TOKENIZER,
+        base = base_lm(c, dt, kv_dt),
+        res = residual_lm(c, dt, kv_dt),
         enc = feat_encoder(c, dt),
         dec = feat_decoder(c, dt),
     )
 
     def forward(s, inputs):
-        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode"])
+        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule"])
         switch("stream", ["text", "audio", "cls"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide.
+        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
         s.dec(reading("feat_decode"))
 
-    return module(s, forward)
+    return program(s, forward)
 
-def checkpoints(m):
-    c = m.spec
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # VoxCPM2 (`openbmb/VoxCPM2`): hierarchical continuous-latent TTS.
+    "2b": struct(
+        layers = 28,
+        vocab = 73448,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 6144,
+        fsq_dim = 512,
+        res_layers = 8,
+        feat_dim = 64,
+        dit_dim = 1024,
+        dit_heads = 16,
+        dit_kv_heads = 2,
+        dit_head_dim = 128,
+        dit_ffn = 4096,
+        enc_layers = 12,
+        dit_layers = 12,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def config(size = "2b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("VoxCPM2", SIZES, size, overrides = overrides)
 
-    def read_stack(reads, layers, norm, pfx):
-        for l, layer in enumerate(layers):
-            p = lambda leaf: "{}layers.{}.{}".format(pfx, l, leaf)
-            reads.read(layer.attn_norm.w, p("input_layernorm.weight"))
-            reads.read(layer.q, p("self_attn.q_proj.weight"))
-            reads.read(layer.k, p("self_attn.k_proj.weight"))
-            reads.read(layer.v, p("self_attn.v_proj.weight"))
-            reads.read(layer.o, p("self_attn.o_proj.weight"))
-            reads.read(layer.mlp_norm.w, p("post_attention_layernorm.weight"))
-            reads.read(layer.mlp.gate, p("mlp.gate_proj.weight"))
-            reads.read(layer.mlp.up, p("mlp.up_proj.weight"))
-            reads.read(layer.mlp.down, p("mlp.down_proj.weight"))
-        reads.read(norm.w, pfx + "norm.weight")
-
-    def read(reads, m):
-        reads.read(m.base.embed, "base_lm.embed_tokens.weight")
-        read_b(reads, m.base.enc_to_lm, "enc_to_lm_proj")
-        read_stack(reads, m.base.layers, m.base.norm, "base_lm.")
-        read_b(reads, m.base.fsq_in, "fsq_layer.in_proj")
-        read_b(reads, m.base.fsq_out, "fsq_layer.out_proj")
-        read_b(reads, m.base.stop_proj, "stop_proj")
-        reads.read(m.base.stop_head, "stop_head.weight")
-        read_b(reads, m.base.lm_to_dit, "lm_to_dit_proj")
-
-        read_b(reads, m.res.fusion, "fusion_concat_proj")
-        read_stack(reads, m.res.layers, m.res.norm, "residual_lm.")
-        read_b(reads, m.res.res_to_dit, "res_to_dit_proj")
-
-        read_b(reads, m.enc.in_proj, "feat_encoder.in_proj")
-        st = "feat_encoder.special_token"
-        reads.read_expr(m.enc.special_token, src(st).transmute([1, c.dit_dim], stored(st)))
-        read_stack(reads, m.enc.layers, m.enc.norm, "feat_encoder.encoder.")
-
-        read_b(reads, m.dec.in_proj, "feat_decoder.estimator.in_proj")
-        read_b(reads, m.dec.cond_proj, "feat_decoder.estimator.cond_proj")
-        read_b(reads, m.dec.time_mlp.linear_1, "feat_decoder.estimator.time_mlp.linear_1")
-        read_b(reads, m.dec.time_mlp.linear_2, "feat_decoder.estimator.time_mlp.linear_2")
-        read_b(reads, m.dec.delta_time_mlp.linear_1, "feat_decoder.estimator.delta_time_mlp.linear_1")
-        read_b(reads, m.dec.delta_time_mlp.linear_2, "feat_decoder.estimator.delta_time_mlp.linear_2")
-        read_stack(reads, m.dec.layers, m.dec.norm, "feat_decoder.estimator.decoder.")
-        read_b(reads, m.dec.out_proj, "feat_decoder.estimator.out_proj")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("base_lm.embed_tokens.weight") and has("feat_decoder.estimator.out_proj.weight") and has("residual_lm.norm.weight"),
-            states = {
-                "feat_dim": c.feat_dim,
-                "residual_lm_num_layers": c.res_layers,
-                "scalar_quantization_latent_dim": c.fsq_dim,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "2b", kv_dtype = None, **overrides):
+    """VoxCPM2 of the size `size` names (`SIZES`), its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return voxcpm2(config(size = size, **overrides), getattr(dtype, kv_dtype) if kv_dtype != None else None)

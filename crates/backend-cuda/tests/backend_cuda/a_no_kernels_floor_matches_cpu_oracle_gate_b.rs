@@ -3,7 +3,8 @@
 //! Phase K0b Gate B End-to-End Parity Test on L40S GPU:
 //! Verifies `--no-kernels` Reference Floor (`Knobs::no_kernels = true`, 0
 //! `Binding::Pack` covers) against the single ground-truth `backend-cpu` oracle
-//! across prefill + decode steps on `qwen3-micro-text` and `qwen4-micro`,
+//! across prefill + decode steps on `qwen3(layers=2,size=0p6b)` and `qwen4(size=micro)`
+//! (a size the test adds),
 //! asserting Gate B `min_row_cos >= 0.9995` (bf16).
 
 use std::collections::HashMap;
@@ -88,7 +89,84 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt()).max(1e-30)
 }
 
-fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_cos: f64) {
+/// Qwen 4's graph at toy widths, its layers the real model's kinds: a size
+/// the test adds to the family's `SIZES`.
+const QWEN4_MICRO: &str = r#"
+SIZES["micro"] = struct(
+    layers = 4,
+    vocab = 256,
+    hidden = 64,
+    attn_every = 2,
+    q_heads = 4,
+    kv_heads = 2,
+    head_dim = 64,
+    rotary_dim = 16,
+    theta = 10000000.0,
+    yarn_native = 262144,
+    k_heads = 2,
+    v_heads = 4,
+    k_dim = 16,
+    v_dim = 16,
+    conv_kernel = 4,
+    streams = 4,
+    lowrank = 16,
+    experts = 8,
+    top_k = 2,
+    inter = 32,
+    shared_inter = 32,
+    ple_layer = 2,
+    ple_heads_per_ngram = 2,
+    ple_ngram = 3,
+    ple_base_vocab = 1000,
+    ple_divisible_by = 128,
+    ple_split_parts = 128,
+    ple_seed = 1234,
+    ple_conv_kernel = 4,
+    index_heads = 2,
+    index_head_dim = 16,
+    index_budget = 32,
+    index_ratio = 4,
+    eos = 3,
+    norm_eps = 1e-6,
+    mrope_sections = [4, 2, 2],
+    draft_depth = 2,
+    vision_depth = 1,
+    vision_hidden = 64,
+    vision_heads = 2,
+    vision_inter = 128,
+    vision_patch = 16,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_grid_side = 4,
+    vision_theta = 10000.0,
+    vision_norm_eps = 1e-6,
+)
+"#;
+
+/// The trace of `qwen4(size=micro)`, [`QWEN4_MICRO`] added to the family
+/// held in memory.
+fn qwen4_micro() -> Trace {
+    use poem_compiler::catalog::{Deployment, one_rank, open_spelled};
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    let family = std::fs::read_to_string(models.join("qwen4.poem")).expect("the family is read");
+    files.retain(|(name, _)| name != "qwen4.poem");
+    files.push(("qwen4.poem".to_string(), family + QWEN4_MICRO));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    let program =
+        open_spelled(&source, "qwen4(size=micro)").unwrap_or_else(|why| panic!("{}", why.0));
+    Deployment::of_target(program, one_rank(Dtype::Bf16, Dtype::Bf16))
+        .unwrap_or_else(|why| panic!("{}", why.0))
+        .trace(Platform::Cuda)
+}
+
+fn verify_model_gate_b(
+    model_name: &str,
+    base_trace: Trace,
+    prompt: &[u32],
+    next_tok: u32,
+    min_e2e_cos: f64,
+) {
     let dir = std::env::temp_dir().join(format!(
         "pie-k0b-gate-b-{model_name}-{}",
         std::process::id()
@@ -98,8 +176,6 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
     let _scratch = Scratch(dir.clone());
     let ckpt = dir.join(format!("{model_name}.zt"));
 
-    let base_trace =
-        poem_compiler::catalog::trace_of(model_name, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
     let weights = generate_weights(&ckpt, &base_trace);
 
     let source = ztensor::Source::open(&ckpt).expect("open checkpoint");
@@ -267,10 +343,17 @@ fn verify_model_gate_b(model_name: &str, prompt: &[u32], next_tok: u32, min_e2e_
 
 #[test]
 fn a_no_kernels_floor_matches_cpu_oracle_gate_b() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
-    verify_model_gate_b("qwen3-micro-text", &[7, 13, 19, 29], 41, 0.9999);
-    verify_model_gate_b("qwen38-flash-next-micro", &[5, 11, 17, 23], 37, 0.999);
+    let qwen3 = "qwen3(layers=2,size=0p6b)";
+    let trace = poem_compiler::catalog::trace_of(qwen3, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    verify_model_gate_b(qwen3, trace, &[7, 13, 19, 29], 41, 0.9999);
+    verify_model_gate_b(
+        "qwen4(size=micro)",
+        qwen4_micro(),
+        &[5, 11, 17, 23],
+        37,
+        0.999,
+    );
 }

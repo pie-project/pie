@@ -418,17 +418,6 @@ fn compile(cfg: &Config, cache: &Cache, trace: &Trace, plan: &Plan, levers: &str
     Ok(dir.join("out"))
 }
 
-/// The steps a request of `trace`'s generative schedule denoises over (1 where it pins none).
-fn schedule_steps(trace: &Trace) -> u32 {
-    poem_compiler::catalog::repository()
-        .parse(&trace.name)
-        .and_then(|m| m.try_generative().ok().flatten())
-        .and_then(|g| g.schedule)
-        .map_or(1, |s| {
-            u32::try_from(s.pinned_sigmas.len()).unwrap_or(1).max(1)
-        })
-}
-
 /// A stream model's programs, compiled on load into the cache unless it holds them: each reading
 /// of the trace's `reading` switch the stream compiler lowers, linked for the engine's fabric.
 /// Returns each program's directory and link; `None` where no reading is a stream reading. A
@@ -455,8 +444,9 @@ pub fn stream_programs(
         .map_err(io(&cache.root))?;
     let mut names = Vec::new();
     let mut hasher = blake3::Hasher::new();
-    // the readings' programs chosen together: the cheapest request of those that place together
-    let mut wanted = stream::wanted(trace, rows, voxels, schedule_steps(trace));
+    // the readings' programs chosen together: the cheapest request of those that place together,
+    // one denoising step (how many a request takes is its guest's to choose)
+    let mut wanted = stream::wanted(trace, rows, voxels, 1);
     // the annealer, where the config asks (its placement in the files hashed below)
     for w in &mut wanted {
         w.o.anneal = anneal(cfg);

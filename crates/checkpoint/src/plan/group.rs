@@ -47,6 +47,7 @@ fn compile_one(
         alignment: contract.alignment,
         tensors: group.tensors.clone(),
         groups: Vec::new(),
+        factors: contract.factors.clone(),
     };
 
     let template = compile_instance(metadata, &sub, target, 0, group)?;

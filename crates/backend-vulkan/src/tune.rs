@@ -86,7 +86,7 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Vulkan);
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract =
         poem::import::own_contract(&source, &trace.params, row.deploy.tp, Platform::Vulkan)
             .map_err(|e| e.to_string())?;

@@ -113,7 +113,7 @@ pub fn curated_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            let candidate = ancestor.join("inferlets");
+            let candidate = ancestor.join("examples");
             if candidate.join("Cargo.toml").is_file() {
                 roots.push(candidate);
                 break;

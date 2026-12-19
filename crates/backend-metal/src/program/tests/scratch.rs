@@ -2,6 +2,7 @@ use super::{
     Attach, CHUNK, ChannelId, Context, Extents, Fired, GUEST_CHUNKS, GeometryClass, Plane, Pools,
     PortMask, ProgramId, ProgramRegistration, session, slots_for,
 };
+use std::collections::BTreeMap;
 
 use eta_compiler::codegen::metal::{StepKind, streamed_temporary_needs};
 use eta_compiler::codegen::program::{Backend, emit_program};
@@ -169,34 +170,48 @@ fn register(plane: &mut Plane, context: &Context, bound: &BoundTrace) -> Program
 
 #[test]
 fn streamed_argmax_after_reshape_fits_and_reads_every_row() {
-    check_reshaped_rows(8, StepKind::Argmax);
+    let eight = check_reshaped_rows(32, StepKind::Argmax, 8, -1.0);
+    let twenty_four = check_reshaped_rows(32, StepKind::Argmax, 24, 1.0);
+    assert_eq!(eight, twenty_four, "more copies need the same modules");
 }
 
 #[test]
 fn streamed_sum_after_reshape_fits_and_reads_every_row() {
-    check_reshaped_rows(1025, StepKind::Reduce);
+    check_reshaped_rows(1025, StepKind::Reduce, 0, 1.0);
 }
 
-fn check_reshaped_rows(width: u32, kind: StepKind) {
+/// The rows a reshape hands a streamed `kind` step are each read, beside
+/// `copies` top-k taps of the input scaled `(i / 2 + 2) * sign`, alternating
+/// in sign, whose regions share one module a form: each reads its own scale
+/// through its binding table. Returns the modules' entries.
+fn check_reshaped_rows(width: u32, kind: StepKind, copies: usize, sign: f32) -> Vec<String> {
     const ROWS: u32 = 128;
     let Ok(context) = Context::bind() else {
         eprintln!("skipping: no Metal device");
-        return;
+        return Vec::new();
     };
     let argmax = kind == StepKind::Argmax;
     let input = Channel::seeded([ROWS * width], dtype::f32);
     input.note_host_put();
     let output = Channel::new([ROWS], if argmax { dtype::i32 } else { dtype::f32 });
+    let taps = [2, 20].map(|k| Channel::new([ROWS, k], dtype::f32).capacity(copies.max(1) as u32));
+    let scales = (0..copies).map(|i| (i / 2 + 2) as f32 * sign * [1.0, -1.0][i % 2]);
     let mut builder = Builder::new(width, 256);
     builder.stage(Stage::Epilogue, || {
         // Two leading dimensions keep the view and reduction in one region.
-        let rows = reshape(input.take(), [16, 8, width]);
+        let values = input.take();
+        let rows = reshape(&values, [16, 8, width]);
         let result = if argmax {
             reduce_argmax(rows)
         } else {
             reduce_sum(rows)
         };
         output.put(reshape(result, [ROWS]));
+        for scale in scales.clone() {
+            let scores = reshape(&values, [ROWS, width]) * scale;
+            taps[0].put(top_k(&scores, 2).0);
+            taps[1].put(top_k(&scores, 20).0);
+        }
     });
     let trace = builder.build().unwrap();
     let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
@@ -209,6 +224,18 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         .find(|region| region.steps.iter().any(|step| step.kind == kind))
         .expect("the streamed step compiles");
     let plan = &compiled.plans[0];
+    use eta_compiler::plan::{LibraryOp::TopK, RegionKind::Library};
+    let mut top_k = 0;
+    let mut modules = BTreeMap::new();
+    for r in compiled.stages[0].regions.iter() {
+        if !r.steps.is_empty() {
+            let first = modules.entry(r.module.entry().into()).or_insert(&r.module);
+            assert!(std::sync::Arc::ptr_eq(first, &r.module));
+            top_k += usize::from(plan.fused[r.region_index as usize].kind == Library(TopK));
+        }
+    }
+    assert_eq!(top_k, 2 * copies);
+    let module_names = modules.into_keys().collect();
     let extents = Extents::default();
     let descs = eta_exec::describe_launched(plan, &extents, |_| true).unwrap();
     let steps = region.steps.iter().map(|step| (step.kind, step.input));
@@ -234,7 +261,11 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         instance: &instance,
         rings: &rings,
     };
-    let mut values = vec![0.0_f32; (ROWS * width) as usize];
+    // Off the argmax, every value is the floor: positive, so a tap scaled
+    // below zero ranks the floor first and its expected scores are the
+    // floor's alone.
+    let floor = if argmax { 0.5_f32 } else { 0.0 };
+    let mut values = vec![floor; (ROWS * width) as usize];
     let mut expected = Vec::new();
     for row in 0..ROWS {
         let index = row % (width - 1);
@@ -263,8 +294,26 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         .unwrap();
     let fired = plane.fire(&context, instance, Attach::Epilogue).unwrap();
     assert_eq!(fired, Fired::Committed);
-    let actual = plane.instance_mut(instance).unwrap().take(1).unwrap();
+    let instance = plane.instance_mut(instance).unwrap();
+    let actual = instance.take(1).unwrap();
     assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+    // Each channel exposes the stage's final write.
+    if let Some(scale) = scales.clone().next_back() {
+        for (channel, k) in [(2, 2), (3, 20)] {
+            let expected: Vec<_> = (0..ROWS)
+                .flat_map(|row| {
+                    let mut scores = vec![floor * scale; k];
+                    if scale > 0.0 {
+                        scores[..2].copy_from_slice(&[(row + 2) as f32 * scale, scale]);
+                    }
+                    scores
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            assert_eq!(instance.take(channel).unwrap(), Some(expected));
+        }
+    }
+    module_names
 }
 
 /// A prompt's scoring epilogue, as the compat inferlet writes it: each
@@ -275,7 +324,7 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
 /// vocabulary: a long prompt's pass fits the segment its run lies in.
 #[test]
 fn a_scoring_epilogue_writes_no_plane_of_its_vocabulary() {
-    // Qwen3.6's and GigaChat4's vocabularies, and a short and a long pass.
+    // Vocabularies of 248,320 and 128,256, and a short and a long pass.
     for vocab in [248_320u32, 128_256] {
         for read in [40u32, 512] {
             let Some(scratch) = score_scratch(vocab, read) else {

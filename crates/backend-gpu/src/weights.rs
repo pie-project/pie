@@ -6,10 +6,8 @@ use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_streaming};
-use checkpoint::serving::Stamp;
 use checkpoint::types::{ScaleForm, TensorId};
 use engine::load::Tiers;
 use poem_ir::{Dtype, Trace};
@@ -205,8 +203,6 @@ impl<B: GpuApi> Weights<B> {
         streamed: &[usize],
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
-
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -878,52 +874,6 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
                   text stated the order outright, in which case it is the text that has to ask",
         }),
     }
-}
-
-fn mesh_free(mut deployment: &str) -> &str {
-    loop {
-        if let Some((base, rest)) = deployment.rsplit_once("-pp")
-            && let Some((stage, total)) = rest.split_once("of")
-            && !stage.is_empty()
-            && !total.is_empty()
-            && stage.bytes().all(|b| b.is_ascii_digit())
-            && total.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-tp")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-ep")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        return deployment;
-    }
-}
-
-pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let artifact = match serve::stamp_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
-
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    let wanted = Stamp::of(backend, mesh_free(deployment));
-    artifact
-        .check(&wanted)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 
 #[derive(Debug, Clone, Copy)]

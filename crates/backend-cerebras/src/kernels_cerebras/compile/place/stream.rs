@@ -127,10 +127,7 @@ mod tests {
     use crate::kernels_cerebras::compile::stream::build::Program;
 
     fn trace(name: &str) -> poem_ir::Trace {
-        poem_compiler::catalog::repository()
-            .parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     /// `p` placed by the placer pinned to it, emitted: every file the same; its links sorted
@@ -171,7 +168,7 @@ mod tests {
     /// clean but hangs the chip): flux2-mini's denoise with a K / V column's foot on a unit.
     #[test]
     fn blocks_that_share_a_pe_are_refused() {
-        let t = trace("flux2-mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let s = crate::kernels_cerebras::compile::stream::shape_of(&t, "denoise", 16).unwrap();
         let p = crate::kernels_cerebras::compile::stream::build::program(&t, s, true).unwrap();
         let pr = super::problem(&p.stream, &p.stream.wiring()).unwrap();
@@ -199,7 +196,7 @@ mod tests {
     /// denoise (one and three bands) and Qwen3-0.6B's decode units.
     #[test]
     fn the_pinned_placement_is_the_stream_program() {
-        let t = trace("flux2-mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let s = crate::kernels_cerebras::compile::stream::shape_of(&t, "denoise", 64).unwrap();
         same(
             &crate::kernels_cerebras::compile::stream::build::program(&t, s, true).unwrap(),
@@ -222,7 +219,7 @@ mod tests {
         .unwrap();
         same(&p, "flux2-mini denoise in 38 columns");
         // (as `stream::compile_decode` builds it: a row a step, 64 positions)
-        let t = trace("qwen3-0.6b-bf16-kv-bf16");
+        let t = trace("qwen3(size=0p6b)-bf16-kv-bf16");
         let classes = poem_compiler::spatial::layer::stream::decode_classes(&t, 1);
         let mut s =
             crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
@@ -240,6 +237,6 @@ mod tests {
             crate::kernels_cerebras::compile::floorplan::stream::Bounds::system(),
         )
         .unwrap();
-        same(&p, "qwen3-0.6b units");
+        same(&p, "qwen3(size=0p6b) units");
     }
 }

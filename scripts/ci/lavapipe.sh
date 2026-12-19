@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The engine end to end without a GPU: a random-weight miniature of Qwen3.5
+# (`qwen35.poem` at the widths its arguments state over its 0.8B)
 # served by `pie` on Mesa's lavapipe (CPU Vulkan), then the inferlet library
 # corner cases, one compat API call, and — when PIE_LANGUAGES_DIR
 # holds the two pie-language-*.tar.gz — a Python and a JavaScript inferlet.
@@ -16,7 +17,7 @@ mkdir -p "$work/cache"
 port=${PIE_LAVAPIPE_PORT:-28419}
 ctrl_port=$((port + 1))
 worker_port=$((port + 2))
-ws="ws://127.0.0.1:$port/v1/ws"
+ws="ws://127.0.0.1:$port/_pie/ws"
 http="http://127.0.0.1:$port"
 
 echo "== a random-weight snapshot"
@@ -27,17 +28,19 @@ python3 scripts/tiny_qwen35.py "$work/snapshot" "${tok[@]}"
 echo "== pie daemons + thin client + ztensor ($engine engine)"
 cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build --release -p pie-worker --features "$engine"
+bash scripts/build-policies.sh  # the worker and controller load them from policies/target/components
+bash scripts/build-drivers.sh   # the route below serves chatml from drivers/target/wasm32-wasip3/release
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
 worker=./target/release/pie-worker
 pie=./target/release/pie
 ztensor=./target/release/ztensor
 echo "== inferlets (wasm32-wasip3)"
-(cd inferlets && cargo build -q --release -p text-completion -p naive-baseline)
+(cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
-"$ztensor" import "$work/snapshot" --platform "$engine" --deployment qwen35-tiny-u4g64-kv-bf16 --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 -a trunk_dtype=u4g64 "$work/snapshot" --out "$artifact"
 
 lang_toml=""
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
@@ -63,7 +66,9 @@ cat > "$work/config.toml" <<TOML
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "$artifact"
+arch = "qwen35.poem"
+args = { size = "d0p8b", vision = false, hidden = 256, layers = 4, q_heads = 4, head_dim = 64, rotary_dim = 32, k_heads = 4, v_heads = 8, inter = 512, trunk_dtype = "u4g64" }
+weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
 $lang_toml
@@ -76,6 +81,8 @@ budget_device = "1GiB"
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+[routes]
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
 TOML
 
 echo "== serve on lavapipe"
@@ -95,22 +102,22 @@ for _ in $(seq 1 300); do
 done
 grep -q "Cluster runtime ready" "$work/serve.log" || { echo "the server did not come up"; tail -20 "$work/serve.log"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 for _ in $(seq 1 30); do
-  curl -fsS "$http/v1/models" 2>/dev/null | grep -q '"id"' && break
+  curl -fsS "$http/_pie/health" 2>/dev/null | grep -q ok && break
   sleep 0.5
 done
-curl -fsS "$http/v1/models" | grep -q '"id"' || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
+curl -fsS "$http/_pie/health" | grep -q ok || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 
 echo "== corners"
 PIE_CORNERS_FIXTURE=1 node tests/browser/tools/native.mjs "$ws" | grep -v "^RESULT" | cut -c1-160
-echo "== compat API: one chat completion through the built-in inferlet"
+echo "== compat API: one chat completion through the route's driver"
 curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"chat_template_kwargs":{"enable_thinking":false}}' \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["role"]=="assistant", r; print("chat completion:", json.dumps(r["choices"][0]["message"])[:120])'
 
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
   echo "== a Python and a JavaScript inferlet, uploaded live over WebSocket"
-  "$pie" -c "$work/config.toml" install inferlets/text-completion-py/main.py
-  "$pie" -c "$work/config.toml" install inferlets/text-completion-js/index.js
+  "$pie" -c "$work/config.toml" install examples/text-completion-py/main.py
+  "$pie" -c "$work/config.toml" install examples/text-completion-js/index.js
   for name in text-completion-py text-completion-js; do
     uv run --project packages/python/client python scripts/ci/launch.py "$ws" "$name" | tee /dev/stderr | grep -q '^ok' || exit 1
   done

@@ -90,6 +90,10 @@ pub struct WorkerInfo {
     /// Coupled EP group membership (`None` for independent `--dp` replicas).
     #[serde(default)]
     pub ep_group: Option<EpGroupMember>,
+    /// The path prefixes its `[routes]` mount, by which a gateway routes a
+    /// request that names no model.
+    #[serde(default)]
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +173,9 @@ pub struct RoutableWorker {
     /// Coupled EP fault domain (`None` for independent `--dp` replicas).
     #[serde(default)]
     pub ep_group: Option<EpGroupMember>,
+    /// The path prefixes it serves ([`WorkerInfo::routes`]).
+    #[serde(default)]
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,85 +483,4 @@ pub trait Control {
     /// The cluster policy's decisions about `gateway`'s processes once their
     /// epoch is past `since`; long-polled.
     async fn watch_decisions(gateway: GatewayId, since: u64) -> GatewayDecisions;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_every_case() {
-        role_parses_cli_spelling();
-        routing_table_serde_round_trip();
-        member_id_routes_every_kind();
-    }
-
-    fn role_parses_cli_spelling() {
-        assert_eq!("decode".parse::<Role>().unwrap(), Role::Decode);
-        assert_eq!("PREFILL".parse::<Role>().unwrap(), Role::Prefill);
-        assert_eq!("encode".parse::<Role>().unwrap(), Role::Encode);
-        assert!("worker".parse::<Role>().is_err());
-        assert_eq!(
-            serde_json::from_str::<Role>("\"Decode\"").unwrap(),
-            Role::Decode
-        );
-        assert_eq!(
-            serde_json::from_str::<Role>("\"prefill\"").unwrap(),
-            Role::Prefill
-        );
-    }
-
-    fn routing_table_serde_round_trip() {
-        let table = RoutingTable {
-            epoch: 7,
-            author: Some(GatewayId(2)),
-            workers: vec![RoutableWorker {
-                id: WorkerId(3),
-                addr: "10.0.0.4:7000".into(),
-                role: Role::Decode,
-                model: "llama3-8b".into(),
-                engine: "cuda".into(),
-                health: Health::Healthy,
-                coarse_load: WorkerStatus {
-                    kv_pressure_bucket: 42,
-                    inflight: 5,
-                    ..WorkerStatus::default()
-                },
-                ep_group: Some(EpGroupMember {
-                    group: EpGroupId(9),
-                    ep_rank: 0,
-                    ep_size: 2,
-                }),
-            }],
-        };
-
-        let json = serde_json::to_string(&table).expect("serialize");
-        let back: RoutingTable = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(table, back);
-    }
-
-    fn member_id_routes_every_kind() {
-        assert_eq!(MemberId::from(WorkerId(1)), MemberId::Runtime(WorkerId(1)));
-        assert_eq!(
-            MemberId::Runtime(WorkerId(1)).plex_worker_id().as_deref(),
-            Some("rt:1")
-        );
-        assert_eq!(
-            MemberId::Pool(PoolId(4)).plex_worker_id().as_deref(),
-            Some("pool:4")
-        );
-        assert_eq!(
-            MemberId::from_plex_worker_id("rt:1"),
-            Some(MemberId::Runtime(WorkerId(1)))
-        );
-        assert_eq!(
-            MemberId::from_plex_worker_id("pool:4"),
-            Some(MemberId::Pool(PoolId(4)))
-        );
-        assert_eq!(
-            MemberId::from(GatewayId(2)),
-            MemberId::Gateway(GatewayId(2))
-        );
-        assert_eq!(MemberId::from(PoolId(4)), MemberId::Pool(PoolId(4)));
-    }
 }

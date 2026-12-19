@@ -1,227 +1,43 @@
-# Qwen 3, dense and text-only (Qwen/Qwen3-0.6B ... -32B): full attention in
-# every layer, its q and k RMS-normed per head and rotated in full, and a
-# SwiGLU MLP; as released, as Qwen releases it in FP8 (128-square blocks
-# against e4m3 activations) and as modelopt exports it in NVFP4 (against bf16
-# activations). Qwen 3.5 and later, with gated-delta layers, are `qwen_3`;
-# Qwen 3's mixtures of experts are `qwen3_moe`.
-# A u4g64 row also reads an AWQ or GPTQ int4 export (Qwen/Qwen3-8B-AWQ), its
-# codes moved as they are.
+# The Qwen 3 dense family: `def model(size, drafter, ...)` is the program
+# its arguments name (`-a size=8b`), `qwen3(c)` the model of dimensions `c`.
+# Text-only: full attention in every layer, its q and k RMS-normed per head
+# and rotated in full, its output projection LoRA-adapted, and a SwiGLU
+# MLP. Its weights state no dtype: the deployment's precisions hold them.
+# Its kv rows are kept at the deployment's kv dtype.
+#
+# It drafts by the one drafter `drafter` names: by itself (`self`: the rows a
+# draft layer's keys and values would take) or, where the size ships one, by
+# its MTP head (`mtp`). How a release is read onto it (Hugging Face
+# safetensors as released, Qwen's block FP8, compressed-tensors' per-channel
+# FP8, ModelOpt's NVFP4, an AWQ or GPTQ int4 export imported to u4g64) is
+# `importers/qwen3.poem`. A deployment quantizes the activations of the
+# group `proj` by its `act` knob, and imports its weights to the dtype its
+# `weights` knob states, each group as `precisions(target)` lays it out.
+# `yarn` (a factor) stretches its native 32768-token context as vLLM's YaRN
+# does.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
-load("//lib/rope.poem", "yarn")
+load("./lib/drafters.poem", "tapped_mtp")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
+load("./lib/rope.poem", _yarn = "yarn")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-# The 2507 Instruct releases: no thinking block, not even the empty one the
-# hybrid template writes for `enable_thinking: false` (after it they answer
-# nothing, or open a turn of their own).
-TEMPLATE_2507 = template("chatml", tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
+# Qwen 3's native context, which YaRN stretches (its card: factor 4 over
+# 32768 tokens).
+NATIVE = 32768
 
-SPECS = [
-    spec(
-        "qwen3-0.6b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 28,
-        vocab = 151936,
-        hidden = 1024,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 3072,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            # Keys and values e4m3 under a unit scale (vLLM's `fp8` KV).
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            # compressed-tensors per-channel FP8 (RedHatAI/Qwen3-*-FP8-dynamic): a
-            # factor a row against e4m3 activations in 1x128 blocks (finer than the
-            # release's per-token), keys and values e4m3 as vLLM serves it on B200.
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "qwen3-1.7b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 28,
-        vocab = 151936,
-        hidden = 2048,
-        q_heads = 16,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 6144,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-    ),
-    spec(
-        "qwen3-4b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 36,
-        vocab = 151936,
-        hidden = 2560,
-        q_heads = 32,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 9728,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-        ],
-    ),
-    spec(
-        "qwen3-4b-2507",
-        template = TEMPLATE_2507,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 36,
-        vocab = 151936,
-        hidden = 2560,
-        q_heads = 32,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 9728,
-        tied = True,
-        theta = 5000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-        ],
-    ),
-    spec(
-        "qwen3-8b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 36,
-        vocab = 151936,
-        drafters = ["mtp"],
-        hidden = 4096,
-        q_heads = 32,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 12288,
-        tied = False,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16, drafter = "mtp"),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-        ],
-    ),
-    spec(
-        "qwen3-14b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 40,
-        vocab = 151936,
-        hidden = 5120,
-        q_heads = 40,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 17408,
-        tied = False,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "qwen3-32b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 64,
-        vocab = 151936,
-        hidden = 5120,
-        q_heads = 64,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 25600,
-        tied = False,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = dtype.nvfp4, kv = dtype.e4m3),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.e4m3g128a8, kv = dtype.e4m3),
-        ],
-    ),
-    # A random-weight architecture slice for the simulator gate (its golden: Hugging Face's
-    # forward on the same weights).
-    spec(
-        "qwen3-sim",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 2,
-        vocab = 512,
-        hidden = 256,
-        q_heads = 2,
-        kv_heads = 1,
-        head_dim = 128,
-        inter = 256,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-    ),
-    # The same at four q heads a K / V head: the search replicates each K / V head over
-    # columns (a head root's tiles past its budget), the simulator gate of the replicas.
-    spec(
-        "qwen3-sim4",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "qwen3",
-        layers = 2,
-        vocab = 512,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 1,
-        head_dim = 128,
-        inter = 256,
-        tied = True,
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-    ),
-]
+# The trunk layers the MTP head fuses.
+TAPS = [1, 17, 32]
 
-def decoder_layer(c, proj, kv):
+# The dtypes a release keeps its projections at, its tables and the MTP
+# head's projections at the compute dtype beside them: Qwen's block FP8,
+# compressed-tensors' per-channel FP8, ModelOpt's NVFP4. A target is a
+# stored dtype (the `act` knob quantizes activations apart), so these are
+# the dtypes, not `…a8` precisions.
+RELEASED = [dtype.e4m3tile128, dtype.e4m3g128, dtype.nvfp4]
+
+def decoder_layer(c):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         attn = attention(
@@ -229,15 +45,16 @@ def decoder_layer(c, proj, kv):
             c.q_heads,
             c.kv_heads,
             c.head_dim,
-            proj,
-            kv,
+            None,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
             c.theta,
             eps = c.norm_eps,
             qk_norm = "head",
             adapted = True,
+            group = "proj",
         ),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = swiglu(c.hidden, c.inter, proj),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
     )
 
     def forward(s, y, inputs, positions, scaling):
@@ -249,165 +66,121 @@ def decoder_layer(c, proj, kv):
 
     return module(s, forward)
 
-def mtp_drafter(c, w, kv):
-    hidden, hd = c.hidden, c.head_dim
-    q_width, kv_width = c.q_heads * hd, c.kv_heads * hd
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    depth = 4
-    s = struct(
-        embed = embed(c.vocab, hidden),
-        fc = [linear(hidden, hidden, w) for _ in range(3)],
-        input_norm = rmsnorm(hidden, eps = c.norm_eps),
-        hidden_norm = rmsnorm(hidden, eps = c.norm_eps),
-        q_embed = linear(hidden, q_width, w),
-        q_hidden = linear(hidden, q_width, w),
-        k_embed = linear(hidden, kv_width, w),
-        k_hidden = linear(hidden, kv_width, w),
-        v_embed = linear(hidden, kv_width, w),
-        v_hidden = linear(hidden, kv_width, w),
-        o = linear(q_width, hidden, w),
-        mlp_norm = rmsnorm(hidden, eps = c.norm_eps),
-        mlp = swiglu(hidden, c.inter, w),
-        norm = rmsnorm(hidden, eps = c.norm_eps),
-        head = linear(hidden, c.vocab),
-        kv = kv,
-    )
+def drafters_of(c):
+    """The drafters a model of dimensions `c` may serve, by name: its MTP
+    head where `c.drafters` names it, and drafting by itself (`self`)."""
+    return [d for d in getattr(c, "drafters", []) if d == "mtp"] + ["self"]
 
-    def forward(s, inputs, fused, logits, scaling):
-        input_mtp = inputs.on(fact.drafts)
-        plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, hd, None)
-        dpos = inputs.positions().on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-        e = s.input_norm(s.embed(token))
-        h = s.hidden_norm(fused)
-        q = residual_add(s.q_embed(e), s.q_hidden(h))
-        k = residual_add(s.k_embed(e), s.k_hidden(h))
-        v = residual_add(s.v_embed(e), s.v_hidden(h))
-        q, k = ops.elemwise.rope(q, dpos, hd, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.paged(q, plan_mtp, s.kv, None, hd, c.kv_heads, sm_scale)
-        r1 = residual_add(s.o(o), fused)
-        r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
-        normed = s.norm(r2)
-        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
-        draft_depth(1)
-
-    return module(s, forward)
-
-# The weights and forward of Qwen 3 (dense): pre-norm layers of full attention,
-# its q and k RMS-normed per head and rotated in full (neox halves), and a
-# SwiGLU MLP. Each layer also has the LoRA banks the host registers. A
-# deployment's dtype is its projections'; the embedding and head stay at its
-# compute dtype, as an AWQ or GPTQ export keeps them.
-
-def model(c, deploy):
-    proj = roles(deploy, "proj", exact = True).proj
-    # A release whose projections a deployment keeps as released (Qwen's block
-    # FP8, compressed-tensors' per-channel FP8 as RedHatAI's *-FP8-dynamic store
-    # it, modelopt's NVFP4), its tables and norms bf16.
-    released = [dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4]
-    w = dtype.bf16 if proj in released else proj
-    # Qwen3's native context, which YaRN stretches (its card: factor 4
-    # over 32768 tokens).
-    rope_cfg = yarn(deploy, 32768)
-    taps = [1, 17, 32]
-    # A layer's keys and values, two planes of its kv heads a token.
-    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
-    mtp = mtp_drafter(c, w, kv()) if deploy.drafter == "mtp" else None
-
-    n_layers = deploy.layers or c.layers
-    s = struct(
-        embed = embed(c.vocab, c.hidden),
-        head = None if c.tied else linear(c.hidden, c.vocab),
-        layers = [decoder_layer(c, proj, kv()) for _ in range(n_layers)],
+def qwen3(c, yarn = None, drafters = None):
+    """The Qwen 3 dense model of dimensions `c`, its context stretched
+    `yarn` times where a factor is given;
+    with the drafters `drafters` names, of those it may serve
+    (`drafters_of`): all of them, one served at most, where it names none."""
+    rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
+    available = drafters_of(c)
+    if drafters == None:
+        drafters = available
+    for d in drafters:
+        if d not in available:
+            fail("Qwen 3 of these dimensions drafts by {}, not `{}`".format(available, d))
+    drafts = "mtp" in drafters
+    fields = dict(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mtp = mtp,
-        # A deployment drafting by itself keeps the rows a draft layer's
-        # keys and values would take.
-        draft_kv = kv() if mtp == None else None,
     )
+    if drafts:
+        # Qwen 3's MTP head, its table and head apart from the trunk's: the
+        # part `mtp`.
+        fields["mtp"] = tapped_mtp(c, TAPS, state([tokens, 2, c.kv_heads, c.head_dim]), c.theta, c.norm_eps, "mtp", table = "table", head = "head")
+    # Drafting by itself keeps the rows a draft layer's keys and values
+    # would take: the part `self`.
+    fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if "self" in drafters else None
+    fields["tokenizer"] = getattr(c, "tokenizer", None) or QWEN3_TOKENIZER
+    s = struct(**fields)
 
     def forward(s, inputs):
         positions = inputs.positions()
         y = s.embed(inputs.tokens())
         scaling = rope_scaling(rope_cfg)
-
+        mtp = getattr(s, "mtp", None)
         fused = None
         for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions, scaling)
-            if s.mtp != None and l in taps:
-                part = s.mtp.fc[taps.index(l)](y.on(fact.drafts))
+            if mtp != None and l in TAPS:
+                part = mtp.fc[TAPS.index(l)](y.on(fact.drafts))
                 fused = part if fused == None else residual_add(part, fused)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
-        if s.mtp != None:
-            s.mtp(inputs, fused, logits, scaling)
-        else:
+        if mtp != None:
+            mtp(inputs, fused, logits, scaling)
+        elif s.draft_kv != None:
             proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-            draft_depth(1)
         output("logits", logits)
 
-    return module(s, forward)
+    # Imported to `target`: the tables and heads at the compute dtype, the
+    # projections at `target`, the MTP head's projections at `target` but
+    # under a release's own quantization, where they stay at the compute
+    # dtype.
+    def precisions(target):
+        held = {"table": compute(target)}
+        if not c.tied or drafts:
+            held["head"] = compute(target)
+        if drafts:
+            held["mtp"] = compute(target) if target in RELEASED else target
+        return held
 
-# How a Qwen 3 (dense) checkpoint is read: transformers' safetensors, under
-# `model.`, as released (bf16), as Qwen releases it in FP8 (e4m3 codes beside
-# 128-square block factors), as compressed-tensors stores it in FP8 (a scale
-# a row: RedHatAI's *-FP8-dynamic) or as modelopt exports it in NVFP4;
-# recognized by its per-head q norm and checked against its config.
+    parts = {}
+    if "self" in drafters:
+        parts["self"] = "draft_kv"
+    if drafts:
+        parts["mtp"] = "mtp"
+    return program(
+        s,
+        forward,
+        drafting = ["mtp"],
+        parts = parts,
+        exclusive = [list(parts.keys())] if len(parts) > 1 else [],
+        precisions = precisions,
+        meta = {"draft": {"depth": 1}} if parts else {},
+        # Over FP8, e4m3 activations in 1x128 blocks, as the FP8 releases' configs
+        # state; over NVFP4, bf16.
+        acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
+    )
 
-def checkpoints(m):
-    c = m.spec
+# The sizes, by name.
+SIZES = {
+    # Qwen 3 0.6B (`Qwen/Qwen3-0.6B`): its embedding tied as the head.
+    "0p6b": struct(layers = 28, vocab = 151936, hidden = 1024, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 3072, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    # Qwen 3 1.7B (`Qwen/Qwen3-1.7B`): its embedding tied as the head.
+    "1p7b": struct(layers = 28, vocab = 151936, hidden = 2048, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 6144, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    # Qwen 3 4B (`Qwen/Qwen3-4B`): its embedding tied as the head.
+    "4b": struct(layers = 36, vocab = 151936, hidden = 2560, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 9728, tied = True, theta = 1000000.0, norm_eps = 1e-6),
+    # Qwen 3 8B (`Qwen/Qwen3-8B`): its head its own, and an MTP draft head a
+    # checkpoint may ship beside it.
+    "8b": struct(layers = 36, vocab = 151936, hidden = 4096, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 12288, tied = False, theta = 1000000.0, norm_eps = 1e-6, drafters = ["mtp"]),
+    # Qwen 3 14B (`Qwen/Qwen3-14B`): its head its own.
+    "14b": struct(layers = 40, vocab = 151936, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 17408, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+    # Qwen 3 32B (`Qwen/Qwen3-32B`): its head its own.
+    "32b": struct(layers = 64, vocab = 151936, hidden = 5120, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 25600, tied = False, theta = 1000000.0, norm_eps = 1e-6),
+}
 
-    def read_mtp(reads, m):
-        if m.mtp == None:
-            return
-        mtp = m.mtp
-        reads.read(mtp.embed, "mtp.embed.weight")
-        for i in range(3):
-            reads.read(mtp.fc[i], "mtp.fc.{}.weight".format(i))
-        for k in ["input_norm", "hidden_norm", "mlp_norm", "norm"]:
-            reads.read(getattr(mtp, k).w, "mtp.{}.weight".format(k))
-        for k in ["q_embed", "q_hidden", "k_embed", "k_hidden",
-                  "v_embed", "v_hidden", "o", "head"]:
-            reads.read(getattr(mtp, k), "mtp.{}.weight".format(k))
-        for k in ["gate", "up", "down"]:
-            reads.read(getattr(mtp.mlp, k), "mtp.{}.weight".format(k))
+# Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
+# Thinking one): 4B's widths turning at theta 5e6.
+SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
 
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_norm.weight") and not has("model.layers.0.mlp.experts.0.down_proj.weight"),
-            states = {
-                "hidden_size": c.hidden,
-                "vocab_size": c.vocab,
-                "num_attention_heads": c.q_heads,
-                "num_key_value_heads": c.kv_heads,
-                "head_dim": c.head_dim,
-                "num_hidden_layers": len(m.layers),
-                "intermediate_size": c.inter,
-                "rms_norm_eps": c.norm_eps,
-                "rope_theta": c.theta,
-            },
-            map = [
-                ("model.embed_tokens.weight", "embed"),
-                ("model.norm.weight", "final_norm.w"),
-                ("lm_head.weight", "head"),
-                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
-                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
-                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
-                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
-                ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.attn.q_norm.w"),
-                ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.attn.k_norm.w"),
-                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-                ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-                ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-                ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-            ],
-            extra = read_mtp,
-        ),
-    ]
+def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
+    """Qwen 3 of the size `size` names (`SIZES`), with the one drafter
+    `drafter` names of those it may serve (`drafters_of`), or none; `layers`
+    deep where it is given (a miniature reading its checkpoint's first
+    layers); its context stretched `yarn` times where a factor is given."""
+    return qwen3(config(size = size, layers = layers, **overrides), yarn = yarn, drafters = [drafter] if drafter != None else [])

@@ -1,4 +1,4 @@
-//! The diffusion miniatures backend-cuda's `common_dit` and `common_two_axis` gate on, for
+//! The diffusion miniature backend-cuda's `common_dit` gates on, for
 //! the xla engine, checked against host references.
 //!
 //! The lanes attach a carrier program that takes each fed channel's cell
@@ -25,7 +25,6 @@ use eta_ir::registry::{EngineCaps, GeometryClass, Stage};
 use eta_ir::types::{Dtype as EtaDtype, Shape};
 use eta_ir::validate::bind;
 use poem::fact;
-use poem::ops::conv::{self, ConvShape};
 use poem::{
     Dtype, ForwardHybrid, Input, ModulateForm, Platform, RaggedMask, Request, RopeForm, StateRows,
     Trace, Value, Weight, ops, trace_hybrid,
@@ -38,9 +37,6 @@ pub const FREQ: u32 = 16;
 pub const SM_SCALE: f32 = 0.125;
 pub const THETA: f32 = 10_000.0;
 pub const NAME: &str = "dit-mini";
-pub const C_IN: u32 = 8;
-pub const C_OUT: u32 = 4;
-pub const TAPS: u32 = 27;
 
 /// Whether a PJRT plugin is here to run on; device gates skip otherwise.
 #[must_use]
@@ -154,7 +150,8 @@ impl ForwardHybrid for DoubleBlock {
             HEAD_DIM,
             SM_SCALE,
             RaggedMask::Stated,
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let (o_txt, o_img) = (
             o.on(fact::switch_is("stream", "text")),
@@ -171,57 +168,6 @@ impl ForwardHybrid for DoubleBlock {
 
 pub fn trace() -> Trace {
     trace_hybrid(NAME, &DoubleBlock, Platform::Xla)
-}
-
-// ------------------------------------------------------------ the two-axis plan
-
-pub struct TwoAxis;
-
-impl ForwardHybrid for TwoAxis {
-    fn states(&self) -> StateRows {
-        StateRows::new()
-    }
-    fn forward(&self, inputs: Input) {
-        inputs
-            .recorder()
-            .declare_switch("reading", &["denoise", "vae"]);
-        inputs.recorder().declare_switch(
-            "stream",
-            &["text", "image", "video", "audio", "context", "reference"],
-        );
-        let (vae, dit) = (
-            inputs.on(fact::switch_is("reading", "vae")),
-            inputs.on(!fact::switch_is("reading", "vae")),
-        );
-        let w = |name: &str, out: u32, inner: u32| {
-            Weight::sym(name, [u64::from(out), u64::from(inner)], Dtype::Bf16)
-        };
-        let x = dit.input("latents", Dtype::Bf16, InputAxis::Row, WIDTH, None);
-        let t = dit.input("timestep", Dtype::F32, InputAxis::Lane, 1, None);
-        let emb = ops::elemwise::silu(&ops::elemwise::sinusoid(&t, FREQ, THETA, true, 1.0));
-        let m = ops::linear::matmul(&emb, &w("ada", 2 * WIDTH, FREQ));
-        let lanes = dit.request_of_token();
-        let normed = ops::elemwise::layernorm_no_scale(&x, 1e-6);
-        let h = ops::elemwise::modulate(&normed, &m, Some(&lanes), ModulateForm::ScaleShift);
-        let y = ops::linear::matmul(&h, &w("o", WIDTH, WIDTH));
-        let out = ops::elemwise::residual_add(&x, &y);
-        poem::output("velocity", &out, None);
-
-        let grid = vae.grid();
-        let xv = vae.input("voxels", Dtype::Bf16, InputAxis::Voxel, C_IN, None);
-        let conv = Weight::sym(
-            "conv",
-            [u64::from(C_OUT), u64::from(C_IN) * u64::from(TAPS)],
-            Dtype::Bf16,
-        )
-        .conv_taps_major(C_IN, TAPS);
-        let (pixels, pixel_grid) = conv::conv3d(&xv, &grid, &conv, None, ConvShape::same3(), None);
-        poem::output("pixels", &pixels, Some(&pixel_grid));
-    }
-}
-
-pub fn two_axis() -> Trace {
-    trace_hybrid("two-axis-mini", &TwoAxis, Platform::Xla)
 }
 
 // ------------------------------------------------------------ numbers
@@ -459,50 +405,6 @@ pub fn reference_with(
     (fold(&y_txt, &request.text), fold(&y_img, &request.image))
 }
 
-/// The two-axis plan's VAE reading: a `same3` convolution, natural weights.
-pub fn conv_reference(weights: &Weights, clip: [u32; 3], x: &[f32]) -> Vec<f32> {
-    let [t, h, w] = clip.map(|n| n as usize);
-    let (c_in, c_out) = (C_IN as usize, C_OUT as usize);
-    let plane = weights.get("conv");
-    let mut y = vec![0f32; t * h * w * c_out];
-    for ti in 0..t {
-        for hi in 0..h {
-            for wi in 0..w {
-                let row = (ti * h + hi) * w + wi;
-                for oc in 0..c_out {
-                    let mut acc = 0f32;
-                    let mut tap = 0;
-                    for dt in -1i32..=1 {
-                        for dh in -1i32..=1 {
-                            for dw in -1i32..=1 {
-                                let (st, sh, sw) = (ti as i32 + dt, hi as i32 + dh, wi as i32 + dw);
-                                let inside = st >= 0
-                                    && sh >= 0
-                                    && sw >= 0
-                                    && st < t as i32
-                                    && sh < h as i32
-                                    && sw < w as i32;
-                                if inside {
-                                    let src =
-                                        ((st as usize * h + sh as usize) * w + sw as usize) * c_in;
-                                    for ic in 0..c_in {
-                                        let at =
-                                            oc * (c_in * TAPS as usize) + ic * TAPS as usize + tap;
-                                        acc += bf(x[src + ic]) * plane[at];
-                                    }
-                                }
-                                tap += 1;
-                            }
-                        }
-                    }
-                    y[row * c_out + oc] = bf(acc);
-                }
-            }
-        }
-    }
-    y
-}
-
 // ------------------------------------------------------------ the engine rig
 
 /// A program that takes one cell off each of its first `fed` channels.
@@ -610,6 +512,7 @@ impl Rig {
                 ordinal: 0,
                 frames_in_flight: 1,
                 steps: Default::default(),
+                contract: None,
             })
             .expect("the miniature loads");
         Rig {
@@ -700,6 +603,7 @@ impl Rig {
     pub fn bind(&mut self, program: ProgramId, channels: Vec<ChannelId>, rows: u32) -> InstanceId {
         self.engine
             .bind(&InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels,
                 seeds: Vec::new(),

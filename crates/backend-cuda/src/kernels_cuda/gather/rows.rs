@@ -122,6 +122,7 @@ pub fn split_qkv_padded(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn split_qkv(
     ctx: &Ctx,
     packed: Tensor,
@@ -130,6 +131,7 @@ pub fn split_qkv(
     q: &mut Tensor,
     k: &mut Tensor,
     v: &mut Tensor,
+    fan: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_cols";
     dtype_dispatch!(OP, packed.dtype, { Bf16 => () });
@@ -172,6 +174,7 @@ pub fn split_qkv(
             v.arg(),
             q_dim.arg(),
             kv_dim.arg(),
+            fan.arg(),
             ctx.stage(),
         ],
     )
@@ -248,6 +251,7 @@ pub fn split_rows(
     width: u32,
     left: &mut Tensor,
     right: &mut Tensor,
+    fan: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_cols";
     let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
@@ -292,6 +296,7 @@ pub fn split_rows(
             right.arg(),
             left_dim.arg(),
             right_dim.arg(),
+            fan.arg(),
             ctx.stage(),
         ],
     )

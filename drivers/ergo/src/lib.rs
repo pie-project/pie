@@ -1,0 +1,188 @@
+//! The Ergo driver: Ergo chat over the OpenAI, Anthropic and Gemini APIs, in
+//! its release's template ([`template`]).
+//!
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the template's ([`template`]), the answer read
+//! by [`inferlet::demux`].
+
+pub use compat::formats::ergo as template;
+
+use compat::turn::{Named, Opened, past_thinking};
+
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
+use inferlet::demux::{Demux, Protocol, Text};
+use inferlet::grammar::{Grammar, Matcher};
+use inferlet::guide::{Guide, Hold};
+
+use crate::template::{self as form, STOPS};
+
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
+}
+
+/// What the template says of the loaded model.
+struct Model {
+    /// The tokens that end its turn.
+    stops: Vec<u32>,
+    /// The tokens that open and close a thinking block.
+    think: (u32, u32),
+    /// The tokens that open and close a call.
+    call: (u32, u32),
+}
+
+impl Model {
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, inferlet::tokenizer::token_id)
+    }
+
+    /// Its tokens found by their literals through `id`.
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+        let id = |literal: &str| {
+            id(literal).ok_or_else(|| {
+                format!(
+                    "this tokenizer has no `{literal}`; the Ergo driver serves models whose \
+                     tokenizer marks turns with it"
+                )
+            })
+        };
+        form::check_args(args)?;
+        Ok(Self {
+            stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
+            think: (id(form::THINK)?, id(form::THINK_END)?),
+            call: (id(form::CALL)?, id(form::CALL_END)?),
+        })
+    }
+}
+
+/// Forced calls under way. The tokens around one are special, which no
+/// grammar's mask allows: they are held by id, and a grammar holds the call.
+struct Calls {
+    calls: form::Calls,
+    grammar: Grammar,
+    /// What holds the call now being written.
+    matcher: Option<Matcher>,
+    /// The words of a mask.
+    words: usize,
+}
+
+impl Calls {
+    fn new(grammar: Grammar, calls: form::Calls) -> Self {
+        let words = Matcher::new(&grammar, &[calls.close]).mask().len();
+        Self {
+            calls,
+            grammar,
+            matcher: None,
+            words,
+        }
+    }
+}
+
+impl Hold for Calls {
+    fn mask(&self) -> Vec<u32> {
+        match &self.matcher {
+            Some(matcher) => matcher.mask(),
+            None => only(&self.calls.allowed(), self.words),
+        }
+    }
+
+    fn accept(&mut self, token: u32) -> Result<(), String> {
+        if let Some(matcher) = &self.matcher {
+            matcher
+                .accept_tokens(&[token])
+                .map_err(|e| format!("token {token} rejected: {e:?}"))?;
+            if token != self.calls.close {
+                return Ok(());
+            }
+        }
+        self.calls.take(token)?;
+        self.matcher = (self.calls.at == form::At::Inside)
+            .then(|| Matcher::new(&self.grammar, &[self.calls.close]));
+        Ok(())
+    }
+
+    fn ended(&self) -> bool {
+        self.calls.at == form::At::Ended
+    }
+}
+
+/// A packed bitmask of `words` words that allows `ids` alone.
+fn only(ids: &[u32], words: usize) -> Vec<u32> {
+    let mut mask = vec![0; words];
+    for &id in ids {
+        mask[id as usize / 32] |= 1 << (id % 32);
+    }
+    mask
+}
+
+/// The grammar a request holds the output to, live.
+fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
+    let stops = model.stops.as_slice();
+    compat::guide::guide(req, stops, |callable, one| {
+        let source = form::tool_call_grammar(callable)
+            .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
+        let grammar = compat::guide::calls(&source)?;
+        let calls = form::Calls::new(model.call, stops.to_vec(), one);
+        Ok(Guide::by(Calls::new(grammar, calls)))
+    })
+}
+
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
+        // The release's form of the template: its model's fact, never the request's.
+        Self::of(args)
+    }
+
+    fn open(
+        &self,
+        protocol: &ChatProtocol,
+        req: &ChatRequest,
+        host: &Host,
+    ) -> Result<Opened<Named>, ApiError> {
+        // A grammar that cannot be built and a conversation the template
+        // refuses are the request's mistakes, a 400 in its protocol's shape.
+        let invalid = |e: String| protocol.invalid(e);
+        let guide = guide(req, self).map_err(invalid)?;
+        let prompt = compat::prompt::build(req, compat::prompt::as_is, |_| template::write(req))
+            .map_err(invalid)?;
+        let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+        let thinking = !raw && form::cue_opens(req);
+        let guide = past_thinking(req, guide, thinking.then_some(self.think.1));
+        let callable = !req.callable_tools().is_empty();
+        let mut demux = demux(Text::model, self, thinking, callable);
+        if raw {
+            demux.verbatim();
+        }
+        let read = Named::new(demux, host, req);
+        Ok(Opened {
+            prompt,
+            guide,
+            read,
+        })
+    }
+}
+
+/// What reads the answer: a thinking block, and one block of calls that ends
+/// the turn.
+fn demux(text: fn() -> Text, model: &Model, thinking: bool, tools: bool) -> Demux {
+    let protocol = Protocol {
+        think_open: vec![model.think.0],
+        think_close: model.think.1,
+        starts_inside: thinking,
+        call_open: String::new(),
+        call_close: String::new(),
+        quoted: false,
+        parse: |_| None,
+        hold: Vec::new(),
+    };
+    let mut demux = Demux::new(text, protocol, tools);
+    demux.turn_calls(form::turn_calls());
+    demux
+}

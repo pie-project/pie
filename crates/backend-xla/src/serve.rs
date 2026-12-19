@@ -489,6 +489,9 @@ pub struct Shell {
     drafting: Vec<usize>,
     /// The drafts a drafting lane's window carries past its token.
     draft_depth: u32,
+    /// The drafts the model's drafting lanes carry, as the runtime states
+    /// them (`StepRules::draft_depth`): zero for a model that drafts none.
+    drafts: u32,
     /// The programs that gather a readout plane's host-read rows apart, by
     /// the plane's rows and width, and every such plane the ladder traced.
     gathers: std::collections::HashMap<(u32, u32, u32), std::sync::Arc<crate::device::Program>>,
@@ -555,6 +558,11 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
 /// dry one, or a plugin that reports none) with no `[model]
 /// device_kv_budget` stated.
 const FILL_PAGES: u64 = 65536;
+
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
 
 impl Shell {
     #[must_use]
@@ -669,6 +677,7 @@ impl Shell {
         device: Device,
         sized: bool,
     ) -> Result<Shell> {
+        poem_exec::admit(&boot.trace, SERVES)?;
         let pass = std::time::Instant::now();
         let staging = if sized {
             Shell::staging_of(&boot, voxels.clone())?
@@ -1228,19 +1237,7 @@ impl Shell {
                 })
             })
         });
-        let patch_fold = boot
-            .trace
-            .nodes
-            .iter()
-            .filter_map(|node| match node.op {
-                poem_ir::Operation::Gather(
-                    poem_ir::Gather::PoolRows { side, .. }
-                    | poem_ir::Gather::MergeRows { side, .. },
-                ) => Some(side.saturating_mul(side)),
-                _ => None,
-            })
-            .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-            .max(1);
+        let patch_fold = boot.trace.patch_fold();
         let drops_patch_rows = boot.trace.nodes.iter().any(|node| {
             matches!(
                 node.op,
@@ -1248,6 +1245,7 @@ impl Shell {
             )
         });
         let states_mrope = declared_width(&boot.trace, poem_ir::RuntimeInput::MropePositions) > 0;
+
         let gathers_readout = boot.trace.values.iter().any(|decl| {
             matches!(
                 &decl.def,
@@ -1372,6 +1370,7 @@ impl Shell {
             laddered: false,
             drafting: Vec::new(),
             draft_depth: 0,
+            drafts: boot.steps.map_or(0, |rules| rules.draft_depth),
             gathers: std::collections::HashMap::new(),
             gather_shapes: std::collections::BTreeSet::new(),
             readout_specs: readout_specs.clone(),
@@ -2506,17 +2505,27 @@ impl Shell {
         real_rows: u32,
         buffered: Option<u32>,
     ) -> Option<Vec<(u32, u64)>> {
-        // (class, word, lanes, rows)
-        let mut by: Vec<(usize, u64, u32, u32)> = Vec::new();
+        // (class, word, lanes, rows), a class's one-row lanes (its decodes)
+        // apart from its prompts: a fire of prompts beside decodes of one
+        // class (a hybrid whose decodes and prompts fire one program) pads
+        // its prompts to their rung and its decodes to the lanes beside
+        // them, as the mixed rungs it states (`mixed_lanes`) count them, not
+        // every lane together to the rung past them all.
+        let mut by: Vec<(usize, bool, u64, u32, u32)> = Vec::new();
         for &(class, word, rows) in lanes {
-            match by.iter_mut().find(|(c, ..)| *c == class) {
+            let one = rows <= 1;
+            match by.iter_mut().find(|(c, o, ..)| *c == class && *o == one) {
                 Some(entry) => {
-                    entry.2 += 1;
-                    entry.3 += rows;
+                    entry.3 += 1;
+                    entry.4 += rows;
                 }
-                None => by.push((class, word, 1, rows)),
+                None => by.push((class, one, word, 1, rows)),
             }
         }
+        let by: Vec<(usize, u64, u32, u32)> = by
+            .into_iter()
+            .map(|(class, _, word, n, rows)| (class, word, n, rows))
+            .collect();
         // The class that takes the rest of the rows: the one with the most, a
         // prefill's before a decode's (a row a lane), so a fire's decodes pad
         // to their own rung as the warm ladder's do (v6e gpt-oss c256: 256
@@ -5635,20 +5644,6 @@ mod append_runs_tests {
         (0..rows as i32)
             .map(|r| (first + (start + r) / 16, (start + r) % 16))
             .unzip()
-    }
-
-    #[test]
-    fn a_fire_within_the_run_capacity_is_taken() {
-        let (page, off) = prompt(256, 3, 5);
-        append_runs(&page, &off, SINK, 16, 1, false).expect("one prompt's runs fit");
-        // Padding rows bound for the sink are no run's.
-        let (mut page, mut off) = prompt(240, 0, 0);
-        page.extend([SINK; 16]);
-        off.extend([0; 16]);
-        append_runs(&page, &off, SINK, 16, 2, false).expect("padding lays no run");
-        // A short fire lands row by row, whatever its layout.
-        append_runs(&[7; 64], &[0; 64], SINK, 16, 64, false)
-            .expect("a short fire is not run-checked");
     }
 
     #[test]

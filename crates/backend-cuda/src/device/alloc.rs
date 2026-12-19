@@ -206,6 +206,12 @@ impl Buffer {
         }
     }
 
+    /// `bytes` zeroed behind whatever `stream` holds: for a buffer that only
+    /// `stream`'s work writes and reads. A host write ([`Buffer::write`],
+    /// [`write_span`]) runs on the calling thread's own stream, ordered
+    /// against nothing here: while `stream` waits its turn on the device, the
+    /// zeros land on what the host wrote. A buffer the host fills is
+    /// [`Buffer::zeroed`], or staged on `stream` ([`Buffer::stage`]).
     #[track_caller]
     pub fn zeroed_on(stream: *mut core::ffi::c_void, bytes: usize) -> Result<Buffer> {
         if bytes == 0 {
@@ -222,7 +228,8 @@ impl Buffer {
 
             let base = alloc(bytes)?;
             // SAFETY: `base` is the allocation just made, of `bytes` bytes, and
-            // `stream` is the one every later read of it is ordered on.
+            // `stream` is the one every later read and write of it is
+            // ordered on.
             unsafe {
                 crate::device::ctx::check(
                     "cudaMemsetAsync",

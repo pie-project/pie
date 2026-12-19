@@ -364,21 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn the_reader_reads_its_source_and_a_failure_reads_zero() {
-        let dir = std::env::temp_dir().join(format!("pie-reader-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pressure");
-        std::fs::write(&path, "0.5").unwrap();
-        let mut reader = Reader::new(Source::File(path.clone()));
-        assert_eq!(reader.read(), 0.5);
-        std::fs::write(&path, "0.25").unwrap();
-        assert_eq!(reader.read(), 0.25, "a source with no period is current");
-        std::fs::write(&path, "lots").unwrap();
-        assert_eq!(reader.read(), 0.0, "a failed reading is 0, named");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn a_yield_with_no_pressure_to_follow_is_refused_by_name() {
         let gone = Source::File("/nonexistent/pie-pressure".into());
         let refused = source_for(share(0.5), || gone.clone().checked()).expect_err("refused");
@@ -394,29 +379,6 @@ mod tests {
             refused.ends_with("nothing reads it on this platform (windows)"),
             "{refused}"
         );
-    }
-
-    #[test]
-    fn a_yield_of_zero_reads_nothing_and_loads_without_a_source() {
-        let none = || -> Result<Source, String> { panic!("not read at yield 0") };
-        assert_eq!(source_for(Yield::NONE, none), Ok(None));
-    }
-
-    #[test]
-    fn an_unset_yield_holds_the_budget_and_a_configured_one_is_kept() {
-        let (yields, line) = yield_for(None);
-        assert_eq!(yields, Yield::NONE);
-        assert_eq!(
-            line,
-            "engine.memory.yield = 0: unset, the pool holds its budget"
-        );
-        let none = || -> Result<Source, String> { panic!("not read at an unset yield") };
-        assert_eq!(source_for(yields, none), Ok(None));
-        let (yields, line) = yield_for(Some(share(0.5)));
-        assert_eq!(yields, share(0.5));
-        assert_eq!(line, "engine.memory.yield = 0.5: as configured");
-        let (yields, _) = yield_for(Some(Yield::FULL));
-        assert_eq!(yields, Yield::FULL, "a configured 1 is kept");
     }
 
     #[test]

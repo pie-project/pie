@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "packages/python/client/src"))
 from pie_client import PieClient
 PIE_SERVER = Path(os.environ.get("PIE_SERVER_BIN", ROOT / "target/release/pie-server"))
-EX = ROOT / "inferlets/target/wasm32-wasip3/release"
+EX = ROOT / "examples/target/wasm32-wasip3/release"
 a = argparse.ArgumentParser()
 a.add_argument("--config", required=True)
 a.add_argument("--model", required=True)

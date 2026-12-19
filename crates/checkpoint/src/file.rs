@@ -1,15 +1,16 @@
+#[cfg(feature = "import")]
 pub mod diffusers;
 pub mod emit;
-pub mod meta;
+pub mod formats;
 pub mod read;
 pub mod serve;
 pub mod snapshot;
 pub mod write;
 pub mod zt;
 
-pub use zt::encoding_of;
+pub use zt::{encoding_of, plane_in, typed_factors};
 
-use crate::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
+use crate::types::{CheckpointFormat, Encoding, FileId, TensorId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
@@ -118,6 +119,13 @@ pub struct RawTensor {
     pub span_bytes: u64,
     pub shape: Vec<i64>,
     pub encoding: Encoding,
+    /// What the object stands for that is no tensor of the model's
+    /// (`ztensor::vocab::Profile`): its tokenizer, its configuration.
+    pub profile: Option<String>,
+    /// The plane holding its block factors, where its object's type states
+    /// one (a `.zt` group's gain beside block-FP8 codes): what a cast from
+    /// it reads them through.
+    pub factors: Option<String>,
 }
 
 impl Metadata {
@@ -135,24 +143,26 @@ impl Metadata {
     pub fn weights(&self) -> impl Iterator<Item = &RawTensor> {
         self.tensors
             .iter()
-            .filter(|tensor| !meta::is_meta(&tensor.name))
+            .filter(|tensor| tensor.profile.is_none())
     }
 
-    pub fn meta_objects(&self) -> impl Iterator<Item = &RawTensor> {
+    /// The objects a profile names: no tensor of the model's.
+    pub fn profiled(&self) -> impl Iterator<Item = &RawTensor> {
         self.tensors
             .iter()
-            .filter(|tensor| meta::is_meta(&tensor.name))
+            .filter(|tensor| tensor.profile.is_some())
     }
 
-    pub fn meta_object(&self, path: &str) -> Option<&RawTensor> {
-        let name = meta::meta_name(path);
-        self.tensors.iter().find(|tensor| tensor.name == name)
+    /// The object a profile names, of `name`.
+    pub fn profiled_object(&self, name: &str) -> Option<&RawTensor> {
+        self.profiled().find(|tensor| tensor.name == name)
     }
 }
 
 pub struct Sources<'a> {
     metadata: &'a Metadata,
     by_name: std::collections::HashMap<&'a str, u32>,
+    factors: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 impl<'a> Sources<'a> {
@@ -161,10 +171,24 @@ impl<'a> Sources<'a> {
             .tensors
             .iter()
             .enumerate()
-            .filter(|(_, tensor)| !meta::is_meta(&tensor.name))
+            .filter(|(_, tensor)| tensor.profile.is_none())
             .filter_map(|(at, tensor)| u32::try_from(at).ok().map(|at| (tensor.name.as_str(), at)))
             .collect();
-        Self { metadata, by_name }
+        Self {
+            metadata,
+            by_name,
+            factors: None,
+        }
+    }
+
+    /// These sources, a release's FP8 planes scaled by the factors `factors`
+    /// names for each (a contract's [`ModelContract::factors`]).
+    ///
+    /// [`ModelContract::factors`]: crate::contract::ModelContract::factors
+    #[must_use]
+    pub fn stating(mut self, factors: &'a std::collections::BTreeMap<String, String>) -> Self {
+        self.factors = Some(factors);
+        self
     }
 
     pub fn metadata(&self) -> &'a Metadata {
@@ -175,21 +199,15 @@ impl<'a> Sources<'a> {
         self.metadata.tensors.get(*self.by_name.get(name)? as usize)
     }
 
-    /// The block factors an FP8 plane is read under: f32 factors beside it as
-    /// `<name>_scale_inv`, or (DeepSeek's release layout) e8m0 exponents beside
-    /// it as `<stem>.scale`. A plane that is not FP8 has none.
+    /// The block factors the FP8 plane `raw` is read under: those its
+    /// object's type states, for a `.zt`'s; those its import states, for a
+    /// release's. None is found by its name.
     pub fn fp8_block_scale(&self, raw: &RawTensor) -> Option<&'a RawTensor> {
-        if !matches!(raw.encoding, Encoding::Raw(DType::E4m3)) {
-            return None;
-        }
-        // MXFP8 exponents stored as bytes are read as e8m0 by the codec's own scale.
-        self.by_name(&format!("{}_scale_inv", raw.name))
-            .filter(|scale| !matches!(scale.encoding, Encoding::Raw(DType::U8)))
-            .or_else(|| {
-                let stem = raw.name.strip_suffix(".weight")?;
-                self.by_name(&format!("{stem}.scale"))
-                    .filter(|scale| matches!(scale.encoding, Encoding::Raw(DType::E8m0)))
-            })
+        let factors = raw
+            .factors
+            .as_ref()
+            .or_else(|| self.factors?.get(&raw.name))?;
+        self.by_name(factors)
     }
 
     pub fn tensor(&self, id: TensorId) -> Option<&'a RawTensor> {

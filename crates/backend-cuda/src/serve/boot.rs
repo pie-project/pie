@@ -106,6 +106,11 @@ pub struct Knobs {
     pub expert_load_window: Option<u32>,
     pub expert_rebalance_moves: Option<u32>,
     pub expert_rebalance_gain: Option<f64>,
+    /// The bytes of local memory a kernel thread may spill, reserved for
+    /// every thread the device holds at once before the load reads the
+    /// card's room (`[engine] spill_per_thread`); none, only what the
+    /// compiled kernels report, reserved as each loads.
+    pub spill_per_thread: Option<u64>,
     /// The work queues a device's context feeds its streams through, as
     /// the process started CUDA with them (`CUDA_DEVICE_MAX_CONNECTIONS`;
     /// none, CUDA's default): an expert-parallel group whose ranks share a
@@ -141,6 +146,10 @@ pub struct Knobs {
     /// ([`WeightPin`]).
     #[cfg(feature = "test-pins")]
     pub weights: WeightPin,
+    /// A test's pinned bytes for the masks one fire's lanes state, in place
+    /// of [`crate::inputs::MASK_ALLOWANCE`].
+    #[cfg(feature = "test-pins")]
+    pub mask_allowance: Option<u64>,
 }
 
 /// A test build's weight residency (feature `test-pins`): what the weight

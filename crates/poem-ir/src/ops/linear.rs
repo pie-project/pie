@@ -198,4 +198,21 @@ pub enum Linear {
         #[output]
         y: ValueId,
     },
+    /// A contraction over the head axis (`ops.einsum`'s `mhd,nh->mnd` and
+    /// `mhd,hn->mnd`): `y[t, n, d] = sum_h w[n, h] * act[t, h, d]` (`w`
+    /// stored `[n, h]`, `w_transposed = true`) or `w` stored `[h, n]`
+    /// (`w_transposed = false`), accumulated in f32. Each output row reads
+    /// every head, so no rank holds a share of it: it runs whole.
+    MixHeads {
+        #[input]
+        act: ValueId,
+        #[input]
+        w: ValueId,
+        heads: u32,
+        n: u32,
+        d: u32,
+        w_transposed: bool,
+        #[output]
+        y: ValueId,
+    },
 }

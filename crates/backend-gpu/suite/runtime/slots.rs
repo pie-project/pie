@@ -3,13 +3,12 @@
 //! instances and registers channels as a served one is.
 
 use engine::channel::{ChannelId, ChannelRegistration};
-use engine::chunk::{ChunkFacts, ShapeId, SlotRole};
+use engine::chunk::{ChunkFacts, SlotRole};
 use engine::program::{Footprint, InstanceBinding, RingSlots, ScratchPlace};
 
 /// Slots of one role's shape, handed out from one chunk upward.
 #[derive(Debug, Clone, Copy)]
 pub struct Shape {
-    pub id: ShapeId,
     pub per_chunk: u32,
     pub slot_bytes: u64,
     next: u32,
@@ -18,9 +17,8 @@ pub struct Shape {
 impl Shape {
     fn of(facts: &ChunkFacts, role: SlotRole, chunk: u32) -> Option<Shape> {
         let shape = facts.shapes.iter().find(|shape| shape.role == role)?;
-        let (id, per_chunk, slot_bytes) = (shape.id, shape.slots_per_chunk, shape.slot_bytes);
+        let (per_chunk, slot_bytes) = (shape.slots_per_chunk, shape.slot_bytes);
         Some(Shape {
-            id,
             per_chunk,
             slot_bytes,
             next: chunk * per_chunk,
@@ -155,6 +153,7 @@ impl Slots {
             .iter()
             .filter(|ring| !registered.contains(&binding.channels[ring.channel as usize]))
             .map(|ring| RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots: self
                     .channel

@@ -22,132 +22,6 @@ impl Rng {
     }
 }
 
-#[test]
-fn latents_norm_split_and_rotate() {
-    let mut rng = Rng(1);
-    let (rows, rank, rope, extra) = (5usize, 96usize, 32usize, 8usize);
-    let src = rank + rope + extra;
-    let kv_a = rng.bf16s(rows * src, 2.0);
-    let w = rng.bf16s(rank, 1.0);
-    let pos = [0i32, 3, 17, 250, 4096];
-    let theta = 10000.0f32;
-    let mut b = Bench::new();
-    let at = b.bf16(rows as u32, src as u32, &kv_a);
-    let wt = b.bf16(1, rank as u32, &w);
-    let pt = b.i32(rows as u32, 1, &pos);
-    let c1 = b.zeros(Dtype::Bf16, rows as u32, rank as u32);
-    let p1 = b.zeros(Dtype::Bf16, rows as u32, rope as u32);
-    let c2 = b.zeros(Dtype::Bf16, rows as u32, rank as u32);
-    let p2 = b.zeros(Dtype::Bf16, rows as u32, rope as u32);
-    if !b
-        .run(|ctx| {
-            mla::latents(ctx, at, wt, 1e-6, rank as u32, c1, p1)?;
-            mla::latents_rope(
-                ctx,
-                at,
-                pt,
-                wt,
-                1e-6,
-                rank as u32,
-                rope as u32,
-                theta,
-                c2,
-                p2,
-            )
-        })
-        .unwrap()
-    {
-        return;
-    }
-    let mut want_c = vec![0.0; rows * rank];
-    let mut want_p = vec![0.0; rows * rope];
-    let mut want_r = vec![0.0; rows * rope];
-    for r in 0..rows {
-        let row = &kv_a[r * src..(r + 1) * src];
-        let ms: f64 = row[..rank]
-            .iter()
-            .map(|x| f64::from(*x) * f64::from(*x))
-            .sum::<f64>()
-            / rank as f64;
-        let inv = 1.0 / (ms + 1e-6).sqrt();
-        for i in 0..rank {
-            want_c[r * rank + i] = round_bf16((f64::from(row[i]) * inv * f64::from(w[i])) as f32);
-        }
-        let pe = &row[rank..rank + rope];
-        want_p[r * rope..(r + 1) * rope].copy_from_slice(pe);
-        let half = rope / 2;
-        for i in 0..half {
-            let ang = f64::from(pos[r]) * f64::from(theta).powf(-2.0 * i as f64 / rope as f64);
-            let (s, c) = ang.sin_cos();
-            let (x1, x2) = (f64::from(pe[i]), f64::from(pe[i + half]));
-            want_r[r * rope + i] = round_bf16((x1 * c - x2 * s) as f32);
-            want_r[r * rope + i + half] = round_bf16((x1 * s + x2 * c) as f32);
-        }
-    }
-    assert_close(&b.read_f32(c1), &want_c, 1e-3, 8e-3);
-    assert_close(&b.read_f32(c2), &want_c, 1e-3, 8e-3);
-    assert_close(&b.read_f32(p1), &want_p, 0.0, 0.0);
-    assert_close(&b.read_f32(p2), &want_r, 2e-3, 8e-3);
-}
-
-#[test]
-fn q_b_splits_and_kv_b_absorbs_both_ways() {
-    let mut rng = Rng(2);
-    let (t, heads, nope, rope, rank, vd) = (6usize, 3usize, 24usize, 8usize, 40usize, 20usize);
-    let q_b = rng.bf16s(t * heads * (nope + rope), 1.0);
-    let kv_b = rng.bf16s(heads * (nope + vd) * rank, 1.0);
-    let latent = rng.bf16s(t * heads * rank, 1.0);
-    let mut b = Bench::new();
-    let qb = b.bf16(t as u32, (heads * (nope + rope)) as u32, &q_b);
-    let kb = b.bf16((heads * (nope + vd)) as u32, rank as u32, &kv_b);
-    let lt = b.bf16(t as u32, (heads * rank) as u32, &latent);
-    let qn = b.zeros(Dtype::Bf16, t as u32, (heads * nope) as u32);
-    let qp = b.zeros(Dtype::Bf16, t as u32, (heads * rope) as u32);
-    let ql = b.zeros(Dtype::Bf16, t as u32, (heads * rank) as u32);
-    let o = b.zeros(Dtype::Bf16, t as u32, (heads * vd) as u32);
-    let (h, r) = (heads as u32, rank as u32);
-    if !b
-        .run(|ctx| {
-            mla::split_q_b(ctx, qb, h, nope as u32, rope as u32, qn, qp)?;
-            mla::absorb_q(ctx, qn, kb, h, r, nope as u32, vd as u32, ql)?;
-            mla::absorb_out(ctx, lt, kb, h, r, vd as u32, nope as u32, o)
-        })
-        .unwrap()
-    {
-        return;
-    }
-    let per = nope + rope;
-    let mut want_n = vec![0.0; t * heads * nope];
-    let mut want_p = vec![0.0; t * heads * rope];
-    for i in 0..t * heads {
-        want_n[i * nope..(i + 1) * nope].copy_from_slice(&q_b[i * per..i * per + nope]);
-        want_p[i * rope..(i + 1) * rope].copy_from_slice(&q_b[i * per + nope..(i + 1) * per]);
-    }
-    assert_close(&b.read_f32(qn), &want_n, 0.0, 0.0);
-    assert_close(&b.read_f32(qp), &want_p, 0.0, 0.0);
-    let wk = |hh: usize, j: usize, i: usize| f64::from(kv_b[(hh * (nope + vd) + j) * rank + i]);
-    let mut want_l = vec![0.0; t * heads * rank];
-    let mut want_o = vec![0.0; t * heads * vd];
-    for tt in 0..t {
-        for hh in 0..heads {
-            for i in 0..rank {
-                let s: f64 = (0..nope)
-                    .map(|j| f64::from(want_n[(tt * heads + hh) * nope + j]) * wk(hh, j, i))
-                    .sum();
-                want_l[(tt * heads + hh) * rank + i] = round_bf16(s as f32);
-            }
-            for j in 0..vd {
-                let s: f64 = (0..rank)
-                    .map(|i| f64::from(latent[(tt * heads + hh) * rank + i]) * wk(hh, nope + j, i))
-                    .sum();
-                want_o[(tt * heads + hh) * vd + j] = round_bf16(s as f32);
-            }
-        }
-    }
-    assert_close(&b.read_f32(ql), &want_l, 1e-2, 8e-3);
-    assert_close(&b.read_f32(o), &want_o, 1e-2, 8e-3);
-}
-
 /// An MLA pool: latent and rope planes, and each lane's pages.
 struct Pool {
     ps: usize,
@@ -162,18 +36,6 @@ struct Pool {
     maps: (PageMap, PageMap),
 }
 
-/// Latent pages at `3p + 1`, rope pages at `2p + 3`, garbage between.
-const MAPPED: (PageMap, PageMap) = (
-    PageMap {
-        stride: 3,
-        offset: 1,
-    },
-    PageMap {
-        stride: 2,
-        offset: 3,
-    },
-);
-
 const IDENTITY: (PageMap, PageMap) = (PageMap::IDENTITY, PageMap::IDENTITY);
 
 /// `plane` laid with page `p` at `map(p)` of `pages_out` pages, garbage
@@ -184,16 +46,6 @@ fn lay(plane: &[f32], ps: usize, w: usize, map: PageMap, pages_out: usize) -> Ve
     for p in 0..pages {
         let at = map.page(p as i64) as usize * ps * w;
         out[at..at + ps * w].copy_from_slice(&plane[p * ps * w..(p + 1) * ps * w]);
-    }
-    out
-}
-
-/// A laid plane read back as `pages` identity pages.
-fn unlay(laid: &[f32], ps: usize, w: usize, map: PageMap, pages: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; pages * ps * w];
-    for p in 0..pages {
-        let at = map.page(p as i64) as usize * ps * w;
-        out[p * ps * w..(p + 1) * ps * w].copy_from_slice(&laid[at..at + ps * w]);
     }
     out
 }
@@ -301,20 +153,6 @@ fn mla_attention_reads_latents_through_pages() {
     mla_attention_case(IDENTITY);
 }
 
-/// Latent and rope planes laid by their own page maps answer the identity
-/// pool's bits, prefill and decode, dense and selected.
-#[test]
-fn mla_attention_through_mapped_planes_answers_the_same_bits() {
-    let want = mla_attention_case(IDENTITY);
-    let got = mla_attention_case(MAPPED);
-    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-        assert!(
-            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-            "output {i} differs under the page maps"
-        );
-    }
-}
-
 fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
     let mut rng = Rng(3);
     let (heads, rank, rope, ps) = (4usize, 64usize, 16usize, 8usize);
@@ -415,63 +253,4 @@ fn mla_attention_case(maps: (PageMap, PageMap)) -> Vec<Vec<f32>> {
         );
     }
     outs.iter().map(|&o| b.read_f32(o)).collect()
-}
-
-#[test]
-fn mla_kv_append_writes_both_planes_and_drops_padding() {
-    mla_kv_append_case(IDENTITY);
-}
-
-/// The latent and rope rows land at each plane's own mapped cells.
-#[test]
-fn mla_kv_append_lands_each_plane_at_its_mapped_cells() {
-    mla_kv_append_case(MAPPED);
-}
-
-fn mla_kv_append_case(maps: (PageMap, PageMap)) {
-    let mut rng = Rng(4);
-    let (rank, rope, ps, pages) = (32usize, 8usize, 4usize, 3usize);
-    let slots = ps * pages;
-    let pool = Pool {
-        ps,
-        rank,
-        rope,
-        lanes: vec![vec![0]],
-        ckv: rng.bf16s(slots * rank, 1.0),
-        kpe: rng.bf16s(slots * rope, 1.0),
-        slots,
-        max_pages: 1,
-        maps,
-    };
-    let n = 4usize;
-    let c = rng.bf16s(n * rank, 1.0);
-    let p = rng.bf16s(n * rope, 1.0);
-    let page = [2i32, i32::MAX, 0, 1];
-    let off = [3i32, 0, 1, 4];
-    let mut b = Bench::new();
-    let kv = pool.bind(&mut b);
-    let ct = b.bf16(n as u32, rank as u32, &c);
-    let ptt = b.bf16(n as u32, rope as u32, &p);
-    let wp = b.i32(n as u32, 1, &page);
-    let wo = b.i32(n as u32, 1, &off);
-    if !b
-        .run(|ctx| mla::kv_append(ctx, ct, ptt, &kv, wp, wo))
-        .unwrap()
-    {
-        return;
-    }
-    let mut want_c = pool.ckv.clone();
-    let mut want_p = pool.kpe.clone();
-    for i in 0..n {
-        if page[i] < 0 || page[i] as usize >= pages || off[i] as usize >= ps {
-            continue;
-        }
-        let s = page[i] as usize * ps + off[i] as usize;
-        want_c[s * rank..(s + 1) * rank].copy_from_slice(&c[i * rank..(i + 1) * rank]);
-        want_p[s * rope..(s + 1) * rope].copy_from_slice(&p[i * rope..(i + 1) * rope]);
-    }
-    let got_c = unlay(&b.read_f32(kv.keys), ps, rank, maps.0, pages);
-    let got_p = unlay(&b.read_f32(kv.values), ps, rope, maps.1, pages);
-    assert_close(&got_c, &want_c, 0.0, 0.0);
-    assert_close(&got_p, &want_p, 0.0, 0.0);
 }

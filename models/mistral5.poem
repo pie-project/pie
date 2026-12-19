@@ -1,0 +1,456 @@
+# The Mistral 5 family (`mistral5`): `def model(size, layers, experts,
+# kv_dtype)` is the program its arguments name (`-a size=nano`),
+# `mistral5(c)` the model of dimensions `c`. Each token is carried by
+# `c.streams` residual streams: a block reads them (a sigmoid-weighted sum,
+# RMS-normed) into one mixer, Gated DeltaProduct (`M`, a gated delta rule of
+# `c.householder` updates a token over a SiLU causal conv, its output
+# RMS-normed a head under a SiLU gate) or NoPE multi-query attention over the
+# keys a lightning indexer picks (`*`), and writes its output back (each
+# stream kept by a learned retention, the output added at a learned gain);
+# the mixer may be followed by a feed-forward the block reads and writes the
+# same way, a dense clamped relu2 MLP (`-`) or a shortcut MoE (`E`): a shared
+# clamped relu2 expert on the streams after the mixer, and relu2 experts
+# routed by, and reading a latent squeeze of, a read of the streams before
+# it. `c.pattern` lays the blocks out, a mixer and the feed-forward after it;
+# `c.layers` is how many blocks. Pixtral's tower reads stills (the part
+# `vision`). Its weights state no dtype but the routed experts' (MXFP4, as
+# released): the projections (`proj`), the shared experts and dense MLPs
+# (`mlp`), the table (`table`) and the head (`head`) take the deployment's
+# precisions, the table, the head and the tower at the compute dtype of the
+# target an import names (`precisions(target)`). Read from Mistral's
+# consolidated safetensors by `importers/mistral5.poem`.
+
+load("./lib/attn.poem", "attend")
+load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
+load("./lib/pixtral.poem", "image", "vision_tower")
+load("./lib/sizes.poem", "sized")
+
+# Tekken v15: byte-level BPE over 262144 ids, its 1000 control tokens first
+# (those the templates and the tower write named), split as `tekken.json`
+# states.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 262144,
+    prefer_whole_token = True,
+    roles = {"bos": "<s>"},
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "[INST]": 3,
+        "[/INST]": 4,
+        "[AVAILABLE_TOOLS]": 5,
+        "[/AVAILABLE_TOOLS]": 6,
+        "[TOOL_RESULTS]": 7,
+        "[/TOOL_RESULTS]": 8,
+        "[TOOL_CALLS]": 9,
+        "[IMG]": 10,
+        "<pad>": 11,
+        "[IMG_BREAK]": 12,
+        "[IMG_END]": 13,
+        "[PREFIX]": 14,
+        "[MIDDLE]": 15,
+        "[SUFFIX]": 16,
+        "[SYSTEM_PROMPT]": 17,
+        "[/SYSTEM_PROMPT]": 18,
+        "[TOOL_CONTENT]": 19,
+        "[AUDIO]": 24,
+        "[BEGIN_AUDIO]": 25,
+        "[ARGS]": 32,
+        "[CALL_ID]": 33,
+        "[THINK]": 34,
+        "[/THINK]": 35,
+        "[MODEL_SETTINGS]": 36,
+        "[/MODEL_SETTINGS]": 37,
+    },
+)
+
+def blocks(pattern):
+    """`pattern`'s blocks: each mixer (`M` or `*`) and the feed-forward
+    (`-`, `E` or None) after it."""
+    out = []
+    for i, ch in enumerate(pattern.elems()):
+        if ch in ["M", "*"]:
+            out.append((ch, None))
+        elif ch in ["-", "E"] and out and out[-1][1] == None:
+            out[-1] = (out[-1][0], ch)
+        else:
+            fail("`{}` at {} of the pattern `{}`: a block is a mixer (M or *) and at most one feed-forward (- or E) after it".format(ch, i, pattern))
+    return out
+
+# The residual streams.
+
+def stream_factors(like, logits, n, act):
+    """`act` of each stream's entry of the `[n]` weight `logits`, f32, a
+    column of `like`'s rows each."""
+    row = fill_like(iota_like(like, n), 0.0) + logits
+    return [act(row.gather_cols(fill_like(iota_like(like, 1), float(k)))) for k in range(n)]
+
+def read_streams(streams, logits, n):
+    """`Σ_k sigmoid(l_k) X_k`: each factor at the streams' dtype, the sum
+    f32, landed at the streams' dtype."""
+    x = streams[0]
+    factors = stream_factors(x.cast(dtype.f32), logits, n, lambda l: l.sigmoid().cast(x.dtype).cast(dtype.f32))
+    mix = None
+    for f, y in zip(factors, streams):
+        term = y.cast(dtype.f32) * f
+        mix = term if mix == None else mix + term
+    return mix.cast(x.dtype)
+
+def stream_read(c):
+    """A read of the streams by its own sigmoid weights."""
+    s = struct(read = weight([c.streams], dtype.f32))
+
+    def forward(s, streams):
+        return read_streams(streams, s.read, c.streams)
+
+    return module(s, forward)
+
+def stream_port(c):
+    """A branch's read of the streams (`forward`) and the weights it writes
+    them back by (`write_streams`)."""
+    s = struct(
+        read = weight([c.streams], dtype.f32),
+        write = weight([c.streams], dtype.f32),
+        retention = weight([c.streams], dtype.f32),
+    )
+
+    def forward(s, streams):
+        return read_streams(streams, s.read, c.streams)
+
+    return module(s, forward)
+
+def write_streams(c, port, streams, update):
+    """`X_k <- (1 - max_forget sigmoid(-r_k)) X_k + 2 sigmoid(w_k) U` in
+    f32, landed at the streams' dtype."""
+    x = streams[0]
+    xf = x.cast(dtype.f32)
+    u = update.cast(dtype.f32)
+    gains = stream_factors(xf, port.write, c.streams, lambda l: l.sigmoid() * 2.0)
+    keeps = stream_factors(xf, port.retention, c.streams, lambda l: fill_like(l, 1.0) - (-l).sigmoid() * c.max_forget)
+    return [(y.cast(dtype.f32) * k + u * g).cast(y.dtype) for g, k, y in zip(gains, keeps, streams)]
+
+# The feed-forwards.
+
+def clamped_relu2(x, cap):
+    """`relu(cap tanh(x / cap))^2` in f32, landed at `x`'s dtype."""
+    t = (x.cast(dtype.f32) * (1.0 / cap)).tanh() * cap
+    r = t.max(fill_like(t, 0.0))
+    return (r * r).cast(x.dtype)
+
+def relu2_mlp(c, inter, group):
+    """A two-matrix clamped relu2 MLP."""
+    s = struct(
+        up = linear(c.hidden, inter, group = group),
+        down = linear(inter, c.hidden, group = group),
+    )
+
+    def forward(s, x):
+        return s.down(clamped_relu2(s.up(x), c.relu2_cap))
+
+    return module(s, forward)
+
+def routed_experts(c, experts, top_k):
+    """Relu2 experts over a latent squeeze of the shortcut read, routed by
+    sigmoid scores of it (the load-balancing bias added to the scores, or,
+    where `c.bias_on_logits`, to the logits, before the pick), the picks'
+    scores renormalized and scaled by `c.scaling`; their sum RMS-normed
+    and lifted back."""
+    s = struct(
+        # The router computes in f32 over bf16 weights.
+        router = linear(c.hidden, experts, dtype.bf16),
+        bias = weight([experts], dtype.f32),
+        down_latent = linear(c.hidden, c.latent, group = "proj"),
+        up = expert_bank(experts, c.moe_inter, c.latent, dtype.mxfp4, group = "experts"),
+        down = expert_bank(experts, c.latent, c.moe_inter, dtype.mxfp4, group = "experts"),
+        latent_norm = rmsnorm(c.latent, eps = c.norm_eps),
+        up_latent = linear(c.latent, c.hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        logits = ops.linear.matmul_f32(x, s.router)
+        if c.bias_on_logits:
+            # The pick alone: a softmax keeps the order of what it reads.
+            routes, _ = ops.linear.moe_route(logits + s.bias, experts, top_k, routing.softmax())
+            picked = logits.sigmoid().gather_cols(routes.cast(dtype.f32))
+            weights = picked / picked.sum_row()
+            weights = weights * fill_like(weights, c.scaling)
+        else:
+            routes, weights = ops.linear.moe_route(logits, experts, top_k, routing.sigmoid(renormalize = True, scaling = c.scaling), bias = s.bias)
+        z = s.down_latent(x)
+        hidden = clamped_relu2(ops.linear.indexed_matmul(z, s.up, routes, top_k), c.relu2_cap)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, routes, top_k), weights)
+        return s.up_latent(s.latent_norm(routed))
+
+    return module(s, forward)
+
+# The mixers.
+
+def gdp_mixer(c):
+    """Gated DeltaProduct: q, `c.householder` keys and values a head, one
+    decay and `c.householder` betas a head, its state f32."""
+    hk, hv, n = c.gdp_heads * c.gdp_k_dim, c.gdp_heads * c.gdp_v_dim, c.householder
+    width = hk + n * hk + n * hv
+    s = struct(
+        q = linear(c.hidden, hk, group = "proj"),
+        k = linear(c.hidden, n * hk, group = "proj"),
+        v = linear(c.hidden, n * hv, group = "proj"),
+        gate = linear(c.hidden, hv, group = "proj"),
+        # The decay and beta projections stay bf16, as released.
+        decay = linear(c.hidden, c.gdp_heads, dtype.bf16),
+        beta = linear(c.hidden, n * c.gdp_heads, dtype.bf16),
+        conv = causal_conv(width, c.conv_kernel),
+        a_log = weight([c.gdp_heads], dtype.f32),
+        dt_bias = weight([c.gdp_heads], dtype.f32),
+        norm = weight([hv]),
+        o = linear(hv, c.hidden, group = "proj"),
+        conv_state = state([c.conv_kernel, width], dtype.bf16),
+        delta_state = state([c.gdp_heads, c.gdp_k_dim, c.gdp_v_dim], dtype.f32),
+    )
+
+    def forward(s, x, inputs):
+        qkv = s.conv(ops.gather.concat_cols([s.q(x), s.k(x), s.v(x)]), inputs.state(s.conv_state))
+        z = s.gate(x)
+        # `g = -exp(a_log) softplus(decay + dt_bias)` (floored at
+        # `c.decay_floor` where it states one), `beta = sigmoid(b)`.
+        d = s.decay(x).cast(dtype.f32) + s.dt_bias
+        sp = d.gt(20.0).select(d, (d.exp() + fill_like(d, 1.0)).log())
+        g = -((d * 0.0 + s.a_log).exp() * sp)
+        if c.decay_floor != None:
+            g = g.max(fill_like(g, c.decay_floor))
+        gates = ops.gather.concat_cols([g, s.beta(x).cast(dtype.f32).sigmoid()])
+        core = ops.ssm.gated_delta_product(qkv, z, gates, inputs.state(s.delta_state), c.gdp_heads, c.gdp_heads, c.gdp_k_dim, c.gdp_v_dim, n)
+        # The output gated by `silu(z)`, then RMS-normed a head.
+        o = core.cast(z.dtype).cast(dtype.f32) * z.cast(dtype.f32).silu()
+        ss = (o * o).sum_head(c.gdp_v_dim)
+        o = o * (ss * (1.0 / c.gdp_v_dim) + c.norm_eps).rsqrt() * s.norm.cast(dtype.f32)
+        return s.o(o.cast(z.dtype))
+
+    return module(s, forward)
+
+def indexer(c, keys):
+    """The lightning indexer: each query's `c.index_top_k` keys by `Σ_h
+    w_h relu(q_h · k)`, NoPE, its query read LayerNormed again."""
+    hd = c.index_head_dim
+    s = struct(
+        q_norm = layernorm(c.hidden, dtype.bf16, eps = c.index_eps),
+        q = linear(c.hidden, c.index_heads * hd, group = "proj"),
+        k = linear(c.hidden, hd, dtype.bf16),
+        k_norm = layernorm(hd, dtype.bf16, eps = c.index_eps),
+        weights = linear(c.hidden, c.index_heads, dtype.bf16),
+        keys = keys,
+    )
+
+    def forward(s, x, inputs):
+        cached = inputs.kv(s.keys)
+        ops.attn.index_kv_append(s.k_norm(s.k(x)), cached, inputs.write_page(s.keys), inputs.write_offset(s.keys))
+        q = s.q(s.q_norm(x))
+        return ops.attn.index_topk(q, s.weights(x), cached, c.index_heads, hd, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def sparse_attention(c):
+    """NoPE multi-query attention over the keys its indexer picks."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    kv = getattr(c, "kv", None)
+    s = struct(
+        q = linear(c.hidden, c.heads * hd, group = "proj"),
+        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.heads * hd, c.hidden, group = "proj"),
+        kv = state([tokens, 2, c.kv_heads, hd], kv),
+        indexer = indexer(c, state([tokens, c.index_head_dim], None)),
+    )
+
+    def forward(s, x, inputs):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        selection = s.indexer(x, inputs)
+        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.heads, c.kv_heads, hd, sm_scale, mask = True, selection = selection, ratio = 1)
+        return s.o(o)
+
+    return module(s, forward)
+
+def block(c, kind, ffn, experts, top_k):
+    """A mixer of `kind` and the feed-forward `ffn` after it, over the
+    streams."""
+    s = struct(
+        mixer_port = stream_port(c),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        gdp = gdp_mixer(c) if kind == "M" else None,
+        attn = sparse_attention(c) if kind == "*" else None,
+        ffn_port = stream_port(c) if ffn != None else None,
+        ffn_norm = rmsnorm(c.hidden, eps = c.norm_eps) if ffn != None else None,
+        mlp = relu2_mlp(c, c.inter, "mlp") if ffn == "-" else None,
+        shortcut = stream_read(c) if ffn == "E" else None,
+        shortcut_norm = rmsnorm(c.hidden, eps = c.norm_eps) if ffn == "E" else None,
+        routed = routed_experts(c, experts, top_k) if ffn == "E" else None,
+        shared = relu2_mlp(c, c.shared_inter, "mlp") if ffn == "E" else None,
+    )
+
+    def forward(s, streams, inputs):
+        x = s.mixer_norm(s.mixer_port(streams))
+        # The routed experts read the streams ahead of the mixer.
+        cut = s.shortcut_norm(s.shortcut(streams)) if s.shortcut != None else None
+        o = s.gdp(x, inputs) if s.gdp != None else s.attn(x, inputs)
+        streams = write_streams(c, s.mixer_port, streams, o)
+        if s.ffn_port == None:
+            return streams
+        f = s.ffn_norm(s.ffn_port(streams))
+        if s.mlp != None:
+            u = s.mlp(f)
+        else:
+            u = s.routed(cut).cast(dtype.f32) + s.shared(f).cast(dtype.f32)
+        return write_streams(c, s.ffn_port, streams, u)
+
+    return module(s, forward)
+
+def mistral5(c):
+    """The Mistral 5 model of dimensions `c`; with Pixtral's tower where
+    `c.vision` states one."""
+    t = getattr(c, "vision", None)
+    top_k = min(c.top_k, c.experts)
+    laid = blocks(c.pattern)[:c.layers]
+    fields = dict(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        blocks = [block(c, kind, ffn, c.experts, top_k) for kind, ffn in laid],
+        readout = stream_read(c),
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+    if t != None:
+        fields["tower"] = vision_tower(c, t)
+    s = struct(**fields)
+
+    def forward(s, inputs):
+        tower = getattr(s, "tower", None)
+        towered = tower(inputs) if tower != None else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        streams = [y for _ in range(c.streams)]
+        for b in s.blocks:
+            streams = b(streams, inputs)
+        x = s.final_norm(s.readout(streams))
+        x = ops.gather.rows(x, inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    def precisions(target):
+        held = {"table": compute(target), "head": compute(target)}
+        if t != None:
+            held["tower"] = compute(target)
+        return held
+
+    return program(
+        s,
+        forward,
+        parts = {"vision": "tower"} if t != None else {},
+        media = {"vision": image(t)} if t != None else {},
+        precisions = precisions,
+        # Over the release's MXFP4 experts, e4m3 activations a 32 of each
+        # row, as the release serves them.
+        acts = [dtype.mxfp4a8g32],
+    )
+
+# Pixtral's tower as both sizes release it.
+TOWER = struct(
+    depth = 30,
+    hidden = 2048,
+    heads = 16,
+    head_dim = 128,
+    inter = 6144,
+    patch = 14,
+    merge = 2,
+    image_size = 1540,
+    theta = 10000.0,
+    norm_eps = 1e-5,
+    gelu_tanh = True,
+)
+
+# The sizes: Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`),
+# 40 blocks, and Mistral 5 Flash (`mistralai/NemoChonk-Flash-422B-A24B-Preview`),
+# 52; the Flash's decays floored at -20 and its routing bias added to the
+# logits.
+SIZES = {
+    "nano": struct(
+        layers = 40,
+        vocab = 262144,
+        pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        hidden = 3072,
+        heads = 16,
+        kv_heads = 1,
+        head_dim = 256,
+        inter = 12288,
+        gdp_heads = 24,
+        gdp_k_dim = 128,
+        gdp_v_dim = 64,
+        householder = 3,
+        conv_kernel = 4,
+        decay_floor = None,
+        experts = 512,
+        top_k = 10,
+        latent = 768,
+        moe_inter = 4096,
+        shared_inter = 4096,
+        scaling = 3.16,
+        bias_on_logits = False,
+        relu2_cap = 16.0,
+        index_heads = 4,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        index_eps = 1e-6,
+        streams = 3,
+        max_forget = 0.1,
+        norm_eps = 1e-5,
+        vision = TOWER,
+    ),
+    "flash": struct(
+        layers = 52,
+        vocab = 262144,
+        pattern = "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-",
+        hidden = 5632,
+        heads = 32,
+        kv_heads = 1,
+        head_dim = 256,
+        inter = 22528,
+        gdp_heads = 40,
+        gdp_k_dim = 128,
+        gdp_v_dim = 64,
+        householder = 3,
+        conv_kernel = 4,
+        decay_floor = -20.0,
+        experts = 512,
+        top_k = 10,
+        latent = 1536,
+        moe_inter = 7168,
+        shared_inter = 7168,
+        scaling = 3.16,
+        bias_on_logits = True,
+        relu2_cap = 16.0,
+        index_heads = 8,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        index_eps = 1e-6,
+        streams = 3,
+        max_forget = 0.1,
+        norm_eps = 1e-5,
+        vision = TOWER,
+    ),
+}
+
+def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    return sized("Mistral 5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
+    """Mistral 5 of the size `size` names (`SIZES`), its first `layers`
+    blocks and first `experts` routed experts where they are given (a
+    miniature reading its checkpoint's first blocks and experts); its kv
+    rows at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where
+    none."""
+    return mistral5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

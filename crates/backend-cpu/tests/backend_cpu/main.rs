@@ -3,11 +3,26 @@
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
+mod a_cast_to_ints_lands_ints;
+mod a_channel_attends_its_group_within_its_clip;
+mod a_head_mix_answers_what_numpy_answers;
+mod a_max_pool_keeps_each_blocks_largest;
 mod a_peft_adapted_group_answers_what_one_rank_answers;
+mod a_sampling_schedule_answers_its_reference;
 mod a_tensor_parallel_group_answers_what_one_rank_answers;
 mod a_tied_table_cut_by_its_rows_answers_what_one_rank_answers;
+mod a_windowed_attention_pools_its_queries;
+mod an_arctangent_answers_the_host_s;
+mod an_embedding_pools_each_lane_as_its_spec_says;
 mod an_expert_parallel_group_answers_what_one_rank_answers;
+mod common;
 mod decomposed_norms_match_single_row_in_multi_row_prefill;
+mod each_resolution_shifted_schedule_is_diffusers;
+mod ernie5_s_fidelity_answers_its_reference;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
-mod flux_2_minis_denoise_answers_diffusers;
-mod inkling_2_mini_answers_transformers;
+mod qwen35_micro;
+mod schedule;
+mod sd35_s_clip_l_reads_out_its_rows_projected;
+mod sd35_s_denoiser_lays_its_patches_as_diffusers;
+mod the_flux_2_schedule_is_diffusers;
+mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;

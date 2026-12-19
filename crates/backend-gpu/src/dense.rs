@@ -1222,37 +1222,6 @@ mod tests {
         }
     }
 
-    /// What the host cover is keyed by of the picks: the one-row kernel of
-    /// each plane. The rungs a load lays, and the kernels its wider fires
-    /// take, leave it (a phone's rung follows its available memory).
-    #[test]
-    fn a_cover_s_picks_are_the_one_row_kernels() {
-        let of = |vector| Tactic {
-            tier: crate::kernels_slang::Tier::Baseline,
-            vector,
-            wide: false,
-        };
-        let pick = |rungs: &[u32], one, wide| {
-            let by: Vec<(u32, Tactic)> = rungs
-                .iter()
-                .map(|&r| (r, of(if r == 1 { one } else { wide })))
-                .collect();
-            Dense {
-                by_rows: by.clone(),
-                planes: vec![((1024, 2048), by)],
-            }
-            .one_row()
-        };
-        let at_128 = pick(&[1, 8, 128], 1, 8);
-        assert_eq!(pick(&[1, 8, 128, 256], 1, 8), at_128, "another rung");
-        assert_eq!(
-            pick(&[1, 8, 128], 1, 4),
-            at_128,
-            "another kernel at wide rows"
-        );
-        assert_ne!(pick(&[1, 8, 128], 4, 8), at_128, "another one-row kernel");
-    }
-
     /// A rung takes the vector kernels where the tiled one's measured rate
     /// at its rows costs more, and the tiled ones where the curve outruns
     /// the vector rate; a matmul runs its rung's.

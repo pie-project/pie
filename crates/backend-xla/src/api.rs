@@ -20,9 +20,8 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -41,7 +40,7 @@ use poem_ir::Trace;
 use crate::error::Fault;
 use crate::serve::{Boot, Lane, Seated, Shell};
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceBoot {
@@ -584,6 +583,7 @@ impl Engine for Xla {
             ordinal,
             frames_in_flight,
             steps,
+            contract,
         } = request;
         let mut boot = self.boot.clone();
         // A fire's inputs wait in the staging ring until it runs: one slot
@@ -598,7 +598,10 @@ impl Engine for Xla {
                 "the xla shell lands a checkpoint or nothing runs".into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
         let patches = patch_ladder(&trace, &budgets);
         let voxels = poem_compiler::VoxelLadder::of(
             &trace,
@@ -660,7 +663,6 @@ impl Engine for Xla {
         let trace_name = shell.trace().name.clone();
         let (weight_bytes, pool_bytes) = shell.footprint();
         let paging = shell.paging();
-        let drafter = shell.trace().drafter;
         let pools = shell.pool_facts();
         shell
             .seat_tiers(
@@ -725,14 +727,12 @@ impl Engine for Xla {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: 0,
             },
             has_lora: true,
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: drafter.map_or(0, |d| d.rows),
-            draft_mask_token: drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(eta_ir::registry::Port::AttnMask)
                 .with(eta_ir::registry::Port::Parents)
@@ -743,6 +743,7 @@ impl Engine for Xla {
             rs_verbs: shell.serves_rs_verbs(),
             windowed_state: shell.serves_windowed_state(),
             rs_snapshots: shell.snapshots(),
+            picture_row_cuts: false,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),

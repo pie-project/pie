@@ -1408,7 +1408,7 @@ impl BatchScheduler {
             );
             Self::hold_behind(&mut held_for_placement, &mut pending);
             progress |= Self::release_held(&mut held_for_placement, &mut pending, engine_id);
-            progress |= Self::retire_ready_control(&mut in_flight_control);
+            progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);
             // A step's tokens stay within the pool's activation rung (SPEC
             // decision 6): smaller while the system is critical.
             // What is queued and in flight asks the rung of the rows one

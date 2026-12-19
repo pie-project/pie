@@ -49,6 +49,43 @@ impl Run<'_> {
 
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_metal::Error> {
         match op {
+            // The gated delta product (several updates a row): a buffering
+            // fire's extended rows, or the plain fire's decode step or
+            // prompt.
+            Ssm::GatedDelta {
+                qkv,
+                gates,
+                state,
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                householder,
+                y,
+                ..
+            } if *householder > 1 => {
+                let dims = (*k_heads, *v_heads, *k_dim, *v_dim, *householder);
+                if let Some(seat) = self.rs_seat() {
+                    return self
+                        .gated_delta_product_committed(&seat, *qkv, *gates, *state, dims, *y);
+                }
+                let snaps = self.rs_snapshots(*state)?;
+                let indptr = if self.is_step_window() && snaps.is_none() {
+                    None
+                } else {
+                    Some(self.qo_indptr()?)
+                };
+                ssm::gated_delta_product(
+                    self.ctx(),
+                    self.tensor(*qkv)?,
+                    indptr,
+                    self.tensor(*gates)?,
+                    &self.recurrent(*state)?,
+                    dims,
+                    self.tensor(*y)?,
+                    snaps,
+                )
+            }
             // The committed walk's conv takes no bias.
             Ssm::CausalConv1d {
                 bias: Some(_), x, ..
@@ -168,6 +205,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.gated_delta_committed";
                 let seat = self.rs_seat().expect("guarded");
@@ -536,6 +574,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } => {
                 let snaps = self.rs_snapshots(*state)?;
                 if snaps.is_none() {
@@ -730,6 +769,81 @@ fn plane_row_bytes(
 }
 
 impl crate::run::Run<'_> {
+    /// The gated delta product (several updates a row) of a buffering fire:
+    /// the beam groups' folds first, from their rows' buffered gates, keys
+    /// and `u`; then each lane's carried rows (re-stepped from the conv's
+    /// extended rows and their buffered gates) and its own, the state
+    /// committed at each lane's commit; the own rows' keys and `u` scattered
+    /// into their buffer, their outputs landed.
+    fn gated_delta_product_committed(
+        &self,
+        seat: &crate::rs::Seat,
+        qkv: poem_ir::ValueId,
+        gates: poem_ir::ValueId,
+        state: poem_ir::ValueId,
+        dims: (u32, u32, u32, u32, u32),
+        y: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        const OP: &str = "ssm.gated_delta_committed";
+        let missing = |what: &str, id: poem_ir::ValueId| crate::kernels_metal::Error::Backend {
+            op: OP,
+            detail: format!(
+                "the gated delta product's {what} (value {}) keep no plane in this load's rs \
+                 buffer, so a buffered row cannot be read back",
+                id.0
+            ),
+        };
+        let in_of = |id: poem_ir::ValueId| seat.layout.in_of.get(&id.0).copied();
+        let keys_plane = in_of(qkv).ok_or_else(|| missing("keys", qkv))?;
+        let u_plane = in_of(y).ok_or_else(|| missing("corrected values", y))?;
+        let ext_qkv = self.rs_ext_of(OP, seat, qkv)?;
+        let ext_gates = self.rs_extend(OP, seat, gates)?;
+        // The beam groups' folds first: each group's state takes the rows
+        // its beams share before any of its lanes reads it.
+        if let Some(folds) = seat.folds {
+            let paged = |id| seat.paged(self.handles(), id);
+            let (Some(g), Some(k), Some(u)) = (paged(gates), paged(qkv), paged(y)) else {
+                return Err(crate::kernels_metal::Error::Backend {
+                    op: OP,
+                    detail: "a beam group folds its shared rows before the step, and the \
+                             product reads its rows through no page table: a group fold reads \
+                             them there"
+                        .to_string(),
+                });
+            };
+            ssm::gated_delta_product_group_fold(
+                self.ctx(),
+                folds,
+                self.window_lanes()?,
+                self.rs_committed(seat, state)?.slots,
+                [g, k, u],
+                &self.recurrent(state)?,
+                dims,
+            )?;
+        }
+        let ext_y = self.rs_out(OP, seat, y)?;
+        let planes = ssm::ProductPlanes {
+            keys: seat.ext_in[keys_plane],
+            u: seat.ext_in[u_plane],
+        };
+        ssm::gated_delta_product_committed(
+            self.ctx(),
+            ext_qkv,
+            self.qo_indptr()?,
+            &self.rs_committed(seat, state)?,
+            ext_gates,
+            &self.recurrent(state)?,
+            seat.work,
+            dims,
+            ext_y,
+            planes,
+            self.rs_snapshots(state)?,
+        )?;
+        self.rs_scatter(OP, seat, keys_plane, planes.keys)?;
+        self.rs_scatter(OP, seat, u_plane, planes.u)?;
+        self.rs_land(OP, seat, ext_y, y)
+    }
+
     /// Whether this window's lanes each run one row of their own over their
     /// carried rows (any number of them): a decode step the carried scan
     /// serves.

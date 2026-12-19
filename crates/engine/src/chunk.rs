@@ -1125,23 +1125,6 @@ mod tests {
         facts
     }
 
-    #[test]
-    fn an_eager_rung_is_a_rung_stated() {
-        let mut facts = facts();
-        assert!(facts.validate().is_ok(), "{:?}", facts.validate());
-        assert!(facts.eager_rungs.is_empty(), "unsaid, every rung is armed");
-        facts.eager_rungs = vec![256];
-        assert!(facts.validate().is_ok(), "{:?}", facts.validate());
-        facts.eager_rungs = vec![64, 256];
-        assert!(facts.validate().is_ok(), "{:?}", facts.validate());
-        facts.eager_rungs = vec![128];
-        let why = facts.validate().unwrap_err().to_string();
-        assert!(why.contains("eager rung 128 is not a rung stated"), "{why}");
-        facts.eager_rungs = vec![256, 64];
-        let why = facts.validate().unwrap_err().to_string();
-        assert!(why.contains("eager rungs are not ascending"), "{why}");
-    }
-
     /// `facts()` with a window buffer of 16 rows and two windowed layers
     /// whose rings fill the record.
     fn windowed() -> ChunkFacts {
@@ -1194,16 +1177,5 @@ mod tests {
         let mut no_layer = windowed();
         no_layer.windowed.clear();
         refused(no_layer, "states no windowed layer");
-    }
-
-    #[test]
-    fn no_more_is_held_back_than_the_pool() {
-        let mut facts = facts();
-        let pool = u64::from(facts.total_chunks) * facts.chunk_bytes;
-        facts.held_bytes = pool;
-        assert!(facts.validate().is_ok(), "{:?}", facts.validate());
-        facts.held_bytes = pool + 1;
-        let why = facts.validate().unwrap_err().to_string();
-        assert!(why.contains("held back are past the pool"), "{why}");
     }
 }

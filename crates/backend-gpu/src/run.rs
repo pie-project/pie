@@ -925,6 +925,10 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
+                "value {at} reads this fire's image marks, which this backend does not stage: \
+                 its load admits no trace reading them (`poem_exec::admit`)"
+            ),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, which no lane \

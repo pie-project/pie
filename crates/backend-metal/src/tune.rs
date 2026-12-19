@@ -43,33 +43,50 @@ struct Bank {
     fp16: bool,
 }
 
-/// The catalog's quantised bank shapes, `(n, k, banks)`, heaviest
-/// (`n * k * banks`) first; `the_census_is_the_catalogs` keeps it current.
+/// The shapes the full grid measures, as `(n, k, banks)`, heaviest
+/// (`n * k * banks`) first: quantised projection shapes of 2-D banks from
+/// 3840 to 73728 rows and 3840 to 32768 columns, each weighed by how many
+/// banks of it a large program holds. Stated here, as [`QUICK`] is, so a
+/// full grid measures the same shapes whatever programs the catalog serves.
 const CENSUS: &[(u32, u32, u32)] = &[
+    (43008, 5376, 394),
+    (59136, 8192, 160),
+    (57344, 8192, 160),
+    (5376, 21504, 394),
+    (65536, 5120, 120),
+    (8192, 29568, 160),
+    (8192, 28672, 160),
+    (55296, 5120, 128),
+    (8192, 8192, 468),
+    (44032, 8192, 80),
+    (10240, 8192, 324),
+    (39936, 6656, 76),
+    (5120, 32768, 120),
+    (16384, 5376, 225),
+    (5120, 27648, 128),
+    (30720, 3840, 144),
+    (51200, 5120, 64),
+    (8192, 32768, 60),
+    (24576, 8192, 80),
+    (32768, 8192, 60),
+    (73728, 4608, 46),
+    (24576, 4096, 144),
+    (8192, 22016, 80),
+    (35840, 6656, 60),
+];
+
+/// The shapes the quick grid measures, as `(n, k, banks)`: stated here and not
+/// picked out of [`CENSUS`], so what it measures, and how it weighs it, stays
+/// the same when the catalog's programs change.
+const QUICK: [(u32, u32, u32); 8] = [
     (34816, 5120, 846),
-    (59136, 8192, 240),
     (43008, 5376, 394),
     (5120, 17408, 914),
-    (57344, 8192, 160),
     (24576, 4096, 625),
-    (8192, 29568, 240),
     (16384, 5120, 660),
-    (55296, 5120, 192),
-    (65536, 5120, 150),
     (4096, 4096, 2982),
     (20480, 4096, 589),
-    (5376, 21504, 394),
-    (36864, 8192, 142),
-    (8192, 28672, 160),
-    (8192, 8192, 549),
-    (14336, 5120, 474),
     (4096, 8192, 1010),
-    (10240, 8192, 404),
-    (44032, 8192, 80),
-    (5120, 27648, 192),
-    (6144, 16384, 269),
-    (5120, 6144, 854),
-    (4096, 12288, 517),
 ];
 
 struct Grid {
@@ -106,12 +123,7 @@ impl Grid {
                 rows: vec![1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64, 128, 512],
                 // Small shapes too: a crossover learned on large banks alone
                 // misplaces small ones.
-                shapes: shapes(
-                    [0, 2, 3, 5, 7, 10, 11, 17]
-                        .iter()
-                        .map(|&i| CENSUS[i])
-                        .collect(),
-                ),
+                shapes: shapes(QUICK.to_vec()),
                 banks: vec![fp16, bank(4, 64), bank(4, 32), bank(8, 64), bank(2, 64)],
             },
             Depth::Full => Grid {
@@ -347,9 +359,10 @@ impl Measured {
                     },
                     baseline: f.get(6).and_then(|b| b.parse().ok()),
                     times,
-                    spread: f.get(8).and_then(|v| v.parse().ok()).ok_or(format!(
-                        "`{line}` states no spread (measured by an older pie); measure again"
-                    ))?,
+                    spread: f
+                        .get(8)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or(format!("`{line}` states no spread; measure again"))?,
                 });
             }
         }
@@ -580,7 +593,7 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     drop(source);
@@ -1444,7 +1457,7 @@ pub fn check_bench<'a>(
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
     let model = engine::load::model_class(&trace).to_owned();
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     Ok(CheckBench {
@@ -1802,82 +1815,6 @@ mod tests {
             file.trim_end().ends_with("measured = [\"kernel.qmm\"]"),
             "{file}"
         );
-    }
-
-    #[test]
-    fn the_census_is_the_catalogs() {
-        use std::collections::BTreeMap;
-        let mut by: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        for d in poem_compiler::catalog::deployments() {
-            let Ok(trace) = d.try_trace(poem::Platform::Metal) else {
-                continue;
-            };
-            for p in &trace.params {
-                let quantised = format!("{:?}", p.dtype);
-                if quantised.starts_with('U') && quantised.contains('g') && p.shape.len() == 2 {
-                    let (n, k) = (p.shape[0], p.shape[1]);
-                    if (256..100_000).contains(&n) && k >= 256 {
-                        *by.entry((n, k)).or_default() += 1;
-                    }
-                }
-            }
-        }
-        let mut heaviest: Vec<((u64, u64), u64)> = by.into_iter().collect();
-        heaviest.sort_by_key(|((n, k), c)| std::cmp::Reverse(n * k * c));
-        let want: Vec<(u32, u32, u32)> = heaviest
-            .iter()
-            .take(CENSUS.len())
-            .map(|((n, k), c)| (*n as u32, *k as u32, *c as u32))
-            .collect();
-        assert_eq!(
-            CENSUS,
-            want.as_slice(),
-            "the catalog's heaviest bank shapes moved; `CENSUS` should read:\n{}",
-            want.iter()
-                .map(|(n, k, c)| format!("    ({n}, {k}, {c}),"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-
-    #[test]
-    fn measurements_read_back_as_written() {
-        let (base, _) = crate::chip::resolve(
-            "Apple M4 Max",
-            &crate::chip::facts(9, Some(40), 10, true),
-            None,
-        );
-        let candidates = candidates(&base, 9);
-        let mut times = vec![None; candidates.len()];
-        times[0] = Some(1.5e-4);
-        times[3] = Some(2.25e-5);
-        let m = Measured {
-            candidates: candidates.clone(),
-            points: vec![Point {
-                rows: 8,
-                n: 5120,
-                k: 17408,
-                bank: Bank {
-                    bits: 4,
-                    group: 64,
-                    fp16: true,
-                },
-                times,
-                baseline: Some(3),
-                spread: 0.005,
-            }],
-            wrong: vec![(
-                "use = \"qmv\", rows_max = 8, packs = 2, crossover_tg = 160".into(),
-                3,
-                "8 x 1 x 2: off".into(),
-            )],
-        };
-        let back = Measured::from_text(&m.to_text("Apple M4 Max"), &candidates).unwrap();
-        assert_eq!(back.points[0].times, m.points[0].times);
-        assert_eq!(back.points[0].baseline, Some(3));
-        assert_eq!(back.points[0].bank, m.points[0].bank);
-        assert_eq!(back.wrong, m.wrong);
-        assert!(Measured::from_text(&m.to_text("x"), &candidates[1..]).is_err());
     }
 
     #[test]

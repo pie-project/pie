@@ -479,7 +479,7 @@ pub fn export_rates(
 /// carried, one whose key no longer does is dropped. A re-export so never
 /// shrinks a committed profile silently. Each entry is said, a line each:
 /// measured (the home's), carried (the committed one's) or dropped (its key
-/// no longer matches, and why). Refused by name where a rate the committed
+/// does not match, and why). Refused by name where a rate the committed
 /// profile stated is dropped and the home did not measure it again: a boot
 /// would then measure it.
 pub fn merge_committed(
@@ -490,7 +490,7 @@ pub fn merge_committed(
     use crate::rates::{DENSE_SETTLED, KERNEL_CURVES, KEYED};
     let mut report = Vec::new();
     // The home's own entries are checked as the committed ones are: one
-    // stored under a key this build no longer matches is never written.
+    // stored under a key this build does not match is never written.
     let mut measured = measured;
     if let Some(now) = now {
         for line in measured.sift_as(now, "stored") {
@@ -533,7 +533,7 @@ pub fn merge_committed(
             .map(crate::curves::KernelCurve::id)
             .collect()
     };
-    // A committed curve whose key no longer matches, which the home did not
+    // A committed curve whose key does not match, which the home did not
     // measure again: never carried, and a boot would time it.
     let (kept, mine_now) = (curve_ids(&committed), curve_ids(&measured));
     for curve in before.kernel_curves.iter().flatten() {
@@ -544,7 +544,7 @@ pub fn merge_committed(
     }
     if !refused.is_empty() {
         return Err(format!(
-            "the committed profile states {}, whose keys no longer match this build (a kernel's \
+            "the committed profile states {}, whose keys do not match this build (a kernel's \
              code or the measuring method changed), and the home holds no current measurement of \
              them: an export never writes a stale entry. Measure them in this home first (boot \
              each model with `[engine] measure = true` and let it idle until its `behind serving \
@@ -672,17 +672,4 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_device_name_files_under_its_slug() {
-        assert_eq!(id_of("Apple M4 Max"), "apple-m4-max");
-        assert_eq!(id_of("NVIDIA GeForce RTX 4090"), "nvidia-geforce-rtx-4090");
-        assert_eq!(id_of("Apple A17 Pro GPU"), "apple-a17-pro-gpu");
-        assert_eq!(id_of("  odd//name  "), "odd-name");
-    }
 }

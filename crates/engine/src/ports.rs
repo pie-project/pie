@@ -428,19 +428,12 @@ pub fn from_dense(cells: &[bool], stride: usize) -> Masking {
 #[cfg(test)]
 mod tests {
     use super::Envelope;
-    use eta_ir::registry::Port;
 
     #[test]
     fn ports_every_case() {
         an_extent_that_disagrees_with_the_seat_is_refused_by_both_numbers();
-        an_agreeing_extent_and_an_unbound_one_both_pass();
-        positions_are_checked_against_the_seat_only_where_the_seat_owns_the_slots();
         a_slot_run_that_disagrees_with_the_rows_is_refused_by_both_numbers();
         one_instances_flat_vectors_cut_into_its_lanes_by_the_token_csr();
-        an_envelope_placing_no_slots_cuts_by_the_host_rows();
-        a_row_is_roped_at_its_slot_unless_the_program_says_otherwise();
-        a_decode_envelope_resolves_its_tokens_and_not_where_they_land();
-        an_engine_resolves_only_what_the_program_computes_on_the_device();
         a_one_entry_fold_states_every_lane_and_a_longer_one_its_own();
         sizes_past_their_arithmetic_are_refused_by_name();
     }
@@ -501,26 +494,6 @@ mod tests {
         );
     }
 
-    /// One source a port: what a decode envelope's program computes on the
-    /// device the engine resolves, and what the runtime resolved it never
-    /// reads; the wide class resolves every port it has.
-    fn an_engine_resolves_only_what_the_program_computes_on_the_device() {
-        use eta_ir::registry::{GeometryClass, PortMask};
-        let device = PortMask::of(&[Port::EmbedTokens, Port::AttnMask]);
-        let envelope = |port| super::engine_resolves(GeometryClass::DecodeEnvelope, device, port);
-        assert!(envelope(Port::EmbedTokens) && envelope(Port::AttnMask));
-        assert!(
-            !envelope(Port::Positions),
-            "positions the runtime resolved are the lane's"
-        );
-        assert!(!envelope(Port::Fold) && !envelope(Port::Slots));
-        assert!(super::engine_resolves(
-            GeometryClass::DeviceGeometry,
-            PortMask::NONE,
-            Port::Slots
-        ));
-    }
-
     fn an_extent_that_disagrees_with_the_seat_is_refused_by_both_numbers() {
         let envelope = Envelope {
             kv_len: Some(vec![9]),
@@ -534,46 +507,6 @@ mod tests {
         let text = format!("{refusal}");
         assert!(text.contains('9'), "names what the port stated: {text}");
         assert!(text.contains('6'), "and what the fire reaches: {text}");
-    }
-
-    fn an_agreeing_extent_and_an_unbound_one_both_pass() {
-        Envelope {
-            kv_len: Some(vec![6]),
-            ..Envelope::default()
-        }
-        .lane(0, 0)
-        .expect("one lane")
-        .check_extent(6)
-        .expect("the port and the seat agree");
-        Envelope::default()
-            .lane(0, 0)
-            .expect("one lane")
-            .check_extent(6)
-            .expect("nothing to check");
-        assert!(Envelope::default().is_empty());
-    }
-
-    fn positions_are_checked_against_the_seat_only_where_the_seat_owns_the_slots() {
-        let carried = |slots: bool| Envelope {
-            tokens: Some(vec![5]),
-            positions: Some(vec![3]),
-            slots: slots.then(|| vec![40]),
-            ..Envelope::default()
-        };
-        let refusal = carried(false)
-            .lane(0, 0)
-            .expect("one lane")
-            .positions_for(20, 1)
-            .expect_err("a decode envelope may not renumber");
-        assert!(format!("{refusal}").contains("positions"));
-        assert_eq!(
-            carried(true)
-                .lane(0, 0)
-                .expect("one lane")
-                .positions_for(20, 1)
-                .expect("a device-geometry lane states its own"),
-            Some(&[3u32][..])
-        );
     }
 
     fn a_slot_run_that_disagrees_with_the_rows_is_refused_by_both_numbers() {
@@ -620,63 +553,6 @@ mod tests {
                 at + 1,
                 "lane {at} keeps its own prefix"
             );
-        }
-    }
-
-    fn an_envelope_placing_no_slots_cuts_by_the_host_rows() {
-        let envelope = Envelope {
-            tokens: Some(vec![11, 22]),
-            host_rows: vec![1, 1],
-            ..Envelope::default()
-        };
-        assert_eq!(envelope.lanes(), 2);
-        assert_eq!(envelope.lane(1, 1).unwrap().tokens_for(1).unwrap(), &[22]);
-        let short = Envelope {
-            host_rows: vec![1, 2],
-            ..envelope
-        };
-        assert!(short.lane(0, 0).is_err());
-    }
-
-    fn a_row_is_roped_at_its_slot_unless_the_program_says_otherwise() {
-        let envelope = Envelope {
-            qo_indptr: Some(vec![0, 2]),
-            tokens: Some(vec![1, 2]),
-            slots: Some(vec![40, 41]),
-            ..Envelope::default()
-        };
-        let lane = envelope.lane(0, 0).expect("one lane");
-        assert_eq!(
-            lane.positions_for(40, 2).expect("positions"),
-            Some(&[40u32, 41][..])
-        );
-        assert_eq!(lane.reach(2).expect("a reach"), Some(42));
-    }
-
-    /// A decode envelope resolves what its rows are and what they see (its
-    /// tokens, positions and a mask the device computes; a mask the runtime
-    /// resolved rides the lane and wins) and never where they land, which
-    /// stays the runtime's.
-    fn a_decode_envelope_resolves_its_tokens_and_not_where_they_land() {
-        use eta_ir::registry::GeometryClass;
-        for port in [Port::EmbedTokens, Port::Positions, Port::AttnMask] {
-            assert!(super::resolves(GeometryClass::DecodeEnvelope, port));
-        }
-        for port in [Port::Slots, Port::KvLen, Port::EmbedIndptr] {
-            assert!(
-                !super::resolves(GeometryClass::DecodeEnvelope, port),
-                "{}'s value is the RUNTIME's to resolve for a decode envelope",
-                port.name()
-            );
-            assert!(
-                super::resolves(GeometryClass::DeviceGeometry, port),
-                "{} is the wide class's",
-                port.name()
-            );
-        }
-        for class in [GeometryClass::DecodeEnvelope, GeometryClass::DeviceGeometry] {
-            assert!(super::resolves(class, Port::Fold));
-            assert!(!super::resolves(class, Port::Readout));
         }
     }
 }

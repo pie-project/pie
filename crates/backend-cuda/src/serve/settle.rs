@@ -23,8 +23,17 @@ pub(crate) struct Readback {
 #[derive(Debug, Clone)]
 pub(crate) struct PixelsReadback {
     pub(crate) plane: crate::kernels_cuda::Tensor,
-    pub(crate) grid: crate::kernels_cuda::Tensor,
+    pub(crate) grid: ClipGrid,
     pub(crate) lane_clips: Vec<(u32, u32)>,
+}
+
+/// Where a voxel output's clips (`[t, h, w, offset]` each) are read.
+#[derive(Debug, Clone)]
+pub(crate) enum ClipGrid {
+    /// The fire's own table, which no op writes on the device.
+    Host(Vec<i32>),
+    /// A plane the fire wrote.
+    Device(crate::kernels_cuda::Tensor),
 }
 
 #[derive(Debug, Default)]
@@ -468,16 +477,20 @@ impl Shell {
 
         let mut pixels: Vec<super::Pixels> = vec![(Vec::new(), Vec::new()); lanes];
         if let Some(seat) = readback.pixels.as_ref() {
-            let clips = seat.grid.rows as usize;
-            let mut grid = vec![0u8; clips * 16];
-            self.arena
-                .read(&self.pools, stream, seat.grid.ptr, &mut grid)?;
-            let grid: Vec<i32> = grid
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|w| i32::from_le_bytes(*w))
-                .collect();
+            let grid: Vec<i32> = match &seat.grid {
+                ClipGrid::Host(table) => table.clone(),
+                ClipGrid::Device(plane) => {
+                    let mut bytes = vec![0u8; plane.rows as usize * 16];
+                    self.arena
+                        .read(&self.pools, stream, plane.ptr, &mut bytes)?;
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| i32::from_le_bytes(*w))
+                        .collect()
+                }
+            };
             let channels = seat.plane.width as usize;
             let element = poem_compiler::arena::elem_bytes(seat.plane.dtype).unwrap_or(0) as usize;
             let mut raw: Vec<u8> = Vec::new();

@@ -28,9 +28,8 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// Model path (`.zt` serving artifact or local checkpoint directory).
-    /// Optional when `--config <path>` or `--join <addr>` is provided.
-    model: Option<String>,
+    #[command(flatten)]
+    model: daemon::ModelArgs,
 
     /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -121,7 +120,10 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            model: self.model.clone(),
+            weights: self.model.weights.clone(),
+            arch: self.model.arch.clone(),
+            args: self.model.args.clone(),
+            driver: self.model.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -162,7 +164,7 @@ fn build_worker_config(
         raw_config,
         config_path,
         &common,
-        "`pie-worker` requires `<model>`, `--config <path>`, or `--join <leader_addr>`",
+        "`pie-worker` requires `--weights <model.zt>`, `--config <path>`, or `--join <leader_addr>`",
     )?;
     apply_worker_fields(&mut cfg, args);
     cfg.validate()?;
@@ -416,12 +418,12 @@ async fn serve_join(
             .map(|b| b.as_bytes())
     });
 
-    let checkpoint_override = match args.model.as_deref() {
+    let checkpoint_override = match args.model.weights.as_deref() {
         Some(m) => {
             let p = Path::new(m);
             anyhow::ensure!(
                 p.exists(),
-                "follower `<model>` override path {m:?} does not exist"
+                "follower `--weights` override path {m:?} does not exist"
             );
             Some(p.to_path_buf())
         }
@@ -464,18 +466,19 @@ async fn serve_join(
             leader_watch,
         } => {
             let mut common = args.common_overrides();
-            let source = args
+            let weights = args
                 .model
+                .weights
                 .clone()
-                .unwrap_or_else(|| welcome.model.source.clone());
-            common.model = Some(source);
+                .unwrap_or_else(|| welcome.model.weights.clone());
+            common.weights = Some(weights);
             let mut cfg = cli::build_base_config(
                 ctx.config_str(),
                 ctx.config_path(),
                 &common,
                 "`pie-worker --join` EP peer received no model source",
             )?;
-            if args.model.is_none() && follower_doc.model.is_none() {
+            if args.model.weights.is_none() && follower_doc.model.is_none() {
                 cfg.model = welcome.model;
             }
             apply_worker_fields(&mut cfg, args);
@@ -496,6 +499,16 @@ async fn serve_join(
             if args.gateways.is_empty() {
                 cfg.cluster.gateways = welcome.gateways;
             }
+            // An EP runtime answers the paths its group's leader routes,
+            // with the same drivers: the follower mounts the leader's.
+            if args.model.driver.is_some() && cfg.routes != welcome.routes {
+                anyhow::bail!(
+                    "`--driver` on an EP follower: it serves the routes its leader configures \
+                     ({}), and this one differs",
+                    routes_named(&welcome.routes)
+                );
+            }
+            cfg.routes = welcome.routes;
             cfg.validate()?;
 
             let mesh = server::rendezvous::RendezvousMesh {
@@ -506,10 +519,24 @@ async fn serve_join(
                 ep_watch_guard: Some(leader_watch),
             };
             let mut reload_args = args.clone();
-            reload_args.model = Some(cfg.model.source.clone());
+            reload_args.model.weights = Some(cfg.model.weights.clone());
             run_worker_until_exit(ctx, cfg, Some(mesh), reload_args).await
         }
     }
+}
+
+/// `routes` as an operator reads them: `"/" → chatml.wasm, ...`, or none.
+fn routes_named(
+    routes: &std::collections::BTreeMap<String, server::config::RouteConfig>,
+) -> String {
+    if routes.is_empty() {
+        return "none".to_string();
+    }
+    routes
+        .iter()
+        .map(|(prefix, route)| format!("`{prefix}` → {}", route.driver()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn run_worker_until_exit(
@@ -618,7 +645,12 @@ mod tests {
     fn empty_worker_cli() -> Cli {
         Cli {
             global: daemon::GlobalArgs::default(),
-            model: Some("org/model-\"quoted\"\\path.zt".into()),
+            model: daemon::ModelArgs {
+                weights: Some("org/model-\"quoted\"\\path.zt".into()),
+                arch: Some("family.poem".into()),
+                args: vec!["size=0.6b".into()],
+                driver: Some("chatml.wasm".into()),
+            },
             listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
             engine: Some("cpu".into()),
             devices: vec!["cpu:0".into()],
@@ -646,16 +678,23 @@ mod tests {
     #[test]
     fn synthesize_toml_escapes_special_characters_cleanly() {
         let args = empty_worker_cli();
-        let raw =
-            cli::synthesize_toml(&args.common_overrides(), args.model.as_deref().unwrap()).unwrap();
+        let raw = cli::synthesize_toml(
+            &args.common_overrides(),
+            args.model.weights.as_deref().unwrap(),
+        )
+        .unwrap();
         let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
-        assert_eq!(parsed["model"]["source"].as_str(), args.model.as_deref());
+        assert_eq!(
+            parsed["model"]["weights"].as_str(),
+            args.model.weights.as_deref()
+        );
     }
 
     #[test]
     fn cli_rejects_rendezvous_and_join_together() {
         let res = Cli::try_parse_from([
             "pie-worker",
+            "--weights",
             "/tmp/qwen.zt",
             "--rendezvous",
             "127.0.0.1:9100",
@@ -672,7 +711,7 @@ mod tests {
 listen = "127.0.0.1:8080"
 [model]
 name = "default"
-source = "/tmp/qwen.zt"
+weights = "/tmp/qwen.zt"
 [engine]
 type = "cpu"
 device = ["cpu:0"]
@@ -683,7 +722,10 @@ yield = 0.25
 "#;
         let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
         let mut no_cli = empty_worker_cli();
-        no_cli.model = None;
+        no_cli.model.weights = None;
+        no_cli.model.arch = None;
+        no_cli.model.args.clear();
+        no_cli.model.driver = None;
         no_cli.engine = None;
         no_cli.devices.clear();
         no_cli.budget_device = None;
@@ -711,7 +753,10 @@ yield = 0.25
         with_cli.yield_ratio = Some(0.75);
         apply_worker_overrides(&mut cfg, &with_cli).unwrap();
         assert_eq!(cfg.model.name, "default");
-        assert_eq!(cfg.model.source, "org/model-\"quoted\"\\path.zt");
+        assert_eq!(cfg.model.weights, "org/model-\"quoted\"\\path.zt");
+        assert_eq!(cfg.model.arch.as_deref(), Some("family.poem"));
+        assert_eq!(cfg.model.args["size"].as_str(), Some("0.6b"));
+        assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
         assert_eq!(cfg.engine.expert_parallel_size, 2);
         assert_eq!(cfg.engine.pipeline_parallel_size, 3);
         assert_eq!(cfg.engine.tensor_parallel_size, 4);

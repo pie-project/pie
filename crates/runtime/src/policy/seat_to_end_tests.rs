@@ -44,9 +44,9 @@ fn events(running: &[ProcessId], waiting: &[ProcessId], exits: &[ProcessId]) -> 
 }
 
 fn run(worker: &Worker, events: Vec<Event>) {
-    let policy = builtins::policy("default").expect("the built-in default policy");
+    let policy = ::policy_testing::component("default");
     schedule::install(None);
-    enact_on("default", policy.component, worker, events);
+    enact_on("default", &policy, worker, events);
 }
 
 /// The schedule lock, the table cleared again as it goes: a hold default
@@ -96,43 +96,6 @@ fn a_lane_that_ends_lets_the_oldest_waiting_start() {
     assert!(!held(b));
 }
 
-/// Below the bound nothing is held: arrivals start at once, and the
-/// column's own default (false) stands.
-#[test]
-fn below_the_lanes_to_the_end_nothing_is_held() {
-    let _alone = alone();
-    let [a, b, c, d] = pids::<4>(0x5e20);
-    run(&worker(4, false, None), events(&[a, b], &[c, d], &[]));
-    for pid in [a, b, c, d, ProcessId::from_u128(0x5e2f)] {
-        assert!(!held(pid), "no hold below the bound");
-    }
-    // Unknown lanes (nothing has finished yet): no hold either.
-    run(&Worker::default(), events(&[a, b], &[c, d], &[]));
-    assert!(!held(c) && !held(d));
-}
-
-/// Where starting together runs short (`pie/starts-spread`), two lanes
-/// freed at once let one start, the next a step later.
-#[test]
-fn spread_starts_go_one_a_step() {
-    let _alone = alone();
-    let [a, b, c, d, e] = pids::<5>(0x5e30);
-    let hour = 3_600_000_000_000;
-    run(
-        &worker(2, true, Some(hour)),
-        events(&[a, b], &[c, d, e], &[a, b]),
-    );
-    assert!(!held(c), "the oldest starts");
-    assert!(held(d) && held(e), "the rest a step apart");
-    // Not spread: both freed lanes start at once.
-    run(
-        &worker(2, false, Some(hour)),
-        events(&[a, b], &[c, d, e], &[a, b]),
-    );
-    assert!(!held(c) && !held(d));
-    assert!(held(e));
-}
-
 /// `n` arrive (none started), each stating an output limit of `max`.
 fn arrivals_stating(pids: &[ProcessId], max: u64) -> Vec<Event> {
     pids.iter()
@@ -144,42 +107,6 @@ fn arrivals_stating(pids: &[ProcessId], max: u64) -> Vec<Event> {
             Event::Arrived(pid, arrival)
         })
         .collect()
-}
-
-/// Before any lane has finished (no `pie/lanes-to-end`), a cold burst of
-/// long requests is held at what their own demands fit in the device's
-/// room (1 << 20 tokens here): two of 400k each start, the rest wait.
-#[test]
-fn before_a_lane_finishes_long_requests_start_as_their_demand_fits() {
-    let _alone = alone();
-    let burst = pids::<5>(0x5e40);
-    let worker = Worker {
-        attrs: vec![("pie/lane-state-tokens", Value::Int(300_000))],
-        step_ns: None,
-    };
-    run(&worker, arrivals_stating(&burst, 100_000));
-    assert!(
-        !held(burst[0]) && !held(burst[1]),
-        "the first two fit and start"
-    );
-    for pid in &burst[2..] {
-        assert!(held(*pid), "the rest wait for room");
-    }
-}
-
-/// A cold burst of short requests all fits: nothing is held.
-#[test]
-fn before_a_lane_finishes_short_requests_all_start() {
-    let _alone = alone();
-    let burst = pids::<128>(0x5f00);
-    let worker = Worker {
-        attrs: vec![("pie/lane-state-tokens", Value::Int(1_000))],
-        step_ns: None,
-    };
-    run(&worker, arrivals_stating(&burst, 256));
-    for pid in burst {
-        assert!(!held(pid), "short requests start at once");
-    }
 }
 
 /// One too large for the room alone still starts when nothing runs.

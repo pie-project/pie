@@ -870,13 +870,13 @@ pub fn grid_taps(
     positions: Tensor,
     grids: Tensor,
     segments: Tensor,
-    bilinear: bool,
+    kind: u32,
     side: u32,
     ids: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.grid_taps";
-    let taps: u32 = if bilinear { 4 } else { 2 };
+    let taps: u32 = if kind == 1 { 2 } else { 4 };
     if positions.dtype != Dtype::I32 || grids.dtype != Dtype::I32 || segments.dtype != Dtype::I32 {
         return Err(refuse(OP, "positions, grids and segments are i32"));
     }
@@ -896,7 +896,7 @@ pub fn grid_taps(
     if images == 0 || positions.rows == 0 {
         return Ok(());
     }
-    let kind: i32 = if bilinear { 0 } else { 1 };
+    let kind = stated(OP, kind)?;
     let lanes = [positions.rows, 1, 1];
     ctx.fire(
         Fire::at("gather/grid_taps.metal", "grid_taps")

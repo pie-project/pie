@@ -69,12 +69,11 @@ fn load(trace: &Trace, contract: &ModelContract, container: &Path) -> Shell {
 /// after the fire reads.
 #[test]
 fn a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "qwen3-a3b-micro",
+        "qwen35(experts=32,layers=4,size=a3b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

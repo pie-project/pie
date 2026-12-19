@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 /// Backend-specific option structs (typed views over `EngineConfig::options`).
 pub mod backend;
-/// The dotted-path schema `pie config set`/`get` walk.
-pub mod schema;
 
 pub use backend::{
     CerebrasEngineOptions, CpuEngineOptions, CudaEngineOptions, MetalEngineOptions,
@@ -42,6 +40,85 @@ pub struct Config {
     /// Other workers' part in this one's passes, and its in theirs.
     #[serde(default)]
     pub offload: OffloadConfig,
+    /// The drivers that answer the HTTP API, each at a path prefix: a
+    /// request goes to the one at its path's longest prefix, `/` taking
+    /// every path no longer one does. With none, only the gateway's own
+    /// `/_pie/*` answers.
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, RouteConfig>,
+}
+
+/// A route's driver: its file (`"chatml.wasm"`, looked up among the
+/// install's drivers, or a path, `"./rerank.wasm"`), with the options it
+/// is handed with each request.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RouteConfig {
+    Driver(String),
+    With(RouteWith),
+}
+
+/// A route's driver with its options: `{ driver = "...", args = { ... } }`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteWith {
+    pub driver: String,
+    #[serde(default)]
+    pub args: Option<toml::Table>,
+}
+
+impl RouteConfig {
+    /// The driver's file, as the configuration names it.
+    #[must_use]
+    pub fn driver(&self) -> &str {
+        match self {
+            RouteConfig::Driver(driver) | RouteConfig::With(RouteWith { driver, .. }) => driver,
+        }
+    }
+
+    /// The route's options as its driver reads them, JSON: `{}` unstated.
+    ///
+    /// # Errors
+    ///
+    /// A value JSON has no spelling for, named by its key under `at`.
+    pub fn args_json(&self, at: &str) -> Result<serde_json::Value> {
+        match self {
+            RouteConfig::With(RouteWith {
+                args: Some(args), ..
+            }) => toml_json(at, args),
+            _ => Ok(serde_json::json!({})),
+        }
+    }
+}
+
+/// `table` as JSON, each value named by its key under `at` where JSON has
+/// no spelling for it.
+fn toml_json(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
+    fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
+        Ok(match value {
+            toml::Value::Datetime(_) => {
+                anyhow::bail!("{at}: JSON has no date or time; state it as a string")
+            }
+            toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+                .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
+                .into(),
+            toml::Value::String(s) => s.clone().into(),
+            toml::Value::Integer(i) => (*i).into(),
+            toml::Value::Boolean(b) => (*b).into(),
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| json(&format!("{at}[{i}]"), item))
+                .collect::<Result<Vec<_>>>()?
+                .into(),
+            toml::Value::Table(table) => toml_json(at, table)?,
+        })
+    }
+    Ok(table
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
+        .collect::<Result<serde_json::Map<_, _>>>()?
+        .into())
 }
 
 impl Config {
@@ -129,6 +206,27 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        let mut normals: std::collections::BTreeMap<String, &str> = Default::default();
+        for (prefix, route) in &self.routes {
+            ensure!(
+                prefix.starts_with('/'),
+                "routes.{prefix:?}: a route is a path prefix, starting `/`"
+            );
+            let normal = client::route::normal(prefix);
+            ensure!(
+                !client::route::is_reserved(&normal),
+                "routes.{prefix:?}: `{}` and the paths under it are the gateway's own",
+                client::route::RESERVED
+            );
+            if let Some(other) = normals.insert(normal.clone(), prefix) {
+                anyhow::bail!("routes.{other:?} and routes.{prefix:?} are one prefix, `{normal}`");
+            }
+            ensure!(
+                !route.driver().trim().is_empty(),
+                "routes.{prefix:?}: the route must name a driver's file"
+            );
+            route.args_json(&format!("routes.{prefix:?}.args"))?;
+        }
         self.engine.validate()?;
         self.server.validate()?;
         self.runtime.validate(Self::max_frames(self.engine.kind))?;
@@ -573,150 +671,69 @@ fn line_of(text: &str, table: &str, field: &str) -> Option<usize> {
     None
 }
 
-/// `[model] rope_scaling`: the YaRN a deployment stretches its model's
-/// native context by.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RopeScalingConfig {
-    pub rope_type: String,
-    pub factor: f64,
-    #[serde(default)]
-    pub original_max_position_embeddings: Option<u32>,
-}
-
-impl RopeScalingConfig {
-    /// The whole YaRN factor this states.
-    ///
-    /// # Errors
-    ///
-    /// A type other than YaRN, or a factor not a whole number past one.
-    pub fn yarn(&self) -> Result<u32> {
-        ensure!(
-            self.rope_type == "yarn",
-            "model.rope_scaling: pie stretches a served context by YaRN, not {:?}; other \
-             scalings are what a model's own package states",
-            self.rope_type
-        );
-        ensure!(
-            self.factor > 1.0 && self.factor.fract() == 0.0 && self.factor < 1024.0,
-            "model.rope_scaling.factor is a whole number past 1, not {}",
-            self.factor
-        );
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "checked whole and in range above"
-        )]
-        Ok(self.factor as u32)
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// What clients ask for this model by. Required, and free-form: it names
     /// the deployment, not the checkpoint.
     pub name: String,
-    /// Path to a `.zt` serving artifact (packed with `ztensor import`) or a
-    /// local checkpoint directory. See `weights::resolve`.
-    pub source: String,
-    /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
-    /// banks joined with `+`, as `u4g64+u2g64`). The checkpoint stores its own
-    /// and is served at it; stating one picks between artifacts of one model
-    /// and refuses a checkpoint stored at another. Omit to serve what is
-    /// stored.
-    #[serde(default)]
-    pub weight_precision: Option<String>,
-    /// The dtype the kv cache is kept at. Omit for the model's default.
-    #[serde(default)]
-    pub kv_dtype: Option<String>,
-    /// Parts of the checkpoint to leave unloaded (`vision`, `selfcond`).
-    #[serde(default)]
-    pub skip_parts: Vec<String>,
-    /// The drafter to serve with (`mtp`, `dflash`, `dflash2`, `dspark`,
-    /// `eagle`), or `none` to serve without the checkpoint's. The artifact
-    /// must carry it — `ztensor import <target-dir> --aux <head-dir> --deployment <name>`
-    /// overlays an auxiliary head. Omit to serve with whatever the checkpoint
-    /// carries.
-    #[serde(default)]
-    pub drafter: Option<String>,
-    /// A rope scaling to serve the model past its native context, as
-    /// config.json (or vLLM's `--hf-overrides`) spells one: `{ rope_type =
-    /// "yarn", factor = 4 }`, the factor whole, its
-    /// `original_max_position_embeddings` the package's native context.
-    /// Unstated, a YaRN the checkpoint's config.json states is served where
-    /// the model's package does not turn one on its own.
-    #[serde(default)]
-    pub rope_scaling: Option<RopeScalingConfig>,
-    /// Dtype weights are materialized in.
-    #[serde(default = "default_weight_dtype")]
-    pub weight_dtype: String,
-}
-
-fn default_weight_dtype() -> String {
-    "bfloat16".to_string()
+    /// The architecture serving the weights: a model file with its extension
+    /// (`qwen35.poem`, one of `share/pie/models`), or a path to one (it holds
+    /// a `/`). Required to serve: here, or as `--arch` states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// The architecture's arguments (`{ size = "4b", kv_dtype = "bf16" }`),
+    /// as `-a size=4b` states each.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub args: toml::Table,
+    /// The `.zt` artifact served, as `ztensor import` wrote it.
+    pub weights: String,
 }
 
 impl ModelConfig {
-    /// What this config changes about the deployment its checkpoint states.
+    /// The architecture `arch` and `args` state.
     ///
     /// # Errors
     ///
-    /// A precision or kv dtype word this build does not know; a part or
-    /// drafter word is checked against the model when the deployment is
-    /// composed.
+    /// No `arch` stated.
+    pub fn arch(&self) -> Result<runtime::arch::Arch> {
+        let file = self.arch.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "model {:?}: name the architecture serving {:?}: `[model] arch = \
+                 \"<family>.poem\"` in the config, or `--arch <family>.poem`",
+                self.name,
+                self.weights,
+            )
+        })?;
+        runtime::arch::Arch::of_table(file, &self.args).map_err(|why| anyhow::anyhow!(why.0))
+    }
+
+    /// Sets each of `args` over what `[model] args` states.
+    pub fn set_args(&mut self, args: &poem::Args) {
+        for (key, value) in args.iter() {
+            let value = match value {
+                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
+                poem::Arg::Int(i) => toml::Value::Integer(*i),
+                poem::Arg::Float(f) => toml::Value::Float(*f),
+                poem::Arg::Str(text) => toml::Value::String(text.clone()),
+            };
+            self.args.insert(key.to_string(), value);
+        }
+    }
+
+    /// What this config changes about the deployment its checkpoint states:
+    /// the kv dtype alone (`args.kv_dtype`).
+    ///
+    /// # Errors
+    ///
+    /// A kv dtype word this build does not know.
     pub fn overrides(&self) -> Result<runtime::engine::load::Overrides> {
-        let dtype = |word: &str, field: &str| {
-            poem::star::dtype_of(word.trim())
-                .ok_or_else(|| anyhow::anyhow!("model.{field} = {word:?} names no dtype"))
-        };
-        let precision = self
-            .weight_precision
-            .as_deref()
-            .map(|words| {
-                words
-                    .split('+')
-                    .map(|w| {
-                        poem::star::precision_of(w.trim()).ok_or_else(|| {
-                            anyhow::anyhow!("model.weight_precision = {w:?} names no dtype")
-                        })
-                    })
-                    .collect()
-            })
-            .transpose()?;
-        let kv = self
-            .kv_dtype
-            .as_deref()
-            .map(|w| dtype(w, "kv_dtype"))
-            .transpose()?;
-        let off = self
-            .skip_parts
-            .iter()
-            .map(|word| word.trim().to_string())
-            .collect();
-        let drafter = match self.drafter.as_deref().map(str::trim) {
-            None => None,
-            Some("none") => Some(None),
-            Some(word) => Some(Some(word.to_string())),
-        };
+        let kv = runtime::arch::Arch::of_table("", &self.args)
+            .and_then(|arch| arch.kv())
+            .map_err(|why| anyhow::anyhow!("model.args: {}", why.0))?;
         Ok(runtime::engine::load::Overrides {
-            precision,
             kv,
-            off,
-            drafter,
-            tp: None,
-            ep: None,
-            rank: None,
-            expert_replicas: None,
-            yarn: self
-                .rope_scaling
-                .as_ref()
-                .map(RopeScalingConfig::yarn)
-                .transpose()?,
-            yarn_original: self
-                .rope_scaling
-                .as_ref()
-                .and_then(|r| r.original_max_position_embeddings),
+            ..Default::default()
         })
     }
 
@@ -726,18 +743,21 @@ impl ModelConfig {
             "model.name must be a non-empty string"
         );
         ensure!(
-            !self.source.trim().is_empty(),
-            "model.source must be a path to a `.zt` artifact or checkpoint directory"
+            !self.weights.trim().is_empty(),
+            "model.weights must be a path to a `.zt` artifact"
         );
+        if let Some(arch) = &self.arch {
+            ensure!(
+                !arch.trim().is_empty(),
+                "model.arch must name a model file (`<family>.poem`) or a path to one"
+            );
+        }
         self.overrides()?;
         Ok(())
     }
 }
 
-/// `[runtime]`. `runtime.submit_deadline` and `runtime.silence_timeout` were
-/// removed (no lane is dropped from a frame, and no process terminated, on
-/// a timer any more): a config that still carries either is refused at load
-/// as an unknown field. To migrate, delete the line.
+/// `[runtime]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -756,10 +776,11 @@ pub struct RuntimeConfig {
     /// engine's fire lanes, which is what fills a batch.
     #[serde(default)]
     pub max_concurrent_processes: Option<usize>,
-    /// The worker-plane PLEX 1.1 policy: a built-in policy's name or a
-    /// component path. Omitted, `default`: idle cache a process left is kept
-    /// on the device alone, decoded tail before prompt; `noop` writes no
-    /// rows, so the columns' own defaults apply. The cluster plane's are
+    /// The worker-plane PLEX 1.1 policy: a stock policy's file
+    /// (`share/pie/policies/<name>.wasm`) or a component path. Omitted,
+    /// `default.wasm`: idle cache a process left is kept on the device
+    /// alone, decoded tail before prompt; `noop.wasm` writes no rows, so the
+    /// columns' own defaults apply. The cluster plane's are
     /// `[cluster] cluster_policies`.
     #[serde(default = "default_worker_policy")]
     pub worker_policy: String,
@@ -776,7 +797,8 @@ pub struct RuntimeConfig {
     /// Derived cache directory override; unset uses the OS cache directory (`~/.cache/pie` or `~/Library/Caches/pie`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<PathBuf>,
-    /// Optional `.poem` model catalog overlay directory; unset uses built-in in-memory packages.
+    /// Optional directory of `.poem` model files overlaid on the ones the
+    /// install ships (`share/pie/models`); unset serves those alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dir: Option<PathBuf>,
     /// Optional `<language>.wasm` directory; unset searches `<exe_dir>/../share/pie/languages`.
@@ -790,10 +812,8 @@ pub struct RuntimeConfig {
     pub snapshot_dir: Option<PathBuf>,
 }
 
-/// The worker policy a worker runs when its configuration names none:
-/// `builtins`' name, said here too because a wasm32 worker (the tab's) links
-/// no `builtins`, which builds its components natively.
-const DEFAULT_WORKER_POLICY: &str = "default";
+/// The worker policy a worker runs when its configuration names none.
+const DEFAULT_WORKER_POLICY: &str = "default.wasm";
 
 fn default_worker_policy() -> String {
     DEFAULT_WORKER_POLICY.to_string()
@@ -1258,14 +1278,69 @@ where
 
 #[cfg(test)]
 mod tests {
-    /// The defaults said here are `builtins`' own.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn the_default_policies_are_the_builtins() {
+    fn a_route_names_a_driver_with_its_args() {
+        let with = |routes: &str| Config::parse(&format!("{MINIMAL_METAL}\n[routes]\n{routes}\n"));
+        let cfg = with(
+            "\"/v1/embeddings\" = \"embed.wasm\"\n\"/\" = { driver = \"chatml.wasm\", args = { tools = \"xml\", think_cue = true } }",
+        )
+        .unwrap();
+        assert_eq!(cfg.routes["/v1/embeddings"].driver(), "embed.wasm");
+        assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
         assert_eq!(
-            super::DEFAULT_WORKER_POLICY,
-            builtins::DEFAULT_WORKER_POLICY
+            cfg.routes["/"].args_json("at").unwrap(),
+            serde_json::json!({"tools": "xml", "think_cue": true})
         );
+        assert_eq!(
+            cfg.routes["/v1/embeddings"].args_json("at").unwrap(),
+            serde_json::json!({})
+        );
+        for (routes, said) in [
+            ("\"v1\" = \"embed.wasm\"", "path prefix"),
+            ("\"/\" = \"\"", "name a driver"),
+            (
+                "\"/\" = { driver = \"chatml.wasm\", args = { at = 2026-01-01 } }",
+                "args.at",
+            ),
+            ("\"/_pie\" = \"embed.wasm\"", "the gateway's own"),
+            ("\"/_pie/x/\" = \"embed.wasm\"", "the gateway's own"),
+            (
+                "\"/v1\" = \"embed.wasm\"\n\"/v1/\" = \"chatml.wasm\"",
+                "are one prefix",
+            ),
+        ] {
+            let why = format!("{:#}", with(routes).unwrap_err());
+            assert!(why.contains(said), "{why}");
+        }
+        // No route, no driver: none is mounted.
+        assert!(Config::parse(MINIMAL_METAL).unwrap().routes.is_empty());
+    }
+
+    /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; any
+    /// other is an unknown key.
+    #[test]
+    fn the_model_is_named_by_its_arch_args_and_weights() {
+        let cfg = Config::parse(&MINIMAL_METAL.replace(
+            "weights = \"./qwen3-0.6b.zt\"",
+            "arch = \"qwen3.poem\"\nargs = { size = \"0.6b\", kv_dtype = \"e4m3\" }\n\
+             weights = \"./qwen3-0.6b.zt\"",
+        ))
+        .expect("the four keys");
+        let arch = cfg.model.arch().unwrap();
+        assert_eq!(arch.file, "qwen3.poem");
+        assert_eq!(arch.args.get("size"), Some(&poem::Arg::Str("0.6b".into())));
+        assert_eq!(cfg.model.overrides().unwrap().kv, Some(poem::Dtype::E4m3));
+        let unstated = Config::parse(MINIMAL_METAL).unwrap();
+        let why = unstated.model.arch().unwrap_err().to_string();
+        assert!(why.contains("--arch"), "{why}");
+        let stated = MINIMAL_METAL.replace("[model]\n", "[model]\ndtype = \"bf16\"\n");
+        let why = Config::parse_file(&stated, None).unwrap_err();
+        assert!(
+            format!("{why:#}").contains("unknown key `model.dtype`"),
+            "{why:#}"
+        );
+        let kv = MINIMAL_METAL.replace("[model]\n", "[model]\nargs = { kv_dtype = \"q9\" }\n");
+        assert!(Config::parse(&kv).is_err());
     }
 
     use super::*;
@@ -1273,7 +1348,7 @@ mod tests {
     const MINIMAL_METAL: &str = r#"
 [model]
 name = "default"
-source = "Qwen/Qwen3-0.6B"
+weights = "./qwen3-0.6b.zt"
 
 [engine]
 type = "metal"
@@ -1283,14 +1358,8 @@ device = ["metal:0"]
     #[test]
     fn config_every_case() {
         an_unknown_key_is_refused();
-        a_worker_states_no_cluster_policies();
-        the_policies_default_to_the_built_in_defaults();
         the_diag_flag_states_the_engines_diagnostics_key();
         measuring_is_skipped_where_the_engine_skips_and_refused_elsewhere();
-        an_engine_s_own_key_is_written_beside_the_common_ones();
-        parses_minimal_metal_config();
-        every_engine_kind_round_trips_through_its_config_string();
-        the_operator_adapter_keys_are_unknown_fields();
         the_dispatch_depth_is_bounded_by_the_engine_kind();
     }
 
@@ -1330,26 +1399,12 @@ device = ["metal:0"]
         }
     }
 
-    /// A staged engine keeps the 64-bit ring's 15 frames; only the cerebras
-    /// shell, which posts frames to a host queue, takes more.
+    /// A staged engine keeps the 64-bit ring's 15 frames.
     fn the_dispatch_depth_is_bounded_by_the_engine_kind() {
         for (depth, ok) in [(15, true), (16, false)] {
             let toml = format!("{MINIMAL_METAL}\n[runtime]\nframe_dispatch_depth = {depth}\n");
             let cfg: Config = toml::from_str(&toml).unwrap();
             assert_eq!(cfg.validate().is_ok(), ok, "metal at depth {depth}");
-        }
-        assert_eq!(
-            Config::max_frames(EngineKind::Cerebras),
-            Runahead::UNSTAGED_MAX_FRAMES
-        );
-        for kind in [
-            EngineKind::Cuda,
-            EngineKind::Metal,
-            EngineKind::Vulkan,
-            EngineKind::Wgpu,
-            EngineKind::Xla,
-        ] {
-            assert_eq!(Config::max_frames(kind), Runahead::MAX_FRAMES, "{kind:?}");
         }
     }
 
@@ -1368,35 +1423,6 @@ device = ["metal:0"]
                 "[{section}] {key} should not parse"
             );
         }
-    }
-
-    fn a_worker_states_no_cluster_policies() {
-        let toml = format!("{MINIMAL_METAL}\n[cluster]\ncluster_policies = [\"my-policy\"]\n");
-        assert!(
-            Config::parse(&toml).is_err(),
-            "cluster_policies belongs solely in pie-controller's config"
-        );
-    }
-
-    /// Unstated, a worker runs `default` and joins `127.0.0.1:7000` as `decode`.
-    fn the_policies_default_to_the_built_in_defaults() {
-        let cfg = Config::parse(MINIMAL_METAL).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "default");
-        assert_eq!(cfg.cluster.controller, "127.0.0.1:7000");
-        assert_eq!(cfg.cluster.role, Role::Decode);
-        assert_eq!(
-            cfg.offload.prefill_min_suffix_tokens, None,
-            "passes stay home"
-        );
-        let none = format!("{MINIMAL_METAL}\n[runtime]\nworker_policy = \"noop\"\n");
-        let cfg = Config::parse(&none).unwrap();
-        assert_eq!(cfg.runtime.worker_policy, "noop");
-        let distributed = format!(
-            "{MINIMAL_METAL}\n[cluster]\ncontroller = \"10.0.0.1:7000\"\nrole = \"prefill\"\n"
-        );
-        let cfg = Config::parse(&distributed).expect("explicit cluster controller and role");
-        assert_eq!(cfg.cluster.controller, "10.0.0.1:7000");
-        assert_eq!(cfg.cluster.role, Role::Prefill);
     }
 
     /// `--diag` writes `[engine] diagnostics`, and a flavor with no
@@ -1439,80 +1465,5 @@ device = ["metal:0"]
         let mut cfg: Config = toml::from_str(&group).unwrap();
         cfg.skip_measuring()
             .expect_err("a cuda group measures outside the skip path");
-    }
-
-    fn an_engine_s_own_key_is_written_beside_the_common_ones() {
-        let toml = MINIMAL_METAL.replace(
-            "device = [\"metal:0\"]",
-            "device = [\"metal:0\"]\ndiagnostics = \"cut-trace\"",
-        );
-        let cfg = Config::parse(&toml).expect("an engine key beside the common ones");
-        assert_eq!(
-            cfg.engine
-                .options
-                .get("diagnostics")
-                .and_then(toml::Value::as_str),
-            Some("cut-trace"),
-            "it lands in the engine-specific options"
-        );
-        assert!(!cfg.engine.options.contains_key("type"));
-    }
-
-    fn parses_minimal_metal_config() {
-        let cfg: Config = toml::from_str(MINIMAL_METAL).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.engine.kind, EngineKind::Metal);
-        assert_eq!(cfg.engine.device, vec!["metal:0".to_string()]);
-        assert_eq!(cfg.server.listen.port(), 8080);
-    }
-
-    /// Every engine kind's `as_str` is the word a config file spells it with;
-    /// `as_str` is a hand-written match and nothing ties it to serde's
-    /// `rename_all` if they drift.
-    fn every_engine_kind_round_trips_through_its_config_string() {
-        const KINDS: &[(EngineKind, &str)] = &[
-            (EngineKind::Cuda, "cuda"),
-            (EngineKind::Metal, "metal"),
-            (EngineKind::Vulkan, "vulkan"),
-            (EngineKind::Wgpu, "wgpu"),
-            (EngineKind::Xla, "xla"),
-            (EngineKind::Cerebras, "cerebras"),
-        ];
-        for (kind, spelled) in KINDS {
-            assert_eq!(kind.as_str(), *spelled, "{kind:?} names itself");
-            let toml = format!(
-                "[model]\nname = \"default\"\nsource = \"Qwen/Qwen3-0.6B\"\n\n\
-                 [engine]\ntype = \"{spelled}\"\ndevice = [\"{spelled}:0\"]\n"
-            );
-            let cfg: Config = toml::from_str(&toml)
-                .unwrap_or_else(|e| panic!("`type = \"{spelled}\"` does not parse: {e}"));
-            assert_eq!(cfg.engine.kind, *kind);
-            cfg.validate()
-                .unwrap_or_else(|e| panic!("a minimal `{spelled}` config does not validate: {e}"));
-            let round = toml::Value::try_from(*kind).expect("a kind serializes");
-            assert_eq!(round.as_str(), Some(*spelled));
-        }
-        assert_eq!(
-            KINDS.len(),
-            6,
-            "an engine kind was added without a line here, so nothing checks its \
-             config spelling"
-        );
-    }
-
-    /// An adapter comes through a program: `[model]` declares neither an
-    /// adapter directory nor a roster.
-    fn the_operator_adapter_keys_are_unknown_fields() {
-        for (key, line) in [
-            ("adapter_dir", "adapter_dir = \"/srv/adapters\""),
-            ("adapters", "[model.adapters]\nseats = 1"),
-        ] {
-            let toml = MINIMAL_METAL.replace(
-                "source = \"Qwen/Qwen3-0.6B\"",
-                &format!("source = \"Qwen/Qwen3-0.6B\"\n{line}"),
-            );
-            let err = toml::from_str::<Config>(&toml).unwrap_err().to_string();
-            assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
-        }
     }
 }

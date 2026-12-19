@@ -30,12 +30,11 @@ fn an_exported_kv_stays_mapped() {
         cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice,
     };
 
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "qwen3-a3b-micro",
+        "qwen35(experts=32,layers=4,size=a3b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

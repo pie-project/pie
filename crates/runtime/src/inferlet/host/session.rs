@@ -1,4 +1,5 @@
 use crate::handle::{Kind, Moved};
+use crate::inferlet::host::blob::Blob;
 use crate::inferlet::host::frames::{Frames, Pcm, audio_extension, image_extension};
 use crate::inferlet::host::pie;
 use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, ImageFormat};
@@ -128,12 +129,13 @@ impl pie::inferlet::session::Host for ProcessCtx {
         Ok(())
     }
 
-    async fn send_file(&mut self, data: Vec<u8>, name: Option<String>) -> Result<()> {
+    async fn send_file(&mut self, data: Resource<Blob>, name: Option<String>) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
+        let data = self.ctx().table.get(&data)?.data.clone();
         let process_id = self.id();
         if let Some(client_id) = resolve_client_id(self).await {
             let name = name.as_deref().map(bare_name);
-            server::send_file(client_id, process_id, data.into(), name)?;
+            server::send_file(client_id, process_id, data, name)?;
         }
         Ok(())
     }
@@ -167,8 +169,11 @@ impl pie::inferlet::session::Host for ProcessCtx {
         Ok(Ok(()))
     }
 
-    async fn file(&mut self, name: String) -> Result<Option<Vec<u8>>> {
-        Ok(ProcessCtx::file(self, &name))
+    async fn file(&mut self, name: String) -> Result<Option<Resource<Blob>>> {
+        match ProcessCtx::file(self, &name) {
+            Some(bytes) => Ok(Some(self.ctx().table.push(Blob::new(bytes, ""))?)),
+            None => Ok(None),
+        }
     }
 
     async fn take(&mut self, name: String, kind: HandleKind) -> Result<Option<Handle>> {
@@ -227,7 +232,7 @@ impl pie::inferlet::session::Host for ProcessCtx {
             .map(Some)
     }
 
-    async fn receive_file_blocking(&mut self) -> Result<Option<Vec<u8>>> {
+    async fn receive_file_blocking(&mut self) -> Result<Option<Resource<Blob>>> {
         let process_id = self.id();
         let Some(client_id) = process::get_client_id(process_id).await.ok().flatten() else {
             return Ok(None);
@@ -238,7 +243,7 @@ impl pie::inferlet::session::Host for ProcessCtx {
         )
         .await
         {
-            Ok(data) => Ok(Some(data.to_vec())),
+            Ok(data) => Ok(Some(self.ctx().table.push(Blob::new(data, ""))?)),
             Err(error) => {
                 tracing::warn!(
                     client_id,
@@ -265,7 +270,7 @@ impl pie::inferlet::session::HostWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
             .map(Some)
     }
 
-    async fn receive_file(accessor: &Accessor<ProcessCtx, Self>) -> Result<Option<Vec<u8>>> {
+    async fn receive_file(accessor: &Accessor<ProcessCtx, Self>) -> Result<Option<Resource<Blob>>> {
         let process_id = accessor.with(|mut access| access.get().id());
         let Some(client_id) = process::get_client_id(process_id).await.ok().flatten() else {
             return Ok(None);
@@ -276,7 +281,9 @@ impl pie::inferlet::session::HostWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
         )
         .await
         {
-            Ok(data) => Ok(Some(data.to_vec())),
+            Ok(data) => Ok(Some(accessor.with(|mut access| {
+                access.get().ctx().table.push(Blob::new(data, ""))
+            })?)),
             Err(error) => {
                 tracing::warn!(
                     client_id,

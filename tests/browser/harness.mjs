@@ -1,6 +1,6 @@
 import * as pie from "../../packages/javascript/server-web/dist/pie.mjs";
 
-export const DEFAULT_MODEL = "models/qwen--qwen3-5-0-8b.qwen35-d0-8b-u4g64-kv-bf16.wgpu.zt";
+export const DEFAULT_MODEL = "models/qwen--qwen3-5-0-8b.qwen35_d0p8b.wgpu.zt";
 export const SHORT = "The capital of France is";
 
 export function page() {
@@ -29,6 +29,18 @@ export function page() {
   const finish = (status) => window.__pie_done?.(status);
   const fail = (e) => { log(`failed: ${e.stack ?? e}`); finish(1); };
   return { log, params, modelUrl, results, check, verdict, finish, fail };
+}
+
+/** The `packages` param (JSON: a path under a models directory, such as
+ * `my_family.poem`, to the URL of its text from the page) as the texts a
+ * boot lays over the models the package ships. */
+export async function packagesOf(params) {
+  const urls = Object.entries(JSON.parse(params.get("packages") ?? "{}"));
+  return Object.fromEntries(await Promise.all(urls.map(async ([path, url]) => {
+    const r = await fetch(new URL(url, location.href));
+    if (!r.ok) throw new Error(`${url}: ${r.status}`);
+    return [path, await r.text()];
+  })));
 }
 
 export function loadRuntime(params) {

@@ -17,7 +17,7 @@ from pie_client import PieClient
 from pie_client.client import HandleError
 
 BIN = ROOT / "target/release"
-EX = ROOT / "inferlets/target/wasm32-wasip3/release"
+EX = ROOT / "examples/target/wasm32-wasip3/release"
 PROMPT = list(range(1000, 1060))
 a = argparse.ArgumentParser()
 a.add_argument("--config", required=True)

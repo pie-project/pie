@@ -14,20 +14,6 @@ from componentize_py_async_support.streams import StreamReader, StreamWriter, By
 from componentize_py_async_support.futures import FutureReader, FutureWriter
 
 @dataclass
-class BlockDrafter:
-    """
-    What a guest needs to seed a BLOCK drafter's draft pass: the rows one
-    pass carries (the anchor and `rows - 1` mask slots) and the id every
-    row but the first carries in. Facts the head was trained
-    at, not policy: which rows to verify, and whether to draft at all, stay
-    the guest's. `none` for a model with no block drafter (a chained head
-    reads its drafts out as an output). Static.
-    """
-    rows: int
-    mask_token: int
-    proposals_from: int
-
-@dataclass
 class SwitchDecl:
     """
     A switch the model declares and the values `forward-pass.switch` may
@@ -107,54 +93,6 @@ class LaneDecl:
     embeds: bool
     outputs: List[OutputDecl]
 
-@dataclass
-class LatentSpace:
-    """
-    ── Generative facts ────────────────────────────────────────────────
-    A text model answers `none` to each.
-    The VAE's `[t, h, w, channels]` latent; latent frame 0 covers
-    `first-frames` pixel frames, each later one `temporal-compression`.
-    """
-    channels: int
-    spatial_compression: int
-    temporal_compression: int
-    first_frames: int
-
-class ScheduleKind(Enum):
-    """
-    The prediction target a schedule's velocity is.
-    """
-    FLOW = 0
-    EPSILON = 1
-    V = 2
-
-@dataclass
-class StreamShift:
-    """
-    The noise schedule the denoiser was trained under: `shift` is the
-    trained timestep shift (1.0 = none; a flow model's base `mu` when it
-    shifts by token count), `train-steps` scales the timestep axis,
-    `boundary` is the sigma a two-backbone family hands over at (`none`
-    for one backbone), `pinned-sigmas` a distilled model's fixed sigma
-    list, descending, without the final 0 (empty when the guest builds
-    its own), and `stream-shifts` names the per-modality shifts of a
-    family that runs several schedules at once. The library's
-    `latent::FlowMatchEuler` is built from this.
-    `none` when the model does not denoise.
-    """
-    lane: str
-    shift: float
-
-@dataclass
-class ScheduleFact:
-    kind: ScheduleKind
-    shift: float
-    train_steps: int
-    boundary: Optional[float]
-    pinned_sigmas: List[float]
-    stream_shifts: List[StreamShift]
-
-
 def name() -> str:
     """
     The engine serves exactly one model; these are global functions over
@@ -164,20 +102,13 @@ def name() -> str:
     Returns the name of the bound model
     """
     raise NotImplementedError
-def architecture() -> str:
+def meta() -> str:
     """
-    Returns the model architecture identifier (e.g. "gemma4", "qwen3_6")
-    """
-    raise NotImplementedError
-def draft_block() -> Optional[BlockDrafter]:
-    raise NotImplementedError
-def draft_depth() -> int:
-    """
-    How many tokens the model's own draft head proposes in one pass, each
-    fed the one before it: the leading entries of the `mtp.drafts` output
-    that are a chain, whatever width that output has. A guest drafting from
-    the head drafts at most this many a round. 0 for a model whose text
-    states no draft head. Static.
+    What the model publishes of itself to its guests, as one JSON object:
+    its program's `model(..., meta = {...})` (a draft head's depth, a
+    block drafter's shape, a diffusion model's latent space and what a
+    prompt makes of its inputs, ...), `{}` where it states none. The host
+    passes it on unread. Static.
     """
     raise NotImplementedError
 def switches() -> List[SwitchDecl]:
@@ -192,13 +123,16 @@ def lane(switches: List[Tuple[str, str]]) -> LaneDecl:
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
     """
     raise NotImplementedError
-def latent() -> Optional[LatentSpace]:
-    raise NotImplementedError
-def schedule() -> Optional[ScheduleFact]:
-    raise NotImplementedError
 def max_pass_rows() -> int:
     """
     The most rows one pass may bind, across all its lanes. Static.
+    """
+    raise NotImplementedError
+def max_picture_blocks() -> int:
+    """
+    The most blocks (one token each) one picture's run may carry: the
+    engine's patch limit over a block's patches and, where no fire may
+    hold part of a picture, its widest fire. 0 when nothing bounds it.
     """
     raise NotImplementedError
 def output_vocab_size() -> int:
@@ -213,6 +147,13 @@ def output_vocab_size() -> int:
 def kv_page_size() -> int:
     """
     Tokens per KV page for the bound model/engine.
+    """
+    raise NotImplementedError
+def max_sequence_tokens() -> int:
+    """
+    Tokens one sequence may hold before a fire growing it is refused:
+    the engine's context in whole KV pages, the least across engines; 0
+    when no engine sets one.
     """
     raise NotImplementedError
 def frame_size() -> int:

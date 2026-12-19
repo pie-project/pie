@@ -100,8 +100,7 @@ fn at_least_listed(at: &str, (listed, ruled, _): (Option<u32>, u32, u64)) {
 
 #[test]
 fn a_dropped_shell_takes_its_queues_with_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("queues-micro", &Micro, Platform::Cuda);

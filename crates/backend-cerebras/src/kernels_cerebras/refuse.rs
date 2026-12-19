@@ -17,6 +17,8 @@ pub enum Refusal {
     },
     /// A weight encoding no tile unpacks.
     Encoding { param: String, dtype: Dtype },
+    /// An op no tile runs.
+    Op(&'static str),
 }
 
 impl std::fmt::Display for Refusal {
@@ -38,6 +40,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Encoding { param, dtype } => {
                 write!(f, "cerebras unpacks no {dtype:?} weights: {param}")
             }
+            Refusal::Op(op) => write!(f, "cerebras runs no `{op}`"),
         }
     }
 }
@@ -73,6 +76,13 @@ fn affine(trace: &Trace, p: &poem_ir::Param) -> bool {
         })
 }
 
+/// What a trace may ask of the wafer beyond the ops every backend runs: none. No tile pools a
+/// lane's rows to one (an alias of another row would read the wrong one), nor runs
+/// relative-position or channel attention (a plain attention over the clip would silently stand
+/// in for it), and no stage fills each token row's image mark (a zero read in its place would
+/// leave the rows a model fills itself unfilled).
+const SERVES: &[poem_exec::Feature] = &[];
+
 /// The first thing `trace` states that the wafer does not run, refused before anything compiles.
 /// An adapter bank is not: the model's own weights run without one, and an adapter a registration
 /// or a lane names is refused where it is named.
@@ -84,6 +94,9 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
+    if let Err(poem_exec::KernelError::Unsupported { op }) = poem_exec::admit(trace, SERVES) {
+        return Err(Refusal::Op(op));
+    }
     match trace
         .params
         .iter()
@@ -94,5 +107,46 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
             dtype: p.dtype,
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
+    use poem_ir::InputAxis;
+
+    use super::*;
+
+    struct RelPos;
+
+    impl ForwardHybrid for RelPos {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+        fn forward(&self, inputs: Input) {
+            let grid = inputs.grid();
+            let x = inputs.input("x", Dtype::Bf16, InputAxis::Voxel, 64, None);
+            let o = poem::ops::attn::rel_pos(
+                &x,
+                &x,
+                &x,
+                &grid,
+                &Weight::sym("rel_k", [64, 64], Dtype::Bf16),
+                &Weight::sym("bias_u", [2, 32], Dtype::F32),
+                &Weight::sym("bias_v", [2, 32], Dtype::F32),
+                0.125,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            poem::output("o", &o, Some(&grid));
+        }
+    }
+
+    #[test]
+    fn a_relative_position_attention_is_refused_by_name() {
+        let trace = trace_hybrid("rel-pos", &RelPos, Platform::Cerebras);
+        assert_eq!(admit(&trace), Err(Refusal::Op("attn.rel_pos")));
     }
 }

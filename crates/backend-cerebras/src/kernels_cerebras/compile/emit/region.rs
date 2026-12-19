@@ -772,6 +772,8 @@ impl Printer<'_> {
             Unary::Not => format!("(if (({x}) == 0.0) @as(f32, 1.0) else @as(f32, 0.0))"),
             Unary::Sin => format!("math.sin1({x})"),
             Unary::Cos => format!("math.cos1({x})"),
+            // No tile computes an arctangent yet: refused by name.
+            Unary::Atan => return None,
         })
     }
 
@@ -1757,21 +1759,5 @@ mod tests {
             worst <= super::ROPE_BUDGET - super::ROPE_DIRECT_ERR,
             "{worst:e}"
         );
-    }
-
-    /// A NeoX head's gather is two runs a head; interleaved slots (pairs) or chunks that differ
-    /// are not runs.
-    #[test]
-    fn slot_runs_of_a_neox_head() {
-        let neox: Vec<f32> = (0..256).map(|e| (e % 64) as f32).collect();
-        assert_eq!(
-            super::slot_runs(&[neox.clone(), neox.clone()]),
-            Some(vec![(0, 0, 64), (64, 0, 64), (128, 0, 64), (192, 0, 64)])
-        );
-        let mut other = neox.clone();
-        other.swap(0, 1);
-        assert_eq!(super::slot_runs(&[neox, other]), None);
-        let pairs: Vec<f32> = (0..128).map(|e| (e / 2) as f32).collect();
-        assert_eq!(super::slot_runs(&[pairs]), None);
     }
 }

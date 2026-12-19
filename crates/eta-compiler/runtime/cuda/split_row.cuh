@@ -3,17 +3,17 @@
 //
 // A generated region whose rows run across several blocks of their lane
 // (`splits_rows`): each block streams its stretch of its row, the stretches
-// cut at 128-element bounds so a 32-element chunk is one block's alone. A
-// reduction's chunk partials land in the row's work at their chunk, and the
-// region's launch ends (`ptir_phase`): its next launch's blocks each fold
-// every block's partials in the reference's order, so each holds the
-// one-block answer. No block waits on another, so the row's blocks need
+// cut at 1024-element bounds so a run of 32 chunks of 32 elements is one
+// block's alone. A reduction's runs, each folded by its block, land in the
+// row's work at their run, and the region's launch ends (`ptir_phase`): its
+// next launch's blocks each fold every block's runs in the reference's
+// order, so each holds the one-block answer. No block waits on another, so the row's blocks need
 // not be resident at once.
 
 // Where part `part` of `split` begins in a `width`-wide row.
 __device__ __forceinline__ m1_u32 ptir_stretch(m1_u32 width, m1_u32 part, m1_u32 split) {
   if (part >= split) return width;
-  const m1_u32 at = (m1_u32)(((m1_u64)width * part / split) & ~(m1_u64)127u);
+  const m1_u32 at = (m1_u32)(((m1_u64)width * part / split) & ~(m1_u64)1023u);
   return at < width ? at : width;
 }
 
@@ -45,7 +45,7 @@ __device__ __forceinline__ float ptir_canonical_reduce_met(
 }
 
 // `ptir_parallel_copy`'s stretch `part` of `split`: the elements of the
-// row's stretch this block wrote itself ([`ptir_stretch`], cut at 128-element
+// row's stretch this block wrote itself ([`ptir_stretch`], cut at 1024-element
 // bounds as every stream of the region is), so no block copies a cell
 // another block has yet to write (the blocks meet only where a reduction
 // does). Sixteen bytes a thread where both ends allow it, the rest bytewise.

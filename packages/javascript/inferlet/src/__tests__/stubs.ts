@@ -7,20 +7,20 @@
 // What proves the library matches the real world is `npm run build`: tsc
 // resolves every specifier through the generated bindings.
 
+import { Blob } from './mocks/blob.js';
+
 // ── pie:inferlet/model ──────────────────────────────────────────────────────
 
 export const modelStub = {
   name: () => 'mock-model',
-  architecture: () => 'qwen3_5',
+  meta: (): string => '{}',
   outputVocabSize: () => 151936,
   kvPageSize: () => 16,
   frameSize: () => 1,
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
-  draftBlock: () => undefined,
-  draftDepth: () => 0,
-  switches: () => [{ name: 'mode', values: ['encode', 'denoise'] }],
+  switches: (): Array<{ name: string; values: string[] }> => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
     inputs: switches.some(([k, v]) => k === 'mode' && v === 'denoise')
       ? [{ name: 'self_cond_ids', axis: 'row', width: 4, dtype: 'i32' }]
@@ -35,7 +35,38 @@ export const modelStub = {
 
 // Byte-identity codec: keeps assertions readable while still exercising the
 // Uint32Array marshalling.
+export const tokenizers = ['tokenizer', 'tokenizer_2'];
+/** Ids `tokenId` answers past `<eos>`'s, for a test to set. */
+export const tokenIds: Record<string, number> = {};
 export const tokenizerStub = {
+  list: () => tokenizers,
+  // The codec with one added token, `<eos>`.
+  get: (name: string) => {
+    if (!tokenizers.includes(name)) return undefined;
+    const encodeMarked = (run: { mark: 'control' | 'data'; text: string }[]) =>
+      Uint32Array.from(
+        run.flatMap(({ mark, text }) =>
+          (mark === 'control' ? text.split('<eos>') : [text]).flatMap((part, i) => [
+            ...(i ? [256] : []),
+            ...[...part].map((c) => c.charCodeAt(0)),
+          ]),
+        ),
+      );
+    const decode = (tokens: Uint32Array) =>
+      Array.from(tokens, (t) => (t === 256 ? '<eos>' : String.fromCharCode(t))).join('');
+    return {
+      encode: (text: string) => encodeMarked([{ mark: 'control', text }]),
+      encodeMarked,
+      decode,
+      tokenId: (literal: string) => (literal === '<eos>' ? 256 : tokenIds[literal]),
+      tokenBytes: (tokens: Uint32Array) =>
+        Array.from(tokens, (t) => new TextEncoder().encode(decode(Uint32Array.of(t)))),
+      tokensWithPrefix: (prefix: Uint8Array) => Uint32Array.from(prefix),
+      specialTokens: () => [{ id: 256, bytes: new TextEncoder().encode('<eos>') }],
+      vocabSize: () => 257,
+      role: (role: string) => (role === 'eos' ? 256 : undefined),
+    };
+  },
   encode: (text: string) =>
     Uint32Array.from([...text].map((c) => c.charCodeAt(0))),
   decode: (tokens: Uint32Array) =>
@@ -46,6 +77,7 @@ export const tokenizerStub = {
   ],
   splitRegex: () => '\\w+',
   specialTokens: () => [{ id: 2, bytes: new Uint8Array([60, 62]) }],
+  role: (name: string): number | undefined => (name === 'pad' ? 2 : undefined),
   tokenBytes: (tokens: Uint32Array) => Array.from(tokens, (t) => new Uint8Array([t])),
   tokensWithPrefix: (prefix: Uint8Array) => Uint32Array.from(prefix),
 };
@@ -71,11 +103,13 @@ export const sessionStub = {
   },
   receive: async () => sessionSpy.toReceive.shift(),
   receiveBlocking: () => sessionSpy.toReceive.shift(),
-  sendFile: (data: Uint8Array) => {
-    sessionSpy.sentFiles.push(data);
+  sendFile: (blob: Blob) => {
+    sessionSpy.sentFiles.push(blob.data);
   },
-  receiveFile: async () => sessionSpy.filesToReceive.shift(),
-  receiveFileBlocking: () => sessionSpy.filesToReceive.shift(),
+  receiveFileBlocking: () => {
+    const data = sessionSpy.filesToReceive.shift();
+    return data && new Blob(data);
+  },
 };
 
 // ── the forward-pass surface ────────────────────────────────────────────────
@@ -178,81 +212,7 @@ export const forwardStub = {
   park: () => {},
 };
 
-// ── pie:inferlet/chat and pie:inferlet/reasoning ────────────────────────────
-//
-// jco lowers a WIT variant to `{ tag, val }`, and both decoders switch on
-// `tag` -- so the stub has to keep that shape exactly.
-
-export interface Variant {
-  tag: string;
-  val?: unknown;
-}
-
-class ScriptedDecoder {
-  static script: Variant[] = [];
-  fed: number[][] = [];
-  resets = 0;
-  #queue: Variant[];
-
-  constructor(script: Variant[]) {
-    this.#queue = [...script];
-  }
-
-  feed(tokens: Uint32Array): Variant {
-    this.fed.push(Array.from(tokens));
-    const next = this.#queue.shift();
-    // WIT declares `feed: func(...) -> result<event, error>`, which jco lowers
-    // to "returns an event or throws". There is no empty return, so a test
-    // that runs off the end of its script is a test bug, not an idle event.
-    if (next === undefined) {
-      throw new Error('decoder stub: script exhausted');
-    }
-    return next;
-  }
-
-  reset(): void {
-    this.resets += 1;
-  }
-}
-
-export const chatScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const chatStub = {
-  prefix: () => Uint32Array.from([0]),
-  system: (m: string) => Uint32Array.from([1, ...[...m].map((c) => c.charCodeAt(0))]),
-  firstUser: (m: string) => Uint32Array.from([2, ...[...m].map((c) => c.charCodeAt(0))]),
-  user: (m: string) => Uint32Array.from([3, ...[...m].map((c) => c.charCodeAt(0))]),
-  open: (s: string | undefined, tools: string[], effort?: string) =>
-    Uint32Array.from([1, ...[...(s ?? '')].map((c) => c.charCodeAt(0)), tools.length, effort ? 1 : 0]),
-  assistant: (m: string) => Uint32Array.from([5, ...[...m].map((c) => c.charCodeAt(0))]),
-  cue: () => Uint32Array.from([6]),
-  seal: () => Uint32Array.from([7]),
-  stopTokens: () => Uint32Array.from([8, 9]),
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(chatScript.events);
-      chatScript.last = this;
-    }
-  },
-};
-
-export const reasoningScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const reasoningStub = {
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(reasoningScript.events);
-      reasoningScript.last = this;
-    }
-  },
-};
-
-
-// ── pie:inferlet/grammar, tools, media ──────────────────────────────────────
+// ── pie:inferlet/grammar, media ─────────────────────────────────────────────
 //
 // Enough for the wrappers to import and marshal; a grammar "matches"
 // everything and terminates after 3 tokens.
@@ -281,7 +241,7 @@ export class GrammarStub {
 
 export class MatcherStub {
   accepted: number[] = [];
-  constructor(readonly grammar: GrammarStub) {}
+  constructor(readonly grammar: GrammarStub, readonly stopTokens: Uint32Array) {}
   acceptTokens(ids: Uint32Array) {
     if (Array.from(ids).includes(999)) throw witErr('token 999 is not allowed');
     this.accepted.push(...ids);
@@ -296,7 +256,7 @@ export class MatcherStub {
     this.accepted = [];
   }
   fork() {
-    const m = new MatcherStub(this.grammar);
+    const m = new MatcherStub(this.grammar, this.stopTokens);
     m.accepted = [...this.accepted];
     return m;
   }
@@ -310,32 +270,14 @@ export class MatcherStub {
 
 export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
 
-export const toolsStub = {
-  answers: (results: Array<[string, string]>) =>
-    Uint32Array.from([11, ...results.map(([n, v]) => n.length + v.length)]),
-  assistantCalls: (_m: string, calls: unknown[], current: boolean) =>
-    Uint32Array.from([12, calls.length, current ? 1 : 0]),
-  format: (tools: string[]) => (tools.length ? new GrammarStub('tools') : undefined),
-  Decoder: class {
-    n = 0;
-    feed() {
-      this.n += 1;
-      if (this.n === 1) return { tag: 'start' };
-      return { tag: 'call', val: { name: 'lookup', argumentsJson: '{"q": 1}' } };
-    }
-    reset() {
-      this.n = 0;
-    }
-  },
-};
-
 class ImageStub {
-  static fromBytes(data: Uint8Array) {
-    if (data.length === 0) throw witErr('empty image');
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
     return new ImageStub();
   }
-  tokens() {
-    return Uint32Array.from([5, 6, 7]);
+  static fromFrames(frames: unknown) {
+    if (frames == null) throw witErr('no frames');
+    return new ImageStub();
   }
   digest() {
     return new Uint8Array([1, 2]);
@@ -349,12 +291,25 @@ class ImageStub {
   grid() {
     return { t: 1, h: 2, w: 3 };
   }
-  prefixTokens() {
-    return Uint32Array.from([5]);
+}
+
+class AudioStub {
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
+    return new AudioStub();
   }
-  suffixTokens() {
-    return Uint32Array.from([7]);
+  digest() {
+    return new Uint8Array([1, 2]);
+  }
+  mels() {
+    return 128;
+  }
+  frames() {
+    return 3;
+  }
+  seconds() {
+    return 0.03;
   }
 }
 
-export const mediaStub = { Image: ImageStub, Audio: ImageStub, Video: ImageStub };
+export const mediaStub = { Image: ImageStub, Audio: AudioStub };

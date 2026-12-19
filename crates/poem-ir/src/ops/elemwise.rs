@@ -223,7 +223,11 @@ pub enum UnaryOp {
     Sign,
     Sigmoid,
     Silu,
-    Gelu { tanh: bool },
+    Gelu {
+        tanh: bool,
+    },
+    /// `atan(x)`, as `atanf` computes it.
+    Atan,
 }
 
 /// What an [`Elemwise::Reduce`] combines with.
@@ -297,4 +301,10 @@ pub enum MropeForm {
     Interleaved,
     Blocked,
     Split,
+    /// Contiguous sections at the head's own frequencies: pair `i` turns
+    /// at `theta^(-2i / rotary_dim)` by the temporal position for the first
+    /// `s0` pairs, the row's for the next `s1`, the column's for the next
+    /// `s2` (Qwen2-VL's text `mrope_section`). `Blocked` restarts the
+    /// frequencies in each section, as an axial vision turn does.
+    Sections,
 }

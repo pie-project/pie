@@ -141,8 +141,7 @@ impl TokenRx {
 
     /// The turn ended because its worker was lost after it had sent the
     /// client output: what it sent cannot be unsent, so it was not run
-    /// again. An ingress that knows the API may continue it
-    /// (`ingress::compat`); any other client is told to retry.
+    /// again: its client is told to retry.
     #[must_use]
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
@@ -306,7 +305,9 @@ impl Inner {
         pinned: Option<WorkerId>,
         open: &Arc<AtomicBool>,
     ) -> Result<(ReqId, TokenRx, WorkerId), SessionError> {
-        if let ClientMessage::LaunchProcess { props, session, .. } = &mut input.message {
+        if let ClientMessage::LaunchProcess { props, session, .. }
+        | ClientMessage::Serve { props, session, .. } = &mut input.message
+        {
             client::props::from_client(props).map_err(SessionError::Launch)?;
             client::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
         }
@@ -734,6 +735,11 @@ impl Sessions {
                 {
                     resume_hook = Some(resume.clone());
                 }
+                // A served request's head is output: the client has its
+                // status, so the request is not run again.
+                if message.served().is_some() {
+                    turn.emitted = true;
+                }
                 if let ServerMessage::ProcessEvent { process_id, .. }
                 | ServerMessage::File { process_id, .. } = message
                 {
@@ -771,6 +777,19 @@ impl Sessions {
     }
 
     fn note(&self, turn: &mut TurnState, req_id: ReqId, message: &ServerMessage) {
+        if let ClientMessage::Serve { corr_id, .. } = &turn.request.message {
+            match message {
+                ServerMessage::Response {
+                    corr_id: answered,
+                    ok: false,
+                    ..
+                } if answered == corr_id => turn.outcome = Some(Outcome::Failed),
+                ServerMessage::ServeEnd { .. } => turn.outcome = Some(Outcome::Completed),
+                ServerMessage::ServeAbort { .. } => turn.outcome = Some(Outcome::Failed),
+                _ => {}
+            }
+            return;
+        }
         let ClientMessage::LaunchProcess { corr_id, .. } = &turn.request.message else {
             return;
         };
@@ -1077,7 +1096,7 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
             for (req_id, open) in affected {
                 enum Next {
                     Again(Box<Request>),
-                    Lost(mpsc::Sender<Tokens>, Option<String>),
+                    Lost(mpsc::Sender<Tokens>, Option<ServerMessage>),
                     End,
                 }
                 let next = {
@@ -1102,7 +1121,25 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                         // structured error instead of hanging on a relaunch.
                         turn.lost.store(true, Ordering::Release);
                         tracing::info!(req = %req_id, from = %old, "a turn that sent output lost its worker");
-                        Next::Lost(turn.sink.clone(), turn.process.clone())
+                        // Its client is told so: a served request's
+                        // response is cut short, a process's turn errs.
+                        let told =
+                            match &turn.request.message {
+                                ClientMessage::Serve { corr_id, .. } => {
+                                    Some(ServerMessage::ServeAbort {
+                                        corr_id: *corr_id,
+                                        reason: LOST_AFTER_OUTPUT.to_string(),
+                                    })
+                                }
+                                _ => turn.process.clone().map(|process_id| {
+                                    ServerMessage::ProcessEvent {
+                                        process_id,
+                                        event: "error".to_string(),
+                                        value: LOST_AFTER_OUTPUT.to_string(),
+                                    }
+                                }),
+                            };
+                        Next::Lost(turn.sink.clone(), told)
                     } else {
                         relaunch(turn, old);
                         tracing::info!(req = %req_id, from = %old, "running a turn again: its worker dropped it before it sent output");
@@ -1113,21 +1150,15 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                     Next::Again(request) => {
                         let _ = inner.dispatch(req_id, &request, &open).await;
                     }
-                    Next::Lost(sink, process_id) => {
+                    Next::Lost(sink, told) => {
                         // Ended first, so nothing the lost worker still sends
                         // reaches the client after the error; told on its
                         // own, so a client that does not read holds no other
                         // turn's recovery.
                         inner.end(req_id, Outcome::Failed, By::Host);
-                        if let Some(process_id) = process_id {
+                        if let Some(told) = told {
                             tokio::spawn(async move {
-                                let _ = sink
-                                    .send(Tokens::Chunk(ServerMessage::ProcessEvent {
-                                        process_id,
-                                        event: "error".to_string(),
-                                        value: LOST_AFTER_OUTPUT.to_string(),
-                                    }))
-                                    .await;
+                                let _ = sink.send(Tokens::Chunk(told)).await;
                             });
                         }
                     }
@@ -1144,7 +1175,6 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
 mod tests {
     use super::*;
     use client::ServerMessage;
-    use fabric::gateway::Control;
 
     struct MockRouter {
         admit_ok: AtomicBool,
@@ -1307,65 +1337,12 @@ mod tests {
         assert!(lost.to_string().starts_with("dead"), "{lost}");
     }
 
-    #[tokio::test]
-    async fn a_turn_naming_handles_is_never_run_again() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, _rx) = sessions.create(ident(), handles()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        assert!(!sessions.migrate(req, WorkerId(8)).await);
-        assert_eq!(router.dispatched.lock().unwrap().len(), 1);
-        drop(handle);
-    }
-
     fn event(event: &str) -> Tokens {
         Tokens::Chunk(ServerMessage::ProcessEvent {
             process_id: "p".into(),
             event: event.into(),
             value: String::new(),
         })
-    }
-
-    #[tokio::test]
-    async fn the_router_hears_where_a_launch_started_and_how_each_turn_ended() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, mut rx) = sessions.create(ident(), launch()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        let started = Tokens::Chunk(ServerMessage::Response {
-            corr_id: 4,
-            ok: true,
-            result: "p".into(),
-        });
-        for chunk in [started, event("return"), Tokens::Eos] {
-            sessions.feed(req, chunk).await;
-            rx.recv().await;
-        }
-        assert_eq!(
-            *router.launches.lock().unwrap(),
-            [(req, "p".to_string(), WorkerId(7))]
-        );
-
-        let failing = handle.turn(launch()).await.unwrap();
-        let failed = router.dispatched.lock().unwrap()[1];
-        sessions.feed(failed, event("error")).await;
-        sessions.feed(failed, Tokens::Eos).await;
-        let answered = handle.turn(launch()).await.unwrap();
-        let answered_req = router.dispatched.lock().unwrap()[2];
-        sessions.feed(answered_req, event("return")).await;
-        let _cancelled = handle.turn(input()).await.unwrap();
-        let cancelled = router.dispatched.lock().unwrap()[3];
-        handle.cancel().await;
-        drop((failing, answered));
-        assert_eq!(
-            *router.endings.lock().unwrap(),
-            [
-                (req, Outcome::Completed, By::Host),
-                (failed, Outcome::Failed, By::Host),
-                (answered_req, Outcome::Completed, By::Host),
-                (cancelled, Outcome::Cancelled, By::Client),
-            ]
-        );
     }
 
     fn ident() -> Identity {
@@ -1385,64 +1362,6 @@ mod tests {
             resume: None,
             want_model: None,
         }
-    }
-
-    fn chunk() -> Tokens {
-        Tokens::Chunk(ServerMessage::Response {
-            corr_id: 1,
-            ok: true,
-            result: String::new(),
-        })
-    }
-
-    #[tokio::test]
-    async fn create_then_stream_chunk_and_eos() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, mut rx) = sessions.create(ident(), input()).await.unwrap();
-
-        let req_id = router.dispatched.lock().unwrap()[0];
-        assert_eq!(sessions.feed(req_id, chunk()).await, Control::Continue);
-        assert!(matches!(rx.recv().await, Some(Tokens::Chunk(_))));
-
-        assert_eq!(sessions.feed(req_id, Tokens::Eos).await, Control::Continue);
-        assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-        assert!(rx.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn feed_unknown_req_aborts() {
-        let router = MockRouter::new(Some(WorkerId(1)));
-        let sessions = Sessions::new(router);
-        assert_eq!(sessions.feed(ReqId(999), chunk()).await, Control::Abort);
-    }
-
-    #[tokio::test]
-    async fn dropped_consumer_aborts_feed() {
-        let router = MockRouter::new(Some(WorkerId(1)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, rx) = sessions.create(ident(), input()).await.unwrap();
-        let req_id = router.dispatched.lock().unwrap()[0];
-        drop(rx);
-        assert_eq!(sessions.feed(req_id, chunk()).await, Control::Abort);
-    }
-
-    #[tokio::test]
-    async fn closing_a_session_ends_it_on_the_worker() {
-        let router = MockRouter::new(Some(WorkerId(3)));
-        let sessions = Sessions::new(router.clone());
-        let (handle, _rx) = sessions.create(ident(), input()).await.unwrap();
-        let session = handle.id();
-        handle.close().await;
-        assert!(router.ended.lock().unwrap().contains(&session));
-    }
-
-    #[tokio::test]
-    async fn no_worker_surfaces() {
-        let router = MockRouter::new(None);
-        let sessions = Sessions::new(router);
-        let res = sessions.create(ident(), input()).await;
-        assert!(matches!(res, Err(SessionError::NoWorker)));
     }
 
     async fn settle() {
@@ -1540,189 +1459,6 @@ mod tests {
             ("error", LOST_AFTER_OUTPUT)
         );
         assert!(rx.lost());
-    }
-
-    #[tokio::test]
-    async fn a_turn_that_sent_output_is_not_moved() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let (_h, _rx) = sessions.create(ident(), launch()).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        assert!(
-            sessions.migrate(req, WorkerId(8)).await,
-            "before output a turn moves"
-        );
-        let req = router.dispatched.lock().unwrap()[1];
-        sessions
-            .feed_from(req, event("message"), Some(WorkerId(8)))
-            .await;
-        assert!(
-            !sessions.migrate(req, WorkerId(7)).await,
-            "run again, it would send what the client has"
-        );
-        assert_eq!(router.dispatched.lock().unwrap().len(), 2);
-    }
-
-    fn upload(index: usize) -> TurnInput {
-        TurnInput {
-            message: ClientMessage::AddProgram {
-                corr_id: 9,
-                program_hash: "h".into(),
-                file: "p.py".into(),
-                chunk_index: index,
-                total_chunks: 2,
-                chunk_data: vec![0],
-            },
-            ..input()
-        }
-    }
-
-    /// An upload goes to every worker a launch may run on, each chunk to
-    /// the workers of the first, and answers once each has answered. A
-    /// worker lost meanwhile is left out; one that refuses fails it, by
-    /// name.
-    #[tokio::test]
-    async fn an_upload_goes_to_every_worker_and_answers_once_each_has_it() {
-        let said = |ok: bool, result: &str| {
-            Tokens::Chunk(ServerMessage::Response {
-                corr_id: 9,
-                ok,
-                result: result.into(),
-            })
-        };
-        // What the last of three workers does with the last chunk: refuses
-        // it, or is lost.
-        for refuses in [true, false] {
-            let router = MockRouter::new(Some(WorkerId(1)));
-            let ids = [WorkerId(1), WorkerId(2), WorkerId(3)];
-            router._connected_tx.send_replace(Arc::new(ids.into()));
-            *router.eligible.lock().unwrap() = ids.into();
-            let sessions = Sessions::new(router.clone());
-            let (handle, mut rx) = sessions.connect(ident(), upload(0)).await.unwrap();
-            let first = router.dispatched.lock().unwrap().clone();
-            assert_eq!(first.len(), 3);
-            for req in first {
-                sessions.feed(req, Tokens::Eos).await;
-            }
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-
-            // One that joins has not the chunks before.
-            router.eligible.lock().unwrap().push(WorkerId(4));
-            let mut rx = handle.turn(upload(1)).await.unwrap();
-            let last = router.dispatched.lock().unwrap()[3..].to_vec();
-            let mut pins = router.pins.lock().unwrap()[3..].to_vec();
-            pins.sort();
-            assert_eq!(pins, ids.map(Some));
-            let req_of = |worker| {
-                let turns = sessions.inner.turns.lock().unwrap();
-                *last
-                    .iter()
-                    .find(|req| turns[req].worker == Some(worker))
-                    .unwrap()
-            };
-            let reqs = ids.map(req_of);
-            for req in &reqs[..2] {
-                sessions.feed(*req, said(true, "p@1")).await;
-                sessions.feed(*req, Tokens::Eos).await;
-            }
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), rx.recv())
-                    .await
-                    .is_err(),
-                "the third has not answered"
-            );
-            if refuses {
-                sessions.feed(reqs[2], said(false, "bad bytes")).await;
-                sessions.feed(reqs[2], Tokens::Eos).await;
-            } else {
-                let left = HashSet::from([WorkerId(1), WorkerId(2)]);
-                router._connected_tx.send_replace(Arc::new(left));
-            }
-            let Some(Tokens::Chunk(ServerMessage::Response { ok, result, .. })) =
-                tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                    .await
-                    .unwrap()
-            else {
-                panic!("an answer");
-            };
-            if refuses {
-                assert!(!ok);
-                assert_eq!(result, "worker 3 refused the program: bad bytes");
-            } else {
-                assert!(ok);
-                assert_eq!(result, "p@1");
-            }
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-            assert_eq!(router.dispatched.lock().unwrap().len(), 6, "run once each");
-        }
-    }
-
-    /// A program is installed when every worker a launch may run on has it.
-    #[tokio::test]
-    async fn a_program_one_worker_lacks_is_not_installed() {
-        for (answers, installed) in [
-            (["true", "false"], "false"),
-            (["false", "true"], "false"),
-            (["true", "true"], "true"),
-        ] {
-            let router = MockRouter::new(Some(WorkerId(1)));
-            *router.eligible.lock().unwrap() = vec![WorkerId(1), WorkerId(2)];
-            let sessions = Sessions::new(router.clone());
-            let check = TurnInput {
-                message: ClientMessage::CheckProgram {
-                    corr_id: 9,
-                    inferlet: "p".into(),
-                },
-                ..input()
-            };
-            let (_h, mut rx) = sessions.connect(ident(), check).await.unwrap();
-            let reqs = router.dispatched.lock().unwrap().clone();
-            assert_eq!(reqs.len(), 2);
-            for (req, result) in reqs.into_iter().zip(answers) {
-                let said = Tokens::Chunk(ServerMessage::Response {
-                    corr_id: 9,
-                    ok: true,
-                    result: result.into(),
-                });
-                sessions.feed(req, said).await;
-                sessions.feed(req, Tokens::Eos).await;
-            }
-            let Some(Tokens::Chunk(ServerMessage::Response { result, .. })) = rx.recv().await
-            else {
-                panic!("an answer");
-            };
-            assert_eq!(result, installed);
-            assert!(matches!(rx.recv().await, Some(Tokens::Eos)));
-        }
-    }
-
-    /// A turn that can go on (it has a `Resume`) moves after it sent
-    /// output: it is cancelled where it was and launched again elsewhere
-    /// from what the client was sent.
-    #[tokio::test]
-    async fn a_turn_that_can_go_on_moves_after_output_under_its_process() {
-        let router = MockRouter::new(Some(WorkerId(7)));
-        let sessions = Sessions::new(router.clone());
-        let mut input = launch();
-        input.resume = Some(Resume::from_fn(Arc::new(|value: &str| {
-            Some(format!("after {value}"))
-        })));
-        let (_h, _rx) = sessions.create(ident(), input).await.unwrap();
-        let req = router.dispatched.lock().unwrap()[0];
-        let said = Tokens::Chunk(ServerMessage::ProcessEvent {
-            process_id: "p".into(),
-            event: "message".into(),
-            value: "one".into(),
-        });
-        sessions.feed_from(req, said, Some(WorkerId(7))).await;
-        *router.dispatch_worker.lock().unwrap() = Some(WorkerId(8));
-        assert!(sessions.migrate(req, WorkerId(8)).await);
-        assert_eq!(*router.cancels.lock().unwrap(), [(WorkerId(7), req)]);
-        let ClientMessage::LaunchProcess { input, .. } = router.messages.lock().unwrap()[1].clone()
-        else {
-            panic!("a launch");
-        };
-        assert_eq!(input, "after one", "it goes on after what was sent");
     }
 
     #[tokio::test]

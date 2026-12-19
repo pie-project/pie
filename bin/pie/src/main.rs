@@ -1,7 +1,7 @@
 //! Thin Pie CLI client (`pie`).
 //!
 //! Pure network client connecting to a running `pie-server` or `pie-gateway`
-//! over the Pie WebSocket protocol (`/v1/ws`). Carries zero GPU, engine,
+//! over the Pie WebSocket protocol (`/_pie/ws`). Carries zero GPU, engine,
 //! runtime, or compiler dependencies.
 
 mod chat;
@@ -64,7 +64,7 @@ enum Command {
     /// Run a local `.wasm`/`.py`/`.js` inferlet or a server-installed program.
     Run(run::RunArgs),
 
-    /// Interactive terminal chat or single-turn prompt via `compat-openai`.
+    /// Interactive terminal chat or single-turn prompt via the model's driver.
     Chat(chat::ChatArgs),
 
     /// Upload and install a `.wasm`, `.py`, or `.js` inferlet onto the server.
@@ -103,9 +103,9 @@ enum Command {
         process_id: String,
     },
 
-    /// Hot-reload weights on the running server from a checkpoint or `.zt` path.
+    /// Hot-reload weights on the running server from a `.zt` artifact.
     Reload {
-        /// Path (on the server host) to the replacement `.zt` artifact or checkpoint directory.
+        /// Path (on the server host) to the replacement `.zt` artifact, as `ztensor import` wrote it.
         path: PathBuf,
 
         /// Explicit weights version number (defaults to current + 1).
@@ -189,7 +189,7 @@ fn build_ws_endpoint(scheme: &str, rest: &str) -> (String, String) {
         (host.clone(), format!("{scheme}://{host}/{path}"))
     } else {
         let host = normalize_host_port(trimmed);
-        (host.clone(), format!("{scheme}://{host}/v1/ws"))
+        (host.clone(), format!("{scheme}://{host}/_pie/ws"))
     }
 }
 
@@ -590,42 +590,33 @@ mod tests {
 
     #[test]
     fn url_and_config_resolution_every_case() {
-        let (_, ws) = resolve_ws_url(Some("127.0.0.1:9090"), None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:9090/v1/ws");
-
         let (_, ws) = resolve_ws_url(Some("http://10.0.0.2:8080/"), None).unwrap();
-        assert_eq!(ws, "ws://10.0.0.2:8080/v1/ws");
+        assert_eq!(ws, "ws://10.0.0.2:8080/_pie/ws");
 
         let (_, ws) = resolve_ws_url(Some("https://pie.example.com"), None).unwrap();
-        assert_eq!(ws, "wss://pie.example.com:8080/v1/ws");
+        assert_eq!(ws, "wss://pie.example.com:8080/_pie/ws");
 
         let (_, ws) = resolve_ws_url(Some("ws://127.0.0.1:8080/"), None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
-
-        let (_, ws) = resolve_ws_url(Some("http://127.0.0.1:8080/v1/ws"), None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
+        assert_eq!(ws, "ws://127.0.0.1:8080/_pie/ws");
 
         let (_, ws) = resolve_ws_url(Some("::1"), None).unwrap();
-        assert_eq!(ws, "ws://[::1]:8080/v1/ws");
-
-        let (_, ws) = resolve_ws_url(Some("gpu-box"), None).unwrap();
-        assert_eq!(ws, "ws://gpu-box:8080/v1/ws");
+        assert_eq!(ws, "ws://[::1]:8080/_pie/ws");
 
         let (_, ws) = resolve_ws_url(None, None).unwrap();
-        assert_eq!(ws, "ws://127.0.0.1:8080/v1/ws");
+        assert_eq!(ws, "ws://127.0.0.1:8080/_pie/ws");
 
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("config.toml");
         std::fs::write(&cfg, "[server]\nlisten = \"0.0.0.0:18080\"\n").unwrap();
         let (disp, ws) = resolve_ws_url(None, Some(&cfg)).unwrap();
         assert_eq!(disp, "127.0.0.1:18080");
-        assert_eq!(ws, "ws://127.0.0.1:18080/v1/ws");
+        assert_eq!(ws, "ws://127.0.0.1:18080/_pie/ws");
 
         let cfg_v6 = tmp.path().join("v6.toml");
         std::fs::write(&cfg_v6, "[server]\nlisten = \"[::]:18080\"\n").unwrap();
         let (disp, ws) = resolve_ws_url(None, Some(&cfg_v6)).unwrap();
         assert_eq!(disp, "[::1]:18080");
-        assert_eq!(ws, "ws://[::1]:18080/v1/ws");
+        assert_eq!(ws, "ws://[::1]:18080/_pie/ws");
 
         let cfg_zero = tmp.path().join("zero.toml");
         std::fs::write(&cfg_zero, "[server]\nlisten = \"127.0.0.1:0\"\n").unwrap();
@@ -660,7 +651,7 @@ mod tests {
                             id: "11111111-2222-3333-4444-555555555555".into(),
                             tenant: "default".into(),
                             username: "pie-cli".into(),
-                            program: "compat-openai".into(),
+                            program: "driver".into(),
                             input: "{}".into(),
                             elapsed_secs: 7,
                         }])

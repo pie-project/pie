@@ -132,7 +132,10 @@ public class PieClient private constructor(private val transport: PieTransport) 
     /**
      * A matcher at the start of one grammar, or of any JSON given none. The
      * grammar compiles where a process binds it, and an error in it fails that
-     * launch.
+     * launch. It ends at the stop tokens the model's template states; a model
+     * served by a program states none, so its guest must check that the
+     * matcher is terminated before asking for a mask, which traps once nothing
+     * more may come.
      */
     public suspend fun matcher(jsonSchema: String? = null, regex: String? = null, ebnf: String? = null): Matcher {
         val grammar = when {

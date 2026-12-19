@@ -1,81 +1,35 @@
-# DiffusionGemma: 26B-A4B as a block-diffusion text model with
-# self-conditioning over a GeGLU residual gate.
+# DiffusionGemma: `def model(size, layers, experts, kv_dtype)` is the
+# program its arguments name, `diffusion_gemma(c)` the model of dimensions
+# `c`. Gemma 4 26B-A4B's trunk as a
+# block-diffusion text model: one switch `mode`, `encode` (causal, the
+# prompt's rows) or `denoise` (bidirectional, a canvas's rows, each embedding
+# mixed with a self-conditioning signal: the soft embedding of the previous
+# step's distribution, which the guest hands in as `self_cond_ids` and
+# `self_cond_weights`, through a GeGLU and a norm). The model states no
+# schedule: how many steps, at what temperature, is the guest's.
+#
+# Its weights state no dtype: the deployment's precisions hold them, by group:
+# `proj` (attention and the dense MLP), `experts` and `router` (routed),
+# `selfcond` (the self-conditioning MLP), `table` (the embedding, at the
+# compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
+# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.poem`
+# reads a release onto it.
 
-load("//lib/attn.poem", "logit_softcap", _attend = "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head")
-load("//lib/norm.poem", "rmsnorm_no_scale")
-load("//pie/codec.poem", "nvfp4_bank", read_fused = "fused")
+load("./lib/attn.poem", "logit_softcap", _attend = "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
-TEMPLATE = template("gemma")
-TOKENIZER = tokenizer(
-    markers = [["<turn|>", "<eos>"]],
-    parts = {"vision": [["<|image>", "<|image|>", "<image|>"]]},
-)
-
-SPECS = [
-    spec(
-        "diffusiongemma-26b-a4b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        parts = ["selfcond"],
-        arch = "diffusion_gemma",
-        layers = 30,
-        vocab = 262144,
-        hidden = 2816,
-        q_heads = 16,
-        kv_heads = 8,
-        global_kv_heads = 2,
-        inter = 2112,
-        window = 1024,
-        full_every = 6,
-        head_dim = 256,
-        global_head_dim = 512,
-        global_rotary_dim = 128,
-        theta_local = 10000.0,
-        theta_global = 1000000.0,
-        sm_scale = 1.0,
-        softcap = 30.0,
-        norm_eps = 1e-6,
-        experts = 128,
-        top_k = 8,
-        moe_inter = 704,
-        self_cond_taps = 64,
-        schema = [
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-            schema(weights = [dtype.u8g64, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = [dtype.u4g64, dtype.u8g64], kv = dtype.bf16),
-            schema(weights = [dtype.u8g64, dtype.u4g64, dtype.u4g64], kv = dtype.bf16, parts = ["selfcond"]),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-        ],
-    ),
-]
-
-# Submodules: GeGLU MLP, self-conditioning gate, sliding/global GQA with
-# mode-dependent causality, parallel routed MoE, and MoE decoder layer.
-
-def geglu(hidden, inter, weights):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, weights),
-        up = linear(hidden, inter, weights),
-        down = linear(inter, hidden, weights),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
-
-def self_conditioning(c, weights):
+def self_conditioning(c):
     """Block-diffusion self-conditioning signal mixed into denoised embeddings."""
     root = f32(sqrt(c.hidden))
     s = struct(
         pre_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, weights),
+        mlp = geglu(c.hidden, c.inter, group = "selfcond"),
     )
 
     def forward(s, y, embed, inputs, denoise):
@@ -93,7 +47,7 @@ def self_conditioning(c, weights):
 
     return module(s, forward)
 
-def attention(c, is_global, proj, kv):
+def attention(c, is_global, kv):
     """Sliding or global GQA with per-head q/k RMSNorm and unscaled v RMSNorm."""
     head_dim = c.global_head_dim if is_global else c.head_dim
     kv_heads = c.global_kv_heads if is_global else c.kv_heads
@@ -103,10 +57,10 @@ def attention(c, is_global, proj, kv):
     q_w = c.q_heads * head_dim
     kv_w = kv_heads * head_dim
     s = struct(
-        q = linear(c.hidden, q_w, proj),
-        k = linear(c.hidden, kv_w, proj),
-        v = linear(c.hidden, kv_w, proj),
-        o = linear(q_w, c.hidden, proj),
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        o = linear(q_w, c.hidden, group = "proj"),
         q_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         k_norm = rmsnorm_head(head_dim, eps = c.norm_eps),
         kv = kv,
@@ -139,19 +93,19 @@ def attention(c, is_global, proj, kv):
 
     return module(s, forward)
 
-def moe(c, experts, router_dt, experts_dt):
+def moe(c, experts):
     """Parallel routed GeGLU experts blended with the dense MLP branch."""
     mi = c.moe_inter
     s = struct(
         router_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        router = linear(c.hidden, experts, router_dt),
+        router = linear(c.hidden, experts, group = "router"),
         per_expert_scale = weight([experts]),
         pre_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_1 = rmsnorm(c.hidden, eps = c.norm_eps),
         post_ffw_norm_2 = rmsnorm(c.hidden, eps = c.norm_eps),
-        gate = expert_bank(experts, mi, c.hidden, experts_dt),
-        up = expert_bank(experts, mi, c.hidden, experts_dt),
-        down = expert_bank(experts, c.hidden, mi, experts_dt),
+        gate = expert_bank(experts, mi, c.hidden, group = "experts"),
+        up = expert_bank(experts, mi, c.hidden, group = "experts"),
+        down = expert_bank(experts, c.hidden, mi, group = "experts"),
     )
 
     def forward(s, y, dense_out):
@@ -176,15 +130,15 @@ def moe(c, experts, router_dt, experts_dt):
 
     return module(s, forward)
 
-def decoder_layer(c, is_global, experts, proj, router_dt, experts_dt, kv):
+def decoder_layer(c, is_global, experts, kv):
     """DiffusionGemma MoE decoder layer with pre/post norms, LoRA, and layer scalar."""
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, is_global, proj, kv),
+        attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, proj),
-        moe = moe(c, experts, router_dt, experts_dt),
+        mlp = geglu(c.hidden, c.inter, group = "proj"),
+        moe = moe(c, experts),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]),
         lora = residual_lora(c.hidden),
@@ -201,35 +155,26 @@ def decoder_layer(c, is_global, experts, proj, router_dt, experts_dt, kv):
 
     return module(s, forward)
 
-# Root model: DiffusionGemma block-diffusion language model.
-
-def model(c, deploy):
-    weights = deploy.weights
-    if len(weights) not in ([3] if "selfcond" in deploy.parts else [1, 2]):
-        fail("{} does not ship {}".format(c.id, deploy))
-    w = weights[0]
-    xw = weights[1] if len(weights) > 1 else w
-    sw = weights[2] if len(weights) > 2 else w
-    dense = compute(w)
-    gate = dtype.u8g64 if w == dtype.u4g64 else w
-    layers = deploy.layers or c.layers
-    experts = deploy.experts or c.experts
+def diffusion_gemma(c):
+    """The DiffusionGemma model of dimensions `c`."""
     full_at = lambda l: l % c.full_every == c.full_every - 1
     root = f32(sqrt(c.hidden))
 
     def kv_state(is_global):
+        kv = getattr(c, "kv", None)
         if is_global:
-            return state([tokens, 2, c.global_kv_heads, c.global_head_dim], deploy.kv)
-        return state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)
+            return state([tokens, 2, c.global_kv_heads, c.global_head_dim], kv)
+        return state([tokens, 2, c.kv_heads, c.head_dim], kv)
 
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense),
-        self_cond = self_conditioning(c, sw),
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        self_cond = self_conditioning(c),
         layers = [
-            decoder_layer(c, full_at(l), experts, w, gate, xw, kv_state(full_at(l)))
-            for l in range(layers)
+            decoder_layer(c, full_at(l), c.experts, kv_state(full_at(l)))
+            for l in range(c.layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = getattr(c, "tokenizer", None) or GEMMA4_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -247,69 +192,58 @@ def model(c, deploy):
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)
 
-    return module(s, forward)
+    # Imported to `target`: the embedding at the compute dtype, the router
+    # 8-bit under 4-bit codes.
+    def precisions(target):
+        return {
+            "table": compute(target),
+            "router": dtype.u8g64 if target == dtype.u4g64 else target,
+        }
 
-# How a DiffusionGemma checkpoint is laid out under `model.decoder.`.
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+    )
 
-def checkpoints(m):
-    c = m.spec
+SIZES = {
+    # Gemma 4 26B-A4B as a block-diffusion text model, self-conditioned
+    # through a GeGLU residual gate.
+    "26b_a4b": struct(
+        layers = 30,
+        vocab = 262144,
+        hidden = 2816,
+        q_heads = 16,
+        kv_heads = 8,
+        global_kv_heads = 2,
+        inter = 2112,
+        window = 1024,
+        full_every = 6,
+        head_dim = 256,
+        global_head_dim = 512,
+        global_rotary_dim = 128,
+        theta_local = 10000.0,
+        theta_global = 1000000.0,
+        sm_scale = 1.0,
+        softcap = 30.0,
+        norm_eps = 1e-6,
+        experts = 128,
+        top_k = 8,
+        moe_inter = 704,
+        self_cond_taps = 64,
+    ),
+}
 
-    def read(reads, m):
-        trunk = "model.decoder."
-        at = lambda leaf: trunk + leaf
-        reads.read(m.embed, at("embed_tokens.weight"))
-        reads.read(m.final_norm.w, at("norm.weight"))
+def config(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    return sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
 
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.post_attn_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
-            reads.read(w.post_ffw_norm.w, n("post_feedforward_layernorm.weight"))
-            reads.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
-            k = n("self_attn.k_proj.weight")
-            v = n("self_attn.v_proj.weight")
-            reads.read(w.attn.q, n("self_attn.q_proj.weight"))
-            reads.read(w.attn.k, k)
-            reads.read(w.attn.v, v if has(v) else k)
-            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-
-            x = w.moe
-            num_experts = x.gate.shape[0]
-            reads.read_expr(x.router_norm.w, src(n("router.scale")).scale(powf32(c.hidden, -0.5)))
-            reads.read(x.router, n("router.proj.weight"))
-            reads.read(x.per_expert_scale, n("router.per_expert_scale"))
-            reads.read(x.pre_ffw_norm_2.w, n("pre_feedforward_layernorm_2.weight"))
-            reads.read(x.post_ffw_norm_1.w, n("post_feedforward_layernorm_1.weight"))
-            reads.read(x.post_ffw_norm_2.w, n("post_feedforward_layernorm_2.weight"))
-            fused = n("experts.gate_up_proj")
-            fused_quantized = n("experts.gate_up_proj.weight")
-            if has(n("experts.0.gate_proj.weight_scale")):
-                e = lambda i, leg: n("experts.{}.{}_proj".format(i, leg))
-                nvfp4_bank(reads, x.gate, [[e(i, "gate")] for i in range(num_experts)])
-                nvfp4_bank(reads, x.up, [[e(i, "up")] for i in range(num_experts)])
-                nvfp4_bank(reads, x.down, [[e(i, "down")] for i in range(num_experts)])
-            elif has(fused):
-                read_fused(reads, [x.gate, x.up], fused, axis = 1)
-                reads.read(x.down, n("experts.down_proj"))
-            elif has(fused_quantized):
-                read_fused(reads, [x.gate, x.up], fused_quantized, axis = 1)
-                reads.read(x.down, n("experts.down_proj.weight"))
-            else:
-                reads.read(x.gate, n("experts.switch_glu.gate_proj.weight"))
-                reads.read(x.up, n("experts.switch_glu.up_proj.weight"))
-                reads.read(x.down, n("experts.switch_glu.down_proj.weight"))
-
-            reads.read(w.scalar, n("layer_scalar"))
-
-        sc = m.self_cond
-        reads.read(sc.pre_norm.w, at("self_conditioning.pre_norm.weight"))
-        reads.read(sc.mlp.gate, at("self_conditioning.gate_proj.weight"))
-        reads.read(sc.mlp.up, at("self_conditioning.up_proj.weight"))
-        reads.read(sc.mlp.down, at("self_conditioning.down_proj.weight"))
-
-    return [checkpoint("hf", map = [], extra = read)]
+def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """DiffusionGemma of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first), its kv rows at the dtype `kv_dtype` names
+    (`"e4m3"`), the deployment's where none."""
+    return diffusion_gemma(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

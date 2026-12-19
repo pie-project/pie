@@ -1,83 +1,39 @@
 use std::path::Path;
 
+/// What a served program states of itself beyond its weights: what it
+/// publishes to its guests (`program(..., meta = ...)`), and the inputs and
+/// switches its trace binds.
 #[derive(serde::Serialize)]
-pub struct GenerativeFacts {
-    pub latent: Option<Latent>,
-    pub schedule: Option<Schedule>,
+pub struct ServedFacts {
+    /// Its meta, as JSON.
+    pub meta: serde_json::Value,
     /// `inputs` and `switches` are traced by `ztensor info`.
     pub inputs: Vec<String>,
     pub switches: Vec<String>,
 }
 
-#[derive(serde::Serialize)]
-pub struct Latent {
-    pub channels: u32,
-    pub spatial_compression: u32,
-    pub temporal_compression: u32,
-}
-
-#[derive(serde::Serialize)]
-pub struct Schedule {
-    pub kind: String,
-    pub shift: f32,
-    pub train_steps: u32,
-    pub boundary: Option<f32>,
-    pub pinned_sigmas: Vec<f32>,
-}
-
-fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<GenerativeFacts> {
-    let generative = deployment.try_generative().ok()??;
-    Some(GenerativeFacts {
-        latent: generative.latent.map(|l| Latent {
-            channels: l.channels,
-            spatial_compression: l.spatial_compression,
-            temporal_compression: l.temporal_compression,
-        }),
-        schedule: generative.schedule.as_ref().map(|s| Schedule {
-            kind: match s.kind {
-                poem::generative::ScheduleKind::Flow => "flow",
-                poem::generative::ScheduleKind::Epsilon => "epsilon",
-                poem::generative::ScheduleKind::V => "v-prediction",
-            }
-            .to_string(),
-            shift: s.shift,
-            train_steps: s.train_steps,
-            boundary: s.boundary,
-            pinned_sigmas: s.pinned_sigmas.clone(),
-        }),
+fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<ServedFacts> {
+    let meta: serde_json::Value = serde_json::from_str(&deployment.meta()).ok()?;
+    let stated = meta.as_object().is_some_and(|m| !m.is_empty());
+    stated.then(|| ServedFacts {
+        meta,
         inputs: Vec::new(),
         switches: Vec::new(),
     })
 }
 
-fn resolve_artifact_deployment(
-    artifact: &Path,
-    name: &str,
-) -> Option<runtime::catalog::Deployment> {
-    if let Some(d) = runtime::catalog::catalog().parse(name) {
-        return Some(d);
-    }
-    let pkg = runtime::engine::load::carried(artifact).ok()?;
-    let (model, deploy) = pkg.manifest().parse(name)?;
-    Some(runtime::catalog::Deployment::of(
-        std::sync::Arc::clone(&pkg),
-        model,
-        deploy,
-    ))
-}
-
+/// What the artifact at `artifact`, under the architecture `arch`,
+/// serves as on `platform`: that architecture serving it as stored.
 pub fn of_artifact(
     artifact: &Path,
-    deployment: Option<&str>,
+    arch: Option<&runtime::arch::Arch>,
     platform: poem::Platform,
-) -> Option<GenerativeFacts> {
-    let name = deployment?;
-    let resolved = resolve_artifact_deployment(artifact, name)?;
-    let mut facts = from_deployment(&resolved)?;
-    if let Ok(trace) = resolved
-        .try_trace(platform)
-        .or_else(|_| resolved.try_trace(poem::Platform::Cuda))
-    {
+) -> Option<ServedFacts> {
+    let served = runtime::catalog::serve_program(arch?, artifact, Some(platform));
+    runtime::catalog::clear_program();
+    let served = served.ok()?;
+    let mut facts = from_deployment(&served)?;
+    if let Ok(trace) = served.try_trace(platform) {
         facts.inputs = inputs(&trace);
         facts.switches = switches(&trace);
     }
@@ -85,14 +41,14 @@ pub fn of_artifact(
 }
 
 #[cfg(test)]
-pub fn of(deployment: Option<&str>) -> Option<GenerativeFacts> {
-    let deployment = runtime::catalog::catalog().parse(deployment?)?;
+pub fn of(deployment: Option<&str>) -> Option<ServedFacts> {
+    let deployment = poem_compiler::catalog::parse(deployment?)?;
     from_deployment(&deployment)
 }
 
 #[cfg(test)]
 pub fn traced(deployment: &str) -> Option<poem::Trace> {
-    let deployment = runtime::catalog::catalog().parse(deployment)?;
+    let deployment = poem_compiler::catalog::parse(deployment)?;
     deployment.try_trace(poem::Platform::Cuda).ok()
 }
 
@@ -123,7 +79,7 @@ pub fn inputs(trace: &poem::Trace) -> Vec<String> {
         .collect()
 }
 
-impl GenerativeFacts {
+impl ServedFacts {
     /// Whether it binds the `latents` and `timestep` inputs `text-to-media` drives.
     #[cfg(test)]
     pub fn text_to_image(&self) -> bool {
@@ -131,32 +87,15 @@ impl GenerativeFacts {
             .iter()
             .all(|name| self.inputs.iter().any(|input| input.starts_with(name)))
     }
-}
 
-impl Latent {
-    pub fn line(&self) -> String {
-        let temporal = if self.temporal_compression > 1 {
-            format!(", /{} frames", self.temporal_compression)
-        } else {
-            String::new()
-        };
-        format!(
-            "{} ch, /{} px{temporal}",
-            self.channels, self.spatial_compression
-        )
-    }
-}
-
-impl Schedule {
-    pub fn line(&self) -> String {
-        let mut line = format!("{}, shift {:.2}", self.kind, self.shift);
-        if !self.pinned_sigmas.is_empty() {
-            line.push_str(&format!(", {} pinned sigmas", self.pinned_sigmas.len()));
-        }
-        if let Some(boundary) = self.boundary {
-            line.push_str(&format!(", handover at sigma {boundary:.3}"));
-        }
-        line
+    /// Its meta's top-level entries, `key = value` each, a value as JSON.
+    pub fn meta_lines(&self) -> Vec<String> {
+        self.meta
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| format!("{key} = {value}"))
+            .collect()
     }
 }
 
@@ -164,7 +103,8 @@ impl Schedule {
 mod tests {
     use super::*;
 
-    const FLUX2_KLEIN: &str = "flux2-klein-4b-bf16-kv-bf16";
+    const FLUX2_KLEIN: &str = "flux2(size=klein_4b)-bf16-kv-bf16";
+    const QWEN35_TEXT: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
 
     #[test]
     fn facts_every_case() {
@@ -181,14 +121,18 @@ mod tests {
         assert!(
             facts
                 .switches
-                .contains(&"reading = text|denoise|vae.decode|vae.encode".to_string()),
+                .contains(&"reading = text|denoise|vae.decode|vae.encode|schedule".to_string()),
             "{:?}",
             facts.switches
         );
-        let latent = facts.latent.expect("a denoiser has a latent space");
-        assert_eq!(latent.spatial_compression, 8);
-        let schedule = facts.schedule.expect("a denoiser has a schedule");
-        assert_eq!(schedule.kind, "flow");
+        // A program publishes its latent space in its meta, and computes its
+        // schedule in its `schedule` reading, publishing none.
+        assert_eq!(
+            facts.meta["latent"]["spatial_compression"], 8,
+            "{}",
+            facts.meta
+        );
+        assert!(facts.meta.get("schedule").is_none(), "{}", facts.meta);
         assert!(
             facts.inputs.contains(&"latents[voxel, 32]".to_string()),
             "{:?}",
@@ -196,12 +140,12 @@ mod tests {
         );
     }
 
+    /// A text program publishes nothing (the catalog lists no rows: a
+    /// program is found by its name).
     fn a_text_row_reports_nothing_here() {
-        let text = runtime::catalog::deployments()
-            .into_iter()
-            .find(|deployment| deployment.try_generative().ok().flatten().is_none())
-            .expect("the catalog ships text rows");
-        assert!(of(Some(&text.name)).is_none());
+        let text = poem_compiler::catalog::parse(QWEN35_TEXT).expect("qwen35 is a text program");
+        assert_eq!(text.meta(), "{}");
+        assert!(of(Some(QWEN35_TEXT)).is_none());
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());
     }

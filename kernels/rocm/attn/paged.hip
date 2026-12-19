@@ -637,6 +637,9 @@ __device__ __forceinline__ void prefill_item(const Paged& p, bool causal, int& b
     if (causal) bx = live - 1 - bx;
 }
 
+// `front` (both prefill bodies): the keys past its own a row that is not
+// causal reads, -1 for every one.
+
 // The masked form's two segments, a request each (`kernels_cuda`'s custom
 // mask): below `origin` its committed run, every key read (and cut at the
 // row's own position unless the word's wide bit is set); from `origin` on its
@@ -650,7 +653,8 @@ struct PrefillMask {
 };
 
 template <int D, bool HND, bool CAUSAL, bool MASK, bool FP8>
-__device__ __forceinline__ void paged_prefill_wide_body(const Paged& p, const PrefillMask& mask) {
+__device__ __forceinline__ void paged_prefill_wide_body(const Paged& p, const PrefillMask& mask,
+                                                        int front = -1) {
     using KV = Kv<FP8>;
     constexpr int BC = prefill_bc<D>();
     constexpr int KS = D / 16;   // d tiles for Oᵀ
@@ -692,6 +696,10 @@ __device__ __forceinline__ void paged_prefill_wide_body(const Paged& p, const Pr
         // No key past the tile's last query is seen by any row of it.
         const int last_token = min(qo_len, ((qo_tile + 1) * kPrefillTileQ + G - 1) / G) - 1;
         chunk_end = min(chunk_end, kv_len - qo_len + last_token + 1);
+    } else if (front >= 0) {
+        // Nor one past its last query's `front`.
+        const int last_token = min(qo_len, ((qo_tile + 1) * kPrefillTileQ + G - 1) / G) - 1;
+        chunk_end = min(chunk_end, kv_len - qo_len + last_token + 1 + front);
     }
 
     const int wave = threadIdx.x / kWave;
@@ -718,7 +726,8 @@ __device__ __forceinline__ void paged_prefill_wide_body(const Paged& p, const Pr
     for (int s = 0; s < KS; ++s) o[s] = mfma_cd{0.f, 0.f, 0.f, 0.f};
     float m = neg_inf(), l = 0.f;
     // The last key this row may see, and the first (the window).
-    const int key_hi = causal ? kv_len - qo_len + token : kv_len - 1;
+    const int key_hi = causal ? kv_len - qo_len + token
+        : front >= 0 ? min(kv_len - 1, kv_len - qo_len + token + front) : kv_len - 1;
     const int key_lo = kv_len - qo_len + token - wl;
     // This row's bits of the buffer: key j's at row_bits + (j − origin).
     const long long row_bits = static_cast<long long>(token) * (kv_len - origin);
@@ -915,7 +924,7 @@ __device__ __forceinline__ unsigned char* prefill_lds() {
 
 template <int D, bool HND, bool CAUSAL, bool SEL, bool MASK, bool FP8>
 __device__ __forceinline__ void paged_prefill_body(const Paged& p, const PrefillSel& sel,
-                                                   const PrefillMask& mask) {
+                                                   const PrefillMask& mask, int front = -1) {
     using KV = Kv<FP8>;
     constexpr int BC = 32, KT = BC / 16, KP = D / 32, DT = D / 16;
     constexpr int KPAD = D + 4, VPAD = BC + 4;
@@ -962,6 +971,10 @@ __device__ __forceinline__ void paged_prefill_body(const Paged& p, const Prefill
     if (causal) {
         const int last_token = min(qo_len, ((qo_tile + 1) * kPrefillTileQ + G - 1) / G) - 1;
         chunk_end = min(chunk_end, kv_len - qo_len + last_token + 1);
+    } else if (front >= 0) {
+        // Nor one past its last query's `front`.
+        const int last_token = min(qo_len, ((qo_tile + 1) * kPrefillTileQ + G - 1) / G) - 1;
+        chunk_end = min(chunk_end, kv_len - qo_len + last_token + 1 + front);
     }
 
     const int tid = threadIdx.x, wave = tid / kWave, ln = lane(), quad = ln / 16;
@@ -983,7 +996,8 @@ __device__ __forceinline__ void paged_prefill_body(const Paged& p, const Prefill
 #pragma unroll
     for (int s = 0; s < DT; ++s) o[s] = mfma_zero();
     float m = neg_inf(), l = 0.f;
-    const int key_hi = causal ? kv_len - qo_len + token : kv_len - 1;
+    const int key_hi = causal ? kv_len - qo_len + token
+        : front >= 0 ? min(kv_len - 1, kv_len - qo_len + token + front) : kv_len - 1;
     // This row's bits of the buffer: key j's at row_bits + (j − origin).
     const long long row_bits = static_cast<long long>(token) * (kv_len - origin);
     const int key_lo = kv_len - qo_len + token - wl;

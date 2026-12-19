@@ -5,6 +5,8 @@ pub mod launch;
 pub mod ports;
 pub mod session;
 pub mod shared;
+#[cfg(target_vendor = "apple")]
+mod streamed_bindings;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -2523,6 +2525,7 @@ mod tests {
                 let slots = (next..next + ring.footprint.slots).collect();
                 next += ring.footprint.slots;
                 engine::RingSlots {
+                    chunks: None,
                     channel: ring.channel,
                     slots,
                 }

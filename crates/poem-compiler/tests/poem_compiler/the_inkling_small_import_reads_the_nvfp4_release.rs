@@ -16,8 +16,8 @@ use poem::Platform;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-const FULL: &str = "inkling-small-bf16-u4g64-kv-bf16";
-const MINI: &str = "inkling-small-mini-l7-e8-bf16-u4g64-kv-bf16";
+const FULL: &str = "inkling(size=small)-u4g64-kv-bf16";
+const MINI: &str = "inkling(experts=8,layers=7,size=small)-u4g64-kv-bf16";
 
 const LAYERS: u64 = 42;
 const HIDDEN: u64 = 4096;
@@ -188,7 +188,7 @@ fn type_checks(
     }
     let metadata = checkpoint::file::zt::describe(src)
         .unwrap_or_else(|why| panic!("the source does not describe: {why}"));
-    // As `pie model import` lowers it: a streaming decode that encodes the
+    // As `ztensor import` lowers it: a streaming decode that encodes the
     // u4g64 codes on the way in (a serving plan never converts).
     let target = StorageTarget {
         tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,

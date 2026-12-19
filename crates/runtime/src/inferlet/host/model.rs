@@ -55,23 +55,8 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(model::model().name().to_string())
     }
 
-    async fn architecture(&mut self) -> Result<String> {
-        Ok(model::model().arch().to_string())
-    }
-
-    async fn draft_block(&mut self) -> Result<Option<pie::inferlet::model::BlockDrafter>> {
-        let caps = model::model().eta_caps();
-        Ok(
-            (caps.draft_block > 0).then_some(pie::inferlet::model::BlockDrafter {
-                rows: caps.draft_block,
-                mask_token: caps.draft_mask_token,
-                proposals_from: caps.draft_proposals_from,
-            }),
-        )
-    }
-
-    async fn draft_depth(&mut self) -> Result<u32> {
-        Ok(model::model().facts().draft_depth.unwrap_or(0))
+    async fn meta(&mut self) -> Result<String> {
+        Ok(model::model().meta().to_string())
     }
 
     async fn switches(&mut self) -> Result<Vec<pie::inferlet::model::SwitchDecl>> {
@@ -112,46 +97,14 @@ impl pie::inferlet::model::Host for ProcessCtx {
         }))
     }
 
-    async fn latent(&mut self) -> Result<Option<pie::inferlet::model::LatentSpace>> {
-        Ok(model::model().generative().and_then(|g| g.latent).map(|l| {
-            pie::inferlet::model::LatentSpace {
-                channels: l.channels,
-                spatial_compression: l.spatial_compression,
-                temporal_compression: l.temporal_compression,
-                first_frames: l.first_frames,
-            }
-        }))
-    }
-
-    async fn schedule(&mut self) -> Result<Option<pie::inferlet::model::ScheduleFact>> {
-        use pie::inferlet::model::ScheduleKind;
-        Ok(model::model()
-            .generative()
-            .and_then(|g| g.schedule.as_ref())
-            .map(|s| pie::inferlet::model::ScheduleFact {
-                kind: match s.kind {
-                    poem::generative::ScheduleKind::Flow => ScheduleKind::Flow,
-                    poem::generative::ScheduleKind::Epsilon => ScheduleKind::Epsilon,
-                    poem::generative::ScheduleKind::V => ScheduleKind::V,
-                },
-                shift: s.shift,
-                train_steps: s.train_steps,
-                boundary: s.boundary,
-                pinned_sigmas: s.pinned_sigmas.clone(),
-                stream_shifts: s
-                    .stream_shifts
-                    .iter()
-                    .map(|(stream, shift)| pie::inferlet::model::StreamShift {
-                        lane: stream.clone(),
-                        shift: *shift,
-                    })
-                    .collect(),
-            }))
-    }
-
     async fn max_pass_rows(&mut self) -> Result<u32> {
         let limits = crate::engine::get_spec(0)?.limits;
         Ok(u32::try_from(limits.max_forward_tokens).unwrap_or(u32::MAX))
+    }
+
+    async fn max_picture_blocks(&mut self) -> Result<u32> {
+        // Where no picture fits, one block: the cut refuses it by name.
+        Ok(super::media::picture_blocks().unwrap_or(1))
     }
 
     async fn output_vocab_size(&mut self) -> Result<u32> {
@@ -235,6 +188,7 @@ mod tests {
             max_patch_rows: 0,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
             max_forward_requests: 8,
             max_forward_tokens,

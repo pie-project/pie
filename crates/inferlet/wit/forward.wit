@@ -15,11 +15,29 @@ interface forward {
     use pipeline.{pipeline};
     use media.{image, audio};
 
+    /// The rows one fire of a pass binds, as `program` and the engine count
+    /// them: `total` against `model.max-pass-rows()`, `widest-lane` (the
+    /// most rows any one lane binds) against `model.max-sequence-tokens()`,
+    /// a lane's seat. `widest-lane` is none for a pass that embeds tokens:
+    /// its lanes' spans are the guest's own `indptr`.
+    record pass-rows {
+        total: u32,
+        widest-lane: option<u32>,
+    }
+
     /// One attached media span, borrowed: the pass reads the payload out and
     /// the guest keeps its handle, so one decoded image may feed two passes.
     variant media-span {
         image(borrow<image>),
         audio(borrow<audio>),
+    }
+
+    /// A media span and where its run stands: `token-offset` is the row,
+    /// among the tokens the pass binds the lane, of the run's first token;
+    /// the run is the span's `token-count` rows from there.
+    record media-at {
+        token-offset: u32,
+        span: media-span,
     }
 
     /// Where a pass's rows go and what they read. Every field is optional;
@@ -113,6 +131,13 @@ interface forward {
         /// or one `[t?, h, w, width]` clip. A lane binds exactly what it reads.
         input: func(lane: u32, name: string, ch: borrow<channel>) -> result<_, error>;
 
+        /// A pass is of the kind its lanes read: it reads kv, and embeds,
+        /// where any lane does. A lane reading neither beside lanes that do
+        /// (a decoder's memory beside its tokens, one group) rides the pass:
+        /// beside kv lanes it binds a working set, geometry and embed rows
+        /// (ids its program never reads); in a cacheless pass its `embed`
+        /// span is empty and its inputs state its rows.
+        ///
         /// Put lane `lane` in this pass's attention group `id`: lanes naming
         /// one group attend each other's rows; a lane naming none attends its
         /// own. Set before `program`.
@@ -139,10 +164,11 @@ interface forward {
         /// Bind an optional readout-index channel separately from embedding.
         readout: func(indices: borrow<channel>) -> result<_, error>;
 
-        /// The payloads of the media spans lane `lane`'s tokens carry, in
-        /// placeholder order; a count or run length that disagrees is refused
-        /// at `submit`.
-        media: func(lane: u32, spans: list<media-span>) -> result<_, error>;
+        /// The media spans lane `lane`'s tokens carry, each at its run. The
+        /// host reads no token to find a run: what ids fill it is the
+        /// caller's. Runs ascend and do not overlap; one that does, or that
+        /// reaches past the lane's tokens, is refused at `submit`.
+        media: func(lane: u32, spans: list<media-at>) -> result<_, error>;
 
         /// Attach canonical ETA bytes and channel handles in dense declaration
         /// order. Validation checks the program against what each lane reads
@@ -151,6 +177,15 @@ interface forward {
             container-bytes: data,
             channels: list<borrow<channel>>,
         ) -> result<_, error>;
+
+        /// The rows one fire of this pass binds (`pass-rows`): the tokens
+        /// bound to `embed` for a pass that embeds, else each lane's row
+        /// inputs' rows, or its clips' patches padded to its voxel input's
+        /// rows. A guest holds them to the deployment's limits before
+        /// `program` and refuses a request too large for them by the
+        /// figures. Refused while a lane's switches or inputs leave its rows
+        /// unstated.
+        rows: func() -> result<pass-rows, error>;
     }
 
     /// Submit ONE FRAME on `on`: exactly `model.frame-size()` ordered slots.

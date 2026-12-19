@@ -1,5 +1,5 @@
-//! A fingerprint of everything the compiler decides for the catalog: every
-//! listed deployment and its splits, on every platform, as traced and
+//! A fingerprint of everything the compiler decides for the programs: every
+//! entry's target at each of `FORMATS`, on every platform, as traced and
 //! lowered, its weight cuts inferred, and its plan under the profiles the
 //! engines compile with (and with every fusion rule applied). One line an
 //! item, `name<TAB>hash<TAB>bytes` of its `Debug` text (or its refusal), so two
@@ -11,10 +11,13 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 
-use poem_compiler::catalog::{deployments, splits};
+use poem_compiler::testing::targets;
 use poem_compiler::{Budget, Budgets, DeviceProfile, PATCH_LATTICE_FLOOR, PatchLadder};
 use poem_compiler::{VoxelLadder, compile_axes, fuse, shard};
-use poem_ir::{Platform, RowAxis, Trace, Ty};
+use poem_ir::{Dtype, Platform, RowAxis, Trace, Ty};
+
+/// The formats each entry is targeted at: its weights' one dtype, its kv.
+const FORMATS: &[(Dtype, Dtype)] = &[(Dtype::Bf16, Dtype::Bf16), (Dtype::U4g64, Dtype::Bf16)];
 
 const PLATFORMS: [Platform; 6] = [
     Platform::Cuda,
@@ -145,7 +148,7 @@ fn main() {
     if let Some(dir) = &dump {
         std::fs::create_dir_all(dir).expect("dump dir");
     }
-    let rows: Vec<_> = deployments().chain(splits()).collect();
+    let rows: Vec<_> = targets(FORMATS).collect();
     let threads = std::env::var("PLAN_SNAPSHOT_THREADS")
         .ok()
         .and_then(|t| t.parse().ok())

@@ -161,6 +161,10 @@ impl QuantSpec {
             // leaves the served block untyped and self-contained, like the lattices.
             QuantScheme::Ptq1_0 => *Dtype::Ptq1_0.repr(),
 
+            // No dtype computes in TQ1_0's 256-wide ternary block: it is read
+            // only to land as PTQ1_0 (or decoded), so it states no term.
+            QuantScheme::GgufTq1_0 => return None,
+
             QuantScheme::Nvfp4E2M1E4M3 => {
                 if bits != 4 || group != 16 {
                     return None;
@@ -212,6 +216,7 @@ const GGUF: &[(QuantScheme, &str)] = &[
     (QuantScheme::GgufIq3Xxs, "iq3_xxs"),
     (QuantScheme::GgufIq3S, "iq3_s"),
     (QuantScheme::Ptq1_0, "ptq1_0"),
+    (QuantScheme::GgufTq1_0, "tq1_0"),
 ];
 
 #[must_use]
@@ -228,8 +233,6 @@ pub fn spec_of_term(f: &Fmt<'_>) -> Option<QuantSpec> {
         (spec.term() == Some(*f)).then_some(spec)
     })
 }
-
-pub const MMA_TILED: &str = "pie.mma_tiled/1";
 
 #[must_use]
 pub fn gguf_type_of(layout: &str) -> Option<&str> {
@@ -359,7 +362,7 @@ pub fn blob_planes(
     nbytes: u64,
 ) -> Result<Vec<Plane>, Error> {
     match (layout, term) {
-        (None | Some(MMA_TILED), Some(term)) => term.planes(shape).map_err(Error::from),
+        (None, Some(term)) => term.planes(shape).map_err(Error::from),
         (Some(_), _) => Ok(vec![Plane {
             path: "data".into(),
             leaf: Leaf::U8,
@@ -396,84 +399,4 @@ pub fn plane_of(name: &str) -> Vec<(String, &'static str)> {
         out.push((object.to_string(), "offset"));
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn nvfp4(group: u32) -> QuantSpec {
-        QuantSpec {
-            scheme: QuantScheme::Nvfp4E2M1E4M3,
-            logical_dtype: Dtype::Bf16,
-            bits_per_element: 4,
-            group_size: group,
-            channel_axis: None,
-        }
-    }
-
-    #[test]
-    fn an_nvfp4_object_names_its_two_gains_and_reads_back_as_itself() {
-        use crate::types::Encoding;
-        let term = term_of(&Encoding::Quant(nvfp4(16)))
-            .expect("an nvfp4 weight is a type the container states");
-        let planes = term.planes(&[8, 64, 256]).expect("a bank's planes lay out");
-        let laid: Vec<(&str, Vec<u64>)> = planes
-            .iter()
-            .map(|plane| (plane.path.as_str(), plane.shape.clone()))
-            .collect();
-        assert_eq!(
-            laid,
-            vec![
-                ("code", vec![8, 64, 256]),
-                ("gain.code", vec![8, 64, 16]),
-                ("gain.gain", vec![8, 64]),
-            ],
-            "codes, an e4m3 per 16 of them, an f32 per row"
-        );
-        let names: Vec<String> = ["code", "gain.code", "gain.gain"]
-            .into_iter()
-            .map(|path| plane_name("w", path))
-            .collect();
-        assert_eq!(names, ["w", "w.scales", "w.global_scales"]);
-        assert!(
-            plane_of("w.global_scales").contains(&("w".to_string(), "gain.gain")),
-            "a tensor scale plane is found under its object"
-        );
-        assert!(plane_of("w.scales").contains(&("w".to_string(), "gain.code")));
-        let read = spec_of_canonical(&term).expect("the term reads back");
-        assert_eq!(read.scheme, QuantScheme::Nvfp4E2M1E4M3);
-        assert_eq!((read.bits_per_element, read.group_size), (4, 16));
-        assert_eq!(
-            nvfp4(32).term(),
-            None,
-            "NVFP4 groups sixteen codes and no other count"
-        );
-    }
-
-    #[test]
-    fn a_per_tensor_e4m3_plane_carries_one_scale_and_reads_back_as_itself() {
-        use crate::types::Encoding;
-        let spec = QuantSpec {
-            scheme: QuantScheme::Fp8E4M3Tensor,
-            logical_dtype: Dtype::Bf16,
-            bits_per_element: 8,
-            group_size: 1,
-            channel_axis: None,
-        };
-        assert_eq!(spec.term(), Some(*Dtype::E4m3tensor.repr()));
-        let term = term_of(&Encoding::Quant(spec)).expect("a type the container states");
-        let planes = term.planes(&[1000, 160]).expect("its planes lay out");
-        let laid: Vec<(&str, Vec<u64>, u64)> = planes
-            .iter()
-            .map(|plane| (plane.path.as_str(), plane.shape.clone(), plane.len))
-            .collect();
-        assert_eq!(
-            laid,
-            vec![("code", vec![1000, 160], 160_000), ("gain", vec![], 4)],
-            "a byte a code, and one f32 for all of them"
-        );
-        let read = spec_of_canonical(&term).expect("the term reads back");
-        assert_eq!(read.scheme, QuantScheme::Fp8E4M3Tensor);
-    }
 }

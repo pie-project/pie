@@ -289,6 +289,41 @@ impl BpeTable {
                 .all(|(bytes, &id)| derived.get(bytes.as_ref()) == Some(&id))
     }
 
+    /// The table with every id `below.len()` higher, `below` the tokens
+    /// that take the ids under them: each spells its id first, as a
+    /// canonical table's lower ids do.
+    pub(crate) fn shifted(&self, below: Vec<Vec<u8>>) -> Result<Self> {
+        let by = u32::try_from(below.len()).context("too many ids below the shift")?;
+        let mut id_to_bytes: Vec<Option<Arc<[u8]>>> =
+            below.into_iter().map(|bytes| Some(bytes.into())).collect();
+        id_to_bytes.extend(self.id_to_bytes.iter().cloned());
+        let mut token_to_id: FxHashMap<Arc<[u8]>, TokenId> =
+            FxHashMap::with_capacity_and_hasher(id_to_bytes.len(), Default::default());
+        for bytes in id_to_bytes[..by as usize].iter().flatten() {
+            let id = token_to_id.len() as TokenId;
+            token_to_id.entry(bytes.clone()).or_insert(id);
+        }
+        for (bytes, &id) in &self.token_to_id {
+            let shifted = id.checked_add(by).context("a shifted id passes u32")?;
+            token_to_id.entry(bytes.clone()).or_insert(shifted);
+        }
+        let merges = self
+            .merges
+            .iter()
+            .map(|(&(left, right), &(rank, merged))| ((left + by, right + by), (rank, merged + by)))
+            .collect();
+        let mut byte_fallback_ids = self.byte_fallback_ids;
+        for id in byte_fallback_ids.iter_mut().flatten() {
+            *id += by;
+        }
+        Ok(BpeTable {
+            token_to_id,
+            merges,
+            id_to_bytes,
+            byte_fallback_ids,
+        })
+    }
+
     pub(crate) fn from_canonical(
         vocab: Vec<Vec<u8>>,
         merges: &[(TokenId, TokenId, Rank, TokenId)],
@@ -375,6 +410,13 @@ const fn build_char_to_byte() -> [Option<u8>; 324] {
 }
 
 static CHAR_TO_BYTE: [Option<u8>; 324] = build_char_to_byte();
+static BYTE_TO_UNICODE: [char; 256] = build_byte_to_unicode();
+
+/// The symbol a byte-level vocabulary spells `byte` as (GPT-2's
+/// `bytes_to_unicode`).
+pub(crate) fn byte_level_symbol(byte: u8) -> char {
+    BYTE_TO_UNICODE[byte as usize]
+}
 
 fn byte_level_token_to_bytes(token: &str) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(token.len());
@@ -756,7 +798,15 @@ pub(crate) fn bpe_encode_chars(
     while i < n {
         if initial_ids[i] == TokenId::MAX {
             let span = &bytes[offsets[i]..offsets[i + 1]];
-            fallback_into(span, bpe, byte_fallback, unk_token_id, out);
+            // A byte-fallback profile fuses its unknowns (`fuse_unk`): a run
+            // of characters with no token and no byte tokens is one unknown.
+            let fused = byte_fallback
+                && !bpe.has_complete_byte_fallback()
+                && i > 0
+                && initial_ids[i - 1] == TokenId::MAX;
+            if !fused {
+                fallback_into(span, bpe, byte_fallback, unk_token_id, out);
+            }
             i += 1;
         } else {
             let start = i;

@@ -58,6 +58,15 @@ pub struct DeviceArgs {
     /// Serving mix candidates are judged by (`prompt,1,4,8`).
     #[arg(long, value_name = "PROMPT,1,4,8")]
     pub mix: Option<String>,
+
+    /// The architecture serving the check models (`qwen35.poem`), as
+    /// `[model] arch`.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=d0p8b`). Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -91,6 +100,8 @@ pub fn run_device(args: DeviceArgs, cache_dir: &Path) -> Result<Answer> {
         dissect: args.dissect,
         rates: args.rates,
         mix: args.mix,
+        arch: args.arch,
+        args: args.args,
     };
     run_session(&opts, cache_dir, &mut say)
         .map(text)

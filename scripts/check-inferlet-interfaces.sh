@@ -3,8 +3,8 @@
 # Gate the Python and JavaScript inferlet libraries against the WIT world they claim
 # to target. Two questions, in order:
 #
-#   1. Does either library reference an interface `crates/inferlet/wit/` no longer
-#      defines?  (drift downward: dead code that still looks alive)
+#   1. Does either library reference an interface `crates/inferlet/wit/` does not
+#      define?  (drift downward: dead code that still looks alive)
 #   2. Does either library reach the forward-pass surface at all?
 #      (drift upward: a live-looking package that cannot run a model)
 #
@@ -79,7 +79,7 @@ py_listed=$(
 py_refs=$(printf '%s\n%s\n' "$py_dotted" "$py_listed" | grep -v '^$' | sort -u || true)
 
 # JavaScript: hand-written modules import the WIT specifier directly
-# (`import * as _chat from 'pie:inferlet/chat'`), which tsconfig's generated
+# (`import * as _model from 'pie:inferlet/model'`), which tsconfig's generated
 # `paths` map resolves. Read the specifiers, not the bindings directory -- same
 # reason as Python.
 pkg_ns=$(sed -nE 's/^package ([a-z0-9]+):([a-z0-9-]+).*/\1:\2/p' "$SRC/world.wit" | head -1)
@@ -160,7 +160,6 @@ check_forward javascript "$js_refs" || fail=1
 
 if [ "$fail" -ne 0 ]; then
   note ""
-  note "The guest forward-pass surface is no longer a fixed host-side sampler."
   note "The guest traces a program and ships canonical ETA container bytes."
   note "Each library's \`eta\` module (a port of crates/eta-dsl + crates/eta-ir) must"
   note "bind the interfaces above; a library that does not cannot run a model and"

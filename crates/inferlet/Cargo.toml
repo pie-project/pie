@@ -19,8 +19,14 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 eta-dsl = { package = "pie-eta-dsl", version = "0.6.0", path = "../eta-dsl" }
 
+[features]
+# Test helpers for the crates that build on this one (`guide::check_cuts`).
+testing = []
+
 [dev-dependencies]
 eta-compiler = { path = "../eta-compiler" }
+grammar = { path = "../grammar" }
+tokenizer = { path = "../tokenizer" }
 
 [lints]
 workspace = true

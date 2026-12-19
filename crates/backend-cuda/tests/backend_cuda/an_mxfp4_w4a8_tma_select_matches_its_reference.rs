@@ -118,7 +118,7 @@ impl ForwardHybrid for MoeW4a8 {
     }
 }
 
-fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
+fn write_serving_artifact(path: &Path, trace: &Trace, _model_name: &str) {
     let floats = path.with_extension("floats.zt");
     let mut writer = ztensor::Writer::create(&floats).expect("floats checkpoint opens");
     let mut planes: Vec<_> = trace.params.iter().collect();
@@ -180,8 +180,7 @@ fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract,
-        &checkpoint::serving::Stamp::of("cuda", model_name),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         path,
     )
     .expect("mxfp4 serving artifact imports");
@@ -406,8 +405,7 @@ fn verify_gran(gran: u32) -> Vec<f32> {
 
 #[test]
 fn an_mxfp4_w4a8_tma_select_matches_its_reference() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let ctx = backend_cuda::device::Context::bind(0, None).expect("CUDA context opens");

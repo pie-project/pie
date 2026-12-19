@@ -1,0 +1,11 @@
+# Drivers: the inferlets bound to a model's HTTP API.
+# Each owns its `main` over `compat` (the HTTP API codecs, the chat formats
+# and a turn's leaf helpers) and `inferlet::step` (single-round generation).
+# WASI 0.3 components, built apart from the host workspace as `examples/`
+# are. `compat` is no driver: the library the drivers share.
+[workspace]
+resolver = "2"
+members = ["asr", "chatml", "compat", "deepseek", "embed", "ergo", "florence", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "marked", "mimo", "minimax", "muse", "nemotron", "qwen4", "tts", "turns"]
+
+[profile.release]
+lto = true

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use poem_ir::{Linear, Operation, Platform};
+use poem::{Dtype, Precision};
+use poem_ir::{ActQuant, Linear, Operation, Platform};
 
 /// How a mega-MoE folds its routes: the weights first (the GLU takes them,
 /// the shared row added) or the weighted sum.
@@ -62,19 +63,17 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
     ]);
     for (deployment, fold) in [
         (
-            "dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16",
+            "deepseek4(size=v4_flash)-fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
         (
-            "dsv4-flash-mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek4(experts=16,layers=5,size=v4_flash)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
-        ("dsv4-flash-bf16-kv-bf16", Fold::Weighted),
-        ("glm47-bf16-kv-bf16", Fold::Weighted),
+        ("deepseek4(size=v4_flash)-bf16-kv-bf16", Fold::Weighted),
+        ("glm4(size=v4p7)-bf16-kv-bf16", Fold::Weighted),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let trace = row.trace(Platform::Cuda);
+        let trace = poem_compiler::testing::deployment(deployment).trace(Platform::Cuda);
         let layers = trace
             .nodes
             .iter()
@@ -100,17 +99,48 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
 fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
     let catalog =
         poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
-    for deployment in [
-        "dsv4-flash-bf16-mxfp4-kv-bf16",
-        "glm47-bf16-nvfp4a4-nvfp4-kv-bf16",
+    for (stem, deployment, experts, act) in [
+        (
+            "deepseek4(size=v4_flash)",
+            "deepseek4(size=v4_flash)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            Dtype::Mxfp4,
+            None,
+        ),
+        (
+            "glm4(size=v4p7)",
+            "glm4(size=v4p7)-bf16-nvfp4a4-kv-bf16",
+            Dtype::Nvfp4,
+            Some(ActQuant::Nvfp4),
+        ),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let fused = poem_compiler::fuse::select::annotate_specs(
-            row.trace(Platform::Cuda),
-            &catalog,
-            &BTreeMap::new(),
+        // The program's own bf16 target, its routed experts held at
+        // `experts` against `act`: a mix no one target spells.
+        let deploy = poem_compiler::catalog::spelled_deploy(stem, "bf16-kv-bf16")
+            .unwrap_or_else(|why| panic!("`{stem}` spells bf16: {}", why.0));
+        let target = poem_compiler::catalog::target(stem, deploy.clone())
+            .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
+        let served = target.program();
+        let mut knobs = served.knobs.clone();
+        for (name, group) in served.program.groups() {
+            if group == "experts" {
+                knobs
+                    .precisions
+                    .insert(name.clone(), Precision::of(experts));
+            }
+        }
+        // Exactly the mix's activations, not the model's statement.
+        knobs.act = Some(
+            act.map(|act| ("experts".to_string(), act))
+                .into_iter()
+                .collect(),
         );
+        let trace = served
+            .program
+            .trace(deployment, Platform::Cuda, &knobs)
+            .unwrap_or_else(|why| panic!("{deployment}: {why:#}"));
+        let trace = poem_compiler::catalog::lowered(trace, &deploy)
+            .unwrap_or_else(|why| panic!("{deployment}: {why}"));
+        let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(folds(&fused).is_empty(), "{deployment}");
         assert!(
             fused.covers.iter().any(|c| has_sym(c, "fused.moe_experts")),

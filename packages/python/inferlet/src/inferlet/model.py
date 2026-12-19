@@ -16,7 +16,9 @@ source the way they do in the Rust `inferlet` crate.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
+from enum import Enum
 
 from wit_world.imports import model as _model
 
@@ -27,7 +29,6 @@ OutputDecl = _model.OutputDecl
 RowCount = _model.RowCount
 RowCount_Exact = _model.RowCount_Exact
 RowCount_Multiple = _model.RowCount_Multiple
-ScheduleKind = _model.ScheduleKind
 SwitchDecl = _model.SwitchDecl
 
 from .tokenizer import (  # noqa: F401 — re-exported, as the Rust `model` module does
@@ -36,6 +37,7 @@ from .tokenizer import (  # noqa: F401 — re-exported, as the Rust `model` modu
     vocabs,
     split_regex,
     special_tokens,
+    role,
     token_bytes,
     tokens_with_prefix,
 )
@@ -46,9 +48,30 @@ def name() -> str:
     return _model.name()
 
 
-def architecture() -> str:
-    """Model architecture identifier (e.g. ``"gemma4"``, ``"qwen3_6"``)."""
-    return _model.architecture()
+def meta() -> dict:
+    """What the bound model publishes of itself to its guests: its
+    program's ``model(..., meta = ...)``, parsed; ``{}`` where it states none."""
+    try:
+        stated = json.loads(_model.meta())
+    except ValueError:
+        return {}
+    return stated if isinstance(stated, dict) else {}
+
+
+def _at(stated: dict, *path: str):
+    for key in path:
+        if not isinstance(stated, dict):
+            return None
+        stated = stated.get(key)
+    return stated
+
+
+def _int(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _float(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 @dataclass(frozen=True)
@@ -61,14 +84,27 @@ class BlockDrafter:
 
 
 def draft_block() -> BlockDrafter | None:
-    """The bound model's block drafter, if it carries one."""
-    d = _model.draft_block()
-    return BlockDrafter(d.rows, d.mask_token, d.proposals_from) if d is not None else None
+    """The bound model's block drafter (its meta's ``draft.block``), where
+    it states one and its deployment serves it (its ``reading`` switch reads
+    a ``draft``)."""
+    reading = switch("reading")
+    if reading is None or "draft" not in reading.values:
+        return None
+    block = _at(meta(), "draft", "block")
+    if not isinstance(block, dict):
+        return None
+    rows = _int(block.get("rows"))
+    mask_token = _int(block.get("mask_token"))
+    proposals_from = _int(block.get("proposals_from"))
+    if not rows or mask_token is None or proposals_from is None:
+        return None
+    return BlockDrafter(rows, mask_token, proposals_from)
 
 
 def draft_depth() -> int:
-    """Tokens the model's draft head chains in one pass; 0 with no head."""
-    return _model.draft_depth()
+    """Tokens the model's draft head chains in one pass (its meta's
+    ``draft.depth``); 0 with no head."""
+    return _int(_at(meta(), "draft", "depth")) or 0
 
 
 def run_ahead_window() -> int:
@@ -103,7 +139,7 @@ def rs_state_size() -> int:
     return _model.rs_state_size()
 
 
-# -- generative facts ----------------------------------------------------------
+# -- lanes and what a model publishes -----------------------------------------
 
 
 def switches() -> list[SwitchDecl]:
@@ -121,14 +157,82 @@ def lane(switches: list[tuple[str, str]]) -> LaneDecl:
     return _model.lane(list(switches))
 
 
-def latent():
-    """The latent space a denoiser works in (`model.LatentSpace`), or ``None``."""
-    return _model.latent()
+@dataclass(frozen=True)
+class LatentSpace:
+    """The VAE's ``[t, h, w, channels]`` latent; latent frame 0 covers
+    ``first_frames`` pixel frames, each later one ``temporal_compression``."""
+
+    channels: int
+    spatial_compression: int
+    temporal_compression: int
+    first_frames: int
 
 
-def schedule():
-    """The schedule the denoiser was trained under (`model.ScheduleFact`), or ``None``."""
-    return _model.schedule()
+class ScheduleKind(Enum):
+    """The prediction target a schedule's velocity is."""
+
+    FLOW = 0
+    EPSILON = 1
+    V = 2
+
+
+@dataclass(frozen=True)
+class StreamShift:
+    """The shift one stream's sigma grid is built at."""
+
+    lane: str
+    shift: float
+
+
+@dataclass(frozen=True)
+class ScheduleFact:
+    """The noise schedule the denoiser was trained under."""
+
+    kind: ScheduleKind
+    shift: float
+    train_steps: int
+    boundary: float | None = None
+    pinned_sigmas: list[float] = field(default_factory=list)
+    stream_shifts: list[StreamShift] = field(default_factory=list)
+
+
+def latent() -> LatentSpace | None:
+    """The latent space a denoiser works in (its meta's ``latent``), or ``None``."""
+    stated = _at(meta(), "latent")
+    if not isinstance(stated, dict):
+        return None
+    values = [
+        _int(stated.get(name))
+        for name in ("channels", "spatial_compression", "temporal_compression", "first_frames")
+    ]
+    return None if None in values else LatentSpace(*values)
+
+
+_KINDS = {"flow": ScheduleKind.FLOW, "epsilon": ScheduleKind.EPSILON, "v": ScheduleKind.V}
+
+
+def schedule() -> ScheduleFact | None:
+    """The schedule the denoiser was trained under (its meta's
+    ``schedule``), or ``None`` when nothing states one."""
+    stated = _at(meta(), "schedule")
+    if not isinstance(stated, dict):
+        return None
+    word = stated.get("kind")
+    kind = _KINDS.get(word) if isinstance(word, str) else None
+    shift = _float(stated.get("shift"))
+    train_steps = _int(stated.get("train_steps"))
+    if kind is None or shift is None or train_steps is None:
+        return None
+    pinned = stated.get("pinned_sigmas")
+    shifts = stated.get("stream_shifts")
+    return ScheduleFact(
+        kind,
+        shift,
+        train_steps,
+        _float(stated.get("boundary")),
+        [float(x) for x in pinned] if isinstance(pinned, list) else [],
+        [StreamShift(lane, float(v)) for lane, v in shifts.items()] if isinstance(shifts, dict) else [],
+    )
 
 
 def max_pass_rows() -> int:

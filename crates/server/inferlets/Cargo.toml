@@ -1,0 +1,10 @@
+# The runtime's own inferlets: `world inferlet` components the runtime
+# launches by name, which no route mounts (route handlers, `world driver`, are
+# in `drivers/`). WASI 0.3 components, built apart from the host workspace by
+# pie-server's build script, which embeds them in the binary.
+[workspace]
+resolver = "2"
+members = ["prefill", "warm"]
+
+[profile.release]
+lto = true

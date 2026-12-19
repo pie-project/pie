@@ -3,7 +3,9 @@ use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::{KvPool, RaggedTensor, Tensor};
 use crate::kernels_metal::tuning::Tuning;
 
-use super::{DecodePlan, Paged, PrefillPlan, SDPA_TILE, kv_heads_agree, lse_plane, tiled, vector};
+use super::{
+    DecodePlan, Front, Paged, PrefillPlan, SDPA_TILE, kv_heads_agree, lse_plane, tiled, vector,
+};
 
 const MMA_HEAD_DIM: u32 = 64;
 
@@ -117,7 +119,7 @@ fn mma(
     o: Tensor,
     lse: Option<Tensor>,
 ) -> Result<(), Error> {
-    let shape = Paged::of(op, q, pool, window, true, head_dim)?;
+    let shape = Paged::of(op, q, pool, window, Front::Causal, head_dim)?;
     let (threads, plain, with_lse) = match MMA_WIDE.iter().find(|w| w.0 == head_dim) {
         Some(&(width, plain, with_lse)) => (width, plain, with_lse),
         None => (MMA_THREADS, MMA_ENTRY, MMA_LSE_ENTRY),
@@ -178,7 +180,7 @@ fn arbitrate(
     plan: &PrefillPlan,
     mask: Tensor,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -194,7 +196,7 @@ fn arbitrate(
             pool,
             &as_decode(plan, mask),
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -211,7 +213,7 @@ fn arbitrate(
             pool,
             &as_decode(plan, mask),
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -224,7 +226,7 @@ fn arbitrate(
             q,
             pool,
             head_dim,
-            causal,
+            front,
             lse.is_some(),
             tuning.sdpa_mpp_rows(),
         )
@@ -236,7 +238,7 @@ fn arbitrate(
             pool,
             &as_decode(plan, mask),
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -245,13 +247,13 @@ fn arbitrate(
             tuning.sdpa_mpp_rows(),
         );
     }
-    if causal && should_mma(head_dim, tuning) {
+    if front.causal() && should_mma(head_dim, tuning) {
         return mma(
             ctx, op, q, pool, plan, mask, window, head_dim, sm_scale, o, lse,
         );
     }
     tiled(
-        ctx, op, q, pool, plan, mask, window, causal, head_dim, sm_scale, o, lse, tuning,
+        ctx, op, q, pool, plan, mask, window, front, head_dim, sm_scale, o, lse, tuning,
     )
 }
 
@@ -272,8 +274,20 @@ pub fn prefill(
     const OP: &str = "attn.prefill";
     kv_heads_agree(OP, pool, head_dim, kv_heads)?;
     arbitrate(
-        ctx, OP, q.data, pool, plan, plan.mask, window, true, head_dim, sm_scale, o, None,
-        requests, tuning,
+        ctx,
+        OP,
+        q.data,
+        pool,
+        plan,
+        plan.mask,
+        window,
+        Front::Causal,
+        head_dim,
+        sm_scale,
+        o,
+        None,
+        requests,
+        tuning,
     )
 }
 
@@ -302,7 +316,7 @@ pub fn prefill_lse(
         plan,
         plan.mask,
         window,
-        true,
+        Front::Causal,
         head_dim,
         sm_scale,
         o,
@@ -320,7 +334,7 @@ pub fn masked(
     mask: Tensor,
     pool: &KvPool,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -338,7 +352,7 @@ pub fn masked(
         ));
     }
     arbitrate(
-        ctx, OP, q.data, pool, plan, mask, window, causal, head_dim, sm_scale, o, None, requests,
+        ctx, OP, q.data, pool, plan, mask, window, front, head_dim, sm_scale, o, None, requests,
         tuning,
     )
 }
@@ -351,7 +365,7 @@ pub fn masked_lse(
     mask: Tensor,
     pool: &KvPool,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -377,7 +391,7 @@ pub fn masked_lse(
         plan,
         mask,
         window,
-        causal,
+        front,
         head_dim,
         sm_scale,
         o,
@@ -418,7 +432,7 @@ pub fn decode_with_scratch(
                 mask_stride: plan.mask_stride,
             },
             window,
-            true,
+            Front::Causal,
             head_dim,
             sm_scale,
             o,
@@ -456,7 +470,7 @@ pub fn prefill_with_scratch(
             plan,
             plan.mask,
             window,
-            true,
+            Front::Causal,
             head_dim,
             sm_scale,
             o,
@@ -482,7 +496,7 @@ pub fn masked_with_scratch(
     mask: Tensor,
     pool: &KvPool,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -498,7 +512,7 @@ pub fn masked_with_scratch(
             plan,
             mask,
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -512,7 +526,7 @@ pub fn masked_with_scratch(
     }
 
     masked(
-        ctx, q, plan, mask, pool, window, causal, head_dim, sm_scale, o, requests, tuning,
+        ctx, q, plan, mask, pool, window, front, head_dim, sm_scale, o, requests, tuning,
     )
 }
 
@@ -583,7 +597,7 @@ pub fn relative_prefill_lse(
         o.rows == q.rows && o.width == q.width && o.dtype == q.dtype,
         "the attention lands one output row per query row"
     );
-    let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
+    let shape = Paged::of(OP, q, pool, window, Front::Causal, head_dim)?;
     debug_assert!(
         bias.dtype == dtype::Dtype::F32
             && bias.rows == q.rows

@@ -23,6 +23,8 @@ fn metadata() -> Metadata {
             span_bytes: HEADS as u64 * ROW_BYTES,
             shape: vec![HEADS, DIM],
             encoding: Encoding::Raw(DType::F32),
+            profile: None,
+            factors: None,
         }],
     }
 }
@@ -38,6 +40,7 @@ fn read_offset(rank: u32, world: u32) -> u64 {
             Encoding::Raw(DType::F32),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let target = StorageTarget {
         tp_rank: rank,

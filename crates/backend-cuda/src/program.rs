@@ -1993,6 +1993,9 @@ pub type Span<'a> = &'a dyn Fn(Item<'_>, u64) -> Result<u64>;
 #[derive(Debug, Clone, Default)]
 pub struct Slots {
     pub instance: Vec<u32>,
+    /// Tables larger than a chunk: `run` adjacent chunks from logical chunk
+    /// `first` instead of `instance` (`engine::InstanceBinding::instance_chunks`).
+    pub instance_chunks: Option<(u32, u32)>,
     pub rings: Vec<engine::program::RingSlots>,
     /// Where its place lies (`engine::InstanceBinding::scratch`): its
     /// resident state, then its lane's scratch ([`PairRoom::lay`]).
@@ -2089,10 +2092,11 @@ const DEVICE: u64 = 0;
 impl Slots {
     /// Where the items of an instance that keeps `held` lie now.
     fn place(&self, held: &Held, span: Span<'_>) -> Result<Place> {
-        let instance = span(
-            Item::Slots(engine::chunk::SlotRole::Instance, &self.instance),
-            held.instance_bytes,
-        )?;
+        let item = match self.instance_chunks {
+            Some((first, run)) => Item::Chunks { first, run },
+            None => Item::Slots(engine::chunk::SlotRole::Instance, &self.instance),
+        };
+        let instance = span(item, held.instance_bytes)?;
         let mut rings = vec![0u64; held.ring_bytes.len()];
         for ring in &self.rings {
             let bytes = held
@@ -2109,10 +2113,11 @@ impl Slots {
                         ),
                     )
                 })?;
-            rings[ring.channel as usize] = span(
-                Item::Slots(engine::chunk::SlotRole::Channel, &ring.slots),
-                bytes,
-            )?;
+            let item = match ring.chunks {
+                Some((first, run)) => Item::Chunks { first, run },
+                None => Item::Slots(engine::chunk::SlotRole::Channel, &ring.slots),
+            };
+            rings[ring.channel as usize] = span(item, bytes)?;
         }
         Ok(Place { instance, rings })
     }

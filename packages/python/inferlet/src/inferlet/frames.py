@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from componentize_py_types import Err as _WitErr
+from wit_world.imports import blob as _blob
 from wit_world.imports import frames as _frames
 from wit_world.imports import session as _wit_session
 
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
 
 ImageFormat = _frames.ImageFormat
 AudioFormat = _frames.AudioFormat
+Filter = _frames.Filter
 
 
 class FramesError(Exception):
@@ -97,9 +99,34 @@ class Frames:
         )
 
     @classmethod
-    def decode(cls, data: bytes) -> "Frames":
-        """An encoded still (PNG, JPEG, GIF or WebP), its format read from its bytes."""
-        return cls(_call("decode", _frames.Frames.decode, bytes(data)))
+    def decode(cls, data: "bytes | _blob.Blob") -> "Frames":
+        """An encoded picture (PNG, JPEG, GIF or WebP) or y4m clip, its format
+        read from its bytes; an animated GIF is every frame. A blob is decoded
+        where it is, on the host."""
+        if not isinstance(data, _blob.Blob):
+            data = _blob.Blob.from_bytes(bytes(data), "")
+        return cls(_call("decode", _frames.Frames.decode, data))
+
+    def resize(self, width: int, height: int, filter: Filter) -> "Frames":
+        """Every frame resampled to ``width`` x ``height`` by ``filter``, as
+        Pillow resamples (``BILINEAR_NO_ANTIALIAS``: torch's bilinear)."""
+        return Frames(_call("resize", self._inner.resize, width, height, filter))
+
+    def crop(
+        self,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+        fill: tuple[int, int, int] = (0, 0, 0),
+    ) -> "Frames":
+        """The ``width`` x ``height`` window of every frame whose top left is
+        ``(left, top)``; past the picture, ``fill``. A negative offset pads."""
+        return Frames(_call("crop", self._inner.crop, left, top, width, height, fill))
+
+    def frame(self, index: int) -> "Frames":
+        """Frame ``index`` alone, a still."""
+        return Frames(_call("frame", self._inner.frame, index))
 
     @classmethod
     def concat(cls, parts: Sequence["Frames"]) -> "Frames":
@@ -110,10 +137,10 @@ class Frames:
         """Put the pictures on ``ch`` as f32 in [-1, 1], the shape ``from_channel`` takes."""
         _call("to_channel", self._inner.to_channel, ch._wit())
 
-    def encode(self, format: ImageFormat) -> bytes:
-        """The pictures encoded, in the inferlet's memory; ``session.send_frames``
-        sends them without that copy."""
-        return bytes(_call("encode", self._inner.encode, format))
+    def encode(self, format: ImageFormat) -> "_blob.Blob":
+        """The pictures encoded, as a blob held on the host; ``.bytes()`` copies
+        them into the inferlet's memory."""
+        return _call("encode", self._inner.encode, format)
 
     @property
     def width(self) -> int:
@@ -164,8 +191,9 @@ class Pcm:
         """Samples in [-1, 1], ``channels`` interleaved."""
         return cls(_call("from_f32", _frames.Pcm.from_f32, list(samples), rate, channels))
 
-    def encode(self, format: AudioFormat) -> bytes:
-        return bytes(_call("encode", self._inner.encode, format))
+    def encode(self, format: AudioFormat) -> "_blob.Blob":
+        """The sound encoded, as a blob held on the host."""
+        return self._inner.encode(format)
 
     @property
     def rate(self) -> int:

@@ -504,7 +504,7 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) {
     }
 }
 
-/// Decodes either a batch index record (`PIEB\x01`) or a legacy inline cache
+/// Decodes either a batch index record (`PIEB\x01`) or an inline cache
 /// file; any trailing checksum mismatch or key mismatch is treated as a miss.
 fn decode_entry(key: &str, bytes: &[u8]) -> Option<DiskEntry> {
     let (body, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;

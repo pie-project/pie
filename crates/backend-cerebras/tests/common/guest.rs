@@ -1,7 +1,6 @@
 //! The guest's denoise loop over flux2-mini's `denoise` reading, driven through
 //! `CerebrasEngine::submit` as the runtime drives a pass.
 
-use backend_cerebras::reading::Denoise;
 use engine::caps::Capabilities;
 use engine::channel::{ChannelId, ChannelRegistration, ChannelSeed};
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step, StepVoxels};
@@ -11,7 +10,7 @@ use eta_dsl::prelude::*;
 use eta_ir::registry::{Axis, EngineCaps, GeometryClass, OutputDecl, Stage};
 use poem_ir::Request;
 
-use super::{CHANNELS, MINI, grid, rows, trace};
+use super::{CHANNELS, grid, rows, trace};
 
 fn f32s(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
@@ -132,7 +131,7 @@ pub fn loop_on_rows(
     let trace = trace();
     let image_rows = grid()[1] * grid()[2] / 4;
     // the guest: the poem's schedule as the runtime states it to an inferlet
-    let d = Denoise::of(MINI, steps, Some(image_rows)).expect("a flow schedule");
+    let d = super::denoise(&trace, steps);
     let g = guest(&d.sigmas, d.train_steps, &super::latents(), context);
     let container = g.traced.container().clone();
     let decls = vec![vec![velocity_decl(0)], vec![velocity_decl(0)]];

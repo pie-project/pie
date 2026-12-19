@@ -324,19 +324,24 @@ impl Arena {
 
     /// What a fire of `rows` touches on the GPU at the current rung, in the
     /// span's buffer: its rows of every value its carve lays (a value's
-    /// rect, as [`carve`] binds it) and the rung's rs scratch. Merged and
-    /// ascending. Its kernel scratch plane's and its staged regions' are the
-    /// caller's ([`crate::scratch::Scratch::touched`],
+    /// rect, as [`carve`] binds it) and the first `rs_bytes` of the rung's
+    /// rs scratch, which its recurrent seat lays from the region's start for
+    /// the fire's own rows and lanes ([`crate::rs::Seat::scratch_bytes`]):
+    /// the rung's region is the widest fire's, its rows and as many again
+    /// and every lane the rung admits. Merged and ascending. Its kernel
+    /// scratch plane's and its staged regions' are the caller's
+    /// ([`crate::scratch::Scratch::touched`],
     /// [`crate::inputs::Inputs::touched`]).
     #[must_use]
-    pub fn touched(&self, rows: FireRows) -> Vec<(u64, u64)> {
+    pub fn touched(&self, rows: FireRows, rs_bytes: u64) -> Vec<(u64, u64)> {
         let map = self.carve_for(rows);
         let base = self.carve_top() - room(map.bytes);
         let mut ranges: Vec<(u64, u64)> = (0..map.placements.len())
             .filter_map(|value| rect(map, ValueId(value as u32), rows))
             .map(|rect| (base + rect.offset, rect.bytes))
             .collect();
-        ranges.push(self.rs_region());
+        let (rs_at, rs_room) = self.rs_region();
+        ranges.push((rs_at, rs_bytes.min(rs_room)));
         merged(ranges)
     }
 
@@ -431,6 +436,62 @@ mod tests {
             merged(vec![(10, 5), (0, 4), (4, 2), (12, 10), (30, 0), (40, 1)]),
             vec![(0, 6), (10, 12), (40, 1)]
         );
+    }
+
+    /// A fire maps the rs scratch its recurrent seat lays for its own rows
+    /// and lanes ([`crate::rs::Seat::mint`] binds it from the region's
+    /// start), not the rung's room, which is the widest fire's: its rows
+    /// and as many again carried in, and a work row for every lane the
+    /// rung admits. Mapped whole, the room (2122 MiB at Qwen3.6-35B-A3B's
+    /// 8192-token rung) stood in the peak footprint of every prefill.
+    #[test]
+    fn a_fire_maps_the_rs_scratch_its_seat_lays_not_the_rungs() {
+        let Ok(device) = crate::device::Context::bind() else {
+            eprintln!("not asked: no Metal device");
+            return;
+        };
+        let layout = crate::rs::Layout {
+            slots: vec![512, 64],
+            work_elems: 16 * 64 * 64,
+            ..crate::rs::Layout::default()
+        };
+        let (tokens, lanes) = (256u32, 64u32);
+        let rung =
+            crate::rs::Seat::scratch_bytes(&layout, crate::rs::scratch_rows(tokens, tokens), lanes);
+        let fire = crate::rs::Seat::scratch_bytes(&layout, crate::rs::scratch_rows(tokens, 3), 1);
+        let span = room(rung) + ALIGN;
+        let map = ArenaMap {
+            placements: Vec::new(),
+            spans: Vec::new(),
+            live_in: Vec::new(),
+            cover_scratch: Vec::new(),
+            bytes: 0,
+            classes: None,
+        };
+        let arena = Arena::over(
+            Buffer::zeroed(&device, ALIGN).expect("a buffer"),
+            (0, span),
+            vec![0],
+            vec![(tokens, map)],
+            vec![(0, 0)],
+            vec![rung],
+            1,
+        );
+        let (at, region) = arena.rs_region();
+        assert_eq!(region, rung, "the rung's room is the widest fire's");
+        let rows = FireRows {
+            tokens: u64::from(tokens),
+            lanes: 1,
+            ..FireRows::default()
+        };
+        assert_eq!(
+            arena.touched(rows, fire),
+            vec![(at, fire)],
+            "a one-lane fire maps what its seat binds ({fire} bytes of the room's {rung})"
+        );
+        assert!(fire < rung / 4, "{fire} of {rung}");
+        // Asked past the room (no seat binds more), the room is all it maps.
+        assert_eq!(arena.touched(rows, rung * 2), vec![(at, rung)]);
     }
 
     /// A wider rung whose carve the packer laid in less than a narrower

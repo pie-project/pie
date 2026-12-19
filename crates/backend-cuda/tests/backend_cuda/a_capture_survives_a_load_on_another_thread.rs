@@ -12,39 +12,41 @@
 //! other uploaded, freed or dropped, met each.
 #![cfg(feature = "cuda")]
 
-use std::sync::{Arc, Barrier};
+use std::sync::mpsc;
 
 use backend_cuda::device::{Buffer, Context, Graph};
 
 /// Runs `beside` on this thread while another holds a graph's capture
 /// open on its context's compute stream, as a load arming its bodies does;
-/// whether the capture ends whole.
-fn capture_beside(beside: impl FnOnce()) -> bool {
-    let open = Arc::new(Barrier::new(2));
-    let done = Arc::new(Barrier::new(2));
-    let (opened, finished) = (Arc::clone(&open), Arc::clone(&done));
+/// how the capture ended. Each thread waits on the other's channel, which
+/// closes if that thread fails first (a card with no room left, say), so
+/// the failure is reported and neither waits for ever.
+fn capture_beside(beside: impl FnOnce()) -> Result<(), String> {
+    let (opened, open) = mpsc::channel::<()>();
+    let (finished, done) = mpsc::channel::<()>();
     let capturing = std::thread::spawn(move || {
-        let context = Context::bind(0, None).expect("device 0 binds");
-        let mut cells = Buffer::zeroed(1 << 20).expect("a buffer");
+        let context = Context::bind(0, None).map_err(|e| format!("device 0 binds: {e}"))?;
+        let mut cells = Buffer::zeroed(1 << 20).map_err(|e| format!("a buffer: {e}"))?;
         let stream = context.stream();
         let graph = Graph::capture(stream, || {
             cells.zero_span_on(stream, 0, 1 << 20)?;
-            opened.wait();
-            finished.wait();
+            let _ = opened.send(());
+            let _ = done.recv();
             cells.zero_span_on(stream, 0, 1 << 20)
         });
-        graph.is_ok()
+        drop(opened);
+        graph.map(drop).map_err(|e| e.to_string())
     });
-    open.wait();
-    beside();
-    done.wait();
+    if open.recv().is_ok() {
+        beside();
+    }
+    drop(finished);
     capturing.join().expect("the capturing thread ends")
 }
 
 #[test]
 fn a_capture_survives_a_load_on_another_thread() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let cases: [(&str, fn()); 6] = [
@@ -93,9 +95,8 @@ fn a_capture_survives_a_load_on_another_thread() {
         }),
     ];
     for (what, beside) in cases {
-        assert!(
-            capture_beside(beside),
-            "{what} on one thread invalidated another's capture"
-        );
+        if let Err(why) = capture_beside(beside) {
+            panic!("{what} on one thread, and another's capture failed: {why}");
+        }
     }
 }

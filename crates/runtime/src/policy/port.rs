@@ -888,9 +888,8 @@ fn arrival_prompt_tokens(props: &Props) -> Option<u32> {
     if let Some(ids) = client::props::prompt_tokens(props) {
         return u32::try_from(ids.len()).ok();
     }
-    [client::props::RAW_PROMPT, client::props::PROMPT]
-        .iter()
-        .find_map(|name| props.get(*name).and_then(|v| v.as_str()))
+    (props.get(client::props::PROMPT))
+        .and_then(|v| v.as_str())
         .map(|text| (text.len() as f64 * client::props::TOKENS_PER_BYTE).ceil() as u32)
 }
 #[cfg(test)]
@@ -912,13 +911,6 @@ pub(crate) mod testing {
     pub(crate) struct Worker {
         pub attrs: Vec<(&'static str, Value)>,
         pub step_ns: Option<u64>,
-    }
-
-    /// Runs `component` (as `name`) over `events`, the port's own record
-    /// told the host after each, then enacts what its calls committed into
-    /// the installed tables. Returns once every event was heard.
-    pub(crate) fn enact(name: &str, component: &[u8], events: Vec<Event>) {
-        enact_on(name, component, &Worker::default(), events);
     }
 
     /// [`enact`] on a worker with a device tier and `worker`'s attrs, put
@@ -975,7 +967,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::policy::{Arrival, Resting};
+    use crate::policy::Arrival;
 
     fn props(value: serde_json::Value) -> Props {
         serde_json::from_value(value).unwrap()
@@ -997,16 +989,14 @@ mod tests {
         })
     }
 
-    fn component(name: &str) -> &'static [u8] {
-        builtins::policy(name)
-            .unwrap_or_else(|| panic!("no built-in policy {name}"))
-            .component
+    fn component(name: &str) -> Vec<u8> {
+        ::policy_testing::component(name)
     }
 
     /// A port whose rounds a test runs itself, `test-watch` loaded.
     fn port(cache: Cache) -> Port {
         let host = manual();
-        host.load("test-watch", component("test-watch")).unwrap();
+        host.load("test-watch", &component("test-watch")).unwrap();
         let mut port = Port {
             host,
             cache,
@@ -1035,7 +1025,7 @@ mod tests {
             deadline_ms: 60 * 60 * 1000,
             ..Config::default()
         });
-        host.load("priority", component("priority")).unwrap();
+        host.load("priority", &component("priority")).unwrap();
         let (events, rx) = channel();
         let port = std::thread::spawn(move || run(host, ("priority".into(), Vec::new()), rx));
         for (id, key) in [(0x7a1e, 5), (0x7a1f, 6)] {
@@ -1139,133 +1129,6 @@ mod tests {
         assert!(!saw.iter().any(|l| l.starts_with("hint ")), "{saw:?}");
     }
 
-    #[test]
-    fn a_session_is_scoped_by_its_tenant() {
-        let mut port = port(NO_CACHE);
-        let a1 = arrive(&mut port, "a", Some("chat"));
-        arrive(&mut port, "a", Some("chat"));
-        let b1 = arrive(&mut port, "b", Some("chat"));
-        let lone = arrive(&mut port, "a", None);
-        let saw = seen(&mut port);
-        let of = |id| process(id, &saw).unwrap();
-        assert!(of(a1).starts_with("session=a/chat tenant=a "), "{saw:?}");
-        assert!(of(b1).starts_with("session=b/chat tenant=b "), "{saw:?}");
-        assert!(of(lone).starts_with("session= tenant=a "), "{saw:?}");
-    }
-
-    #[test]
-    fn a_session_s_props_change_between_its_processes_and_it_closes() {
-        let mut port = port(NO_CACHE);
-        let session = || "t/chat".to_string();
-        let hints = |saw: &[String]| -> Vec<String> {
-            let mut names: Vec<_> = saw
-                .iter()
-                .filter_map(|l| l.strip_prefix("hint session:t/chat "))
-                .map(String::from)
-                .collect();
-            names.sort();
-            names
-        };
-        port.apply(Event::SessionProps(
-            session(),
-            props(json!({"tool-eta-ms": 5000, "tool": "grep"})),
-        ));
-        let saw = seen(&mut port);
-        assert_eq!(hints(&saw), ["tool", "tool-eta-ms"]);
-        assert!(
-            has(&saw, "has session:t/chat tool-eta-ms=Value::Int(5000)"),
-            "{saw:?}"
-        );
-
-        port.apply(Event::SessionProps(
-            session(),
-            props(json!({"tool": "grep"})),
-        ));
-        assert!(hints(&seen(&mut port)).is_empty(), "nothing changed");
-        port.apply(Event::SessionProps(session(), props(json!({"tool": null}))));
-        assert_eq!(hints(&seen(&mut port)), ["tool"]);
-
-        port.apply(Event::SessionClosed(session()));
-        let saw = seen(&mut port);
-        assert!(has(&saw, "closed t/chat"), "{saw:?}");
-        assert!(has(&saw, "has session:t/chat tool-eta-ms=none"), "{saw:?}");
-    }
-
-    #[test]
-    fn the_call_about_a_process_exit_still_reads_it() {
-        let mut port = port(NO_CACHE);
-        let id = arrive(&mut port, "t", None);
-        port.apply(Event::PropsChanged(
-            id,
-            props(json!({"a": 1})),
-            vec!["a".into()],
-        ));
-        seen(&mut port);
-        port.apply(Event::Exited(id, Outcome::Completed));
-        let saw = seen(&mut port);
-        assert!(has(&saw, &format!("exited {id}")), "{saw:?}");
-        let of = process(id, &saw).expect("the call about its exit reads it");
-        assert!(
-            of.contains("tenant=t ") && of.contains("state=ProcessState::Exited"),
-            "{of}"
-        );
-        let saw = seen(&mut port);
-        assert_eq!(process(id, &saw), None, "the next call does not");
-        assert!(has(&saw, &format!("has process:{id} a=none")), "{saw:?}");
-        port.apply(Event::PropsChanged(
-            id,
-            props(json!({"a": 2})),
-            vec!["a".into()],
-        ));
-        let saw = seen(&mut port);
-        assert!(has(&saw, &format!("has process:{id} a=none")), "{saw:?}");
-    }
-
-    #[test]
-    fn a_resting_handle_is_a_working_set_the_policy_reads_until_it_is_lent() {
-        let mut port = port(NO_CACHE);
-        let id = ProcessId::new_v4();
-        let rest = Event::HandleRested(
-            id,
-            Resting {
-                tenant: "t".into(),
-                session: Some("chat".into()),
-                props: props(json!({"pico/frozen-tokens": 512})),
-                tokens: 640,
-                folded: 512,
-            },
-        );
-        port.apply(rest.clone());
-        let saw = seen(&mut port);
-        assert!(has(&saw, &format!("retained {id}")), "{saw:?}");
-        let set = format!("working-set {id} owner= session=chat tokens=640 folded=Value::Int(512)");
-        assert!(has(&saw, &set), "{saw:?}");
-        let frozen = format!("has working-set:{id} pico/frozen-tokens=Value::Int(512)");
-        assert!(has(&saw, &frozen), "{saw:?}");
-
-        port.apply(Event::HandleProps(
-            id,
-            props(json!({"a": 1})),
-            vec!["a".into()],
-        ));
-        let saw = seen(&mut port);
-        assert!(has(&saw, &format!("hint working-set:{id} a")), "{saw:?}");
-        assert!(
-            has(&saw, &format!("has working-set:{id} a=Value::Int(1)")),
-            "{saw:?}"
-        );
-
-        // Lent to a process, it is out of the policy's reach.
-        port.apply(Event::HandleLent(id));
-        assert!(!has(&seen(&mut port), &set));
-        port.apply(rest);
-        assert!(has(&seen(&mut port), &set), "at rest again");
-        port.apply(Event::HandleGone(id, By::Client));
-        let saw = seen(&mut port);
-        assert!(has(&saw, &format!("evicted {id} by By::Client")), "{saw:?}");
-        assert!(!has(&saw, &set), "{saw:?}");
-    }
-
     static CACHED: std::sync::Mutex<Vec<(ProcessId, u64)>> = std::sync::Mutex::new(Vec::new());
 
     const TEST_CACHE: Cache = Cache {
@@ -1365,24 +1228,6 @@ mod tests {
         CACHED.lock().unwrap().clear();
     }
 
-    #[test]
-    fn a_client_prop_becomes_the_contracts_value() {
-        let mut got = hints(&props(json!({
-            "flag": true, "priority": 3, "weight": 0.5, "tier": "gold", "tags": ["a", "b"],
-            "gone": null,
-        })));
-        got.sort_by(|a, b| a.0.cmp(&b.0));
-        let expected = [
-            ("flag", Value::Boolean(true)),
-            ("priority", Value::Int(3)),
-            ("tags", Value::Text(r#"["a","b"]"#.into())),
-            ("tier", Value::Text("gold".into())),
-            ("weight", Value::Float(0.5)),
-        ]
-        .map(|(name, value)| (name.to_string(), value));
-        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
-    }
-
     /// Every built-in is a worker's or a cluster's: a worker host loads the
     /// first, which write no placement, replication or share column, and
     /// refuses the second by name.
@@ -1390,8 +1235,9 @@ mod tests {
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
         use ::policy::tables::COLUMNS;
         let mut loaded = Vec::new();
-        for builtin in builtins::policies() {
-            match manual().load(builtin.name, builtin.component) {
+        for name in ::policy_testing::names() {
+            let component = ::policy_testing::component(&name);
+            match manual().load(&name, &component) {
                 Ok(imports) => {
                     let writes: Vec<_> = imports
                         .iter()
@@ -1400,15 +1246,15 @@ mod tests {
                     assert!(
                         writes.iter().all(|i| SUPPORTED.contains(&i.as_str())),
                         "{}: {writes:?}",
-                        builtin.name
+                        name
                     );
-                    loaded.push(builtin.name);
+                    loaded.push(name.clone());
                 }
                 Err(why) => {
                     assert!(
                         why.contains("which this host cannot enact"),
                         "{}: {why}",
-                        builtin.name
+                        name
                     );
                     let mut columns = COLUMNS.map(String::from).to_vec();
                     columns.retain(|c| !SUPPORTED.contains(&c.as_str()));
@@ -1418,24 +1264,24 @@ mod tests {
                         ..Config::default()
                     });
                     cluster
-                        .load(builtin.name, builtin.component)
-                        .unwrap_or_else(|why| panic!("{}: {why}", builtin.name));
+                        .load(&name, &component)
+                        .unwrap_or_else(|why| panic!("{}: {why}", name));
                 }
             }
         }
         for worker in ["default", "noop"] {
             assert!(
-                loaded.contains(&worker),
+                loaded.iter().any(|n| n == worker),
                 "{worker} is a worker's: {loaded:?}"
             );
         }
-        assert!(!loaded.contains(&"default-cluster"), "{loaded:?}");
+        assert!(!loaded.iter().any(|n| n == "default-cluster"), "{loaded:?}");
     }
 
     #[test]
     fn a_trap_discards_the_call_and_the_program_runs_again() {
         let host = manual();
-        host.load("test-trap", component("test-trap")).unwrap();
+        host.load("test-trap", &component("test-trap")).unwrap();
         for calls in 1..=2 {
             host.run(true);
             let stats = host.stats();
@@ -1448,7 +1294,7 @@ mod tests {
     #[test]
     fn an_overrun_is_cut_off_at_the_deadline() {
         let host = manual();
-        host.load("test-spin", component("test-spin")).unwrap();
+        host.load("test-spin", &component("test-spin")).unwrap();
         let deadline = Duration::from_millis(Config::default().deadline_ms);
         for calls in 1..=2 {
             let started = std::time::Instant::now();

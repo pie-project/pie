@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the native addon and place it beside index.mjs as
-# pie-server.<platform>-<arch>.node.
+# pie-server.<platform>-<arch>.node, with the share/pie it
+# loads its policies, drivers and models from.
 #
 #   packages/javascript/server/build.sh [release|dev] [--features <list>]
 #
@@ -20,7 +21,9 @@ case "$profile" in
 esac
 
 echo "== addon ($profile)"
-cargo build -p pie-server-node $flag "$@"
+remap=()
+[ "$profile" = dev ] || remap=(--config "$(python3 scripts/build-path-audit.py --cargo-config)")
+cargo build -p pie-server-node $flag ${remap[@]+"${remap[@]}"} "$@"
 
 case "$(uname -s)" in
   Linux)  lib="libpie_server.so" ;;
@@ -30,6 +33,8 @@ case "$(uname -s)" in
 esac
 platform="$(node -p 'process.platform + "-" + process.arch')"
 out="packages/javascript/server/pie-server.$platform.node"
-cp "target/$dir/$lib" "$out"
+cp "${CARGO_TARGET_DIR:-target}/$dir/$lib" "$out"
+bash scripts/build-share.sh packages/javascript/server/share/pie
 ls -la "$out"
+[ "$profile" = dev ] || python3 scripts/build-path-audit.py "$out"
 echo "== done"

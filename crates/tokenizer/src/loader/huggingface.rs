@@ -75,8 +75,16 @@ pub fn from_file(path: &Path) -> Result<Tokenizer> {
 pub fn from_slice(json: &[u8]) -> Result<Tokenizer> {
     let probe: serde_json::Value =
         serde_json::from_slice(json).context("parsing tokenizer JSON")?;
-    match probe
-        .get("model")
+    let model = probe.get("model");
+    // A model that names no type is a Unigram when its vocabulary is a list
+    // of `[piece, score]` pairs (as older T5 files write it).
+    let untyped_unigram = model.is_some_and(|m| {
+        m.get("type").is_none() && m.get("vocab").is_some_and(serde_json::Value::is_array)
+    });
+    if untyped_unigram {
+        return unigram_from_value(&probe);
+    }
+    match model
         .and_then(|m| m.get("type"))
         .and_then(serde_json::Value::as_str)
     {
@@ -182,14 +190,10 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
     let model = root
         .get("model")
         .context("tokenizer JSON states no model")?;
-    ensure!(
-        model
-            .get("byte_fallback")
-            .and_then(serde_json::Value::as_bool)
-            != Some(true),
-        "a Unigram with byte fallback is unsupported: a character outside the vocabulary \
-         would have to spell as `<0xNN>` pieces, and this reads it as `unk`"
-    );
+    let byte_fallback = model
+        .get("byte_fallback")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let unk_id = model
         .get("unk_id")
         .and_then(serde_json::Value::as_u64)
@@ -200,7 +204,7 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
         .get("vocab")
         .and_then(serde_json::Value::as_array)
         .context("a Unigram's `vocab` is an array of `[piece, score]`")?;
-    let mut pieces: Vec<(String, f32)> = Vec::with_capacity(entries.len());
+    let mut pieces: Vec<(String, f64)> = Vec::with_capacity(entries.len());
     let mut vocab: HashMap<String, u32> = HashMap::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let pair = entry
@@ -214,13 +218,13 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
             .as_f64()
             .with_context(|| format!("vocab entry {index}'s score is not a number"))?;
         let id = u32::try_from(index).context("Unigram vocabulary is too large")?;
-        pieces.push((piece.to_string(), score as f32));
+        pieces.push((piece.to_string(), score));
         vocab.entry(piece.to_string()).or_insert(id);
     }
 
-    let replacement = unigram_metaspace(root)?;
-    let eos_id = unigram_template_tail(root, &vocab)?;
-    let scores = crate::unigram::UnigramScores::new(&pieces, unk_id)?;
+    let (replacement, prepend_always, split) = unigram_metaspace(root)?;
+    let normalizers = crate::normalize::steps_of(root.get("normalizer"))?;
+    let scores = crate::unigram::UnigramScores::new(&pieces, unk_id, byte_fallback)?;
 
     let bpe = BpeTable::from_vocab_and_merges(&vocab, &[], false)?;
     let added_tokens = added_tokens_of(root)?;
@@ -229,17 +233,23 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
         Pipeline::Unigram {
             scores,
             replacement,
-            prepend_always: true,
-            eos_id,
+            prepend_always,
+            normalizers,
+            split,
         },
         added_tokens,
     )
 }
 
-fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
+/// A Unigram's `Metaspace` pre-tokenizer, alone or after a
+/// `WhitespaceSplit`: its replacement, whether it prefixes every piece with
+/// one (`prepend_scheme` `always`, not `never`), and how it cuts the text.
+fn unigram_metaspace(root: &serde_json::Value) -> Result<(String, bool, crate::UnigramSplit)> {
     let pre = root
         .get("pre_tokenizer")
         .context("a Unigram tokenizer states a Metaspace pre-tokenizer")?;
+    let mut whitespace_split = false;
+    let mut words = false;
     let meta = if node_type(pre) == "Metaspace" {
         pre
     } else if node_type(pre) == "Sequence" {
@@ -250,6 +260,8 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
                 && node_type(nodes[1]) == "Metaspace",
             "unsupported Unigram pre-tokenizer Sequence"
         );
+        whitespace_split = true;
+        words = node_type(nodes[0]) == "Whitespace";
         nodes[1]
     } else {
         bail!(
@@ -259,72 +271,46 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<String> {
                 .unwrap_or("(none)")
         );
     };
-    let prepend_always = meta
+    // As `tokenizers` reads it: `always` unless stated otherwise, a legacy
+    // `add_prefix_space = false` meaning `never`.
+    let scheme = meta
         .get("prepend_scheme")
         .and_then(serde_json::Value::as_str)
-        == Some("always")
-        || (meta.get("prepend_scheme").is_none()
-            && meta
-                .get("add_prefix_space")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true));
-    ensure!(
-        prepend_always,
-        "only `prepend_scheme = \"always\"` (or legacy `add_prefix_space = true`) is served; \
-         this states prepend_scheme={:?} add_prefix_space={:?}",
-        meta.get("prepend_scheme"),
-        meta.get("add_prefix_space")
-    );
-    Ok(meta
+        .unwrap_or("always");
+    let scheme = match meta
+        .get("add_prefix_space")
+        .and_then(serde_json::Value::as_bool)
+    {
+        Some(false) => "never",
+        _ => scheme,
+    };
+    let prepend_always = match scheme {
+        "always" => true,
+        "never" => false,
+        other => bail!(
+            "a Unigram's Metaspace `prepend_scheme = {other:?}` is unsupported (only \
+             `always` and `never`)"
+        ),
+    };
+    let split = meta
+        .get("split")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let split = if words {
+        crate::UnigramSplit::Words
+    } else if whitespace_split {
+        crate::UnigramSplit::Whitespace
+    } else if split {
+        crate::UnigramSplit::Metaspace
+    } else {
+        crate::UnigramSplit::Whole
+    };
+    let replacement = meta
         .get("replacement")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("\u{2581}")
-        .to_string())
-}
-
-fn unigram_template_tail(
-    root: &serde_json::Value,
-    vocab: &std::collections::HashMap<String, u32>,
-) -> Result<Option<u32>> {
-    let Some(post) = root.get("post_processor") else {
-        return Ok(None);
-    };
-    if post.is_null() {
-        return Ok(None);
-    }
-    ensure!(
-        post.get("type").and_then(serde_json::Value::as_str) == Some("TemplateProcessing"),
-        "unsupported post-processor: {:?}",
-        post.get("type")
-    );
-    let single = post
-        .get("single")
-        .and_then(serde_json::Value::as_array)
-        .context("a TemplateProcessing states a `single` template")?;
-    if single.len() == 3
-        && single[0].get("SpecialToken").is_some()
-        && single[1].get("Sequence").is_some()
-        && single[2].get("SpecialToken").is_some()
-    {
-        // Encoder-style `[<s>, sequence, </s>]` (e.g., XLM-RoBERTa / E5 / BGE-M3):
-        // special wrapping is supplied by the prompt template / caller.
-        return Ok(None);
-    }
-    ensure!(
-        single.len() == 2 && single[0].get("Sequence").is_some(),
-        "only a `[sequence, special]` or `[special, sequence, special]` template is served; \
-         this states {} piece(s)",
-        single.len()
-    );
-    let name = single[1]
-        .get("SpecialToken")
-        .and_then(|t| t.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .context("the template's trailing piece is not a special token")?;
-    let id = vocab.get(name).copied().with_context(|| {
-        format!("the template appends {name:?}, which the vocabulary has no id for")
-    })?;
-    Ok(Some(id))
+        .to_string();
+    Ok((replacement, prepend_always, split))
 }
 
 fn added_tokens_of(root: &serde_json::Value) -> Result<Vec<AddedToken>> {
@@ -344,6 +330,7 @@ fn added_tokens_of(root: &serde_json::Value) -> Result<Vec<AddedToken>> {
             special: hf.special,
             lstrip: hf.lstrip,
             rstrip: hf.rstrip,
+            text: false,
         });
     }
     Ok(out)
@@ -380,6 +367,26 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         | Pipeline::Unigram { .. }
         | Pipeline::RawChar => {}
     }
+
+    // A token stated `normalized` is matched in what the normalizer makes of
+    // the text, which tells where it may make the token's own characters: a
+    // `Replace` of spaces by a marker, over tokens that are runs of markers.
+    // Elsewhere the match is the same either way.
+    let after_normalizer: Vec<u32> = match &profile.pipeline {
+        Pipeline::ByteFallbackReplace {
+            normalizer_to,
+            dummy_prefix: DummyPrefix::None,
+            ..
+        } if hf.normalizer.as_ref().is_some_and(|n| !n.is_null()) => {
+            let normalized = || hf.added_tokens.iter().filter(|token| token.normalized);
+            if normalized().any(|token| token.content.contains(normalizer_to.as_str())) {
+                normalized().map(|token| token.id).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
 
     let mut hf_added_tokens = hf.added_tokens;
     hf_added_tokens.sort_by_key(|token| token.id);
@@ -418,8 +425,13 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
                     && (!lowercase || token.content.chars().all(|c| !c.is_uppercase()))
             }
             Pipeline::ByteFallbackReplace {
-                normalizer_from, ..
-            } => !token.content.contains(normalizer_from.as_str()),
+                normalizer_from,
+                normalizers,
+                ..
+            } => {
+                !token.content.contains(normalizer_from.as_str())
+                    && crate::normalize::normalize(normalizers, &token.content) == token.content
+            }
             _ => false,
         };
         ensure!(
@@ -434,10 +446,11 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
             special: token.special,
             lstrip: token.lstrip,
             rstrip: token.rstrip,
+            text: false,
         });
     }
 
-    Tokenizer::new(bpe, profile.pipeline, added_tokens)
+    Tokenizer::new(bpe, profile.pipeline, added_tokens)?.match_after_normalizer(&after_normalizer)
 }
 
 fn validate_model_basics(model: &HfModel) -> Result<()> {
@@ -587,12 +600,14 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     } else {
         sequence_children(normalizer, "normalizers")?
     };
-    if normalizers
-        .first()
-        .is_some_and(|n| node_type(n) == "Precompiled")
-    {
-        normalizers.remove(0);
-    }
+    let first = normalizers.first().copied();
+    let before_marker = match first.filter(|n| node_type(n) == "Precompiled") {
+        Some(precompiled) => {
+            normalizers.remove(0);
+            crate::normalize::steps_of(Some(precompiled))?
+        }
+        None => Vec::new(),
+    };
 
     let (dummy_prefix, replace_node) = if normalizers.len() == 2 {
         ensure!(
@@ -656,6 +671,9 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             unk_token_id: Some(unk_token_id),
             dummy_prefix,
             strip_decoder_marker,
+            normalizers: before_marker,
+            split_markers: false,
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -706,7 +724,7 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
         .context("Metaspace requires prepend_scheme")?;
     let dummy_prefix = match prepend_scheme {
         "first" => DummyPrefix::FirstSegment,
-        "always" => DummyPrefix::EverySegment,
+        "always" => DummyPrefix::EveryUnmarkedSegment,
         other => bail!("unsupported Metaspace prepend_scheme: {other}"),
     };
     ensure!(
@@ -736,6 +754,12 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             unk_token_id: Some(unk_token_id),
             dummy_prefix,
             strip_decoder_marker: true,
+            normalizers: crate::normalize::steps_of(hf.normalizer.as_ref())?,
+            split_markers: pre_tokenizer
+                .get("split")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -743,10 +767,31 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
 }
 
 fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
-    ensure!(
-        !hf.model.byte_fallback,
-        "byte-level profile cannot enable byte_fallback"
-    );
+    // Byte fallback spells a piece the vocabulary lacks as its bytes' tokens.
+    // A byte-level vocabulary holding the symbol of every byte UTF-8 uses
+    // (never 0xC0, 0xC1 or 0xF5 and up) lacks no piece of any text, so there
+    // fallback never fires and the flag changes nothing; elsewhere it would,
+    // and is refused.
+    if hf.model.byte_fallback {
+        let missing: Vec<String> = (0..=255u8)
+            .filter(|&byte| {
+                !matches!(byte, 0xC0 | 0xC1 | 0xF5..)
+                    && !hf
+                        .model
+                        .vocab
+                        .contains_key(&crate::bpe::byte_level_symbol(byte).to_string())
+            })
+            .map(|byte| format!("0x{byte:02X}"))
+            .collect();
+        ensure!(
+            missing.is_empty(),
+            "byte-level profile enables byte_fallback, served only where the \
+             vocabulary holds the byte-level symbol of every byte UTF-8 uses \
+             (fallback then never fires); it lacks {} of them: {}",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
     ensure!(
         !hf.model.fuse_unk,
         "byte-level profile cannot enable fuse_unk"
@@ -834,7 +879,7 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
                     let pattern =
                         regex_pattern(node).context("Split must contain a Regex pattern")?;
                     splitters.push(Splitter {
-                        regex: fancy_regex::Regex::new(pattern)
+                        regex: fancy_regex::Regex::new(&super::oniguruma::as_fancy(pattern))
                             .with_context(|| format!("compiling Split regex: {pattern}"))?,
                         keep_gaps,
                     });
@@ -875,6 +920,17 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     };
 
     let decoder = hf.decoder.as_ref().context("missing byte-level decoder")?;
+    // Alone, or the one step of a `Sequence`: the same decoder.
+    let decoder = match node_type(decoder) {
+        "Sequence" => match sequence_children(decoder, "decoders")?[..] {
+            [only] => only,
+            ref steps => bail!(
+                "byte-level profile requires one ByteLevel decoder, not {} steps",
+                steps.len()
+            ),
+        },
+        _ => decoder,
+    };
     ensure!(
         node_type(decoder) == "ByteLevel",
         "byte-level profile requires ByteLevel decoder"
@@ -1008,6 +1064,7 @@ fn compile_char_bpe_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id: None,
         },
         raw_byte_keys: false,
         normalizes_text: false,
@@ -1050,21 +1107,21 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     let pre_tokenizer = hf.pre_tokenizer.as_ref().context("missing pre_tokenizer")?;
     ensure!(
         string_pattern(pre_tokenizer) == Some(normalizer_from),
-        "Gemma Split pattern must match the normalized source string"
+        "byte-fallback Split pattern must match the normalized source string"
     );
     ensure!(
         pre_tokenizer
             .get("behavior")
             .and_then(serde_json::Value::as_str)
             == Some("MergedWithPrevious"),
-        "Gemma Split behavior must be MergedWithPrevious"
+        "byte-fallback Split behavior must be MergedWithPrevious"
     );
     ensure!(
         pre_tokenizer
             .get("invert")
             .and_then(serde_json::Value::as_bool)
             == Some(false),
-        "Gemma Split.invert must be false"
+        "byte-fallback Split.invert must be false"
     );
 
     let decoder = hf
@@ -1074,19 +1131,19 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     let decoders = sequence_children(decoder, "decoders")?;
     ensure!(
         decoders.len() == 3,
-        "Gemma decoder must contain Replace, ByteFallback, Fuse"
+        "byte-fallback decoder must contain Replace, ByteFallback, Fuse"
     );
     ensure!(
         node_type(decoders[0]) == "Replace",
-        "first Gemma decoder must be Replace"
+        "first byte-fallback decoder must be Replace"
     );
     ensure!(
         node_type(decoders[1]) == "ByteFallback",
-        "second Gemma decoder must be ByteFallback"
+        "second byte-fallback decoder must be ByteFallback"
     );
     ensure!(
         node_type(decoders[2]) == "Fuse",
-        "third Gemma decoder must be Fuse"
+        "third byte-fallback decoder must be Fuse"
     );
     let decoder_pattern =
         string_pattern(decoders[0]).context("decoder Replace requires a String pattern")?;
@@ -1119,6 +1176,9 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             unk_token_id: Some(unk_token_id),
             dummy_prefix: DummyPrefix::None,
             strip_decoder_marker: false,
+            normalizers: Vec::new(),
+            split_markers: false,
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,

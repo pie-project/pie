@@ -11,8 +11,17 @@ pub use dyn_conv::dyn_conv;
 pub enum FoldKernel {
     Conv1d,
     GatedDelta,
-    Mamba2 { head_dim: u32 },
-    Kda { head_dim: u32 },
+    /// The gated delta product's fold: no ROCm kernel steps one, so a load
+    /// of one makes none ([`gated_delta_product_fold`] refuses by name).
+    GatedDeltaProduct {
+        state: Dtype,
+    },
+    Mamba2 {
+        head_dim: u32,
+    },
+    Kda {
+        head_dim: u32,
+    },
 }
 
 impl FoldKernel {
@@ -20,6 +29,7 @@ impl FoldKernel {
     /// on the current device, so that no serving fire does.
     pub fn load(self) -> Result<(), Error> {
         let (file, name) = match self {
+            FoldKernel::GatedDeltaProduct { .. } => return Ok(()),
             FoldKernel::Conv1d => (
                 CONV_FILE,
                 "::pie::attn::ssm_conv1d_fold<::pie::bf16>".to_string(),
@@ -1091,6 +1101,42 @@ impl Delta {
         )?;
         Ok(staged)
     }
+}
+
+/// The gated delta product (`householder` updates a row): no ROCm kernel
+/// steps more than one, so it is refused by name.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product(
+    _ctx: &Ctx,
+    _qkv: Tensor,
+    _gates: Tensor,
+    _state: &RecurrentPool,
+    _qo_indptr: Option<Tensor>,
+    (_, _, _, _, householder): (u32, u32, u32, u32, u32),
+    _y: &mut Tensor,
+    _carry: &Carry,
+    _ext: bool,
+) -> Result<(), Error> {
+    Err(refuse(
+        "ssm.gated_delta",
+        format!("{householder} updates a row (a gated delta product): the ROCm scan steps one"),
+    ))
+}
+
+/// A beam group's fold of a gated delta product's state: refused by name,
+/// as the product is.
+pub fn gated_delta_product_fold(
+    _ctx: &Ctx,
+    _state: &RecurrentPool,
+    (_, _, _, _, householder): (u32, u32, u32, u32, u32),
+    _carry: &Carry,
+    _folds: Tensor,
+    _groups: u32,
+) -> Result<(), Error> {
+    Err(refuse(
+        "ssm.gated_delta group fold",
+        format!("{householder} updates a row (a gated delta product): the ROCm scan steps one"),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

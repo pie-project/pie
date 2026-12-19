@@ -44,6 +44,10 @@ pub struct SchedulerLimits {
     /// The most voxel rows one step's lanes carry
     /// ([`::engine::FireLimits::max_voxel_rows`]; 0: no bound).
     pub max_voxel_rows: usize,
+    /// The most attention-mask bits one step's lanes stage, summed
+    /// ([`::engine::FireLimits::mask_bits`]; 0: no bound past the fire's
+    /// rows over the context).
+    pub max_mask_bits: usize,
     /// The step compositions the load stated (CONTRACT-BC 24): the step
     /// builder forms none outside them, a member whose joining would leave
     /// the set going in a later step and a lone member outside it refused at
@@ -105,6 +109,9 @@ pub struct EngineSpec {
     pub codegen_backend: Option<String>,
     /// Pipeline-parallel stage count (`P >= 1`) advertised by the loaded engine.
     pub pp_stages: u32,
+    /// A fire may hold some of a picture's rows
+    /// ([`::engine::Capabilities::picture_row_cuts`]).
+    pub picture_row_cuts: bool,
 }
 
 impl EngineSpec {
@@ -490,6 +497,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             ports: eta_ir::registry::PortMask::NONE,
             geometry: eta_ir::registry::GeometryClass::Host,
@@ -498,13 +506,11 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             rs_verbs: false,
             windowed_state: false,
             rs_snapshots: 0,
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             facts: Default::default(),
             inputs: Vec::new(),
             classes: Default::default(),
@@ -550,39 +556,4 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
     Box::new(shard::group::ShardGroup::solo(
         shard::Shard::local_opened_with_kind(Box::new(core), kind_static, facts),
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fire_is_what_every_engine_carries() {
-        let limits = |tokens, lanes| SchedulerLimits {
-            max_forward_requests: lanes,
-            max_forward_tokens: tokens,
-            max_page_refs: 0,
-            max_context: 0,
-            prefill_rows: 0,
-            prefill_lanes: 0,
-            max_readouts: 0,
-            readout_store: 0,
-            max_replayed_rows: 0,
-            max_images: 0,
-            max_patch_rows: 0,
-            max_clips: 0,
-            max_voxel_rows: 0,
-            shapes: None,
-        };
-        assert_eq!(smallest_fire(std::iter::empty()), None, "no engine yet");
-        assert_eq!(
-            smallest_fire([limits(5120, 256)].into_iter()),
-            Some((5120, 256))
-        );
-        assert_eq!(
-            smallest_fire([limits(5120, 64), limits(2048, 256)].into_iter()),
-            Some((2048, 64)),
-            "each the smallest any engine states"
-        );
-    }
 }

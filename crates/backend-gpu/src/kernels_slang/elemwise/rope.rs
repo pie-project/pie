@@ -611,6 +611,41 @@ pub fn mrope_blocked(
     )
 }
 
+/// Pair `i` turns at the head's own frequency, `theta^(-2i / rotary_dim)`,
+/// by the temporal position for the first `s0` pairs, the row's for the
+/// next `s1`, the column's for the next `s2`, the temporal one past them.
+pub fn mrope_sections(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    k: Tensor,
+    positions: Tensor,
+    window: RowSpan,
+    pos0: u32,
+    sections: [u32; MROPE_AXES as usize],
+    rotary_dim: u32,
+    head_dim: u32,
+    theta: f32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.rope";
+    let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "elemwise_rope_mrope_sections_bf16" });
+    let geom = sections_fit(OP, q, k, positions, sections, rotary_dim, head_dim)?;
+    sections_both(
+        ctx,
+        OP,
+        entry,
+        q,
+        k,
+        positions,
+        window,
+        pos0,
+        sections,
+        rotary_dim / 2,
+        head_dim,
+        theta,
+        geom,
+    )
+}
+
 pub fn mrope_split(
     ctx: &Ctx<'_>,
     q: Tensor,

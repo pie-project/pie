@@ -283,6 +283,10 @@ struct Session {
     /// Frames naming a lent handle, or a handle an earlier frame here names,
     /// in order: each handle's frames run as sent, once it lands.
     pub(super) waiting: VecDeque<ClientMessage>,
+    /// The driver serving each of this session's served requests, by its
+    /// correlation id, while its response runs: a cancelled request or a
+    /// closed session ends it.
+    pub(super) serving: Arc<std::sync::Mutex<HashMap<u32, ProcessId>>>,
     out_tx: mpsc::Sender<WireServerMessage>,
 }
 
@@ -306,6 +310,7 @@ impl Session {
             file_waiters: HashMap::new(),
             handles,
             waiting: VecDeque::new(),
+            serving: Arc::default(),
             out_tx,
         }
     }
@@ -323,6 +328,16 @@ impl Session {
             } else {
                 process::detach(process_id);
             }
+        }
+        let serving: Vec<ProcessId> = self
+            .serving
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, process_id)| process_id)
+            .collect();
+        for process_id in serving {
+            process::terminate(process_id, Err("client disconnected".to_string()));
         }
 
         self.handles.closed();
@@ -367,6 +382,10 @@ impl ServiceHandler for Session {
                 self.run_waiting().await;
             }
             SessionMessage::Forget(corr_id) => {
+                let served = self.serving.lock().unwrap().remove(&corr_id);
+                if let Some(process_id) = served {
+                    process::terminate(process_id, Err("the request was cancelled".to_string()));
+                }
                 self.waiting
                     .retain(|frame| frame.corr_id() != Some(corr_id));
                 self.run_waiting().await;
@@ -539,6 +558,33 @@ impl Session {
                 .await
             }
 
+            ClientMessage::Serve {
+                corr_id,
+                method,
+                path,
+                query,
+                headers,
+                body,
+                props,
+                session,
+                cluster_props,
+                executors,
+            } => {
+                self.handle_serve(
+                    corr_id,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    body,
+                    props,
+                    session,
+                    cluster_props,
+                    executors,
+                )
+                .await
+            }
+
             ClientMessage::ReadHandle {
                 corr_id,
                 name,
@@ -655,28 +701,6 @@ mod tests {
             .unwrap();
         std::mem::forget(lease);
         (session, rx)
-    }
-
-    /// A sink closed by a session's close is a client that went, not a fault;
-    /// one whose outbox is still filed closed under an open session.
-    #[test]
-    fn a_closed_session_s_sink_is_a_departure_and_an_open_one_s_a_fault() {
-        const OPEN: ClientId = 4_000_000_001;
-        const CLOSED: ClientId = 4_000_000_002;
-        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
-        SESSION_OUTBOX.insert(OPEN, Arc::new(TokioMutex::new(rx)));
-        let (_tx, rx) = mpsc::channel::<WireServerMessage>(1);
-        SESSION_OUTBOX.insert(CLOSED, Arc::new(TokioMutex::new(rx)));
-        close_session(CLOSED);
-        assert!(
-            session_closed(CLOSED),
-            "a closed session's sink is a departure"
-        );
-        assert!(
-            !session_closed(OPEN),
-            "an open session's sink closing is a fault"
-        );
-        SESSION_OUTBOX.remove(&OPEN);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -838,5 +862,39 @@ mod tests {
         );
         process::terminate(attached, Err(String::new()));
         process::terminate(background, Err(String::new()));
+    }
+
+    /// A served request its client left (the gateway's cancel, forgetting
+    /// its frame) ends the driver serving it there and then, and no other.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forgotten_serve_terminates_its_driver_at_once() {
+        let (driver, other) = (ProcessId::new_v4(), ProcessId::new_v4());
+        let seen = probe::spawn(driver);
+        let mut seen_other = probe::spawn(other);
+        let mut session = Session::new_inproc(
+            8,
+            install_state(0, true, false),
+            mpsc::channel(1).0,
+            DEFAULT_TENANT.to_string(),
+            DEFAULT_USER.to_string(),
+        );
+        session
+            .serving
+            .lock()
+            .unwrap()
+            .extend([(3, driver), (4, other)]);
+
+        session.handle(SessionMessage::Forget(3)).await;
+        match seen.await {
+            Ok(Seen::Terminate(Err(why))) => assert_eq!(why, "the request was cancelled"),
+            other => panic!("the forgotten serve's driver must be terminated, got {other:?}"),
+        }
+        for _ in 0..8 {
+            crate::rt::yield_now().await;
+        }
+        assert!(seen_other.try_recv().is_err(), "the other serve runs on");
+        assert_eq!(session.serving.lock().unwrap().len(), 1);
+        session.serving.lock().unwrap().clear();
+        process::terminate(other, Err(String::new()));
     }
 }

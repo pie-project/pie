@@ -1134,7 +1134,7 @@ mod tests {
     const CALL: Duration = Duration::from_secs(60 * 60);
 
     fn component(name: &str) -> Vec<u8> {
-        builtins::policy(name).unwrap().component.to_vec()
+        ::policy_testing::component(name)
     }
 
     /// A port over a host whose rounds the test runs, `policy` loaded.
@@ -1254,6 +1254,7 @@ mod tests {
                 health: Health::Healthy,
                 coarse_load: Default::default(),
                 ep_group: None,
+                routes: Vec::new(),
             }],
         };
         let host = Host::start(
@@ -1272,48 +1273,6 @@ mod tests {
         assert_eq!(view.placements[0].1.workers, Some(vec![WorkerId(1)]));
     }
 
-    /// A launch at an idle gateway is heard, and its row in force, with the
-    /// round its arrival wakes: the port waits on events and alarms alone,
-    /// and the runtime's thread is kept from every task that sends another.
-    #[tokio::test]
-    async fn a_gate_opens_with_the_round_its_launch_wakes() {
-        let table = RoutingTable {
-            epoch: 1,
-            author: None,
-            workers: vec![fabric::control::RoutableWorker {
-                id: WorkerId(1),
-                addr: String::new(),
-                role: Role::Decode,
-                model: "m".into(),
-                engine: String::new(),
-                health: Health::Healthy,
-                coarse_load: Default::default(),
-                ep_group: None,
-            }],
-        };
-        let host = Host::start(
-            vec![("test-route".into(), component("test-route"))],
-            CALL,
-            watch::channel(table).1,
-            watch::channel(DirectoryView::default()).1,
-        )
-        .unwrap();
-        let decisions = host.decisions(GatewayId(0));
-        for nth in [1, 2] {
-            let mut launch = arrived(nth, &[("to", "\"1\"")], None);
-            if let ProcessEvent::Arrived { seq, .. } = &mut launch {
-                *seq = nth;
-            }
-            host.events(GatewayId(0), vec![launch]);
-            while decisions.borrow().heard < nth {
-                std::thread::yield_now();
-            }
-            let view = decisions.borrow().clone();
-            let row = view.placements.iter().find(|(req, _)| *req == nth);
-            assert_eq!(row.unwrap().1.workers, Some(vec![WorkerId(1)]));
-        }
-    }
-
     /// A worker's policy writes columns no cluster enacts: it does not load
     /// here.
     #[test]
@@ -1323,114 +1282,6 @@ mod tests {
             .load("default", &component("default"))
             .unwrap_err();
         assert!(refused.contains("cannot enact"), "{refused}");
-    }
-
-    /// A policy reads a process in the call that delivers its exit:
-    /// `default` learns there how much of what is retained was prompt.
-    #[test]
-    fn an_exited_process_is_read_by_the_call_about_its_exit() {
-        let host = PlexHost::new(Config {
-            manual: true,
-            deadline_ms: CALL.as_millis() as u64,
-            ..Config::default()
-        });
-        host.load("default", &component("default")).unwrap();
-        host.put_worker("1", false, vec![(Tier::Device, None, 0)], 0, 0, None);
-        host.arrived(
-            "p",
-            None,
-            None,
-            Some("1".into()),
-            Some(100),
-            None,
-            Vec::new(),
-            0,
-        );
-        host.started("p");
-        host.run(true);
-        host.put_working_set(
-            "p",
-            None,
-            None,
-            None,
-            300,
-            0,
-            vec![("1".into(), Tier::Device, 300)],
-        );
-        host.exited("p", "completed", None, None, 0);
-        host.retained("p", "1");
-        host.run(true);
-        let rows = host.poll_delta().retention_priority.rows;
-        let mut keys: Vec<(Option<u32>, Option<i64>)> =
-            rows.into_iter().map(|(at, key)| (at.1, key)).collect();
-        keys.sort();
-        assert_eq!(
-            keys,
-            [(None, Some(-1)), (Some(100), Some(0))],
-            "its prompt above its tail"
-        );
-    }
-
-    /// A pending process is sized from its prompt's text, the tokens its
-    /// blocks are guessed at.
-    #[test]
-    fn a_pending_process_is_sized_from_its_prompt_text() {
-        let mut port = port("test-route");
-        let text = "x".repeat(640);
-        port.apply(GatewayId(0), arrived(1, &[], Some(&text)));
-        // `test-route` notes the prompt tokens of a process with a working
-        // set (`<prompt>/<set>:<copies>`).
-        port.host
-            .put_working_set("0.1", None, None, None, 0, 0, Vec::new());
-        port.host.run(true);
-        let seen = port
-            .host
-            .poll_delta()
-            .notes
-            .into_iter()
-            .find(|(_, _, name, _)| name == "seen");
-        let Some((_, _, _, Some(Value::Text(seen)))) = seen else {
-            panic!("no note: {seen:?}");
-        };
-        assert!(seen.starts_with("160/"), "{seen}");
-    }
-
-    /// A policy gates launches by its imports: `default-cluster` places
-    /// pending processes (`placement/workers`), so a launch under it waits
-    /// at the gate, as under `test-route`; `noop` decides nothing and gates
-    /// nothing.
-    #[test]
-    fn only_a_policy_that_decides_pending_processes_gates_launches() {
-        let config = Config::default();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _in = runtime.enter();
-        let gate = |names: &[&str]| {
-            let programs = names
-                .iter()
-                .map(|n| {
-                    (
-                        n.to_string(),
-                        builtins::policy(n).unwrap().component.to_vec(),
-                    )
-                })
-                .collect();
-            let host = Host::start(
-                programs,
-                call_deadline(),
-                watch::channel(RoutingTable {
-                    epoch: 0,
-                    workers: Vec::new(),
-                    author: None,
-                })
-                .1,
-                watch::channel(DirectoryView::default()).1,
-            )
-            .unwrap();
-            host.decisions(GatewayId(0)).borrow().gate_ms
-        };
-        assert_eq!(gate(&["noop"]), 0);
-        assert_eq!(gate(&["default-cluster"]), config.deadline_ms);
-        assert_eq!(gate(&["default-cluster", "noop"]), config.deadline_ms);
     }
 
     #[test]

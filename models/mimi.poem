@@ -1,92 +1,26 @@
-# Mimi (`kyutai/mimi`): 12.5 Hz 24 kHz streaming neural audio codec with
-# causal SEANet 1D encoder & decoder, 8-layer causal sliding-window RoPE
-# encoder & decoder transformers with LayerScale, 2x causal conv downsampler &
-# depthwise transposed-conv upsampler, and 32-codebook split RVQ (1 semantic +
-# 31 acoustic codebooks of 2048 x 256).
+# Mimi (`kyutai/mimi`) as a program: `model(size)` is the codec of the size
+# `size` names (`SIZES`). A 12.5 Hz, 24 kHz streaming neural audio codec: a
+# causal SEANet 1D encoder and decoder, causal sliding-window RoPE encoder and
+# decoder transformers with LayerScale, a 2x causal convolution downsampler
+# and a depthwise transposed-convolution upsampler, and a split RVQ (semantic
+# and acoustic codebooks). Eight readings, one a stage, each fired in turn.
+#
+# The transformers' projections are the group `proj`; the quantizer's
+# projections and codebooks `dense`, which an import to a quantized target
+# keeps at the compute dtype.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "elu", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
-
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "mimi",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "mimi",
-        layers = 8,
-        vocab = 2048,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        hidden = 512,
-        heads = 8,
-        kv_heads = 8,
-        head_dim = 64,
-        inter = 2048,
-        window = 250,
-        theta = 10000.0,
-        eps = 1e-5,
-        audio_ch = 1,
-        num_filters = 64,
-        ratios = [8, 6, 5, 4],
-        compress = 2,
-        kernel_size = 7,
-        last_kernel_size = 3,
-        res_kernel = 3,
-        codebook_dim = 256,
-        codebook_size = 2048,
-        semantic_books = 1,
-        acoustic_books = 31,
-        down_stride = 2,
-    ),
-    spec(
-        "mimi-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "mimi",
-        layers = 2,
-        vocab = 256,
-        hidden = 128,
-        heads = 2,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 256,
-        window = 64,
-        theta = 10000.0,
-        eps = 1e-5,
-        audio_ch = 1,
-        num_filters = 32,
-        ratios = [4, 2],
-        compress = 2,
-        kernel_size = 7,
-        last_kernel_size = 3,
-        res_kernel = 3,
-        codebook_dim = 64,
-        codebook_size = 256,
-        semantic_books = 1,
-        acoustic_books = 3,
-        down_stride = 2,
-    ),
-]
-
-# Submodules: ELU activation, causal SEANet Conv1d/ResBlock encoder & decoder
-# (Voxel), 2x causal downsampler & depthwise upsampler (Voxel), causal
-# sliding-window RoPE + LayerScale transformer (Token), and split RVQ
-# quantizer (Token).
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "elu", "residual_add")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
     s_k = conv([kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
     s_1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
-        conv1 = conv3d(ch, mid, kernel, dtype.bf16, bias = dtype.f32),
-        conv2 = conv3d(mid, ch, 1, dtype.bf16, bias = dtype.f32),
+        conv1 = conv3d(ch, mid, kernel, bias = dtype.f32),
+        conv2 = conv3d(mid, ch, 1, bias = dtype.f32),
     )
 
     def forward(s, x, grid):
@@ -106,14 +40,14 @@ def seanet_encoder(c):
     ch = c.num_filters
     for r in enc_ratios:
         blocks.append(seanet_resblock(ch, c.compress, c.res_kernel))
-        downs.append(conv3d(ch, 2 * ch, 2 * r, dtype.bf16, bias = dtype.f32))
+        downs.append(conv3d(ch, 2 * ch, 2 * r, bias = dtype.f32))
         ch = 2 * ch
 
     s = struct(
-        first = conv3d(c.audio_ch, c.num_filters, c.kernel_size, dtype.bf16, bias = dtype.f32),
+        first = conv3d(c.audio_ch, c.num_filters, c.kernel_size, bias = dtype.f32),
         blocks = blocks,
         downs = downs,
-        last = conv3d(ch, c.hidden, c.last_kernel_size, dtype.bf16, bias = dtype.f32),
+        last = conv3d(ch, c.hidden, c.last_kernel_size, bias = dtype.f32),
     )
 
     def forward(s, arm):
@@ -143,15 +77,15 @@ def seanet_decoder(c):
     blocks = []
     for r in c.ratios:
         c_out = ch // 2
-        ups.append(conv3d(ch, r * c_out, 2, dtype.bf16, bias = dtype.f32))
+        ups.append(conv3d(ch, r * c_out, 2, bias = dtype.f32))
         blocks.append(seanet_resblock(c_out, c.compress, c.res_kernel))
         ch = c_out
 
     s = struct(
-        first = conv3d(c.hidden, init_ch, c.kernel_size, dtype.bf16, bias = dtype.f32),
+        first = conv3d(c.hidden, init_ch, c.kernel_size, bias = dtype.f32),
         ups = ups,
         blocks = blocks,
-        last = conv3d(ch, c.audio_ch, c.last_kernel_size, dtype.bf16, bias = dtype.f32),
+        last = conv3d(ch, c.audio_ch, c.last_kernel_size, bias = dtype.f32),
     )
 
     def forward(s, arm):
@@ -172,7 +106,7 @@ def frame_downsample(c):
     k = 2 * c.down_stride
     s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], causal = "zero")
     s = struct(
-        conv = conv3d(c.hidden, c.hidden, k, dtype.bf16),
+        conv = conv3d(c.hidden, c.hidden, k),
     )
 
     def forward(s, arm):
@@ -191,7 +125,7 @@ def frame_upsample(c):
     r = c.down_stride
     k2_dw = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
     s = struct(
-        phases = [conv3d(1, c.hidden, 2, dtype.bf16) for _ in range(r)],
+        phases = [conv3d(1, c.hidden, 2) for _ in range(r)],
     )
 
     def forward(s, arm):
@@ -208,22 +142,22 @@ def frame_upsample(c):
 
     return module(s, forward)
 
-def mimi_tf_layer(c, dt, kv_dt):
+def mimi_tf_layer(c):
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        attn_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        q = linear(dim, c.heads * hd, dt),
-        k = linear(dim, c.kv_heads * hd, dt),
-        v = linear(dim, c.kv_heads * hd, dt),
-        o = linear(c.heads * hd, dim, dt),
+        attn_norm = layernorm(dim, eps = c.eps),
+        q = linear(dim, c.heads * hd, group = "proj"),
+        k = linear(dim, c.kv_heads * hd, group = "proj"),
+        v = linear(dim, c.kv_heads * hd, group = "proj"),
+        o = linear(c.heads * hd, dim, group = "proj"),
         attn_scale = weight([dim], dtype.f32),
-        mlp_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        fc1 = linear(dim, c.inter, dt),
-        fc2 = linear(c.inter, dim, dt),
+        mlp_norm = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.inter, group = "proj"),
+        fc2 = linear(c.inter, dim, group = "proj"),
         mlp_scale = weight([dim], dtype.f32),
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        kv = state([tokens, 2, c.kv_heads, hd]),
     )
 
     def forward(s, y, arm, positions):
@@ -240,9 +174,9 @@ def mimi_tf_layer(c, dt, kv_dt):
 
     return module(s, forward)
 
-def mimi_transformer(c, dt, kv_dt):
+def mimi_transformer(c):
     s = struct(
-        layers = [mimi_tf_layer(c, dt, kv_dt) for _ in range(c.layers)],
+        layers = [mimi_tf_layer(c) for _ in range(c.layers)],
     )
 
     def forward(s, arm):
@@ -259,10 +193,10 @@ def mimi_transformer(c, dt, kv_dt):
 def mimi_quantizer(c):
     n_books = c.semantic_books + c.acoustic_books
     s = struct(
-        sem_in = linear(c.hidden, c.codebook_dim, dtype.bf16),
-        ac_in = linear(c.hidden, c.codebook_dim, dtype.bf16),
-        codes = embed(n_books * c.codebook_size, c.codebook_dim, dtype.bf16),
-        out_proj = linear(c.codebook_dim, 2 * c.hidden, dtype.bf16),
+        sem_in = linear(c.hidden, c.codebook_dim, group = "dense"),
+        ac_in = linear(c.hidden, c.codebook_dim, group = "dense"),
+        codes = embed(n_books * c.codebook_size, c.codebook_dim, group = "dense"),
+        out_proj = linear(c.codebook_dim, 2 * c.hidden, group = "dense"),
     )
 
     def forward(s, enc_arm, dec_arm):
@@ -277,17 +211,15 @@ def mimi_quantizer(c):
 
     return module(s, forward)
 
-# Root model: Mimi neural audio codec.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def mimi(c):
+    """The Mimi codec of dimensions `c`."""
     s = struct(
         encoder = seanet_encoder(c),
-        enc_tf = mimi_transformer(c, dt, deploy.kv),
+        enc_tf = mimi_transformer(c),
         downsample = frame_downsample(c),
         quantizer = mimi_quantizer(c),
         upsample = frame_upsample(c),
-        dec_tf = mimi_transformer(c, dt, deploy.kv),
+        dec_tf = mimi_transformer(c),
         decoder = seanet_decoder(c),
     )
 
@@ -303,7 +235,7 @@ def model(c, deploy):
             "audio.decode",
         ])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # State voxel arms contiguously before token arms (one capture unit per axis).
+        # Voxel arms contiguously before token arms (one capture unit per axis).
         s.encoder(reading("audio.encode"))
         s.downsample(reading("audio.downsample"))
         s.upsample(reading("audio.upsample"))
@@ -312,115 +244,46 @@ def model(c, deploy):
         s.quantizer(reading("quantize.encode"), reading("quantize.decode"))
         s.dec_tf(reading("decode.transformer"))
 
-    return module(s, forward)
+    def precisions(target):
+        return {"dense": compute(target)}
 
-def checkpoints(m):
-    c = m.spec
+    return program(s, forward, precisions = precisions)
 
-    def as_plane(name, shape):
-        return src(name).transmute(shape, stored(name))
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Mimi (`kyutai/mimi`).
+    "24khz": struct(
+        layers = 8,
+        vocab = 2048,
+        hidden = 512,
+        heads = 8,
+        kv_heads = 8,
+        head_dim = 64,
+        inter = 2048,
+        window = 250,
+        theta = 10000.0,
+        eps = 1e-5,
+        audio_ch = 1,
+        num_filters = 64,
+        ratios = [8, 6, 5, 4],
+        compress = 2,
+        kernel_size = 7,
+        last_kernel_size = 3,
+        res_kernel = 3,
+        codebook_dim = 256,
+        codebook_size = 2048,
+        semantic_books = 1,
+        acoustic_books = 31,
+        down_stride = 2,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def config(size = "24khz", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Mimi", SIZES, size, overrides = overrides)
 
-    def read_conv(reads, cv, stem, biased = True):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, as_plane(name, cv.w.shape))
-        if biased:
-            reads.read(cv.bias, stem + ".bias")
-
-    def read_tf(reads, tf, pfx):
-        for l, layer in enumerate(tf.layers):
-            lp = "{}layers.{}.".format(pfx, l)
-            read_ln(reads, layer.attn_norm, lp + "input_layernorm")
-            reads.read(layer.q, lp + "self_attn.q_proj.weight")
-            reads.read(layer.k, lp + "self_attn.k_proj.weight")
-            reads.read(layer.v, lp + "self_attn.v_proj.weight")
-            reads.read(layer.o, lp + "self_attn.o_proj.weight")
-            reads.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
-            read_ln(reads, layer.mlp_norm, lp + "post_attention_layernorm")
-            reads.read(layer.fc1, lp + "mlp.fc1.weight")
-            reads.read(layer.fc2, lp + "mlp.fc2.weight")
-            reads.read(layer.mlp_scale, lp + "mlp_layer_scale.scale")
-
-    def read(reads, m):
-        enc_ratios = list(reversed(c.ratios))
-        read_conv(reads, m.encoder.first, "encoder.layers.0.conv")
-        for i in range(len(enc_ratios)):
-            rb = 3 * i + 1
-            read_conv(reads, m.encoder.blocks[i].conv1, "encoder.layers.{}.block.1.conv".format(rb))
-            read_conv(reads, m.encoder.blocks[i].conv2, "encoder.layers.{}.block.3.conv".format(rb))
-            read_conv(reads, m.encoder.downs[i], "encoder.layers.{}.conv".format(3 * i + 3))
-        read_conv(reads, m.encoder.last, "encoder.layers.{}.conv".format(3 * len(enc_ratios) + 2))
-
-        read_tf(reads, m.enc_tf, "encoder_transformer.")
-        read_conv(reads, m.downsample.conv, "downsample.conv", biased = False)
-
-        sem = "quantizer.semantic_residual_vector_quantizer."
-        ac = "quantizer.acoustic_residual_vector_quantizer."
-        reads.read_expr(m.quantizer.sem_in, as_plane(sem + "input_proj.weight", [c.codebook_dim, c.hidden]))
-        reads.read_expr(m.quantizer.ac_in, as_plane(ac + "input_proj.weight", [c.codebook_dim, c.hidden]))
-        reads.read_expr(
-            m.quantizer.out_proj,
-            concat(0, [
-                as_plane(sem + "output_proj.weight", [c.hidden, c.codebook_dim]),
-                as_plane(ac + "output_proj.weight", [c.hidden, c.codebook_dim]),
-            ]),
-        )
-        books = [sem + "layers.{}.codebook".format(k) for k in range(c.semantic_books)]
-        books += [ac + "layers.{}.codebook".format(k) for k in range(c.acoustic_books)]
-        parts = []
-        for k, stem in enumerate(books):
-            usage = stem + ".cluster_usage"
-            inv_name = "mimi.usage.{}".format(k)
-            code_name = "mimi.codes.{}".format(k)
-            reads.push(tensor(inv_name, src(usage).transmute([c.codebook_size, 1], stored(usage)).unary("recip"), stored(usage), shape = [c.codebook_size, 1], internal = True))
-            reads.push(tensor(code_name, src(stem + ".embed_sum").scale_by(out(inv_name)), stored(usage), shape = [c.codebook_size, c.codebook_dim], internal = True))
-            parts.append(out(code_name))
-        want = encoding(m.quantizer.codes.dtype)
-        reads.push(tensor(m.quantizer.codes.name, concat(0, parts).cast(want), want, shape = m.quantizer.codes.shape))
-
-        up_w = "upsample.conv.weight"
-        r = c.down_stride
-        # [hidden, 1, 2*r] -> [r, hidden, 2] per-phase causal depthwise taps.
-        for p_idx, phase_cv in enumerate(m.upsample.phases):
-            reads.read_expr(
-                phase_cv.w,
-                src(up_w).permute([c.hidden, 2, r], [2, 0, 1], stored(up_w), flip = [2]).slice(0, p_idx, 1).transmute([c.hidden, 2], stored(up_w)),
-            )
-
-        read_tf(reads, m.dec_tf, "decoder_transformer.")
-
-        read_conv(reads, m.decoder.first, "decoder.layers.0.conv")
-        ch = c.num_filters
-        for _ in c.ratios:
-            ch = 2 * ch
-        for i, ratio in enumerate(c.ratios):
-            c_out = ch // 2
-            up_stem = "decoder.layers.{}.conv".format(3 * i + 2)
-            up_name = up_stem + ".weight"
-            reads.read_expr(
-                m.decoder.ups[i].w,
-                src(up_name).permute([ch, c_out, 2, ratio], [1, 3, 0, 2], stored(up_name), flip = [3]).transmute([c_out * ratio, 2 * ch], stored(up_name)),
-            )
-            reads.read_expr(m.decoder.ups[i].bias, src(up_stem + ".bias").gather(0, [o // ratio for o in range(ratio * c_out)]))
-            rb = 3 * i + 3
-            read_conv(reads, m.decoder.blocks[i].conv1, "decoder.layers.{}.block.1.conv".format(rb))
-            read_conv(reads, m.decoder.blocks[i].conv2, "decoder.layers.{}.block.3.conv".format(rb))
-            ch = c_out
-        read_conv(reads, m.decoder.last, "decoder.layers.{}.conv".format(3 * len(c.ratios) + 2))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("encoder_transformer.layers.0.self_attn.q_proj.weight") and has("quantizer.semantic_residual_vector_quantizer.output_proj.weight") and has("upsample.conv.weight"),
-            states = {
-                "hidden_size": c.hidden,
-                "num_hidden_layers": c.layers,
-                "codebook_size": c.codebook_size,
-                "codebook_dim": c.codebook_dim,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "24khz", **overrides):
+    """Mimi of the size `size` names (`SIZES`)."""
+    return mimi(config(size = size, **overrides))

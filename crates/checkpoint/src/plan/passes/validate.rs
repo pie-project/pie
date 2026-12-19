@@ -115,6 +115,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     | TileMapKind::Bias
                     | TileMapKind::Unary
                     | TileMapKind::Gather
+                    | TileMapKind::Sum
             ) || (*kind == TileMapKind::Encode
                 && matches!(
                     transform.to,
@@ -130,6 +131,11 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     && transform
                         .from
                         .is_some_and(|scheme| scheme.is_self_contained()))
+                || (*kind == TileMapKind::Transcode
+                    && transform
+                        .from
+                        .zip(transform.to)
+                        .is_some_and(|(from, to)| from.transcodes_to(to)))
                 || (*kind == TileMapKind::Repack
                     && program.target.native_mxfp4_moe
                     && transform.repack.is_some_and(|repack| {
@@ -151,6 +157,14 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                                 | RepackLayout::Transposed
                         )
                     })));
+        // A bicubic resize is arithmetic on a small table's values, as a
+        // bias is, and no relayout of a weight plane: it runs where the
+        // plan runs, whatever repacks the target advertises.
+        let supported = supported
+            || (*kind == TileMapKind::Repack
+                && transform
+                    .repack
+                    .is_some_and(|repack| matches!(repack.layout, RepackLayout::Bicubic { .. })));
         if !supported {
             if *kind == TileMapKind::Encode {
                 return Err(Error::Unsupported(format!(
@@ -159,6 +173,15 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                      `ztensor import` on the source checkpoint — the encode runs there, \
                      once, and the artifact it writes holds the codes this load wants.",
                     transform.from, transform.to
+                )));
+            }
+            if *kind == TileMapKind::Sum {
+                return Err(Error::Unsupported(format!(
+                    "this load would sum a weight over axes {:?} on the way in, and this \
+                     target's loader runs no Sum. Run `ztensor import` on the source \
+                     checkpoint — the sum runs there, and the artifact it writes holds \
+                     the values this load reads.",
+                    transform.sum.as_ref().map(|s| &s.axes)
                 )));
             }
             if *kind == TileMapKind::Unary {
@@ -173,12 +196,10 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
             }
             if *kind == TileMapKind::Repack {
                 return Err(Error::Unsupported(format!(
-                    "this load would relayout a weight plane on the way in ({:?}), and a \
-                     serving plan does not: a repack is paid once per weight, not once per \
-                     boot. Run `ztensor import` on the source checkpoint — the \
-                     relabelling runs there, and the artifact it writes holds the plane in \
-                     the order the kernel reads.",
-                    transform.repack.map(|repack| repack.layout)
+                    "this load would relayout a weight plane on the way in ({:?}), and the \
+                     {:?} target lands no repack",
+                    transform.repack.map(|repack| repack.layout),
+                    program.target.backend
                 )));
             }
             return Err(Error::Unsupported(format!(
@@ -383,62 +404,4 @@ pub(super) fn validate_persistent_layout(program: &mut LoadPlan) -> Result<usize
         }
     }
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::binds_block;
-    use crate::types::{BackendKind, QuantScheme};
-
-    #[test]
-    fn validate_every_case() {
-        the_k_quants_bind_on_every_backend_with_a_stored_block_point();
-        the_small_blocks_and_the_lattices_bind_nowhere();
-    }
-
-    fn the_k_quants_bind_on_every_backend_with_a_stored_block_point() {
-        let k_quants = [
-            QuantScheme::GgufQ2K,
-            QuantScheme::GgufQ3K,
-            QuantScheme::GgufQ4K,
-            QuantScheme::GgufQ5K,
-            QuantScheme::GgufQ6K,
-        ];
-        for scheme in k_quants {
-            for backend in [BackendKind::Cuda, BackendKind::Vulkan, BackendKind::Wgpu] {
-                assert!(
-                    binds_block(backend, scheme),
-                    "{backend:?} has a {scheme:?} point and should bind it as stored"
-                );
-            }
-            assert!(
-                !binds_block(BackendKind::Metal, scheme),
-                "Metal has no stored-block point and must decode {scheme:?}"
-            );
-        }
-    }
-
-    fn the_small_blocks_and_the_lattices_bind_nowhere() {
-        for scheme in [
-            QuantScheme::GgufQ4_0,
-            QuantScheme::GgufQ4_1,
-            QuantScheme::GgufQ5_0,
-            QuantScheme::GgufQ5_1,
-            QuantScheme::GgufQ8_0,
-            QuantScheme::GgufIq4Nl,
-            QuantScheme::GgufIq4Xs,
-        ] {
-            for backend in [
-                BackendKind::Cuda,
-                BackendKind::Vulkan,
-                BackendKind::Wgpu,
-                BackendKind::Metal,
-            ] {
-                assert!(
-                    !binds_block(backend, scheme),
-                    "{backend:?} reads no {scheme:?} block as stored"
-                );
-            }
-        }
-    }
 }

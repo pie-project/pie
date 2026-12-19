@@ -2,9 +2,7 @@
 //! submitting and settling frames, and the guest program plane around them.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
@@ -25,7 +23,7 @@ use crate::program::{Place, Programs, Refusal};
 use crate::serve::{Boot, Clips, Landed, Lane, Media, Seated, Serve, Shell, StepView};
 use crate::settle::Done;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 /// A step fired and not yet read: each lane's readout policy, and its rows
 /// once the host has them.
@@ -1110,6 +1108,7 @@ where
             ordinal,
             frames_in_flight,
             steps,
+            contract,
         } = request;
 
         if ordinal > 0 {
@@ -1124,7 +1123,10 @@ where
                 B::KIND
             )));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
         let patches = patch_ladder(&trace, &budgets);
         let voxels = poem_compiler::VoxelLadder::of(
@@ -1292,14 +1294,12 @@ where
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: 0,
             },
             has_lora: true,
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
 
             ports: B::ports(),
             geometry: GeometryClass::DeviceGeometry,
@@ -1312,6 +1312,7 @@ where
             // The prompt scans land the state as of rows inside a lane, a
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),

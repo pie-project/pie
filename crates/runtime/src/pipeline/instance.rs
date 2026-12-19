@@ -61,7 +61,7 @@ pub struct LaneBinding {
     pub switches: Vec<(String, String)>,
     pub group: Option<u32>,
     pub inputs: Vec<InputBinding>,
-    pub media: Vec<std::sync::Arc<media::front::EncodedSpan>>,
+    pub media: Vec<crate::pipeline::media::Bound>,
 }
 
 /// A channel bound to model input `id`: its rows (row input) or clip (voxel input).

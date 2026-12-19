@@ -38,8 +38,9 @@ use super::streamed::{bits_of, direct_wide, msl_type, wire_dtype};
 use crate::codegen::alias::AliasTable;
 use crate::codegen::fault::FUSED_GEOMETRY_MISMATCH;
 use crate::codegen::op_view::{OpView, reads_readout_plane, result_bases};
+use crate::codegen::rows::{Along, is_elementwise, per_row, plane_of, same_plane, single};
 use crate::codegen::slots::Slots;
-use crate::plan::{CompiledStage, Dimension, LibraryOp, RegionKind, SymbolicType};
+use crate::plan::{CompiledStage, LibraryOp, RegionKind, SymbolicType};
 
 /// The values of a stage read where they lie, by the node computing each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -241,7 +242,7 @@ impl Rows {
             let own = wire_dtype(types, value).unwrap_or(0);
             let _ = writeln!(
                 text,
-                "inline {} m4_r{node}(const thread M4Rows& e, uint row, uint col) {{",
+                "inline {} m4_r\u{1}n{node}(const thread M4Rows& e, uint row, uint col) {{",
                 msl_type(own)
             );
             if op.tag == tags::OUTPUT {
@@ -257,17 +258,21 @@ impl Rows {
                 "  const device M1ValueDesc* descriptors = e.descriptors;\n  \
                  const device M1OpParams* lane_params = e.lane_params;\n  \
                  device uchar* scratch = e.scratch;\n  \
-                 const device uint* offsets = e.offsets;\n",
+                 const device uint* offsets = e.offsets;\n  \
+                 const device uint* region_refs = e.region_refs;\n",
             );
             let _ = writeln!(
                 text,
-                "  const uint i = row * descriptors[{value}].last + col;"
+                "  const uint i = row * descriptors[\u{1}v{value}].last + col;"
             );
             let mut regs: BTreeMap<u32, String> = BTreeMap::new();
             for read in op.reads() {
                 if let Some(from) = self.read_in_place(read) {
                     let dtype = wire_dtype(types, read).unwrap_or(0);
-                    regs.insert(read, bits_of(dtype, &format!("m4_r{from}(e, row, col)")));
+                    regs.insert(
+                        read,
+                        bits_of(dtype, &format!("m4_r\u{1}n{from}(e, row, col)")),
+                    );
                 }
             }
             let row_scalar = (op.tag == tags::BROADCAST)
@@ -289,20 +294,20 @@ impl Rows {
                 };
                 let _ = writeln!(
                     text,
-                    "  return {load}(scratch + offsets[{}], {index}, {dtype}u);\n}}",
+                    "  return {load}(scratch + offsets[\u{1}v{}], {index}, {dtype}u);\n}}",
                     stored(source)
                 );
                 continue;
             }
             let slots = Slots::of(op, value, |read| {
-                format!("scratch + offsets[{}]", stored(read))
+                format!("scratch + offsets[\u{1}v{}]", stored(read))
             });
             let code = direct_wide(op, node, value, &slots, types, &AliasTable::new(), &regs)
                 .expect("a node read where it lies is one the direct pass computes");
             for line in code.pre.lines() {
                 // The direct pass names its own result's bytes: this one has
                 // none.
-                if line.contains(&format!("po0_{node} ")) {
+                if line.contains(&format!("po0_\u{1}n{node} ")) {
                     continue;
                 }
                 let _ = writeln!(text, "{line}");
@@ -311,16 +316,16 @@ impl Rows {
             for line in code.compute.lines() {
                 let _ = writeln!(text, "  {line}");
             }
-            let _ = writeln!(text, "  return v_{node};\n}}");
+            let _ = writeln!(text, "  return v_\u{1}n{node};\n}}");
         }
         for &node in loads {
             let value = bases[node];
             let own = wire_dtype(types, value).unwrap_or(0);
             let _ = writeln!(
                 text,
-                "struct M4Load{node} {{\n  M4Rows e;\n  uint bits(uint row, uint at) const {{ \
+                "struct M4Load\u{1}n{node} {{\n  M4Rows e;\n  uint bits(uint row, uint at) const {{ \
                  return {}; }}\n}};",
-                bits_of(own, &format!("m4_r{node}(e, row, at)"))
+                bits_of(own, &format!("m4_r\u{1}n{node}(e, row, at)"))
             );
         }
         text
@@ -333,12 +338,12 @@ impl Rows {
     pub fn kernel_lines(&self, stage: &CompiledStage, chain: &[usize]) -> String {
         let mut text = String::from(
             "  const M4Rows m4_rows = {scratch, offsets, descriptors, lane_params, logits, \
-             row_indices, row_meta.offset};\n",
+             row_indices, row_meta.offset, region_refs};\n",
         );
         for plane in self.planes(stage, chain) {
             let _ = writeln!(
                 text,
-                "  {{ const M1ValueDesc rd = descriptors[{plane}]; const uint rv = layout->vocab; \
+                "  {{ const M1ValueDesc rd = descriptors[\u{1}v{plane}]; const uint rv = layout->vocab; \
                  const uint rw = rd.last == 0u ? rv : rd.last;\n    \
                  if (rv == 0u || rw == 0u || rv < rw || rd.len % rw != 0u || rd.len / rw > \
                  row_meta.count) {{ if (m4_group.x == 0u && m3_tid == 0u) m1_fault(status, \
@@ -347,69 +352,6 @@ impl Rows {
         }
         text
     }
-}
-
-/// Where a broadcast's source lies along its result's row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Along {
-    /// One value a row.
-    Row,
-    /// One value for every row.
-    One,
-}
-
-/// How `source`, broadcast to the `[rows, width]` plane `result`, lies
-/// along it, where it is a row's value or one: its dims, padded to two
-/// with trailing ones as a broadcast aligns them, `[rows, 1]` or `[1, 1]`.
-fn per_row(types: &[SymbolicType], source: u32, result: u32) -> Option<Along> {
-    let source = types.get(source as usize)?;
-    let (rows, _) = plane_of(types.get(result as usize)?)?;
-    let one = Dimension::Static(1);
-    let dims: Vec<Dimension> = match source.dims.len() {
-        0 => alloc::vec![one, one],
-        1 => alloc::vec![source.dims[0], one],
-        2 => source.dims.clone(),
-        _ => return None,
-    };
-    match (dims[0], dims[1]) {
-        (first, last) if last == one && first == one && rows != one => Some(Along::One),
-        (first, last) if last == one && same_rows(first, rows) => Some(Along::Row),
-        _ => None,
-    }
-}
-
-/// A value's rows and the elements of a row, where it is a plane of rows
-/// more than one element wide.
-fn plane_of(ty: &SymbolicType) -> Option<(Dimension, u32)> {
-    match ty.dims[..] {
-        [rows, Dimension::Static(width)] if width > 1 => Some((rows, width)),
-        _ => None,
-    }
-}
-
-/// Whether two row counts are one: equal, or one of them the bind's.
-fn same_rows(a: Dimension, b: Dimension) -> bool {
-    a == b || matches!(a, Dimension::Symbolic(_)) || matches!(b, Dimension::Symbolic(_))
-}
-
-/// Whether `value` is a plane of the same rows and row as `of`.
-fn same_plane(types: &[SymbolicType], value: u32, of: u32) -> bool {
-    let (Some(a), Some(b)) = (
-        types.get(value as usize).and_then(plane_of),
-        types.get(of as usize).and_then(plane_of),
-    ) else {
-        return false;
-    };
-    a.1 == b.1 && same_rows(a.0, b.0)
-}
-
-/// Whether `value` holds one element.
-fn single(types: &[SymbolicType], value: u32) -> bool {
-    types.get(value as usize).is_some_and(|ty| {
-        ty.dims
-            .iter()
-            .all(|&dimension| dimension == Dimension::Static(1))
-    })
 }
 
 /// Whether `op`, its result `value`, can be computed where it is read: a
@@ -425,7 +367,10 @@ fn computes_in_place(
     let Some(ty) = types.get(value as usize) else {
         return false;
     };
-    if op.results != 1 || plane_of(ty).is_none() || !matches!(ty.dtype, Dtype::F32 | Dtype::Bool) {
+    if op.results != 1
+        || plane_of(&ty.dims).is_none()
+        || !matches!(ty.dtype, Dtype::F32 | Dtype::Bool)
+    {
         return false;
     }
     let operands_fit = || {
@@ -435,34 +380,7 @@ fn computes_in_place(
     };
     match op.tag {
         tags::OUTPUT => ty.dtype == Dtype::F32 && reads_readout_plane(stage, op, value),
-        tags::EXP
-        | tags::LOG
-        | tags::RECIP
-        | tags::SIN
-        | tags::COS
-        | tags::SQRT
-        | tags::RSQRT
-        | tags::NEG
-        | tags::ABS
-        | tags::SIGN
-        | tags::CAST
-        | tags::ADD
-        | tags::SUB
-        | tags::MUL
-        | tags::DIV
-        | tags::MAX_ELEM
-        | tags::MIN_ELEM
-        | tags::REM
-        | tags::GT
-        | tags::GE
-        | tags::EQ
-        | tags::NE
-        | tags::LT
-        | tags::LE
-        | tags::AND
-        | tags::OR
-        | tags::NOT
-        | tags::SELECT => operands_fit(),
+        tag if is_elementwise(tag) => operands_fit(),
         tags::RESHAPE => op
             .args
             .first()

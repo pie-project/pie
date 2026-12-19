@@ -311,7 +311,7 @@ impl Reading {
             host[k]
                 .as_array()
                 .cloned()
-                .ok_or_else(|| format!("host.json: no `{k}` (compiled by an older build?)"))
+                .ok_or_else(|| format!("host.json: no `{k}`"))
         };
         let classes = list("classes")?
             .iter()
@@ -516,8 +516,7 @@ impl Reading {
 
     /// The reading's trace: the catalog model the program was compiled from.
     pub fn trace(&self) -> R<Trace> {
-        Ok(poem_compiler::catalog::repository()
-            .parse(&self.model)
+        Ok(poem_compiler::catalog::parse(&self.model)
             .ok_or_else(|| format!("no catalog model {}", self.model))?
             .trace(poem_ir::Platform::Cerebras))
     }
@@ -1887,20 +1886,63 @@ pub struct Denoise {
 }
 
 impl Denoise {
-    /// `steps` steps of the schedule the poem states for `model` over `image_rows` rows.
-    pub fn of(model: &str, steps: u32, image_rows: Option<u32>) -> R<Denoise> {
-        let facts = poem_compiler::catalog::repository()
-            .parse(model)
-            .ok_or_else(|| format!("no catalog model {model}"))?
-            .try_generative()
-            .map_err(|e| format!("{model}: {e:?}"))?
-            .ok_or_else(|| format!("{model} states no generative facts"))?;
-        let s = facts
-            .schedule
-            .ok_or_else(|| format!("{model} states no schedule"))?;
+    /// `steps` steps of the schedule `trace` computes in its `schedule`
+    /// reading over a latent of `latent_cells` cells, run on the host: its
+    /// `sigmas` row's first `steps` columns and the terminal 0 past them, and
+    /// the step count its `timesteps` row scales them by.
+    pub fn of(trace: &Trace, steps: u32, latent_cells: u32) -> R<Denoise> {
+        let out = |name: &str| {
+            (trace.outputs.iter())
+                .find(|o| o.name == name)
+                .map(|o| o.value)
+                .ok_or_else(|| format!("`{}` reads out no `{name}`", trace.name))
+        };
+        let (sigmas, timesteps) = (out("sigmas")?, out("timesteps")?);
+        let word =
+            (trace.facts).word(&poem_ir::Request::new(1, false).switched("reading", "schedule"));
+        let step = StreamStep {
+            lanes: vec![StreamLane {
+                word,
+                rows: 1,
+                clip: None,
+            }],
+            inputs: vec![
+                ("steps", vec![steps as f32]),
+                ("latent_cells", vec![latent_cells as f32]),
+            ],
+            tokens: Vec::new(),
+        };
+        let got = Forward::host(trace.clone()).stream_values(&step, &[], &[sigmas, timesteps])?;
+        let row = |value: ValueId| match got.iter().rev().find(|c| c.value == value) {
+            Some(Captured {
+                rows: 1,
+                values: Values::F32(v),
+                ..
+            }) => Ok(v.clone()),
+            _ => Err(format!("`{}`'s schedule is no f32 row", trace.name)),
+        };
+        let (sigmas, timesteps) = (row(sigmas)?, row(timesteps)?);
+        let n = steps as usize;
+        if n == 0 || n >= sigmas.len() {
+            return Err(format!(
+                "{steps} steps do not fit a schedule of {}",
+                sigmas.len()
+            ));
+        }
+        // The step count is the first timestep over the first sigma: a
+        // schedule starting at no noise, or with no timestep, states none.
+        let (Some(&t0), s0) = (timesteps.first(), sigmas[0]) else {
+            return Err(format!("`{}`'s schedule reads out no timestep", trace.name));
+        };
+        if s0 == 0.0 || t0 == 0.0 || !(t0 / s0).is_finite() {
+            return Err(format!(
+                "`{}`'s schedule starts at timestep {t0} over sigma {s0}: no step count",
+                trace.name
+            ));
+        }
         Ok(Denoise {
-            sigmas: s.flow_sigmas(steps, image_rows)?,
-            train_steps: s.train_steps.max(1),
+            sigmas: sigmas[..=n].to_vec(),
+            train_steps: (t0 / s0).round() as u32,
             latent: "latents".into(),
             timestep: "timestep".into(),
             velocity: "velocity".into(),
@@ -1977,128 +2019,6 @@ mod held_tests {
         assert!(e(r.pages_held(&[0, 1, 2])).contains("3 entries for 2 lane slots of 3 pages"));
         assert!(e(r.pages_held(&[0, 1, 2, 2, 3, 2])).contains("page 3 (lane slot 1, entry 1)"));
         assert!(e(r.position_held(500)).contains("position 500"));
-    }
-
-    #[test]
-    fn a_bands_backs_read_as_one_rectangle_cut_as_each_alone() {
-        // a 128² denoise's backs: 1 x 64 strips every third column in four bands, a lone 3 x 2 back
-        let back = |x: i32, y: i32, w: i32, h: i32, len: usize| Back {
-            sym: "hout".into(),
-            x,
-            y,
-            w,
-            h,
-            len,
-            rows: Vec::new(),
-            parts: Vec::new(),
-        };
-        let mut d2h: Vec<Back> = Vec::new();
-        for x in (2..384).step_by(3) {
-            for y in [64, 192, 320, 448] {
-                d2h.push(back(x, y, 1, 64, 1));
-            }
-        }
-        d2h.push(back(5, 600, 3, 2, 2));
-        let reads = packs(&d2h, true);
-        assert_eq!(reads.len(), 5);
-        let mut seen = vec![0; d2h.len()];
-        // each PE's word k: its place and k, as a read of the rectangle returns them
-        let word = |x: i32, y: i32, k: usize| (y as u32) << 16 | (x as u32) << 4 | k as u32;
-        for (rect, members) in &reads {
-            let len = d2h[members[0]].len;
-            let mut out = Vec::new();
-            for y in rect.y..rect.y + rect.h {
-                for x in rect.x..rect.x + rect.w {
-                    out.extend((0..len).map(|k| word(x, y, k)));
-                }
-            }
-            for &i in members {
-                let b = &d2h[i];
-                let mut alone = Vec::new();
-                for y in b.y..b.y + b.h {
-                    for x in b.x..b.x + b.w {
-                        alone.extend((0..b.len).map(|k| word(x, y, k)));
-                    }
-                }
-                assert_eq!(cut(&out, *rect, b), alone);
-                seen[i] += 1;
-            }
-        }
-        assert!(seen.iter().all(|&n| n == 1));
-    }
-
-    #[test]
-    fn a_stream_programs_backs_are_read_without_the_pes_between_them() {
-        // a stream program's readout: one PE a row in columns 7, 9 and 11, weight PEs (no `hout`)
-        // between them; the PEs read are the backs' alone, a column's strip a read
-        let mut d2h: Vec<Back> = Vec::new();
-        for y in 1..65 {
-            for x in [7, 9, 11] {
-                d2h.push(Back {
-                    sym: "hout".into(),
-                    x,
-                    y,
-                    w: 1,
-                    h: 1,
-                    len: 32,
-                    rows: Vec::new(),
-                    parts: Vec::new(),
-                });
-            }
-        }
-        let reads = packs(&d2h, false);
-        assert_eq!(reads.len(), 3);
-        let mut seen = vec![0; d2h.len()];
-        for (rect, members) in &reads {
-            assert_eq!((rect.w, rect.h, rect.y), (1, 64, 1));
-            for &i in members {
-                assert_eq!(d2h[i].x, rect.x);
-                seen[i] += 1;
-            }
-        }
-        assert!(seen.iter().all(|&n| n == 1));
-    }
-
-    #[test]
-    fn a_kept_arrays_write_is_its_changed_columns_words() {
-        // a 1024² latent band: word 0 at columns 1 and 2 of each three, words 1-8 at column 2; then
-        // a step's change
-        let (w, h, len) = (12, 3, 9);
-        let mut old = vec![0u32; w * h * len];
-        let mut new = old.clone();
-        for y in 0..h {
-            for x in 0..w {
-                let at = (y * w + x) * len;
-                if x % 3 != 0 {
-                    old[at] = 1;
-                    new[at] = 2;
-                }
-                if x % 3 == 2 {
-                    for i in 1..len {
-                        old[at + i] = 10;
-                        new[at + i] = 20 + i as u32;
-                    }
-                }
-            }
-        }
-        let plan = kept_writes(&old, &new, w, h, len).expect("a plan");
-        let kw = |x, w, n| KeptWrite { x, w, n };
-        assert_eq!(plan, vec![kw(1, 10, 1), kw(2, 10, 9)]);
-        // the words it sends make `old` `new`
-        let mut dev = old.clone();
-        for k in &plan {
-            for y in 0..h {
-                for x in k.x..k.x + k.w {
-                    let at = (y * w + x) * len;
-                    dev[at..at + k.n].copy_from_slice(&new[at..at + k.n]);
-                }
-            }
-        }
-        assert_eq!(dev, new);
-        // nothing changed: no writes; everything: the whole rectangle's
-        assert_eq!(kept_writes(&new, &new, w, h, len), Some(Vec::new()));
-        let all: Vec<u32> = new.iter().map(|x| x + 1).collect();
-        assert_eq!(kept_writes(&new, &all, w, h, len), None);
     }
 
     #[test]

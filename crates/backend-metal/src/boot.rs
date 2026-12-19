@@ -85,7 +85,7 @@ mod tests {
 
     fn a_boot_document_that_says_nothing_about_this_engine_still_opens() {
         assert!(open(b"", nothing).is_ok());
-        assert!(open(b"[model]\nid = \"qwen35-d0.8b\"\n", nothing).is_ok());
+        assert!(open(b"[model]\nid = \"qwen35(size=d0p8b)\"\n", nothing).is_ok());
     }
 
     fn a_boot_document_that_is_not_toml_is_refused_at_the_door() {

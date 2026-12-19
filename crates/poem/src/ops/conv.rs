@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, TimePad};
+use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, Tiling, TimePad};
 
 fn grid_ty() -> Ty {
     Ty::Tensor {
@@ -24,11 +24,22 @@ pub(super) fn expect_voxels(what: &str, x: &Value) {
     );
 }
 
+/// `rows` scaled by `num / den`, the product reduced before it is held: a
+/// stem's share times a deep stage's windows' outgrows a `u32` unreduced.
 fn scaled(rows: Dim, (num, den): (u32, u32)) -> Dim {
     let (n, d) = rows
         .voxel_scale()
         .unwrap_or_else(|| panic!("{rows:?} is not a voxel row count"));
-    Dim::voxels_scaled(n * num, d * den)
+    let (n, d) = (u64::from(n) * u64::from(num), u64::from(d) * u64::from(den));
+    let (mut a, mut b) = (n, d);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let held = |v: u64| {
+        u32::try_from(v / a)
+            .unwrap_or_else(|_| panic!("a voxel scale of {n}/{d} outgrows its reduction"))
+    };
+    Dim::voxels_scaled(held(n), held(d))
 }
 
 fn volume(r: [u32; 3]) -> u32 {
@@ -433,6 +444,109 @@ pub fn avg_down(x: &Value, grid: &Value, factor: [u32; 3], group: u32) -> (Value
         &[x, grid, &y_grid],
     );
     (y, y_grid)
+}
+
+/// Each channel's largest value over each `factor` block of `x`'s rows on
+/// `grid`, the channels kept: [`avg_down`]'s box, a max in place of its mean
+/// and no fold of the block into channels.
+#[must_use]
+pub fn max_down(x: &Value, grid: &Value, factor: [u32; 3]) -> (Value, Value) {
+    expect_voxels("`conv::max_down`'s input", x);
+    expect_grid("`conv::max_down`'s grid", grid);
+    assert!(
+        volume(factor) > 0,
+        "a max-down block of {factor:?} is empty"
+    );
+    let rule = GridRule::AvgDown { factor };
+    let rec = x.rec();
+    let y_grid = self::grid(grid, rule);
+    let y = rec.fresh(tensor(
+        scaled(x.rows(), rule.row_scale()),
+        x.width(),
+        x.dtype(),
+    ));
+    rec.push(
+        Conv::MaxDown {
+            x: x.id(),
+            grid: grid.id(),
+            factor,
+            y_grid: y_grid.id(),
+            y: y.id(),
+        },
+        &[x, grid, &y_grid],
+    );
+    (y, y_grid)
+}
+
+fn tiling(what: &str, window: [u32; 2], share: [u32; 2]) -> Tiling {
+    assert!(
+        share[0] > 0 && share[1] > 0,
+        "{what}'s share of {}/{} is empty",
+        share[0],
+        share[1]
+    );
+    Tiling {
+        size: window,
+        share,
+    }
+}
+
+/// `x`'s rows on `grid` laid out window-major, each frame tiled into
+/// `window` windows (rows by columns; an axis of 0 spans the axis) and
+/// padded at its bottom and right with rows of zeros to whole windows, and
+/// the windows' row bounds (`[.., 1]` i32, its tail repeating the last
+/// bound): the segments `attn::dense` or `attn::ragged` attend within. A
+/// padded clip holds at most `share` (`num / den`) of its rows, the share its
+/// rows are carved at; a fire past it is refused.
+#[must_use]
+pub fn windows(x: &Value, grid: &Value, window: [u32; 2], share: [u32; 2]) -> (Value, Value) {
+    expect_voxels("`conv::windows`'s input", x);
+    expect_grid("`conv::windows`'s grid", grid);
+    let tiling = tiling("`conv::windows`", window, share);
+    let rec = x.rec();
+    let rows = scaled(x.rows(), tiling.row_scale());
+    let y = rec.fresh(tensor(rows, x.width(), x.dtype()));
+    // (one bound a window and one past the last: a window is at least a
+    // row, so twice the padded rows hold them)
+    let bounds = scaled(x.rows(), (2 * share[0], share[1]));
+    let indptr = rec.fresh(tensor(bounds, 1u64, Dtype::I32));
+    rec.push(
+        Conv::Windows {
+            x: x.id(),
+            grid: grid.id(),
+            tiling,
+            y: y.id(),
+            indptr: indptr.id(),
+        },
+        &[x, grid],
+    );
+    (y, indptr)
+}
+
+/// [`windows`]'s inverse: `x`'s window-major rows (`windows` of the same
+/// `window` and `share` over `grid`) back on `grid`'s rows, the padding
+/// dropped.
+#[must_use]
+pub fn unwindows(x: &Value, grid: &Value, window: [u32; 2], share: [u32; 2]) -> Value {
+    expect_voxels("`conv::unwindows`'s input", x);
+    expect_grid("`conv::unwindows`'s grid", grid);
+    let tiling = tiling("`conv::unwindows`", window, share);
+    let rec = x.rec();
+    let y = rec.fresh(tensor(
+        scaled(x.rows(), (share[1], share[0])),
+        x.width(),
+        x.dtype(),
+    ));
+    rec.push(
+        Conv::Unwindows {
+            x: x.id(),
+            grid: grid.id(),
+            tiling,
+            y: y.id(),
+        },
+        &[x, grid],
+    );
+    y
 }
 
 #[must_use]

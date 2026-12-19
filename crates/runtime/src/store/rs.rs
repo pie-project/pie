@@ -896,13 +896,6 @@ impl RsStore {
         }
     }
 
-    /// The disk rows parked state holds.
-    #[must_use]
-    #[cfg(test)]
-    pub fn disk_rows(&self) -> usize {
-        self.disk.as_ref().map_or(0, |disk| disk.rows.len())
-    }
-
     /// The refs of an off-device row (a host row, or a disk row), by shape.
     fn row_refs(&self, id: RsSlotId) -> Vec<(::engine::chunk::ShapeId, Vec<u32>)> {
         if self.is_disk(id) {

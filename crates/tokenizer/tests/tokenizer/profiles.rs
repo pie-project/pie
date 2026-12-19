@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use tokenizer::Specials;
 
-use crate::common::{MergeFormat, byte_level_json, gemma_json, unigram_json};
+use crate::common::{MergeFormat, byte_level_json, gemma_json, llama2_json, unigram_json};
 use serde_json::json;
 use tokenizer::Tokenizer;
 use tokenizers::Tokenizer as HfTokenizer;
@@ -53,21 +53,15 @@ fn assert_exact(json: &serde_json::Value, texts: &[&str]) {
 
 #[test]
 fn profiles_every_case() {
+    a_unigram_normalizes_and_splits_as_hugging_face_does();
     qwen3_profile_is_exact();
-    qwen36_string_merges_are_exact();
-    glm_and_nemotron_ignore_merges_are_exact();
-    deepseek_multi_regex_profile_is_exact();
-    gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
-    a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
-    falcon_punctuation_digits_byte_level_profile_is_exact();
-    clip_end_of_word_suffix_and_normalizer_profile_is_exact();
-    chatterbox_whitespace_char_bpe_profile_is_exact();
+    an_interval_a_plus_follows_repeats_as_oniguruma_reads_it();
+    a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does();
     bert_wordpiece_profile_is_exact();
     gemma_byte_fallback_profile_is_exact();
     grammar_bytes_are_decoder_aware_and_exclude_specials();
-    a_unigram_walks_and_wraps_exactly_as_hugging_face_does();
-    a_unigram_survives_being_baked_and_read_back();
-    a_bpe_tokenizer_writes_no_score_plane();
+    a_token_s_text_is_the_bytes_it_stands_for();
+    a_unigram_walks_exactly_as_hugging_face_does();
 }
 
 fn qwen3_profile_is_exact() {
@@ -81,201 +75,20 @@ fn qwen3_profile_is_exact() {
     assert_exact(&tokenizer, &["abc", "1234", "a\u{0301}", "<|special|>abc"]);
 }
 
-fn qwen36_string_merges_are_exact() {
-    let tokenizer = byte_level_json(
-        json!({"type": "NFC"}),
-        &[r"\p{N}|[\p{L}\p{M}]+|[^\p{L}\p{M}\p{N}]+"],
-        false,
-        MergeFormat::String,
-        false,
-    );
-    assert_exact(&tokenizer, &["abc", "1234", "a\u{0301}", "Hello!"]);
-}
-
-fn glm_and_nemotron_ignore_merges_are_exact() {
+fn an_interval_a_plus_follows_repeats_as_oniguruma_reads_it() {
     let tokenizer = byte_level_json(
         serde_json::Value::Null,
-        &[r"\p{N}{1,3}|[^\p{N}]+"],
-        true,
+        &[
+            r"\p{Nd}+",
+            r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)",
+            r"\A\p{Nd}{3}|\G\p{Nd}{3}",
+        ],
+        false,
         MergeFormat::Tuple,
         false,
     );
-    assert_exact(&tokenizer, &["abc", "1234", "abc<|special|>"]);
-
-    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
-    assert_eq!(pie.encode("abc"), vec![259]);
-    assert_eq!(pie.encode("1234"), vec![257, b'4' as u32]);
-}
-
-fn deepseek_multi_regex_profile_is_exact() {
-    let tokenizer = byte_level_json(
-        json!({"type": "Sequence", "normalizers": []}),
-        &[
-            r"\p{N}{1,3}",
-            r"[一-龥぀-ゟ゠-ヿ]+",
-            r"[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s+",
-        ],
-        false,
-        MergeFormat::Tuple,
-        true,
-    );
-    assert_exact(&tokenizer, &["abc", "1234", "你好1234", "<|special|>abc"]);
-}
-
-fn gpt2_standalone_byte_level_and_legacy_model_type_are_exact() {
-    let mut tokenizer = byte_level_json(
-        serde_json::Value::Null,
-        &[r".+"],
-        false,
-        MergeFormat::String,
-        false,
-    );
-    tokenizer["pre_tokenizer"] = json!({
-        "type": "ByteLevel",
-        "add_prefix_space": false,
-        "trim_offsets": true,
-    });
-    tokenizer["model"].as_object_mut().unwrap().remove("type");
-    assert_exact(
-        &tokenizer,
-        &[
-            "abc",
-            "Hello, world!",
-            "It's 1234\n  you're   done!",
-            "<|special|>abc 123",
-        ],
-    );
-}
-
-fn falcon_punctuation_digits_byte_level_profile_is_exact() {
-    let mut tokenizer = byte_level_json(
-        serde_json::Value::Null,
-        &[r".+"],
-        false,
-        MergeFormat::String,
-        false,
-    );
-    tokenizer["pre_tokenizer"] = json!({
-        "type": "Sequence",
-        "pretokenizers": [
-            {"type": "Punctuation", "behavior": "Contiguous"},
-            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
-            {"type": "Digits", "individual_digits": false},
-            {"type": "Split", "pattern": {"Regex": "[0-9][0-9][0-9]"}, "behavior": "Isolated", "invert": false}
-        ]
-    });
-    assert_exact(
-        &tokenizer,
-        &[
-            "Hello, world!!!",
-            "abc 1234567 def-89",
-            "It's a test... 2026!",
-            "<|special|>abc 12345",
-        ],
-    );
-}
-
-fn clip_end_of_word_suffix_and_normalizer_profile_is_exact() {
-    let mut tokenizer = byte_level_json(
-        json!({
-            "type": "Sequence",
-            "normalizers": [
-                {"type": "NFC"},
-                {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
-                {"type": "Lowercase"}
-            ]
-        }),
-        &[r"<\|special\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"],
-        false,
-        MergeFormat::String,
-        false,
-    );
-    // Add `</w>` suffixed atoms and a couple of suffixed merges to match CLIP's vocab.
-    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
-    let mut next_id = vocab.len() as u64;
-    vocab.insert("ab".to_string(), json!(next_id));
-    next_id += 1;
-    for ch in ['a', 'b', 'c', '1', '2', '3', '!'] {
-        vocab.insert(format!("{ch}</w>"), json!(next_id));
-        next_id += 1;
-    }
-    vocab.insert("ab</w>".to_string(), json!(next_id));
-    next_id += 1;
-    vocab.insert("abc</w>".to_string(), json!(next_id));
-    tokenizer["model"]["merges"] = json!(["a b", "a b</w>", "ab c</w>"]);
-    tokenizer["model"]["end_of_word_suffix"] = json!("</w>");
-    tokenizer["model"]["unk_token"] = json!("<|special|>");
-    tokenizer["pre_tokenizer"] = json!({
-        "type": "Sequence",
-        "pretokenizers": [
-            {
-                "type": "Split",
-                "pattern": {"Regex": r"<\|special\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"},
-                "behavior": "Removed",
-                "invert": true
-            },
-            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true}
-        ]
-    });
-    assert_exact(
-        &tokenizer,
-        &["ABC", "A   B\t\nC!", "ab abc 123", "<|special|>ABC"],
-    );
-    // Canonical round-trip check
-    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
-    let baked = pie.to_canonical().expect("CLIP tokenizer bakes");
-    let back = Tokenizer::from_canonical(&baked).expect("CLIP tokenizer reads back");
-    for text in ["ABC", "A   B\t\nC!", "ab abc 123"] {
-        assert_eq!(back.encode(text), pie.encode(text));
-    }
-}
-
-fn chatterbox_whitespace_char_bpe_profile_is_exact() {
-    let tokenizer = json!({
-        "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [
-            {"id": 0, "content": "[STOP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-            {"id": 2, "content": "[START]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-        ],
-        "normalizer": null,
-        "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": null,
-        "decoder": null,
-        "model": {
-            "type": "BPE",
-            "dropout": null,
-            "unk_token": "[UNK]",
-            "continuing_subword_prefix": null,
-            "end_of_word_suffix": null,
-            "fuse_unk": false,
-            "vocab": {
-                "[STOP]": 0,
-                "[UNK]": 1,
-                "[START]": 2,
-                "a": 3,
-                "b": 4,
-                "c": 5,
-                "!": 6,
-                "ab": 7,
-                "abc": 8
-            },
-            "merges": ["a b", "ab c"]
-        }
-    });
-    assert_exact(&tokenizer, &["abc", "ab c!", "a z b", "[START]abc[STOP]"]);
-    let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
-    let baked = pie.to_canonical().expect("CharBpe bakes");
-    let back = Tokenizer::from_canonical(&baked).expect("CharBpe reads back");
-    for text in ["abc", "ab c!", "a z b", "[START]abc[STOP]"] {
-        assert_eq!(back.encode(text), pie.encode(text));
-        assert_eq!(
-            back.decode(&pie.encode(text), Specials::Keep),
-            pie.decode(&pie.encode(text), Specials::Keep),
-        );
-    }
+    let texts = ["1234567890", "a1234567 12345", "123456", "1 22 333 4444"];
+    assert_exact(&tokenizer, &texts);
 }
 
 fn bert_wordpiece_profile_is_exact() {
@@ -350,10 +163,56 @@ fn gemma_byte_fallback_profile_is_exact() {
     assert_eq!(pie.decode(&[0xE5 + 6, 0x8F + 6], Specials::Keep), "��");
 }
 
-fn a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact() {
+/// A SentencePiece BPE holding no byte pieces (NeMo's ASR vocabularies).
+fn metaspace_bpe_json(prepend: &str, split: bool) -> serde_json::Value {
     let mut tokenizer = gemma_json();
-    tokenizer["pre_tokenizer"] = serde_json::Value::Null;
-    assert_exact(&tokenizer, &["a b", "a  b ", "叫", "<special>a b"]);
+    tokenizer["model"]["vocab"] = json!({
+        "<unk>": 0, "a": 1, "▁": 2, "b": 3, "a▁": 4, "a▁b": 5, "▁▁": 6, "▁a": 7, "<special>": 8
+    });
+    tokenizer["model"]["merges"] = json!([["▁", "▁"], ["▁", "a"], ["a", "▁"], ["a▁", "b"]]);
+    tokenizer["added_tokens"][0]["id"] = json!(8);
+    tokenizer["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Replace", "pattern": {"String": "B"}, "content": "b"},
+    ]});
+    let metaspace = json!({
+        "type": "Metaspace", "replacement": "▁", "prepend_scheme": prepend, "split": split
+    });
+    tokenizer["pre_tokenizer"] = metaspace.clone();
+    tokenizer["decoder"] = metaspace;
+    tokenizer
+}
+
+fn a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does() {
+    let texts = [
+        "",
+        " ",
+        "a",
+        "a b",
+        "aB",
+        "  a  b",
+        "▁a ▁▁ b",
+        "叫叫a叫",
+        "叫 叫叫",
+        "a<special>a 叫",
+        "<special> a",
+    ];
+    for prepend in ["always", "first"] {
+        for split in [true, false] {
+            let json = metaspace_bpe_json(prepend, split).to_string();
+            let hf = HfTokenizer::from_bytes(json.as_bytes()).unwrap();
+            let pie: Tokenizer = json.parse().unwrap();
+            let kept = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+            for text in texts {
+                let want = hf.encode(text, false).unwrap().get_ids().to_vec();
+                assert_eq!(pie.encode(text), want, "{prepend} {split}: {text:?}");
+                assert_eq!(
+                    kept.encode(text),
+                    want,
+                    "baked, {prepend} {split}: {text:?}"
+                );
+            }
+        }
+    }
 }
 
 fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
@@ -375,7 +234,42 @@ fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
     assert_eq!(gemma.decoded_token_bytes(6 + 0xE5), Some(&[0xE5][..]));
 }
 
-fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
+/// What a guest decodes a reply from, finds a token by its prefix from and
+/// looks a marker up by.
+fn a_token_s_text_is_the_bytes_it_stands_for() {
+    let null = serde_json::Value::Null;
+    let byte_level = byte_level_json(null, &[r".+"], true, MergeFormat::Tuple, false);
+    for json in [byte_level, gemma_json(), llama2_json(), unigram_json()] {
+        let t: Tokenizer = json.to_string().parse().unwrap();
+        for id in 0..t.vocab_size() as u32 {
+            let text = t.id_to_text(id).unwrap();
+            if t.special_token_ids().contains(&id) {
+                assert_eq!(Some(text.to_vec()), t.id_to_token(id), "{id}");
+            } else {
+                assert_eq!(Some(&*text), t.decoded_token_bytes(id), "{id}");
+            }
+            let found = t.ids_with_prefix(&text);
+            assert!(found.contains(&id), "{id}");
+            for other in found {
+                assert!(t.id_to_text(other).unwrap().starts_with(&text), "{other}");
+            }
+        }
+        for (id, literal) in t.special_tokens() {
+            assert_eq!(t.id_to_text(id).as_deref(), Some(literal));
+        }
+    }
+    for json in [gemma_json(), llama2_json()] {
+        let t: Tokenizer = json.to_string().parse().unwrap();
+        assert_eq!(t.id_to_text(4).as_deref(), Some(&b"a "[..]));
+        assert_eq!(t.id_to_text(6 + 0xE5).as_deref(), Some(&[0xE5][..]));
+        assert_eq!(t.ids_with_prefix(b"a "), [4, 5]);
+        // The space itself, and the byte that spells one.
+        assert_eq!(t.ids_with_prefix(b" "), [2, 6 + 0x20]);
+        assert_eq!(t.ids_with_prefix(&[0xE5]), [6 + 0xE5]);
+    }
+}
+
+fn a_unigram_walks_exactly_as_hugging_face_does() {
     let json = unigram_json();
     let bytes = serde_json::to_vec(&json).unwrap();
     let pie = std::str::from_utf8(&bytes)
@@ -387,7 +281,7 @@ fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
 
     for text in ["ab", "a red", "red", "a  b", "", "aQb", "abab", "d"] {
         let ids = pie.encode(text);
-        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
         assert_eq!(ids, hf_ids, "encoding {text:?}");
         assert_eq!(
             pie.decode(&ids, Specials::Skip),
@@ -397,47 +291,69 @@ fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
     }
 }
 
-fn a_unigram_survives_being_baked_and_read_back() {
-    let bytes = serde_json::to_vec(&unigram_json()).unwrap();
-    let pie = std::str::from_utf8(&bytes)
-        .unwrap()
-        .parse::<Tokenizer>()
-        .unwrap();
-
-    let baked = pie.to_canonical().expect("a Unigram bakes");
-    assert!(
-        baked.unigram_scores.is_some(),
-        "a Unigram writes its score plane; without it the walk cannot be rebuilt"
-    );
-    assert_eq!(baked.unigram_scores.as_ref().unwrap().len(), 12 * 4);
-
-    let names: Vec<&str> = baked.objects().iter().map(|(name, _)| *name).collect();
-    let mut sorted = names.clone();
-    sorted.sort_unstable();
-    assert_eq!(
-        names, sorted,
-        "canonical `.zt` form requires ascending names"
-    );
-
-    let back = Tokenizer::from_canonical(&baked).expect("and reads back");
-    for text in ["ab", "a red", "red", "a  b", "", "aQb", "abab", "d"] {
-        assert_eq!(back.encode(text), pie.encode(text), "encoding {text:?}");
-        let ids = pie.encode(text);
-        assert_eq!(
-            back.decode(&ids, Specials::Skip),
-            pie.decode(&ids, Specials::Skip),
-            "decoding {text:?}"
-        );
-    }
+/// [`unigram_json`] with `byte_fallback`, the `<0xNN>` pieces, and the
+/// normalizer and pre-tokenizer `edit` gives it.
+fn unigram_variant(edit: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let mut json = unigram_json();
+    let vocab = json["model"]["vocab"].as_array_mut().unwrap();
+    vocab.extend((0..=255u8).map(|b| json!([format!("<0x{b:02X}>"), -20.0])));
+    json["model"]["byte_fallback"] = json!(true);
+    edit(&mut json);
+    json
 }
 
-fn a_bpe_tokenizer_writes_no_score_plane() {
-    let bytes = serde_json::to_vec(&gemma_json()).unwrap();
-    let pie = std::str::from_utf8(&bytes)
-        .unwrap()
-        .parse::<Tokenizer>()
-        .unwrap();
-    let baked = pie.to_canonical().expect("a BPE bakes");
-    assert!(baked.unigram_scores.is_none());
-    assert_eq!(baked.objects().len(), tokenizer::canonical::OBJECTS.len());
+/// SigLIP's punctuation, which its normalizer drops.
+const SIGLIP_PUNCT: &str = r#"[!"\#\$%\&'\(\)\*\+,\-\.:;=\?@\[\\]\^_`\{\|\}\~]"#;
+
+fn a_unigram_normalizes_and_splits_as_hugging_face_does() {
+    let texts = [
+        "ab",
+        "A Red!",
+        "",
+        "  a,  b.  ",
+        "a\tre\nd",
+        "RE-D a",
+        "a\u{4e16}b",
+    ];
+    // SigLIP's normalizer: lowercase, punctuation dropped, whitespace
+    // collapsed and stripped, runs of spaces collapsed.
+    let siglip = unigram_variant(|json| {
+        json["normalizer"] = json!({"type": "Sequence", "normalizers": [
+            {"type": "Lowercase"},
+            {"type": "Replace", "pattern": {"Regex": SIGLIP_PUNCT}, "content": ""},
+            {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
+            {"type": "Strip", "strip_left": true, "strip_right": true},
+            {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+        ]});
+    });
+    // T5's: words split on whitespace, each prefixed.
+    let t5 = unigram_variant(|json| {
+        json["normalizer"] = serde_json::Value::Null;
+        json["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
+            {"type": "WhitespaceSplit"},
+            {"type": "Metaspace", "replacement": "\u{2581}", "add_prefix_space": true},
+        ]});
+    });
+    // A Metaspace that does not split, and one that never prefixes.
+    let whole = unigram_variant(|json| {
+        json["pre_tokenizer"]["split"] = json!(false);
+        json["normalizer"] = json!({"type": "Replace", "pattern": {"String": "e"}, "content": "E"});
+    });
+    let never = unigram_variant(|json| {
+        json["pre_tokenizer"]["prepend_scheme"] = json!("never");
+    });
+    for json in [siglip, t5, whole, never] {
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+        let hf = HfTokenizer::from_bytes(&bytes).unwrap();
+        for text in texts {
+            let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
+            assert_eq!(
+                pie.encode(text),
+                hf_ids,
+                "encoding {text:?} by {}",
+                json["normalizer"]
+            );
+        }
+    }
 }

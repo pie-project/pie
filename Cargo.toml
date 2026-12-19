@@ -8,9 +8,9 @@ members = [
     "bin/pie-gateway",
     "bin/pie-pool",
 
-    "crates/builtins",
     "crates/daemon",
     "crates/runtime",
+    "crates/artifact",
     "crates/tune",
     "crates/controller",
     "crates/units",
@@ -48,6 +48,7 @@ members = [
     "crates/inferlet",
     "crates/inferlet-macros",
     "crates/policy",
+    "crates/policy-testing",
     "crates/wasmtime-web",
 
     "crates/poem-ir",
@@ -55,7 +56,6 @@ members = [
     "crates/poem",
     "crates/poem-compiler",
     "crates/kernel-abi",
-    "crates/chat-template",
     "crates/media",
     "crates/poem-loop",
     "crates/backend-cuda",
@@ -85,9 +85,9 @@ default-members = [
     "bin/pie-controller",
     "bin/pie-gateway",
     "bin/pie-pool",
-    "crates/builtins",
     "crates/daemon",
     "crates/runtime",
+    "crates/artifact",
     "crates/tune",
     "crates/controller",
     "crates/units",
@@ -135,9 +135,10 @@ default-members = [
     "tools/pie-doctor",
 ]
 exclude = [
-    "inferlets",
-    "crates/builtins/inferlets",
-    "crates/builtins/policies",
+    "examples",
+    "drivers",
+    "policies",
+    "crates/server/inferlets",
     ".claude",
 ]
 
@@ -172,6 +173,12 @@ opt-level = 2
 
 [profile.dev.package.pie-poem]
 opt-level = 2
+
+# A `.zt` digests every blob it writes and reads with xxh3: unoptimized, a
+# GB is six seconds a pass, and a device test's checkpoint some GB each
+# way. Optimized, a fortieth of that.
+[profile.dev.package.xxhash-rust]
+opt-level = 3
 
 [profile.release-min]
 inherits = "release"

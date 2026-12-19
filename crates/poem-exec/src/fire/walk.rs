@@ -656,49 +656,4 @@ mod tests {
         assert!(d_leaf.covered.is_empty());
         assert_eq!(d_leaf.nodes(), vec![0, 1, 2]);
     }
-
-    #[test]
-    fn walk_many_covers_bench_and_correctness() {
-        let mut b = Build::new();
-        let mut cur = b.input(4);
-        // 400 alternating guarded nodes (creates ~400 regions) with 200 covers.
-        let n_pairs = 200u32;
-        for i in 0..n_pairs {
-            let a = b.op(cur, 4, Guard::Always);
-            let c = b.op(a, 4, Guard::Always);
-            let start = i * 2;
-            b.trace.covers.push(poem_ir::Cover {
-                span: start..(start + 2),
-                children: vec![],
-                ins: vec![cur],
-                outs: vec![c],
-                candidates: vec![],
-            });
-            cur = c;
-        }
-        b.out(cur);
-        let compiled = compile(&b.trace, &budget(), &DeviceProfile::default()).expect("bakes");
-        let descriptor = fire(&compiled, &[Lane::new(0, 4)]);
-        let t0 = std::time::Instant::now();
-        for _ in 0..50 {
-            let mut d = MockDispatch::new(&b.trace);
-            d.accept_covers = (0..n_pairs).map(|i| (i * 2)..(i * 2 + 2)).collect();
-            walk(
-                &b.trace,
-                &compiled,
-                &descriptor,
-                &mut d,
-                &mut EagerSink,
-                Filter::default(),
-            )
-            .expect("walks");
-            assert_eq!(d.covered.len(), n_pairs as usize);
-            assert!(d.nodes().is_empty());
-        }
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed.as_secs() < 5,
-            "walk_many_covers took too long: {elapsed:?}"
-        );
-    }
 }

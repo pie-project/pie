@@ -383,6 +383,7 @@ impl Shell {
                     routes: &shot.routes,
                     positions: &shot.positions,
                     token_positions: &[],
+                    marks: &[],
                     grids: &shot.grids,
                 })
             })
@@ -411,7 +412,8 @@ impl Shell {
 /// The spatial block (`[1, h, w]`) every grid rule of `trace` admits: over
 /// each rule's chain back to the fire's grid, the product of each spatial
 /// axis's stride or factor where a rule divides that axis's rows; the most
-/// any chain needs.
+/// any chain needs. A tiling's windows count as such a factor at its own
+/// grid, so the block lands whole windows wherever the trace carves them.
 pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
     use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
 
@@ -443,11 +445,13 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
     };
     let mut block = [1u32, 1, 1];
     for node in &trace.nodes {
-        let Operation::Conv(Conv::Grid { y, .. }) = &node.op else {
-            continue;
+        let (mut chain, mut at, tiled) = match &node.op {
+            Operation::Conv(Conv::Grid { y, .. }) => ([1u32, 1], *y, false),
+            Operation::Conv(
+                Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+            ) => (tiling.size.map(|n| n.max(1)), *grid, true),
+            _ => continue,
         };
-        let mut chain = [1u32, 1];
-        let mut at = *y;
         let mut steps = 0;
         while !matches!(
             trace.values[at.0 as usize].def,
@@ -464,7 +468,60 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
                 break;
             }
         }
-        block = [1, block[1].max(chain[0]), block[2].max(chain[1])];
+        // Whole windows: a multiple of the block so far, not the larger.
+        let join = if tiled { lcm } else { u32::max };
+        block = [1, join(block[1], chain[0]), join(block[2], chain[1])];
     }
-    block
+    // A convolution padded by its whole kernel makes an extent its stride
+    // does not divide (128 bands to 65, 33, 17), so strides and factors do
+    // not multiply up to what a later unshuffle divides: the first longer
+    // extent of one axis that every rule maps.
+    let maps = |block: &[u32; 3]| crate::voxels::maps_clip(trace, *block);
+    if maps(&block) {
+        return block;
+    }
+    let [_, h, w] = block;
+    (h..=LONGEST_BLOCK)
+        .map(|h| [1, h, w])
+        .find(maps)
+        .or_else(|| (w..=LONGEST_BLOCK).map(|w| [1, h, w]).find(maps))
+        .unwrap_or(block)
+}
+
+/// The least common multiple of two axis factors.
+fn lcm(a: u32, b: u32) -> u32 {
+    let gcd = |mut a: u32, mut b: u32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.max(1)
+    };
+    a / gcd(a, b) * b
+}
+
+/// The longest spatial axis `voxel_block` looks for.
+const LONGEST_BLOCK: u32 = 4096;
+
+#[cfg(test)]
+mod tests {
+    use poem::star::{Knobs, Program, Source};
+
+    /// The blocks the conformer subsamplers arm over: three strides of 2 and
+    /// 16 bands, and Nemotron's, whose padding makes 17 bands of 122 to 129.
+    #[test]
+    fn a_block_is_one_every_grid_rule_maps() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        for (entry, args, block) in [
+            ("parakeet.poem", &["size=tdt_0p6b_v3"][..], [1, 128, 8]),
+            ("nemotron_asr.poem", &["size=0p6b"][..], [1, 122, 1]),
+        ] {
+            let args = poem::Args::parse(args.iter().copied()).unwrap();
+            let trace = Program::open_with_args(&Source::dir(&models), entry, &args)
+                .unwrap()
+                .trace(entry, poem::Platform::Cuda, &Knobs::default())
+                .unwrap();
+            assert_eq!(super::voxel_block(&trace), block, "{entry}");
+            assert!(crate::voxels::maps_clip(&trace, block), "{entry}");
+        }
+    }
 }

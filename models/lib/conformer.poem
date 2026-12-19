@@ -1,0 +1,213 @@
+# The FastConformer pieces NeMo's speech models share (Parakeet, Nemotron
+# ASR, Cohere Transcribe): an 8x depthwise-separable 2D subsampler over the
+# log-mel, Macaron FFN conformer layers (relative-position attention and a
+# GLU depthwise convolution), and the LSTM cell of a transducer's prediction
+# network.
+#
+# Their readers are `importers/lib/conformer.poem`'s.
+#
+# Each conformer projection is in the group `proj`; the subsampler's output
+# projection, each layer's projection of the relative positions, the
+# encoder's own projection and a prediction network's weights are in `dense`,
+# which a family keeps at the compute dtype.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+
+# A subsampler's convolutions, by their field names: the stem, then each depthwise one and its pointwise.
+CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]
+
+def subsampler(c, names = CONVS, causal = False):
+    """Three stride-2 3x3 convolutions (the last two depthwise, each followed
+    by a pointwise one), ReLUs between, then each time step's channels by
+    band projected to the encoder's width. A clip's grid is its mel bands
+    by its frames. `names` the fields of the five convolutions; `causal`
+    pads both axes 2 before and 1 after, as NeMo's streaming models do
+    (128 bands make 17), where the others pad 1 and 1 (16)."""
+    ch = c.conv_ch
+    pad, back = ([2, 2], [0, 1, 1]) if causal else ([1, 1], None)
+    s_strided = conv([3, 3], [2, 2], pad, pad_back = back)
+    s_dw = conv([3, 3], [2, 2], pad, pad_back = back, depthwise = True)
+    s_pw = conv([1, 1], [1, 1], [0, 0])
+    first, dw0, pw0, dw1, pw1 = names
+    fields = {
+        first: conv3d(1, ch, 9, bias = dtype.f32),
+        dw0: conv3d(1, ch, 9, bias = dtype.f32),
+        pw0: conv3d(ch, ch, 1, bias = dtype.f32),
+        dw1: conv3d(1, ch, 9, bias = dtype.f32),
+        pw1: conv3d(ch, ch, 1, bias = dtype.f32),
+        "out": linear(ch * c.sub_bands, c.enc_dim, bias = True, group = "dense"),
+    }
+    s = struct(**fields)
+
+    def relu(x):
+        return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", dtype.bf16, "voxel", 1)
+        x, grid = getattr(s, first)(x, grid, s_strided)
+        x = relu(x)
+        x, grid = getattr(s, dw0)(x, grid, s_dw)
+        x, grid = getattr(s, pw0)(x, grid, s_pw)
+        x = relu(x)
+        x, grid = getattr(s, dw1)(x, grid, s_dw)
+        x, grid = getattr(s, pw1)(x, grid, s_pw)
+        x = relu(x)
+        x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
+        y = s.out(x)
+        output("features", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def conformer_ffn(dim, ffn, eps, biased):
+    s = struct(
+        norm = layernorm(dim, eps = eps),
+        linear1 = linear(dim, ffn, bias = biased or None, group = "proj"),
+        linear2 = linear(ffn, dim, bias = biased or None, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.linear2(ops.elemwise.silu(s.linear1(s.norm(x))))
+
+    return module(s, forward)
+
+def conformer_conv(dim, kernel, eps, biased, norm, causal):
+    """Pointwise GLU, a depthwise `kernel` convolution (centred, or `causal`
+    with zeros before), a BatchNorm (`norm = "batch"`, its running variance
+    read as a reciprocal root) or a LayerNorm, SiLU and a pointwise one."""
+    if causal:
+        shape_dw = conv([1, kernel], [1, 1], [0, kernel - 1], pad_back = [0, 0, 0], depthwise = True)
+    else:
+        shape_dw = conv([1, kernel], [1, 1], [0, kernel // 2], depthwise = True)
+    fields = dict(
+        norm = layernorm(dim, eps = eps),
+        pw1 = linear(dim, 2 * dim, bias = biased or None, group = "proj"),
+        dw = conv3d(1, dim, kernel, bias = dtype.f32 if biased else False),
+    )
+    if norm == "batch":
+        fields["bn_weight"] = weight([dim], dtype.f32)
+        fields["bn_bias"] = weight([dim], dtype.f32)
+        fields["bn_mean"] = weight([dim], dtype.f32)
+        fields["bn_rstd"] = weight([dim], dtype.f32)
+    else:
+        fields["conv_norm"] = layernorm(dim, eps = eps)
+    fields["pw2"] = linear(dim, dim, bias = biased or None, group = "proj")
+    s = struct(**fields)
+
+    def forward(s, x, grid):
+        a, b = ops.gather.split_cols(s.pw1(s.norm(x)), dim)
+        g = (a.cast(dtype.f32) * b.cast(dtype.f32).sigmoid()).cast(a.dtype)
+        h = s.dw(g, grid, shape_dw)[0]
+        if norm == "batch":
+            hf = (h.cast(dtype.f32) - s.bn_mean) * s.bn_rstd * s.bn_weight + s.bn_bias
+            return s.pw2(ops.elemwise.silu(hf.cast(h.dtype)))
+        return s.pw2(ops.elemwise.silu(s.conv_norm(h)))
+
+    return module(s, forward)
+
+def conformer_layer(c, biased = False, norm = "batch", causal = False, context = None):
+    dim = c.enc_dim
+    n_heads = c.enc_heads
+    hd = dim // n_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ff1 = conformer_ffn(dim, c.enc_ffn, c.eps, biased),
+        norm_attn = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = biased or None, group = "proj"),
+        k = linear(dim, dim, bias = biased or None, group = "proj"),
+        v = linear(dim, dim, bias = biased or None, group = "proj"),
+        out = linear(dim, dim, bias = biased or None, group = "proj"),
+        rel_k = linear(dim, dim, group = "dense"),
+        bias_u = weight([n_heads, hd], dtype.f32),
+        bias_v = weight([n_heads, hd], dtype.f32),
+        conv = conformer_conv(dim, c.conv_kernel, c.eps, biased, norm, causal),
+        ff2 = conformer_ffn(dim, c.enc_ffn, c.eps, biased),
+        norm_out = layernorm(dim, eps = c.eps),
+    )
+
+    chunk, left_chunks = context or (None, None)
+
+    def forward(s, y, grid):
+        y = residual_add(ops.elemwise.scale(0.5, s.ff1(y)), y)
+        n = s.norm_attn(y)
+        o = ops.attn.rel_pos(s.q(n), s.k(n), s.v(n), grid, s.rel_k, s.bias_u, s.bias_v, sm_scale, chunk = chunk, left_chunks = left_chunks)
+        y = residual_add(s.out(o), y)
+        y = residual_add(s.conv(y, grid), y)
+        y = residual_add(ops.elemwise.scale(0.5, s.ff2(y)), y)
+        return s.norm_out(y)
+
+    return module(s, forward)
+
+def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, context = None, then = None):
+    """The conformer layers over a clip's subsampled rows, each row reading
+    the whole clip or, at `context` `(chunk, left_chunks)`, its chunk of
+    `chunk` rows and the `left_chunks` chunks before it; then (where
+    `then`, a field's name and a module of `enc_dim` rows, is given) through
+    that module, then projected to `out_dim`."""
+    fields = dict(
+        layers = [conformer_layer(c, biased, norm, causal, context) for _ in range(c.enc_layers)],
+        proj = linear(c.enc_dim, out_dim, bias = True, group = "dense"),
+    )
+    if then != None:
+        fields[then[0]] = then[1]
+    s = struct(**fields)
+
+    def forward(s, arm):
+        grid = arm.grid()
+        y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim)
+        for layer in s.layers:
+            y = layer(y, grid)
+        if then != None:
+            y = getattr(s, then[0])(y)
+        h = s.proj(y)
+        output("hidden", h, grid = grid)
+        return h
+
+    return module(s, forward)
+
+def lstm_cell(dim):
+    s = struct(
+        ih = linear(dim, 4 * dim, bias = True, group = "dense"),
+        hh = linear(dim, 4 * dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, x, h_prev, c_prev):
+        gates = residual_add(s.ih(x), s.hh(h_prev))
+        i_raw, rem = ops.gather.split_cols(gates, dim)
+        f_raw, rem = ops.gather.split_cols(rem, dim)
+        g_raw, o_raw = ops.gather.split_cols(rem, dim)
+        c_new = f_raw.cast(dtype.f32).sigmoid() * c_prev.cast(dtype.f32) + i_raw.cast(dtype.f32).sigmoid() * g_raw.cast(dtype.f32).tanh()
+        h_new = (o_raw.cast(dtype.f32).sigmoid() * c_new.tanh()).cast(x.dtype)
+        return (h_new, c_new.cast(x.dtype))
+
+    return module(s, forward)
+
+def transducer_decoder(c, out_vocab):
+    """The prediction network (`dec_layers` LSTM cells over the last token,
+    their states carried from step to step) and the additive ReLU joint over an
+    encoder frame, scoring `out_vocab` classes."""
+    dim = c.dec_dim
+    s = struct(
+        embed = embed(c.vocab, dim, group = "dense"),
+        cells = [lstm_cell(dim) for _ in range(c.dec_layers)],
+        dec_proj = linear(dim, dim, bias = True, group = "dense"),
+        joint_head = linear(dim, out_vocab, bias = True, group = "dense"),
+    )
+
+    def forward(s, arm):
+        x = s.embed(arm.tokens())
+        enc = arm.input("enc_frame", dtype.bf16, "row", dim)
+        for i, cell in enumerate(s.cells):
+            hp = arm.input("h{}".format(i), dtype.bf16, "row", dim)
+            cp = arm.input("c{}".format(i), dtype.bf16, "row", dim)
+            x, cn = cell(x, hp, cp)
+            output("h{}".format(i), x)
+            output("c{}".format(i), cn)
+        joint = residual_add(enc, s.dec_proj(x))
+        joint = joint.cast(dtype.f32).max(fill_like(joint, 0.0)).cast(joint.dtype)
+        joint = ops.gather.rows(joint, arm.readout_rows())
+        output("logits", s.joint_head(joint))
+
+    return module(s, forward)

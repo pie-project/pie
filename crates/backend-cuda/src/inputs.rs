@@ -991,11 +991,16 @@ pub struct Inputs {
     readout_live: u64,
     mask_bits: u64,
     mask_bytes: u64,
+    /// The mask bits the lanes stating masks stage a fire, summed, that the
+    /// runtime holds a step to (0: no bound but the slab's).
+    mask_stated: u64,
     mask_indptr: u64,
     mask_origin: u64,
     patch: Option<PatchAt>,
     mrope: Option<u64>,
     mrope_bytes: u64,
+    marks: Option<u64>,
+    marks_bytes: u64,
     seats: Vec<SeatAt>,
     lane_of_row: u64,
     group_of_lane: u64,
@@ -1078,6 +1083,110 @@ pub struct GroupMaskHandles {
     pub indptr: Tensor,
 }
 
+/// What one fire's beam work names at most ([`PagesAt`]): `trans` the
+/// pool pages of its groups, `bases` those pages' and the rs buffer pages'
+/// addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageCaps {
+    trans: u64,
+    bases: u64,
+}
+
+impl PageCaps {
+    /// A group's pool spans at most a sequence's pages, and a hybrid's
+    /// lanes name their sets' rs buffer pages, a sequence's at most (its
+    /// pages of `rs_page_tokens` rows), a lane's. Those are pages past
+    /// what the sets froze, each a set's own, and a fire names a set once:
+    /// so it names no more of each kind than the pool can seat
+    /// (`seatable`), whatever its lanes' contexts. A bound of lanes by
+    /// contexts alone is the context's rows a lane, an rs page holding a
+    /// row: gigabytes a staging slot at a long context, a slot a fire in
+    /// flight, every one pinned at load. A kind the pool states no pages
+    /// of keeps the lanes' bound.
+    fn of(
+        lanes: u64,
+        paging: Paging,
+        rs_page_tokens: Option<u32>,
+        rs: bool,
+        seatable: crate::store::SeatablePages,
+    ) -> PageCaps {
+        let capped = |by_lanes: u64, seatable: u64| {
+            if seatable == 0 {
+                by_lanes
+            } else {
+                by_lanes.min(seatable)
+            }
+        };
+        let kv = capped(lanes * u64::from(paging.pages_per_slot), seatable.kv);
+        let rs_entries = match rs_page_tokens {
+            Some(tokens) if rs => {
+                u64::from(paging.pages_per_slot) * u64::from(paging.page_size)
+                    / u64::from(tokens.max(1))
+                    + 1
+            }
+            _ => 0,
+        };
+        PageCaps {
+            trans: kv,
+            bases: kv + capped(lanes * rs_entries, seatable.rs),
+        }
+    }
+}
+
+/// The pinned bytes a staging slot gives the masks one fire's lanes state
+/// (`Lane::mask`), summed: a fire stating more is cut by the runtime to
+/// fit, its prompt taking more fires. A slot a fire in flight holds them,
+/// and a dense plane at every row by the context would be the fire's rows
+/// by its context in bits, most of a gigabyte a slot at 262144 tokens.
+pub const MASK_ALLOWANCE: u64 = 64 << 20;
+
+/// The mask bits a fire stages ([`MaskSeat::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskSeat {
+    /// What the lanes stating masks stage, summed: the most the runtime
+    /// steps together ([`engine::FireLimits::mask_bits`]); 0, no bound
+    /// stated.
+    pub stated: u64,
+    /// The bits laid a fire: the stated ones and a row a lane of a mask
+    /// the device resolves (one row a lane, over at most the context).
+    pub staged: u64,
+}
+
+impl MaskSeat {
+    /// The masks of a fire of `rows` rows and `lanes` lanes over a context
+    /// of `context` keys. A lane's plane is `rows x (buffer + rows)` bits,
+    /// at most its rows by the context; the lanes stating masks hold to
+    /// the rows `allowance` bytes give at the full context, `N`, a whole
+    /// number of `page` rows (a page at least, the fire's rows at most). A
+    /// lane whose mask the device resolves carries one row. `allowance`
+    /// `None` (a load whose wide classes stage planes for lanes stating
+    /// none): every row by the context, as no bound is stated.
+    #[must_use]
+    pub fn of(allowance: Option<u64>, rows: u64, lanes: u64, context: u64, page: u32) -> MaskSeat {
+        let whole = rows * context;
+        let Some(allowance) = allowance else {
+            return MaskSeat {
+                stated: 0,
+                staged: whole,
+            };
+        };
+        let page = u64::from(page.max(1));
+        let n = (allowance.saturating_mul(8) / context.max(1)) / page * page;
+        let n = n.max(page).min(rows).max(1);
+        let stated = n * context;
+        MaskSeat {
+            stated,
+            staged: (stated + lanes * context).min(whole),
+        }
+    }
+
+    /// The rows a fire's stated masks take at the full context, `N`.
+    #[must_use]
+    pub fn rows(self, context: u64) -> u64 {
+        self.stated / context.max(1)
+    }
+}
+
 /// The threads that fault a staging slot's pages in before it is pinned.
 const STAGING_FAULTERS: usize = 16;
 
@@ -1098,6 +1207,7 @@ impl Inputs {
         runahead: engine::runahead::Runahead,
         patch: Option<PatchSeat>,
         mrope: bool,
+        marks: bool,
         seats: &[Seat],
         selections: usize,
         masked: bool,
@@ -1107,6 +1217,8 @@ impl Inputs {
         kv_planes: usize,
         rs_planes: usize,
         group_mask_feeds: usize,
+        seatable: crate::store::SeatablePages,
+        mask_allowance: Option<u64>,
     ) -> Result<Inputs> {
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
@@ -1143,8 +1255,22 @@ impl Inputs {
         let readout_rows = take(rows * 4);
         let readout_live = take(4);
         let context = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+        let mask_seat = if masked {
+            MaskSeat::of(
+                mask_allowance,
+                rows,
+                u64::from(budget.max_lanes),
+                context,
+                paging.page_size,
+            )
+        } else {
+            MaskSeat {
+                stated: 0,
+                staged: 0,
+            }
+        };
         let mask_bytes = if masked {
-            (rows * context).div_ceil(8) + lanes
+            mask_seat.staged.div_ceil(8) + lanes
         } else {
             0
         };
@@ -1163,16 +1289,13 @@ impl Inputs {
             // `rs_page_tokens` rows), an rs table and an rs copy a lane, the
             // rs planes beside the kv ones.
             let rs_side = u64::from(rs_planes > 0);
-            let rs_entries = rs_page_tokens.map_or(0, |tokens| {
-                u64::from(paging.pages_per_slot) * u64::from(paging.page_size)
-                    / u64::from(tokens.max(1))
-                    + 1
-            });
             // A copy run spans every kv plane a page holds
             // (`Pools::page_planes`), then the rs planes beside them.
             let planes_cap = (kv_planes + rs_planes) as u64;
-            // A group's pool spans at most a sequence's pages, a lane's.
-            let reserve = lanes * u64::from(paging.pages_per_slot);
+            let PageCaps {
+                trans: reserve,
+                bases: bases_cap,
+            } = PageCaps::of(lanes, paging, rs_page_tokens, rs_side > 0, seatable);
             let lists_cap = lanes * page_tables as u64;
             // A fire's lanes' fault words, a set a fire in flight: the next
             // fire's step runs before this one's settle reads them.
@@ -1182,7 +1305,6 @@ impl Inputs {
             let rs = take(lanes * rs_side * size_of::<RsRows>() as u64);
             let faults = take(lanes * 4 * in_flight);
             let trans = take(reserve * 4);
-            let bases_cap = reserve + lanes * rs_side * rs_entries;
             // The stretch holds every table at its cap.
             for bytes in [
                 bases_cap * 8,
@@ -1293,6 +1415,7 @@ impl Inputs {
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
+        let marks = marks.then(|| take(rows * 4));
         let runs = runs.max(1);
         let floats_of = plan_floats(
             budget,
@@ -1339,6 +1462,16 @@ impl Inputs {
         let store = Buffer::lent(usize::try_from(total).unwrap_or(usize::MAX));
         let depth = runahead.staging_depth();
         let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
+        tracing::info!(
+            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
+             work names {} pages at most, and its stated masks {} bits ({} rows at the \
+             context; 0, unbounded)",
+            stage_bytes >> 10,
+            total >> 10,
+            pages_at.bases_cap,
+            mask_seat.stated,
+            mask_seat.rows(context)
+        );
         let mut staging = Vec::with_capacity(depth);
         // A slot spans the widest fire's every staged table (a dense mask
         // at every row by the context, gigabytes on a long one), a slot a
@@ -1366,11 +1499,14 @@ impl Inputs {
             readout_live,
             mask_bits,
             mask_bytes,
+            mask_stated: mask_seat.stated,
             mask_indptr,
             mask_origin,
             patch,
             mrope,
             mrope_bytes: if mrope.is_some() { rows * AXES * 4 } else { 0 },
+            marks,
+            marks_bytes: if marks.is_some() { rows * 4 } else { 0 },
             seats,
             lane_of_row,
             group_of_lane,
@@ -1408,6 +1544,19 @@ impl Inputs {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.store.bytes() as u64
+    }
+
+    /// The mask bits the lanes stating masks stage a fire, summed, that a
+    /// step is held to ([`engine::FireLimits::mask_bits`]; 0: no bound).
+    #[must_use]
+    pub fn mask_stated(&self) -> u64 {
+        self.mask_stated
+    }
+
+    /// The pinned host bytes the staging slots hold, every slot's.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.staging.iter().map(|slot| slot.bytes() as u64).sum()
     }
 
     /// The slab lies at `base` from here on: a run of the activation's
@@ -1962,6 +2111,33 @@ impl Inputs {
         ))
     }
 
+    /// Each token row's image mark (`inputs.image_marks()`), `[rows]` i32.
+    pub fn stage_image_marks(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        marks: &[i32],
+    ) -> Result<Tensor> {
+        let Some(at) = self.marks else {
+            return Err(crate::error::Fault::Ceiling {
+                what: "the image marks, which this load reserved none of",
+                need: marks.len() as u64 * 4,
+                have: 0,
+            });
+        };
+        let have = self.marks_bytes;
+        let need = marks.len() as u64 * 4;
+        if need > have {
+            return Err(crate::error::Fault::Ceiling {
+                what: "bytes of the image marks this load reserved",
+                need,
+                have,
+            });
+        }
+        let base = self.store.ptr();
+        self.store.stage(stream, at, bytes_of(marks))?;
+        Ok(Tensor::new(base + at, marks.len() as u32, 1, Dtype::I32))
+    }
+
     #[allow(
         clippy::not_unsafe_ptr_arg_deref,
         reason = "`stream` is an opaque CUDA handle the host never dereferences"
@@ -2440,5 +2616,79 @@ mod claim_tests {
         );
         assert!(refused.to_string().contains("staging slots"), "{refused}");
         drop(held);
+    }
+}
+
+#[cfg(test)]
+mod page_caps_tests {
+    use super::{PageCaps, Paging};
+    use crate::store::SeatablePages;
+
+    /// Qwen3.5-0.8B under a 16 GB budget: 1024 lanes of 262144 tokens, an
+    /// rs page a token. Its beam work names no more pages than its pool
+    /// seats, each kind; a kind the pool states none of keeps the lanes'
+    /// bound.
+    #[test]
+    fn a_fire_names_no_more_pages_than_its_pool_seats() {
+        let paging = Paging {
+            page_size: 16,
+            pages_per_slot: 16_384,
+            slots: 1024,
+            pages: 0,
+            window: None,
+        };
+        let seatable = SeatablePages {
+            kv: 80_000,
+            rs: 120_000,
+        };
+        let caps = PageCaps::of(1024, paging, Some(1), true, seatable);
+        assert_eq!(
+            caps,
+            PageCaps {
+                trans: 80_000,
+                bases: 200_000,
+            }
+        );
+        let unstated = PageCaps::of(4, paging, Some(1), true, SeatablePages::default());
+        assert_eq!(
+            unstated,
+            PageCaps {
+                trans: 4 * 16_384,
+                bases: 4 * 16_384 + 4 * (262_144 + 1),
+            }
+        );
+        let dense = PageCaps::of(4, paging, None, false, seatable);
+        assert_eq!(dense.bases, dense.trans);
+    }
+}
+
+#[cfg(test)]
+mod mask_seat_tests {
+    use super::MaskSeat;
+
+    /// Qwen3.5-0.8B under a 16 GB budget: 23171 rows and 1024 lanes over
+    /// 262144 keys. Its stated masks hold to 2048 rows at the context, 64
+    /// MiB, and a mask the device resolves a lane's row beside them; a
+    /// short context keeps every row; a load stating no bound lays every
+    /// row by the context.
+    #[test]
+    fn a_fires_masks_hold_to_the_allowance_at_a_long_context() {
+        let context = 262_144;
+        let seat = MaskSeat::of(Some(64 << 20), 23_171, 1024, context, 16);
+        assert_eq!(seat.rows(context), 2048);
+        assert_eq!(seat.stated, 2048 * context);
+        assert_eq!(seat.staged, (2048 + 1024) * context);
+        assert!(seat.staged / 8 < 23_171 * context / 8 / 7);
+        let short = MaskSeat::of(Some(64 << 20), 8192, 64, 4096, 16);
+        assert_eq!(short.stated, 8192 * 4096);
+        assert_eq!(short.staged, 8192 * 4096);
+        let unbounded = MaskSeat::of(None, 23_171, 1024, context, 16);
+        assert_eq!(unbounded.stated, 0);
+        assert_eq!(unbounded.staged, 23_171 * context);
+        // A context past the allowance at a page of rows keeps a page.
+        assert_eq!(
+            MaskSeat::of(Some(1 << 16), 4096, 8, context, 16).rows(context),
+            16
+        );
     }
 }

@@ -97,6 +97,12 @@ impl Firsts {
 
 impl Recorder {
     pub(crate) fn new(name: &str, platform: Platform, caches: Vec<CacheRow>) -> Recorder {
+        let drafting = caches
+            .iter()
+            .map(cache_name)
+            .filter(|name| drafts(name))
+            .map(str::to_string)
+            .collect();
         Recorder {
             inner: Rc::new(RefCell::new(Trace {
                 name: name.to_string(),
@@ -112,6 +118,7 @@ impl Recorder {
                 covers: Vec::new(),
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
+                drafting,
                 ragged_axes: Vec::new(),
             })),
             once: Rc::default(),
@@ -288,8 +295,21 @@ impl Recorder {
         for plane in w.planes() {
             let name = format!("{}{}", w.name, plane.suffix);
             let shard = restated(&w.shard, &w.shape, &plane.shape, &name);
-            let index = intern(&mut p, name, plane.shape, shard, plane.dtype, w.layout);
+            let format = (plane.suffix.is_empty() && plane.dtype != w.dtype).then_some(w.dtype);
+            let index = intern(
+                &mut p,
+                name,
+                plane.shape,
+                shard,
+                plane.dtype,
+                w.layout,
+                format,
+            );
             first.get_or_insert(index);
+            if drafts(&w.name) {
+                let name = p.params[index as usize].name.clone();
+                p.drafting.insert(name);
+            }
         }
         let first = first.expect("a weight stores at least one plane");
         if let Some(seen) = self.firsts.borrow_mut().of(&p.values, &Def::Weight(first)) {
@@ -320,6 +340,9 @@ impl Recorder {
                 seen as u32
             }
             None => {
+                if drafts(&w.name) {
+                    p.drafting.insert(w.name.clone());
+                }
                 p.banks.push(poem_ir::BankDecl {
                     name: w.name.clone(),
                     kind: poem_ir::BankKind::Adapter,
@@ -522,17 +545,6 @@ impl Recorder {
         });
     }
 
-    /// States the draft head's chain depth; a text states it once.
-    pub fn draft_depth(&self, depth: u32) {
-        let mut inner = self.inner.borrow_mut();
-        match inner.facts.draft_depth {
-            Some(prior) if prior != depth => {
-                panic!("the text states two draft depths: {prior} and then {depth}")
-            }
-            _ => inner.facts.draft_depth = Some(depth),
-        }
-    }
-
     pub fn declare_switch(&self, name: &str, values: &[&str]) {
         if let Err(why) = self.inner.borrow_mut().facts.declare(name, values) {
             panic!("{why}");
@@ -574,7 +586,11 @@ impl Recorder {
     }
 
     pub(crate) fn declare_cache(&self, row: CacheRow) {
-        self.inner.borrow_mut().caches.push(row);
+        let mut p = self.inner.borrow_mut();
+        if drafts(cache_name(&row)) {
+            p.drafting.insert(cache_name(&row).to_string());
+        }
+        p.caches.push(row);
     }
 
     pub(crate) fn finish_unchecked(self) -> Trace {
@@ -631,6 +647,7 @@ fn intern(
     shard: Split,
     dtype: Dtype,
     layout: ParamLayout,
+    format: Option<Dtype>,
 ) -> u32 {
     if let Some(i) = p.params.iter().position(|q| q.name == name) {
         let seen = &p.params[i];
@@ -642,6 +659,10 @@ fn intern(
             seen.layout == layout,
             "`{name}` is declared twice with two device layouts"
         );
+        assert!(
+            seen.format == format,
+            "`{name}` is declared twice with two formats"
+        );
         return i as u32;
     }
     p.params.push(Param {
@@ -652,6 +673,7 @@ fn intern(
         layout,
         placement: poem_ir::ParamPlacement::Device,
         experts: None,
+        format,
     });
     (p.params.len() - 1) as u32
 }
@@ -664,6 +686,35 @@ fn place(plan: &mut Trace) {
     for (param, placement) in plan.params.iter_mut().zip(placement) {
         param.placement = placement;
     }
+}
+
+thread_local! {
+    /// The names of the weights and states the program being traced states
+    /// its drafting heads hold alone (`program(..., drafting = ...)`).
+    static DRAFTING: RefCell<std::collections::BTreeSet<String>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The drafting heads' weights and states held while a program traces:
+/// each param, cache and bank of theirs the trace records is in its
+/// `drafting`.
+pub(crate) struct Drafting;
+
+impl Drafting {
+    pub(crate) fn hold(names: std::collections::BTreeSet<String>) -> Drafting {
+        DRAFTING.with(|d| *d.borrow_mut() = names);
+        Drafting
+    }
+}
+
+impl Drop for Drafting {
+    fn drop(&mut self) {
+        DRAFTING.with(|d| d.borrow_mut().clear());
+    }
+}
+
+fn drafts(name: &str) -> bool {
+    DRAFTING.with(|d| d.borrow().contains(name))
 }
 
 pub(crate) fn cache_name(row: &CacheRow) -> &str {
@@ -1104,5 +1155,51 @@ fn meet(a: Guard, b: Guard) -> Guard {
     match (a, b) {
         (Guard::Always, x) | (x, Guard::Always) => x,
         (a, _) => a,
+    }
+}
+
+#[cfg(test)]
+mod formats {
+    use super::*;
+
+    /// A weight's codes state the format it is declared at, whichever raw
+    /// dtype the plane itself is, down to a single block of it and over rows
+    /// that are no whole number of blocks; its other planes state none.
+    #[test]
+    fn a_weight_s_codes_state_the_format_it_is_declared_at() {
+        let mut split = 0;
+        for dtype in Dtype::ALL {
+            // Served, and not a representation a model text declares.
+            if dtype == Dtype::E4m3row || crate::compute_dtype(dtype).is_none() {
+                continue;
+            }
+            for shape in [
+                vec![1, 256],
+                vec![128, 256],
+                vec![200, 256],
+                vec![2, 256, 256],
+            ] {
+                // Blocks whose factors span rows of one projection.
+                if shape.len() > 2
+                    && matches!(dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::U4g64tiled)
+                {
+                    continue;
+                }
+                let p = Recorder::new("formats", Platform::Cuda, Vec::new());
+                p.weight(&Weight::sym("w", shape.clone(), dtype));
+                let trace = p.inner.borrow();
+                let placed = Platform::Cuda.placement(dtype);
+                assert_eq!(
+                    trace.params[0].weight_format(),
+                    placed,
+                    "{dtype:?} {shape:?}"
+                );
+                split += usize::from(trace.params[0].format.is_some());
+                for plane in &trace.params[1..] {
+                    assert_eq!(plane.format, None, "{dtype:?} {shape:?}: `{}`", plane.name);
+                }
+            }
+        }
+        assert!(split > 0, "no format's codes are of another dtype");
     }
 }
