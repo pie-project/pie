@@ -864,6 +864,10 @@ pub fn emit_fused_region(
 
     const TAIL: &str = "    __syncthreads();\n    if (status.state != 1u) {\n      if (threadIdx.x == 0u) *commit = 0u;\n      return;\n    }\n";
     let direct_topk = analyze_direct_topk(stage);
+    // The values read where they lie this kernel evaluates: their lambdas
+    // go here, once its streams have asked for them.
+    let rows = super::rows::Rows::of(stage);
+    let lambdas_at = source.len();
     let streams = row_parallel.then(|| {
         let mut streams = super::stream::Streams::new(
             stage,
@@ -876,6 +880,7 @@ pub fn emit_fused_region(
             &direct_topk,
         );
         streams.split = split;
+        streams.rows = rows.clone();
         streams
     });
 
@@ -913,6 +918,28 @@ pub fn emit_fused_region(
         let phase = streams.as_ref().filter(|_| split).map(|s| s.meets.get());
         if is_view(stage, region, op, base) {
             aliases.elide(base, op.args[0]);
+            continue;
+        }
+        // A row's gather of a value read where it lies: the block's row's
+        // element at the row's index, zero past the row.
+        if let (tags::GATHER_ROW, Some(streams)) = (op.tag, &streams)
+            && let Some(from) = rows.read_in_place(op.args[0])
+        {
+            streams.evaluated.borrow_mut().insert(op.args[0]);
+            let at = aliases.resolve(op.args[1]);
+            let width = stage.normalized.value_types[op.args[0] as usize]
+                .dims
+                .last()
+                .map_or(0, |dim| match dim {
+                    Dimension::Static(width) => *width,
+                    _ => 0,
+                });
+            let row = if split { "ptir_row" } else { "lane_row" };
+            let _ = writeln!(
+                source,
+                "  {{\n    if (threadIdx.x == 0u) {{\n      const long long column = m1_load_index(scratch + offsets[{at}] + ptir_rowshift[{at}], 0u, descriptors[{at}u].dtype);\n      const bool valid = column >= 0 && (m1_u64)column < {width}u;\n      m1_store_f(scratch + offsets[{base}] + ptir_rowshift[{base}], 0u, valid ? ptir_r{from}({row}, (m1_u32)column) : 0.0f);\n    }}\n{TAIL}  }}"
+            );
+            guard_phase(&mut source, chunk_at, phase);
             continue;
         }
         if split && copies_apart(stage, region, &ops, op, base) {
@@ -1011,6 +1038,12 @@ pub fn emit_fused_region(
         guard_phase(&mut source, chunk_at, phase);
     }
     source.push_str("}\n");
+    if let Some(streams) = &streams {
+        let evaluated = streams.evaluated.borrow();
+        if !evaluated.is_empty() {
+            source.insert_str(lambdas_at, &rows.lambdas(stage, &evaluated));
+        }
+    }
     Ok(source)
 }
 

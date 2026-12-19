@@ -224,6 +224,7 @@ const BODY_SELECT: &str = r#"
       return kDirectScales
           ? m1_intrinsic_row_load(direct_base, direct_row0 + order_row, column, direct_stride, direct_mode, direct_rows) * direct_divisor
           : m1_intrinsic_row_load(direct_base, direct_row0 + order_row, column, direct_stride, direct_mode, direct_rows) / direct_divisor;
+    if (kRows) return ptir_rows_input(order_row, column);
     return m1_load_f(order_input, order_row * order_len + column, order_input_desc.dtype);
   };
   __shared__ m1_u32 sel_hist[256];
@@ -644,6 +645,7 @@ const BODY_SELECT_REGISTERS: &str = r#"
       return kDirectScales
           ? m1_intrinsic_row_load(direct_base, direct_row0 + order_row, column, direct_stride, direct_mode, direct_rows) * direct_divisor
           : m1_intrinsic_row_load(direct_base, direct_row0 + order_row, column, direct_stride, direct_mode, direct_rows) / direct_divisor;
+    if (kRows) return ptir_rows_input(order_row, column);
     return m1_load_f(order_input, order_row * order_len + column, order_input_desc.dtype);
   };
   __shared__ m1_u64 sel_lists[32u * kSelectCap];
@@ -922,6 +924,26 @@ pub fn emit_order_region(
             "  constexpr m1_u32 kIntrinsicSlots = {}u;",
             super::fused::output_pitch(stage)
         );
+        // A row read where it lies ([`super::rows::Rows`]): each element
+        // evaluated where the select reads it.
+        let rows = super::rows::Rows::of(stage);
+        match rows
+            .read_in_place(order.args[0])
+            .filter(|_| direct.is_none())
+        {
+            Some(from) => {
+                let input = alloc::collections::BTreeSet::from([order.args[0]]);
+                source.push_str(&rows.lambdas(stage, &input));
+                source.push_str("  constexpr bool kRows = true;\n");
+                let _ = writeln!(source, "  auto& ptir_rows_input = ptir_r{from};");
+            }
+            None => {
+                source.push_str("  constexpr bool kRows = false;\n");
+                source.push_str(
+                    "  auto ptir_rows_input = [](m1_u32, m1_u32) -> float { return 0.0f; };\n",
+                );
+            }
+        }
         source.push_str(if registers {
             BODY_SELECT_REGISTERS
         } else {
