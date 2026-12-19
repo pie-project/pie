@@ -1566,6 +1566,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                     .map_err(|_| anyhow::anyhow!("blas_gemm: negative gran {gran}"))?,
             },
             "mxfp8" => BlasGemmKind::MxFp8,
+            "glu" => BlasGemmKind::Glu,
             other => anyhow::bail!("blas_gemm: unknown kind `{other}`"),
         };
         Ok(BlasGemmPassValue(BlasGemmPass {
@@ -2023,6 +2024,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] cols_eq_attr: NoneOr<String>,
         #[starlark(default = NoneOr::None)] cols_mod_attr: NoneOr<String>,
         #[starlark(default = NoneOr::None)] cache_dtype: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] param_dtype: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] gate_up_block: NoneOr<i32>,
     ) -> anyhow::Result<TensorReqValue> {
         Ok(TensorReqValue(TensorReq {
             dtype: match dtype {
@@ -2043,6 +2046,15 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             cache_dtype: match cache_dtype {
                 NoneOr::None => None,
                 NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+            param_dtype: match param_dtype {
+                NoneOr::None => None,
+                NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+            gate_up_block: match gate_up_block {
+                NoneOr::None => None,
+                NoneOr::Other(n) if n > 0 => Some(u32::try_from(n)?),
+                NoneOr::Other(n) => anyhow::bail!("`gate_up_block` is {n}, not a row count"),
             },
         }))
     }

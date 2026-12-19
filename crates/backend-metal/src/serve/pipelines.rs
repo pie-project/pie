@@ -693,16 +693,22 @@ impl Shell {
             self.rehost(self.arena.current());
         }
         // Build the plain kernels the image fires' shapes route to at every row count.
-        for &(columns, contraction, f32_out, most) in &pictured {
+        for &(columns, contraction, out, most) in &pictured {
             for rows in 1..=most {
-                let entry = crate::kernels_metal::linear::gemm::route(
+                let entry = crate::kernels_metal::linear::gemm::route_of(
                     &self.tuning,
                     rows,
                     columns,
                     contraction,
-                    f32_out,
+                    out,
                 );
-                if let Some(fire) = crate::kernels_metal::linear::gemm::kernel(&entry) {
+                let fire = match out {
+                    crate::kernels_metal::linear::gemm::Out::Glu(_) => {
+                        crate::kernels_metal::linear::gemm::glu_kernel(&entry)
+                    }
+                    _ => crate::kernels_metal::linear::gemm::kernel(&entry),
+                };
+                if let Some(fire) = fire {
                     self.pipelines.warm(&self.device, fire)?;
                 }
             }
@@ -721,14 +727,14 @@ impl Shell {
             .collect();
         let tuning = &self.tuning;
         let mut unbuilt: Vec<String> = Vec::new();
-        for &(columns, contraction, f32_out, most) in &shapes {
+        for &(columns, contraction, out, most) in &shapes {
             for rows in 1..=most {
-                let entry = crate::kernels_metal::linear::gemm::route(
+                let entry = crate::kernels_metal::linear::gemm::route_of(
                     tuning,
                     rows,
                     columns,
                     contraction,
-                    f32_out,
+                    out,
                 );
                 if !built.contains(&entry) {
                     unbuilt.push(format!("{entry} at {rows} x {columns} x {contraction}"));
