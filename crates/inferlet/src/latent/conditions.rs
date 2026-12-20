@@ -88,17 +88,13 @@ pub(crate) fn layout(
 /// keeps the `eos` the ids ended with, padding is `pad`'s. With the index of
 /// the last id before padding: the end of text.
 pub(crate) fn fitted(
-    mut ids: Vec<u32>,
+    ids: Vec<u32>,
     tokens: u32,
     eos: Option<u32>,
     pad: Option<u32>,
 ) -> Result<(Vec<u32>, u32), String> {
+    let mut ids = super::cut(ids, tokens, eos);
     let tokens = tokens as usize;
-    if ids.len() > tokens {
-        let ends = eos.filter(|&eos| ids.last() == Some(&eos));
-        ids.truncate(tokens - usize::from(ends.is_some()));
-        ids.extend(ends);
-    }
     let Some(last) = ids.len().checked_sub(1) else {
         return Err("the prompt spells no token".into());
     };

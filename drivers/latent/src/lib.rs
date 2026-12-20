@@ -182,7 +182,7 @@ async fn generate(
     let lat = [1, lh, lw, c];
     let n = lh * lw;
 
-    let sched = FlowMatchEuler::of_model(steps, n).await?;
+    let sched = SamplingSchedule::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
 

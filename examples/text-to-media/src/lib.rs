@@ -324,7 +324,7 @@ async fn main(input: Input) -> Result<Output> {
         None if pinned > 0 => pinned,
         steps => need(steps, "steps")?,
     };
-    let mut sched = FlowMatchEuler::of_model(steps, n).await?;
+    let mut sched = SamplingSchedule::of_model(steps, n).await?;
     if init.is_some() {
         let strength = input.strength.unwrap_or(0.6);
         if !(0.0 < strength && strength <= 1.0) {
