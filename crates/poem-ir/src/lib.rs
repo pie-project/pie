@@ -40,7 +40,7 @@ pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrac
 pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl};
 pub use guard::Guard;
 pub use kernel::{
-    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureVariant, ConstantValue,
+    BlasGemmPass, BucketArm, ConcreteLaunchPlan, ConfigureModule, ConfigureVariant, ConstantValue,
     GenericLaunchSpec, KernelImpl, KernelSpec, KernelStage, LaunchArg, LaunchPass, MemsetZeroPass,
     MosaicSpec, PassOp, PatternAlt, PatternSpec, PlanDigest, PoemConfigureSpec, ScratchSpec,
     StepPrepareSpec, TensorReq, WhenValue, plan_consensus_digest,
