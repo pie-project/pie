@@ -76,6 +76,7 @@ template of its own.
 | `flux2(size=dev)` | `driver = "latent.wasm"` | `args = { format = "flux2" }` |
 | `flux2(size=klein_4b)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
 | `flux2(size=klein_9b)` | `driver = "latent.wasm"` | `args = { format = "flux2_klein" }` |
+| `flux3(size=klein)` | `driver = "latent.wasm"` | `args = { format = "flux3" }` |
 | `gemma2` | `driver = "gemma.wasm"` | `args = { format = "gemma2" }` |
 | `gemma3` | `driver = "gemma.wasm"` | `args = { format = "gemma3" }` |
 | `gemma4(size=12b)` | `driver = "gemma.wasm"` | `args = { format = "gemma4" }` |

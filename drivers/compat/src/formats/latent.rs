@@ -24,6 +24,10 @@ const FORMATS: &[(&str, (&str, u32))] = &[
         ),
     ),
     (
+        "flux3",
+        ("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", 0),
+    ),
+    (
         "krea2",
         (
             "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",

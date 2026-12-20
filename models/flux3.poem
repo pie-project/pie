@@ -45,39 +45,30 @@ def parallel_stream(dim, head_dim, inter, theta):
         ff_out = linear(inter, dim, group = "proj"),
     )
 
-    def forward(s, x, mod, lanes, positions, attention = None):
+    def forward(s, x, mod, lanes, positions, attention):
         h = modulate(layernorm_no_scale(x, eps), mod.scale_shift, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         v = s.v(h)
         ff = s.ff_out(glu(s.ff_in(h), gating.swiglu(), inter))
-        if attention != None:
-            o = attention(q, k, v)
-            return gated_residual_add(x, mod.gate, residual_add(s.out(o), ff), lanes)
-        return (q, k, v, ff)
+        return gated_residual_add(x, mod.gate, residual_add(s.out(attention(q, k, v)), ff), lanes)
 
     return module(s, forward)
 
 def early_block(c):
-    """FLUX.3 early parallel triple-stream block (`txt`, `image`, `image_cond`)."""
+    """FLUX.3 early parallel triple-mode block (`txt`, `image`, `image_cond`):
+    each mode its own stream, attending within itself."""
     s = struct(
         img = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
         cond = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
         txt = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
     )
 
-    def forward(s, carried, mod_txt, mod_img, mod_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, text, image, attention):
+    def forward(s, carried, mod_txt, mod_img, mod_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, modes):
         txt, img, cond = carried
-        tq, tk, tv, tff = s.txt(txt, mod_txt, lanes_txt, pos_txt)
-        iq, ik, iv, iff = s.img(img, mod_img, lanes_img, pos_img)
-        cq, ck, cv, cff = s.cond(cond, mod_cond, lanes_cond, pos_cond)
-        o = attention(merge([tq, iq, cq]), merge([tk, ik, ck]), merge([tv, iv, cv]))
-        o_txt = o.on(text)
-        o_vis = o.on(~text)
-        o_img, o_cond = o_vis.on(image), o_vis.on(~image)
-        txt = gated_residual_add(txt, mod_txt.gate, residual_add(s.txt.out(o_txt), tff), lanes_txt)
-        img = gated_residual_add(img, mod_img.gate, residual_add(s.img.out(o_img), iff), lanes_img)
-        cond = gated_residual_add(cond, mod_cond.gate, residual_add(s.cond.out(o_cond), cff), lanes_cond)
+        txt = s.txt(txt, mod_txt, lanes_txt, pos_txt, modes.txt)
+        img = s.img(img, mod_img, lanes_img, pos_img, modes.img)
+        cond = s.cond(cond, mod_cond, lanes_cond, pos_cond, modes.cond)
         return (txt, img, cond)
 
     return module(s, forward)
@@ -91,11 +82,10 @@ def denoiser(c):
     pack = 2
     patch = [1, pack, pack]
     rope_axes = 4
-    ref_stride = 10
+    image_rope_scale = 0.5
     eps = 1e-6
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        reference_shift = weight([1], dtype.f32, values = [float(ref_stride)]),
         x_embed_img = linear(in_ch, dim, group = "proj"),
         x_embed_cond = linear(in_ch, dim, group = "proj"),
         context_embed = linear(c.context_in, dim, group = "proj"),
@@ -122,42 +112,55 @@ def denoiser(c):
 
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
+        # Each row's `(t, h, w, l)`: a text row `(0, 0, 0, position)`, an image
+        # row `(0, h, w, 0)` with its `h` and `w` at `image_rope_scale` of its
+        # cell, and reference `k`'s rows told apart on `l`, at `-(k + 1)`.
         cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        t_col, rest = ops.gather.split_cols(cells, 1)
+        hw, l_col = ops.gather.split_cols(rest, 2)
+        cells = ops.gather.concat_cols([t_col, ops.elemwise.scale(f32(image_rope_scale), hw), l_col])
         ref = arm.on(reference)
         k_ref = ref.input("reference", dtype.f32, "lane", 1)
-        shift = add_bias(
-            s.reference_shift,
-            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
-        )
-        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
-        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
-        computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
+        thw_ref, l_ref = ops.gather.split_cols(cells.on(reference), rope_axes - 1)
+        l_ref = ops.elemwise.add(l_ref, ops.gather.rows(k_ref * -1.0 + -1.0, ref.request_of_token()))
+        computed = merge([cells.on(~reference), ops.gather.concat_cols([thw_ref, l_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        def attention_within(rows):
+            """Attention among `rows` alone, each picture's apart."""
+            g = struct(perm = rows.row_permutation(), csr = rows.group_indptr())
 
-        def attention(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, joint.perm),
-                ops.gather.pack_rows(k, joint.perm),
-                ops.gather.pack_rows(v, joint.perm),
-                joint.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, joint.perm)
+            def attention(q, k, v):
+                o = ops.attn.ragged(
+                    ops.gather.pack_rows(q, g.perm),
+                    ops.gather.pack_rows(k, g.perm),
+                    ops.gather.pack_rows(v, g.perm),
+                    g.csr,
+                    g.csr,
+                    hd,
+                    sm_scale,
+                    group_block_diagonal(),
+                )
+                return ops.gather.unpack_rows(o, g.perm)
+
+            return attention
+
+        # The early blocks attend within each mode, the single blocks across all.
+        attention = attention_within(arm)
+        modes = struct(txt = attention_within(txt_in), img = attention_within(img_in), cond = attention_within(cond_in))
 
         def split_mod(m):
             ss, g = ops.gather.split_cols(m, 2 * dim)
             return struct(scale_shift = ss, gate = g)
 
+        # The image at the step's timestep, the text and references at 0; a
+        # flow map adds the timestep the step lands on to every mode's.
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = merge([t.on(image), fill_like(t.on(~image), 0.0)])
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         if s.t_target_embed != None:
-            dt = arm.input("target_timestep", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.t_target_embed(sinusoid(dt, 256, 10000.0, True, 1.0)))
+            lands = arm.input("target_timestep", dtype.f32, "lane", 1)
+            temb = ops.elemwise.add(temb, s.t_target_embed(sinusoid(lands, 256, 10000.0, True, 1.0)))
         stemb = ops.elemwise.silu(temb)
 
         em_txt = split_mod(s.early_mod_txt(stemb).on(text))
@@ -186,7 +189,7 @@ def denoiser(c):
         cond = s.x_embed_cond(ops.conv.patchify(cond_lat, cond_in.grid(), patch, cond_in.token_grid(patch)))
 
         for b in s.early:
-            txt, img, cond = b((txt, img, cond), em_txt, em_img, em_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, text, image, attention)
+            txt, img, cond = b((txt, img, cond), em_txt, em_img, em_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, modes)
         x = merge([txt, img, cond])
         for b in s.single:
             x = b(x, mod_single, lanes, positions, attention)
@@ -341,9 +344,8 @@ def flux3(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    # The release's denoiser (diffusers' `Flux3Transformer2DModel`) embeds its text
-    # and references at timestep 0, attends within each mode alone in its early
-    # blocks, and reads its prompt's padding; this one does none of these yet.
+    # The release's denoiser (diffusers' `Flux3Transformer2DModel`) reads its
+    # prompt's padding (to a multiple of 80 rows); this one does not yet.
     return program(
         s,
         forward,
