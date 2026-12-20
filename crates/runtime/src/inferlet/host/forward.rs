@@ -80,6 +80,12 @@ pub(crate) fn validate_input_channel(
         (poem_ir::InputAxis::Lane, _) => Err(format!(
             "input `{name}` is one `[{width}]` row a lane; this channel is {shape:?}"
         )),
+        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Exact(n)) if n != *rows) => {
+            Err(format!(
+                "input `{name}` takes exactly {:?} rows a lane; this channel is {shape:?}",
+                input.rows
+            ))
+        }
         (poem_ir::InputAxis::Row, [rows, w]) if *w == width && *rows > 0 => Ok((Some(*rows), None)),
         (poem_ir::InputAxis::Row, _) => Err(format!(
             "input `{name}` reads `[rows, {width}]`; this channel is {shape:?}"
@@ -199,14 +205,18 @@ fn float_lane_rows(
             .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
             .fold(0u32, u32::saturating_add)
     };
-    let stated = lane
+    let (stated, name) = lane
         .inputs
         .iter()
         .filter(|binding| binding.clip.is_some())
-        .find_map(|binding| model.inputs()[binding.id as usize].rows);
+        .find_map(|binding| {
+            let decl = &model.inputs()[binding.id as usize];
+            decl.rows.map(|rows| (Some(rows), decl.name.as_str()))
+        })
+        .unwrap_or((None, ""));
     let padded = |tokens: u32| match stated {
         None => Some(tokens),
-        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
+        Some(poem_ir::RowCount::Exact(n)) => (tokens == n).then_some(n),
         Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
     };
     let rows = match input_rows(&lane.inputs) {
@@ -216,8 +226,9 @@ fn float_lane_rows(
             Some(Some(rows)) => rows,
             Some(None) => {
                 return Err(format!(
-                    "lane {at}'s clips hold more patches than its voxel \
-                         input's {stated:?} rows"
+                    "lane {at}'s clips hold {} patches; its voxel input `{name}` \
+                     reads {stated:?} rows",
+                    decl.patch.map_or(0, tokens)
                 ));
             }
         },
@@ -2109,6 +2120,21 @@ mod tests {
         );
         assert!(validate_input_channel(&timestep, &[1, 1], Dtype::F32).is_err());
         assert!(validate_input_channel(&timestep, &[2], Dtype::F32).is_err());
+
+        // A row input stating its count takes exactly that many rows.
+        let patches = poem_ir::InputDecl {
+            rows: Some(poem_ir::RowCount::Exact(5)),
+            ..input("patches", Row, 8, poem_ir::Dtype::Bf16)
+        };
+        assert_eq!(
+            validate_input_channel(&patches, &[5, 8], Dtype::F32),
+            Ok((Some(5), None))
+        );
+        assert!(
+            validate_input_channel(&patches, &[4, 8], Dtype::F32)
+                .unwrap_err()
+                .contains("`patches` takes exactly")
+        );
 
         let ids = input("self_cond_ids", Row, 4, poem_ir::Dtype::I32);
         assert_eq!(
