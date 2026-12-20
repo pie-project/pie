@@ -10,12 +10,18 @@
 # hold them. The encoders' projections are the group `proj`; the token
 # table (`table`) and both output projections (`head`) are held at the
 # compute dtype whatever the import's target. Its kv rows are kept at the
-# deployment's kv dtype. It is given pixels; it states no media.
+# deployment's kv dtype.
+#
+# A picture is seen in two readings: `vision.patch` cuts its pixels, handed
+# in [-1, 1] and normalized as the release's processor normalizes them, into
+# patch rows, which `vision` reads after a row of its own, the class
+# token's. Its `meta` states how a picture is sized, as the release's
+# processor sizes it, and the patches and the row the readings take.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "conv3d", "layernorm")
-load("./lib/norm.poem", "l2_normalize")
+load("./lib/norm.poem", "l2_normalize", "pixels_normalized")
 load("./lib/sizes.poem", "amended", "sized")
 
 # CLIP's tokenizer: byte-level BPE over a lowercased, NFC-normalized text,
@@ -34,6 +40,10 @@ TOKENIZER = tokenizer.byte_bpe(
     # Its post-processor wraps a text as `<|startoftext|> … <|endoftext|>`.
     roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
+
+# The release's normalization of a picture's channels, each in [0, 1].
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
 
 def clip_text_layer(c):
     dim = c.t_hidden
@@ -92,8 +102,8 @@ def vision_patch_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y, grid = s.proj(x, grid, shape_p)
+        x = pixels_normalized(arm.input("pixels", dtype.f32, "voxel", 3), MEAN, STD)
+        y, grid = s.proj(x.cast(dtype.bf16), grid, shape_p)
         output("patches", y, grid = grid)
         return y
 
@@ -184,10 +194,24 @@ def clip(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
+    # How a picture is sized: scaled, aspect kept, to the release's side,
+    # then that square cut from its center (bicubic, as the processor
+    # resamples); `vision` reads the class token's row ahead of its patches.
+    meta = {
+        "image": {
+            "resize": {"shortest_edge": c.image_size},
+            "crop": {"height": c.image_size, "width": c.image_size},
+            "filter": "bicubic",
+            "patch": c.patch,
+            "lead": 1,
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
