@@ -35,6 +35,7 @@ def checkpoints_of(c):
 
     def read_vae(reads, v):
         at = lambda tail: "vae." + tail
+        read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         read_conv(reads, v.dec_in, at("decoder.conv_in"))
         read_mid(reads, v.dec_mid, at("decoder.mid_block"))
         for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
