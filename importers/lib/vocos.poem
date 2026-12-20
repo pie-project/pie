@@ -1,0 +1,31 @@
+# How a Vocos release (`charactr/vocos`'s `pytorch_model.bin`, its state
+# `backbone.*`, `head.out.*`) is read onto the module
+# `models/lib/vocos.poem` makes, its names under `prefix`.
+
+def has_vocos(prefix = ""):
+    """Whether the checkpoint holds a Vocos under `prefix`."""
+    return has(prefix + "backbone.embed.weight") and has(prefix + "head.out.weight")
+
+def _conv(b, cv, stem):
+    name = stem + ".weight"
+    b.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+    b.read(cv.bias, stem + ".bias")
+
+def _wb(b, x, stem):
+    b.read(x.w, stem + ".weight")
+    b.read(x.bias, stem + ".bias")
+
+def read_vocos(b, v, prefix = ""):
+    """The Vocos `v` from the checkpoint's names under `prefix`."""
+    bb = prefix + "backbone."
+    _conv(b, v.embed, bb + "embed")
+    _wb(b, v.norm, bb + "norm")
+    for i, blk in enumerate(v.blocks):
+        p = "{}convnext.{}.".format(bb, i)
+        _conv(b, blk.dwconv, p + "dwconv")
+        _wb(b, blk.norm, p + "norm")
+        _wb(b, blk.pwconv1, p + "pwconv1")
+        _wb(b, blk.pwconv2, p + "pwconv2")
+        b.read(blk.gamma, p + "gamma")
+    _wb(b, v.final_norm, bb + "final_layer_norm")
+    _wb(b, v.out, prefix + "head.out")

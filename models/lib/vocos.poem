@@ -1,0 +1,54 @@
+# Vocos (`charactr/vocos`): a mel vocoder, its backbone a stack of ConvNeXt
+# blocks over the mel frames and its head the frames' STFT bins, read off
+# one projection as log-magnitude (at most 100 once `exp`ed) and phase
+# angle (`models/lib/vocoder.poem`'s `istft_head`); the host inverts them
+# (`inferlet::vocoder::Stft`). A family speaking mel composes it as its own
+# reading (`models/vocos.poem` serves it alone). Its dimensions `c`:
+# `mels`, `dim`, `ffn`, `layers`, `n_fft`, `eps`.
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/vocoder.poem", "istft_head")
+
+def convnext_block(dim, ffn, eps):
+    """A ConvNeXt block (`vocos.modules.ConvNeXtBlock`): a depthwise conv
+    along time, a LayerNorm, a GELU MLP, scaled by `gamma` onto the residual."""
+    shape = conv([7, 1, 1], [1, 1, 1], [3, 0, 0], depthwise = True)
+    s = struct(
+        dwconv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
+        norm = layernorm(dim, dtype.bf16, eps = eps),
+        pwconv1 = linear(dim, ffn, dtype.bf16, bias = True),
+        pwconv2 = linear(ffn, dim, dtype.bf16, bias = True),
+        gamma = weight([dim], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        h = s.dwconv(x, grid, shape)[0]
+        h = s.pwconv2(ops.elemwise.gelu(s.pwconv1(s.norm(h)), False))
+        return residual_add((h.cast(dtype.f32) * s.gamma).cast(h.dtype), x)
+
+    return module(s, forward)
+
+def vocos(c):
+    """Vocos of dimensions `c`: its reading takes a clip of mel frames
+    (`mel`, time along the clip, `[t, 1, 1, mels]`) and writes each frame's
+    `n_fft / 2 + 1` STFT bins, their `magnitude` and `phase`."""
+    s = struct(
+        embed = conv3d(c.mels, c.dim, 7, dtype.bf16, bias = dtype.f32),
+        norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
+        blocks = [convnext_block(c.dim, c.ffn, c.eps) for _ in range(c.layers)],
+        final_norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
+        out = linear(c.dim, c.n_fft + 2, dtype.bf16, bias = True),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", dtype.f32, "voxel", c.mels).cast(dtype.bf16)
+        x = s.norm(s.embed(x, grid, conv([7, 1, 1], [1, 1, 1], [3, 0, 0]))[0])
+        for blk in s.blocks:
+            x = blk(x, grid)
+        magnitude, phase = istft_head(s.out(s.final_norm(x)), c.n_fft, most = 100.0, phase = "angle")
+        output("magnitude", magnitude, grid = grid)
+        output("phase", phase, grid = grid)
+
+    return module(s, forward)
