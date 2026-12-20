@@ -38,6 +38,22 @@ pub enum Error {
         shares: ValueId,
     },
     #[error(
+        "merge v{} lands arm v{} in place, and node {} writes v{} into that \
+         arm's column over rows past the arm's once another arm has written \
+         its own: it would overwrite them, the arm not copied over its own \
+         rows before it joins",
+        .merge.0,
+        .arm.0,
+        .node,
+        .value.0
+    )]
+    MergeArmOverwrites {
+        merge: ValueId,
+        arm: ValueId,
+        value: ValueId,
+        node: u32,
+    },
+    #[error(
         "v{} is an attention schedule carved over classes {planned:?} and read \
          by node {node}, which runs in classes {consumed:?}. A schedule is a \
          carving, not a table that slices: the reader hands it boundaries \
