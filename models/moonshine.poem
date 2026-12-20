@@ -10,6 +10,11 @@
 # clip's samples, `audio.encode` and `decode` (its memory the stream
 # `memory`).
 #
+# Its `meta` states how a clip is heard with it: the samples
+# themselves, along the stem's first axis (`grid`), through its
+# convolutions (`convs`, kernel, stride and padding over the samples), and
+# the decoder's prompt.
+#
 # Its projections are the group `proj`, its token table `table`.
 
 load("./lib/attn.poem", "attend")
@@ -202,7 +207,21 @@ def moonshine(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "features": "samples",
+            "grid": "depth",
+            "convs": [[127, 64, 0], [7, 3, 0], [3, 2, 0]],
+        },
+        "transcribe": {
+            "prompt": ["<s>"],
+            "stops": ["</s>"],
+            "languages": {"en": {"token": "", "name": "English"}},
+            "default_language": "en",
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

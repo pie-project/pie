@@ -23,9 +23,26 @@ pub struct Audio {
     pub seconds: f64,
 }
 
-/// The log-mel the bound model hears, as its program's `meta.audio` states
-/// it: `{"rate", "mels", "n_fft", "hop"}`.
-fn hearing() -> Result<media::mel::Spec, String> {
+/// What a model hears a clip as, as its program's `meta.audio` states it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hearing {
+    /// The rate it hears, in Hz.
+    pub rate: u32,
+    /// Its log-mel; none where it hears the samples themselves (`"features":
+    /// "samples"`), one band of a frame a sample.
+    pub mel: Option<media::mel::Spec>,
+    /// The samples a clip is padded with silence to a multiple of (Whisper's
+    /// 30-second window); 0 for none.
+    pub pad_to: usize,
+}
+
+/// The bound model's hearing, as its program's `meta.audio` states it:
+/// `{"rate", "mels", "n_fft", "hop"}` for Whisper's log-mel, and past those
+/// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`
+/// or `"zeros"`) and `"scale"` (`"peak"` or `"normalized"`) for another
+/// ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`. Either may
+/// state `"pad_to"`.
+fn hearing() -> Result<Hearing, String> {
     let m = crate::model::model();
     let none = || {
         Fault::NoAudioFrontEnd {
@@ -35,24 +52,110 @@ fn hearing() -> Result<media::mel::Spec, String> {
     };
     let meta: serde_json::Value = serde_json::from_str(m.meta()).map_err(|_| none())?;
     let audio = meta.get("audio").ok_or_else(none)?;
+    hearing_of(audio)
+}
+
+fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
+    let stated = |key: &str| audio.get(key).filter(|v| !v.is_null());
     let figure = |key: &str| {
-        audio
-            .get(key)
+        stated(key)
             .and_then(serde_json::Value::as_u64)
             .filter(|&n| n > 0)
             .ok_or_else(|| format!("the model's `meta.audio` states no `{key}`"))
     };
-    Ok(media::mel::Spec {
-        rate: u32::try_from(figure("rate")?).map_err(|e| e.to_string())?,
-        mels: figure("mels")? as usize,
-        n_fft: figure("n_fft")? as usize,
-        hop: figure("hop")? as usize,
-    })
+    let word = |key: &str, default: &'static str| match stated(key) {
+        None => Ok(default.to_string()),
+        Some(v) => v
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("the model's `meta.audio.{key}` is no word")),
+    };
+    let rate = u32::try_from(figure("rate")?).map_err(|e| e.to_string())?;
+    let pad_to = match stated("pad_to") {
+        None => 0,
+        Some(_) => figure("pad_to")? as usize,
+    };
+    let mel = match word("features", "log_mel")?.as_str() {
+        "samples" => None,
+        "log_mel" => {
+            let n_fft = figure("n_fft")? as usize;
+            let window = match stated("window_length") {
+                None => n_fft,
+                Some(_) => figure("window_length")? as usize,
+            };
+            if window > n_fft {
+                return Err(format!(
+                    "the model's `meta.audio` states a window of {window} samples, past its \
+                     `n_fft` of {n_fft}"
+                ));
+            }
+            let preemphasis = match stated("preemphasis") {
+                None => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .ok_or("the model's `meta.audio.preemphasis` is no number")?
+                        as f32,
+                ),
+            };
+            let edge = match word("edge", "reflect")?.as_str() {
+                "reflect" => media::mel::Edge::Reflect,
+                "zeros" => media::mel::Edge::Zeros,
+                other => {
+                    return Err(format!(
+                        "the model's `meta.audio.edge` `{other}` is neither `reflect` nor `zeros`"
+                    ));
+                }
+            };
+            let scale = match word("scale", "peak")?.as_str() {
+                "peak" => media::mel::Scale::Peak,
+                "normalized" => media::mel::Scale::Normalized,
+                other => {
+                    return Err(format!(
+                        "the model's `meta.audio.scale` `{other}` is neither `peak` nor `normalized`"
+                    ));
+                }
+            };
+            Some(media::mel::Spec {
+                rate,
+                mels: figure("mels")? as usize,
+                n_fft,
+                hop: figure("hop")? as usize,
+                window,
+                symmetric: stated("symmetric")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                preemphasis,
+                edge,
+                scale,
+            })
+        }
+        other => {
+            return Err(format!(
+                "the model's `meta.audio.features` `{other}` is neither `log_mel` nor `samples`"
+            ));
+        }
+    };
+    Ok(Hearing { rate, mel, pad_to })
 }
 
-/// `bytes`, a WAV file, as `spec` hears it.
-pub fn hear(bytes: &[u8], spec: media::mel::Spec) -> Result<Audio, String> {
-    let samples = media::clip::wav(bytes, spec.rate).map_err(|f| f.to_string())?;
+/// `bytes`, a WAV file, as `hearing` hears it.
+pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
+    let mut samples = media::clip::wav(bytes, hearing.rate).map_err(|f| f.to_string())?;
+    let seconds = samples.len() as f64 / f64::from(hearing.rate);
+    if hearing.pad_to > 0 && !samples.is_empty() {
+        samples.resize(samples.len().next_multiple_of(hearing.pad_to), 0.0);
+    }
+    let Some(spec) = hearing.mel else {
+        if samples.is_empty() {
+            return Err(Fault::Empty("the clip holds no samples".to_string()).to_string());
+        }
+        return Ok(Audio {
+            frames: samples.len() as u32,
+            mel: Arc::new(samples),
+            mels: 1,
+            seconds,
+        });
+    };
     let (mel, frames) = media::mel::log_mel(&samples, spec);
     if frames == 0 {
         return Err(Fault::Empty(format!(
@@ -66,26 +169,40 @@ pub fn hear(bytes: &[u8], spec: media::mel::Spec) -> Result<Audio, String> {
         mel: Arc::new(mel),
         mels: spec.mels as u32,
         frames: frames as u32,
-        seconds: samples.len() as f64 / f64::from(spec.rate),
+        seconds,
     })
 }
 
 impl Audio {
-    /// `count` runs of `len` frames from `start`, each `[mels][len]`
-    /// row-major, one after the next: the cell `to-channel` puts.
-    pub fn runs(&self, start: u32, len: u32, count: u32) -> Result<Vec<f32>, String> {
+    /// `count` runs of `len` frames from `start`, one after the next, each
+    /// `[mels][len]` row-major or, `by_frame`, `[len][mels]`: the cell
+    /// `to-channel` puts.
+    pub fn runs(
+        &self,
+        start: u32,
+        len: u32,
+        count: u32,
+        by_frame: bool,
+    ) -> Result<Vec<f32>, String> {
         let (start, len, count) = (start as usize, len as usize, count as usize);
-        let frames = self.frames as usize;
+        let (frames, mels) = (self.frames as usize, self.mels as usize);
         if len == 0 || count == 0 || start + len * count > frames {
             return Err(format!(
                 "audio.to-channel: {count} runs of {len} frames from {start} are no part of the clip's {frames}"
             ));
         }
-        let mut out = Vec::with_capacity(count * self.mels as usize * len);
+        let mut out = Vec::with_capacity(count * mels * len);
         for c in 0..count {
-            for m in 0..self.mels as usize {
-                let at = m * frames + start + c * len;
-                out.extend_from_slice(&self.mel[at..at + len]);
+            let from = start + c * len;
+            if by_frame {
+                for t in from..from + len {
+                    out.extend((0..mels).map(|m| self.mel[m * frames + t]));
+                }
+            } else {
+                for m in 0..mels {
+                    let at = m * frames + from;
+                    out.extend_from_slice(&self.mel[at..at + len]);
+                }
             }
         }
         Ok(out)
@@ -282,8 +399,15 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
         start: u32,
         len: u32,
         count: u32,
+        by_frame: bool,
     ) -> Result<Result<(), String>> {
-        let values = match self.ctx().table.get(&this)?.runs(start, len, count) {
+        let cell = self.ctx().table.get(&ch)?.cell.clone();
+        let values = match self
+            .ctx()
+            .table
+            .get(&this)?
+            .runs(start, len, count, by_frame)
+        {
             Ok(values) => values,
             Err(why) => return Ok(Err(why)),
         };
@@ -291,7 +415,6 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
         for v in &values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let cell = self.ctx().table.get(&ch)?.cell.clone();
         let result = cell
             .lock()
             .unwrap()
@@ -314,13 +437,50 @@ mod tests {
     fn audio_every_case() {
         a_clip_is_heard_as_its_spec_states();
         runs_are_cut_band_by_band();
+        a_hearing_is_read_from_the_meta();
     }
 
-    const SPEC: media::mel::Spec = media::mel::Spec {
+    fn a_hearing_is_read_from_the_meta() {
+        let whisper = serde_json::json!({"rate": 16000, "mels": 80, "n_fft": 400, "hop": 160, "pad_to": 480000});
+        let heard = hearing_of(&whisper).unwrap();
+        assert_eq!(heard.mel, Some(spec(80)));
+        assert_eq!(heard.pad_to, 480_000);
+        let padded = hear(&wav(1600), heard).unwrap();
+        assert_eq!((padded.frames, padded.mels), (3000, 80));
+        assert!((padded.seconds - 0.1).abs() < 1e-9);
+
+        let raw = hearing_of(&serde_json::json!({"rate": 16000, "features": "samples"})).unwrap();
+        let samples = hear(&wav(1600), raw).unwrap();
+        assert_eq!((samples.frames, samples.mels), (1600, 1));
+
+        let nemo = serde_json::json!({"rate": 16000, "mels": 128, "n_fft": 512, "hop": 160,
+            "window_length": 400, "symmetric": true, "preemphasis": 0.97, "edge": "zeros",
+            "scale": "normalized"});
+        let spec = hearing_of(&nemo).unwrap().mel.unwrap();
+        assert_eq!((spec.window, spec.edge), (400, media::mel::Edge::Zeros));
+        assert_eq!(spec.scale, media::mel::Scale::Normalized);
+        assert!(hearing_of(&serde_json::json!({"rate": 16000, "features": "pitch"})).is_err());
+    }
+
+    /// Whisper's log-mel of `mels` bands.
+    const fn spec(mels: usize) -> media::mel::Spec {
+        media::mel::Spec {
+            rate: 16_000,
+            mels,
+            n_fft: 400,
+            hop: 160,
+            window: 400,
+            symmetric: false,
+            preemphasis: None,
+            edge: media::mel::Edge::Reflect,
+            scale: media::mel::Scale::Peak,
+        }
+    }
+
+    const SPEC: Hearing = Hearing {
         rate: 16_000,
-        mels: 8,
-        n_fft: 400,
-        hop: 160,
+        mel: Some(spec(8)),
+        pad_to: 0,
     };
 
     fn wav(samples: usize) -> Vec<u8> {
@@ -350,10 +510,12 @@ mod tests {
         };
         // Band 0 is 0..6, band 1 is 6..12: two runs of 2 from frame 1.
         assert_eq!(
-            audio.runs(1, 2, 2).unwrap(),
+            audio.runs(1, 2, 2, false).unwrap(),
             [1.0, 2.0, 7.0, 8.0, 3.0, 4.0, 9.0, 10.0]
         );
-        assert!(audio.runs(5, 2, 1).is_err());
-        assert!(audio.runs(0, 0, 1).is_err());
+        // Frame by frame: each frame's two bands together.
+        assert_eq!(audio.runs(1, 2, 1, true).unwrap(), [1.0, 7.0, 2.0, 8.0]);
+        assert!(audio.runs(5, 2, 1, false).is_err());
+        assert!(audio.runs(0, 0, 1, false).is_err());
     }
 }
