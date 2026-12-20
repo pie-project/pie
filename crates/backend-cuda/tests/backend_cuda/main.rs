@@ -43,6 +43,7 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 #[cfg(feature = "cuda")]
 mod a_gated_delta_product_answers_the_host_reference;
 mod a_grid_tap_answers_the_host_reference;
+mod a_group_norm_of_more_groups_than_a_block_s_threads;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 #[cfg(feature = "cuda")]

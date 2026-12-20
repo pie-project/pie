@@ -839,11 +839,11 @@ pub fn group_norm(
     let lanes = lanes_of(OP, "input", grid)?;
     let c = count(OP, "the channel count", x.width)?;
     let groups = count(OP, "the group count", groups)?;
-    if x.width > STATS_BLOCK || !x.width.is_multiple_of(groups.unsigned_abs()) {
+    if !x.width.is_multiple_of(groups.unsigned_abs()) {
         return Err(refuse(
             OP,
             format!(
-                "{} channels in {groups} groups: the width must divide by the groups and fit {STATS_BLOCK} threads",
+                "{} channels in {groups} groups: the width must divide by the groups",
                 x.width
             ),
         ));
@@ -877,7 +877,12 @@ pub fn group_norm(
     ctx.fire(
         OP,
         Fire::at(kernel(NORM, "::pie::elemwise::group_norm_stats<1024>")).apply(Launch::grid(
-            [splits.unsigned_abs(), lanes.unsigned_abs(), 1],
+            // a block reads at most `STATS_BLOCK` groups
+            [
+                splits.unsigned_abs(),
+                lanes.unsigned_abs(),
+                groups.unsigned_abs().div_ceil(STATS_BLOCK),
+            ],
             [STATS_BLOCK, 1, 1],
         )),
         &[
