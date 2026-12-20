@@ -569,7 +569,14 @@ pub fn prepare_many(
                     }
                 }
                 (_, _, Some(slot)) => out.slot_ids[lane] = slot.0,
-                (_, _, None) => out.bound[lane] = false,
+                (_, _, None) => {
+                    if let Err(refused) = unrecorded(out.shared, lane) {
+                        prepared.push(write);
+                        store.cancel_batch(prepared);
+                        return Err(refused);
+                    }
+                    out.bound[lane] = false;
+                }
             }
         }
         for target in write.buffer_targets() {
@@ -658,6 +665,21 @@ pub fn prepare_many(
     Ok(out)
 }
 
+/// A lane of a pass that reads recurrent state, whose working set holds no
+/// record and whose fire writes none. In a shared pool (slot refs) it is
+/// refused by name: it would name the null record, ref 0, which holds no
+/// lane's state (only a lane stated to carry none names it), so it would
+/// read and write nothing.
+fn unrecorded(shared: bool, lane: usize) -> Result<(), String> {
+    if shared {
+        return Err(format!(
+            "lane {lane} reads recurrent state, but its working set holds no record and its \
+             fire writes none: it would name the null record (ref 0), which holds no lane's state"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn prepare(store: &mut RsStore, ws: RsWorkingSetId, rows: u32) -> Result<PreparedRs, String> {
     let plan = RsPlan::Groups(vec![GroupPlan {
@@ -715,6 +737,21 @@ mod tests {
                 .collect(),
             ..crate::engine::FireRequest::default()
         }
+    }
+
+    // A lane stated to carry no state names the null record (ref 0), which
+    // seats nothing; a lane whose class reads state naming it would read
+    // and write nothing, so it is refused by name.
+    #[test]
+    fn a_lane_reading_state_never_names_the_null_record() {
+        let refused = unrecorded(true, 3).unwrap_err();
+        assert!(
+            refused.contains("lane 3") && refused.contains("null record"),
+            "{refused}"
+        );
+        assert_eq!(unrecorded(false, 3), Ok(()), "a slab's slot 0 is a record");
+        // A pass reading no state binds no record: its lanes name the null one.
+        assert_eq!(PreparedRs::default().run_cow(0), None);
     }
 
     fn lowered(prepared: &PreparedRs, rows: usize) -> Vec<(RsVerb, RsReset)> {
