@@ -1049,6 +1049,34 @@ impl Run<'_> {
                     let rows = xs.rows;
                     return self.put(x_out, rows, v);
                 }
+                if form == RopeForm::InterleavedTiled {
+                    // adjacent pairs, channel `k` of a block at the angle `k mod block/2`
+                    for t in 0..xs.rows {
+                        for head in 0..xs.width / hd {
+                            let base = t * xs.width + head * hd;
+                            let mut first = 0;
+                            for (axis, &block) in dims.iter().enumerate() {
+                                let block = block as usize;
+                                let turn = |k: usize| {
+                                    let freq = f64::from(thetas[axis])
+                                        .powf(-2.0 * (k % (block / 2)) as f64 / block as f64);
+                                    let angle = f64::from(pos.v[t * pos.width + axis]) * freq;
+                                    (angle.sin() as f32, angle.cos() as f32)
+                                };
+                                for k in (0..block).step_by(2) {
+                                    let (lo, hi) = (base + first + k, base + first + k + 1);
+                                    let (a, b) = (xs.v[lo], xs.v[hi]);
+                                    let ((s0, c0), (s1, c1)) = (turn(k), turn(k + 1));
+                                    v[lo] = a.mul_add(c0, -(b * s0));
+                                    v[hi] = b.mul_add(c1, a * s1);
+                                }
+                                first += block;
+                            }
+                        }
+                    }
+                    let rows = xs.rows;
+                    return self.put(x_out, rows, v);
+                }
                 for t in 0..xs.rows {
                     for head in 0..xs.width / hd {
                         let base = t * xs.width + head * hd;
@@ -1071,8 +1099,8 @@ impl Run<'_> {
                                     RopeForm::Split => {
                                         (first_channel + within, first_channel + block / 2 + within)
                                     }
-                                    RopeForm::SplitLadder => {
-                                        return Err("an axial rope in the split-ladder form".into());
+                                    RopeForm::SplitLadder | RopeForm::InterleavedTiled => {
+                                        unreachable!("turned above")
                                     }
                                 };
                                 let (a, b) = (xs.v[base + lo], xs.v[base + hi]);

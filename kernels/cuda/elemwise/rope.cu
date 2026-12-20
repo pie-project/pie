@@ -433,6 +433,8 @@ constexpr int kRopeInterleaved = 0;
 constexpr int kRopeNeox = 1;
 constexpr int kRopeSplit = 2;
 constexpr int kRopeSplitLadder = 3;
+// interleaved pairs, channel `k` of a block at the angle `k mod block/2`
+constexpr int kRopeInterleavedTiled = 4;
 
 template <class T, int FORM>
 __global__ void rope_axes(
@@ -508,6 +510,24 @@ __global__ void rope_axes(
 
         if (axis >= axes) continue;
         const int within = angle - first_angle;
+
+        if constexpr (FORM == kRopeInterleavedTiled) {
+            const int half = dims[axis] / 2;
+            const int k = 2 * within;
+            float cos_lo, sin_lo, cos_hi, sin_hi;
+            sincosf(pos[axis] * powf(thetas[axis],
+                -2.f * static_cast<float>(k % half) / static_cast<float>(dims[axis])), &sin_lo, &cos_lo);
+            sincosf(pos[axis] * powf(thetas[axis],
+                -2.f * static_cast<float>((k + 1) % half) / static_cast<float>(dims[axis])), &sin_hi, &cos_hi);
+            const int lo = first_channel + k;
+            const T* xh = xr + static_cast<long long>(head) * head_dim;
+            T* oh = orow + static_cast<long long>(head) * head_dim;
+            const float a = Elem<T>::to_f32(xh[lo]);
+            const float b = Elem<T>::to_f32(xh[lo + 1]);
+            oh[lo] = Elem<T>::from_f32(a * cos_lo - b * sin_lo);
+            oh[lo + 1] = Elem<T>::from_f32(b * cos_hi + a * sin_hi);
+            continue;
+        }
 
         const float freq = powf(thetas[axis],
             -2.f * static_cast<float>(within) / static_cast<float>(dims[axis]));

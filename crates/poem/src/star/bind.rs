@@ -376,6 +376,7 @@ impl<'v> Arg<'v> for RopeForm {
                 ("neox", Neox),
                 ("split", Split),
                 ("split_ladder", SplitLadder),
+                ("interleaved_tiled", InterleavedTiled),
             ],
         )
     }

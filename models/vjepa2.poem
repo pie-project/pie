@@ -1,8 +1,8 @@
 # V-JEPA 2 as a program: `model(size)` is the family at one of its `SIZES`. A
 # self-supervised video world model: a 3D tubelet patch embedding, a 3D
-# factorized axial-RoPE pre-LN ViT encoder, and a narrow masked-latent
-# predictor with learned mask tokens, read from Hugging Face `VJEPA2Model`
-# safetensors.
+# factorized axial-RoPE pre-LN ViT encoder (adjacent pairs, each axis's angle
+# table tiled), and a narrow masked-latent predictor with learned mask tokens,
+# read from Hugging Face `VJEPA2Model` safetensors.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The
 # blocks' projections are the group `proj`; the patch embedding and the
@@ -31,8 +31,8 @@ def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
 
     def forward(s, y, positions, g):
         n = s.norm1(y)
-        q = ops.elemwise.rope_axes(s.q(n), positions, rope_dims, thetas, "neox", rotary_dim, head_dim)
-        k = ops.elemwise.rope_axes(s.k(n), positions, rope_dims, thetas, "neox", rotary_dim, head_dim)
+        q = ops.elemwise.rope_axes(s.q(n), positions, rope_dims, thetas, "interleaved_tiled", rotary_dim, head_dim)
+        k = ops.elemwise.rope_axes(s.k(n), positions, rope_dims, thetas, "interleaved_tiled", rotary_dim, head_dim)
         v = s.v(n)
         pq = ops.gather.pack_rows(q, g.perm)
         pk = ops.gather.pack_rows(k, g.perm)
