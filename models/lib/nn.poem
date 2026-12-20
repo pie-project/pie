@@ -106,6 +106,7 @@ def moe(
         act = None,
         limit = None,
         weighs_input = False,
+        groups = None,
         shared = None,
         shared_gate = None,
         group = None,
@@ -125,6 +126,9 @@ def moe(
     `limit`: optional clamp passed through to `glu(..., limit = limit)`.
     `weighs_input`: the route's weight scales the expert's input, rounded to
         its dtype, rather than its output (one expert a token).
+    `groups`: optional `(count, kept)`: the experts split in `count` equal
+        groups, the pick drawn only from the `kept` groups whose two best
+        biased scores sum highest.
     `shared`: optional dense shared-expert module (`s.shared`, called as `s.shared(x)`).
     `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
         sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
@@ -164,6 +168,7 @@ def moe(
             rule,
             bias = s.bias,
             hint = hint,
+            groups = groups,
         )
         routed_x = x
         if weighs_input:

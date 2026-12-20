@@ -1,7 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub use super::compat::linear::glu;
 use super::*;
-use poem_ir::RouteScore;
+use poem_ir::{RouteGroups, RouteScore};
 
 /// `act . w^T`; a weight whose precision quantizes its activations has
 /// them quantized first.
@@ -139,7 +139,8 @@ pub fn lm_head(act: &Value, w: &Weight) -> Value {
 
 /// A token's `top_k` of `experts`, scored of `logits` as `routing` says:
 /// `bias` added before the pick where given, `scale` the per-expert gain or
-/// post-scale, `hint` an earlier pick to keep. A hashed route reads its
+/// post-scale, `hint` an earlier pick to keep, `groups` the pick drawn from
+/// the best `kept` of `count` groups of experts. A hashed route reads its
 /// experts from `table` at the token's `ids`. Its routes and their weights,
 /// `top_k` wide, or `top_k + sink` for a route with sink slots.
 #[allow(clippy::too_many_arguments)]
@@ -153,8 +154,30 @@ pub fn moe_route(
     hint: Option<&Value>,
     ids: Option<&Value>,
     table: Option<&Weight>,
+    groups: Option<(u32, u32)>,
 ) -> (Value, Value) {
+    let groups = groups.map(|(count, kept)| RouteGroups { count, kept });
     let hashed = matches!(routing, RouteScore::Hash { .. });
+    if let Some(g) = groups {
+        assert!(
+            g.count > 0 && experts.is_multiple_of(g.count) && experts / g.count >= 2,
+            "{experts} experts split in {} groups of at least two",
+            g.count
+        );
+        assert!(
+            (1..=g.count).contains(&g.kept) && g.kept * (experts / g.count) >= top_k,
+            "the {} groups kept of {} hold the top {top_k}",
+            g.kept,
+            g.count
+        );
+        assert!(
+            matches!(
+                routing,
+                RouteScore::Sigmoid { .. } | RouteScore::SqrtSoftplus { .. }
+            ),
+            "only a sigmoid or sqrt-softplus pick is limited to groups"
+        );
+    }
     assert!(
         hashed == ids.is_some() && hashed == table.is_some(),
         "a hashed route, and only it, reads a token's ids from a table"
@@ -180,6 +203,7 @@ pub fn moe_route(
             experts,
             top_k,
             score: routing,
+            groups,
             routes: routes.id(),
             weights: weights.id(),
         },

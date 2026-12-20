@@ -75,6 +75,8 @@ mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;
 mod a_ring_page_id_reaches_its_address;
+#[cfg(feature = "cuda")]
+mod a_route_limited_to_its_best_groups_answers_the_host;
 mod a_row_placed_below_its_floor_is_refused;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_segment_pool_answers_the_host_reference;

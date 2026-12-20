@@ -142,6 +142,18 @@ def attention(c, kv, ix = None):
 
     return module(s, forward)
 
+def held_groups(groups, experts, top_k):
+    """`groups` (`(count, kept)`) where `experts` split into them two or more
+    apiece and the kept groups hold the pick; none where a cut to fewer
+    experts cannot hold them, which then picks among them all."""
+    if groups == None:
+        return None
+    count, kept = groups
+    size = experts // count
+    if experts % count != 0 or size < 2 or kept * size < top_k:
+        return None
+    return groups
+
 def decoder_layer(l, c, experts):
     """Pre-norm MLA decoder layer with LoRA and dense or routed SwiGLU MLP."""
     # The latent rows: on an e4m3 kv one fp8 row a token, the indexer's
@@ -161,6 +173,7 @@ def decoder_layer(l, c, experts):
             router_dt = dtype.bf16,
             score = routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = True,
+            groups = held_groups(c.groups, experts, min(c.top_k, experts)),
             shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
             group = "experts",
         )
@@ -254,6 +267,8 @@ SIZES = {
         dense_inter = 18432,
         experts = 256,
         top_k = 8,
+        # The pick drawn from the best 4 of 8 groups of experts.
+        groups = (8, 4),
         moe_inter = 2048,
         shared_inter = 2048,
         scaling = 2.5,

@@ -2035,6 +2035,7 @@ pub(crate) static OPS: &[Op] = &[
         name: "moe_route",
         params: &[
             "logits", "experts", "top_k", "routing", "bias", "scale", "hint", "ids", "table",
+            "groups",
         ],
         call: |a, heap| {
             let logits: Value = a.next()?;
@@ -2046,6 +2047,7 @@ pub(crate) static OPS: &[Op] = &[
             let hint: Option<Value> = a.next()?;
             let ids: Option<Value> = a.next()?;
             let table: Option<Weight> = a.next()?;
+            let groups: Option<(u32, u32)> = a.next()?;
             result(
                 heap,
                 dsl("linear.moe_route", || {
@@ -2059,6 +2061,7 @@ pub(crate) static OPS: &[Op] = &[
                         hint.as_ref(),
                         ids.as_ref(),
                         table.as_ref(),
+                        groups,
                     )
                 })?,
             )

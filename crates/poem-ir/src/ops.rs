@@ -22,7 +22,7 @@ pub use elemwise::{
 };
 pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, Pooling, TapKind};
-pub use linear::{ActQuant, GluAct, Linear, RouteScore};
+pub use linear::{ActQuant, GluAct, Linear, RouteGroups, RouteScore};
 pub use sampling::Sampling;
 pub use ssm::{ConvOut, Ssm};
 

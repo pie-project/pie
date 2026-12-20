@@ -60,6 +60,15 @@ pub enum RouteScore {
     },
 }
 
+/// A route's pick limited to its best groups of experts: the experts split
+/// in `count` equal groups, each scored by the sum of its two best biased
+/// scores, and the top-k drawn only from the `kept` best groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteGroups {
+    pub count: u32,
+    pub kept: u32,
+}
+
 /// The gate's activation a [`Linear::Glu`] applies.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum GluAct {
@@ -109,9 +118,10 @@ pub enum Linear {
     },
     /// A token's `top_k` of `experts`: each expert's score of `logits`
     /// (`bias` added before the pick where given, `scale` the per-expert gain
-    /// or post-scale, `hint` an earlier pick to keep), the picked experts in
-    /// `routes` and their weights; a hashed route reads its experts from
-    /// `table` at the token's id instead.
+    /// or post-scale, `hint` an earlier pick to keep, `groups` the groups the
+    /// pick is limited to), the picked experts in `routes` and their weights;
+    /// a hashed route reads its experts from `table` at the token's id
+    /// instead.
     MoeRoute {
         #[input(I32)]
         ids: Option<ValueId>,
@@ -128,6 +138,7 @@ pub enum Linear {
         experts: u32,
         top_k: u32,
         score: RouteScore,
+        groups: Option<RouteGroups>,
         #[output(I32)]
         routes: ValueId,
         #[output(F32)]

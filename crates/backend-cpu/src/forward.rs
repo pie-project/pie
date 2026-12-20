@@ -32,8 +32,8 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
-    ValueId,
+    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, Trace,
+    Turn, Ty, ValueId,
 };
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
@@ -211,6 +211,32 @@ pub(crate) fn laid(layout: poem_ir::ParamLayout, v: Vec<f32>) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Every expert outside the `g.kept` best of `g.count` equal groups, a group
+/// scored by its two best keys, set below any pick.
+fn keep_best_groups(keyed: &mut [f32], g: RouteGroups) {
+    let size = keyed.len() / g.count as usize;
+    let score = |group: &[f32]| {
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &v in group {
+            if v > a {
+                (a, b) = (v, a);
+            } else if v > b {
+                b = v;
+            }
+        }
+        a + b
+    };
+    let scores: Vec<f32> = keyed.chunks(size).map(score).collect();
+    for (at, group) in keyed.chunks_mut(size).enumerate() {
+        let ahead = (scores.iter().enumerate())
+            .filter(|&(i, &s)| s > scores[at] || (s == scores[at] && i < at))
+            .count();
+        if ahead >= g.kept as usize {
+            group.fill(f32::NEG_INFINITY);
+        }
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -2089,6 +2115,7 @@ impl Run<'_> {
                 experts,
                 top_k,
                 score: RouteScore::Softmax,
+                groups: None,
                 routes,
                 weights,
             } => {
@@ -2119,8 +2146,9 @@ impl Run<'_> {
                 self.put_ints(routes, rows, k, picks);
                 self.put(weights, rows, ws)
             }
-            // Sigmoid scores, the pick by them plus the bias where given, the
-            // picked scores the weights (renormalized where stated), scaled.
+            // Sigmoid scores, the pick by them plus the bias where given (from
+            // the best groups only, where limited), the picked scores the
+            // weights (renormalized where stated), scaled.
             Linear::MoeRoute {
                 ids: None,
                 table: None,
@@ -2135,6 +2163,7 @@ impl Run<'_> {
                         renormalize,
                         scaling,
                     },
+                groups,
                 routes,
                 weights,
             } => {
@@ -2147,6 +2176,9 @@ impl Run<'_> {
                     let mut keyed: Vec<f32> = (scores.iter().enumerate())
                         .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
                         .collect();
+                    if let Some(g) = groups {
+                        keep_best_groups(&mut keyed, g);
+                    }
                     let mut best = Vec::with_capacity(k);
                     for _ in 0..k {
                         let (at, _) = (keyed.iter().copied().enumerate()).fold(
@@ -2187,6 +2219,7 @@ impl Run<'_> {
                 experts,
                 top_k,
                 score: RouteScore::SigmoidSink { sink, scaling },
+                groups: None,
                 routes,
                 weights,
             } => {

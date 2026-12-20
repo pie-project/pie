@@ -1139,6 +1139,10 @@ impl Run<'_> {
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             // Inkling's: sink experts past the routed top-k, always taken.
+            // A pick limited to its best groups of experts no kernel here takes.
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 ids: None,
                 table: None,
@@ -1151,6 +1155,7 @@ impl Run<'_> {
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
                 routes,
                 weights,
+                groups: None,
             } => {
                 if self.try_linear_primitive(
                     "linear.moe_route",

@@ -61,6 +61,7 @@ impl ForwardHybrid for Moe {
             None,
             None,
             None,
+            None,
         );
         let up = ops::linear::indexed_matmul(&x, &self.up, &routes, TOP_K, None);
         let act = ops::elemwise::gelu(&up, true);

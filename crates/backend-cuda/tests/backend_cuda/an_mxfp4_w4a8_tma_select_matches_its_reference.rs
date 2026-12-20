@@ -106,6 +106,7 @@ impl ForwardHybrid for MoeW4a8 {
             None,
             None,
             None,
+            None,
         );
         // `by_token = true`: [T, HIDDEN] -> [T * TOP_K, INTER]
         let up = ops::linear::indexed_matmul(&h, &self.up, &routes, TOP_K, None);
