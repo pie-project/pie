@@ -930,6 +930,49 @@ fn a_scattered_hybrid_pool_serves_the_same_logits() {
     check("qwen35(layers=4,size=d0p8b)", true);
 }
 
+/// A gated-delta model's prompts, served under the device's own profile,
+/// take the scan its load measured faster at their rows. The fixture is
+/// Qwen3.5-0.8B's head shape (16 key and 16 value heads, 128 wide); on an
+/// Apple10 GPU, whose profile picks the prompt scan by measurement, its
+/// lanes' prompts of 150 and 90 rows run the chunked scan, which its load
+/// times faster there than the sequential one from 64 rows a request. The
+/// load's walk and timings fire before the recording starts: what it keeps
+/// is what the served prompts and decodes fired.
+#[test]
+fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let family = backend_metal::device::Context::bind()
+        .expect("the device binds")
+        .family();
+    if !backend_metal::kernels_metal::tuning::apple10(family) {
+        eprintln!("skipping: the measured prompt scan is Apple10's");
+        return;
+    }
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = Load::default()
+        .boot(&fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    let _ = backend_metal::encode::record_fired(true);
+    serve(
+        &mut shell,
+        &fixture.trace,
+        &Placement::Seats,
+        2,
+        usize::MAX,
+        &mut |_| {},
+    );
+    let fired = backend_metal::encode::record_fired(false);
+    assert!(
+        fired.contains(&"ssm/gdn_chunk.metal"),
+        "the served prompts fired no chunked scan: {fired:?}"
+    );
+}
+
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
 /// small model's range spans several buffers; lifted when dropped.
 struct OverBuffers;
