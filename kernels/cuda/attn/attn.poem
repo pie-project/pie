@@ -1734,8 +1734,10 @@ def _voxel_attn(call, dev):
         return None
     if not call.attr("aligned16", False):
         return None
+    # A row a warp, each lane its `width / 32` columns in registers: a VAE
+    # mid block's single head is as wide as its channels (Qwen-Image's 1152).
     width = call.cols("q")
-    if width <= 0 or width > 1024 or width % 32 != 0:
+    if width <= 0 or width > 1536 or width % 32 != 0:
         return None
     if width <= 64:
         qpw = 8
@@ -1811,10 +1813,15 @@ def _rel_pos_attn(call, dev):
             return None
     if call.cols("rel_k") != width or call.rows("rel_k") != width:
         return None
-    span = 2 * q_rows - 1
+    # The farthest a key lies from its query: a clip's rows, at most the
+    # fire's; by chunks, the query's chunk and the `left` chunks before it.
+    chunk = call.attr("chunk", 0)
+    left = call.attr("left", 0)
+    reach = q_rows
+    if chunk > 0 and chunk * (left + 1) < reach:
+        reach = chunk * (left + 1)
+    span = 2 * reach - 1
     table_bytes = _align16(span * width * 4)
-    if 2 * table_bytes > 2147483647:
-        return None
     base = call.attr("base", 10000.0)
     if base <= 1.0:
         return None
@@ -1829,7 +1836,7 @@ def _rel_pos_attn(call, dev):
     p_proj = launch(
         source = "cuda/attn/rel_pos.cu",
         entry = "::pie::attn::rel_pos::project",
-        grid = [_cdiv(width, 64), _cdiv(span, 64), 1],
+        grid = [_cdiv(span, 64), _cdiv(width, 64), 1],
         block = [256, 1, 1],
         args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
     )
@@ -1849,9 +1856,10 @@ def _rel_pos_attn(call, dev):
             OUT("o", offset = False),
             i32_val(lanes),
             i32_val(q_rows),
+            i32_val(reach),
             i32_val(heads),
-            i32_val(call.attr("chunk", 0)),
-            i32_val(call.attr("left", 0)),
+            i32_val(chunk),
+            i32_val(left),
             GRID_BASE(0),
             f32_val(scale_log2),
         ],
