@@ -20,6 +20,7 @@
 
 pub mod task;
 
+use compat::seq2seq::{Attending, Pick};
 use compat::vision::{Frame, Vision};
 use compat::{ChatRequest, Finish, Finished, Host, Role, emit_json, reply};
 use inferlet::eta::prelude::*;
@@ -134,9 +135,8 @@ impl Tokens {
 struct Florence {
     /// The encoder's output width.
     hidden: u32,
-    /// The memory a decode fire reads, by the name the model gives it.
-    memory: String,
-    vocab: u32,
+    /// The decoder over the encoder's rows.
+    attending: Attending,
     side: u32,
     tokens: Tokens,
 }
@@ -151,16 +151,11 @@ impl Florence {
             .find(|o| o.name == "hidden")
             .ok_or("the `encode` reading writes no `hidden`")?
             .width;
-        let memory = model::lane_of(&[("reading", "decode"), ("stream", "memory")])
-            .map_err(|why| format!("this model has no memory to decode over: {why}"))?
-            .inputs
-            .into_iter()
-            .find(|i| i.axis == model::InputAxis::Row)
-            .ok_or("the decoder's memory lane takes no rows")?;
-        if memory.width != hidden {
+        let attending = Attending::of_decode()?;
+        if attending.width() != hidden {
             return Err(format!(
                 "the encoder writes {hidden} wide and the decoder reads {} wide",
-                memory.width
+                attending.width()
             ));
         }
         let seen = model::lane_of(&[("reading", "see")])
@@ -183,8 +178,7 @@ impl Florence {
         };
         Ok(Florence {
             hidden,
-            memory: memory.name,
-            vocab: model::output_vocab_size(),
+            attending,
             side,
             tokens: Tokens::of_model()?,
         })
@@ -213,41 +207,36 @@ impl Florence {
         tokens.extend_from_slice(&text);
 
         let memory = self.encode(&tokens, &image, &pipe).await?;
-        let rows = tokens.len() as u32;
-        let memory = Channel::from_shaped([rows, self.hidden], memory.as_slice());
-
-        let ws = WorkingSet::new();
-        ws.reserve(max_tokens as u32 + 2)
-            .map_err(|e| format!("reserve the decoder's slots: {e}"))?;
-        // The memory lane's set: its rows hold slots it never writes.
-        let beside = WorkingSet::new();
-        beside
-            .reserve(rows)
-            .map_err(|e| format!("reserve the memory's slots: {e}"))?;
-        let mut ids = vec![end, bos];
-        let mut logits = self.step(&ids, 0, &memory, rows, [&ws, &beside], &pipe)?;
-        let mut finish = Finish::Length;
-        while ids.len() - 1 < max_tokens {
-            let mut row: Vec<f32> = logits.take_host().await?;
-            for t in task::banned(&ids) {
+        let seated = self.attending.seat(&memory, max_tokens as u32 + 2, pad)?;
+        // The decoder opens on `</s>` with `<s>` forced after it, the second
+        // counted among the tokens it writes.
+        let mut ban = |seen: &[u32], row: &mut [f32]| {
+            for t in task::banned(seen) {
                 if let Some(v) = row.get_mut(t as usize) {
                     *v = f32::NEG_INFINITY;
                 }
             }
-            let next = argmax(&row);
-            ids.push(next);
-            if next == end {
-                finish = Finish::Stop;
-                break;
-            }
-            logits = self.step(
-                &[next],
-                ids.len() as u32 - 1,
-                &memory,
-                rows,
-                [&ws, &beside],
+        };
+        let most = max_tokens.saturating_sub(1);
+        let said = seated
+            .decode(
+                &[end, bos],
+                &[end],
+                most,
+                Pick::Banned(&mut ban),
                 &pipe,
-            )?;
+                &mut |_| {},
+            )
+            .await?;
+        let finish = if said.len() < most {
+            Finish::Stop
+        } else {
+            Finish::Length
+        };
+        let mut ids = vec![end, bos];
+        ids.extend_from_slice(&said);
+        if finish == Finish::Stop {
+            ids.push(end);
         }
         pipe.close();
 
@@ -347,70 +336,4 @@ impl Florence {
             .map_err(|e| format!("the encode pass: {e}"))?;
         out.take_host::<Vec<f32>>().await
     }
-
-    /// One decode fire over `tokens` at slots `from..`, beside the encoder's
-    /// rows `memory`: the last token's logits.
-    fn step(
-        &self,
-        tokens: &[u32],
-        from: u32,
-        memory: &Channel,
-        rows: u32,
-        sets: [&WorkingSet; 2],
-        pipe: &Pipeline,
-    ) -> std::result::Result<Channel, String> {
-        let to = from + tokens.len() as u32;
-        let pass = ForwardPass::new();
-        for (lane, stream) in [(0, "tokens"), (1, "memory")] {
-            pass.switch(lane, "reading", "decode")?;
-            pass.switch(lane, "stream", stream)?;
-            pass.group(lane, 0)?;
-        }
-        // The memory lane's rows are its input's: the ids it binds are none
-        // it reads.
-        let k = tokens.len() as u32;
-        let ids: Vec<i32> = tokens
-            .iter()
-            .map(|&t| t as i32)
-            .chain(std::iter::repeat_n(self.tokens.pad as i32, rows as usize))
-            .collect();
-        pass.embed(&Channel::from(ids), &Channel::from([0u32, k, k + rows]))?;
-        pass.input(1, &self.memory, memory)?;
-        // The token lane's last row: the memory lane reads out nothing.
-        pass.readout(&Channel::from([k - 1]))?;
-        // The memory lane writes nothing: its rows at its own set's slots
-        // from 0.
-        let at = Channel::from_iter((from..to).chain(0..rows));
-        let kv_len = Channel::from([to, rows]);
-        // The decoder's rows fold; the memory lane's stay unfrozen, its slots
-        // rewritten every fire.
-        let fold = Channel::from([to, 0u32]);
-        pass.state(
-            &sets,
-            StateGeometry {
-                positions: Some(&at),
-                slots: Some(&at),
-                kv_len: Some(&kv_len),
-                fold: Fold::Count(&fold),
-                ..StateGeometry::default()
-            },
-        )?;
-        let vocab = self.vocab;
-        let out = Channel::new([vocab], dtype::f32);
-        pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [vocab])));
-        pass.submit(pipe)
-            .map_err(|e| format!("a decode fire: {e}"))?;
-        Ok(out)
-    }
-}
-
-/// The likeliest token of `row`, the first of a tie.
-fn argmax(row: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &v) in row.iter().enumerate() {
-        if v > row[best] {
-            best = i;
-        }
-    }
-    best as u32
 }

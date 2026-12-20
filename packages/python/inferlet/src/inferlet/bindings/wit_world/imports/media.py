@@ -152,10 +152,11 @@ class Audio:
         Its length, in seconds of the samples decoded.
         """
         raise NotImplementedError
-    def to_channel(self, ch: channel.Channel, start: int, len: int, count: int) -> None:
+    def to_channel(self, ch: channel.Channel, start: int, len: int, count: int, by_frame: bool) -> None:
         """
         Put `count` runs of `len` frames from frame `start` into `ch`'s
-        cell, each `[mels][len]` row-major and one after the next, as f32:
+        cell, each `[mels][len]` row-major (or, `by-frame`, `[len][mels]`:
+        each frame's bands together) and one after the next, as f32:
         `channel.put`'s seed, for a pass that binds `ch` as an input. A
         run past the clip, or a channel that is not this many f32, is
         refused by name.

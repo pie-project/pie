@@ -9,6 +9,12 @@
 # (`audio.encode`) and the decoder (`decode`), its memory the encoder's rows
 # (the stream `memory`). The log-mel arrives computed.
 #
+# Its `meta` states how a clip is heard with it: Whisper's
+# log-mel of the clip padded to 30 seconds, each 30-second window a frame
+# row of bands (`grid`) through the stem's convolutions (`convs`, kernel,
+# stride and padding over the frames), and the decoder's prompt, which
+# names the clip's language or, unsaid, lets the model name it.
+#
 # Its projections are the group `proj`, its token table `table`, which an
 # import to a quantized target keeps at the compute dtype. Norms, the stem
 # and the position tables always compute.
@@ -18,6 +24,117 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
 
+# The languages the release names, by code and English name, in the order
+# their tokens follow `<|startoftranscript|>`; a release names as many as
+# its vocabulary holds.
+LANGUAGES = [
+    ("en", "English"),
+    ("zh", "Chinese"),
+    ("de", "German"),
+    ("es", "Spanish"),
+    ("ru", "Russian"),
+    ("ko", "Korean"),
+    ("fr", "French"),
+    ("ja", "Japanese"),
+    ("pt", "Portuguese"),
+    ("tr", "Turkish"),
+    ("pl", "Polish"),
+    ("ca", "Catalan"),
+    ("nl", "Dutch"),
+    ("ar", "Arabic"),
+    ("sv", "Swedish"),
+    ("it", "Italian"),
+    ("id", "Indonesian"),
+    ("hi", "Hindi"),
+    ("fi", "Finnish"),
+    ("vi", "Vietnamese"),
+    ("he", "Hebrew"),
+    ("uk", "Ukrainian"),
+    ("el", "Greek"),
+    ("ms", "Malay"),
+    ("cs", "Czech"),
+    ("ro", "Romanian"),
+    ("da", "Danish"),
+    ("hu", "Hungarian"),
+    ("ta", "Tamil"),
+    ("no", "Norwegian"),
+    ("th", "Thai"),
+    ("ur", "Urdu"),
+    ("hr", "Croatian"),
+    ("bg", "Bulgarian"),
+    ("lt", "Lithuanian"),
+    ("la", "Latin"),
+    ("mi", "Maori"),
+    ("ml", "Malayalam"),
+    ("cy", "Welsh"),
+    ("sk", "Slovak"),
+    ("te", "Telugu"),
+    ("fa", "Persian"),
+    ("lv", "Latvian"),
+    ("bn", "Bengali"),
+    ("sr", "Serbian"),
+    ("az", "Azerbaijani"),
+    ("sl", "Slovenian"),
+    ("kn", "Kannada"),
+    ("et", "Estonian"),
+    ("mk", "Macedonian"),
+    ("br", "Breton"),
+    ("eu", "Basque"),
+    ("is", "Icelandic"),
+    ("hy", "Armenian"),
+    ("ne", "Nepali"),
+    ("mn", "Mongolian"),
+    ("bs", "Bosnian"),
+    ("kk", "Kazakh"),
+    ("sq", "Albanian"),
+    ("sw", "Swahili"),
+    ("gl", "Galician"),
+    ("mr", "Marathi"),
+    ("pa", "Punjabi"),
+    ("si", "Sinhala"),
+    ("km", "Khmer"),
+    ("sn", "Shona"),
+    ("yo", "Yoruba"),
+    ("so", "Somali"),
+    ("af", "Afrikaans"),
+    ("oc", "Occitan"),
+    ("ka", "Georgian"),
+    ("be", "Belarusian"),
+    ("tg", "Tajik"),
+    ("sd", "Sindhi"),
+    ("gu", "Gujarati"),
+    ("am", "Amharic"),
+    ("yi", "Yiddish"),
+    ("lo", "Lao"),
+    ("uz", "Uzbek"),
+    ("fo", "Faroese"),
+    ("ht", "Haitian Creole"),
+    ("ps", "Pashto"),
+    ("tk", "Turkmen"),
+    ("nn", "Nynorsk"),
+    ("mt", "Maltese"),
+    ("sa", "Sanskrit"),
+    ("lb", "Luxembourgish"),
+    ("my", "Myanmar"),
+    ("bo", "Tibetan"),
+    ("tl", "Tagalog"),
+    ("mg", "Malagasy"),
+    ("as", "Assamese"),
+    ("tt", "Tatar"),
+    ("haw", "Hawaiian"),
+    ("ln", "Lingala"),
+    ("ha", "Hausa"),
+    ("ba", "Bashkir"),
+    ("jw", "Javanese"),
+    ("su", "Sundanese"),
+    ("yue", "Cantonese"),
+]
+
+def languages(ids):
+    """The languages a vocabulary of `ids` ids names: those between
+    `<|startoftranscript|>` and `<|translate|>`."""
+    return LANGUAGES[:ids - 51766]
+
 def spelled_tokenizer(ids):
     """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
     tokens a transcript is framed with pinned. The languages follow
@@ -25,19 +142,23 @@ def spelled_tokenizer(ids):
     the 1501 timestamps that end the vocabulary are placed from its end. The
     release wraps a text as `bos`, `notimestamps`, the text, `eos`."""
     last = ids - 1
+    specials = {
+        "<|endoftext|>": 50257,
+        "<|startoftranscript|>": 50258,
+    }
+    for i, (code, _) in enumerate(languages(ids)):
+        specials["<|%s|>" % code] = 50259 + i
+    specials.update({
+        "<|translate|>": last - 1506,
+        "<|transcribe|>": last - 1505,
+        "<|startofprev|>": last - 1503,
+        "<|notimestamps|>": last - 1501,
+        "<|0.00|>": last - 1500,
+        "<|30.00|>": last,
+    })
     return tokenizer.byte_bpe(
         vocab = ids,
-        specials = {
-            "<|endoftext|>": 50257,
-            "<|startoftranscript|>": 50258,
-            "<|en|>": 50259,
-            "<|translate|>": last - 1506,
-            "<|transcribe|>": last - 1505,
-            "<|startofprev|>": last - 1503,
-            "<|notimestamps|>": last - 1501,
-            "<|0.00|>": last - 1500,
-            "<|30.00|>": last,
-        },
+        specials = specials,
         roles = {
             "bos": "<|startoftranscript|>",
             "notimestamps": "<|notimestamps|>",
@@ -211,7 +332,24 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "mels": c.mel_bins,
+            "n_fft": 400,
+            "hop": 160,
+            "pad_to": 480000,
+            "chunk": 3000,
+            "grid": "channels",
+            "convs": [[3, 1, 1], [3, 2, 1]],
+        },
+        "transcribe": {
+            "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
+            "stops": ["<|endoftext|>"],
+            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

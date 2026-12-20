@@ -4,9 +4,10 @@
 //! The request is read from its form where the body is ([`request`]); its
 //! file stays a slice of the body's blob, which the host decodes and hears
 //! as the model states (`audio.decode`). The model's program
-//! ([`transcriber`], found by its readings and its `meta`) writes the
-//! transcript, answered in the request's `response_format` ([`format`]),
-//! or streamed as `transcript.text.delta` events where it asks. `serve`
+//! ([`transcriber`], found by its readings and its `meta`: a decoder over
+//! the encoder's rows, [`attended`], or a language model they are spoken
+//! into) writes the transcript, answered in the request's
+//! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
 //! only moves these between the request and the response.
 //!
 //! The route's args: `max_tokens`, the most a transcript writes (by default
@@ -14,6 +15,7 @@
 //! convolution pass takes (by default 2: the engine's voxel rung holds
 //! them).
 
+pub mod attended;
 pub mod format;
 pub mod request;
 pub mod transcriber;
@@ -98,7 +100,7 @@ async fn answer(
     }
     let language = match &ask.language {
         None => None,
-        Some(code) => Some(program.meta.transcribe.language(code).ok_or_else(|| {
+        Some(code) => Some(program.language(code).ok_or_else(|| {
             ApiError::openai(
                 format!("this model does not know the language `{code}`"),
                 Some("language"),
@@ -113,6 +115,7 @@ async fn answer(
     };
     let context = ask.prompt.as_deref().unwrap_or_default();
 
+    let language = language.as_deref();
     let transcript = |heard: transcriber::Heard| Transcript {
         text: heard.text,
         language: heard.language,

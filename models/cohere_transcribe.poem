@@ -9,6 +9,13 @@
 # `memory`). Three readings: `audio.conv` over a clip's log-mel,
 # `audio.encode` and `decode`.
 #
+# Its `meta` states how a clip is heard with it: NeMo's
+# log-mel (`FilterbankFeatures`, the release's `preprocessor`), a picture of
+# bands by frames (`grid`) through the subsampler's convolutions (`convs`,
+# kernel, stride and padding over the frames), and the decoder's prompt, as
+# the release's `build_prompt` writes it with punctuation and no inverse
+# normalization.
+#
 # The encoder's and decoder's projections are the group `proj`; the
 # subsampler's and the encoder's own projections, the token table and the
 # head `dense`, which an import to a quantized target keeps at the compute
@@ -45,7 +52,38 @@ SPECIALS = {
     "<|diarize|>": 12,
     "<|nodiarize|>": 13,
     "<|emo:undefined|>": 16,
+    "<|ar|>": 28,
+    "<|zh|>": 50,
+    "<|nl|>": 60,
     "<|en|>": 62,
+    "<|fr|>": 69,
+    "<|de|>": 76,
+    "<|el|>": 77,
+    "<|it|>": 97,
+    "<|ja|>": 98,
+    "<|ko|>": 110,
+    "<|pl|>": 148,
+    "<|pt|>": 149,
+    "<|es|>": 169,
+    "<|vi|>": 194,
+}
+
+# The languages it transcribes, by code and English name; the token `<|code|>` names each.
+LANGUAGES = {
+    "ar": "Arabic",
+    "zh": "Chinese",
+    "nl": "Dutch",
+    "en": "English",
+    "fr": "French",
+    "de": "German",
+    "el": "Greek",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "es": "Spanish",
+    "vi": "Vietnamese",
 }
 
 def decoder_layer(c):
@@ -147,7 +185,38 @@ def cohere_transcribe(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "mels": 128,
+            "n_fft": 512,
+            "hop": 160,
+            "window_length": 400,
+            "symmetric": True,
+            "preemphasis": 0.97,
+            "edge": "zeros",
+            "scale": "normalized",
+            "grid": "bands",
+            "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]],
+        },
+        "transcribe": {
+            "prompt": [
+                "<|startofcontext|>",
+                "<|startoftranscript|>",
+                "<|emo:undefined|>",
+                "{language}",
+                "{language}",
+                "<|pnc|>",
+                "<|noitn|>",
+                "<|notimestamp|>",
+                "<|nodiarize|>",
+            ],
+            "stops": ["<|endoftext|>"],
+            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in LANGUAGES.items()},
+            "default_language": "en",
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

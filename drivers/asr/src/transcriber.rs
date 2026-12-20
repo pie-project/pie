@@ -1,5 +1,9 @@
-//! A speech model built on Whisper's encoder, as its program states it: a
-//! clip's log-mel (the host's, by `audio.decode`) through `audio.conv`, its
+//! The bound model's speech program, chosen by its readings: a decoder
+//! that attends the encoder's rows as its memory ([`crate::attended`]), or
+//! a language model the encoder's rows are spoken into ([`Spliced`]).
+//!
+//! The latter is a speech model built on Whisper's encoder, as its program
+//! states it: a clip's log-mel (the host's, by `audio.decode`) through `audio.conv`, its
 //! frame rows through `audio.encode`, and those rows spoken into the `text`
 //! reading in place of the audio tokens' embeddings, which then writes the
 //! transcript. Everything of the family — the encoder's chunks and windows,
@@ -18,6 +22,56 @@ use inferlet::model;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+/// The bound model's speech program.
+pub enum Transcriber {
+    Spliced(Spliced),
+    Attended(crate::attended::Attended),
+}
+
+impl Transcriber {
+    /// The bound model's: a decoder over memory where its `decode` reading
+    /// has a `memory` stream, else the encoder's rows spoken into its
+    /// `text` reading. `chunks_a_pass` is the latter's.
+    pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
+        if model::lane_of(&[("reading", "decode"), ("stream", "memory")]).is_ok() {
+            return crate::attended::Attended::bind().map(Transcriber::Attended);
+        }
+        Spliced::bind(chunks_a_pass).map(Transcriber::Spliced)
+    }
+
+    /// The English name of the language `code` (or name) names, if the
+    /// model knows it.
+    pub fn language(&self, code: &str) -> Option<String> {
+        match self {
+            Transcriber::Spliced(s) => s.meta.transcribe.language(code).map(str::to_string),
+            Transcriber::Attended(a) => {
+                let spelling = &a.meta.transcribe;
+                let code = spelling.language(code)?;
+                spelling.languages.get(code).map(|l| l.name.clone())
+            }
+        }
+    }
+
+    /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
+    /// decoder over memory reads no `context`.
+    pub async fn transcribe(
+        &self,
+        clip: &Audio,
+        language: Option<&str>,
+        context: &str,
+        sampling: Sampling,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Heard> {
+        match self {
+            Transcriber::Spliced(s) => {
+                s.transcribe(clip, language, context, sampling, on_text)
+                    .await
+            }
+            Transcriber::Attended(a) => a.transcribe(clip, language, sampling, on_text).await,
+        }
+    }
+}
+
 /// What the model's `meta` states of its hearing and its transcripts.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Meta {
@@ -26,14 +80,15 @@ pub struct Meta {
 }
 
 /// The encoder's geometry.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Hearing {
     /// Log-mel frames a convolution chunk reads.
     pub chunk: usize,
     /// Rows an attention window reads.
     pub window: usize,
-    /// The stride-2 convolutions a chunk passes.
-    pub convs: u32,
+    /// The convolutions a chunk passes, each `[kernel, stride, padding]`
+    /// over its frames.
+    pub convs: Vec<[usize; 3]>,
 }
 
 /// The turn a clip sits in, and how the model answers it.
@@ -118,9 +173,9 @@ impl Spelling {
 }
 
 impl Hearing {
-    /// The frames left of `len` after the stride-2 convolutions.
+    /// The frames left of `len` after the convolutions.
     fn after_convs(&self, len: usize) -> usize {
-        (0..self.convs).fold(len, |l, _| (l - 1) / 2 + 1)
+        after_convs(&self.convs, len)
     }
 
     /// Audio tokens a clip of `frames` log-mel frames is heard as.
@@ -129,6 +184,15 @@ impl Hearing {
         let tail = frames % self.chunk;
         full * self.after_convs(self.chunk) + if tail > 0 { self.after_convs(tail) } else { 0 }
     }
+}
+
+/// The rows left of `len` after `convs`, each `[kernel, stride, padding]`.
+pub(crate) fn after_convs(convs: &[[usize; 3]], len: usize) -> usize {
+    convs.iter().fold(len, |l, &[kernel, stride, pad]| {
+        (l + 2 * pad)
+            .checked_sub(kernel)
+            .map_or(0, |span| span / stride.max(1) + 1)
+    })
 }
 
 /// The sinusoid the encoder adds to a chunk's `at`-th row.
@@ -145,14 +209,14 @@ fn position(at: usize, width: usize) -> Vec<f32> {
 }
 
 /// A lane of reading `reading`, on `stream` if it has one.
-struct Lane {
-    reading: &'static str,
+pub(crate) struct Lane {
+    pub(crate) reading: &'static str,
     stream: Option<&'static str>,
     decl: model::LaneDecl,
 }
 
 impl Lane {
-    fn of(reading: &'static str, stream: Option<&'static str>) -> Result<Lane> {
+    pub(crate) fn of(reading: &'static str, stream: Option<&'static str>) -> Result<Lane> {
         let mut switches = vec![("reading", reading)];
         switches.extend(stream.map(|s| ("stream", s)));
         let decl = model::lane_of(&switches)
@@ -164,7 +228,7 @@ impl Lane {
         })
     }
 
-    fn input(&self, axis: model::InputAxis) -> Result<&model::InputDecl> {
+    pub(crate) fn input(&self, axis: model::InputAxis) -> Result<&model::InputDecl> {
         self.decl
             .inputs
             .iter()
@@ -172,7 +236,7 @@ impl Lane {
             .ok_or_else(|| format!("the `{}` lane takes no {axis:?} input", self.reading))
     }
 
-    fn width(&self, name: &str) -> Result<u32> {
+    pub(crate) fn width(&self, name: &str) -> Result<u32> {
         self.decl
             .outputs
             .iter()
@@ -189,6 +253,22 @@ impl Lane {
         }
         Ok(pass)
     }
+
+    /// One pass over `x`, bound to the lane's `axis` input, `rows` rows of
+    /// `output` read out.
+    pub(crate) async fn run(
+        &self,
+        axis: model::InputAxis,
+        output: &'static str,
+        x: Channel,
+        rows: u32,
+        pipe: &Pipeline,
+    ) -> Result<Vec<f32>> {
+        let width = self.width(output)?;
+        let pass = self.pass()?;
+        pass.input(0, &self.input(axis)?.name, &x)?;
+        compat::seq2seq::encode(pass, output, rows, width, pipe).await
+    }
 }
 
 /// One pass of a voxel reading over the clip `x`, `rows` rows read out.
@@ -199,25 +279,21 @@ async fn voxels(
     rows: u32,
     pipe: &Pipeline,
 ) -> Result<Vec<f32>> {
-    let width = lane.width(output)?;
-    let pass = lane.pass()?;
-    pass.input(0, &lane.input(model::InputAxis::Voxel)?.name, &x)?;
-    let out = Channel::new([rows, width], dtype::f32);
-    pass.epilogue(move || out.put(intrinsics::output_rows(0, output, rows)));
-    pass.submit(pipe)
-        .with_context(|| format!("the `{}` pass", lane.reading))?;
-    out.take_host::<Vec<f32>>().await
+    lane.run(model::InputAxis::Voxel, output, x, rows, pipe)
+        .await
 }
 
-fn one(text: &str) -> Result<u32> {
+/// The one token `text`, a marker, encodes to.
+pub(crate) fn one(text: &str) -> Result<u32> {
     match model::encode(text).as_slice() {
         [id] => Ok(*id),
         ids => Err(format!("`{text}` encodes to {ids:?}, not one marker")),
     }
 }
 
-/// The bound model's transcriber: its readings, its meta and its markers.
-pub struct Transcriber {
+/// A transcriber speaking the encoder's rows into the text reading: its
+/// readings, its meta and its markers.
+pub struct Spliced {
     pub meta: Meta,
     conv: Lane,
     encode: Lane,
@@ -239,12 +315,12 @@ pub struct Heard {
     pub tokens: Vec<u32>,
 }
 
-impl Transcriber {
+impl Spliced {
     /// The bound model's, `chunks_a_pass` chunks to a convolution pass.
-    pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
+    pub fn bind(chunks_a_pass: usize) -> Result<Spliced> {
         let meta = Meta::bound()?;
         let spelling = &meta.transcribe;
-        Ok(Transcriber {
+        Ok(Spliced {
             conv: Lane::of("audio.conv", None)?,
             encode: Lane::of("audio.encode", None)?,
             text: Lane::of("text", Some("text"))?,
@@ -263,7 +339,7 @@ impl Transcriber {
 
     /// The encoder's rows for `clip`'s log-mel, `[rows][out]`.
     async fn hear(&self, clip: &Audio, pipe: &Pipeline) -> Result<(Vec<f32>, usize)> {
-        let hearing = self.meta.audio;
+        let hearing = &self.meta.audio;
         let (chunk, mels) = (hearing.chunk, clip.mels() as usize);
         let frames = clip.frames() as usize;
         let width = self.conv.width("features")? as usize;
@@ -284,7 +360,7 @@ impl Transcriber {
             } else {
                 Channel::seeded([mels as u32, len as u32, 1], dtype::f32)
             };
-            x.set_audio(clip, start as u32, len as u32, count as u32)?;
+            x.set_audio(clip, start as u32, len as u32, count as u32, false)?;
             let steps = hearing.after_convs(len);
             let out = voxels(&self.conv, "features", x, (count * steps) as u32, pipe).await?;
             for (i, step) in out.chunks_exact(width).enumerate() {
@@ -492,7 +568,8 @@ mod tests {
     fn meta() -> Meta {
         serde_json::from_value(serde_json::json!({
             "audio": {"rate": 16000, "mels": 128, "n_fft": 400, "hop": 160,
-                      "chunk": 100, "window": 104, "convs": 3},
+                      "chunk": 100, "window": 104,
+                      "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]]},
             "transcribe": {
                 "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
                 "pad": "<|audio_pad|>",
