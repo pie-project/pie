@@ -157,6 +157,27 @@ impl Forward {
         Ok(self.stream_capture(step, &[])?.0)
     }
 
+    /// [`Forward::stream`], its lanes reading out the token rows `readout` (as a served pass
+    /// states them) rather than every row.
+    pub fn stream_reading_out(
+        &mut self,
+        step: &StreamStep<'_>,
+        readout: &[i32],
+    ) -> Result<Vec<Output>, String> {
+        let given: Vec<Captured> = (self.trace.values.iter().enumerate())
+            .filter(|(_, decl)| matches!(decl.def, Def::Input(RuntimeInput::ReadoutRows)))
+            .map(|(id, _)| Captured {
+                node: usize::MAX,
+                input: true,
+                value: ValueId(id as u32),
+                rows: readout.len(),
+                width: 1,
+                values: Values::I32(readout.to_vec()),
+            })
+            .collect();
+        Ok(self.stream_run(step, &[], &given, None)?.0)
+    }
+
     /// [`Forward::stream`], capturing each of `nodes`' inputs and outputs: the op-level oracle.
     /// A node its guard keeps from every lane captures nothing.
     pub fn stream_capture(

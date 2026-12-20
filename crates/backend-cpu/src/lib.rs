@@ -304,6 +304,11 @@ pub struct CpuBackend {
     /// Shared template `Forward` built once at `Open` so slots fork `Arc`-backed
     /// weights in O(1) without reloading or duplicating f32 weight tensors.
     template_forward: Option<Forward>,
+    /// The guest inputs the loaded model reads, by the id a lane's feed names.
+    input_decls: Vec<poem_ir::InputDecl>,
+    /// The loaded model's lane classes: a voxel lane's patch, where its
+    /// token rows are patches of its clip.
+    lane_classes: poem_ir::LaneClasses,
     /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
     slots: BTreeMap<u32, Forward>,
     /// Physical page IDs currently hydrated in `slots[slot]`.
@@ -350,6 +355,8 @@ impl CpuBackend {
             max_context: 4096,
             max_fire_tokens: 2048,
             template_forward: None,
+            input_decls: Vec::new(),
+            lane_classes: poem_ir::LaneClasses::default(),
             slots: BTreeMap::new(),
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
@@ -681,6 +688,13 @@ fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
     }
 }
 
+fn eta_value(out: &crate::forward::Output) -> EtaValue {
+    match &out.values {
+        Values::F32(v) => EtaValue::F32(v.clone()),
+        Values::I32(v) => EtaValue::I32(v.clone()),
+    }
+}
+
 fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
     let w = out.width;
     let s = out.rows.saturating_sub(1).saturating_mul(w);
@@ -965,6 +979,8 @@ impl Backend for CpuBackend {
         .map_err(Error::Load)?;
         let (classes, inputs) =
             metadata_at(&plan.request.trace, &plan.request.budgets, &axes).map_err(Error::Load)?;
+        self.input_decls = inputs.clone();
+        self.lane_classes = classes.clone();
         let facts = plan.request.trace.facts.clone();
         let owns_eta = plan.coord.owns_eta();
 
@@ -1445,6 +1461,93 @@ impl CpuBackend {
         Ok(ApplyAck { results })
     }
 
+    /// Lane `at` of a step, which feeds guest inputs or clips, as one
+    /// stream step of its own ([`Forward::stream`]) on a fork holding no
+    /// state: its tokens, its clip's grid, each input its feeds name (the
+    /// cell its channel holds) and the clip's payload as the voxel inputs
+    /// its word reads, its rows a patch of the clip each where its tokens
+    /// are patches and it is fed none. A stream step holds no kv across steps, so a lane
+    /// holding kv is refused by name, as is one of more than one clip.
+    fn stream_lane(
+        &mut self,
+        lane: &engine::fire::Lane,
+        at: usize,
+        tokens: &[u32],
+        voxels: &[engine::fire::StepVoxels],
+    ) -> Result<Vec<crate::forward::Output>> {
+        if !lane.kv_less {
+            return Err(Error::unsupported(
+                "cpu",
+                "a lane feeding guest inputs or clips that holds kv (a stream step holds none)",
+            ));
+        }
+        let mine: Vec<&engine::fire::StepVoxels> = voxels
+            .iter()
+            .filter(|voxels| voxels.lane as usize == at)
+            .collect();
+        let clips: Vec<[u32; 3]> = mine.iter().flat_map(|v| v.clips.iter().copied()).collect();
+        if clips.len() > 1 {
+            return Err(Error::unsupported("cpu", "a lane of more than one clip"));
+        }
+        let mut inputs: Vec<(String, Vec<f32>)> = Vec::new();
+        for feed in &lane.inputs {
+            let decl = self.input_decls.get(feed.id as usize).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "lane {at} feeds input {}, past the {} this model reads",
+                    feed.id,
+                    self.input_decls.len()
+                ))
+            })?;
+            inputs.push((decl.name.clone(), self.guest.input_values(feed.channel)?));
+        }
+        for payload in mine.iter().map(|v| &v.payload).filter(|p| !p.is_empty()) {
+            for decl in &self.input_decls {
+                if decl.axis == poem_ir::InputAxis::Voxel
+                    && decl.read_by(lane.word)
+                    && !inputs.iter().any(|(name, _)| *name == decl.name)
+                {
+                    inputs.push((decl.name.clone(), payload.clone()));
+                }
+            }
+        }
+        // A lane whose token rows are patches of its clip, fed no tokens,
+        // carries a row a patch.
+        let patch = self
+            .lane_classes
+            .of(lane.word)
+            .and_then(|class| class.patch);
+        let rows = match (clips.first(), patch) {
+            (Some(clip), Some(p)) if tokens.is_empty() => {
+                (0..3).map(|d| (clip[d] / p[d].max(1)) as usize).product()
+            }
+            _ => tokens.len(),
+        };
+        let readout: Vec<i32> = match &lane.readout {
+            Readout::Rows(rows) => rows.iter().map(|&r| r as i32).collect(),
+            Readout::Last => rows.checked_sub(1).map(|r| r as i32).into_iter().collect(),
+            Readout::None => Vec::new(),
+        };
+        let step = crate::forward::StreamStep {
+            lanes: vec![crate::forward::StreamLane {
+                word: lane.word,
+                rows,
+                clip: clips.first().copied(),
+            }],
+            inputs: inputs
+                .iter()
+                .map(|(name, values)| (name.as_str(), values.clone()))
+                .collect(),
+            tokens: tokens.to_vec(),
+        };
+        let mut fwd = self
+            .template_forward
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
+            .fork_empty_state();
+        fwd.stream_reading_out(&step, &readout)
+            .map_err(Error::Device)
+    }
+
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
         if let Some((fault_frame, reason)) = &self.fault_on_frame
             && packet.frame_id.0 == *fault_frame
@@ -1535,6 +1638,7 @@ impl CpuBackend {
             }
 
             let mut seen_slots = BTreeSet::new();
+            let mut streamed = vec![false; step_pkt.step.lanes.len()];
             let mut step_readouts = Vec::new();
             let mut lane_outputs: Vec<Vec<crate::forward::Output>> =
                 Vec::with_capacity(step_pkt.step.lanes.len());
@@ -1548,6 +1652,34 @@ impl CpuBackend {
                 let start_row = ctrl.qo_indptr[lane_idx] as usize;
                 let end_row = ctrl.qo_indptr[lane_idx + 1] as usize;
                 let tokens = &ctrl.tokens[start_row..end_row];
+
+                // A lane feeding guest inputs or clips runs as a stream step
+                // of its own: its inputs, its clip and its rows as one pass.
+                if !lane.inputs.is_empty()
+                    || step_pkt
+                        .step
+                        .voxels
+                        .iter()
+                        .any(|voxels| voxels.lane as usize == lane_idx)
+                {
+                    let outs = self.stream_lane(lane, lane_idx, tokens, &step_pkt.step.voxels)?;
+                    for out in &outs {
+                        if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
+                            self.emit(ShardEvent::Tapped(engine::Tapped {
+                                tag: packet.frame_id.0,
+                                group: port_id.0,
+                                bytes: Ok(output_to_le_bytes(out)),
+                            }));
+                        } else if !matches!(lane.readout, Readout::None) {
+                            // the pass's rows read out already: every row is its readout
+                            let rows = (0..u32::try_from(out.rows).unwrap_or(u32::MAX)).collect();
+                            step_readouts.extend(select_readout(out, &Readout::Rows(rows)));
+                        }
+                    }
+                    streamed[lane_idx] = true;
+                    lane_outputs.push(outs);
+                    continue;
+                }
                 let start_pos = ctrl
                     .positions
                     .get(start_row)
@@ -1671,7 +1803,12 @@ impl CpuBackend {
                         if let Some(outs) = lane_outputs.get(abs_lane)
                             && let Some(out) = outs.iter().find(|o| o.name == name)
                         {
-                            pass_outputs.push((name, rel_lane, last_row_eta_value(out)));
+                            let value = if streamed[abs_lane] {
+                                eta_value(out)
+                            } else {
+                                last_row_eta_value(out)
+                            };
+                            pass_outputs.push((name, rel_lane, value));
                         }
                     }
                     if let Err(err) =
@@ -1871,6 +2008,62 @@ mod tests {
             l2.steps[0].readouts[0].values.as_slice(),
             ref_d_vals.as_slice()
         );
+    }
+
+    struct VoxelPool;
+
+    impl ForwardHybrid for VoxelPool {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let g = inputs.grid();
+            let x = inputs.input("voxels", Dtype::Bf16, poem_ir::InputAxis::Voxel, 3, None);
+            let (y, yg) = poem::ops::conv::max_down(&x, &g, [2, 2, 2]);
+            poem::output("y", &y, Some(&yg));
+        }
+    }
+
+    /// A lane carrying a clip fires through the served path: its payload is
+    /// the voxel input its word reads, and its rows come back read out.
+    #[test]
+    fn a_lane_carrying_a_clip_fires_its_payload() {
+        let trace = poem::trace_hybrid("voxel-pool", &VoxelPool, Platform::Cuda);
+        let mut request = load_request(trace);
+        request.budgets.max_voxels = Some(64);
+        let mut local = Shard::local(Box::new(CpuBackend::deterministic(1)));
+        local.load(request).expect("a voxel model loads");
+        // a 2 x 2 x 4 clip, three channels a voxel: two 2 x 2 x 2 blocks
+        let payload: Vec<f32> = (0..16 * 3).map(|i| ((i * 7) % 23) as f32).collect();
+        let step = Step {
+            lanes: vec![Lane {
+                kv_less: true,
+                readout: Readout::Last,
+                ..Lane::default()
+            }],
+            voxels: vec![engine::fire::StepVoxels {
+                lane: 0,
+                clips: vec![[2, 2, 4]],
+                payload: payload.clone(),
+            }],
+            ..Step::default()
+        };
+        let ticket = local
+            .submit(&FrameSubmission::of(step))
+            .expect("the clip's lane fires");
+        let want: Vec<f32> = (0..2)
+            .flat_map(|block| {
+                let payload = &payload;
+                (0..3).map(move |c| {
+                    (0..16)
+                        .filter(|v| (v % 4) / 2 == block)
+                        .map(|v| payload[v * 3 + c])
+                        .fold(f32::MIN, f32::max)
+                })
+            })
+            .collect();
+        assert_eq!(ticket.steps[0].readouts[0].values, want);
     }
 
     #[test]
