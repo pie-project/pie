@@ -540,7 +540,6 @@ impl Engine for CerebrasEngine {
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: 0,
-                max_voxel_rows: 0,
                 mask_bits: 0,
             },
             has_lora: false,

@@ -118,9 +118,14 @@ impl PatchLadder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoxelLadder {
+    /// The fire's widest voxel value rows, of any class.
     pub max_voxels: u32,
     pub buckets: Vec<u32>,
     pub max_clips: u32,
+    /// Each class's own widest voxel value rows, by class, where a load
+    /// fits each class to its own cost (`with_class_rows`): a class of
+    /// none (0, or past the list) carves at `max_voxels`.
+    pub class_rows: Vec<u32>,
 }
 
 impl VoxelLadder {
@@ -130,6 +135,7 @@ impl VoxelLadder {
             max_voxels,
             buckets: Vec::new(),
             max_clips,
+            class_rows: Vec::new(),
         }
     }
 
@@ -151,14 +157,26 @@ impl VoxelLadder {
         })
     }
 
-    /// This ladder at `max_voxels`, its clips no more than its rows.
+    /// This ladder at `max_voxels` for every class, its clips no more than
+    /// its rows.
     #[must_use]
     pub fn at(mut self, max_voxels: u32) -> VoxelLadder {
         self.max_voxels = max_voxels;
+        self.class_rows.clear();
         if max_voxels > 0 {
             self.max_clips = self.max_clips.clamp(1, max_voxels);
         }
         self
+    }
+
+    /// This ladder at each class's own widest voxel value rows (`rows`, by
+    /// class; 0 for a class of no voxels), the fire's the widest of them.
+    #[must_use]
+    pub fn with_class_rows(self, rows: Vec<u32>) -> VoxelLadder {
+        let widest = rows.iter().copied().max().unwrap_or(0);
+        let mut ladder = self.at(widest);
+        ladder.class_rows = rows;
+        ladder
     }
 
     #[must_use]
@@ -321,6 +339,54 @@ impl Default for DeviceProfile {
             chunk: crate::chunk::ChunkProfile::default(),
         }
     }
+}
+
+/// A voxel load's token top, split jointly with its voxel classes' rows:
+/// of the token rungs `rungs` (ascending), the widest whose fire leaves
+/// each class whose tokens are patches of its voxels the rows its patches
+/// need (`holds(tokens)`); the narrowest where none does. Wider rungs leave
+/// less room and need more, so the widest that holds is found by halving.
+/// A load of no patchified class holds at every rung, and takes its widest
+/// as a load fitting tokens first does.
+pub fn split_tokens_and_voxels(rungs: &[u32], mut holds: impl FnMut(u32) -> bool) -> Option<u32> {
+    let (&first, _) = rungs.split_first()?;
+    let (mut lo, mut hi) = (0usize, rungs.len());
+    let mut best = first;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(rungs[mid]) {
+            best = rungs[mid];
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(best)
+}
+
+/// The probes [`scale_within`] bisects its scale with: the scale it finds
+/// is within `2^-SCALE_PROBES` of the widest that fits.
+pub const SCALE_PROBES: u32 = 12;
+
+/// The widest common scale `s` in (0, 1] of a load's fitted voxel classes'
+/// rows whose working set `bytes_at(s)` keeps within `room`, the cost
+/// monotone in `s`: 1 where they fit together as fitted, else bisected over
+/// [`SCALE_PROBES`] probes, the widest probe that fits (0 where none does,
+/// each class then at its floor).
+pub fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64) -> f64 {
+    if bytes_at(1.0) <= room {
+        return 1.0;
+    }
+    let (mut fits, mut over) = (0.0f64, 1.0f64);
+    for _ in 0..SCALE_PROBES {
+        let mid = (fits + over) / 2.0;
+        if bytes_at(mid) <= room {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fits
 }
 
 /// The most voxel rows whose working set `bytes_at` keeps within `room`, the

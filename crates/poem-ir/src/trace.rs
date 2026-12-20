@@ -613,6 +613,12 @@ pub struct LaneClass {
     /// A voxel lane of it attends as one token row per patch of its voxels.
     #[serde(default)]
     pub patch: Option<[u32; 3]>,
+    /// The voxel rows one fire of it carries at most, where it reads voxels:
+    /// the load's voxel rung over the class's growth (its widest voxel value
+    /// over the voxels it reads), each class its own. A fire of several
+    /// voxel classes carries no more than the least of theirs.
+    #[serde(default)]
+    pub voxel_rows: Option<u64>,
 }
 
 /// `mask` covers the word bits that tell the classes apart.

@@ -114,6 +114,7 @@ fn budgets() -> Budgets {
         max_voxels: 512,
         buckets: vec![128, 256, 512],
         max_clips: 4,
+        class_rows: Vec::new(),
     })
 }
 
@@ -263,6 +264,7 @@ fn a_fire_past_the_voxel_ceilings_is_refused_by_name() {
         max_voxels: 512,
         buckets: vec![64],
         max_clips: 4,
+        class_rows: Vec::new(),
     });
     let compiled = compile_axes(&trace, &short, &DeviceProfile::default()).expect("bakes");
     let rung = compose_axes(&compiled, &short, &[Lane::with_clips(1, 1, 1, 128)])

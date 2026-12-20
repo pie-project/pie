@@ -737,7 +737,8 @@ pub(super) fn voxel_scratch(
     }
     #[cfg(feature = "device")]
     {
-        let carved = poem_compiler::arena::value_rows(trace, &compiled.classes);
+        let carved =
+            poem_compiler::arena::value_rows(trace, &compiled.classes, &compiled.voxel_growth);
         let rows = |value: poem_ir::ValueId| {
             carved
                 .get(value.0 as usize)

@@ -592,6 +592,21 @@ pub fn lane_classes(
             (p, readers)
         })
         .collect();
+    // Each voxel class's own rows at the rung it was carved at: a class
+    // reading a voxel input, or token patches of its clips.
+    let voxels = classes_reading(trace, compiled, |def| {
+        matches!(
+            def,
+            Def::Input(
+                RuntimeInput::Guest {
+                    axis: poem_ir::InputAxis::Voxel,
+                    ..
+                } | RuntimeInput::TokenGrid { .. }
+            )
+        )
+    });
+    let voxel_rows =
+        poem_compiler::arena::voxel_ceilings(&compiled.voxel_growth, &voxels, compiled.max_voxels);
     let table = &compiled.classes;
     LaneClasses {
         mask: table.mask,
@@ -616,6 +631,7 @@ pub fn lane_classes(
                     .iter()
                     .find(|(_, readers)| readers.contains(class))
                     .map(|(p, _)| *p),
+                voxel_rows: voxel_rows.get(class).copied().flatten(),
             })
             .collect(),
     }
