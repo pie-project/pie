@@ -64,7 +64,7 @@ def denoiser(c):
     patch = [1, 1, 1]
     s = struct(
         img_in = linear(c.in_ch, dim, group = "proj"),
-        txt_norm = rmsnorm(c.context_in, eps = c.eps),
+        txt_norm = rmsnorm(c.context_in, eps = c.eps, plus_one = True),
         txt_in_1 = linear(c.context_in, dim, group = "proj"),
         txt_in_2 = linear(dim, dim, group = "proj"),
         t_embed = embedder(dim),
@@ -79,8 +79,24 @@ def denoiser(c):
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
+
+        # A text row sits at `(p, p, p)`, its place in its prompt; an image
+        # row at `(L, h - ceil(H / 2), w - ceil(W / 2))` after its group's L
+        # text rows, its grid centred on the origin.
+        def cells(sub):
+            return ops.gather.split_cols(ops.conv.cells(sub.token_grid(patch), sub.positions(), 0), 3)
+
+        place, _ = ops.gather.split_cols(cells(txt_in)[0], 1)
+        text_cells = ops.gather.concat_cols([place, place, place])
+        cell, size = cells(img_in)
+        t_col, hw = ops.gather.split_cols(cell, 1)
+        _, extent = ops.gather.split_cols(size, 1)
+        follow = ops.gather.group_rows(txt_in.group_indptr(), arm.group_of_lane(), lanes)
+        t_col = ops.elemwise.add(t_col, follow.on(~text))
+        half = ops.elemwise.sub(extent, ops.elemwise.floor(ops.elemwise.scale(0.5, extent)))
+        image_cells = ops.gather.concat_cols([t_col, ops.elemwise.sub(hw, half)])
+        computed = merge([text_cells, image_cells])
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
 
@@ -98,14 +114,17 @@ def denoiser(c):
             return ops.gather.unpack_rows(o, joint.perm)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0)))
-        mods = s.modulation(stemb)
+        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t.on(~text), 256, 10000.0, True, 1.0)))
+        # The text rows are modulated as at timestep 0, every step alike.
+        stemb_0 = ops.elemwise.silu(s.t_embed(sinusoid(fill_like(t.on(text), 0.0), 256, 10000.0, True, 1.0)))
+        mods = merge([s.modulation(stemb_0), s.modulation(stemb)])
         a_scale, rem = ops.gather.split_cols(mods, dim)
         a_gate, rem = ops.gather.split_cols(rem, dim)
         m_scale, m_gate = ops.gather.split_cols(rem, dim)
-        out_scale = s.norm_out(stemb).on(~text)
+        a_gate, m_gate = ops.elemwise.tanh(a_gate), ops.elemwise.tanh(m_gate)
+        out_scale = s.norm_out(stemb)
 
-        txt = s.txt_in_2(ops.elemwise.silu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in)))))
+        txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
         img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
