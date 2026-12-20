@@ -3,6 +3,7 @@
 //! searched end to end on the served models.
 
 pub(crate) mod dense;
+pub(crate) mod gdn;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
