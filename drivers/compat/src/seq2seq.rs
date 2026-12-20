@@ -7,7 +7,7 @@
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// `rows` rows, `width` wide, of lane 0's output `output` of `pass`, a pass
 /// the caller has bound, submitted on `pipe`: an encoder's rows, row-major.
@@ -32,14 +32,21 @@ pub struct Attending {
     reading: String,
     input: String,
     width: u32,
+    /// The decoder keeps its rows (a kv cache): a fire carries only its new
+    /// tokens. A decoder keeping none is fired over every token so far.
+    keeps: bool,
 }
 
 impl Attending {
     /// The bound model's, where its reading `reading` has a `memory` stream
     /// that takes rows.
     pub fn of_model(reading: &str) -> std::result::Result<Attending, String> {
-        let input = model::lane_of(&[("reading", reading), ("stream", "memory")])
-            .map_err(|why| format!("this model has no memory to decode over: {why}"))?
+        let lane = model::lane_of(&[("reading", reading), ("stream", "memory")])
+            .map_err(|why| format!("this model has no memory to decode over: {why}"))?;
+        let keeps = model::lane_of(&[("reading", reading), ("stream", "tokens")])
+            .map_err(|why| format!("this model has no decoder to write with: {why}"))?
+            .state;
+        let input = lane
             .inputs
             .into_iter()
             .find(|i| i.axis == model::InputAxis::Row)
@@ -48,6 +55,7 @@ impl Attending {
             reading: reading.to_string(),
             input: input.name,
             width: input.width,
+            keeps,
         })
     }
 
@@ -87,6 +95,7 @@ impl Attending {
             .map_err(|e| format!("reserve the memory's slots: {e}"))?;
         Ok(Seated {
             at: Cell::new(0),
+            fired: RefCell::new(Vec::new()),
             attending: self.clone(),
             memory: Channel::from_shaped([count, self.width], rows),
             rows: count,
@@ -129,6 +138,8 @@ pub enum Pick<'a> {
 /// and the slot its next token takes.
 pub struct Seated {
     at: Cell<u32>,
+    /// Every token fired so far, where the decoder keeps no rows of them.
+    fired: RefCell<Vec<u32>>,
     attending: Attending,
     memory: Channel,
     rows: u32,
@@ -211,7 +222,16 @@ impl Seated {
         if tokens.is_empty() {
             return Err("a decode fire of no tokens".to_string());
         }
-        let from = self.at.get();
+        // A decoder keeping no rows reads every token so far, from slot 0.
+        let history;
+        let (tokens, from) = if self.attending.keeps {
+            (tokens, self.at.get())
+        } else {
+            let mut fired = self.fired.borrow_mut();
+            fired.extend_from_slice(tokens);
+            history = fired.clone();
+            (history.as_slice(), 0)
+        };
         let rows = self.rows;
         let pass = ForwardPass::new();
         for (lane, stream) in [(0, "tokens"), (1, "memory")] {
@@ -239,16 +259,18 @@ impl Seated {
         // The decoder's rows fold; the memory lane's stay unfrozen, its slots
         // rewritten every fire.
         let fold = Channel::from([to, 0u32]);
-        pass.state(
-            &[&self.ws, &self.beside],
-            StateGeometry {
-                positions: Some(&at),
-                slots: Some(&at),
-                kv_len: Some(&kv_len),
-                fold: Fold::Count(&fold),
-                ..StateGeometry::default()
-            },
-        )?;
+        if self.attending.keeps {
+            pass.state(
+                &[&self.ws, &self.beside],
+                StateGeometry {
+                    positions: Some(&at),
+                    slots: Some(&at),
+                    kv_len: Some(&kv_len),
+                    fold: Fold::Count(&fold),
+                    ..StateGeometry::default()
+                },
+            )?;
+        }
         let out = match readout {
             Readout::Logits => {
                 let vocab = model::output_vocab_size();
