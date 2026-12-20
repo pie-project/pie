@@ -27,6 +27,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_catalog_load_times_no_dense_curve;
 mod a_grid_tap_answers_the_host_reference;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
