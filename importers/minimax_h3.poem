@@ -7,9 +7,11 @@ load("./lib/codec.poem", "told")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "via")
 
-# How a MiniMax H3 checkpoint is laid out: a pipeline's components under
-# `dit.` and `te.`. The fused qkv interleaves q, k and v head by
-# head, and the adaLN projections' slices come in another order.
+# How a MiniMax H3 release is laid out: a diffusers pipeline's components
+# under `dit.` and `te.`. Its q, k and v are apart where the program holds
+# them fused; each feed-forward's packed input is `[up | gate]` where the
+# program's is `[gate | up]`; and the adaLN projections' slices come shift
+# before scale.
 
 def checkpoints_of(c, m):
 
@@ -20,9 +22,7 @@ def checkpoints_of(c, m):
     def adaln_order(slices):
         return {
             2: [1, 0],
-            3: [1, 0, 2],
             6: [1, 0, 2, 4, 3, 5],
-            9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
         }[slices]
 
     def reordered(e, order, width, axis = 0):
@@ -34,29 +34,18 @@ def checkpoints_of(c, m):
         reads.read_over(w.bias, stem + ".bias", rows)
 
     def read_attention(reads, a, stem):
-        name = stem + ".qkv_proj.weight"
-        raw_dtype = stored(name).raw
-        if raw_dtype == None:
-            fail("`{}`: `{}` is stored {}; a fused qkv bank is a raw plane".format(a.qkv.name, name, stored(name)))
-        heads = c.heads
-        group = c.head_dim * c.dim
-        want = a.qkv.shape
-
-        def interleaved(e):
-            grouped = e.transmute([3 * heads, group], raw(raw_dtype))
-            return concat(0, [grouped.stride(0, which, heads, 3) for which in range(3)]).transmute(want, raw(raw_dtype))
-
-        reads.read_over(a.qkv, name, interleaved)
-        reads.read(a.q_norm.w, stem + ".q_norm.weight")
-        reads.read(a.k_norm.w, stem + ".k_norm.weight")
-        reads.read(a.out, stem + ".out_proj.weight")
+        names = [stem + ".to_q.weight", stem + ".to_k.weight", stem + ".to_v.weight"]
+        reads.read_expr(a.qkv, concat(0, [src(n) for n in names]), names)
+        reads.read(a.q_norm.w, stem + ".norm_q.weight")
+        reads.read(a.k_norm.w, stem + ".norm_k.weight")
+        reads.read(a.out, stem + ".to_out.0.weight")
 
     def read_block(reads, b, stem):
         reads.read(b.norm1.w, stem + ".norm1.weight")
         reads.read(b.norm2.w, stem + ".norm2.weight")
         read_attention(reads, b.attn, stem + ".attn")
-        reads.read(b.mlp.fc1, stem + ".mlp.fc1.weight")
-        reads.read(b.mlp.fc2, stem + ".mlp.fc2.weight")
+        reads.read_over(b.mlp.fc1, stem + ".ff.net.0.proj.weight", lambda e: reordered(e, [1, 0], c.inter))
+        reads.read(b.mlp.fc2, stem + ".ff.net.2.weight")
 
     def read_te(reads, te, prefix):
         reads.read(te.embed, prefix + "embed_tokens.weight")
@@ -78,35 +67,35 @@ def checkpoints_of(c, m):
         dit = m.dit
         at = lambda tail: prefix + tail
 
-        read_biased(reads, dit.video_patch, at("video_patch_proj"))
+        read_biased(reads, dit.video_patch, at("proj_in"))
         if dit.audio_patch != None:
-            read_biased(reads, dit.audio_patch, at("audio_patch_proj"))
-        read_biased(reads, dit.condition, at("condition_proj"))
-        read_biased(reads, dit.t_in, at("time_embedder.proj_in"))
-        read_biased(reads, dit.t_out, at("time_embedder.proj_out"))
+            read_biased(reads, dit.audio_patch, at("audio_proj_in"))
+        read_biased(reads, dit.condition, at("context_embedder"))
+        read_biased(reads, dit.t_in, at("time_embedder.linear_1"))
+        read_biased(reads, dit.t_out, at("time_embedder.linear_2"))
 
         for i, b in enumerate(dit.refine):
-            read_block(reads, b, at("token_refiner.blocks.{}".format(i)))
+            read_block(reads, b, at("token_refiner.refiner_blocks.{}".format(i)))
         reads.read(dit.refine_norm.w, at("token_refiner.final_norm.weight"))
 
         for i, b in enumerate(dit.blocks):
-            stem = at("blocks.{}".format(i))
+            stem = at("transformer_blocks.{}".format(i))
             read_block(reads, b, stem)
             for k, w in enumerate(b.adaln):
                 base = k * 6
                 order = [base + s for s in adaln_order(6)]
                 modulation(reads, w, stem + ".adaln_proj.linear", order, c.dim)
 
-        reads.read(dit.final_norm.w, at("final_layer.norm.weight"))
-        modulation(reads, dit.final_adaln, at("final_layer.adaln_proj.linear"), adaln_order(2), c.dim)
-        read_biased(reads, dit.video_out, at("final_layer.video_out"))
+        reads.read(dit.final_norm.w, at("norm_out.norm.weight"))
+        modulation(reads, dit.final_adaln, at("norm_out.linear"), adaln_order(2), c.dim)
+        read_biased(reads, dit.video_out, at("proj_out"))
         if dit.audio_out != None:
-            read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
+            read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
 
     has_audio = m.dit.audio_patch != None
-    matches_audio = lambda p: has(p + "audio_patch_proj.weight") if has_audio else (has(p + "video_patch_proj.weight") and not has(p + "audio_patch_proj.weight"))
+    matches_audio = lambda p: has(p + "audio_proj_in.weight") if has_audio else (has(p + "proj_in.weight") and not has(p + "audio_proj_in.weight"))
     return [checkpoint(
         "hf",
         told = told,
