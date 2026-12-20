@@ -288,6 +288,11 @@ pub enum RopeForm {
     Neox,
     Split,
     SplitLadder,
+    /// [`RopeForm::Interleaved`]'s adjacent pairs, each channel `k` of an
+    /// axis's `block` turning at the frequency of `k mod block/2`: the angle
+    /// table tiled (`repeat`), not interleaved (`repeat_interleave`), so a
+    /// pair's two channels turn at two angles (V-JEPA 2's axial turn).
+    InterleavedTiled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

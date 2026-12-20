@@ -744,6 +744,13 @@ pub fn rope_axes(
         "x is {} wide, not a whole number of {head_dim}-wide heads",
         x.width()
     );
+    if form == RopeForm::InterleavedTiled {
+        assert!(
+            dims[..axes].iter().all(|d| *d >= 2 && d.is_multiple_of(2)),
+            "an interleaved_tiled rope tiles each axis's angles over an even block of at least \
+             2 channels, not {dims:?}"
+        );
+    }
     if form == RopeForm::SplitLadder {
         assert_eq!(
             rotary_dim, head_dim,

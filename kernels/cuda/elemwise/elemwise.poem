@@ -2030,7 +2030,7 @@ def _elemwise_rope_axes(call, dev):
         return None
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         return None
-    if width % head_dim != 0 or form < 0 or form > 3:
+    if width % head_dim != 0 or form < 0 or form > 4:
         return None
     heads = width // head_dim
     axes = call.cols("positions")
