@@ -10,10 +10,23 @@
 //! can carry go out together. Each pass's row comes back as its vector, cut
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
 //! its `args`).
+//!
+//! The model's readings are told apart by their lanes ([`look::Reading`]):
+//! texts and ids go to the one that reads tokens and writes `embeddings`, a
+//! picture (an `image_url` part) to the one whose only input is three
+//! channels of pixels, or through it to the one that reads the rows it
+//! writes ([`look::Seeing`]). A picture is decoded, resampled and cropped by
+//! the host as the model's `meta` states ([`look::Look`]), and its vector
+//! is its last lane's first row.
+
+mod look;
 
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
+use compat::image::Picture;
 use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
+use inferlet::media;
+use look::{Look, Reading, Seeing};
 use serde_json::Value;
 
 #[inferlet::driver]
@@ -24,22 +37,52 @@ async fn serve(
     let incoming = Incoming::of(&req)?;
     incoming.asks_for("/v1/embeddings")?;
     let req = embeddings::parse(&incoming.body)?;
-    let cut = inferlet::meta::meta_value()
-        .and_then(|meta| Cut::stated(&meta, &args))
-        .map_err(ApiError::openai_server)?;
-    let lane = model::lane_of(&[])
-        .map_err(|e| ApiError::openai_server(format!("this model binds no plain lane: {e}")))?;
-    let width = lane
-        .outputs
+    let readings = Reading::all();
+    let pictures = req
+        .inputs
         .iter()
-        .find(|o| o.name == "embeddings")
-        .map(|o| o.width)
-        .ok_or_else(|| {
-            ApiError::openai_server(
-                "this model reads out no `embeddings`; the embed driver serves embedders",
+        .any(|input| matches!(input, Input::Image(_)));
+    let texts = req
+        .inputs
+        .iter()
+        .any(|input| !matches!(input, Input::Image(_)));
+    // A text is cut as the format its model states; pictures are served
+    // whole, so a request of pictures alone reads no format.
+    let cut = if texts {
+        inferlet::meta::meta_value()
+            .and_then(|meta| Cut::stated(&meta, &args))
+            .map_err(ApiError::openai_server)?
+    } else {
+        Cut::default()
+    };
+    let text = readings.iter().find(|r| r.embeds() && r.width().is_some());
+    let seeing = Seeing::of(&readings);
+    let text = match text {
+        Some(text) => Some(text),
+        None if texts => {
+            return Err(ApiError::openai_server(
+                "this model reads out no `embeddings` of tokens; the embed driver serves \
+                 embedders",
             )
-        })?;
-    embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
+            .into());
+        }
+        None => None,
+    };
+    let seeing = match seeing {
+        Some(seeing) if pictures => Some(seeing),
+        None if pictures => {
+            return Err(ApiError::openai(
+                "this model embeds no pictures: none of its readings reads pixels",
+                Some("input"),
+            )
+            .into());
+        }
+        _ => None,
+    };
+    for reading in text.into_iter().chain(seeing.as_ref().map(Seeing::last)) {
+        let width = reading.width().unwrap_or(0);
+        embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
+    }
     let pad = match cut.pad_to {
         Some(rows) => Some((
             rows as usize,
@@ -61,10 +104,49 @@ async fn serve(
         embeddings::input_fits(i, ids.len() as u32, seat)?;
     }
     let tokens: u64 = ids.iter().map(|ids| ids.len() as u64).sum();
-    let vectors = embed(&req, &cut, &lane, width, &ids)
-        .await
-        .map_err(ApiError::openai_server)?;
-    let body = embeddings::body(&model::name(), &vectors, req.encoding, tokens);
+    let mut vectors = match text {
+        Some(text) => embed(&req, &cut, text, &ids)
+            .await
+            .map_err(ApiError::openai_server)?,
+        None => Vec::new(),
+    }
+    .into_iter();
+    let look = match seeing {
+        Some(_) => Some(
+            model::meta_value()
+                .and_then(|meta| Look::of_meta(&meta))
+                .map_err(ApiError::openai_server)?,
+        ),
+        None => None,
+    };
+    // Each input's vector, in order: a text's from those just embedded, a
+    // picture's as it is seen.
+    let mut all = Vec::with_capacity(req.inputs.len());
+    for (i, input) in req.inputs.iter().enumerate() {
+        let v = match (input, &seeing, &look) {
+            (Input::Image(picture), Some(seeing), Some(look)) => {
+                let bytes = match picture {
+                    Picture::Bytes(bytes) => bytes.clone(),
+                    Picture::Remote(url) => compat::fetch::get(url).await.map_err(|why| {
+                        ApiError::openai(format!("input {i}: {why}"), Some("input"))
+                    })?,
+                };
+                let frames = look
+                    .frames(&bytes)
+                    .map_err(|why| ApiError::openai(format!("input {i}: {why}"), Some("input")))?;
+                let mut v = see(seeing, look, &frames)
+                    .await
+                    .map_err(ApiError::openai_server)?;
+                if let Some(width) = req.dimensions {
+                    embeddings::cut(&mut v, width as usize, cut.centered);
+                }
+                v
+            }
+            _ => vectors.next().unwrap_or_default(),
+        };
+        all.push(v);
+    }
+    let body = embeddings::body(&model::name(), &all, req.encoding, tokens);
     Ok(compat::reply(&body))
 }
 
@@ -105,6 +187,13 @@ const FORMATS: &[Format] = &[
         name: "nomic_v1p5",
         widths: || Widths::Of(vec![64, 128, 256, 512]),
         centered: true,
+        pad_to: None,
+    },
+    // CLIP: a text read to its end, its vector whole.
+    Format {
+        name: "clip",
+        widths: || Widths::Whole,
+        centered: false,
         pad_to: None,
     },
     // SigLIP and SigLIP 2, whose texts are padded to 64 rows.
@@ -148,9 +237,10 @@ impl Cut {
     }
 }
 
-/// Each input's ids: a text (after the request's prefix) encoded whole by
-/// `encode`, wrapped in the model's `bos` and `eos` (where it states them)
-/// and padded to `pad`'s rows with its id; a request's ids as sent.
+/// Each text input's ids, in order: a text (after the request's prefix)
+/// encoded whole by `encode`, wrapped in the model's `bos` and `eos` (where
+/// it states them) and padded to `pad`'s rows with its id; a request's ids
+/// as sent. A picture has none.
 fn tokens(
     req: &EmbeddingRequest,
     encode: impl Fn(&str) -> Vec<u32>,
@@ -160,8 +250,9 @@ fn tokens(
 ) -> Vec<Vec<u32>> {
     req.inputs
         .iter()
-        .map(|input| match input {
-            Input::Tokens(ids) => ids.clone(),
+        .filter_map(|input| match input {
+            Input::Image(_) => None,
+            Input::Tokens(ids) => Some(ids.clone()),
             Input::Text(text) => {
                 let text = match &req.prefix {
                     Some(prefix) => format!("{prefix}{text}"),
@@ -171,7 +262,7 @@ fn tokens(
                 if let Some((rows, id)) = pad {
                     ids.resize(ids.len().max(rows), id);
                 }
-                ids
+                Some(ids)
             }
         })
         .collect()
@@ -203,14 +294,14 @@ fn batches(ids: &[Vec<u32>], max: u32) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The vector of each input of `ids` (`req`'s, each fitting the model),
-/// read out of `lane`'s `width` columns and cut as `cut` says.
+/// read out of `reading`'s `embeddings` and cut as `cut` says.
 async fn embed(
     req: &EmbeddingRequest,
     cut: &Cut,
-    lane: &model::LaneDecl,
-    width: u32,
+    reading: &Reading,
     ids: &[Vec<u32>],
 ) -> Result<Vec<Vec<f32>>> {
+    let width = reading.width().unwrap_or(0);
     let max = model::max_pass_rows().max(1);
     let batches = batches(ids, max);
 
@@ -225,7 +316,7 @@ async fn embed(
             .collect();
         let mut landing = Vec::with_capacity(group.len());
         for (ids, pipe) in &group {
-            let (pass, out) = pass(ids, lane.state, width, pipe)?;
+            let (pass, out) = pass(ids, reading, width, pipe)?;
             landing.push((pass, out, pipe));
         }
         for (pass, out, pipe) in landing {
@@ -244,20 +335,102 @@ async fn embed(
 
 /// One input's pass, submitted on `pipe`, and the channel its vector lands
 /// in: a pass dropped lets go of its channels, so it is kept until then.
-fn pass(ids: &[u32], state: bool, width: u32, pipe: &Pipeline) -> Result<(ForwardPass, Channel)> {
+fn pass(
+    ids: &[u32],
+    reading: &Reading,
+    width: u32,
+    pipe: &Pipeline,
+) -> Result<(ForwardPass, Channel)> {
     let pass = ForwardPass::new();
     pass.release_on_drop();
+    switch(&pass, reading)?;
     let rows = ids.len() as u32;
     let tokens: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
     pass.embed(&Channel::from(tokens), &Channel::from([0u32, rows]))?;
     pass.readout(&Channel::from([rows - 1]))?;
-    if state {
+    if reading.lane.state {
         pass.state(&[&WorkingSet::new()], StateGeometry::default())?;
     }
     let out = Channel::new([1, width], dtype::f32);
     pass.epilogue(move || out.put(intrinsics::output_rows(0, "embeddings", 1)));
     pass.submit(pipe)?;
     Ok((pass, out))
+}
+
+/// The vector of the picture `frames`, sized as the model reads it: its
+/// pixels seen by `seeing`, through its stem where it has one, and the
+/// last lane's first row.
+async fn see(seeing: &Seeing<'_>, look: &Look, frames: &media::Frames) -> Result<Vec<f32>> {
+    let pipe = Pipeline::new();
+    // Seeded host-side: the pixels never enter the driver.
+    let pixels = Channel::seeded([frames.height(), frames.width(), 3], dtype::f32);
+    pixels.set_frames(frames)?;
+    let v = match seeing {
+        Seeing::One(reading) => embedding(reading, reading.pixels(), &pixels, &pipe).await?,
+        Seeing::Two {
+            stem,
+            rows,
+            width,
+            then,
+        } => {
+            let patch = look.patch.ok_or(
+                "this model sees a picture in two readings and its `image` states no `patch`: \
+                 the rows its stem cuts",
+            )?;
+            let count = (frames.height() / patch) * (frames.width() / patch);
+            let pass = ForwardPass::new();
+            pass.release_on_drop();
+            switch(&pass, stem)?;
+            pass.input(0, stem.pixels().unwrap_or_default(), &pixels)?;
+            let cut = Channel::new([count, *width], dtype::f32);
+            let name = rows.clone();
+            pass.epilogue(move || cut.put(intrinsics::output_rows(0, &name, count)));
+            pass.submit(&pipe)?;
+            let cut: Vec<f32> = cut.take_host().await?;
+            drop(pass);
+            // The rows it reads ahead of the stem's are its own: zeros here.
+            let lead = look.lead;
+            let mut all = vec![0.0f32; (lead * width) as usize];
+            all.extend(cut);
+            let read = Channel::from_shaped([lead + count, *width], all.as_slice());
+            embedding(then, Some(rows), &read, &pipe).await?
+        }
+    };
+    pipe.close();
+    Ok(v)
+}
+
+/// `reading`'s `embeddings` of `input` bound to `ch`: one pass on `pipe`,
+/// its lane's first row.
+async fn embedding(
+    reading: &Reading,
+    input: Option<&str>,
+    ch: &Channel,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    let width = reading.width().unwrap_or(0);
+    let pass = ForwardPass::new();
+    pass.release_on_drop();
+    switch(&pass, reading)?;
+    pass.input(0, input.unwrap_or_default(), ch)?;
+    pass.readout(&Channel::from([0u32]))?;
+    if reading.lane.state {
+        pass.state(&[&WorkingSet::new()], StateGeometry::default())?;
+    }
+    let out = Channel::new([1, width], dtype::f32);
+    pass.epilogue(move || out.put(intrinsics::output_rows(0, "embeddings", 1)));
+    pass.submit(pipe)?;
+    let v: Vec<f32> = out.take_host().await?;
+    drop(pass);
+    Ok(v)
+}
+
+/// Selects `reading` on `pass`'s lane, where the model has switches.
+fn switch(pass: &ForwardPass, reading: &Reading) -> Result<()> {
+    if let Some((name, value)) = &reading.switch {
+        pass.switch(0, name, value)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -340,7 +513,7 @@ mod tests {
             (
                 json!({"format": "bert"}),
                 none.clone(),
-                "qwen3, gte, arctic_v2, nomic_v1p5, siglip",
+                "qwen3, gte, arctic_v2, nomic_v1p5, clip, siglip",
             ),
             (json!({"format": 3}), none.clone(), "is 3"),
         ] {
