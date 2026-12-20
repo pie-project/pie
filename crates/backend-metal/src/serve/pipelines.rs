@@ -183,7 +183,8 @@ impl Shell {
     /// Seals the pipelines built ([`Shell::warm_pipelines`]), with every
     /// fixed pipeline beside them (`crate::kernels_metal::runtime::fixed_pipelines`:
     /// a beam group's head step and copies, and on a load buffering
-    /// recurrent rows its row copies and carried scans), which a fire names
+    /// recurrent rows its row copies, carried scans and the prompt scans
+    /// `crate::kernels_metal::ssm::prompt_pipelines` names), which a fire names
     /// by its lanes' shape and no walked rung keys. Refuses the load by name
     /// where one does not build, so a pipeline a fire can name is built
     /// before ready or the load fails: no fire builds one after ready, and
@@ -196,7 +197,16 @@ impl Shell {
     }
 
     pub fn seal_pipelines(&self) -> Result<()> {
-        for fire in crate::kernels_metal::runtime::fixed_pipelines(self.rs_layout.is_some()) {
+        let recurrent = self.rs_layout.is_some();
+        let prompts = if recurrent {
+            crate::kernels_metal::ssm::prompt_pipelines(&self.tuning)
+        } else {
+            Vec::new()
+        };
+        for fire in crate::kernels_metal::runtime::fixed_pipelines(recurrent)
+            .into_iter()
+            .chain(prompts)
+        {
             self.pipelines.warm(&self.device, fire).map_err(|fault| Fault::Device {
                 call: "building a fixed pipeline before ready",
                 why: format!(

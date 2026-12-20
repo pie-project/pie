@@ -178,33 +178,76 @@ fn gdn_chunk_launch_at(
                 .find(|&ns| u64::from(heads) * u64::from(column_groups / ns) <= u64::from(cores))
         })
         .unwrap_or(column_groups);
-    let (entry, stamp) = match simdgroups {
-        1 => (
-            "gated_delta_chunk_bfloat16_s1",
-            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s1\", 1)",
-        ),
-        2 => (
-            "gated_delta_chunk_bfloat16_s2",
-            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s2\", 2)",
-        ),
-        4 => (
-            "gated_delta_chunk_bfloat16_s4",
-            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s4\", 4)",
-        ),
-        8 => (
-            "gated_delta_chunk_bfloat16_s8",
-            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s8\", 8)",
-        ),
-        _ => (
-            "gated_delta_chunk_bfloat16_s16",
-            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s16\", 16)",
-        ),
-    };
+    let (_, entry, stamp) = GDN_CHUNK_ENTRIES
+        .into_iter()
+        .find(|&(ns, _, _)| ns == simdgroups)
+        .unwrap_or(GDN_CHUNK_ENTRIES[GDN_CHUNK_ENTRIES.len() - 1]);
     Some((
         entry,
         stamp,
         Grid::of([32, column_groups, heads], [32, simdgroups, 1]),
     ))
+}
+
+/// The chunked scan's entry and stamp at each of [`GDN_CHUNK_SIMDGROUPS`].
+const GDN_CHUNK_ENTRIES: [(u32, &str, &str); 5] = [
+    (
+        1,
+        "gated_delta_chunk_bfloat16_s1",
+        "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s1\", 1)",
+    ),
+    (
+        2,
+        "gated_delta_chunk_bfloat16_s2",
+        "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s2\", 2)",
+    ),
+    (
+        4,
+        "gated_delta_chunk_bfloat16_s4",
+        "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s4\", 4)",
+    ),
+    (
+        8,
+        "gated_delta_chunk_bfloat16_s8",
+        "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s8\", 8)",
+    ),
+    (
+        16,
+        "gated_delta_chunk_bfloat16_s16",
+        "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s16\", 16)",
+    ),
+];
+
+/// The staged scan's one entry and its stamp.
+const GDN_STAGED_ENTRY: (&str, &str) = (
+    "gated_delta_staged_bfloat16_b16",
+    "PIE_GDN_STAGED(\"gated_delta_staged_bfloat16_b16\", 16)",
+);
+
+/// The prompt scans a fire can name by its requests rather than its rows:
+/// under a measured or chunked `kernel.gdn.prompt` a prompt's form turns on
+/// its rows a request and the chunked scan's simdgroups on its requests,
+/// while a load's walk fires one request a rung. So a load that holds
+/// recurrent rows builds the staged scan and every chunked one before ready
+/// (a 4-request fire of 20 rows a request, staged where one request of 80
+/// rows walked chunked, was refused at the first c8 prompt).
+#[must_use]
+pub fn prompt_pipelines(tuning: &crate::kernels_metal::Tuning) -> Vec<Fire> {
+    use crate::kernels_metal::tuning::GdnPrompt;
+    let mut fires = Vec::new();
+    if matches!(tuning.gdn_prompt(), GdnPrompt::Sequential) {
+        return fires;
+    }
+    if matches!(tuning.gdn_scan(), GdnScan::Staged { .. }) {
+        let (entry, stamp) = GDN_STAGED_ENTRY;
+        fires.push(Fire::at("ssm/gdn_staged.metal", entry).stamp(stamp));
+    }
+    fires.extend(
+        GDN_CHUNK_ENTRIES
+            .iter()
+            .map(|&(_, entry, stamp)| Fire::at("ssm/gdn_chunk.metal", entry).stamp(stamp)),
+    );
+    fires
 }
 
 /// Whether the chunked scan runs a head of `(k_heads, v_heads, k_dim,
@@ -1133,8 +1176,8 @@ pub fn gated_delta_chunked_landing(
     }
     if let Some(grid) = gdn_staged_launch_at(&shape, lanes, qkv.data.rows, tuning.gdn_scan()) {
         return ctx.fire(
-            Fire::at("ssm/gdn_staged.metal", "gated_delta_staged_bfloat16_b16")
-                .stamp("PIE_GDN_STAGED(\"gated_delta_staged_bfloat16_b16\", 16)")
+            Fire::at("ssm/gdn_staged.metal", GDN_STAGED_ENTRY.0)
+                .stamp(GDN_STAGED_ENTRY.1)
                 .apply(grid),
             &args,
         );
@@ -1468,6 +1511,7 @@ mod tests {
         assert!(gdn_staged_launch_at(&Delta { k_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
         the_chunked_scan_gives_each_threadgroup_a_core();
         the_measured_costs_pick_the_form_by_its_chunks();
+        every_prompt_scan_a_fire_names_is_built_at_load();
     }
 
     /// The fewest simdgroups (8 value columns each) whose threadgroups, a
@@ -1543,6 +1587,58 @@ mod tests {
                 .gdn_chunked(shape, 1, 32)
         );
         assert_eq!(GdnCosts::line((1.0, 3.0), (3.0, 7.0)), (1.0, 2.0));
+    }
+
+    /// Every prompt scan a fire can name, at any requests and rows a
+    /// request, is one a recurrent load builds before ready
+    /// ([`prompt_pipelines`]): a load's walk fires one request a rung, so a
+    /// c8 prompt at 20 rows a request named the staged scan its walk never
+    /// built (chunked at 80 rows of one request) and was refused.
+    fn every_prompt_scan_a_fire_names_is_built_at_load() {
+        use crate::kernels_metal::tuning::GdnCosts;
+        let tuning = crate::chip::tuning(
+            "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"measured\"",
+            false,
+        );
+        let built: Vec<&str> = prompt_pipelines(&tuning)
+            .iter()
+            .map(|fire| fire.entrypoint)
+            .collect();
+        for v_heads in [16, 32, 48] {
+            let shape = Delta {
+                k_heads: 16,
+                v_heads,
+                k_dim: 128,
+                v_dim: 128,
+            };
+            tuning.set_gdn_costs(
+                (16, v_heads, 128, 128),
+                GdnCosts {
+                    sequential: (0.0042, 0.00047),
+                    chunked: (0.0022, 0.0128),
+                },
+            );
+            for requests in 1..=64 {
+                for cores in [None, Some(8), Some(40), Some(256), Some(4096)] {
+                    let (entry, _, _) = gdn_chunk_launch_at(&shape, requests, cores)
+                        .expect("the chunked scan runs");
+                    assert!(built.contains(&entry), "`{entry}` is never built");
+                }
+                for per in 1..=160 {
+                    let rows = per * requests;
+                    if gdn_chunk_taken(&tuning, &shape, rows, requests).is_none()
+                        && gdn_staged_launch_at(&shape, requests, rows, tuning.gdn_scan()).is_some()
+                    {
+                        assert!(
+                            built.contains(&GDN_STAGED_ENTRY.0),
+                            "the staged scan is never built"
+                        );
+                    }
+                }
+            }
+        }
+        let sequential = crate::chip::tuning("[kernel]\ngdn.prompt = \"sequential\"", false);
+        assert!(prompt_pipelines(&sequential).is_empty());
     }
 
     fn the_three_scans_share_one_geometry() {
