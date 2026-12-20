@@ -2,6 +2,7 @@
 
 mod a_broadcast_gather_lands_as_one_gather_write;
 mod a_checkpoint_written_over_held_planes_lands_where_they_lie;
+mod a_computed_buffer_permuted_lands_as_one_gather;
 mod a_constant_lands_as_the_bytes_it_carries;
 mod a_diffusers_pipeline_reads_as_one_prefixed_name_space;
 mod a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors;

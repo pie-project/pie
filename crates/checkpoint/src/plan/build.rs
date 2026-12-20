@@ -381,9 +381,16 @@ impl Builder<'_> {
 
     fn affine(&mut self, expr: &Expr, decl: &TensorDecl) -> Result<Value> {
         // A copy list moves a computed buffer only whole; a gather over one
-        // is a permutation of it, however few runs it makes.
-        let max_runs = match expr {
-            Expr::Gather { src, .. } if matches!(**src, Expr::Out(_)) => 0,
+        // is a permutation of it, however few runs it makes, read back at
+        // any shape (a permute is a gather of the buffer flattened).
+        fn unshaped(mut e: &Expr) -> &Expr {
+            while let Expr::Transmute { src, .. } = e {
+                e = src;
+            }
+            e
+        }
+        let max_runs = match unshaped(expr) {
+            Expr::Gather { src, .. } if matches!(unshaped(src), Expr::Out(_)) => 0,
             _ => MAX_RUNS,
         };
         let lowering = compile(expr, self.resolver.checked(), max_runs)?;
