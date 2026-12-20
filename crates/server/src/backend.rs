@@ -1699,7 +1699,8 @@ pub(crate) fn create_cpu_shard_group(
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
     let (whole_classes, whole_inputs) =
-        backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets);
+        backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets)
+            .map_err(|why| anyhow!(why))?;
     let whole_facts = base_request.trace.facts.clone();
 
     let (stage_traces, stages_plan) = if pp == 1 && max_tp == 1 {
