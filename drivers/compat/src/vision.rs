@@ -181,6 +181,28 @@ impl Vision {
         )
     }
 
+    /// Moondream 2's global view: the still stretched to 378 pixels square
+    /// (Lanczos, as the release's resize), its 27 x 27 patches each a token;
+    /// the run opens after the text's opening and is followed by the query's
+    /// opening, as the release's `query` template frames a question.
+    #[must_use]
+    pub fn moondream2() -> Vision {
+        Vision {
+            filter: media::Filter::Lanczos,
+            ..Vision::marked(
+                Frame::Fixed {
+                    height: 378,
+                    width: 378,
+                },
+                (
+                    "",
+                    "<|endoftext|>",
+                    "<|md_reserved_0|>query<|md_reserved_1|>",
+                ),
+            )
+        }
+    }
+
     /// Gemma 3's: a square of `side` (896 for the release's tower, smaller
     /// for a miniature's), the still stretched to it.
     #[must_use]
