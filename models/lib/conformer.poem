@@ -61,6 +61,33 @@ def subsampler(c, names = CONVS, causal = False):
 
     return module(s, forward)
 
+def nemo_hearing(mels, normalized, causal = False):
+    """What a NeMo speech model hears (`meta.audio`): its log-mel of `mels`
+    bands (`FilterbankFeatures`: a symmetric 25 ms window in a 512-point
+    transform, every 10 ms, the clip pre-emphasized and silent past its
+    edges, `ln`), each band normalized over the clip where `normalized`
+    (`normalize_batch`: `(x - mean) / (std_unbiased + 1e-5)`); a
+    picture of bands by frames through the subsampler's three stride-2
+    convolutions, `causal` padding the frames 2 before and 1 after, the
+    others 1 each side."""
+    pad = [2, 1] if causal else [1, 1]
+    hearing = {
+        "rate": 16000,
+        "mels": mels,
+        "n_fft": 512,
+        "hop": 160,
+        "window_length": 400,
+        "symmetric": True,
+        "preemphasis": 0.97,
+        "edge": "zeros",
+        "scale": "normalized" if normalized else "ln",
+        "grid": "bands",
+        "convs": [[3, 2] + pad for _ in range(3)],
+    }
+    if normalized:
+        hearing["normalize"] = {"eps": 1e-5, "eps_on": "deviation", "unbiased": True}
+    return hearing
+
 def conformer_ffn(dim, ffn, eps, biased):
     s = struct(
         norm = layernorm(dim, eps = eps),

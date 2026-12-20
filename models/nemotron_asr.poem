@@ -20,6 +20,7 @@
 load(
     "./lib/conformer.poem",
     "conformer_encoder",
+    "nemo_hearing",
     "subsampler",
     "transducer_decoder",
 )
@@ -78,7 +79,13 @@ def nemotron_asr(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The release's log-mel, not normalized; its greedy RNN-T reading of the
+    # joint: the blank and at most `max_symbols_per_step` tokens a frame.
+    meta = {
+        "audio": nemo_hearing(c.mels, normalized = False, causal = True),
+        "transducer": {"blank": c.vocab - 1, "max_symbols": 10},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -96,6 +103,7 @@ SIZES = {
         sub_bands = 17,
         dec_dim = 640,
         dec_layers = 2,
+        mels = 128,
         eps = 1e-5,
         prompts = 128,
         prompt_ffn = 2048,
