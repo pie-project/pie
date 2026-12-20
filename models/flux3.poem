@@ -91,11 +91,10 @@ def denoiser(c):
     pack = 2
     patch = [1, pack, pack]
     rope_axes = 4
-    ref_stride = 10
+    image_rope_scale = 0.5
     eps = 1e-6
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        reference_shift = weight([1], dtype.f32, values = [float(ref_stride)]),
         x_embed_img = linear(in_ch, dim, group = "proj"),
         x_embed_cond = linear(in_ch, dim, group = "proj"),
         context_embed = linear(c.context_in, dim, group = "proj"),
@@ -122,16 +121,18 @@ def denoiser(c):
 
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
+        # Each row's `(t, h, w, l)`: a text row `(0, 0, 0, position)`, an image
+        # row `(0, h, w, 0)` with its `h` and `w` at `image_rope_scale` of its
+        # cell, and reference `k`'s rows told apart on `l`, at `-(k + 1)`.
         cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), rope_axes - 1), rope_axes)
+        t_col, rest = ops.gather.split_cols(cells, 1)
+        hw, l_col = ops.gather.split_cols(rest, 2)
+        cells = ops.gather.concat_cols([t_col, ops.elemwise.scale(f32(image_rope_scale), hw), l_col])
         ref = arm.on(reference)
         k_ref = ref.input("reference", dtype.f32, "lane", 1)
-        shift = add_bias(
-            s.reference_shift,
-            ops.elemwise.scale(f32(ref_stride / 2.0), ops.elemwise.add(k_ref, k_ref)),
-        )
-        t_ref, rest_ref = ops.gather.split_cols(cells.on(reference), 1)
-        t_ref = ops.elemwise.add(t_ref, ops.gather.rows(shift, ref.request_of_token()))
-        computed = merge([cells.on(~reference), ops.gather.concat_cols([t_ref, rest_ref])])
+        thw_ref, l_ref = ops.gather.split_cols(cells.on(reference), rope_axes - 1)
+        l_ref = ops.elemwise.add(l_ref, ops.gather.rows(k_ref * -1.0 + -1.0, ref.request_of_token()))
+        computed = merge([cells.on(~reference), ops.gather.concat_cols([thw_ref, l_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
