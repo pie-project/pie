@@ -82,6 +82,9 @@ runs:
         echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
         rm -f /usr/bin/link /usr/bin/link.exe || true
 
+    # `tmp` is left out: tests lay sparse scratch files there
+    # (CARGO_TARGET_TMPDIR), which the archive holds in a few bytes and a
+    # restore writes out whole, past the runner's disk.
     # actions/cache, not ./.github/actions/cache: an action two composites
     # deep loses its inputs in the post step ("Input required and not
     # supplied: path"), so the cache was restored but never written again,
@@ -102,7 +105,9 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           target
+          !target/tmp
           C:/t/pie
+          !C:/t/pie/tmp
           C:/t/pie-inferlets
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
@@ -114,7 +119,9 @@ runs:
           ~/.cargo/registry
           ~/.cargo/git
           target
+          !target/tmp
           C:/t/pie
+          !C:/t/pie/tmp
           C:/t/pie-inferlets
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
