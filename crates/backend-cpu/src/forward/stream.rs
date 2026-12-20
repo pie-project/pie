@@ -1645,6 +1645,62 @@ impl Run<'_> {
                 }
                 self.put(y, rows, out)
             }
+            // each frame's plane resampled bilinearly, torch's source index per axis
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => {
+                let xs = self.floats(x)?;
+                let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                let c = xs.width;
+                let rows = total(&og);
+                let mut out = vec![0.0f32; rows * c];
+                let taps = |n_in: usize, n_out: usize, o: usize| -> (usize, usize, f32) {
+                    let src = if align_corners {
+                        if n_out > 1 {
+                            o as f32 * (n_in - 1) as f32 / (n_out - 1) as f32
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        ((o as f32 + 0.5) * n_in as f32 / n_out as f32 - 0.5).max(0.0)
+                    };
+                    let lo = (src as usize).min(n_in - 1);
+                    (lo, (lo + 1).min(n_in - 1), src - lo as f32)
+                };
+                for (l, o) in og.iter().enumerate() {
+                    let i = ig[l];
+                    if i.t != o.t {
+                        return Err(format!(
+                            "`conv.resize_bilinear` resamples planes, not frames: lane {l} \
+                             has {} frames for {}",
+                            i.t, o.t
+                        ));
+                    }
+                    if i.h == 0 || i.w == 0 {
+                        continue;
+                    }
+                    for r in 0..o.rows() {
+                        let (t, h, w) = o.unravel(r);
+                        let (h0, h1, a) = taps(i.h, o.h, h);
+                        let (w0, w1, b) = taps(i.w, o.w, w);
+                        let (x00, x01) = (xs.row(i.ravel(t, h0, w0)), xs.row(i.ravel(t, h0, w1)));
+                        let (x10, x11) = (xs.row(i.ravel(t, h1, w0)), xs.row(i.ravel(t, h1, w1)));
+                        for (col, d) in out[(o.off + r) * c..(o.off + r + 1) * c]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            let top = x00[col] + (x01[col] - x00[col]) * b;
+                            let bottom = x10[col] + (x11[col] - x10[col]) * b;
+                            *d = top + (bottom - top) * a;
+                        }
+                    }
+                }
+                self.put(y, rows, out)
+            }
             Conv::PixelShuffle {
                 x,
                 grid,

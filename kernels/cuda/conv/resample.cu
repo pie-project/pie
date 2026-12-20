@@ -40,6 +40,67 @@ __global__ __launch_bounds__(256) void upsample_nearest(
     y[e] = x[static_cast<long long>(src) * c + col];
 }
 
+// torch's bilinear source index along an axis of `n_in` read at `o` of `n_out`:
+// the two taps and the far one's weight.
+__device__ __forceinline__ void bilinear_taps(int n_in, int n_out, int o, int align, int& lo, int& hi, float& f)
+{
+    float src;
+    if (align) {
+        src = n_out > 1 ? static_cast<float>(o) * static_cast<float>(n_in - 1) / static_cast<float>(n_out - 1) : 0.f;
+    } else {
+        src = fmaxf((static_cast<float>(o) + 0.5f) * static_cast<float>(n_in) / static_cast<float>(n_out) - 0.5f, 0.f);
+    }
+    lo = min(static_cast<int>(src), n_in - 1);
+    hi = min(lo + 1, n_in - 1);
+    f = src - static_cast<float>(lo);
+}
+
+// Each frame's plane resampled bilinearly onto `o_grid`'s extent, the frames kept.
+template <class T>
+__global__ __launch_bounds__(256) void resize_bilinear(
+    const T* __restrict__ x,
+    const int* __restrict__ grid,
+    T* __restrict__ y,
+    const int* __restrict__ o_grid,
+    int c,
+    int lanes,
+    int align,
+    int x_base,
+    int y_base,
+    long long total)
+{
+    const long long e = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= total) return;
+    const int row = static_cast<int>(e / c) + y_base;
+    const int col = static_cast<int>(e % c);
+    Lane og;
+    const int l = lane_of(o_grid, lanes, row, og);
+    if (l < 0) {
+        y[e] = T{static_cast<unsigned short>(0)};
+        return;
+    }
+    const Lane ig = lane_at(grid, l);
+    // (frames alike on both grids, as the trace holds them: a bound, no more)
+    if (ig.h <= 0 || ig.w <= 0 || og.t > ig.t) {
+        y[e] = T{static_cast<unsigned short>(0)};
+        return;
+    }
+    const Voxel o = unravel(og, row - og.off);
+    const int t = o.t;
+    int h0, h1, w0, w1;
+    float a, b;
+    bilinear_taps(ig.h, og.h, o.h, align, h0, h1, a);
+    bilinear_taps(ig.w, og.w, o.w, align, w0, w1, b);
+    auto at = [&](int h, int w) {
+        const long long src = ravel(ig, t, h, w) - x_base;
+        return Elem<T>::to_f32(x[src * c + col]);
+    };
+    const float x00 = at(h0, w0), x01 = at(h0, w1), x10 = at(h1, w0), x11 = at(h1, w1);
+    const float top = x00 + (x01 - x00) * b;
+    const float bottom = x10 + (x11 - x10) * b;
+    y[e] = Elem<T>::from_f32(top + (bottom - top) * a);
+}
+
 template <class T>
 __global__ __launch_bounds__(256) void pixel_shuffle(
     const T* __restrict__ x,

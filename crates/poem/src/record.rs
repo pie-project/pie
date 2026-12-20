@@ -403,6 +403,49 @@ impl Recorder {
         refined
     }
 
+    /// The voxel rows a grid `id` boxes, as a share of the fire's voxel
+    /// input (the input grid's 1/1, a derived grid its source's times its
+    /// rule's [`poem_ir::GridRule::row_scale`]), and whether each clip keeps
+    /// the input's frames on it. `None` for any other table.
+    pub(crate) fn grid_share(&self, id: ValueId) -> Option<((u64, u64), bool)> {
+        let t = self.inner.borrow();
+        match &t.values.get(id.0 as usize)?.def {
+            poem_ir::Def::Input(RuntimeInput::Grid) => Some(((1, 1), true)),
+            poem_ir::Def::Merge(arms) => {
+                let (first, _) = arms.first()?;
+                let share = self.grid_share(*first)?;
+                arms.iter()
+                    .all(|(v, _)| self.grid_share(*v) == Some(share))
+                    .then_some(share)
+            }
+            poem_ir::Def::Op(n) => match &t.nodes.get(*n as usize)?.op {
+                poem_ir::Operation::Conv(poem_ir::Conv::Grid { grid, rule, .. }) => {
+                    let (num, den) = rule.row_scale();
+                    let ((n, d), frames) = self.grid_share(*grid)?;
+                    let keeps = match *rule {
+                        poem_ir::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        } => {
+                            let back = if causal_t { 0 } else { pad_back[0] };
+                            k[0] == 1 && stride[0] == 1 && pad[0] == 0 && back == 0
+                        }
+                        poem_ir::GridRule::Upsample { factor, .. } => factor[0] == 1,
+                        poem_ir::GridRule::Shuffle { r, trim_t } => r[0] == 1 && trim_t == 0,
+                        poem_ir::GridRule::Unshuffle { r } => r[0] == 1,
+                        poem_ir::GridRule::AvgDown { factor } => factor[0] == 1,
+                    };
+                    Some(((n * u64::from(num), d * u64::from(den)), frames && keeps))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
     /// `select`, ...) can read weight rows `[W]` or scalars `[1]` directly.
     pub fn weight_value(&self, w: &Weight) -> Value {

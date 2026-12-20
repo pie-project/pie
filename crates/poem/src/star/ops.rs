@@ -863,6 +863,39 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "conv",
+        name: "upsample_grid",
+        params: &["grid", "factor", "keep_first_frame"],
+        call: |a, heap| {
+            let grid: Value = a.next()?;
+            let factor: [u32; 3] = a.next()?;
+            let keep_first_frame: bool = a.next()?;
+            result(
+                heap,
+                dsl("conv.upsample_grid", || {
+                    ops::conv::upsample_grid(&grid, factor, keep_first_frame)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "resize_bilinear",
+        params: &["x", "grid", "to_grid", "align_corners"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let to_grid: Value = a.next()?;
+            let align_corners: bool = a.next()?;
+            result(
+                heap,
+                dsl("conv.resize_bilinear", || {
+                    ops::conv::resize_bilinear(&x, &grid, &to_grid, align_corners)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
         name: "pixel_shuffle",
         params: &["x", "grid", "r"],
         call: |a, heap| {
