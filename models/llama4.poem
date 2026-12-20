@@ -113,6 +113,7 @@ def decoder_layer(l, c, experts, top_k):
                 None,
                 router_dt = dtype.bf16,
                 score = routing.sigmoid(renormalize = False, scaling = 1.0),
+                weighs_input = True,
                 shared = swiglu(c.hidden, c.shared_inter),
                 group = "experts",
             )
