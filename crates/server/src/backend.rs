@@ -381,6 +381,7 @@ fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub(crate) fn metal_boot_doc(
     diagnostics: Option<&str>,
+    min_context: u32,
     profiles_path: &Path,
     cache_dir: &Path,
     measure: bool,
@@ -393,7 +394,7 @@ pub(crate) fn metal_boot_doc(
         ));
     }
     boot_doc.push_str(&format!(
-        "profiles = {}\ncache = {}\nmeasure = {measure}\n",
+        "profiles = {}\ncache = {}\nmeasure = {measure}\nmin_context = {min_context}\n",
         toml::Value::String(profiles_path.display().to_string()),
         toml::Value::String(cache_dir.display().to_string()),
     ));
@@ -509,6 +510,7 @@ fn open_local_engine(
         EngineOptions::Metal(opts) => {
             let boot_doc = metal_boot_doc(
                 opts.diagnostics.as_deref(),
+                opts.min_context,
                 profiles_path,
                 cache_dir,
                 measure,
@@ -2140,6 +2142,13 @@ pub(crate) fn create_gpu_shard_group(
     mut ctx: ShardGroupContext<'_>,
     mesh: &mut PreparedMesh,
 ) -> Result<GroupEngine> {
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    if let EngineOptions::Metal(opts) = options
+        && opts.min_context > 0
+    {
+        anyhow::bail!("`[engine] min_context` requires a local Metal load without sharding");
+    }
+
     use std::collections::{BTreeMap, HashMap};
 
     use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};

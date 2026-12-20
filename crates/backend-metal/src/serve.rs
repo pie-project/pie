@@ -323,6 +323,7 @@ pub struct Shell {
     /// The load's pipeline walk is running ([`Shell::warm_pipelines`]): a
     /// seat-addressed fire backs only what the walk backed for it.
     warming: bool,
+    pub(crate) warm_split_picture_rows: bool,
     /// Per record (its first fixed slot ref), the slot its last fold froze it
     /// through where the runtime's stated `folded` may not know it yet: a
     /// device-counted fold is learned at settle, and a fire staged before
@@ -721,6 +722,10 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        Self::prepare_with(boot, 0)
+    }
+
+    pub(crate) fn prepare_with(boot: Boot<'_>, min_context: u32) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
             trace: crate::legs::a16(boot.trace),
             ..boot
@@ -840,6 +845,7 @@ impl Shell {
             tuning,
             outside,
             load_memory,
+            min_context,
             keepalive,
             budgets: budgets.clone(),
             compiled,
@@ -918,6 +924,7 @@ pub struct PreparedLoad<'a> {
     outside: u64,
     /// What the load may take of the GPU, read once as it began.
     load_memory: crate::device::ctx::LoadMemory,
+    min_context: u32,
     keepalive: Option<crate::keepalive::KeepAlive>,
     budgets: Budgets,
     compiled: CompiledModel,
@@ -1174,6 +1181,7 @@ struct PoolRoom<'r> {
     act: &'r [(u32, u32)],
     page_size: u32,
     context: u32,
+    min_context: u32,
     /// Whether `context` is the model's declared one, shortened to the
     /// longest whose one working set the room holds (`ContextRule::Fits`).
     fits: bool,
@@ -1203,11 +1211,21 @@ impl PoolRoom<'_> {
     /// whose working set it holds.
     fn lay(&self) -> Result<(Paging, u64, Layout)> {
         let short = |fault: &Fault| matches!(fault, Fault::FitShort(_) | Fault::DoesNotFit { .. });
+        let at_floor = |error| match error {
+            Fault::DoesNotFit { .. } if self.min_context > 0 => Fault::FloorLayout(Box::new(error)),
+            other => other,
+        };
         match self.lay_at(self.context) {
             Err(fault) if self.fits && short(&fault) => {
                 let page = self.page_size.max(1);
-                // `lo` pages lay (0: none known to), `hi` do not.
-                let (mut lo, mut hi, mut laid) = (0u32, self.context.div_ceil(page), None);
+                let mut lo = self.min_context.div_ceil(page);
+                if self.min_context > 0 && self.context == self.min_context {
+                    return Err(at_floor(fault));
+                }
+                let mut laid = (lo > 0)
+                    .then(|| self.lay_at(self.min_context).map_err(at_floor))
+                    .transpose()?;
+                let mut hi = self.context.div_ceil(page);
                 while hi - lo > 1 {
                     let mid = lo + (hi - lo) / 2;
                     match self.lay_at(mid * page) {
@@ -1218,7 +1236,7 @@ impl PoolRoom<'_> {
                 }
                 laid.ok_or(fault)
             }
-            laid => laid,
+            laid => laid.map_err(at_floor),
         }
     }
 
@@ -1393,6 +1411,7 @@ impl PreparedLoad<'_> {
             tuning,
             outside,
             load_memory,
+            min_context,
             keepalive,
             mut budgets,
             compiled,
@@ -1810,6 +1829,7 @@ impl PreparedLoad<'_> {
                         act: &act,
                         page_size,
                         context: boot.context,
+                        min_context,
                         fits: boot.context_fits,
                         slots: boot.slots,
                         room,
@@ -1872,6 +1892,7 @@ impl PreparedLoad<'_> {
                             tuning,
                             outside,
                             load_memory,
+                            min_context,
                             keepalive,
                             budgets,
                             compiled,
@@ -2039,6 +2060,7 @@ impl PreparedLoad<'_> {
                     tuning,
                     outside,
                     load_memory,
+                    min_context,
                     keepalive,
                     budgets,
                     compiled,
@@ -2063,6 +2085,7 @@ impl PreparedLoad<'_> {
             act: &act,
             page_size,
             context: boot.context,
+            min_context,
             fits: boot.context_fits,
             slots: boot.slots,
             room: boot.kv_budget.unwrap_or_else(|| accounting(0).pool),
@@ -2106,6 +2129,7 @@ impl PreparedLoad<'_> {
                 tuning,
                 outside,
                 load_memory,
+                min_context,
                 keepalive,
                 budgets,
                 compiled,
@@ -2259,6 +2283,7 @@ impl PreparedLoad<'_> {
                     tuning,
                     outside,
                     load_memory,
+                    min_context,
                     keepalive,
                     budgets,
                     compiled,
@@ -2513,6 +2538,7 @@ impl PreparedLoad<'_> {
             weights,
             rung: arena.current_tokens(),
             warming: false,
+            warm_split_picture_rows: false,
             frozen_ahead: std::collections::HashMap::new(),
             arena,
             pools,
