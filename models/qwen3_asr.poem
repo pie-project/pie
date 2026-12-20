@@ -227,8 +227,8 @@ def thinker(c):
     def forward(s, arm):
         positions = arm.positions()
         audio = fact.switch("stream", "audio")
-        y = s.embed(arm.tokens())
-        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y.on(~audio)])
+        y = s.embed(arm.on(~audio).tokens())
+        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y])
         for layer in s.layers:
             y = layer(y, arm, positions)
         x = s.norm(y)

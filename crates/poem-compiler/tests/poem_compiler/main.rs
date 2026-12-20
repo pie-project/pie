@@ -8,6 +8,7 @@ mod a_grouped_norm_binds_each_groups_own_gain;
 mod a_grouped_target_holds_whole_groups;
 mod a_kv_head_is_held_by_a_group_of_ranks;
 mod a_matmul_and_its_epilogue_fold_into_one_anchored_region;
+mod a_merge_arm_written_over_rows_past_its_own_is_copied_first;
 mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_release_stored_at_mixed_code_widths_keeps_each;
 mod a_routed_mlp_lands_as_one_mega_moe;

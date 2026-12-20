@@ -1218,13 +1218,70 @@ fn fold_in_place(
 }
 
 fn fold_merges(trace: &Trace, placements: &mut [Placement]) -> Result<(), Error> {
+    // The nodes writing each column, by the column's root.
+    let mut writers: std::collections::HashMap<ValueId, Vec<(u32, ValueId)>> =
+        std::collections::HashMap::new();
+    for (id, decl) in trace.values.iter().enumerate() {
+        if let Def::Op(node) = decl.def {
+            let value = ValueId(id as u32);
+            (writers.entry(root(placements, value)).or_default()).push((node, value));
+        }
+    }
     for (id, decl) in trace.values.iter().enumerate() {
         let Def::Merge(arms) = &decl.def else {
             continue;
         };
         let merge = ValueId(id as u32);
+        keep_arms_apart(trace, placements, &writers, merge, arms)?;
         for (arm, _) in arms {
+            let (held, was) = (root(placements, merge), root(placements, *arm));
             share(placements, Share::MergeArm, merge, *arm)?;
+            if held != was && root(placements, *arm) == held {
+                let moved = writers.remove(&was).unwrap_or_default();
+                writers.entry(held).or_default().extend(moved);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a merge one of whose arms, landing in place, would overwrite
+/// another's rows. Every node writing an arm's column (the arm's, and those
+/// of what it is written in place over) writes the merge's column once the
+/// arm lands there: one computed under a guard wider than the arm's, run
+/// after another arm has written there, overwrites that arm's rows. A guest
+/// input lands before every node.
+fn keep_arms_apart(
+    trace: &Trace,
+    placements: &[Placement],
+    writers: &std::collections::HashMap<ValueId, Vec<(u32, ValueId)>>,
+    merge: ValueId,
+    arms: &[(ValueId, poem_ir::Guard)],
+) -> Result<(), Error> {
+    let columns: Vec<ValueId> = arms.iter().map(|(arm, _)| root(placements, *arm)).collect();
+    let none = Vec::new();
+    let written = |i: usize| writers.get(&columns[i]).unwrap_or(&none);
+    let first: Vec<i64> = (0..arms.len())
+        .map(|i| {
+            (written(i).iter())
+                .map(|(node, _)| i64::from(*node))
+                .min()
+                .unwrap_or(-1)
+        })
+        .collect();
+    for (i, (arm, guard)) in arms.iter().enumerate() {
+        for &(node, value) in written(i) {
+            let wide = !trace.nodes[node as usize].guard.implies(guard);
+            let after =
+                (0..arms.len()).any(|j| columns[j] != columns[i] && first[j] < i64::from(node));
+            if wide && after {
+                return Err(Error::MergeArmOverwrites {
+                    merge,
+                    arm: *arm,
+                    value,
+                    node,
+                });
+            }
         }
     }
     Ok(())

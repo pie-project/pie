@@ -2,6 +2,7 @@
 
 pub use common::POOL;
 
+mod a_merge_arm_computed_over_every_row_keeps_to_its_own;
 mod bound;
 mod common;
 #[cfg(feature = "device")]

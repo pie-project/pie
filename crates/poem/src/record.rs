@@ -599,6 +599,39 @@ impl Recorder {
             .into_inner()
     }
 
+    /// The writes landing in `id`'s column, each at its node with the node's
+    /// guard: an op's, and those of what it is written in place over; a
+    /// merge's arms'. What the fire is handed (an input, a weight) lands
+    /// before every node, under no node's guard.
+    fn column_writes(&self, id: ValueId, sink: &mut Vec<(i64, Option<Guard>)>) {
+        let def = self.inner.borrow().values[id.0 as usize].def.clone();
+        match def {
+            Def::Op(at) => {
+                let (guard, over) = {
+                    let p = self.inner.borrow();
+                    let node = &p.nodes[at as usize];
+                    let mut pairs = Vec::new();
+                    poem_ir::Operands::aliases(&node.op, &mut pairs);
+                    let over: Vec<ValueId> = (pairs.into_iter())
+                        .filter(|(out, _)| *out == id)
+                        .map(|(_, over)| over)
+                        .collect();
+                    (node.guard.clone(), over)
+                };
+                sink.push((i64::from(at), Some(guard)));
+                for v in over {
+                    self.column_writes(v, sink);
+                }
+            }
+            Def::Merge(arms) => {
+                for (arm, _) in arms {
+                    self.column_writes(arm, sink);
+                }
+            }
+            _ => sink.push((-1, None)),
+        }
+    }
+
     fn guard(&self, id: ValueId) -> Guard {
         let p = self.inner.borrow();
         match &p.values[id.0 as usize].def {
@@ -878,6 +911,31 @@ impl Value {
     #[must_use]
     pub fn merge(arms: Vec<Value>) -> Value {
         assert!(arms.len() >= 2, "a merge wants at least two arms");
+        let writes: Vec<Vec<(i64, Option<Guard>)>> = (arms.iter())
+            .map(|a| {
+                let mut sink = Vec::new();
+                a.rec.column_writes(a.id, &mut sink);
+                sink
+            })
+            .collect();
+        let first: Vec<i64> = (writes.iter())
+            .map(|w| w.iter().map(|(at, _)| *at).min().unwrap_or(-1))
+            .collect();
+        let arms: Vec<Value> = (arms.iter().enumerate())
+            .map(|(i, arm)| {
+                let cond = arm.cond();
+                let overwrites = writes[i].iter().any(|(at, guard)| {
+                    guard.as_ref().is_some_and(|g| !g.implies(&cond))
+                        && (arms.iter().enumerate())
+                            .any(|(j, other)| other.id != arm.id && first[j] < *at)
+                });
+                if overwrites {
+                    arm.confined()
+                } else {
+                    arm.clone()
+                }
+            })
+            .collect();
         let rec = arms[0].rec.clone();
         let ty = arms[0].ty.clone();
         let joined = arms.iter().map(|a| (a.id, a.cond())).collect::<Vec<_>>();
@@ -905,6 +963,17 @@ impl Value {
             id,
             over: Some(cond),
             ty,
+        }
+    }
+
+    /// This value as an arm of a merge, copied over its own rows: the merge
+    /// lands every arm in one column in place, and the copy writes no row of
+    /// another arm where the value, or what it is written in place over,
+    /// was computed over rows past its own after another arm held them.
+    fn confined(&self) -> Value {
+        match &self.ty {
+            Ty::Tensor { dtype, .. } => crate::ops::elemwise::cast(self, *dtype),
+            _ => self.clone(),
         }
     }
 
