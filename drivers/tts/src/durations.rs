@@ -4,9 +4,8 @@
 //! decoded whole. The model states the path by its meta's `durations`
 //! ([`Meta`]) and its readings:
 //!
-//! - `voice`: a row one-hot over every voice's style rows (`pick`, its one
-//!   at `voice · voice_rows + phonemes - 1`) to that row, `style` (the
-//!   decoder's `style` columns, then the predictor's);
+//! - `voice`: a token id (`voice · voice_rows + phonemes - 1`) to its style
+//!   row `style` (the decoder's `style` columns, then the predictor's);
 //! - `plbert`: the phonemes' tokens to `bert_hidden` and `text_embed` rows;
 //! - `text_conv`: the embedded rows (`embedded`, voxels) to `text_conv`;
 //! - `lstm.<name>`: a step of a BiLSTM a row (`fwd_x`, `bwd_x`, the states
@@ -364,10 +363,8 @@ pub async fn speak(
     // The style row for this many phonemes (the release's `pack[len - 1]`).
     let count = phonemes.chars().count().clamp(1, meta.voice_rows as usize);
     let row = voice as u32 * meta.voice_rows + count as u32 - 1;
-    let mut pick = vec![0.0f32; meta.voices.len() * meta.voice_rows as usize];
-    pick[row as usize] = 1.0;
     let style = lane("voice")?
-        .rows(&[0], &[("pick", &pick)], &["style"], &pipe)
+        .rows(&[row], &[], &["style"], &pipe)
         .await?
         .remove(0);
     if style.len() != 2 * meta.style {

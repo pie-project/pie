@@ -61,7 +61,7 @@ def checkpoints(b, s, m):
         if not reads.reads_weights:
             notes_leaf(reads, table, names)
             return
-        reads.read_expr(table, concat(1, [src(n).transmute([1] + shape(n), stored(n)) for n in names]))
+        reads.read_expr(table, concat(0, [src(n) for n in names]))
 
     def read(reads, m):
         h = c.hidden

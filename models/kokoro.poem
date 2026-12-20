@@ -242,16 +242,12 @@ def duration_head(c):
 
 def voice_table(c):
     """The style row (`style_dim` for the decoder, then `style_dim` for the
-    prosody predictor) a row of `pick` names, one-hot over every voice's
-    rows: voice `v`'s row for `n` phonemes is `v · voice_rows + n - 1`.
-    A product, not a table: the voices are weights a fire reads whole."""
-    rows = len(VOICES) * c.voice_rows
-    s = struct(table = weight([1, rows, 2 * c.style_dim], dtype.bf16))
+    prosody predictor) the token id names: voice `v`'s row for `n`
+    phonemes is `v · voice_rows + n - 1`."""
+    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim, dtype.bf16))
 
     def forward(s, arm):
-        pick = ops.gather.reshape(arm.input("pick", dtype.bf16, "row", rows), [1, rows])
-        style = ops.linear.einsum("mbk,bkn->mbn", pick, s.table)
-        output("style", ops.gather.reshape(style, [2 * c.style_dim]).cast(dtype.f32))
+        output("style", s.table(arm.tokens()).cast(dtype.f32))
 
     return module(s, forward)
 
