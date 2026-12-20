@@ -26,6 +26,9 @@ struct TensorRef {
     byte_offset: u64,
     shape: Vec<u64>,
     dtype: Leaf,
+    /// The order its storage lays its dims in, outermost first, where it is
+    /// not their own (`vocab::LAID`).
+    order: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,7 +393,7 @@ impl<'a> Vm<'a> {
                     return Err(bad(format!(
                         "unsupported pickle opcode 0x{other:02x} at {}",
                         self.pos - 1
-                    )))
+                    )));
                 }
             }
             if self.stack.len() > MAX_STACK || self.memo.len() > MAX_MEMO {
@@ -460,17 +463,32 @@ impl<'a> Vm<'a> {
             return Ok(Val::Opaque);
         };
 
+        // A tensor saved permuted (a transposed view, kept as it lies) keeps
+        // its own shape and states the order its storage lays its dims in
+        // (`vocab::LAID`), for its reader to lay its bytes back. One no order
+        // of its dims lays densely (a broadcast's zero stride, an overlap) is
+        // refused.
+        if stride.len() != shape.len() {
+            return Ok(Val::Opaque);
+        }
+        let mut order: Vec<usize> = (0..shape.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(stride[i]));
         let mut expected = 1u64;
-        for (i, &dim) in shape.iter().enumerate().rev() {
-            if dim > 1 && stride.get(i) != Some(&expected) {
+        for &i in order.iter().rev() {
+            if shape[i] > 1 && stride[i] != expected {
                 self.refusal = Some(Error::Unsupported(format!(
-                    "pt: tensor on storage {key:?} is not contiguous \
-                     (shape {shape:?}, stride {stride:?}); refusing to read it as dense"
+                    "pt: tensor on storage {key:?} is not dense in any order of its dims \
+                     (shape {shape:?}, stride {stride:?}); refusing to read it"
                 )));
                 return Ok(Val::Opaque);
             }
-            expected = expected.saturating_mul(dim.max(1));
+            expected = expected.saturating_mul(shape[i].max(1));
         }
+        // (dims of one element lie anywhere: laid apart only where the others
+        // are out of their own order)
+        let moved: Vec<usize> = order.iter().copied().filter(|&i| shape[i] > 1).collect();
+        let laid = moved.windows(2).any(|w| w[0] > w[1]);
+        let order = laid.then_some(order);
 
         let Some(byte_offset) = dtype.width().and_then(|w| offset_elems.checked_mul(w)) else {
             self.refusal = Some(bad("storage offset overflows"));
@@ -481,6 +499,7 @@ impl<'a> Vm<'a> {
             byte_offset,
             shape,
             dtype: *dtype,
+            order,
         })))
     }
 
@@ -772,7 +791,17 @@ pub(crate) fn project(store: &Store) -> Result<Projection> {
                 shape: t.shape.clone(),
                 term: Some(t.dtype.into()),
                 layout: None,
-                attributes: None,
+                attributes: t.order.as_ref().map(|order| {
+                    ztensor::format::cbor::map([(
+                        ztensor::vocab::LAID,
+                        ztensor::format::cbor::Value::Array(
+                            order
+                                .iter()
+                                .map(|&d| ztensor::format::cbor::Value::Uint(d as u64))
+                                .collect(),
+                        ),
+                    )])
+                }),
                 payload,
                 digest: None,
                 blocks: None,

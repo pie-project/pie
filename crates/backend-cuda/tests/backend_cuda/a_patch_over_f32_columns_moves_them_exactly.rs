@@ -47,7 +47,9 @@ fn a_patch_over_f32_columns_moves_them_exactly() {
     let trace = trace_hybrid("patch-f32", &Patched, Platform::Cuda);
     let contract = {
         let source = ztensor::Source::open(&container).expect("the container opens");
-        poem::import::Builder::new(&source, 1, Platform::Cuda).build()
+        poem::import::Builder::new(&source, 1, Platform::Cuda)
+            .build()
+            .expect("the contract builds")
     };
     let mut shell = Shell::load(Boot {
         voxels: Some(VoxelLadder::new(256, 1)),

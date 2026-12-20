@@ -302,6 +302,41 @@ mod pt {
         state_dict_roundtrip();
     }
 
+    /// A tensor saved as it lies transposed (`x.t()`, strides `[1, 2]` over
+    /// shape `[2, 3]`) keeps its own shape and states the order its storage
+    /// lays its dims in (`vocab::LAID`), its bytes where they lie, for its
+    /// reader to lay back; one whose strides lay no order densely (a
+    /// broadcast's `0`) is refused.
+    #[test]
+    fn a_permuted_tensor_states_how_it_lies() {
+        let stored = f32s(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        let path = write_pt("permuted.pt", &state_dict_pickle(&[2, 3], &[1, 2]), &stored);
+        let pt = ztensor_compat::open(&path).unwrap();
+        let obj = pt.tensor("w").unwrap();
+        assert_eq!(obj.shape().to_vec(), vec![2, 3]);
+        assert_eq!(
+            ztensor::vocab::laid_in(obj.attributes(), 2).unwrap(),
+            Some(vec![1, 0])
+        );
+        assert_eq!(obj.bytes().unwrap().into_owned(), stored);
+        let plain = write_pt("plain.pt", &state_dict_pickle(&[2, 3], &[3, 1]), &stored);
+        let plain = ztensor_compat::open(&plain).unwrap();
+        assert_eq!(
+            ztensor::vocab::laid_in(plain.tensor("w").unwrap().attributes(), 2).unwrap(),
+            None
+        );
+
+        let path = write_pt(
+            "broadcast.pt",
+            &state_dict_pickle(&[2, 2], &[0, 1]),
+            &stored,
+        );
+        let Err(why) = ztensor_compat::open(&path) else {
+            panic!("a broadcast is refused");
+        };
+        assert!(why.to_string().contains("not dense"), "{why}");
+    }
+
     fn state_dict_roundtrip() {
         let data = f32s(&[1.0, 2.0, 3.0, 4.0]);
         let path = write_pt("basic.pt", &state_dict_pickle(&[2, 2], &[2, 1]), &data);

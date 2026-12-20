@@ -1634,7 +1634,7 @@ impl Program {
                 for read in reads {
                     read.onto(&mut built)?;
                 }
-                Ok(built.build())
+                built.build()
             };
             let missed = |e: starlark::Error| match formats::missed() {
                 Some(name) => crate::import::Error::Missing(name),
