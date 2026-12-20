@@ -22,12 +22,13 @@ const BOUND: [&str; 6] = [
 const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 9] = [
+const SERVED: [&str; 10] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
+    "flux3(size=klein)",
     "krea2(size=12b)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
@@ -37,8 +38,7 @@ const SERVED: [&str; 9] = [
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 11] = [
-    "flux3(size=klein)",
+const APART: [&str; 10] = [
     "hunyuan_video(size=13b)",
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
