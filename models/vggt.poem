@@ -8,7 +8,13 @@
 # frame's `[0, 1]` pixels become its patch rows (`patch`); `encode` taps the
 # heads' four layers (`features`, each the frame's then the scene's
 # attention's), whose last the camera head reads at a frame's camera token
-# and the DPT heads at its patches (`pyramid`).
+# and the DPT heads at its patches (`pyramid`). A frame is `img_size`
+# square (`meta.frame`): the patch and encode readings refuse a frame of any
+# other patch count by name. The camera head is run `steps` times a scene:
+# the first pass with `refine` 0 starts from the learned empty pose, each
+# after with `refine` 1 refines the `pose_enc` the last returned; it returns
+# that encoding and the `pose` it gives (translation, quaternion, the FoV
+# rectified).
 #
 # Its weights state no dtype but the convolutions' (bf16, f32 biases): the
 # deployment's precisions hold the rest. The ViT blocks' projections are
@@ -98,7 +104,7 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
-        x = arm.input("pixels", dtype.f32, "voxel", 3)
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = c.grid_side * c.grid_side)
         cols = iota_like(x, 3)
         pick = lambda v: cols.eq(0.0).select(fill_like(x, v[0]), cols.eq(1.0).select(fill_like(x, v[1]), fill_like(x, v[2])))
         x = ((x - pick(RESNET_MEAN)) * pick(RESNET_STD).recip()).cast(dtype.bf16)
@@ -147,7 +153,7 @@ def aggregator(c, patch_layers, agg_layers):
         scene_g = struct(perm = perm, csr = arm.group_indptr())
         lanes = arm.request_of_token()
 
-        y = arm.input("patches", dtype.bf16, "row", dim)
+        y = arm.input("patches", dtype.bf16, "row", dim, rows = specials + gs * gs)
         posf = arm.positions().cast(dtype.f32)
         r = float(c.registers)
         is_cls = ops.gather.reshape(posf.eq(0.0), [1])
@@ -191,11 +197,12 @@ def aggregator(c, patch_layers, agg_layers):
     return module(s, forward)
 
 def camera_head(c, cam_layers):
-    """Iterative AdaLN head predicting a frame's 9D camera pose (translation,
-    quaternion, FoV, before the FoV's ReLU) from its camera token (`camera`,
-    a row a frame, a group a scene): a lane whose `refine` is 1 refines the
-    `pose` its rows are given, one whose `refine` is 0 starts from the
-    learned empty pose."""
+    """Iterative AdaLN head predicting a frame's 9D camera pose encoding
+    (translation, quaternion, FoV) from its camera token (`camera`, a row a
+    frame, a group a scene): a lane whose `refine` is 1 refines the
+    `pose_enc` its rows are given, one whose `refine` is 0 starts from the
+    learned empty pose and reads none. It returns the encoding (`pose_enc`)
+    and the pose, its FoV rectified (`pose`)."""
     dim = c.cam_dim
     s = struct(
         token_norm = layernorm(dim, eps = c.eps),
@@ -215,16 +222,22 @@ def camera_head(c, cam_layers):
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         x = s.token_norm(arm.input("camera_tokens", dtype.bf16, "row", dim))
-        refine = ops.gather.rows(arm.input("refine", dtype.f32, "lane", 1), arm.request_of_token())
-        prev = arm.input("pose", dtype.f32, "row", 9) * refine
-        start = refine.ge(0.5).select(prev, prev * 0.0 + s.empty_pose.cast(dtype.f32))
+        refining = ops.gather.rows(arm.input("refine", dtype.f32, "lane", 1), arm.request_of_token()).ge(0.5)
+        # A first pass reads no pose: its rows start from zero and the empty pose.
+        zero, _ = ops.gather.split_cols(x.cast(dtype.f32) * 0.0, [9, dim - 9])
+        given = arm.input("pose_enc", dtype.f32, "row", 9)
+        prev = refining.select(given, zero)
+        start = refining.select(given, zero + s.empty_pose.cast(dtype.f32))
         mod = s.pose_mod(ops.elemwise.silu(s.embed_pose(start).cast(dtype.bf16)))
         sh, sc, gt = ops.gather.split_cols(mod, [dim, dim, dim])
         h = gated_residual_add(x, gt, modulate(s.adaln_norm(x), ops.gather.concat_cols([sc, sh]), None, "scale_shift"), None)
         for blk in s.trunk:
             h = blk(h, g)
         delta = s.pose_fc2(ops.elemwise.gelu(s.pose_fc1(s.trunk_norm(h)), False))
-        output("pose", ops.gather.rows(prev + delta.cast(dtype.f32), arm.readout_rows()))
+        enc = ops.gather.rows(prev + delta.cast(dtype.f32), arm.readout_rows())
+        output("pose_enc", enc)
+        t_q, fov = ops.gather.split_cols(enc, [7, 2])
+        output("pose", ops.gather.concat_cols([t_q, fov.max(0.0)]))
 
     return module(s, forward)
 
@@ -542,6 +555,7 @@ def vggt(c, layers = None):
         s,
         forward,
         precisions = precisions,
+        meta = {"frame": [c.img_size, c.img_size]},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
