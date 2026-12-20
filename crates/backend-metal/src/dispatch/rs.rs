@@ -58,7 +58,7 @@ impl Run<'_> {
         const OP: &str = "rs.work_groups";
         let indptr = self.qo_indptr()?;
         let lanes = indptr.rows.saturating_sub(1);
-        let held = seat.work.rows.max(1);
+        let held = seat.work_rows().max(1);
         if !reads || lanes <= held {
             return Ok(vec![WorkGroup {
                 indptr,
@@ -247,7 +247,7 @@ impl Run<'_> {
                 seat.layout.planes.len()
             ),
         })?;
-        let ext = seat.ext_in[plane];
+        let ext = seat.plane(plane);
         let own = self.tensor(value)?;
         let row_bytes = seat.layout.planes[plane].row_bytes;
         let indptr = self.qo_indptr_host()?;
@@ -349,7 +349,7 @@ impl Run<'_> {
                     value.0
                 ),
             })?;
-        let ext = seat.ext_out[region];
+        let ext = seat.region(region);
         seat.ext.borrow_mut().insert(value.0, ext);
         Ok(ext)
     }

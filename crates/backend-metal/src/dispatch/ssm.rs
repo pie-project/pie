@@ -239,11 +239,11 @@ impl Run<'_> {
                                 scalars_row_bytes: scalars.row_bytes,
                             }),
                         (Some(((kp, up), sp)), None) => Some(ssm::Corrected {
-                            keys: seat.ext_in[kp],
+                            keys: seat.plane(kp),
                             key_row_bytes: plane_row_bytes(&seat, kp, OP)?,
-                            u: seat.ext_in[up],
+                            u: seat.plane(up),
                             u_row_bytes: plane_row_bytes(&seat, up, OP)?,
-                            scalars: seat.ext_in[sp],
+                            scalars: seat.plane(sp),
                             scalars_row_bytes: plane_row_bytes(&seat, sp, OP)?,
                         }),
                     };
@@ -316,9 +316,9 @@ impl Run<'_> {
                         self.rs_snapshots(*state)?,
                     );
                     if let (Ok(()), Some(((kp, up), sp))) = (&landed, scattered) {
-                        self.rs_scatter(OP, &seat, kp, seat.ext_in[kp])?;
-                        self.rs_scatter(OP, &seat, up, seat.ext_in[up])?;
-                        self.rs_scatter(OP, &seat, sp, seat.ext_in[sp])?;
+                        self.rs_scatter(OP, &seat, kp, seat.plane(kp))?;
+                        self.rs_scatter(OP, &seat, up, seat.plane(up))?;
+                        self.rs_scatter(OP, &seat, sp, seat.plane(sp))?;
                     }
                     landed?;
                     // A compact fire's decode lanes beside wider ones read
@@ -353,7 +353,7 @@ impl Run<'_> {
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 let dims = (*k_heads, *v_heads, *k_dim, *v_dim);
                 let form = ssm::CommittedForm::of(self.tuning(), dims);
-                let work = form.reads_work().then_some(seat.work);
+                let work = form.reads_work().then(|| seat.work());
                 for group in self.work_groups(&seat, form.reads_work())? {
                     ssm::gated_delta_committed_landing(
                         self.ctx(),
@@ -649,6 +649,7 @@ impl Run<'_> {
                 let ext_b = self.rs_extend(OP, &seat, *b)?;
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 // Its kernel holds each lane's state in the work area.
+                let work = seat.work();
                 for group in self.work_groups(&seat, true)? {
                     ssm::kda_committed(
                         self.ctx(),
@@ -660,7 +661,7 @@ impl Run<'_> {
                         self.tensor(*dt_bias)?,
                         self.tensor(*a_log)?,
                         &self.recurrent(*state)?,
-                        seat.work,
+                        work,
                         *heads,
                         *head_dim,
                         *norm_eps,
@@ -813,11 +814,12 @@ impl crate::run::Run<'_> {
         }
         let ext_y = self.rs_out(OP, seat, y)?;
         let planes = ssm::ProductPlanes {
-            keys: seat.ext_in[keys_plane],
-            u: seat.ext_in[u_plane],
+            keys: seat.plane(keys_plane),
+            u: seat.plane(u_plane),
         };
         // Its kernel holds each lane's state in the work area; the planes
         // land at the own rows, which the group's indptr keeps.
+        let work = seat.work();
         for group in self.work_groups(seat, true)? {
             ssm::gated_delta_product_committed(
                 self.ctx(),
@@ -826,7 +828,7 @@ impl crate::run::Run<'_> {
                 &group.committed(self.rs_committed(seat, state)?),
                 self.rows_on(ext_gates, group.ext_rows)?,
                 &self.recurrent(state)?,
-                seat.work,
+                work,
                 dims,
                 self.rows_on(ext_y, group.ext_rows)?,
                 planes,
@@ -855,7 +857,7 @@ impl crate::run::Run<'_> {
         let table = self.dots_table(seat, k_heads)?;
         let lanes = self.window_lanes()?.1;
         let form = ssm::CarriedForm::of(self.tuning(), lanes, k_heads, v_heads, table);
-        let work = form.reads_work().then_some(seat.work);
+        let work = form.reads_work().then(|| seat.work());
         for group in self.work_groups(seat, form.reads_work())? {
             ssm::gated_delta_carried(
                 self.ctx(),
