@@ -190,35 +190,40 @@ def aggregator(c, patch_layers, agg_layers):
     return module(s, forward)
 
 def camera_head(c, cam_layers):
-    """Iterative AdaLN DiT head predicting 9D camera pose (translation, quaternion, FoV)."""
-    dim = 2 * c.embed_dim
+    """Iterative AdaLN head predicting a frame's 9D camera pose (translation,
+    quaternion, FoV, before the FoV's ReLU) from its camera token (`camera`,
+    a row a frame, a group a scene): a lane whose `refine` is 1 refines the
+    `pose` its rows are given, one whose `refine` is 0 starts from the
+    learned empty pose."""
+    dim = c.cam_dim
     s = struct(
         token_norm = layernorm(dim, eps = c.eps),
         empty_pose = weight([9]),
         embed_pose = linear(9, dim, bias = True, group = "dense"),
         pose_mod = linear(dim, 3 * dim, bias = True, group = "dense"),
+        adaln_norm = layernorm(None, eps = c.dino_eps),
         trunk = [
             agg_block(dim, c.cam_heads, False, False, c.rope_theta, c.eps)
             for _ in range(cam_layers)
         ],
         trunk_norm = layernorm(dim, eps = c.eps),
-        pose_fc1 = linear(dim, c.embed_dim, bias = True, group = "dense"),
-        pose_fc2 = linear(c.embed_dim, 9, bias = True, group = "dense"),
+        pose_fc1 = linear(dim, dim // 2, bias = True, group = "dense"),
+        pose_fc2 = linear(dim // 2, 9, bias = True, group = "dense"),
     )
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         x = s.token_norm(arm.input("camera_tokens", dtype.bf16, "row", dim))
-        pose = add_bias(s.empty_pose, arm.input("pose", dtype.bf16, "row", 9))
-        mod = s.pose_mod(ops.elemwise.silu(s.embed_pose(pose)))
+        refine = ops.gather.rows(arm.input("refine", dtype.f32, "lane", 1), arm.request_of_token())
+        prev = arm.input("pose", dtype.f32, "row", 9) * refine
+        start = refine.ge(0.5).select(prev, prev * 0.0 + s.empty_pose.cast(dtype.f32))
+        mod = s.pose_mod(ops.elemwise.silu(s.embed_pose(start).cast(dtype.bf16)))
         sh, sc, gt = ops.gather.split_cols(mod, [dim, dim, dim])
-        h = modulate(x, ops.gather.concat_cols([sc, sh]), None, "scale_shift")
+        h = gated_residual_add(x, gt, modulate(s.adaln_norm(x), ops.gather.concat_cols([sc, sh]), None, "scale_shift"), None)
         for blk in s.trunk:
             h = blk(h, g)
-        h = s.trunk_norm(h)
-        delta = s.pose_fc2(ops.elemwise.gelu(s.pose_fc1(gated_residual_add(x, gt, h, None)), False))
-        out = ops.gather.rows(residual_add(pose, delta), arm.readout_rows())
-        output("pose", out)
+        delta = s.pose_fc2(ops.elemwise.gelu(s.pose_fc1(s.trunk_norm(h)), False))
+        output("pose", ops.gather.rows(prev + delta.cast(dtype.f32), arm.readout_rows()))
 
     return module(s, forward)
 
@@ -481,7 +486,7 @@ SIZES = {
         agg_layers = 24,
         cam_layers = 4,
         cam_heads = 16,
-        cam_head_dim = 128,
+        cam_dim = 2048,
         img_size = 518,
         patch_size = 14,
         grid_side = 37,
