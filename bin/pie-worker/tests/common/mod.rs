@@ -744,7 +744,7 @@ pub fn write_user_profile_override(
 /// type states its format. Every platform lays it out, and each rank cuts
 /// its share of it, at load.
 pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
-    let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
+    let opened = runtime::engine::load::open_source(snap_dir, None).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
     let stem = Path::new(entry)

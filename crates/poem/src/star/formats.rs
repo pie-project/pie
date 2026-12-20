@@ -1096,6 +1096,38 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
+    /// The files of the checkpoint the import reads, each a path relative
+    /// to its directory (a release shipping several checkpoints beside each
+    /// other, their tensors named alike, read by the one this model is):
+    /// any other container beside them is not read.
+    fn read_files(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] paths: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            let mut i = i.borrow_mut();
+            let importing = i.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("`read_files` names a checkpoint's files, and none is imported")
+            })?;
+            if paths.items.is_empty() {
+                anyhow::bail!("`b.read_files(paths)`: name at least one file");
+            }
+            if let Some(bad) = (paths.items.iter())
+                .find(|p| p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == ".."))
+            {
+                anyhow::bail!(
+                    "`b.read_files`: `{bad}` is no path within the checkpoint's directory"
+                );
+            }
+            if importing.files.is_some() {
+                anyhow::bail!("`b.read_files` names the checkpoint's files once");
+            }
+            importing.files = Some(paths.items);
+            Ok(())
+        })?;
+        Ok(NoneType)
+    }
+
     /// `w` lands the checkpoint's tensor `name`.
     fn read<'v>(
         #[starlark(this)] _this: &ReadsHandle,
