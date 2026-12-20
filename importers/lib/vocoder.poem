@@ -1,0 +1,169 @@
+# What an importer reads a vocoder's release with: a weight-normed
+# convolution's kernel folded (`g · v / ‖v‖`) as the release's
+# `torch.nn.utils.weight_norm` (or its parametrization) computes it at
+# inference, a transposed convolution's kernel laid as the convolution and
+# shuffle `models/lib/vocoder.poem` runs it as, and the constant scale and
+# shift of a norm its release states none of. A fold or a lay is computed
+# in f32 a step a tensor (internal to the import), and lands at the
+# weight's own dtype.
+
+load("../../models/lib/vocoder.poem", "transpose_reach")
+load("./codec.poem", "notes_leaf")
+
+F32 = raw(dtype.f32)
+
+def weight_norm_legs(stem):
+    """The legs a convolution at `stem` holds its kernel as: `(weight,
+    None)` stored whole, or a weight norm's direction and magnitude (`weight_v`
+    and `weight_g`, or torch's parametrization `original1` and `original0`);
+    the first the checkpoint holds, else the whole weight."""
+    pairs = [
+        (stem + ".weight", None),
+        (stem + ".weight_v", stem + ".weight_g"),
+        (stem + ".parametrizations.weight.original1", stem + ".parametrizations.weight.original0"),
+    ]
+    for pair in pairs:
+        if has(pair[0]):
+            return pair
+    return pairs[0]
+
+def _f32(name, dims):
+    """The checkpoint's tensor `name` as f32 of `dims`."""
+    e = src(name) if stored(name) == F32 else src(name).cast(F32)
+    return e if [int(d) for d in shape(name)] == dims else e.transmute(dims, F32)
+
+def _push(b, name, expr, dims, enc = F32):
+    b.push(tensor(name, expr, enc, shape = dims, internal = True))
+    return out(name)
+
+def _scale(b, at, stem, dims, dim, by):
+    """The weight norm's factors of each slice along `dim` of the kernel at
+    `stem` (`dims` as torch holds it), `1 / ‖v‖` and `g`, f32, pushed as
+    the import's own tensors named from `at` and laid `by` (the factor's
+    place among the laid kernel's axes, every other axis 1)."""
+    v, g = weight_norm_legs(stem)
+    axes = [a for a in range(len(dims)) if a != dim]
+    g_dims = [dims[a] if a == dim else 1 for a in range(len(dims))]
+    sq = _push(b, at + ".sq", _f32(v, dims).unary("square"), dims)
+    ss = _push(b, at + ".ss", sq.sum(axes), g_dims)
+    rnorm = _push(b, at + ".rnorm", ss.unary("rsqrt"), g_dims)
+    return [
+        _push(b, at + ".by_rnorm", rnorm.transmute(by, F32), by),
+        _push(b, at + ".by_g", _f32(g, by), by),
+    ]
+
+def _land(b, w, laid, dims, factors):
+    """`w` from `laid` (the kernel's legs laid as `dims` in the checkpoint's
+    encoding: moves alone) times each of `factors` (f32, blocking `dims`),
+    at `w`'s own dtype."""
+    v = laid[1]
+    x = _push(b, w.name + ".laid", laid[0], dims, stored(v))
+    if stored(v) != F32:
+        x = _push(b, w.name + ".laid32", x.cast(F32), dims)
+    for i, f in enumerate(factors):
+        x = _push(b, w.name + ".by{}".format(i), x.scale_by(f), dims)
+    if dims != list(w.shape):
+        x = x.transmute(w.shape, F32)
+    want = encoding(w.dtype)
+    b.push(tensor(w.name, x if want == F32 else x.cast(want), want, shape = w.shape))
+
+def _note(b, w, stem):
+    v, g = weight_norm_legs(stem)
+    notes_leaf(b, w, [n for n in [v, g] if n != None])
+
+def read_weight_normed(b, w, stem, dims, dim = 0):
+    """The weight `w` (`[out, in · taps]` of a convolution) from the
+    kernel at `stem`, `dims` (`[out, in, taps]`) as torch holds it, stored
+    whole or weight-normed over its output channels (torch's
+    `weight_norm(dim = 0)`: `g · v / ‖v‖`, the norm over every other axis,
+    computed in f32)."""
+    if not b.reads_weights:
+        _note(b, w, stem)
+        return
+    v, g = weight_norm_legs(stem)
+    if g == None:
+        b.read_expr(w, src(v).transmute(w.shape, stored(v)))
+        return
+    if dim != 0:
+        fail("a weight norm over axis {} of `{}` is not folded here".format(dim, stem))
+    flat = [dims[0], w.shape[1]]
+    by = _scale(b, w.name + ".wn", stem, dims, 0, [dims[0], 1])
+    _land(b, w, (src(v).transmute(flat, stored(v)), v), flat, by)
+
+def transpose_taps(kernel, stride, pad):
+    """For each output phase `j` and tap `m` of `conv_transpose1d`'s laid
+    kernel, phase-major: the torch kernel's tap it reads (clamped into the
+    kernel), and whether the kernel reaches it (1) or not (0)."""
+    front, back = transpose_reach(kernel, stride, pad)
+    taps = front + back + 1
+    ks = [(front - m) * stride + j + pad for j in range(stride) for m in range(taps)]
+    return ([min(max(k, 0), kernel - 1) for k in ks], [1.0 if k >= 0 and k < kernel else 0.0 for k in ks], taps)
+
+def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 1):
+    """`cv` (`models/lib/vocoder.poem`'s `conv_transpose1d`) from the torch
+    `ConvTranspose1d(c_in, c_out, kernel, stride, pad, groups)` at `stem`
+    (`[c_in, c_out / groups, kernel]`), weight-normed over its input
+    channels (torch's `weight_norm` default) or not: laid `[c_out · stride,
+    c_in · taps]`, output channel `o` phase `j` reading input frame
+    `q - front + m` through tap `m` (zero where the kernel does not reach);
+    its bias repeated over each channel's phases. One group, or a group a
+    channel (depthwise, laid dense)."""
+    if groups != 1 and not (groups == c_in and c_in == c_out):
+        fail("a transposed convolution of {} groups over {} channels is not laid here".format(groups, c_in))
+    bias = stem + ".bias"
+    if not b.reads_weights:
+        _note(b, cv.w, stem)
+        if cv.bias != None:
+            notes_leaf(b, cv.bias, [bias])
+        return
+    u = stride
+    v, g = weight_norm_legs(stem)
+    enc = stored(v)
+    idx, reach, taps = transpose_taps(kernel, stride, pad)
+    at = cv.w.name + ".tr"
+    dims = [c_out, u, c_in, taps]
+    factors = [_push(b, at + ".reach", constant(at + ".reach", reach, [1, u, 1, taps], dtype.f32), [1, u, 1, taps])]
+    if groups == 1:
+        # Neighbouring taps of the laid kernel read source taps `stride`
+        # apart: from the checkpoint, an element a read. So the kernel is
+        # taken whole, its taps picked, and its axes laid, each a gather
+        # over the import's own buffer.
+        held = [c_in, c_out, kernel]
+        whole = _push(b, at + ".src", src(v) if [int(d) for d in shape(v)] == held else src(v).transmute(held, enc), held, enc)
+        picked = _push(b, at + ".taps", whole.gather(2, idx), [c_in, c_out, u * taps], enc)
+        laid = picked.permute([c_in, c_out, u, taps], [1, 2, 0, 3], enc)
+        if g != None:
+            factors.extend(_scale(b, at + ".wn", stem, [c_in, c_out, kernel], 0, [1, 1, c_in, 1]))
+    else:
+        # Each channel's own phases and taps (small, as stored), then laid
+        # on the diagonal of a dense kernel: a constant identity scaled by
+        # them block by block.
+        c = c_in
+        own = [c, u, 1, taps]
+        k = _push(b, at + ".own", src(v).gather(2, idx).transmute(own, enc), own, enc)
+        if enc != F32:
+            k = _push(b, at + ".own32", k.cast(F32), own)
+        k = _push(b, at + ".reached", k.scale_by(factors[0]), own)
+        if g != None:
+            for i, f in enumerate(_scale(b, at + ".wn", stem, [c, 1, kernel], 0, [c, 1, 1, 1])):
+                k = _push(b, at + ".normed{}".format(i), k.scale_by(f), own)
+        eye = [1.0 if o == i else 0.0 for o in range(c) for _ in range(u) for i in range(c) for _ in range(taps)]
+        x = _push(b, at + ".eye", constant(at + ".eye", eye, dims, dtype.f32), dims)
+        x = _push(b, at + ".dense", x.scale_by(k), dims)
+        want = encoding(cv.w.dtype)
+        x = x.transmute(cv.w.shape, F32)
+        b.push(tensor(cv.w.name, x if want == F32 else x.cast(want), want, shape = cv.w.shape))
+        if cv.bias != None:
+            b.read_expr(cv.bias, src(bias).gather(0, [o for o in range(c_out) for _ in range(u)]))
+        return
+    _land(b, cv.w, (laid, v), dims, factors)
+    if cv.bias != None:
+        b.read_expr(cv.bias, src(bias).gather(0, [o for o in range(c_out) for _ in range(u)]))
+
+def read_constant(b, w, value):
+    """`w` (a `[n]` f32 weight) every value `value`: the scale or shift of a
+    norm its release leaves at its default."""
+    if not b.reads_weights:
+        notes_leaf(b, w, [])
+        return
+    b.read_expr(w, constant(w.name, [value] * w.shape[0], [w.shape[0]], dtype.f32))
