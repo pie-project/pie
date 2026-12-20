@@ -104,9 +104,9 @@ runs:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
-          target
+          target/*
           !target/tmp
-          C:/t/pie
+          C:/t/pie/*
           !C:/t/pie/tmp
           C:/t/pie-inferlets
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
@@ -118,9 +118,9 @@ runs:
         path: |
           ~/.cargo/registry
           ~/.cargo/git
-          target
+          target/*
           !target/tmp
-          C:/t/pie
+          C:/t/pie/*
           !C:/t/pie/tmp
           C:/t/pie-inferlets
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}

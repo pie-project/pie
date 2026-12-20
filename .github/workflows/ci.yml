@@ -347,7 +347,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/wasm-bindgen
-            target
+            target/*
             !target/tmp
             target-wasm
           key: ${{ runner.os }}-browser-v2-${{ hashFiles('**/Cargo.lock') }}
