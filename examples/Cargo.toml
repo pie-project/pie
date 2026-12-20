@@ -20,6 +20,7 @@ members = [
     "working-set-handles",
     "naive-masked",
     "prefix-tree-kv-cache",
+    "promptable-segmentation",
     "repetition-penalty",
     "dry-repetition-penalty",
     "gumbel-watermark",
