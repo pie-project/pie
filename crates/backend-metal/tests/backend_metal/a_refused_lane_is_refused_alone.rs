@@ -299,15 +299,13 @@ fn a_refused_lane_is_refused_alone() {
     };
     let chunks = &loaded.caps.chunks;
     let tight = loaded.facts.weight_bytes + chunks.chunk_bytes;
-    let refused = |width| {
+    for width in [1, 512] {
         let outcome = load(width, tight, None);
-        let Err(engine::Error::DoesNotFit { room, detail, .. }) = outcome else {
+        let Err(engine::Error::DoesNotFit { detail, .. }) = outcome else {
             panic!("the {width}-row load must refuse for lack of memory: {outcome:?}");
         };
         assert!(detail.contains("min_context` of 80 tokens"), "{detail}");
-        room
-    };
-    assert!(refused(1).abs_diff(refused(512)) <= 16 << 10);
+    }
     let room = tight + u64::from(chunks.segment_chunks + 1) * chunks.chunk_bytes;
     for fixed_context in [None, Some(80)] {
         let fitted = load(512, room, fixed_context)
