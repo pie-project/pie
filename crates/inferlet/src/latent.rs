@@ -11,8 +11,8 @@ pub use conditions::conditioned;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, PromptTemplate, ReadSchedule, Trace,
-        apg, at, cfg_combine, conditioned, dynamic_shift, euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
+        Trace, apg, at, cfg_combine, conditioned, cut, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -90,6 +90,19 @@ impl PromptTemplate {
     }
 }
 
+/// `ids` cut to at most `tokens` ids, as a release's tokenizer truncates:
+/// a cut keeps the `eos` the ids ended with.
+#[must_use]
+pub fn cut(mut ids: Vec<u32>, tokens: u32, eos: Option<u32>) -> Vec<u32> {
+    let tokens = tokens as usize;
+    if ids.len() > tokens {
+        let ends = eos.filter(|&eos| ids.last() == Some(&eos));
+        ids.truncate(tokens - usize::from(ends.is_some()));
+        ids.extend(ends);
+    }
+    ids
+}
+
 /// What a sampler hands the host, recorded on request (`"trace": true`)
 /// so two samplers can be held to the same inputs byte for byte: the
 /// latent's shape, each image's noise seed, the schedule, the guidance,
@@ -120,8 +133,11 @@ fn bits<S: serde::Serializer>(xs: &[f32], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(xs.iter().map(|x| format!("{:08x}", x.to_bits())))
 }
 
+/// The noise levels a sampler steps through, whatever integrates them (a
+/// flow's Euler steps, DPM-Solver over a diffusion's sigmas): `sigmas`,
+/// descending to a final 0, and the timestep the model reads at each.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FlowMatchEuler {
+pub struct SamplingSchedule {
     pub sigmas: Vec<f32>,
     pub train_steps: u32,
     /// The timestep of each sigma as the model states it (its `schedule`
@@ -134,22 +150,22 @@ pub struct FlowMatchEuler {
     pub experts: Vec<u32>,
 }
 
-impl FlowMatchEuler {
-    pub fn from_model(steps: u32, rows: Option<u32>) -> Result<FlowMatchEuler, String> {
+impl SamplingSchedule {
+    pub fn from_model(steps: u32, rows: Option<u32>) -> Result<SamplingSchedule, String> {
         let Some(schedule) = crate::model::schedule() else {
             return Err("this model states no schedule; nothing here denoises".to_string());
         };
-        FlowMatchEuler::from_schedule(&schedule, steps, rows)
+        SamplingSchedule::from_schedule(&schedule, steps, rows)
     }
 
     pub fn from_schedule(
         fact: &ScheduleFact,
         steps: u32,
         rows: Option<u32>,
-    ) -> Result<FlowMatchEuler, String> {
+    ) -> Result<SamplingSchedule, String> {
         if fact.kind != ScheduleKind::Flow {
             return Err(format!(
-                "FlowMatchEuler integrates a flow schedule; this model's is {:?}",
+                "a schedule built from its fact here is a flow's; this model's is {:?}",
                 fact.kind
             ));
         }
@@ -167,7 +183,7 @@ impl FlowMatchEuler {
             resample(&fact.pinned_sigmas, steps as usize)
         };
         sigmas.push(0.0);
-        Ok(FlowMatchEuler {
+        Ok(SamplingSchedule {
             sigmas,
             train_steps: fact.train_steps.max(1),
             timesteps: Vec::new(),
@@ -180,17 +196,17 @@ impl FlowMatchEuler {
     /// row of `sigmas`, and of `timesteps` where it states them, as wide as
     /// the lane's outputs); the stated schedule fact where the model has no
     /// such reading.
-    pub async fn of_model(steps: u32, cells: u32) -> Result<FlowMatchEuler, String> {
+    pub async fn of_model(steps: u32, cells: u32) -> Result<SamplingSchedule, String> {
         let fact = crate::model::schedule();
         match (schedule_sigmas(steps, cells).await?, fact) {
             // The model's timesteps need no train steps of the host's.
-            (Some(read), fact) if !read.timesteps.is_empty() => Ok(FlowMatchEuler {
+            (Some(read), fact) if !read.timesteps.is_empty() => Ok(SamplingSchedule {
                 sigmas: read.sigmas,
                 train_steps: fact.map_or(1, |fact| fact.train_steps.max(1)),
                 timesteps: read.timesteps,
                 experts: read.experts,
             }),
-            (Some(read), Some(fact)) => Ok(FlowMatchEuler {
+            (Some(read), Some(fact)) => Ok(SamplingSchedule {
                 sigmas: read.sigmas,
                 train_steps: fact.train_steps.max(1),
                 timesteps: Vec::new(),
@@ -200,7 +216,7 @@ impl FlowMatchEuler {
                 "this model's `schedule` reads out no `timesteps` and it states no train steps"
                     .to_string(),
             ),
-            (None, Some(fact)) => FlowMatchEuler::from_schedule(&fact, steps, None),
+            (None, Some(fact)) => SamplingSchedule::from_schedule(&fact, steps, None),
             (None, None) => Err("this model states no schedule; nothing here denoises".to_string()),
         }
     }
@@ -208,9 +224,9 @@ impl FlowMatchEuler {
     /// The schedule from step `from` on: a partial denoise (img2img's
     /// strength) runs its last steps, sigmas and timesteps alike.
     #[must_use]
-    pub fn skip(&self, from: usize) -> FlowMatchEuler {
+    pub fn skip(&self, from: usize) -> SamplingSchedule {
         let from = from.min(self.sigmas.len().saturating_sub(1));
-        FlowMatchEuler {
+        SamplingSchedule {
             sigmas: self.sigmas[from..].to_vec(),
             train_steps: self.train_steps,
             timesteps: self
@@ -235,11 +251,11 @@ impl FlowMatchEuler {
     }
 
     #[must_use]
-    pub fn from_sigmas(mut sigmas: Vec<f32>, train_steps: u32) -> FlowMatchEuler {
+    pub fn from_sigmas(mut sigmas: Vec<f32>, train_steps: u32) -> SamplingSchedule {
         if sigmas.last().is_none_or(|&last| last != 0.0) {
             sigmas.push(0.0);
         }
-        FlowMatchEuler {
+        SamplingSchedule {
             sigmas,
             train_steps: train_steps.max(1),
             timesteps: Vec::new(),
@@ -473,7 +489,7 @@ pub struct DenoiseLoop {
 
 impl DenoiseLoop {
     #[must_use]
-    pub fn new(sched: &FlowMatchEuler) -> DenoiseLoop {
+    pub fn new(sched: &SamplingSchedule) -> DenoiseLoop {
         let mut ts = vec![sched.timestep(0)];
         ts.extend(sched.timesteps());
         ts.push(0.0);
@@ -552,7 +568,7 @@ pub struct Dpm2m {
 
 impl Dpm2m {
     #[must_use]
-    pub fn of(sched: &FlowMatchEuler) -> Dpm2m {
+    pub fn of(sched: &SamplingSchedule) -> Dpm2m {
         let s = &sched.sigmas;
         let lambda = |sigma: f32| ((1.0 - sigma).max(1e-12) / sigma.max(1e-12)).ln();
         let mut tables = Dpm2m {
@@ -606,6 +622,82 @@ pub struct Dpm2mChannels {
     pub mix: Channel,
 }
 
+/// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a variance-
+/// exploding sigma schedule, for a model preconditioned at `sigma_data`
+/// (k-diffusion's `VDenoiser` / `EpsDenoiser`), as per-step scalar tables:
+/// step `k` runs the model on `c_in[k] · x` at `sigmas[k]`, reads the
+/// denoised `D = c_skip[k] · x + c_out[k] · F`, and lands on `sigmas[k + 1]`
+/// as `x <- ratio[k] · x + gain[k] · ((1 + mix[k]) · D - mix[k] · D_prev)`.
+/// The first step and the step onto sigma 0 are first order. `c_in` holds
+/// one entry past the last step (its sigma's, 0's), so a step can scale
+/// the next one's input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KDpm2m {
+    pub c_in: Vec<f32>,
+    pub c_skip: Vec<f32>,
+    pub c_out: Vec<f32>,
+    pub ratio: Vec<f32>,
+    pub gain: Vec<f32>,
+    pub mix: Vec<f32>,
+    /// The standard deviation of the noise a sample starts from:
+    /// `sqrt(sigmas[0]² + sigma_data²)` (the scheduler's `init_noise_sigma`).
+    pub init: f32,
+}
+
+impl KDpm2m {
+    /// The tables over `sigmas` (descending, ending in 0) for a model of
+    /// prediction `kind`, epsilon or v.
+    ///
+    /// # Errors
+    ///
+    /// A flow schedule, which integrates its velocity instead.
+    pub fn of(sigmas: &[f32], sigma_data: f32, kind: ScheduleKind) -> Result<KDpm2m, String> {
+        let sign = match kind {
+            ScheduleKind::V => -1.0,
+            ScheduleKind::Epsilon => 1.0,
+            ScheduleKind::Flow => {
+                return Err(
+                    "DPM-Solver++ over sigmas preconditions an epsilon or v model; a \
+                            flow model integrates its velocity"
+                        .into(),
+                );
+            }
+        };
+        let sd2 = sigma_data * sigma_data;
+        let steps = sigmas.len().saturating_sub(1);
+        let mut t = KDpm2m {
+            c_in: sigmas.iter().map(|s| 1.0 / (s * s + sd2).sqrt()).collect(),
+            c_skip: Vec::with_capacity(steps),
+            c_out: Vec::with_capacity(steps),
+            ratio: Vec::with_capacity(steps),
+            gain: Vec::with_capacity(steps),
+            mix: Vec::with_capacity(steps),
+            init: sigmas.first().map_or(1.0, |s| (s * s + sd2).sqrt()),
+        };
+        let mut h_prev: Option<f32> = None;
+        for k in 0..steps {
+            let (s, next) = (sigmas[k], sigmas[k + 1]);
+            t.c_skip.push(sd2 / (s * s + sd2));
+            t.c_out.push(sign * s * sigma_data / (s * s + sd2).sqrt());
+            let ratio = if s > 0.0 { next / s } else { 0.0 };
+            t.ratio.push(ratio);
+            t.gain.push(1.0 - ratio);
+            // (h = log(sigma / sigma'), infinite onto sigma 0)
+            let h = if next > 0.0 {
+                (s / next).ln()
+            } else {
+                f32::INFINITY
+            };
+            t.mix.push(match h_prev {
+                Some(hp) if h.is_finite() && hp.is_finite() && hp != 0.0 => h / (2.0 * hp),
+                _ => 0.0,
+            });
+            h_prev = Some(h);
+        }
+        Ok(t)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +723,39 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_past_its_encoders_tokens_is_cut_keeping_its_eos() {
+        // 129 tokens and an eos, cut to 128: the first 127, then the eos.
+        let ids: Vec<u32> = (2..131).chain([1]).collect();
+        assert_eq!(ids.len(), 130);
+        let kept = cut(ids.clone(), 128, Some(1));
+        assert_eq!(kept.len(), 128);
+        assert_eq!(kept[..127], ids[..127]);
+        assert_eq!(kept[127], 1);
+        // No eos stated: the first 128.
+        assert_eq!(cut(ids.clone(), 128, None), ids[..128]);
+        // Within the limit: as it was.
+        assert_eq!(cut(ids.clone(), 130, Some(1)), ids);
+    }
+
+    #[test]
+    fn dpm_solver_preconditions_a_v_model_and_lands_on_zero_first_order() {
+        let t = KDpm2m::of(&[4.0, 2.0, 1.0, 0.0], 1.0, ScheduleKind::V).unwrap();
+        assert!((t.init - 17f32.sqrt()).abs() < 1e-6);
+        assert!((t.c_in[0] - 1.0 / 17f32.sqrt()).abs() < 1e-6);
+        assert_eq!(t.c_in.len(), 4);
+        assert!((t.c_skip[1] - 0.2).abs() < 1e-6);
+        assert!((t.c_out[1] + 2.0 / 5f32.sqrt()).abs() < 1e-6);
+        assert_eq!(t.ratio, vec![0.5, 0.5, 0.0]);
+        assert_eq!(t.gain, vec![0.5, 0.5, 1.0]);
+        // Equal log-steps mix half the last denoised in; the first step and
+        // the one onto sigma 0 none.
+        assert_eq!(t.mix, vec![0.0, 0.5, 0.0]);
+        let eps = KDpm2m::of(&[1.0, 0.0], 1.0, ScheduleKind::Epsilon).unwrap();
+        assert!(eps.c_out[0] > 0.0);
+        assert!(KDpm2m::of(&[1.0, 0.0], 1.0, ScheduleKind::Flow).is_err());
+    }
+
+    #[test]
     fn latent_every_case() {
         a_flow_schedule_ends_at_zero_and_steps_downhill();
         a_shift_bends_the_sigmas_up();
@@ -641,13 +766,14 @@ mod tests {
     fn a_flow_schedule_ends_at_zero_and_steps_downhill() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 1.0,
             train_steps: 1000,
             boundary: None,
             pinned_sigmas: Vec::new(),
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 4, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 4, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.75, 0.5, 0.25, 0.0]);
         assert_eq!(sched.steps(), 4);
         assert_eq!(sched.dt(0), -0.25);
@@ -658,13 +784,14 @@ mod tests {
     fn a_shift_bends_the_sigmas_up() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 3.0,
             train_steps: 1000,
             boundary: Some(0.875),
             pinned_sigmas: Vec::new(),
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 4, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 4, None).unwrap();
         assert!(sched.sigmas[1] > 0.75, "{:?}", sched.sigmas);
         assert_eq!(sched.sigmas[0], 1.0);
         assert_eq!(*sched.sigmas.last().unwrap(), 0.0);
@@ -674,15 +801,16 @@ mod tests {
     fn pinned_sigmas_are_taken_and_resampled() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 1.0,
             train_steps: 1000,
             boundary: None,
             pinned_sigmas: vec![1.0, 0.5],
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 2, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 2, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.5, 0.0]);
-        let sched = FlowMatchEuler::from_schedule(&fact, 3, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 3, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.75, 0.5, 0.0]);
     }
 

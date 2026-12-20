@@ -102,8 +102,9 @@ pub mod latent;
 
 pub mod model {
     pub use crate::meta::{
-        BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
-        conditions, draft_block, draft_depth, latent, meta_value, schedule,
+        AudioSpace, BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind,
+        StreamShift, audio, conditions, draft_block, draft_depth, latent, meta_value, schedule,
+        text_max_tokens,
     };
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,

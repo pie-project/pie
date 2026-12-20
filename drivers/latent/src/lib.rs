@@ -1,7 +1,8 @@
 //! The latent driver: OpenAI's `/v1/images/generations` over a model that
 //! states a latent space and its schedule: its `schedule` reading, or the
-//! fact where it has none. Its text encoder reads a prompt as the route's
-//! `args` write it ([`template`]).
+//! fact where it has none; and `/v1/audio/generations` ([`audio`]) over one
+//! whose latent decodes to a waveform (its meta's `audio`). Its text encoder
+//! reads a prompt as the route's `args` write it ([`template`]).
 //!
 //! `main` reads the request ([`compat::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text
@@ -17,6 +18,8 @@ use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 
 use compat::formats::latent as template;
+
+mod audio;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
@@ -56,7 +59,12 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let ids = read(prompt)?;
+        // Cut where the model's text encoder stops reading, as its
+        // release's tokenizer does.
+        let ids = match model::text_max_tokens() {
+            Some(max) => cut(read(prompt)?, max, model::role("eos")),
+            None => read(prompt)?,
+        };
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -112,15 +120,53 @@ fn encode(
     Ok(out)
 }
 
+/// What the model's latent decodes to, read from its facts in this one
+/// place: the route it is served at and the sampler that answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Modality {
+    /// Pictures: a latent that decodes to pixels.
+    Image,
+    /// A waveform: a latent whose meta states the `audio` it decodes to.
+    Audio,
+}
+
+impl Modality {
+    fn of_model() -> Modality {
+        if model::audio().is_some() {
+            Modality::Audio
+        } else {
+            Modality::Image
+        }
+    }
+
+    fn route(self) -> &'static str {
+        match self {
+            Modality::Image => "/v1/images/generations",
+            Modality::Audio => "/v1/audio/generations",
+        }
+    }
+}
+
 #[inferlet::driver]
 async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let incoming = Incoming::of(&req)?;
-    incoming.asks_for("/v1/images/generations")?;
-    let req = images::parse(&incoming.body)?;
     let template = template::of_args(&args).map_err(ApiError::openai_server)?;
+    let modality = Modality::of_model();
+    incoming.asks_for(modality.route())?;
+    match modality {
+        Modality::Image => serve_image(&incoming, &template).await,
+        Modality::Audio => serve_audio(&incoming, &template).await,
+    }
+}
+
+async fn serve_image(
+    incoming: &Incoming,
+    template: &PromptTemplate,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let req = images::parse(&incoming.body)?;
     // A model whose schedule is a reading states no fact, and no step count.
     let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let steps = match req.steps {
@@ -128,16 +174,29 @@ async fn serve(
         None if pinned > 0 => pinned,
         None => return Err(images::steps_required().into()),
     };
-    let (pngs, trace) = generate(&req, &template, steps)
+    let (pngs, trace) = generate(&req, template, steps)
         .await
-        .map_err(|failed| match failed {
-            Failed::Refused(error) => error,
-            Failed::Broke(why) => ApiError::openai_server(why),
-        })?;
+        .map_err(Failed::into_error)?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
     Ok(compat::reply(&images::body(incoming.time, &pngs, trace)))
+}
+
+async fn serve_audio(
+    incoming: &Incoming,
+    template: &PromptTemplate,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let req = audio::parse(&incoming.body)?;
+    let clip = audio::generate(&req, template)
+        .await
+        .map_err(Failed::into_error)?;
+    let (bytes, content_type) = clip.encoded(req.raw).map_err(ApiError::openai_server)?;
+    Ok(inferlet::Response::bytes(
+        200,
+        &[("content-type".to_string(), content_type.to_string())],
+        &bytes,
+    ))
 }
 
 /// Why a generation stopped: a request the deployment cannot carry, or a
@@ -145,6 +204,15 @@ async fn serve(
 enum Failed {
     Refused(ApiError),
     Broke(String),
+}
+
+impl Failed {
+    fn into_error(self) -> ApiError {
+        match self {
+            Failed::Refused(error) => error,
+            Failed::Broke(why) => ApiError::openai_server(why),
+        }
+    }
 }
 
 impl From<ApiError> for Failed {
@@ -182,7 +250,7 @@ async fn generate(
     let lat = [1, lh, lw, c];
     let n = lh * lw;
 
-    let sched = FlowMatchEuler::of_model(steps, n).await?;
+    let sched = SamplingSchedule::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
 

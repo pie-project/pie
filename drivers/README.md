@@ -39,7 +39,8 @@ async fn serve(
 ## Other drivers
 
 - `embed`: `/v1/embeddings`
-- `latent`: `/v1/images/generations` (diffusion models)
+- `latent`: `/v1/images/generations` (diffusion models), and
+  `/v1/audio/generations` for one whose latent decodes to audio
 - `florence`: Florence-2 tasks over the chat API
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
 - `tts`: `/v1/audio/speech`
@@ -190,6 +191,7 @@ template of its own.
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | `args = { format = "qwen38" }` |
 | `qwen_image(size=2p1)` | `driver = "latent.wasm"` | `args = { format = "qwen_image" }` |
 | `siglip2` | `driver = "embed.wasm"` | `args = { format = "siglip" }` |
+| `stable_audio(size=open_1p0)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | `args = { format = "plain" }` |
 | `unlimited_ocr` | `driver = "turns.wasm"` | `args = { format = "unlimited_ocr" }` |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |

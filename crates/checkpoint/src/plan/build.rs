@@ -381,9 +381,16 @@ impl Builder<'_> {
 
     fn affine(&mut self, expr: &Expr, decl: &TensorDecl) -> Result<Value> {
         // A copy list moves a computed buffer only whole; a gather over one
-        // is a permutation of it, however few runs it makes.
-        let max_runs = match expr {
-            Expr::Gather { src, .. } if matches!(**src, Expr::Out(_)) => 0,
+        // is a permutation of it, however few runs it makes, read back at
+        // any shape (a permute is a gather of the buffer flattened).
+        fn unshaped(mut e: &Expr) -> &Expr {
+            while let Expr::Transmute { src, .. } = e {
+                e = src;
+            }
+            e
+        }
+        let max_runs = match unshaped(expr) {
+            Expr::Gather { src, .. } if matches!(unshaped(src), Expr::Out(_)) => 0,
             _ => MAX_RUNS,
         };
         let lowering = compile(expr, self.resolver.checked(), max_runs)?;
@@ -486,15 +493,17 @@ impl Builder<'_> {
                     }));
                 }
                 Value::Buffer(buffer) if rect.is_byte_run() => {
+                    // A view of a view is a view of the buffer it windows.
+                    let (input, offset) = self.backing(buffer, rect.src_offset)?;
                     let out = self.view_buffer(decl, role == Role::Declared);
                     let instr = self.next_instr();
                     self.program.instrs.push(StorageInstr::CreateView {
                         id: instr,
-                        input: buffer,
+                        input,
                         output: out,
                         view: DestExtent {
                             buffer: out,
-                            offset: rect.src_offset,
+                            offset,
                             stride: storage_extent_for_shape(&decl.shape, &decl.encoding)?,
                         },
                     });
@@ -1125,6 +1134,25 @@ impl Builder<'_> {
             .push(StorageInstr::Allocate { id: instr, buffer });
         self.program.schedule.push(instr);
         Ok(buffer)
+    }
+
+    /// The buffer holding `buffer`'s bytes, and where `offset` into it
+    /// lies there: `buffer` itself, or what the views it is windows.
+    fn backing(&self, buffer: BufferId, offset: u64) -> Result<(BufferId, u64)> {
+        let (mut buffer, mut offset) = (buffer, offset);
+        while let Some((input, at)) = self.program.instrs.iter().find_map(|instr| match instr {
+            StorageInstr::CreateView {
+                input,
+                output,
+                view,
+                ..
+            } if *output == buffer => Some((*input, view.offset)),
+            _ => None,
+        }) {
+            buffer = input;
+            offset = offset.checked_add(at).or_overflow("view offset")?;
+        }
+        Ok((buffer, offset))
     }
 
     fn view_buffer(&mut self, decl: &TensorDecl, declared: bool) -> BufferId {

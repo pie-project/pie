@@ -39,6 +39,15 @@ pub struct LatentSpace {
     pub first_frames: u32,
 }
 
+/// The waveform a latent decodes to, where the model's VAE decodes audio:
+/// `channels` interleaved channels at `sample_rate` Hz, one latent frame
+/// covering the latent's `temporal_compression` samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioSpace {
+    pub sample_rate: u32,
+    pub channels: u32,
+}
+
 /// The prediction target a schedule's velocity is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduleKind {
@@ -65,9 +74,13 @@ pub struct StreamShift {
 /// `pinned_sigmas` a distilled model's fixed sigma list, descending, without
 /// the final 0 (empty when the guest builds its own), and `stream_shifts`
 /// the shift of each stream a family advances on a schedule of its own.
+/// `sigma_data` is the data's standard deviation an epsilon or
+/// v-prediction model's sigmas are preconditioned by (k-diffusion's
+/// `c_in`, `c_skip`, `c_out`), where it states one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleFact {
     pub kind: ScheduleKind,
+    pub sigma_data: Option<f32>,
     pub shift: f32,
     pub train_steps: u32,
     pub boundary: Option<f32>,
@@ -144,9 +157,22 @@ impl LatentSpace {
     }
 }
 
+impl AudioSpace {
+    /// The waveform `meta` states (`audio`: `sample_rate`, `channels`),
+    /// where it states one.
+    #[must_use]
+    pub fn of(meta: &Value) -> Option<AudioSpace> {
+        let audio = meta.get("audio")?;
+        Some(AudioSpace {
+            sample_rate: int(audio.get("sample_rate")).filter(|&r| r > 0)?,
+            channels: int(audio.get("channels")).filter(|&c| c > 0)?,
+        })
+    }
+}
+
 impl ScheduleFact {
     /// The schedule `meta` states (`schedule`: `kind`, `shift`,
-    /// `train_steps`; `boundary`, `pinned_sigmas` and `stream_shifts`, a
+    /// `train_steps`; `sigma_data`, `boundary`, `pinned_sigmas` and `stream_shifts`, a
     /// stream's name to its shift, where it has them), where it states one.
     #[must_use]
     pub fn of(meta: &Value) -> Option<ScheduleFact> {
@@ -178,6 +204,7 @@ impl ScheduleFact {
         };
         Some(ScheduleFact {
             kind,
+            sigma_data: float(schedule.get("sigma_data")),
             shift: float(schedule.get("shift"))?,
             train_steps: int(schedule.get("train_steps"))?,
             boundary: float(schedule.get("boundary")),
@@ -276,6 +303,24 @@ pub fn draft_block() -> Option<BlockDrafter> {
 #[must_use]
 pub fn latent() -> Option<LatentSpace> {
     LatentSpace::of(&meta_value())
+}
+
+/// The waveform the bound model's latent decodes to, where it states one.
+#[must_use]
+pub fn audio() -> Option<AudioSpace> {
+    AudioSpace::of(&meta_value())
+}
+
+/// The most tokens the model's text encoder reads of a prompt, where it
+/// states a limit (`meta.text.max_tokens`): a release's tokenizer cuts a
+/// longer prompt there.
+#[must_use]
+pub fn text_max_tokens() -> Option<u32> {
+    max_tokens_of(&meta_value())
+}
+
+fn max_tokens_of(meta: &Value) -> Option<u32> {
+    int(meta.get("text")?.get("max_tokens")).filter(|&n| n > 0)
 }
 
 /// The noise schedule the bound model was trained under, where it states
