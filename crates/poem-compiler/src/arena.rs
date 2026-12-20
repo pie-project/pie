@@ -1006,7 +1006,8 @@ fn rectangles(
     budgets: &Budgets,
     classes: &ClassTable,
 ) -> Result<Vec<Placement>, Error> {
-    let carved = voxel_carve(trace, classes);
+    let growth = carve_growth(&voxel_growth(trace, classes), budgets.voxels.as_ref());
+    let carved = voxel_carve(trace, classes, &growth);
     let elided = poem_ir::cover::elided_values(trace, classes);
     trace
         .values
@@ -1160,11 +1161,16 @@ fn reduced(n: u64, d: u64) -> (u32, u32) {
 
 /// Each value's rows as the arena carves them (a voxel value's at its
 /// scale over its class's growth, a vector of no runtime axis one row) at
-/// any fire's ceilings ([`RowExpr::max`]); `None` for a value with no
+/// any fire's ceilings ([`RowExpr::max`]), each class at its carve's
+/// `growth` (`CompiledModel::voxel_growth`); `None` for a value with no
 /// rectangle (a struct, a symbolic width).
 #[must_use]
-pub fn value_rows(trace: &Trace, classes: &ClassTable) -> Vec<Option<RowExpr>> {
-    let carved = voxel_carve(trace, classes);
+pub fn value_rows(
+    trace: &Trace,
+    classes: &ClassTable,
+    growth: &[(u32, u32)],
+) -> Vec<Option<RowExpr>> {
+    let carved = voxel_carve(trace, classes, growth);
     trace
         .values
         .iter()
@@ -1202,10 +1208,68 @@ pub fn voxel_growth(trace: &Trace, classes: &ClassTable) -> Vec<(u32, u32)> {
     growth
 }
 
+/// The voxel rows a fire of each class carries at most at the voxel rung
+/// `max_voxels` (the fire's widest voxel value rows), where it `reads`
+/// voxels: the rung over the class's growth, so a class whose values grow
+/// far past its input (a VAE's upsampling decode) carries few rows and one
+/// whose values stay at its input's (a diffusion transformer) carries the
+/// rung. Each class's ceiling comes of its own plan alone.
+#[must_use]
+pub fn voxel_ceilings(
+    growth: &[(u32, u32)],
+    reads: &ClassSet,
+    max_voxels: u32,
+) -> Vec<Option<u64>> {
+    growth
+        .iter()
+        .enumerate()
+        .map(|(class, &(n, d))| {
+            reads
+                .contains(class)
+                .then(|| (u64::from(max_voxels) * u64::from(d.max(1)) / u64::from(n.max(1))).max(1))
+        })
+        .collect()
+}
+
+/// The widest voxel value rows a fire of `tokens` token rows of a class
+/// needs, where its tokens are patches of `volume` voxels and it grows them
+/// by `growth`: the voxels its patches cover, grown.
+#[must_use]
+pub fn voxels_for_patches(tokens: u32, volume: u32, (n, d): (u32, u32)) -> u64 {
+    (u64::from(tokens) * u64::from(volume) * u64::from(n)).div_ceil(u64::from(d.max(1)))
+}
+
+/// Each class's growth as the arena carves it at `ladder`: a class the
+/// ladder fits rows of its own (`VoxelLadder::class_rows`) grows its input
+/// to those rows, not the fire's widest, so its values carve at its own
+/// rows' scale and its input at its own rows over its growth.
+#[must_use]
+pub fn carve_growth(growth: &[(u32, u32)], ladder: Option<&crate::VoxelLadder>) -> Vec<(u32, u32)> {
+    let Some(ladder) = ladder else {
+        return growth.to_vec();
+    };
+    growth
+        .iter()
+        .enumerate()
+        .map(
+            |(class, &(n, d))| match ladder.class_rows.get(class).copied() {
+                Some(rows) if rows > 0 && rows < ladder.max_voxels => reduced(
+                    u64::from(n) * u64::from(ladder.max_voxels),
+                    u64::from(d) * u64::from(rows),
+                ),
+                _ => (n, d),
+            },
+        )
+        .collect()
+}
+
 /// Each voxel value's rows over the fire's widest voxel rows: its scale over
 /// the growth of the class it is made in, the widest over its classes.
-fn voxel_carve(trace: &Trace, classes: &ClassTable) -> Vec<Option<(u32, u32)>> {
-    let growth = voxel_growth(trace, classes);
+fn voxel_carve(
+    trace: &Trace,
+    classes: &ClassTable,
+    growth: &[(u32, u32)],
+) -> Vec<Option<(u32, u32)>> {
     let sets = made_in(trace, classes);
     trace
         .values

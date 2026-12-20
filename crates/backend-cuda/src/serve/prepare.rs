@@ -3135,6 +3135,7 @@ mod tests {
                     max_voxels: 1024,
                     buckets: vec![256, 1024],
                     max_clips: 4,
+                    class_rows: Vec::new(),
                 });
             let compiled = poem_compiler::compile_axes(
                 &trace,

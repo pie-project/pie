@@ -611,8 +611,8 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 /// - more images than `limits.max_images`,
 /// - any single indivisible image span whose token rows exceed
 ///   `limits.max_forward_tokens` or whose patch rows exceed `limits.max_patch_rows`,
-/// - more voxel clips than `limits.max_clips`, or any single clip / voxel pass
-///   exceeding `limits.max_voxel_rows`.
+/// - more voxel clips than `limits.max_clips` (its voxel rows are its
+///   classes', [`admit_pass_voxels`]).
 ///
 /// Checked before reserving pages so impossible requests fail by name
 /// (client 400) rather than tripping mid-serve fire-size errors.
@@ -662,34 +662,78 @@ pub(crate) fn admit_pass_media(
             limits.max_clips
         ));
     }
-    if limits.max_voxel_rows > 0 {
-        let cap = limits.max_voxel_rows as u64;
-        for voxels in &req.voxels {
-            for clip in &voxels.clips {
-                let clip_rows = u64::from(clip[0])
-                    .saturating_mul(u64::from(clip[1]))
-                    .saturating_mul(u64::from(clip[2]));
-                if clip_rows > cap {
-                    return Err(format!(
-                        "pipeline: indivisible voxel clip of {clip_rows} rows exceeds the \
-                         {} voxel rows a fire holds — this request can never fit on this engine",
-                        limits.max_voxel_rows
-                    ));
-                }
-            }
-        }
-        let total_voxel_rows = req
-            .voxels
-            .iter()
-            .map(::engine::fire::StepVoxels::voxels)
-            .fold(0u64, u64::saturating_add);
-        if total_voxel_rows > cap {
+    Ok(())
+}
+
+/// The voxel rows a fire of `req`'s voxel lanes carries at most: the least
+/// of their classes' (`poem_ir::LaneClass::voxel_rows`), the fire's arena
+/// carving each voxel value at the widest growth it holds; `None` where it
+/// carries no voxels. A voxel lane whose word lands in no class of
+/// `classes`, or in one that reads no voxels, is refused by name.
+pub(crate) fn voxel_ceiling(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Result<Option<u64>, String> {
+    req.voxels
+        .iter()
+        .try_fold(None, |least: Option<u64>, voxels| {
+            let word = req
+                .lanes
+                .get(voxels.lane as usize)
+                .map(|lane| lane.word)
+                .ok_or_else(|| {
+                    format!(
+                        "pipeline: voxels name lane {}, past the pass's lanes",
+                        voxels.lane
+                    )
+                })?;
+            let class = classes.of(word).ok_or_else(|| {
+                format!(
+                    "pipeline: voxel lane {}'s switches (word {word:#x}) select no class of the \
+                 model, so no voxel rows are known for it",
+                    voxels.lane
+                )
+            })?;
+            let rows = class.voxel_rows.ok_or_else(|| {
+                format!(
+                    "pipeline: voxel lane {}'s switches (word {word:#x}) select a class that reads \
+                 no voxels",
+                    voxels.lane
+                )
+            })?;
+            Ok(Some(least.map_or(rows, |least| least.min(rows))))
+        })
+}
+
+/// Refuses at admission a pass whose voxels can never fit a fire: a clip,
+/// or all of them, past the rows its lanes' classes carry
+/// ([`voxel_ceiling`]). Checked once its lanes' words are stamped.
+pub(crate) fn admit_pass_voxels(
+    req: &crate::engine::FireRequest,
+    classes: &poem_ir::LaneClasses,
+) -> Result<(), String> {
+    let Some(cap) = voxel_ceiling(req, classes)? else {
+        return Ok(());
+    };
+    for clip in req.voxels.iter().flat_map(|voxels| &voxels.clips) {
+        let clip_rows = clip.iter().map(|&n| u64::from(n)).product::<u64>();
+        if clip_rows > cap {
             return Err(format!(
-                "pipeline: pass carries {total_voxel_rows} voxel rows, exceeding engine limit {} — \
-                 this request can never fit on this engine",
-                limits.max_voxel_rows
+                "pipeline: indivisible voxel clip of {clip_rows} rows exceeds the {cap} voxel \
+                 rows a fire of its class holds — this request can never fit on this engine"
             ));
         }
+    }
+    let total = req
+        .voxels
+        .iter()
+        .map(::engine::fire::StepVoxels::voxels)
+        .fold(0u64, u64::saturating_add);
+    if total > cap {
+        return Err(format!(
+            "pipeline: pass carries {total} voxel rows, exceeding the {cap} a fire of its \
+             classes holds — this request can never fit on this engine"
+        ));
     }
     Ok(())
 }
@@ -1007,6 +1051,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             return Ok(Err(refusal));
         }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
+        if let Err(refusal) = admit_pass_voxels(&req, crate::model::model().classes()) {
+            return Ok(Err(refusal));
+        }
         let wide = reads_each_other(&req);
         let kv_clock = crate::scheduler::probe::ProbeClock::start();
         let groups = lane_groups(&pass_lanes.kv.iter().map(|ws| ws.id).collect::<Vec<_>>());

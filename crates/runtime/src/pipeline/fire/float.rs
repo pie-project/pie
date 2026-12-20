@@ -388,6 +388,10 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     let rstxn = super::RsTxnsGuard::new(model, engine, rs_prepared.txn);
     let lanes_of = every_lane(&req);
     stamp_lane_words(&mut req, &switched, &lanes_of, false, None);
+    if let Err(reason) = super::admit_pass_voxels(&req, crate::model::model().classes()) {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
+        return Ok(Err(reason));
+    }
 
     let completion = ctx
         .resources()

@@ -271,6 +271,7 @@ mod tests {
             reads_state: false,
             embeds: true,
             wide: false,
+            voxel_rows: None,
             outputs: outputs
                 .iter()
                 .map(|name| poem_ir::OutputDecl {

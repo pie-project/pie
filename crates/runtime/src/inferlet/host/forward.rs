@@ -2519,7 +2519,6 @@ mod tests {
             max_images: 16,
             max_patch_rows: 4096,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         };

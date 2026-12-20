@@ -77,7 +77,6 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
         max_images: 0,
         max_patch_rows: 0,
         max_clips: 0,
-        max_voxel_rows: 0,
         max_mask_bits: 0,
         shapes: None,
     };

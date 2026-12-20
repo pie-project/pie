@@ -202,16 +202,13 @@ impl Shell {
             .collect()
     }
 
-    /// The token patches a fire of `class` feeds at most (the seat's rows its
-    /// class reads, by its voxel growth, in whole patches) and the seat's
-    /// clips; `None` where it reads none.
+    /// The token patches a fire of `class` feeds at most (the voxel rows its
+    /// class carries, in whole patches) and the seat's clips; `None` where it
+    /// reads none.
     pub(super) fn seat_patches(&self, class: usize) -> Option<(u32, u32)> {
         let seat = self.voxels.as_ref()?.seat();
-        let (grown, read) = poem_compiler::arena::voxel_growth(&self.trace, &self.compiled.classes)
-            .get(class)
-            .copied()?;
-        let rows = u32::try_from(seat.rows * u64::from(read) / u64::from(grown.max(1)))
-            .unwrap_or(u32::MAX);
+        let rows = seat.class_rows.get(class).copied().flatten()?;
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
         let patches = rows / self.token_patch(class).iter().product::<u32>();
         let clips = u32::try_from(seat.clips.max(1)).unwrap_or(u32::MAX);
         (patches > 0).then_some((patches, clips))

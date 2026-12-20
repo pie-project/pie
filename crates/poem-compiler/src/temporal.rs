@@ -139,10 +139,17 @@ pub fn plan_with_order(
         (arena::carve(trace, budgets, &classes, &concurrency)?, None)
     };
 
-    let voxel_growth = arena::voxel_growth(trace, &classes);
+    let voxel_growth = arena::carve_growth(
+        &arena::voxel_growth(trace, &classes),
+        budgets.voxels.as_ref(),
+    );
     let report = crate::compiled::CompileReport::analyze(trace);
     Ok(CompiledModel {
         voxel_growth,
+        max_voxels: budgets
+            .voxels
+            .as_ref()
+            .map_or(0, |ladder| ladder.max_voxels),
         classes,
         regions,
         order,
