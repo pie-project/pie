@@ -76,6 +76,29 @@ pub(super) fn claim(
     }
 }
 
+/// The bytes `chunks` chunks of `chunk` bytes take backed: the last map
+/// unit of `unit` bytes whole.
+fn backed(chunks: u64, chunk: u64, unit: u64) -> u64 {
+    let unit = unit.max(1);
+    chunks
+        .saturating_mul(chunk)
+        .div_ceil(unit)
+        .saturating_mul(unit)
+}
+
+/// What the pool's `weight_chunks` grow its claim by beside a working set
+/// of `least` chunks: the backing of both together, in whole map units,
+/// past the working set's own. Their bytes alone, added to a working set
+/// already rounded up to a map unit, are lost again where the room is
+/// rounded down to whole map units: a pool of no kv rows, whose working set
+/// is its first chunks, then fits no chunk past them for its weights, and
+/// streams a table it would hold.
+pub(super) fn weights_claim(least: u32, weight_chunks: u64, chunk: u64, unit: u64) -> u64 {
+    let least = u64::from(least);
+    backed(least.saturating_add(weight_chunks), chunk, unit)
+        .saturating_sub(backed(least, chunk, unit))
+}
+
 /// What the card has left to grow the pool's range by, in whole pages of
 /// `page`: its `free` bytes past the activation's span still to back
 /// (`unbacked`) and what is `held` beside the pool, counted once.
@@ -399,11 +422,11 @@ impl Pools {
 
     /// The bytes `chunks` chunks take backed: the last map unit whole.
     pub(crate) fn chunk_bytes(&self, chunks: u32) -> u64 {
-        let unit = self.chunks.map_unit().max(1);
-        u64::from(chunks)
-            .saturating_mul(self.chunks.layout().chunk_bytes)
-            .div_ceil(unit)
-            .saturating_mul(unit)
+        backed(
+            u64::from(chunks),
+            self.chunks.layout().chunk_bytes,
+            self.chunks.map_unit(),
+        )
     }
 
     #[must_use]
@@ -595,16 +618,16 @@ impl Pools {
         // bodies are held out of what is left after the weights, so their
         // allowance never turns weights that fit into weights that stream.
         // A card short of that streams them (the runtime's call).
-        let claim = stated.or(self.budget).unwrap_or_else(|| {
-            claim(
-                need,
-                self.weight_pool_bytes(),
-                seated,
-                live,
-                programs,
-                bodies,
-            )
-        });
+        let chunk = self.chunks.layout().chunk_bytes;
+        let weights = weights_claim(
+            least,
+            self.weight_pool_bytes() / chunk.max(1),
+            chunk,
+            self.chunks.map_unit(),
+        );
+        let claim = stated
+            .or(self.budget)
+            .unwrap_or_else(|| claim(need, weights, seated, live, programs, bodies));
         let (bodies, programs) = holds(claim, live, bodies, programs)?;
         let room = live.saturating_sub(programs.saturating_add(bodies));
         // Whole map units of the room, in whole chunks, of the range's.
@@ -1145,6 +1168,31 @@ mod tests {
     }
 
     const MIB: u64 = 1 << 20;
+
+    /// A model of no kv rows whose tables take more than one chunk (an
+    /// 82M-parameter speech model's voices and text encoder's: three 8 MiB
+    /// chunks beside a working set of the pool's first three, in 32 MiB map
+    /// units): the pool fitted to its claim seats every weight chunk past
+    /// the first, with one to spare, where the weights' bytes added alone
+    /// fitted four chunks and the tables streamed.
+    #[test]
+    fn a_pool_of_no_kv_rows_seats_a_table_of_several_chunks() {
+        let (chunk, unit, least, weight_chunks) = (8 * MIB, 32 * MIB, 3u32, 3u64);
+        let need = backed(u64::from(least), chunk, unit);
+        let room = need + weights_claim(least, weight_chunks, chunk, unit);
+        let fitted = room / unit * unit / chunk;
+        // The first chunk seats none ([`Pools::preseat_plan`]).
+        assert!(
+            1 + weight_chunks < fitted,
+            "{fitted} chunks seat the first, {weight_chunks} of weights and one past"
+        );
+        assert!(
+            fitted >= u64::from(least) + weight_chunks,
+            "and the working set beside them: {fitted} chunks"
+        );
+        // A claim already in whole map units is the weights' bytes exactly.
+        assert_eq!(weights_claim(least, 8, chunk, unit), 8 * chunk);
+    }
 
     /// gpt-oss-20b on a 16 GB budget of a 48 GB card, as a first boot found the
     /// card: its experts take 768 of the pool's 13 MB chunks and are held,
