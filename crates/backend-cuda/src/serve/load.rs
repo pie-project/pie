@@ -625,7 +625,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let asked = boot.budget.clone();
     let window = crate::store::window_of(&boot.trace)?;
     // A fire of `tokens`' working set (the activation arena, the attention
-    // workspaces and one fire's windowed kv rows) and the launches its
+    // workspaces, one fire's windowed kv rows and the scratch its kernels
+    // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
     let laid = |tokens: u32,
@@ -638,11 +639,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             })
             .unwrap_or(u64::MAX);
         let budget = budget_at(tokens);
-        let compiled =
-            poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget, voxels), &profile)
-                .map_err(|e| e.to_string())?;
+        let budgets = budgets_at(&budget, voxels);
+        let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)
+            .map_err(|e| e.to_string())?;
         let bytes = compiled
             .arena_bytes()
+            .saturating_add(voxel_scratch(&boot.trace, &compiled, &budgets, &packs))
             .saturating_add(
                 crate::inputs::attention_workspace_bytes(
                     &budget,

@@ -720,3 +720,48 @@ pub(super) fn decoded_weight_planes(
     }
     planes
 }
+
+/// The scratch a fire of `compiled` at `budgets`' ceilings asks of the
+/// kernel packs over its voxel clips: each op's pack call
+/// ([`crate::dispatch::pack_call::pack_call`]) at the rows the arena carves
+/// its values, as the pack's `configure` states it
+/// ([`crate::plugins::LoadedPacks::stated_scratch`]). One slab holds every
+/// launch's scratch in turn, so a fire asks the most one launch does. 0
+/// where `budgets` seat no voxel axis.
+pub(super) fn voxel_scratch(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+) -> u64 {
+    if budgets.voxels.is_none() {
+        return 0;
+    }
+    #[cfg(feature = "device")]
+    {
+        let carved = poem_compiler::arena::value_rows(trace, &compiled.classes);
+        let rows = |value: poem_ir::ValueId| {
+            carved
+                .get(value.0 as usize)
+                .copied()
+                .flatten()
+                .map_or(0, |rows| {
+                    u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                })
+        };
+        poem::star::pattern::configure_scope(|| {
+            trace
+                .nodes
+                .iter()
+                .filter_map(|node| crate::dispatch::pack_call::pack_call(&node.op, &rows))
+                .map(|call| packs.stated_scratch(trace, &call, &rows))
+                .max()
+                .unwrap_or(0)
+        })
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (trace, compiled, packs);
+        0
+    }
+}

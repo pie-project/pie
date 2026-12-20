@@ -1100,6 +1100,30 @@ fn reduced(n: u64, d: u64) -> (u32, u32) {
     )
 }
 
+/// Each value's rows as the arena carves them (a voxel value's at its
+/// scale over its class's growth, a vector of no runtime axis one row) at
+/// any fire's ceilings ([`RowExpr::max`]); `None` for a value with no
+/// rectangle (a struct, a symbolic width).
+#[must_use]
+pub fn value_rows(trace: &Trace, classes: &ClassTable) -> Vec<Option<RowExpr>> {
+    let carved = voxel_carve(trace, classes);
+    trace
+        .values
+        .iter()
+        .zip(carved)
+        .map(|(decl, carve)| {
+            let Ty::Tensor { shape, .. } = &decl.ty else {
+                return None;
+            };
+            let (rows, _) = rect(shape).ok()?;
+            Some(match (rows, carve) {
+                (RowExpr::Voxels(..), Some((n, d))) => RowExpr::Voxels(n, d),
+                _ => rows,
+            })
+        })
+        .collect()
+}
+
 /// Each class's growth: its widest voxel value over the voxel input it reads.
 #[must_use]
 pub fn voxel_growth(trace: &Trace, classes: &ClassTable) -> Vec<(u32, u32)> {

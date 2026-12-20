@@ -1442,6 +1442,39 @@ impl LoadedPacks {
         self.primitive_specs.contains_key(symbol)
     }
 
+    /// The scratch the pack's `configure` states for `call` (an op's
+    /// [`crate::dispatch::pack_call::pack_call`]) where each of its values
+    /// holds the rows `rows` names: what a fire at those rows asks of the
+    /// pack's scratch slab. 0 where no pack's configure takes the call.
+    #[cfg(feature = "device")]
+    pub(crate) fn stated_scratch(
+        &self,
+        trace: &Trace,
+        call: &BoundCall,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> u64 {
+        let Some(&idx) = self.primitive_specs.get(call.symbol.as_str()) else {
+            return 0;
+        };
+        let Some(KernelImpl::PoemConfigure(cfg)) = self.specs.get(idx).map(|spec| &spec.impl_)
+        else {
+            return 0;
+        };
+        let bucket = call.outs.iter().flatten().next().map_or(1, |&v| rows(v));
+        let mut snap = snapshot_of_trace(
+            trace,
+            call,
+            self.slots.get(&call.symbol),
+            bucket,
+            &|v, _| rows(v),
+        );
+        populate_tuning_snapshot(&self.tuning, &mut snap.tuning);
+        poem::star::pattern::eval_configure_variants(cfg, &snap, &dev_snapshot(&self.device))
+            .ok()
+            .flatten()
+            .map_or(0, |plan| plan.scratch_bytes)
+    }
+
     #[must_use]
     pub fn has_attn_paged(&self) -> bool {
         self.primitive_specs.contains_key("attn.paged")
@@ -4891,6 +4924,22 @@ pub(crate) fn build_call_snapshot_from_trace(
     slots: Option<&SlotNames>,
     bucket_rows: u32,
 ) -> poem::star::pattern::CallSnapshot {
+    let bucket = bucket_rows.max(1);
+    snapshot_of_trace(trace, call, slots, bucket_rows, &|_, shape| {
+        shape_rows(shape, bucket)
+    })
+}
+
+/// [`build_call_snapshot_from_trace`] with each value's rows as `rows_of`
+/// names them (by the value and its shape).
+#[cfg(feature = "device")]
+fn snapshot_of_trace(
+    trace: &Trace,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+    rows_of: &dyn Fn(ValueId, &[poem_ir::Dim]) -> u32,
+) -> poem::star::pattern::CallSnapshot {
     let fan = call
         .outs
         .iter()
@@ -4924,7 +4973,7 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
-            let r = shape_rows(shape, snap.bucket_rows);
+            let r = rows_of(*vid, shape);
             snap.dtypes.insert(name.clone(), *dtype);
             snap.rows.insert(name.clone(), r);
             snap.cols.insert(name.clone(), w);
@@ -5010,7 +5059,7 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
-            let r = shape_rows(shape, snap.bucket_rows);
+            let r = rows_of(*vid, shape);
             snap.dtypes.entry(name.clone()).or_insert(*dtype);
             snap.rows.entry(name.clone()).or_insert(r);
             snap.cols.entry(name.clone()).or_insert(w);
