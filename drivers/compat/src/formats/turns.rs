@@ -127,6 +127,22 @@ const FORMATS: &[Named] = &[
         }),
     ),
     (
+        "moondream2",
+        Release {
+            knobs: || {
+                json!({
+                    "open": "<|endoftext|>",
+                    "user": "{}<|md_reserved_2|>",
+                    "assistant": "{}<|endoftext|>",
+                    "cue": "",
+                    "stop": "<|endoftext|>",
+                    "pictures": "first",
+                })
+            },
+            vision: || Some(Vision::moondream2()),
+        },
+    ),
+    (
         "paddleocr_vl",
         Release {
             knobs: || {

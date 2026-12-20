@@ -137,6 +137,7 @@ template of its own.
 | `mistral5(size=nano)` | `driver = "inst.wasm"` | `args = { format = "v15" }` |
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
+| `moondream2` | `driver = "turns.wasm"` | `args = { format = "moondream2" }` |
 | `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | `args = { format = "nanbeige43" }` |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | `args = { format = "nano" }` |

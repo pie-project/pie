@@ -9405,6 +9405,123 @@
         }
       }
     },
+    "turns/moondream2": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|endoftext|>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "none"
+                },
+                {
+                  "control": "<|md_reserved_2|>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "turns/paddleocr_vl": {
       "bos": {
         "role": "bos"
