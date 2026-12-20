@@ -58,6 +58,7 @@ template of its own.
 | `bert(size=bge_base_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_large_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_small_en_v1p5)` | `driver = "embed.wasm"` | |
+| `clip` | `driver = "embed.wasm"` | |
 | `deepseek3(size=r1)` | `driver = "deepseek.wasm"` | `args = { format = "r1" }` |
 | `deepseek3(size=v3)` | `driver = "deepseek.wasm"` | `args = { format = "v3" }` |
 | `deepseek3(size=v3p2)` | `driver = "deepseek.wasm"` | `args = { format = "v4" }` |
@@ -187,6 +188,7 @@ template of its own.
 | `qwen4(size=35b_a3b)` | `driver = "qwen4.wasm"` | |
 | `qwen4(size=3p8_flash_next)` | `driver = "chatml.wasm"` | `args = { format = "qwen38" }` |
 | `qwen_image(size=2p1)` | `driver = "latent.wasm"` | `args = { format = "qwen_image" }` |
+| `siglip2` | `driver = "embed.wasm"` | `args = { format = "siglip" }` |
 | `unlimited_ocr` | `driver = "turns.wasm"` | `args = { format = "unlimited_ocr" }` |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |

@@ -4,7 +4,8 @@
 //! `main` reads the request ([`compat::embeddings`]), encodes each
 //! text (after the request's `prefix`, if any) and wraps it in the tokens
 //! the model gives the roles `bos` and `eos`, each only where the model
-//! states it; ids a request sends are taken as they are. Each input is a
+//! states it, then pads it with the role `pad` to the rows its format names;
+//! ids a request sends are taken as they are. Each input is a
 //! pass of one lane, so one program serves them all, and the passes a fire
 //! can carry go out together. Each pass's row comes back as its vector, cut
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
@@ -37,7 +38,22 @@ async fn serve(
             )
         })?;
     embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
-    let ids = tokens(&req, model::encode, model::role("bos"), model::role("eos"));
+    let pad = match cut.pad_to {
+        Some(rows) => Some((
+            rows as usize,
+            model::role("pad").ok_or_else(|| {
+                ApiError::openai_server("this format pads its texts and the model states no `pad`")
+            })?,
+        )),
+        None => None,
+    };
+    let ids = tokens(
+        &req,
+        model::encode,
+        model::role("bos"),
+        model::role("eos"),
+        pad,
+    );
     let seat = model::max_sequence_tokens();
     for (i, ids) in ids.iter().enumerate() {
         embeddings::input_fits(i, ids.len() as u32, seat)?;
@@ -56,6 +72,8 @@ struct Format {
     widths: fn() -> Widths,
     /// Whether the whole vector's mean is taken off before the cut.
     centered: bool,
+    /// The rows a text is padded to, the release pooling the last of them.
+    pad_to: Option<u32>,
 }
 
 const FORMATS: &[Format] = &[
@@ -64,24 +82,35 @@ const FORMATS: &[Format] = &[
         name: "qwen3",
         widths: || Widths::From(32),
         centered: false,
+        pad_to: None,
     },
     // gte-multilingual-base: 128 to 768.
     Format {
         name: "gte",
         widths: || Widths::From(128),
         centered: false,
+        pad_to: None,
     },
     // snowflake-arctic-embed v2.0.
     Format {
         name: "arctic_v2",
         widths: || Widths::Of(vec![256]),
         centered: false,
+        pad_to: None,
     },
     // nomic-embed-text-v1.5, whose example normalizes the layer first.
     Format {
         name: "nomic_v1p5",
         widths: || Widths::Of(vec![64, 128, 256, 512]),
         centered: true,
+        pad_to: None,
+    },
+    // SigLIP and SigLIP 2, whose texts are padded to 64 rows.
+    Format {
+        name: "siglip",
+        widths: || Widths::Whole,
+        centered: false,
+        pad_to: Some(64),
     },
 ];
 
@@ -91,6 +120,7 @@ const FORMATS: &[Format] = &[
 struct Cut {
     widths: Widths,
     centered: bool,
+    pad_to: Option<u32>,
 }
 
 impl Cut {
@@ -119,18 +149,20 @@ impl Cut {
         Ok(Self {
             widths: (format.widths)(),
             centered: format.centered,
+            pad_to: format.pad_to,
         })
     }
 }
 
 /// Each input's ids: a text (after the request's prefix) encoded whole by
-/// `encode` and wrapped in the model's `bos` and `eos` (where it states
-/// them), a request's ids as sent.
+/// `encode`, wrapped in the model's `bos` and `eos` (where it states them)
+/// and padded to `pad`'s rows with its id; a request's ids as sent.
 fn tokens(
     req: &EmbeddingRequest,
     encode: impl Fn(&str) -> Vec<u32>,
     bos: Option<u32>,
     eos: Option<u32>,
+    pad: Option<(usize, u32)>,
 ) -> Vec<Vec<u32>> {
     req.inputs
         .iter()
@@ -141,7 +173,11 @@ fn tokens(
                     Some(prefix) => format!("{prefix}{text}"),
                     None => text.clone(),
                 };
-                bos.into_iter().chain(encode(&text)).chain(eos).collect()
+                let mut ids: Vec<u32> = bos.into_iter().chain(encode(&text)).chain(eos).collect();
+                if let Some((rows, id)) = pad {
+                    ids.resize(ids.len().max(rows), id);
+                }
+                ids
             }
         })
         .collect()
@@ -238,7 +274,13 @@ mod tests {
 
     #[test]
     fn a_cut_is_named_by_its_format_and_refused_by_name() {
-        let cut = |widths, centered| Ok(Cut { widths, centered });
+        let cut = |widths, centered| {
+            Ok(Cut {
+                widths,
+                centered,
+                pad_to: None,
+            })
+        };
         assert_eq!(Cut::of_args(&Value::Null), cut(Widths::Whole, false));
         assert_eq!(Cut::of_args(&json!({})), cut(Widths::Whole, false));
         assert_eq!(
@@ -249,17 +291,34 @@ mod tests {
             Cut::of_args(&json!({"format": "nomic_v1p5"})),
             cut(Widths::Of(vec![64, 128, 256, 512]), true)
         );
+        assert_eq!(
+            Cut::of_args(&json!({"format": "siglip"})).map(|c| c.pad_to),
+            Ok(Some(64))
+        );
         for (args, why) in [
             (json!([]), "a table"),
             (json!({"widths": 3}), "`widths`"),
             (
                 json!({"format": "bert"}),
-                "qwen3, gte, arctic_v2, nomic_v1p5",
+                "qwen3, gte, arctic_v2, nomic_v1p5, siglip",
             ),
             (json!({"format": 3}), "not 3"),
         ] {
             let e = Cut::of_args(&args).unwrap_err();
             assert!(e.contains(why), "{args}: {e}");
         }
+    }
+
+    #[test]
+    fn a_text_is_padded_to_its_format_s_rows_and_ids_are_not() {
+        let req = embeddings::parse(&json!({"input": ["ab"]})).unwrap();
+        let encode = |t: &str| t.bytes().map(u32::from).collect::<Vec<u32>>();
+        let ids = tokens(&req, encode, None, Some(1), Some((5, 0)));
+        assert_eq!(ids, vec![vec![97, 98, 1, 0, 0]]);
+        let req = embeddings::parse(&json!({"input": [[7, 8]]})).unwrap();
+        assert_eq!(
+            tokens(&req, encode, None, Some(1), Some((5, 0))),
+            vec![vec![7, 8]]
+        );
     }
 }
