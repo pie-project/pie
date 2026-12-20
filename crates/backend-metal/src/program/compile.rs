@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 #[cfg(target_vendor = "apple")]
 use objc2::runtime::ProtocolObject;
 #[cfg(target_vendor = "apple")]
-use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary};
+use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLLibrary, MTLResourceOptions};
 
 const KERNEL_FUSED: KernelKind = KernelKind::Fused;
 
@@ -454,7 +454,7 @@ pub struct Region {
     pub region_index: u32,
     pub steps: Arc<Vec<StreamedStep>>,
     #[cfg(target_vendor = "apple")]
-    pub(super) bindings: Option<super::streamed_bindings::Bindings>,
+    pub(super) bindings: Option<StreamedBindings>,
     pub form: Form,
     pub module: Arc<Module>,
     /// A streamed region's nodes as its dispatches compute them, a list a
@@ -471,21 +471,58 @@ impl Region {
     }
 }
 
-/// The device a registration's compile builds its libraries and pipelines
-/// on, owned so the compile can run on any thread
-/// (`engine::Engine::prepare_program`): Metal states `MTLDevice` thread-safe
-/// for making libraries and pipeline states.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug)]
+pub(super) struct StreamedBindings(crate::device::alloc::Slab);
+
+#[cfg(target_vendor = "apple")]
+impl StreamedBindings {
+    pub(super) fn buffer(&self) -> &ProtocolObject<dyn objc2_metal::MTLBuffer> {
+        &self.0
+    }
+}
+
+// SAFETY: Metal permits binding and retaining this immutable buffer on any thread.
+#[cfg(target_vendor = "apple")]
+unsafe impl Send for StreamedBindings {}
+// SAFETY: the uploaded bytes are immutable.
+#[cfg(target_vendor = "apple")]
+unsafe impl Sync for StreamedBindings {}
+
+/// The Metal device used during registration, owned so compilation can run
+/// on any thread (`engine::Engine::prepare_program`).
 pub struct CompileDevice {
     #[cfg(target_vendor = "apple")]
     device: Retained<ProtocolObject<dyn MTLDevice>>,
 }
 
-// SAFETY: the device is only asked to make libraries and pipeline states,
-// which Metal states safe from any thread.
+// SAFETY: Metal permits resource creation on this device from any thread.
 #[allow(unsafe_code)]
 unsafe impl Send for CompileDevice {}
 
 impl CompileDevice {
+    #[cfg(target_vendor = "apple")]
+    fn streamed_bindings(
+        &self,
+        words: &[u32],
+    ) -> std::result::Result<Option<StreamedBindings>, Failure> {
+        if words.is_empty() {
+            return Ok(None);
+        }
+        // SAFETY: Metal copies the words during this call.
+        unsafe {
+            self.device.newBufferWithBytes_length_options(
+                std::ptr::NonNull::from(words).cast(),
+                std::mem::size_of_val(words),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .map(|buffer| Some(StreamedBindings(buffer)))
+        .ok_or_else(|| Failure::Retryable {
+            reason: "could not allocate a streamed region's binding table".into(),
+        })
+    }
+
     /// Has the device compile on as many threads as the OS lets it
     /// (`on`), or as it does by default, and answers how many that is.
     #[must_use]
@@ -1111,7 +1148,7 @@ impl Builder<'_> {
             region_index,
             steps: Arc::new(steps),
             #[cfg(target_vendor = "apple")]
-            bindings: super::streamed_bindings::Bindings::new(&self.device.device, bindings)?,
+            bindings: self.device.streamed_bindings(bindings)?,
             form: Form::Streamed,
             module,
             launches: Arc::new(launches),
