@@ -351,6 +351,7 @@ jobs:
             target-wasm
           key: ${{ runner.os }}-browser-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-browser-v2-
+      - run: bash scripts/ci/target-tmp-outside.sh
       - uses: actions/cache@v6
         with:
           path: ~/qwen35-tokenizer

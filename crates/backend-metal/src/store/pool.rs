@@ -1019,13 +1019,13 @@ impl Pool {
                     bytes,
                 })
                 .collect();
-            elastic::map_all(&mut targets)?;
+            let grown = elastic::map_all(&mut targets)?;
             // SAFETY: these chunks are no frame's yet. Defer clearing the seam
             // until all mappings succeed, then fill from the pool's old end.
             unsafe { self.hold_seam(chunks)? };
             let from = u64::from(self.committed_chunks()) * self.chunk_bytes;
             #[cfg(not(feature = "test-slot-fill"))]
-            self.zero(from, bytes - from)?;
+            self.zero_admitted(from, bytes - from, &grown)?;
             #[cfg(feature = "test-slot-fill")]
             // SAFETY: only the newly admitted bytes are filled.
             unsafe {
@@ -1309,6 +1309,48 @@ impl Pool {
         })
     }
 
+    /// Zeroes the `len` bytes from `offset` a commit admits, but for what
+    /// its growth (`grown`, a part's each) mapped onto heap bytes never
+    /// mapped before ([`elastic::Grown::fresh`]), which read zero already.
+    /// What the growth did not map (the seam's heap, bytes mapped before)
+    /// is zeroed, as it may hold what its last owner wrote.
+    #[cfg(target_vendor = "apple")]
+    fn zero_admitted(
+        &mut self,
+        offset: u64,
+        len: u64,
+        grown: &[Option<elastic::Grown>],
+    ) -> Result<()> {
+        let mut fresh: Vec<(u64, u64)> = self
+            .parts
+            .iter()
+            .zip(grown)
+            .flat_map(|(part, grown)| {
+                let start = u64::from(part.first) * self.chunk_bytes;
+                grown
+                    .iter()
+                    .flat_map(|grown| &grown.fresh)
+                    .map(move |&(at, bytes)| (start + at, bytes))
+            })
+            .collect();
+        fresh.sort_unstable();
+        let seam = self.pinned_from();
+        debug_assert!(
+            fresh.iter().all(|&(at, bytes)| at + bytes <= seam),
+            "a growth's fresh runs {fresh:?} reach the seam at {seam}"
+        );
+        let end = offset + len;
+        let mut from = offset;
+        for (at, bytes) in fresh.into_iter().chain([(end, 0)]) {
+            let (at, to) = (at.clamp(from, end), (at + bytes).min(end));
+            if at > from {
+                self.zero(from, at - from)?;
+            }
+            from = from.max(to);
+        }
+        Ok(())
+    }
+
     pub fn zero(&mut self, offset: u64, len: u64) -> Result<()> {
         self.walk(offset, len, |part, local, _, take| {
             #[cfg(target_vendor = "apple")]
@@ -1455,6 +1497,47 @@ mod tests {
     const FRESH_FILL: u8 = 0;
     #[cfg(feature = "test-slot-fill")]
     const FRESH_FILL: u8 = 0xff;
+
+    /// A commit clears on the host what its heaps held before, and never
+    /// the heap bytes it maps for the first time: a placement heap is made
+    /// zeroed. Chunks of a quarter heap, so a segment given back leaves its
+    /// heap mapped in part and a commit maps it again.
+    #[test]
+    fn a_commit_clears_what_its_heaps_held_and_not_what_they_never_mapped() {
+        const QUARTER: u64 = elastic::CHUNK / 4;
+        let device = Context::bind().expect("a device");
+        let mut pool = Pool::reserve(&device, QUARTER, 16, 1, 0, 16 * QUARTER).expect("a pool");
+        let cleared = || elastic::HOST_CLEARED.with(std::cell::Cell::get);
+        let at = cleared();
+        pool.commit_segments(3).unwrap();
+        assert_eq!(
+            cleared() - at,
+            0,
+            "three fresh quarters clear nothing on the host"
+        );
+        let mut byte = [0xffu8];
+        for chunk in 0..3 {
+            pool.read(chunk * QUARTER, &mut byte).unwrap();
+            assert_eq!(byte[0], 0, "fresh chunk {chunk} reads zero");
+            pool.write(chunk * QUARTER + QUARTER - 1, &[0xa5]).unwrap();
+        }
+        // SAFETY: no frame holds the pool.
+        unsafe { pool.release_segments(1).unwrap() };
+        let at = cleared();
+        pool.commit_segments(4).unwrap();
+        let cleared = cleared() - at;
+        for chunk in 1..4 {
+            pool.read(chunk * QUARTER + QUARTER - 1, &mut byte).unwrap();
+            assert_eq!(byte[0], 0, "chunk {chunk} reads zero once admitted again");
+        }
+        assert_eq!(
+            cleared,
+            2 * QUARTER,
+            "the two quarters the heap held before are cleared, the fresh fourth is not"
+        );
+        pool.read(QUARTER - 1, &mut byte).unwrap();
+        assert_eq!(byte[0], 0xa5, "the chunk kept keeps what it held");
+    }
 
     #[test]
     fn a_smaller_commit_clears_only_the_newly_admitted_bytes() {
