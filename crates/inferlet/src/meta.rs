@@ -37,6 +37,10 @@ pub struct LatentSpace {
     pub spatial_compression: u32,
     pub temporal_compression: u32,
     pub first_frames: u32,
+    /// The denoiser's context rows attend only those of their own before
+    /// them, the latents every row of their group (`context = "causal"`);
+    /// else every row attends its group.
+    pub causal_context: bool,
 }
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
@@ -143,8 +147,8 @@ impl BlockDrafter {
 
 impl LatentSpace {
     /// The latent space `meta` states (`latent`: `channels`,
-    /// `spatial_compression`, `temporal_compression`, `first_frames`),
-    /// where it states one.
+    /// `spatial_compression`, `temporal_compression`, `first_frames`, and
+    /// `context` where it is `"causal"`), where it states one.
     #[must_use]
     pub fn of(meta: &Value) -> Option<LatentSpace> {
         let latent = meta.get("latent")?;
@@ -153,6 +157,7 @@ impl LatentSpace {
             spatial_compression: int(latent.get("spatial_compression"))?,
             temporal_compression: int(latent.get("temporal_compression"))?,
             first_frames: int(latent.get("first_frames"))?,
+            causal_context: latent.get("context").and_then(Value::as_str) == Some("causal"),
         })
     }
 }

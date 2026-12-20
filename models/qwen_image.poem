@@ -109,7 +109,9 @@ def denoiser(c):
                 joint.csr,
                 hd,
                 sm_scale,
-                group_block_diagonal(),
+                # (the text rows causal over their own, the mask the
+                # lanes state as the meta's `latent.context` asks)
+                stated_group_mask(),
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
@@ -297,6 +299,8 @@ def qwen_image(c, kv = dtype.bf16):
         forward,
         meta = {
             "latent": {
+                # The text rows attend only those before them.
+                "context": "causal",
                 "channels": 64,
                 "spatial_compression": 16,
                 "temporal_compression": 1,
