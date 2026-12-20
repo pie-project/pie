@@ -1,6 +1,7 @@
 //! A program the latent driver serves (`drivers/README.md`) gives it what it runs on: a latent
-//! space, the `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions
-//! make of it, and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
+//! space (and the waveform it decodes to, for sound), the `schedule` reading, a prompt one
+//! tokenizer's `text` rows or what its conditions make of it, and a denoiser that reads nothing
+//! the driver does not bind (`drivers/latent`).
 
 use std::collections::BTreeSet;
 
@@ -8,18 +9,27 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Def, InputAxis, Platform, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 6] = [
+const BOUND: [&str; 8] = [
     "latents",
     "timestep",
     "target_timestep",
     "guidance",
     "context",
     "length",
+    "seconds_start",
+    "seconds_total",
 ];
 
-/// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s,
-/// the `given` positions' and a `reference` picture's.
-const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
+/// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s
+/// (a picture's or a sound's), the `given` positions' and a `reference` picture's.
+const ELSEWHERE: [&str; 6] = [
+    "steps",
+    "latent_cells",
+    "pixels",
+    "audio",
+    "positions",
+    "reference",
+];
 
 /// The programs of the diffusion families the driver serves.
 const SERVED: [&str; 10] = [
@@ -34,6 +44,9 @@ const SERVED: [&str; 10] = [
     "qwen_image(size=2p1)",
     "z_image(size=turbo)",
 ];
+
+/// The sound families it serves (`/v1/audio/generations`).
+const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
@@ -115,7 +128,7 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
 
 #[test]
 fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
-    for entry in SERVED {
+    for entry in SERVED.into_iter().chain(SOUNDED) {
         let program = opened(entry);
         let latent = meta(&program)["latent"].clone();
         for fact in ["channels", "spatial_compression", "first_frames"] {
@@ -124,7 +137,18 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
                 "{entry}: no `latent.{fact}`"
             );
         }
-        assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
+        let audio = meta(&program)["audio"].clone();
+        if SOUNDED.contains(&entry) {
+            for fact in ["sample_rate", "channels"] {
+                assert!(
+                    audio[fact].as_i64().is_some_and(|n| n >= 1),
+                    "{entry}: no `audio.{fact}`"
+                );
+            }
+        } else {
+            assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
+            assert!(audio.is_null(), "{entry} draws pictures");
+        }
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
