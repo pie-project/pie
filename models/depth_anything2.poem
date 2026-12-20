@@ -49,11 +49,11 @@ def fusion_layer(ch, has_res1):
         proj = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, x, skip, grid):
+    def forward(s, x, skip, grid, to_grid):
         h = ops.elemwise.add(x, s.res1(skip, grid)) if s.res1 != None else x
         h = s.res2(h, grid)
-        h, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-        return (s.proj(h, grid, shape1)[0], grid)
+        h = ops.conv.resize_bilinear(h, grid, to_grid, True)
+        return (s.proj(h, to_grid, shape1)[0], to_grid)
 
     return module(s, forward)
 
@@ -93,13 +93,16 @@ def dpt_neck_and_head(c):
         r3, g3 = s.resize3(s.reassemble_proj[3](f3, grid, shape1)[0], grid, shape_down)
         s3 = s.convs[3](r3, g3, shape3)[0]
 
-        p, gp = s.fusion[0](s3, None, g3)
-        p, gp = s.fusion[1](p, s2, grid)
-        p, gp = s.fusion[2](p, s1, g1)
-        p, gp = s.fusion[3](p, s0, g0)
+        # each stage resized to the next skip's plane, the last to twice its own
+        p, gp = s.fusion[0](s3, None, g3, grid)
+        p, gp = s.fusion[1](p, s2, gp, g1)
+        p, gp = s.fusion[2](p, s1, gp, g0)
+        p, gp = s.fusion[3](p, s0, gp, ops.conv.upsample_grid(g0, [1, 2, 2], False))
 
+        # the head reads the patch grid's pixels
         out = s.head_conv1(p, gp, shape3)[0]
-        out, g_out = ops.conv.upsample_nearest(out, gp, [1, 2, 2], False)
+        g_out = ops.conv.upsample_grid(grid, [1, c.patch, c.patch], False)
+        out = ops.conv.resize_bilinear(out, gp, g_out, True)
         out = relu(s.head_conv2(out, g_out, shape3)[0])
         depth = relu(s.head_conv3(out, g_out, shape1)[0])
         output("depth", depth, grid = g_out)
