@@ -9,6 +9,7 @@
 //! ([`Meta`]).
 
 use crate::kv::{Kv, embed};
+use crate::sample::Rng;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
@@ -103,7 +104,8 @@ pub struct Meta {
     pub sampling: Sampling,
 }
 
-fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
+/// The key `key` of `meta`, refused by name where it is missing or unreadable.
+pub(crate) fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
     let v = meta
         .get(key)
         .ok_or_else(|| format!("this model's meta states no `{key}`"))?;
@@ -147,16 +149,13 @@ impl Meta {
             .map(|(_, s)| s)
     }
 
-    /// The meta key of language `name` (a key or an English name);
-    /// `Some(None)` for `auto`, none for a language the model is not told.
-    pub fn language(&self, name: &str) -> Option<Option<&str>> {
-        if name.eq_ignore_ascii_case("auto") {
-            return Some(None);
-        }
+    /// The meta key of language `name` (a key or an English name), none
+    /// for a language the model is not told.
+    pub fn language(&self, name: &str) -> Option<&str> {
         self.languages
             .iter()
             .find(|(key, l)| key.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name))
-            .map(|(key, _)| Some(key.as_str()))
+            .map(|(key, _)| key.as_str())
     }
 
     /// The language id `speaker` speaks `language` (a meta key, none for
@@ -599,20 +598,6 @@ fn draw_books(
     Ok((first, pass))
 }
 
-/// The seeds of the device's draws.
-struct Sampler {
-    state: u64,
-}
-
-impl Sampler {
-    fn next(&mut self) -> f64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        (self.state >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// What to say, and how.
 pub struct Speech<'a> {
     /// The text's turn, as [`Talker::turn`] encodes it.
@@ -809,9 +794,8 @@ impl Talker {
         let mut talk = Kv::new(self.talker.clone(), n)?;
         let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
         let mut pace = Pace::new(self.pacing, self.rate, 0.0);
-        let mut sampler = Sampler {
-            state: speech.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
-        };
+        // The seeds of the device's draws.
+        let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
         let mut frames: Vec<u32> = Vec::new();
 
@@ -848,7 +832,7 @@ impl Talker {
             n,
             0,
             &links,
-            Some(sampler.next().to_bits() as u32),
+            Some(sampler.unit().to_bits() as u32),
         );
         prefill.submit(&pipe).context("the talker's prefill")?;
         let mut inflight: std::collections::VecDeque<Links> = std::collections::VecDeque::new();
@@ -860,7 +844,7 @@ impl Talker {
                 &links,
                 g,
                 speech.sampling,
-                sampler.next().to_bits() as u32,
+                sampler.unit().to_bits() as u32,
             )?;
             let next = Links::new(talk_out.hidden, books);
             talk.grow(at + 1)?;
@@ -968,8 +952,8 @@ pub(crate) mod tests {
         let meta = qwen3_tts();
         let eric = meta.speaker("Eric").unwrap();
         let ryan = meta.speaker("ryan").unwrap();
-        assert_eq!(meta.language("Chinese"), Some(Some("zh")));
-        assert_eq!(meta.language("auto"), Some(None));
+        assert_eq!(meta.language("Chinese"), Some("zh"));
+        assert_eq!(meta.language("auto"), None);
         assert_eq!(meta.language("xx"), None);
         assert_eq!(meta.spoken(eric, None), Some(2062));
         assert_eq!(meta.spoken(eric, Some("zh")), Some(2062));

@@ -2,13 +2,16 @@
 //! model.
 //!
 //! The request is read from its JSON ([`request`]), its voice found among
-//! the speakers the model's meta states ([`voice`], [`speech::Meta`]),
-//! spoken by the model's program ([`speech`], found by its readings and
-//! markers; or, for a model whose meta states `latent`, [`latent`]'s
-//! continuous latents in its one voice) and streamed as it is decoded,
-//! chunked, in the asked encoding ([`encode`]). The response opens with the
-//! first piece of audio, so a failure before it is answered whole with its
-//! status. `serve` only moves these between the request and the response.
+//! the speakers the model's meta states ([`voice`]), spoken by the model's
+//! program and streamed as it is decoded, chunked, in the asked encoding
+//! ([`encode`]). The program is the one the meta states: a talker speaking
+//! a frame at a time ([`speech`], [`speech::Meta`]), a clip unmasked whole
+//! over steps ([`unmask`], [`unmask::Meta`], where the meta states
+//! `unmask`), or continuous latents in its one voice ([`latent`], where the
+//! meta states `latent`), each found by its readings and markers. The
+//! response opens with the first piece of audio, so a failure before it is
+//! answered whole with its status. `serve` only moves these between the
+//! request and the response.
 //!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
@@ -33,7 +36,9 @@
 //! - `max_frames`: the most frames (a latent model's: patches) a request
 //!   speaks (by default 100, and 4 a character);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
-//!   (by default the meta's `sampling`; temperature 0 takes the argmax);
+//!   (by default the meta's `sampling`, or its `unmask` temperature;
+//!   temperature 0 takes the argmax). An unmasked clip draws by the
+//!   temperature alone;
 //! - `steps`, `cfg`, `sway`: how a reference-voice model's flow samples
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
@@ -46,8 +51,10 @@ pub mod latent;
 pub mod mel;
 pub mod reference;
 pub mod request;
+pub mod sample;
 pub mod sampler;
 pub mod speech;
+pub mod unmask;
 pub mod voiced;
 
 use compat::ApiError;
@@ -88,18 +95,52 @@ const OPENAI_VOICES: &[&str] = &[
     "shimmer", "verse",
 ];
 
+/// The speakers and languages a model's meta states.
+pub trait Voices {
+    type Speaker;
+    /// Its speakers' names.
+    fn names(&self) -> Vec<&str>;
+    /// The speaker `name`, if the model has one by that name.
+    fn speaker(&self, name: &str) -> Option<&Self::Speaker>;
+    /// The speaker an unnamed voice speaks in.
+    fn default_speaker(&self) -> &str;
+    /// The meta key of language `name` (a key or an English name), none
+    /// for a language the model is not told.
+    fn language(&self, name: &str) -> Option<&str>;
+}
+
+impl Voices for Meta {
+    type Speaker = Speaker;
+
+    fn names(&self) -> Vec<&str> {
+        self.speakers.keys().map(String::as_str).collect()
+    }
+
+    fn speaker(&self, name: &str) -> Option<&Speaker> {
+        Meta::speaker(self, name)
+    }
+
+    fn default_speaker(&self) -> &str {
+        &self.default_speaker
+    }
+
+    fn language(&self, name: &str) -> Option<&str> {
+        Meta::language(self, name)
+    }
+}
+
 /// The speaker `voice` names, by the route's map, the model's own names,
 /// or (for one of OpenAI's) the route's default over the model's.
-pub fn voice<'m>(voice: &str, args: &Args, meta: &'m Meta) -> Result<&'m Speaker, ApiError> {
+pub fn voice<'m, M: Voices>(
+    voice: &str,
+    args: &Args,
+    meta: &'m M,
+) -> Result<&'m M::Speaker, ApiError> {
     let unknown = |name: &str| {
         ApiError::openai(
             format!(
                 "this model has no voice `{name}`: it speaks as {}",
-                meta.speakers
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                meta.names().join(", ")
             ),
             Some("voice"),
         )
@@ -110,7 +151,7 @@ pub fn voice<'m>(voice: &str, args: &Args, meta: &'m Meta) -> Result<&'m Speaker
         None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => args
             .default_voice
             .as_deref()
-            .unwrap_or(&meta.default_speaker),
+            .unwrap_or(meta.default_speaker()),
         None => return Err(unknown(voice)),
     };
     meta.speaker(name).ok_or_else(|| unknown(name))
@@ -118,9 +159,21 @@ pub fn voice<'m>(voice: &str, args: &Args, meta: &'m Meta) -> Result<&'m Speaker
 
 /// The meta key of the language the request says, none for the model to
 /// find.
-pub fn language<'m>(ask: &SpeechRequest, meta: &'m Meta) -> Result<Option<&'m str>, ApiError> {
-    let name = ask.language.as_deref().unwrap_or("auto");
-    meta.language(name).ok_or_else(|| {
+///
+/// A request that names no language, or names `auto`, leaves it to the
+/// model: `auto` is the request's word for that, not a fact of any model,
+/// so it is read here and no model's meta states it. Any other name is a
+/// key or a name the model's meta states, or refused by name.
+pub fn language<'m, M: Voices>(
+    ask: &SpeechRequest,
+    meta: &'m M,
+) -> Result<Option<&'m str>, ApiError> {
+    let name = match ask.language.as_deref() {
+        None => return Ok(None),
+        Some(name) if name.eq_ignore_ascii_case("auto") => return Ok(None),
+        Some(name) => name,
+    };
+    meta.language(name).map(Some).ok_or_else(|| {
         ApiError::openai(
             format!("this model is not told the language `{name}`"),
             Some("language"),
@@ -221,6 +274,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     if let Some(flow) = flow::FlowMeta::of(&stated).map_err(unread)? {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
+    }
+    if unmask::Meta::states(&stated) {
+        let meta = unmask::Meta::of(&stated).map_err(unread)?;
+        let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
+        return speak_unmasked(&ask, &args, &program).await;
     }
     let headers = [(
         "content-type".to_string(),
@@ -551,6 +609,67 @@ async fn speak_referenced(
     ))
 }
 
+/// `ask` spoken by a masked-diffusion model ([`unmask::Unmasker`]): in the
+/// voice and language its meta states, each code drawn at the route's
+/// temperature over the model's own, its audio answered whole.
+async fn speak_unmasked(
+    ask: &SpeechRequest,
+    args: &Args,
+    program: &unmask::Unmasker,
+) -> Result<Response, ApiError> {
+    let meta = program.meta();
+    let speaker = voice(&ask.voice, args, meta)?;
+    let language = language(ask, meta)?;
+    if args.top_k.is_some() || args.repetition_penalty.is_some() {
+        return Err(ApiError::openai_server(
+            "the route's args: an unmasked clip draws by its temperature alone, not \
+             top_k or repetition_penalty",
+        ));
+    }
+    let temperature = args.temperature.unwrap_or(meta.unmask.temperature);
+    if temperature.is_nan() || temperature < 0.0 || temperature.is_infinite() {
+        return Err(ApiError::openai_server(format!(
+            "the route's args: temperature {temperature} is not 0 or more"
+        )));
+    }
+    let speech = unmask::Speech {
+        text: &ask.input,
+        voice: speaker.voice.as_deref(),
+        language,
+        max_frames: max_frames(args, &ask.input),
+        seed: seed(),
+        temperature,
+    };
+    let turn = program.turn(&speech).map_err(ApiError::openai_server)?;
+    // A step reads the turn and the clip beside the clip alone: the turn
+    // and the clip are its widest group.
+    let frames = fits(
+        turn.len(),
+        program.frames(&ask.input, speech.max_frames),
+        0,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
+    fits(
+        turn.len() + 2 * frames,
+        frames,
+        inferlet::model::max_pass_rows() as usize,
+        0,
+    )?;
+    let audio = program
+        .speak(&speech, &turn, frames)
+        .await
+        .map_err(ApiError::openai_server)?;
+    let headers = [(
+        "content-type".to_string(),
+        encode::content_type(ask.encoding).to_string(),
+    )];
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, program.rate(), &audio),
+    ))
+}
+
 /// A seed for a request's draws.
 fn seed() -> u64 {
     let now = std::time::SystemTime::now()
@@ -611,12 +730,13 @@ mod tests {
     fn a_language_is_told_or_found() {
         let meta = speech::tests::qwen3_tts();
         assert_eq!(language(&ask(None), &meta).unwrap(), None);
+        assert_eq!(language(&ask(Some("auto")), &meta).unwrap(), None);
+        assert_eq!(language(&ask(Some("AUTO")), &meta).unwrap(), None);
         assert_eq!(language(&ask(Some("en")), &meta).unwrap(), Some("en"));
         assert_eq!(language(&ask(Some("Chinese")), &meta).unwrap(), Some("zh"));
-        assert_eq!(
-            language(&ask(Some("xx")), &meta).unwrap_err().param(),
-            Some("language")
-        );
+        let unknown = language(&ask(Some("xx")), &meta).unwrap_err();
+        assert_eq!(unknown.param(), Some("language"));
+        assert!(unknown.message().contains("`xx`"), "{}", unknown.message());
     }
 
     #[test]

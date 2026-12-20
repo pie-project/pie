@@ -10,6 +10,7 @@
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
 use crate::kv::Kv;
+use crate::sample::{Draw, Rng, draw, guide_logits};
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
@@ -150,31 +151,6 @@ struct Voice {
     speaker: Vec<f32>,
 }
 
-/// A deterministic stream of draws.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Rng {
-        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn unit(&mut self) -> f64 {
-        ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    pub(crate) fn normal(&mut self) -> f32 {
-        let (a, b) = (self.unit(), self.unit());
-        ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
-    }
-}
-
 /// The code drawn off `cond` and `uncond`, guided by `weight`, `said` the
 /// codes before it.
 pub fn draw_code(
@@ -185,11 +161,7 @@ pub fn draw_code(
     by: CodeSampling,
     unit: f64,
 ) -> u32 {
-    let mut logits: Vec<f32> = cond
-        .iter()
-        .zip(uncond)
-        .map(|(&c, &u)| c + weight * (c - u))
-        .collect();
+    let mut logits = guide_logits(cond, uncond, weight);
     let mut seen = vec![false; logits.len()];
     for &code in said {
         if let Some(s) = seen.get_mut(code as usize) {
@@ -200,54 +172,12 @@ pub fn draw_code(
     for (l, _) in logits.iter_mut().zip(&seen).filter(|(_, s)| **s) {
         *l = if *l < 0.0 { *l * penalty } else { *l / penalty };
     }
-    if by.temperature == 0.0 {
-        return argmax(&logits);
-    }
-    for l in logits.iter_mut() {
-        *l /= by.temperature;
-    }
-    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<f64> = logits.iter().map(|&l| f64::from(l - top).exp()).collect();
-    // min-p: codes less likely than `min_p` of the likeliest are dropped.
-    let floor = f64::from(by.min_p) * probs.iter().copied().fold(0.0, f64::max);
-    for p in probs.iter_mut() {
-        if *p < floor {
-            *p = 0.0;
-        }
-    }
-    // top-p: the likeliest codes holding `top_p` of the mass are kept.
-    if by.top_p < 1.0 {
-        let total: f64 = probs.iter().sum();
-        let mut order: Vec<usize> = (0..probs.len()).collect();
-        order.sort_by(|&a, &b| probs[a].total_cmp(&probs[b]));
-        let mut below = 0.0;
-        for &i in &order {
-            below += probs[i] / total;
-            if below <= 1.0 - f64::from(by.top_p) {
-                probs[i] = 0.0;
-            } else {
-                break;
-            }
-        }
-    }
-    let total: f64 = probs.iter().sum();
-    let mut at = unit * total;
-    for (i, &p) in probs.iter().enumerate() {
-        if at < p {
-            return i as u32;
-        }
-        at -= p;
-    }
-    argmax(&logits)
-}
-
-fn argmax(x: &[f32]) -> u32 {
-    x.iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-            if v > bv { (i, v) } else { (bi, bv) }
-        })
-        .0 as u32
+    let by = Draw {
+        min_p: by.min_p,
+        top_p: by.top_p,
+        ..Draw::at(by.temperature)
+    };
+    draw(&logits, by, unit)
 }
 
 /// `text` cleaned as `clean` states: its runs of space one, each of its
@@ -682,7 +612,7 @@ impl Flow {
             .iter()
             .flat_map(|&x| std::iter::repeat_n(x, per))
             .collect();
-        let sines = v.sine.sines(&held, rng.next());
+        let sines = v.sine.sines(&held, rng.bits());
         let excitation = self
             .source
             .clip(
