@@ -157,12 +157,15 @@ impl Forward {
         Ok(self.stream_capture(step, &[])?.0)
     }
 
-    /// [`Forward::stream`], its lanes reading out the token rows `readout` (as a served pass
-    /// states them) rather than every row.
-    pub fn stream_reading_out(
+    /// A served stream step: [`Forward::stream`] continuing this forward's caches, its rows at
+    /// `positions` (one a token row, as the fire states them), its lanes reading out the token
+    /// rows `readout` rather than every row. A row of a lane whose word appends to no cache
+    /// leaves the caches as they are; one that appends writes its row at its position.
+    pub fn stream_served(
         &mut self,
         step: &StreamStep<'_>,
         readout: &[i32],
+        positions: &[i32],
     ) -> Result<Vec<Output>, String> {
         let given: Vec<Captured> = (self.trace.values.iter().enumerate())
             .filter(|(_, decl)| matches!(decl.def, Def::Input(RuntimeInput::ReadoutRows)))
@@ -175,7 +178,7 @@ impl Forward {
                 values: Values::I32(readout.to_vec()),
             })
             .collect();
-        Ok(self.stream_run(step, &[], &given, None)?.0)
+        Ok(self.stream_run(step, &[], &given, None, Some(positions))?.0)
     }
 
     /// [`Forward::stream`], capturing each of `nodes`' inputs and outputs: the op-level oracle.
@@ -185,7 +188,7 @@ impl Forward {
         step: &StreamStep<'_>,
         nodes: &[usize],
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
-        self.stream_run(step, nodes, &[], None)
+        self.stream_run(step, nodes, &[], None, None)
     }
 
     /// The values `wanted` as one stream step makes them, running only the nodes they need, with
@@ -198,7 +201,7 @@ impl Forward {
         given: &[Captured],
         wanted: &[ValueId],
     ) -> Result<Vec<Captured>, String> {
-        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted))?;
+        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted), None)?;
         caps.retain(|c| !c.input);
         Ok(caps)
     }
@@ -298,6 +301,7 @@ impl Forward {
         nodes: &[usize],
         given: &[Captured],
         wanted: Option<&[ValueId]>,
+        served: Option<&[i32]>,
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
         let need = wanted.map(|w| self.slice(given, w));
         let mut captured: Vec<Captured> = Vec::new();
@@ -322,10 +326,19 @@ impl Forward {
         };
         let (n, lanes) = (rows.token.len(), step.lanes.len());
         let mut vals: Vec<Option<Held>> = self.weights.clone();
-        // a stream step holds no cache across steps: a prefill's pages are this step's rows
-        for lane in &mut self.lanes {
-            lane.k.clear();
-            lane.v.clear();
+        match served {
+            // a served step continues its caches, its rows where the fire puts them
+            Some(at) if at.len() == n => positions = at.to_vec(),
+            Some(at) => {
+                return Err(format!("{} positions for a step of {n} rows", at.len()));
+            }
+            // a stream step holds no cache across steps: a prefill's pages are this step's rows
+            None => {
+                for lane in &mut self.lanes {
+                    lane.k.clear();
+                    lane.v.clear();
+                }
+            }
         }
         for (id, decl) in self.trace.values.iter().enumerate() {
             let Def::Input(input) = &decl.def else {

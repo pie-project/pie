@@ -1643,6 +1643,13 @@ impl Run<'_> {
         let mut out = vec![0.0; q.rows * q.width];
         let mut lses = vec![0.0; q.rows * heads];
         for t in 0..q.rows {
+            // (a stream step's row of a lane the attention's guard keeps from is NaN: it reads
+            // no key, and stays NaN)
+            if self.rows.is_some() && q.row(t).iter().any(|x| x.is_nan()) {
+                out[t * q.width..(t + 1) * q.width].fill(f32::NAN);
+                lses[t * heads..(t + 1) * heads].fill(f32::NAN);
+                continue;
+            }
             let p = self.positions[t] as usize;
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];

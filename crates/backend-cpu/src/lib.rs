@@ -688,6 +688,34 @@ fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
     }
 }
 
+/// A step's stream units ([`CpuBackend::stream_unit`]): each lane that
+/// feeds guest inputs or carries a clip, with every lane of its attention
+/// group, and each lane's unit.
+fn stream_units(step: &engine::fire::Step) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
+    let lanes = &step.lanes;
+    let carries = |at: usize| {
+        !lanes[at].inputs.is_empty() || step.voxels.iter().any(|v| v.lane as usize == at)
+    };
+    let mut unit_of: Vec<Option<usize>> = vec![None; lanes.len()];
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    for at in 0..lanes.len() {
+        if unit_of[at].is_some() || !carries(at) {
+            continue;
+        }
+        let members: Vec<usize> = match lanes[at].group {
+            Some(group) => (0..lanes.len())
+                .filter(|&other| lanes[other].group == Some(group))
+                .collect(),
+            None => vec![at],
+        };
+        for &member in &members {
+            unit_of[member] = Some(units.len());
+        }
+        units.push(members);
+    }
+    (units, unit_of)
+}
+
 fn eta_value(out: &crate::forward::Output) -> EtaValue {
     match &out.values {
         Values::F32(v) => EtaValue::F32(v.clone()),
@@ -1545,91 +1573,284 @@ impl CpuBackend {
         Ok(ApplyAck { results })
     }
 
-    /// Lane `at` of a step, which feeds guest inputs or clips, as one
-    /// stream step of its own ([`Forward::stream`]) on a fork holding no
-    /// state: its tokens, its clip's grid, each input its feeds name (the
-    /// cell its channel holds) and the clip's payload as the voxel inputs
-    /// its word reads, its rows a patch of the clip each where its tokens
-    /// are patches and it is fed none. A stream step holds no kv across steps, so a lane
-    /// holding kv is refused by name, as is one of more than one clip.
-    fn stream_lane(
+    /// Runs `run` on `lane`'s slot forward, its kv the lane's pages as the
+    /// fire states them: a fresh sequence's reset, a prefix of pages this
+    /// engine holds hydrated where the slot's forward does not hold them, and
+    /// the pages its `rows` from `start_pos` write exported after.
+    fn on_slot<T>(
         &mut self,
         lane: &engine::fire::Lane,
-        at: usize,
+        start_pos: u32,
+        rows: usize,
+        run: impl FnOnce(&mut Forward) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
+        // (retaining Arc-shared weights with zero re-allocation).
+        if start_pos == 0 && lane.kv.held == 0 {
+            if let Some(fwd) = self.slots.get_mut(&lane.slot) {
+                fwd.reset_state();
+            }
+            self.slot_pages.remove(&lane.slot);
+        }
+
+        let lane_pages: &[u32] = lane
+            .tables
+            .first()
+            .map(|(_, ids)| ids.as_slice())
+            .unwrap_or(&[]);
+        let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
+        let needs_hydrate = start_pos > 0
+            && !lane_pages.is_empty()
+            && prefix_pages <= lane_pages.len()
+            && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
+                loaded.len() < prefix_pages || loaded[..prefix_pages] != lane_pages[..prefix_pages]
+            });
+        if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
+            let all_present = lane_pages[..prefix_pages]
+                .iter()
+                .all(|p| self.kv_page_store.contains_key(p));
+            if all_present {
+                let page_size = self.page_size;
+                let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
+                    .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
+                    .collect();
+                let fwd = self.ensure_slot(lane.slot)?;
+                fwd.reset_state();
+                for (p_idx, bytes) in imported {
+                    fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
+                }
+                self.slot_pages
+                    .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
+            }
+        }
+
+        let page_size = self.page_size.max(1);
+        let layout_opt = self.shard_layout.clone();
+        let fwd = self.ensure_slot(lane.slot)?;
+        let made = run(fwd).map_err(Error::Device)?;
+        if !lane_pages.is_empty()
+            && let Some(layout) = layout_opt
+        {
+            let end_pos = start_pos.saturating_add(rows as u32);
+            let first_p = (start_pos / page_size) as usize;
+            let last_p = end_pos.div_ceil(page_size) as usize;
+            let mut exported = Vec::new();
+            for (p_idx, &page_id) in lane_pages
+                .iter()
+                .enumerate()
+                .skip(first_p)
+                .take(last_p.saturating_sub(first_p))
+            {
+                exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
+            }
+            for (page_id, bytes) in exported {
+                self.kv_page_store.insert(page_id, bytes);
+            }
+            self.slot_pages.insert(lane.slot, lane_pages.to_vec());
+        }
+        Ok(made)
+    }
+
+    /// A step's lanes `members` (a lane feeding guest inputs or carrying a
+    /// clip, with every lane of its attention group) as one stream step
+    /// ([`Forward::stream_served`]), each member's outputs apart. The step
+    /// carries each member's tokens (zeros for a lane of patches fed none) at
+    /// its positions, its clip's grid, each input its feeds name (the cell
+    /// its channel holds) and its clip's payload as the voxel inputs its
+    /// word reads, every input laid over the members' rows (zeros where a
+    /// member reads none), and reads out the rows each member states. A
+    /// member whose class reads kv runs on its slot's forward, its pages
+    /// kept as a step's are ([`Self::on_slot`]); the others on a fork
+    /// holding no state. One forward holds one sequence, so two members that
+    /// each hold kv are refused by name, as is a member of more than one
+    /// clip.
+    fn stream_unit(
+        &mut self,
+        step: &engine::fire::Step,
+        members: &[usize],
         tokens: &[u32],
-        voxels: &[engine::fire::StepVoxels],
-    ) -> Result<Vec<crate::forward::Output>> {
-        if !lane.kv_less {
-            return Err(Error::unsupported(
-                "cpu",
-                "a lane feeding guest inputs or clips that holds kv (a stream step holds none)",
-            ));
-        }
-        let mine: Vec<&engine::fire::StepVoxels> = voxels
-            .iter()
-            .filter(|voxels| voxels.lane as usize == at)
-            .collect();
-        let clips: Vec<[u32; 3]> = mine.iter().flat_map(|v| v.clips.iter().copied()).collect();
-        if clips.len() > 1 {
-            return Err(Error::unsupported("cpu", "a lane of more than one clip"));
-        }
-        let mut inputs: Vec<(String, Vec<f32>)> = Vec::new();
-        for feed in &lane.inputs {
-            let decl = self.input_decls.get(feed.id as usize).ok_or_else(|| {
-                Error::Invalid(format!(
-                    "lane {at} feeds input {}, past the {} this model reads",
-                    feed.id,
-                    self.input_decls.len()
-                ))
-            })?;
-            inputs.push((decl.name.clone(), self.guest.input_values(feed.channel)?));
-        }
-        for payload in mine.iter().map(|v| &v.payload).filter(|p| !p.is_empty()) {
-            for decl in &self.input_decls {
-                if decl.axis == poem_ir::InputAxis::Voxel
-                    && decl.read_by(lane.word)
-                    && !inputs.iter().any(|(name, _)| *name == decl.name)
-                {
-                    inputs.push((decl.name.clone(), payload.clone()));
+        positions: &[u32],
+        indptr: &[u32],
+    ) -> Result<Vec<Vec<crate::forward::Output>>> {
+        use poem_ir::InputAxis;
+        let mut lanes = Vec::with_capacity(members.len());
+        let (mut rows_of, mut voxels_of, mut readouts_of) = (vec![], vec![], vec![]);
+        let (mut toks, mut at_rows, mut readout): (Vec<u32>, Vec<i32>, Vec<i32>) =
+            (vec![], vec![], vec![]);
+        let mut fed: Vec<(usize, String, Vec<f32>)> = Vec::new();
+        let mut kv: Option<(usize, u32, usize)> = None;
+        for (m, &at) in members.iter().enumerate() {
+            let lane = &step.lanes[at];
+            let (s, e) = (indptr[at] as usize, indptr[at + 1] as usize);
+            let lane_tokens = &tokens[s..e];
+            let clips: Vec<[u32; 3]> = (step.voxels.iter())
+                .filter(|voxels| voxels.lane as usize == at)
+                .flat_map(|voxels| voxels.clips.iter().copied())
+                .collect();
+            if clips.len() > 1 {
+                return Err(Error::unsupported("cpu", "a lane of more than one clip"));
+            }
+            let class = self.lane_classes.of(lane.word);
+            // A lane whose token rows are patches of its clip, fed no tokens,
+            // carries a row a patch.
+            let rows = match (clips.first(), class.and_then(|class| class.patch)) {
+                (Some(clip), Some(p)) if lane_tokens.is_empty() => {
+                    (0..3).map(|d| (clip[d] / p[d].max(1)) as usize).product()
+                }
+                _ => lane_tokens.len(),
+            };
+            let first = lane.kv.held;
+            let lane_at: Vec<i32> = if lane_tokens.is_empty() {
+                (0..rows as i32).collect()
+            } else if positions.len() >= e {
+                positions[s..e].iter().map(|&p| p as i32).collect()
+            } else {
+                (0..rows as u32).map(|r| (first + r) as i32).collect()
+            };
+            if !lane.kv_less && class.is_some_and(|class| class.reads_kv) {
+                let start = lane_at.first().map_or(first, |&p| p as u32);
+                if kv.replace((at, start, rows)).is_some() {
+                    return Err(Error::unsupported(
+                        "cpu",
+                        "a pass of two lanes that each hold kv (a forward holds one sequence)",
+                    ));
                 }
             }
-        }
-        // A lane whose token rows are patches of its clip, fed no tokens,
-        // carries a row a patch.
-        let patch = self
-            .lane_classes
-            .of(lane.word)
-            .and_then(|class| class.patch);
-        let rows = match (clips.first(), patch) {
-            (Some(clip), Some(p)) if tokens.is_empty() => {
-                (0..3).map(|d| (clip[d] / p[d].max(1)) as usize).product()
+            let offset = at_rows.len() as i32;
+            let read: Vec<i32> = match &lane.readout {
+                Readout::Rows(read) => read.iter().map(|&r| offset + r as i32).collect(),
+                Readout::Last => rows
+                    .checked_sub(1)
+                    .map(|r| offset + r as i32)
+                    .into_iter()
+                    .collect(),
+                Readout::None => Vec::new(),
+            };
+            readouts_of.push(read.len());
+            readout.extend(read);
+            for feed in &lane.inputs {
+                let decl = self.input_decls.get(feed.id as usize).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "lane {at} feeds input {}, past the {} this model reads",
+                        feed.id,
+                        self.input_decls.len()
+                    ))
+                })?;
+                fed.push((m, decl.name.clone(), self.guest.input_values(feed.channel)?));
             }
-            _ => tokens.len(),
-        };
-        let readout: Vec<i32> = match &lane.readout {
-            Readout::Rows(rows) => rows.iter().map(|&r| r as i32).collect(),
-            Readout::Last => rows.checked_sub(1).map(|r| r as i32).into_iter().collect(),
-            Readout::None => Vec::new(),
-        };
-        let step = crate::forward::StreamStep {
-            lanes: vec![crate::forward::StreamLane {
+            for payload in (step.voxels.iter())
+                .filter(|voxels| voxels.lane as usize == at && !voxels.payload.is_empty())
+                .map(|voxels| &voxels.payload)
+            {
+                for decl in &self.input_decls {
+                    if decl.axis == InputAxis::Voxel
+                        && decl.read_by(lane.word)
+                        && !fed.iter().any(|(n, name, _)| *n == m && *name == decl.name)
+                    {
+                        fed.push((m, decl.name.clone(), payload.clone()));
+                    }
+                }
+            }
+            toks.extend(lane_tokens);
+            toks.resize(at_rows.len() + rows, 0);
+            at_rows.extend(lane_at);
+            rows_of.push(rows);
+            voxels_of.push(clips.first().map_or(0, |[t, h, w]| (t * h * w) as usize));
+            lanes.push(crate::forward::StreamLane {
                 word: lane.word,
                 rows,
                 clip: clips.first().copied(),
-            }],
-            inputs: inputs
-                .iter()
+            });
+        }
+        // Each input over the members' rows on its axis, zeros where one
+        // feeds none.
+        let mut inputs: Vec<(String, Vec<f32>)> = Vec::new();
+        for (m, name, values) in fed {
+            let decl = (self.input_decls.iter())
+                .find(|decl| decl.name == name)
+                .ok_or_else(|| Error::Invalid(format!("no input `{name}` here")))?;
+            let width = decl.width as usize;
+            let (counts, axis): (&[usize], &str) = match decl.axis {
+                InputAxis::Row => (&rows_of, "rows"),
+                InputAxis::Voxel => (&voxels_of, "voxels"),
+                InputAxis::Lane => (&[], "lanes"),
+            };
+            let (offset, count, total) = if counts.is_empty() {
+                (m, 1, members.len())
+            } else {
+                (counts[..m].iter().sum(), counts[m], counts.iter().sum())
+            };
+            if values.len() != count * width {
+                return Err(Error::Invalid(format!(
+                    "input `{name}`: {} values for {count} {axis} of {width}",
+                    values.len()
+                )));
+            }
+            let at = match inputs.iter().position(|(held, _)| *held == name) {
+                Some(at) => at,
+                None => {
+                    inputs.push((name.clone(), vec![0.0; total * width]));
+                    inputs.len() - 1
+                }
+            };
+            inputs[at].1[offset * width..(offset + count) * width].copy_from_slice(&values);
+        }
+        let stream = crate::forward::StreamStep {
+            lanes,
+            inputs: (inputs.iter())
                 .map(|(name, values)| (name.as_str(), values.clone()))
                 .collect(),
-            tokens: tokens.to_vec(),
+            tokens: toks,
         };
-        let mut fwd = self
-            .template_forward
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
-            .fork_empty_state();
-        fwd.stream_reading_out(&step, &readout)
-            .map_err(Error::Device)
+        let outs = match kv {
+            Some((at, start, rows)) => {
+                let lane = &step.lanes[at];
+                self.on_slot(lane, start, rows, |fwd| {
+                    fwd.stream_served(&stream, &readout, &at_rows)
+                })?
+            }
+            None => self
+                .template_forward
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
+                .fork_empty_state()
+                .stream_served(&stream, &readout, &at_rows)
+                .map_err(Error::Device)?,
+        };
+        // Each output's rows apart by member, where they are the members'
+        // readouts, token rows, lanes or voxels; whole to each otherwise.
+        let mut parts: Vec<Vec<crate::forward::Output>> = vec![Vec::new(); members.len()];
+        let ones = vec![1; members.len()];
+        for out in outs {
+            let counts = [&readouts_of, &rows_of, &ones, &voxels_of]
+                .into_iter()
+                .find(|counts| counts.iter().sum::<usize>() == out.rows && out.layers <= 1);
+            match counts {
+                Some(counts) if members.len() > 1 => {
+                    let mut from = 0;
+                    for (part, &rows) in parts.iter_mut().zip(counts) {
+                        let span = from * out.width..(from + rows) * out.width;
+                        part.push(crate::forward::Output {
+                            name: out.name.clone(),
+                            layers: out.layers,
+                            rows,
+                            width: out.width,
+                            values: match &out.values {
+                                Values::F32(v) => Values::F32(v[span].to_vec()),
+                                Values::I32(v) => Values::I32(v[span].to_vec()),
+                            },
+                        });
+                        from += rows;
+                    }
+                }
+                _ => {
+                    for part in &mut parts {
+                        part.push(out.clone());
+                    }
+                }
+            }
+        }
+        Ok(parts)
     }
 
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
@@ -1723,6 +1944,10 @@ impl CpuBackend {
 
             let mut seen_slots = BTreeSet::new();
             let mut streamed = vec![false; step_pkt.step.lanes.len()];
+            // The stream units: each lane feeding guest inputs or carrying a
+            // clip, with every lane of its attention group.
+            let (units, unit_of) = stream_units(&step_pkt.step);
+            let mut unit_outs: BTreeMap<usize, Vec<crate::forward::Output>> = BTreeMap::new();
             let mut step_readouts = Vec::new();
             let mut lane_outputs: Vec<Vec<crate::forward::Output>> =
                 Vec::with_capacity(step_pkt.step.lanes.len());
@@ -1738,15 +1963,19 @@ impl CpuBackend {
                 let tokens = &ctrl.tokens[start_row..end_row];
 
                 // A lane feeding guest inputs or clips runs as a stream step
-                // of its own: its inputs, its clip and its rows as one pass.
-                if !lane.inputs.is_empty()
-                    || step_pkt
-                        .step
-                        .voxels
-                        .iter()
-                        .any(|voxels| voxels.lane as usize == lane_idx)
-                {
-                    let outs = self.stream_lane(lane, lane_idx, tokens, &step_pkt.step.voxels)?;
+                // with the lanes of its attention group.
+                if let Some(unit) = unit_of[lane_idx] {
+                    if !unit_outs.contains_key(&lane_idx) {
+                        let parts = self.stream_unit(
+                            &step_pkt.step,
+                            &units[unit],
+                            &ctrl.tokens,
+                            &ctrl.positions,
+                            &ctrl.qo_indptr,
+                        )?;
+                        unit_outs.extend(units[unit].iter().copied().zip(parts));
+                    }
+                    let outs = unit_outs.remove(&lane_idx).unwrap_or_default();
                     for out in &outs {
                         if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
                             self.emit(ShardEvent::Tapped(engine::Tapped {
@@ -1770,50 +1999,6 @@ impl CpuBackend {
                     .copied()
                     .unwrap_or(lane.kv.held);
 
-                // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
-                // (retaining Arc-shared weights with zero re-allocation).
-                if start_pos == 0 && lane.kv.held == 0 {
-                    if let Some(fwd) = self.slots.get_mut(&lane.slot) {
-                        fwd.reset_state();
-                    }
-                    self.slot_pages.remove(&lane.slot);
-                }
-
-                let lane_pages: &[u32] = lane
-                    .tables
-                    .first()
-                    .map(|(_, ids)| ids.as_slice())
-                    .unwrap_or(&[]);
-                let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
-                let needs_hydrate = start_pos > 0
-                    && !lane_pages.is_empty()
-                    && prefix_pages <= lane_pages.len()
-                    && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
-                        loaded.len() < prefix_pages
-                            || loaded[..prefix_pages] != lane_pages[..prefix_pages]
-                    });
-                if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
-                    let all_present = lane_pages[..prefix_pages]
-                        .iter()
-                        .all(|p| self.kv_page_store.contains_key(p));
-                    if all_present {
-                        let page_size = self.page_size;
-                        let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
-                            .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
-                            .collect();
-                        let fwd = self.ensure_slot(lane.slot)?;
-                        fwd.reset_state();
-                        for (p_idx, bytes) in imported {
-                            fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
-                        }
-                        self.slot_pages
-                            .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
-                    }
-                }
-
-                let page_size = self.page_size.max(1);
-                let layout_opt = self.shard_layout.clone();
-                let fwd = self.ensure_slot(lane.slot)?;
                 tracing::debug!(
                     slot = lane.slot,
                     start_pos,
@@ -1823,29 +2008,9 @@ impl CpuBackend {
                     first_tokens = ?&tokens[..tokens.len().min(6)],
                     "cpu forward step"
                 );
-                let outs = fwd
-                    .step(tokens, start_pos, lane.word)
-                    .map_err(Error::Device)?;
-                if !lane_pages.is_empty()
-                    && let Some(layout) = layout_opt
-                {
-                    let end_pos = start_pos.saturating_add(tokens.len() as u32);
-                    let first_p = (start_pos / page_size) as usize;
-                    let last_p = end_pos.div_ceil(page_size) as usize;
-                    let mut exported = Vec::new();
-                    for (p_idx, &page_id) in lane_pages
-                        .iter()
-                        .enumerate()
-                        .skip(first_p)
-                        .take(last_p.saturating_sub(first_p))
-                    {
-                        exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
-                    }
-                    for (page_id, bytes) in exported {
-                        self.kv_page_store.insert(page_id, bytes);
-                    }
-                    self.slot_pages.insert(lane.slot, lane_pages.to_vec());
-                }
+                let outs = self.on_slot(lane, start_pos, tokens.len(), |fwd| {
+                    fwd.step(tokens, start_pos, lane.word)
+                })?;
                 let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
                     if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
