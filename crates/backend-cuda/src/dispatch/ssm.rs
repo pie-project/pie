@@ -1928,10 +1928,24 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
             Operation::Ssm(Ssm::GatedDelta {
                 state, householder, ..
             }) if *householder > 1 => {
-                if let Some(poem_ir::Ty::Tensor { dtype, .. }) =
-                    trace.values.get(state.0 as usize).map(|value| &value.ty)
-                {
-                    add(FoldKernel::GatedDeltaProduct { state: *dtype });
+                // A state row is a byte slab in the trace; its elements are
+                // the row's dtype, the one the fold reads.
+                let dtype = match trace.values.get(state.0 as usize) {
+                    Some(poem_ir::ValueDecl {
+                        def: poem_ir::Def::Cache(row),
+                        ..
+                    }) => match trace.caches.get(*row as usize) {
+                        Some(poem_ir::CacheRow::State { dtype, .. }) => Some(*dtype),
+                        _ => None,
+                    },
+                    Some(poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor { dtype, .. },
+                        ..
+                    }) => Some(*dtype),
+                    _ => None,
+                };
+                if let Some(state) = dtype {
+                    add(FoldKernel::GatedDeltaProduct { state });
                 }
             }
             Operation::Ssm(Ssm::GatedDelta { .. }) => add(FoldKernel::GatedDelta),
