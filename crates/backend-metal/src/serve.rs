@@ -3274,6 +3274,12 @@ impl Shell {
         self.device.working_set()
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn own_memory_in_use(&self) -> Option<u64> {
+        let wired = crate::device::iokit::gpu_system_in_use()?;
+        Some(wired.min(self.device.allocated()))
+    }
+
     /// The device's memory as one ledger, read off the owners that hold it
     /// now: nothing is counted on the side, so it cannot drift from them.
     /// `outside` is what the device held before the load; what the driver
