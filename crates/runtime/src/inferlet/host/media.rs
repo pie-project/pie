@@ -31,6 +31,9 @@ pub struct Hearing {
     /// Its log-mel; none where it hears the samples themselves (`"features":
     /// "samples"`), one band of a frame a sample.
     pub mel: Option<media::mel::Spec>,
+    /// The samples normalized over the clip (`"scale": "normalized"`),
+    /// where it hears them ([`media::mel::normalize_bands`]).
+    pub normalize: Option<media::mel::Normalization>,
     /// The samples a clip is padded with silence to a multiple of (Whisper's
     /// 30-second window); 0 for none.
     pub pad_to: usize,
@@ -39,9 +42,12 @@ pub struct Hearing {
 /// The bound model's hearing, as its program's `meta.audio` states it:
 /// `{"rate", "mels", "n_fft", "hop"}` for Whisper's log-mel, and past those
 /// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`
-/// or `"zeros"`) and `"scale"` (`"peak"` or `"normalized"`) for another
-/// ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`. Either may
-/// state `"pad_to"`.
+/// or `"zeros"`) and `"scale"` (`"peak"`, `"ln"` or `"normalized"`) for
+/// another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
+/// and `"scale": "normalized"` where it hears them normalized over the
+/// clip. A scale `"normalized"` states its form, its release's:
+/// `"normalize": {"eps", "eps_on": "variance" | "deviation", "unbiased"}`.
+/// Either may state `"pad_to"`.
 fn hearing() -> Result<Hearing, String> {
     let m = crate::model::model();
     let none = || {
@@ -108,10 +114,12 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
             };
             let scale = match word("scale", "peak")?.as_str() {
                 "peak" => media::mel::Scale::Peak,
-                "normalized" => media::mel::Scale::Normalized,
+                "ln" => media::mel::Scale::Ln,
+                "normalized" => media::mel::Scale::Normalized(normalization(audio)?),
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.scale` `{other}` is neither `peak` nor `normalized`"
+                        "the model's `meta.audio.scale` `{other}` is none of `peak`, `ln` and \
+                         `normalized`"
                     ));
                 }
             };
@@ -135,7 +143,57 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
             ));
         }
     };
-    Ok(Hearing { rate, mel, pad_to })
+    let normalize = match (mel, stated("scale")) {
+        (Some(_), _) | (None, None) => None,
+        (None, Some(_)) => match word("scale", "")?.as_str() {
+            "normalized" => Some(normalization(audio)?),
+            other => {
+                return Err(format!(
+                    "the model's `meta.audio.scale` `{other}` is no scale of the samples: they \
+                     are heard as they are, or `normalized`"
+                ));
+            }
+        },
+    };
+    Ok(Hearing {
+        rate,
+        mel,
+        normalize,
+        pad_to,
+    })
+}
+
+/// The form of `meta.audio`'s normalization, as `meta.audio.normalize`
+/// states it.
+fn normalization(audio: &serde_json::Value) -> Result<media::mel::Normalization, String> {
+    let stated = audio.get("normalize").ok_or(
+        "the model's `meta.audio.scale` `normalized` states no form (`normalize`: `eps`, \
+         `eps_on`, `unbiased`)",
+    )?;
+    let eps = stated
+        .get("eps")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|e| *e >= 0.0)
+        .ok_or("the model's `meta.audio.normalize` states no `eps`")?;
+    let eps_on = match stated.get("eps_on").and_then(serde_json::Value::as_str) {
+        Some("variance") => media::mel::EpsOn::Variance,
+        Some("deviation") => media::mel::EpsOn::Deviation,
+        _ => {
+            return Err(
+                "the model's `meta.audio.normalize.eps_on` is neither `variance` nor `deviation`"
+                    .to_string(),
+            );
+        }
+    };
+    let unbiased = stated
+        .get("unbiased")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or("the model's `meta.audio.normalize` states no `unbiased`")?;
+    Ok(media::mel::Normalization {
+        eps,
+        eps_on,
+        unbiased,
+    })
 }
 
 /// `bytes`, a WAV file, as `hearing` hears it.
@@ -148,6 +206,10 @@ pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
     let Some(spec) = hearing.mel else {
         if samples.is_empty() {
             return Err(Fault::Empty("the clip holds no samples".to_string()).to_string());
+        }
+        if let Some(norm) = hearing.normalize {
+            let frames = samples.len();
+            media::mel::normalize_bands(&mut samples, frames, norm);
         }
         return Ok(Audio {
             frames: samples.len() as u32,
@@ -452,13 +514,41 @@ mod tests {
         let raw = hearing_of(&serde_json::json!({"rate": 16000, "features": "samples"})).unwrap();
         let samples = hear(&wav(1600), raw).unwrap();
         assert_eq!((samples.frames, samples.mels), (1600, 1));
+        let even = serde_json::json!({"rate": 16000, "features": "samples", "scale": "normalized",
+            "normalize": {"eps": 1e-7, "eps_on": "variance", "unbiased": false}});
+        let even = hear(&wav(1600), hearing_of(&even).unwrap()).unwrap();
+        let mean = even.mel.iter().sum::<f32>() / 1600.0;
+        assert!(mean.abs() < 1e-4, "mean {mean}");
+        let ln =
+            serde_json::json!({"rate": 16000, "mels": 8, "n_fft": 400, "hop": 160, "scale": "ln"});
+        assert_eq!(
+            hearing_of(&ln).unwrap().mel.unwrap().scale,
+            media::mel::Scale::Ln
+        );
+        let peak = serde_json::json!({"rate": 16000, "features": "samples", "scale": "peak"});
+        assert!(hearing_of(&peak).is_err());
+        let unstated =
+            serde_json::json!({"rate": 16000, "features": "samples", "scale": "normalized"});
+        assert!(
+            hearing_of(&unstated)
+                .unwrap_err()
+                .contains("states no form")
+        );
 
         let nemo = serde_json::json!({"rate": 16000, "mels": 128, "n_fft": 512, "hop": 160,
             "window_length": 400, "symmetric": true, "preemphasis": 0.97, "edge": "zeros",
-            "scale": "normalized"});
+            "scale": "normalized",
+            "normalize": {"eps": 1e-5, "eps_on": "deviation", "unbiased": true}});
         let spec = hearing_of(&nemo).unwrap().mel.unwrap();
         assert_eq!((spec.window, spec.edge), (400, media::mel::Edge::Zeros));
-        assert_eq!(spec.scale, media::mel::Scale::Normalized);
+        assert_eq!(
+            spec.scale,
+            media::mel::Scale::Normalized(media::mel::Normalization {
+                eps: 1e-5,
+                eps_on: media::mel::EpsOn::Deviation,
+                unbiased: true,
+            })
+        );
         assert!(hearing_of(&serde_json::json!({"rate": 16000, "features": "pitch"})).is_err());
     }
 
@@ -480,6 +570,7 @@ mod tests {
     const SPEC: Hearing = Hearing {
         rate: 16_000,
         mel: Some(spec(8)),
+        normalize: None,
         pad_to: 0,
     };
 
