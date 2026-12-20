@@ -13,6 +13,7 @@ mod guest;
 mod a_bank_says_which_site_it_corrects;
 mod a_batched_workload_builds_zero_kernels_in_fire;
 mod a_beam_step_answers_what_the_interpreter_answers;
+mod a_bilinear_resize_answers_what_torch_answers;
 mod a_bound_guest_holds_its_scratch_as_state;
 #[cfg(feature = "cuda")]
 mod a_bounded_replay_serves_under_generated_regions;

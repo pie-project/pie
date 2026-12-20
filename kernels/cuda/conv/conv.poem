@@ -1,6 +1,6 @@
 # CUDA Convolution & Voxel Kernel Manifest (`kernels/cuda/conv/conv.poem`).
 # Direct Tier-1 primitive dispatch for `conv.upsample`, `conv.pixel_shuffle`,
-# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.max_down`, `conv.windows`,
+# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.resize_bilinear`, `conv.max_down`, `conv.windows`,
 # `conv.unwindows`, `conv.group_norm`, `conv.cache_store`,
 # `conv.conv3d`, `conv.grid`, `conv.cells`, `conv.patchify`, and `conv.unpatchify`.
 
@@ -283,6 +283,54 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _avg_down),
         variant(when = {"x.dtype": dtype.f16}, configure = _avg_down),
+    ],
+)
+
+# 4a. conv.resize_bilinear
+def _resize_bilinear(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    c = call.cols("x")
+    o_rows = call.rows("y")
+    if c <= 0 or o_rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c:
+        return None
+    total = o_rows * c
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.cu",
+        entry = "::pie::conv::resize_bilinear<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c,
+            lanes,
+            1 if call.attr("align_corners", False) else 0,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.resize_bilinear",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["align_corners"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _resize_bilinear),
+        variant(when = {"x.dtype": dtype.f16}, configure = _resize_bilinear),
     ],
 )
 

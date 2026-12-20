@@ -1274,6 +1274,9 @@ impl Run<'_> {
                     base,
                 )
             }
+            Conv::ResizeBilinear { .. } => Err(crate::kernels_metal::Error::Unsupported {
+                op: "conv.resize_bilinear",
+            }),
             Conv::MaxDown { .. } => Err(crate::kernels_metal::Error::Unsupported {
                 op: "conv.max_down",
             }),

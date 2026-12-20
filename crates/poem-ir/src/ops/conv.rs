@@ -329,6 +329,20 @@ pub enum Conv {
         #[output]
         y: ValueId,
     },
+    /// Each frame's plane resampled bilinearly onto `y_grid`'s extent, the
+    /// frames kept (a clip's frames on both grids alike): torch's `interpolate(mode="bilinear", size=...)`, a
+    /// corner pixel's centre on the other's where `align_corners`.
+    ResizeBilinear {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        align_corners: bool,
+        #[input(I32)]
+        y_grid: ValueId,
+        #[output]
+        y: ValueId,
+    },
     PixelShuffle {
         #[input]
         x: ValueId,

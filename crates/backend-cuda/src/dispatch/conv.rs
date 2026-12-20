@@ -683,6 +683,29 @@ impl Run<'_> {
                     })
                 }
             }
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
+                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let call = poem_ir::BoundCall {
+                    symbol: "conv.resize_bilinear".to_owned(),
+                    alt: 0,
+                    ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
+                    outs: vec![Some(*y)].into(),
+                    attrs: vec![poem_ir::BoundAttr::Bool(*align_corners)].into(),
+                };
+                self.voxel_primitive(&call, bases, "conv.resize_bilinear")
+            }
             Conv::MaxDown {
                 x,
                 grid,

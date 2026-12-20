@@ -3,6 +3,7 @@
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
+mod a_bilinear_resize_answers_what_torch_answers;
 mod a_cast_to_ints_lands_ints;
 mod a_channel_attends_its_group_within_its_clip;
 mod a_head_mix_answers_what_numpy_answers;

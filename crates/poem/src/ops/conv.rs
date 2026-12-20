@@ -349,6 +349,77 @@ pub fn upsample_nearest(
     (y, y_grid)
 }
 
+/// The grid [`upsample_nearest`] makes of `grid` by `factor`, alone: a
+/// target for an op that resamples onto a grid it is given.
+#[must_use]
+pub fn upsample_grid(grid: &Value, factor: [u32; 3], keep_first_frame: bool) -> Value {
+    expect_grid("`conv::upsample_grid`'s grid", grid);
+    assert!(
+        volume(factor) > 0,
+        "an upsample factor of {factor:?} is empty"
+    );
+    self::grid(
+        grid,
+        GridRule::Upsample {
+            factor,
+            keep_first_frame,
+        },
+    )
+}
+
+/// `x`'s rows on `grid` resampled bilinearly, each frame's plane, onto
+/// `to_grid`'s planes, the frames kept: torch's
+/// `interpolate(mode="bilinear", size=...)`, a corner pixel's centre on the
+/// other's where `align_corners`. Both grids are the input grid or derived
+/// from it by rules that keep each clip's frames: the share of rows the
+/// target boxes is known, and a clip's frames are alike on both.
+#[must_use]
+pub fn resize_bilinear(x: &Value, grid: &Value, to_grid: &Value, align_corners: bool) -> Value {
+    expect_voxels("`conv::resize_bilinear`'s input", x);
+    expect_grid("`conv::resize_bilinear`'s grid", grid);
+    expect_grid("`conv::resize_bilinear`'s target grid", to_grid);
+    let r = x.rec();
+    let traced = |what: &str, g: &Value| {
+        let (share, frames) = r.grid_share(g.id()).unwrap_or_else(|| {
+            panic!("`conv::resize_bilinear`'s {what} is not the input grid nor one derived from it")
+        });
+        assert!(
+            frames,
+            "`conv::resize_bilinear` resamples planes, not frames: its {what} is derived by a rule \
+             that changes a clip's frames"
+        );
+        share
+    };
+    traced("grid", grid);
+    let (num, den) = traced("target grid", to_grid);
+    let share = |v: u64| {
+        u32::try_from(v).unwrap_or_else(|_| panic!("a voxel share of {num}/{den} outgrows a u32"))
+    };
+    let g = {
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let y = r.fresh(tensor(
+        Dim::voxels_scaled(share(num / g), share(den / g)),
+        x.width(),
+        x.dtype(),
+    ));
+    r.push(
+        Conv::ResizeBilinear {
+            x: x.id(),
+            grid: grid.id(),
+            align_corners,
+            y_grid: to_grid.id(),
+            y: y.id(),
+        },
+        &[x, grid, to_grid],
+    );
+    y
+}
+
 #[must_use]
 pub fn pixel_shuffle(x: &Value, grid: &Value, r: [u32; 3]) -> (Value, Value) {
     pixel_shuffle_trimming(x, grid, r, 0)
