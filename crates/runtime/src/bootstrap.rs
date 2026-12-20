@@ -910,14 +910,14 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let cover_skipped = engine_configs
         .iter()
         .all(|d| d.engine_backend.skips_measuring());
-    // The cover is timed by a text decode: a model no class of which reads
-    // out `logits` (a diffusion model's) has none to time.
-    let cover_decodes = engine_configs.iter().any(|d| {
-        d.classes
-            .classes
-            .iter()
-            .any(|class| class.outputs.iter().any(|output| output.name == "logits"))
-    });
+    // The cover is timed by a text decode at the model's defaults (the warm
+    // run switches nothing): a model whose default lanes read out no
+    // `logits` (a diffusion model's, or a speech model's whose first reading
+    // hears audio), or read them over rows they keep nowhere (an encoder's
+    // masked-LM head), has none to time.
+    let cover_decodes = engine_configs
+        .iter()
+        .any(|d| decodes_at_defaults(&d.facts, &d.classes));
     // Every engine's own measurements beside the cover's, said once the
     // load stands: "measured 0" where none was timed.
     let mut measured: Vec<String> = Vec::new();
@@ -1153,8 +1153,8 @@ async fn host_cover(
     if !decodes {
         return Ok((
             cover_estimate(
-                "no class of the model reads out `logits`, which the warm decode that times \
-                 it reads",
+                "the model's default lanes decode nothing (no `logits` over a kv cache or a \
+                 recurrent state), which the warm decode that times it needs",
             ),
             false,
         ));
@@ -1329,6 +1329,23 @@ pub fn committed_cover(text: &str, key: &str) -> Option<HeldCover> {
                 turnaround_us: field("turnaround_us")?,
             })
         })
+}
+
+/// Whether the warm run's lanes decode: its prompt's and its decode's, each
+/// at the model's defaults (the `warm` inferlet switches nothing), read out
+/// `logits` and keep what a decode extends, a kv cache or a recurrent state.
+fn decodes_at_defaults(facts: &poem_ir::Facts, classes: &poem_ir::LaneClasses) -> bool {
+    [
+        poem_ir::Request::new(2, false),
+        poem_ir::Request::new(1, false),
+    ]
+    .iter()
+    .all(|request| {
+        classes.of(facts.word(request)).is_some_and(|class| {
+            (class.reads_kv || class.reads_state)
+                && class.outputs.iter().any(|output| output.name == "logits")
+        })
+    })
 }
 
 /// The host cover where every engine skips measuring and no layer states
@@ -1825,6 +1842,53 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    /// A speech model's first reading hears audio: its default lanes read
+    /// out no `logits`, though its decode reading does; an encoder's
+    /// masked-LM head reads them out over no kv cache. No warm decode times
+    /// either's cover.
+    #[test]
+    fn the_cover_is_timed_only_where_the_default_lanes_decode() {
+        use poem_ir::trace::{LaneClass, LaneClasses, OutputDecl};
+        use poem_ir::value::{Dtype, InputAxis};
+        let class = |word: u64, reads_kv: bool, outputs: &[&str]| LaneClass {
+            words: vec![word],
+            reads_kv,
+            reads_state: false,
+            embeds: false,
+            wide: false,
+            outputs: outputs
+                .iter()
+                .map(|name| OutputDecl {
+                    name: (*name).to_string(),
+                    axis: InputAxis::Row,
+                    width: 8,
+                    dtype: Dtype::F32,
+                    layers: 1,
+                    readout: true,
+                    tail: 0,
+                    planes: Vec::new(),
+                })
+                .collect(),
+            patch: None,
+        };
+        let facts = poem_ir::Facts::default();
+        let hears = LaneClasses {
+            mask: 1,
+            classes: vec![class(0, true, &["hidden"]), class(1, true, &["logits"])],
+        };
+        assert!(!super::decodes_at_defaults(&facts, &hears));
+        let masked_lm = LaneClasses {
+            mask: 1,
+            classes: vec![class(0, false, &["logits"])],
+        };
+        assert!(!super::decodes_at_defaults(&facts, &masked_lm));
+        let decodes = LaneClasses {
+            mask: 1,
+            classes: vec![class(0, true, &["logits"]), class(1, true, &["hidden"])],
+        };
+        assert!(super::decodes_at_defaults(&facts, &decodes));
+    }
 
     #[test]
     fn under_measure_false_a_stored_cover_serves_else_the_estimate_and_nothing_measures() {
