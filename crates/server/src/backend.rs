@@ -389,7 +389,6 @@ fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
 #[cfg(all(feature = "metal", target_vendor = "apple"))]
 pub(crate) fn metal_boot_doc(
     diagnostics: Option<&str>,
-    min_context: u32,
     profiles_path: &Path,
     cache_dir: &Path,
     measure: bool,
@@ -402,7 +401,7 @@ pub(crate) fn metal_boot_doc(
         ));
     }
     boot_doc.push_str(&format!(
-        "profiles = {}\ncache = {}\nmeasure = {measure}\nmin_context = {min_context}\n",
+        "profiles = {}\ncache = {}\nmeasure = {measure}\n",
         toml::Value::String(profiles_path.display().to_string()),
         toml::Value::String(cache_dir.display().to_string()),
     ));
@@ -516,15 +515,8 @@ fn open_local_engine(
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
-            if let Some(max) = max_context.filter(|&max| max > 0 && max < opts.min_context) {
-                anyhow::bail!(
-                    "`[engine] max_context` of {max} tokens is below `[engine] min_context` of {} tokens",
-                    opts.min_context
-                );
-            }
             let boot_doc = metal_boot_doc(
                 opts.diagnostics.as_deref(),
-                opts.min_context,
                 profiles_path,
                 cache_dir,
                 measure,
@@ -2174,13 +2166,6 @@ pub(crate) fn create_gpu_shard_group(
     mut ctx: ShardGroupContext<'_>,
     mesh: &mut PreparedMesh,
 ) -> Result<GroupEngine> {
-    #[cfg(all(feature = "metal", target_vendor = "apple"))]
-    if let EngineOptions::Metal(opts) = options
-        && opts.min_context > 0
-    {
-        anyhow::bail!("`[engine] min_context` requires a local Metal load without sharding");
-    }
-
     use std::collections::{BTreeMap, HashMap};
 
     use comm::{CommChannelConfig, CommConfig, CommGroupKind, CommTransportKind};
@@ -2734,26 +2719,6 @@ fn without_vision(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(all(feature = "metal", target_vendor = "apple"))]
-    #[test]
-    fn metal_checks_the_stated_context_limits_before_rounding() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path();
-        let open = |max| {
-            let cfg: config::EngineConfig = toml::from_str(&format!(
-                "type = \"metal\"\ndevice = \"metal:0\"\nmin_context = 32\nmax_context = {max}"
-            ))?;
-            let opts = build_options(&cfg, Flavor::Metal)?;
-            let overrides = Default::default();
-            open_local_engine(&opts, p, p, p, 0, cfg.max_context, false, &overrides, None)
-                .map(|(_, budgets, _, _)| budgets.max_context)
-        };
-        assert_eq!(open(32).unwrap(), 32);
-        let error = open(31).expect_err("31/32 must be refused").to_string();
-        assert!(error.contains("max_context` of 31 tokens"), "{error}");
-        assert!(error.contains("min_context` of 32 tokens"), "{error}");
-    }
 
     #[test]
     fn backend_every_case() {

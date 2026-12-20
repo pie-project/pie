@@ -116,15 +116,11 @@ impl Shell {
             self.ane.is_some(),
             self.nan_flags.is_some(),
         );
-        let mut key = format!(
+        format!(
             "metal-pipelines-3|{}|{os}|{binary}|{trace:016x}|{:016x}",
             self.device.name(),
             fnv(shape.as_bytes())
-        );
-        if self.warm_split_picture_rows {
-            key.push_str("|split-picture-rows");
-        }
-        key
+        )
     }
 
     /// The keys of every pipeline built: file, entrypoint, stamp, page
@@ -498,7 +494,7 @@ impl Shell {
         let fold = self.patch_fold.max(1);
         let side = (1..=fold).find(|s| s * s == fold).unwrap_or(1);
         let row_bytes = self.patch_seat.map_or(0, |seat| seat.row_bytes as usize);
-        let mut pictures = Vec::new();
+        let mut pictures: Vec<(u32, u32)> = Vec::new();
         if let Some(seat) = self.patch_seat {
             let most = u32::try_from(seat.rows).unwrap_or(u32::MAX) / fold * fold;
             let fits = rungs
@@ -518,13 +514,11 @@ impl Shell {
             counts.dedup();
             for patches in counts {
                 let rows = patches / fold;
-                if rows > fits && !self.warm_split_picture_rows {
+                if rows > fits {
                     continue;
                 }
-                // The whole tower runs, routing only this fire's rows.
-                let rows = rows.min(fits);
                 if let Some(rung) = rungs.iter().copied().find(|&r| r >= rows) {
-                    pictures.push((rung, rows, patches));
+                    pictures.push((rung, patches));
                 }
             }
         }
@@ -605,10 +599,12 @@ impl Shell {
             }
             // The text fires' matmul shapes.
             shapes = crate::kernels_metal::linear::gemm::record_shapes(true);
-            for (rung, rows, patches) in pictures {
+            for (rung, patches) in &pictures {
+                let (rung, patches) = (*rung, *patches);
                 if self.rung != rung {
                     self.set_rung(self.rung, rung)?;
                 }
+                let rows = patches / fold;
                 let form = facts.word(&poem::Request::new(rows, false).with_media(true));
                 let tokens = vec![0u32; rows as usize];
                 let payload = vec![0u8; patches as usize * row_bytes];

@@ -38,9 +38,6 @@ pub struct CudaEngineOptions {
 #[serde(default, deny_unknown_fields)]
 pub struct MetalEngineOptions {
     pub diagnostics: Option<String>,
-    /// The fewest context tokens a load may serve. A stated `max_context`
-    /// must be at least this large and is served whole or refused.
-    pub min_context: u32,
     #[serde(skip)]
     pub device: String,
     #[serde(skip)]

@@ -10,14 +10,11 @@ pub fn open(config_bytes: &[u8], contract_for: ContractFor) -> Result<Metal, Str
     let profiles = dir(&doc, "profiles")?;
     let cache = dir(&doc, "cache")?;
     crate::diag::publish(&diagnostics(&doc)?);
-    let min_context = doc.get("metal").and_then(|metal| metal.get("min_context"));
-    let min_context = min_context.map_or(Ok(0), |value| value.clone().try_into());
     Ok(Metal::new(
         DeviceBoot {
             profiles,
             cache,
             measure: measure(&doc)?,
-            min_context: min_context.map_err(|err| format!("[metal] min_context: {err}"))?,
             ..DeviceBoot::default()
         },
         contract_for,

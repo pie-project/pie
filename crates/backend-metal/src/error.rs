@@ -180,8 +180,6 @@ pub enum Fault {
     /// The state pool does not seat one working set beside the widest
     /// fire's activation under the device's allowance: the load's fit.
     FitShort(engine::chunk::FitShort),
-    /// A layout failed at the requested minimum context.
-    FloorLayout(Box<Self>),
 
     /// The device budget does not hold the load (`engine::Error::DoesNotFit`):
     /// `needed` bytes beside the weights that stay on the device, against
@@ -493,7 +491,6 @@ impl fmt::Display for Fault {
                  than compiled while serving"
             ),
             Self::FitShort(short) => write!(f, "{short}"),
-            Self::FloorLayout(inner) => write!(f, "{inner}"),
             Self::DoesNotFit { why, .. } => write!(f, "{why}"),
         }
     }

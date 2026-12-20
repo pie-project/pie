@@ -148,16 +148,13 @@ fn a_refused_lane_is_refused_alone() {
     // runtime's step builder never forms a fire wider than the stated top).
     let boot = backend_metal::DeviceBoot {
         top: Some(backend_metal::Top::EveryRung),
-        min_context: 80,
-        measure: engine::rates::Measuring::Skip,
         ..backend_metal::DeviceBoot::default()
     };
-    let mut engine = backend_metal::Metal::new(boot.clone(), contract_for);
-    let request = || {
-        // Use the same model and context at each step width.
-        LoadRequest {
+    let mut engine = backend_metal::Metal::new(boot, contract_for);
+    engine
+        .load(LoadRequest {
             trace: trace.clone(),
-            checkpoint: Checkpoint::Path(path.clone()),
+            checkpoint: Checkpoint::Path(path),
             budgets: Budgets {
                 max_lanes: LANES,
                 max_tokens: tokens,
@@ -179,9 +176,8 @@ fn a_refused_lane_is_refused_alone() {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
-        }
-    };
-    let loaded = engine.load(request()).expect("the miniature loads");
+        })
+        .expect("the miniature loads");
     // The activation at its widest, as the other shell tests take it: a
     // fire of several lanes stages past the smallest rung's one row.
     engine
@@ -279,39 +275,5 @@ fn a_refused_lane_is_refused_alone() {
     }
 
     drop(engine);
-    use backend_metal::{Context, device::ctx::wired_limit, store::accounting::DRIVER_FLOOR};
-    let limit = wired_limit().unwrap_or_else(|| Context::bind().unwrap().recommended_working_set());
-    let load = |tokens, room, fixed_context| {
-        let mut attempt = request();
-        if let Some(context) = fixed_context {
-            attempt.budgets.max_context = context;
-            attempt.budgets.context_from = engine::load::ContextFrom::Stated;
-        }
-        attempt.budgets.max_tokens = tokens;
-        attempt.budgets.buckets.clear();
-        attempt.budgets.max_lanes = tokens;
-        attempt.frames_in_flight = engine::runahead::Runahead::MAX_FRAMES;
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let free = Context::host_room().unwrap();
-        let startup = u64::try_from(i64::try_from(limit).unwrap() - free).unwrap() - DRIVER_FLOOR;
-        attempt.residency.device.budget = Some(startup + room);
-        backend_metal::Metal::new(boot.clone(), contract_for).load(attempt)
-    };
-    let chunks = &loaded.caps.chunks;
-    let tight = loaded.facts.weight_bytes + chunks.chunk_bytes;
-    for width in [1, 512] {
-        let outcome = load(width, tight, None);
-        let Err(engine::Error::DoesNotFit { detail, .. }) = outcome else {
-            panic!("the {width}-row load must refuse for lack of memory: {outcome:?}");
-        };
-        assert!(detail.contains("min_context` of 80 tokens"), "{detail}");
-    }
-    let room = tight + u64::from(chunks.segment_chunks + 1) * chunks.chunk_bytes;
-    for fixed_context in [None, Some(80)] {
-        let fitted = load(512, room, fixed_context)
-            .unwrap_or_else(|error| panic!("context {fixed_context:?} must fit: {error:?}"));
-        assert!(fitted.caps.limits.max_tokens < 512, "{:?}", fitted.facts);
-        assert_eq!(fitted.caps.limits.max_context, 80);
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
