@@ -85,11 +85,11 @@ def voice(c):
         speaker row, projected."""
         index = arm.input("index", dtype.i32, "row", 1).cast(dtype.f32)
         row = lambda w, n: ops.gather.rows(w, index.min(float(n - 1)).cast(dtype.i32))
-        output("t3_tokens", row(s.t3_tokens, c.t3_prompt))
-        output("gen_tokens", row(s.gen_tokens, c.gen_prompt))
+        output("lm_tokens", row(s.t3_tokens, c.t3_prompt))
+        output("flow_tokens", row(s.gen_tokens, c.gen_prompt))
         output("prompt_mel", row(s.prompt_mel, 2 * c.gen_prompt))
-        output("t3_speaker", cond_enc.spkr_enc(row(s.t3_speaker, 1).cast(dtype.bf16)))
-        output("t3_emotion", cond_enc.emotion_adv(row(s.emotion, 1).cast(dtype.bf16)))
+        output("speaker", cond_enc.spkr_enc(row(s.t3_speaker, 1).cast(dtype.bf16)))
+        output("emotion", cond_enc.emotion_adv(row(s.emotion, 1).cast(dtype.bf16)))
         # S3Gen's speaker: the x-vector at unit length, projected.
         xv = row(s.xvector, 1)
         unit = xv * ((xv * xv).sum_row() + 1e-24).rsqrt()
@@ -583,7 +583,29 @@ def chatterbox(c, kv_dt = None):
             "start": 6561,
             "stop": 6562,
             "codes": c.s3_vocab,
-            "text": {"start": "[START]", "stop": "[STOP]"},
+            # (the text cleaned as the release's `punc_norm` cleans it)
+            "text": {
+                "start": "[START]",
+                "stop": "[STOP]",
+                "clean": {
+                    "replace": [
+                        ["...", ", "],
+                        ["…", ", "],
+                        [":", ","],
+                        [" - ", ", "],
+                        [";", ", "],
+                        ["—", "-"],
+                        ["–", "-"],
+                        [" ,", ","],
+                        ["“", "\""],
+                        ["”", "\""],
+                        ["‘", "'"],
+                        ["’", "'"],
+                    ],
+                    "capitalize": True,
+                    "end": {"with": ".", "unless": [".", "!", "?", "-", ","]},
+                },
+            },
             "guidance": 0.5,
             "max_codes": 1000,
             "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
