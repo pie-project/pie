@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::Platform;
+use poem_ir::{Def, InputAxis, Platform, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
 const BOUND: [&str; 6] = [
@@ -200,5 +200,34 @@ fn each_program_stating_conditions_names_what_it_has() {
 fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
         opened(entry);
+    }
+}
+
+/// A video denoiser the driver's samplers bind as they bind a picture's: one lane a stream.
+const VIDEO: [&str; 1] = ["minimax_h3(size=fl2va)"];
+
+/// Every denoiser a sampler drives reads its `timestep` one value a lane: a lane is one
+/// stream, so a stream timed apart from another is a lane of its own, not a column of one.
+#[test]
+fn each_denoiser_reads_one_timestep_a_lane() {
+    for entry in SERVED.iter().chain(&APART).chain(&VIDEO) {
+        let trace = opened(entry)
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for decl in &trace.values {
+            let Def::Input(RuntimeInput::Guest {
+                id, axis, width, ..
+            }) = decl.def
+            else {
+                continue;
+            };
+            if trace.inputs[id as usize].name == "timestep" {
+                assert_eq!(
+                    (axis, width),
+                    (InputAxis::Lane, 1),
+                    "{entry}: `timestep` is read {width} wide on {axis:?}"
+                );
+            }
+        }
     }
 }
