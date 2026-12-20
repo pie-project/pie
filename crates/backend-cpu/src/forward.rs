@@ -100,6 +100,68 @@ struct Lane {
     hist: Vec<f32>,
 }
 
+/// The bytes one fire of `compiled` under `budgets` holds on the host as
+/// this forward runs it: every value a node of a class makes (and every
+/// input and merge) held whole until the fire ends, each element four
+/// bytes (an `f32`, or an `i32`), at the fire's ceilings; the most of any
+/// class. Weights are shared, not counted.
+#[must_use]
+pub fn held_bytes(
+    trace: &Trace,
+    compiled: &poem_compiler::CompiledModel,
+    budgets: &poem_compiler::Budgets,
+) -> u64 {
+    let table = &compiled.classes;
+    let fire = poem_compiler::FireRows::ceilings(budgets);
+    let rows = poem_compiler::arena::value_rows(trace, table);
+    let bytes: Vec<u64> = (trace.values.iter().zip(rows))
+        .map(|(decl, rows)| {
+            let (Some(rows), Ty::Tensor { shape, .. }) = (rows, &decl.ty) else {
+                return 0;
+            };
+            let width: u64 = (shape.iter().skip(1))
+                .map(|dim| match dim {
+                    Dim::Const(n) => *n,
+                    _ => 1,
+                })
+                .product();
+            rows.at(fire).saturating_mul(width).saturating_mul(4)
+        })
+        .collect();
+    (0..table.classes.len().max(1))
+        .map(|class| {
+            (trace.values.iter().zip(&bytes))
+                .filter(|(decl, _)| match &decl.def {
+                    Def::Op(node) => table
+                        .node_mask
+                        .get(*node as usize)
+                        .is_none_or(|set| set.contains(class)),
+                    Def::Input(_) | Def::Merge(_) => true,
+                    _ => false,
+                })
+                .map(|(_, bytes)| *bytes)
+                .fold(0u64, u64::saturating_add)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The bytes one sequence of `context` rows holds in a slot's forward: each
+/// kv cache's planes a position and each recurrent state's slab, `f32`.
+#[must_use]
+pub fn sequence_bytes(trace: &Trace, context: u32) -> u64 {
+    (trace.caches.iter())
+        .map(|row| match row {
+            poem_ir::CacheRow::Kv { planes, .. } => planes
+                .iter()
+                .sum::<u64>()
+                .saturating_mul(u64::from(context)),
+            poem_ir::CacheRow::State { slab, .. } => slab.iter().product::<u64>(),
+        })
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(4)
+}
+
 /// A layer's placement: the dispatch's table (`stride` i32 an expert) and
 /// the experts each rank's slots hold.
 #[derive(Clone)]

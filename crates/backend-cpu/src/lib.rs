@@ -714,8 +714,9 @@ fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
 /// The axes the cpu engine compiles `trace` at under `budgets`: its token
 /// budget and, where a reading reads a voxel axis, its voxel ladder, the
 /// ceiling stated (`max_voxels`) or fitted to the room `host` leaves its
-/// fires ([`poem_compiler::fit_voxels`], as every engine that carves no
-/// device store of its own fits it).
+/// fires beside its lanes' sequences ([`poem_compiler::fit_voxels_by`], as
+/// every engine that carves no device store of its own fits it), a fire
+/// priced as this engine's forward holds it ([`forward::held_bytes`]).
 ///
 /// # Errors
 ///
@@ -757,11 +758,22 @@ pub fn compile_axes_of(
             trace.name
         )
     })?;
-    let axes =
-        poem_compiler::fit_voxels(trace, axes, &poem_compiler::DeviceProfile::default(), room);
+    // the lanes' sequences beside the fire, each at the full context
+    let room = room.saturating_sub(
+        crate::forward::sequence_bytes(trace, budgets.max_context)
+            .saturating_mul(u64::from(max_lanes)),
+    );
+    let axes = poem_compiler::fit_voxels_by(
+        trace,
+        axes,
+        &poem_compiler::DeviceProfile::default(),
+        room,
+        |compiled, at| crate::forward::held_bytes(trace, compiled, at),
+    );
     tracing::info!(
         "the voxel rung derived: {} rows of the widest voxel value, {} clips a fire, fit {} \
-         MiB of the host beside {max_tokens} tokens",
+         MiB of the host (its values held as f32) beside {max_tokens} tokens and {max_lanes} \
+         lanes' sequences",
         axes.max_voxels(),
         axes.max_clips(),
         room >> 20

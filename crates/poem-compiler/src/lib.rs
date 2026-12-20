@@ -240,11 +240,23 @@ pub fn collectives_are_never_elided(compiled: &CompiledModel) -> bool {
 /// `budgets` with a voxel ceiling left to the load (`max_voxels` 0) fitted
 /// to `room`: the most rows of the widest voxel value whose arena it holds.
 #[must_use]
-pub fn fit_voxels(
+pub fn fit_voxels(trace: &Trace, budgets: Budgets, profile: &DeviceProfile, room: u64) -> Budgets {
+    fit_voxels_by(trace, budgets, profile, room, |compiled, _| {
+        compiled.arena.bytes
+    })
+}
+
+/// [`fit_voxels`], a fire's working set at a probed ceiling priced by
+/// `bytes` of its compiled plan and budgets: an engine that holds its
+/// values otherwise than the arena carves them prices them as it holds
+/// them.
+#[must_use]
+pub fn fit_voxels_by(
     trace: &Trace,
     mut budgets: Budgets,
     profile: &DeviceProfile,
     room: u64,
+    bytes: impl Fn(&CompiledModel, &Budgets) -> u64,
 ) -> Budgets {
     let Some(ladder) = budgets
         .voxels
@@ -259,7 +271,7 @@ pub fn fit_voxels(
             voxels: Some(ladder.clone().at(rows)),
             ..budgets.clone()
         };
-        compile_axes(trace, &at, profile).map_or(u64::MAX, |compiled| compiled.arena.bytes)
+        compile_axes(trace, &at, profile).map_or(u64::MAX, |compiled| bytes(&compiled, &at))
     });
     budgets.voxels = Some(ladder.at(fitted));
     budgets
