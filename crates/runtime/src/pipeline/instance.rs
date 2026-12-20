@@ -90,14 +90,60 @@ pub struct LaneFacts {
     pub switches: Vec<(String, String)>,
     pub group: Option<u32>,
     pub inputs: Vec<::engine::fire::InputFeed>,
+    /// The clips its voxel inputs carry.
+    pub clips: Vec<[u32; 3]>,
+    /// The patch its reading's token grid reads, where it reads one: what
+    /// links its token rows to its clips.
+    pub patch: Option<[u32; 3]>,
 }
 
 impl LaneFacts {
-    pub fn stamp(lanes: &[LaneFacts], req: &mut crate::engine::FireRequest) {
-        for (lane, facts) in req.lanes.iter_mut().zip(lanes) {
+    /// Stamps each lane's group, inputs and clips on `req`, whatever else
+    /// its rows are: one rule for every pass. A lane may embed tokens (or
+    /// read kv) and carry clips at once. Where its reading reads a token
+    /// grid, that grid lays a patch of its clips on each of its first token
+    /// rows, so the lane's rows must hold its clips' patches, and a lane
+    /// that does not is refused by name. A lane whose reading reads no
+    /// token grid (a text beside a picture it attends to by other means)
+    /// has rows and clips that state nothing of each other.
+    ///
+    /// # Errors
+    ///
+    /// A lane whose token grid lays more patches than it has rows.
+    pub fn stamp(lanes: &[LaneFacts], req: &mut crate::engine::FireRequest) -> Result<(), String> {
+        for (at, (lane, facts)) in req.lanes.iter_mut().zip(lanes).enumerate() {
             lane.group = facts.group;
             lane.inputs = facts.inputs.clone();
+            if facts.clips.is_empty() {
+                continue;
+            }
+            if let Some(p) = facts.patch {
+                let patches: u64 = (facts.clips.iter())
+                    .map(|clip| {
+                        (0..3)
+                            .map(|d| u64::from(clip[d] / p[d].max(1)))
+                            .product::<u64>()
+                    })
+                    .sum();
+                let rows = u64::from(lane.rows());
+                if patches > rows {
+                    return Err(format!(
+                        "lane {at} carries {rows} rows and its clips {:?} hold {patches} patches \
+                         of {p:?}; its reading's token grid lays a patch on each of the lane's \
+                         first rows, so the lane's rows hold its clips' patches",
+                        facts.clips
+                    ));
+                }
+            }
+            if !req.voxels.iter().any(|voxels| voxels.lane as usize == at) {
+                req.voxels.push(::engine::fire::StepVoxels {
+                    lane: at as u32,
+                    clips: facts.clips.clone(),
+                    payload: Vec::new(),
+                });
+            }
         }
+        Ok(())
     }
 }
 

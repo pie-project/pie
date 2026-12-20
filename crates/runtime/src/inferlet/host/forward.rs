@@ -1227,13 +1227,14 @@ impl ProcessCtx {
                          {ids} of them; one fire carries 1..={max_rows}"
                     )));
                 }
-                // A lane that embeds nothing counts its rows from its inputs.
+                // A lane that embeds nothing counts its rows from its inputs;
+                // one that embeds counts its tokens, and carries its clips.
                 let mut floats = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
                     if decls[at].embeds {
                         floats.push(FloatLane {
                             rows: 0,
-                            clips: Vec::new(),
+                            clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
                         });
                         continue;
                     }
@@ -1273,6 +1274,8 @@ impl ProcessCtx {
                     switches: decl.switches.clone(),
                     group: lane.group,
                     inputs: lane.inputs.iter().map(InputBinding::feed).collect(),
+                    clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
+                    patch: decl.patch,
                 })
                 .collect();
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls

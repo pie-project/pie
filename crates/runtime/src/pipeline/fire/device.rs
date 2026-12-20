@@ -377,7 +377,10 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         ..crate::engine::FireRequest::default()
     };
     rs_prepared.apply_to(&mut req);
-    stamp_lane_facts(ctx, &fwd, &mut req)?;
+    if let Err(reason) = stamp_lane_facts(ctx, &fwd, &mut req)? {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
+        return Ok(Err(reason));
+    }
     if wide {
         let p = ctx.resources().get(&fwd)?;
         let bound = &p.instance.program.bound;

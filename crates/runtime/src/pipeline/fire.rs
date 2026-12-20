@@ -1400,6 +1400,10 @@ pub(crate) mod lifecycle_tests;
 #[path = "fire/tests/static_admission_tests.rs"]
 mod static_admission_tests;
 
+#[cfg(test)]
+#[path = "fire/tests/mixed_lane_tests.rs"]
+mod mixed_lane_tests;
+
 /// A piece wider than the rung never waits on a rung that does not come:
 /// one of the held width fires at once, one wider asks its rise as a keyed
 /// demand, and a pass whose rise is short of free room fires at the rung

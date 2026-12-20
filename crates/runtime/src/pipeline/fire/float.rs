@@ -277,27 +277,19 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                 .into()
             })
             .collect(),
-        voxels: float
-            .lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, lane)| !lane.clips.is_empty())
-            .map(|(lane, float)| ::engine::fire::StepVoxels {
-                lane: lane as u32,
-                clips: float.clips.clone(),
-                payload: Vec::new(),
-            })
-            .collect(),
+        // (its clips are stamped with its lanes' facts, as every pass's are)
         ..crate::engine::FireRequest::default()
     };
-    // A stated mask is over each attention group's rows; a voxel lane's rows are its voxels.
+    // A stated mask is over each attention group's rows; a voxel lane's rows
+    // are its voxels, one that embeds tokens its tokens.
     let guest_indptr: Vec<u32> = std::iter::once(0)
         .chain(
             req.lanes
                 .iter()
                 .enumerate()
                 .scan(0u32, |at, (lane, fired)| {
-                    let rows = match float.lanes.get(lane).filter(|lane| !lane.clips.is_empty()) {
+                    let voxel = |lane: &&FloatLane| !lane.clips.is_empty() && lane.rows > 0;
+                    let rows = match float.lanes.get(lane).filter(voxel) {
                         Some(voxel) => voxel
                             .clips
                             .iter()
@@ -336,7 +328,9 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         }
         Err(error) => return Ok(Err(format!("pipeline: fire attention mask: {error}"))),
     }
-    stamp_lane_facts(ctx, &fwd, &mut req)?;
+    if let Err(refusal) = stamp_lane_facts(ctx, &fwd, &mut req)? {
+        return Ok(Err(refusal));
+    }
     let switched = Switched::of(ctx.resources().get(&fwd)?);
     req.single_token_mode = false;
     // A lane binding no state touches no state row.
