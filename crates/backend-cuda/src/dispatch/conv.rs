@@ -353,18 +353,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.group_norm")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.group_norm".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*weight), Some(*bias)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(*groups),
-                            poem_ir::BoundAttr::F32(*eps),
-                            poem_ir::BoundAttr::Bool(*silu),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("a group norm binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -401,6 +391,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = (groups, weight, bias, eps, silu);
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.group_norm",
                     })

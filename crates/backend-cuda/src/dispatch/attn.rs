@@ -52,12 +52,30 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, meta)
-            .map_err(|e| crate::kernels_cuda::Error::Backend {
+        self.try_attn_call(op, &call, meta)
+    }
+
+    /// `call` (an op's [`super::pack_call`]) on the loaded pack; `Ok(false)`
+    /// where none takes it.
+    #[cfg(feature = "device")]
+    fn try_attn_call(
+        &mut self,
+        op: &'static str,
+        call: &poem_ir::BoundCall,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        packs.try_dispatch_primitive(self, call, meta).map_err(|e| {
+            crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     /// Where a capturing lane's rows lie: its reader's, through the fire's
@@ -201,15 +219,11 @@ impl Run<'_> {
                     if q_t.rows == 0 || g_t.rows == 0 {
                         return Ok(());
                     }
-                    if self.try_attn_primitive(
+                    let call = super::pack_call::attn_call(op, &|v| self.tensor(v).rows)
+                        .expect("a channel attention binds a pack call");
+                    if self.try_attn_call(
                         OP,
-                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
-                        vec![Some(*o)],
-                        vec![
-                            poem_ir::BoundAttr::U32(*head_dim),
-                            poem_ir::BoundAttr::U32(q_t.rows),
-                            poem_ir::BoundAttr::U32(g_t.rows),
-                        ],
+                        &call,
                         crate::plugins::PrimitiveMeta {
                             grid_bases: [self.grid_base(*grid, *q), 0],
                             unwindowed: true,
@@ -243,30 +257,13 @@ impl Run<'_> {
                 {
                     let q_t = self.tensor(*q);
                     let g_t = self.tensor(*grid);
-                    let (chunk, left) = chunks.map_or((0, 0), |c| (c.size, c.left));
+                    let call = super::pack_call::attn_call(op, &|v| self.tensor(v).rows)
+                        .expect("a relative-position attention binds a pack call");
                     if q_t.rows > 0
                         && g_t.rows > 0
-                        && self.try_attn_primitive(
+                        && self.try_attn_call(
                             OP,
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*grid),
-                                Some(*rel_k),
-                                Some(*bias_u),
-                                Some(*bias_v),
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::F32(*base),
-                                poem_ir::BoundAttr::U32(chunk),
-                                poem_ir::BoundAttr::U32(left),
-                                poem_ir::BoundAttr::U32(q_t.rows),
-                                poem_ir::BoundAttr::U32(g_t.rows),
-                            ],
+                            &call,
                             crate::plugins::PrimitiveMeta {
                                 grid_bases: [self.grid_base(*grid, *q), 0],
                                 unwindowed: true,

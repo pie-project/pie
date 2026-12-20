@@ -17,6 +17,8 @@ mod linear;
 #[cfg(feature = "rocm")]
 #[path = "dispatch/hip/linear.rs"]
 mod linear;
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+pub(crate) mod pack_call;
 mod probe;
 mod region;
 mod sampling;
