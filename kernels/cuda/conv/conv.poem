@@ -480,7 +480,9 @@ def _group_norm(call, dev):
         return None
     if call.dtype("bias") != dtype.f32 or call.rows("bias") * call.cols("bias") != c:
         return None
-    if rows > 2147483647 // c:
+    # Rows are i32 in the grid, elements i64: the apply pass's blocks are
+    # what an x grid holds.
+    if (rows * c + 255) // 256 > 2147483647:
         return None
 
     splits = (rows + 255) // 256
