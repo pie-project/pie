@@ -1734,8 +1734,10 @@ def _voxel_attn(call, dev):
         return None
     if not call.attr("aligned16", False):
         return None
+    # A row a warp, each lane its `width / 32` columns in registers: a VAE
+    # mid block's single head is as wide as its channels (Qwen-Image's 1152).
     width = call.cols("q")
-    if width <= 0 or width > 1024 or width % 32 != 0:
+    if width <= 0 or width > 1536 or width % 32 != 0:
         return None
     if width <= 64:
         qpw = 8
