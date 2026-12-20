@@ -11,7 +11,7 @@ def transpose_reach(kernel, stride, pad):
     reads, over every phase `j`: `(front, back)`."""
     return ((kernel - 1 - pad) // stride, (stride - 1 + pad) // stride)
 
-def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None, output_padding = 0):
+def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None, output_padding = 0, causal = False):
     """A torch `ConvTranspose1d(c_in, c_out, kernel, stride, pad,
     output_padding = output_padding)` whose output is `stride` frames an
     input frame (`(T - 1)·stride - 2·pad + kernel + output_padding =
@@ -19,8 +19,14 @@ def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None
     each output frame reaches (`transpose_reach`) into `stride` phases a
     channel, shuffled into time. `s.w` is `[c_out · stride, c_in · taps]`
     (`importers/lib/vocoder.poem`'s `read_conv_transpose`), `s.bias` each
-    channel's bias a phase."""
-    if kernel - 2 * pad + output_padding != stride:
+    channel's bias a phase. `causal`: unpadded (`pad` 0), its trailing
+    `kernel - stride` frames trimmed so a frame reads only the past (a
+    streaming codec's transposed convolution): `(kernel - 1) // stride`
+    frames back, none ahead."""
+    if causal:
+        if pad != 0 or output_padding != 0 or kernel < stride:
+            fail("a causal transposed convolution is unpadded and no shorter than its stride: kernel {}, stride {}, padding {}, output padding {}".format(kernel, stride, pad, output_padding))
+    elif kernel - 2 * pad + output_padding != stride:
         fail("a transposed convolution of kernel {}, stride {}, padding {} and output padding {} is not {} frames an input frame: its output is (T - 1)·{} + {}, not {}·T".format(kernel, stride, pad, output_padding, stride, stride, kernel - 2 * pad + output_padding, stride))
     front, back = transpose_reach(kernel, stride, pad)
     taps = front + back + 1
