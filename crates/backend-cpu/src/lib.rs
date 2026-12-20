@@ -698,10 +698,16 @@ fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
 }
 
 /// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+///
+/// # Errors
+///
+/// The compiler's refusal of the model under this engine's budgets (one
+/// whose lanes read voxels, which no budget here states), by name: a model
+/// served with no lanes would answer every reading as empty.
 pub fn compile_trace_metadata(
     trace: &Trace,
     budgets: &engine::load::Budgets,
-) -> (poem_ir::LaneClasses, Vec<poem_ir::InputDecl>) {
+) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
     let max_lanes = budgets.max_lanes.max(1);
     let max_tokens = budgets.max_tokens.max(1);
     let mut b = poem_compiler::Budget {
@@ -718,22 +724,19 @@ pub fn compile_trace_metadata(
             .collect();
     }
     let axes = poem_compiler::Budgets::of(b);
-    let Ok(compiled) =
+    let compiled =
         poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
-    else {
-        return (poem_ir::LaneClasses::default(), Vec::new());
-    };
-    let Ok(exports) = poem_exec::feeds::class_outputs(
+            .map_err(|why| format!("the cpu engine does not compile `{}`: {why}", trace.name))?;
+    let exports = poem_exec::feeds::class_outputs(
         trace,
         &compiled,
         budgets.max_context.max(budgets.page_size.max(1)),
         budgets.page_size.max(1),
-    ) else {
-        return (poem_ir::LaneClasses::default(), Vec::new());
-    };
+    )
+    .map_err(|why| format!("the cpu engine reads no outputs of `{}`: {why}", trace.name))?;
     let classes = poem_exec::feeds::lane_classes(trace, &compiled, &exports);
     let inputs = poem_exec::feeds::Feeds::of(trace, &compiled).decls(trace, &compiled);
-    (classes, inputs)
+    Ok((classes, inputs))
 }
 
 impl Backend for CpuBackend {
@@ -842,7 +845,8 @@ impl Backend for CpuBackend {
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
 
-        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets);
+        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets)
+            .map_err(Error::Load)?;
         let facts = plan.request.trace.facts.clone();
         let owns_eta = plan.coord.owns_eta();
 
