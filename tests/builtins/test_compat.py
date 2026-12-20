@@ -822,6 +822,14 @@ def test_completions_prompt_logprobs(http: Http):
     assert rows[0] is None and len(rows) >= 2, rows
     for row in rows[1:]:
         assert any(entry["rank"] >= 1 for entry in row.values()), row
+    # Raw logits score a row by its logits: its logprobs shifted by one
+    # constant, the row's log-sum-exp.
+    body = {"prompt": prompt, "max_tokens": 1, "temperature": 0, "prompt_logprobs": 3}
+    _, _, text = http.post("/v1/completions", body)
+    _, _, raw = http.post("/v1/completions", {**body, "logprobs_mode": "raw_logits"})
+    for lp, logits in zip(json.loads(text)["choices"][0]["prompt_logprobs"][1:], json.loads(raw)["choices"][0]["prompt_logprobs"][1:]):
+        shifts = [logits[k]["logprob"] - lp[k]["logprob"] for k in lp if k in logits]
+        assert max(shifts) - min(shifts) < 0.1 and abs(shifts[0]) > 0.1, (lp, logits)
     # Scoring is opt-in: without it the shape is as before.
     status, _, text = http.post("/v1/completions", {"prompt": prompt, "max_tokens": 4, "echo": True})
     assert status == 200 and json.loads(text)["choices"][0]["logprobs"] is None, text
