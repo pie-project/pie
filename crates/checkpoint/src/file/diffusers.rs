@@ -49,9 +49,16 @@ fn index_path(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// `dir` holds a pipeline whose weights live in component folders. An index
+/// none of whose components has a folder of weights, beside a root
+/// `config.json` (DiffusionGemma's, whose `model` is the root checkpoint),
+/// is that root checkpoint's.
 #[must_use]
 pub fn is_pipeline(dir: &Path) -> bool {
-    dir.is_dir() && index_path(dir).is_some()
+    dir.is_dir()
+        && index_path(dir).is_some()
+        && !(dir.join("config.json").is_file()
+            && components(dir).is_ok_and(|found| found.is_empty()))
 }
 
 pub fn components(dir: &Path) -> Result<Vec<Component>, Error> {
