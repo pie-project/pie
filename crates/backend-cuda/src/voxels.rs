@@ -420,15 +420,39 @@ fn fits_alone(
     vol(out.map(u64::from)) <= (voxels * num).div_ceil(den)
 }
 
+/// Whether node `at` of `trace` computes over a row of `class`: its guard
+/// holds for a word of the class (which a guard stated before the program
+/// splits into readings does for every class, whichever needs it). Every
+/// node does over a class `classes` does not name.
+pub(crate) fn runs_over(
+    trace: &poem_ir::Trace,
+    classes: &poem_ir::ClassTable,
+    at: usize,
+    class: usize,
+) -> bool {
+    match (trace.nodes.get(at), classes.classes.get(class)) {
+        (Some(node), Some(class)) => class.words.iter().any(|&word| node.guard.holds(word)),
+        _ => true,
+    }
+}
+
 /// Whether every grid rule of `trace` its chain reaches from the fire's grid
 /// maps a clip of `extent`, within the share its planes are carved at, and
 /// every tiling pads the clip it reaches within its share: the clips a fire
-/// passes [`check_grid_rules`] with.
-pub(crate) fn maps_clip(trace: &poem_ir::Trace, extent: [u32; 3]) -> bool {
+/// passes [`check_grid_rules`] with. Only the nodes `runs` keeps (by their
+/// index) are rules: a class's own, where a block is a class's.
+pub(crate) fn maps_clip(
+    trace: &poem_ir::Trace,
+    runs: &dyn Fn(usize) -> bool,
+    extent: [u32; 3],
+) -> bool {
     use poem_ir::{Conv, Operation};
 
     let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-    trace.nodes.iter().all(|node| {
+    trace.nodes.iter().enumerate().all(|(at, node)| {
+        if !runs(at) {
+            return true;
+        }
         if let Operation::Conv(
             Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
         ) = &node.op
