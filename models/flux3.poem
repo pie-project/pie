@@ -45,39 +45,30 @@ def parallel_stream(dim, head_dim, inter, theta):
         ff_out = linear(inter, dim, group = "proj"),
     )
 
-    def forward(s, x, mod, lanes, positions, attention = None):
+    def forward(s, x, mod, lanes, positions, attention):
         h = modulate(layernorm_no_scale(x, eps), mod.scale_shift, lanes, "scale_shift")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, rope_dims, thetas, "interleaved", head_dim, head_dim)
         v = s.v(h)
         ff = s.ff_out(glu(s.ff_in(h), gating.swiglu(), inter))
-        if attention != None:
-            o = attention(q, k, v)
-            return gated_residual_add(x, mod.gate, residual_add(s.out(o), ff), lanes)
-        return (q, k, v, ff)
+        return gated_residual_add(x, mod.gate, residual_add(s.out(attention(q, k, v)), ff), lanes)
 
     return module(s, forward)
 
 def early_block(c):
-    """FLUX.3 early parallel triple-stream block (`txt`, `image`, `image_cond`)."""
+    """FLUX.3 early parallel triple-mode block (`txt`, `image`, `image_cond`):
+    each mode its own stream, attending within itself."""
     s = struct(
         img = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
         cond = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
         txt = parallel_stream(c.dim, c.head_dim, c.inter, c.rope_theta),
     )
 
-    def forward(s, carried, mod_txt, mod_img, mod_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, text, image, attention):
+    def forward(s, carried, mod_txt, mod_img, mod_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, modes):
         txt, img, cond = carried
-        tq, tk, tv, tff = s.txt(txt, mod_txt, lanes_txt, pos_txt)
-        iq, ik, iv, iff = s.img(img, mod_img, lanes_img, pos_img)
-        cq, ck, cv, cff = s.cond(cond, mod_cond, lanes_cond, pos_cond)
-        o = attention(merge([tq, iq, cq]), merge([tk, ik, ck]), merge([tv, iv, cv]))
-        o_txt = o.on(text)
-        o_vis = o.on(~text)
-        o_img, o_cond = o_vis.on(image), o_vis.on(~image)
-        txt = gated_residual_add(txt, mod_txt.gate, residual_add(s.txt.out(o_txt), tff), lanes_txt)
-        img = gated_residual_add(img, mod_img.gate, residual_add(s.img.out(o_img), iff), lanes_img)
-        cond = gated_residual_add(cond, mod_cond.gate, residual_add(s.cond.out(o_cond), cff), lanes_cond)
+        txt = s.txt(txt, mod_txt, lanes_txt, pos_txt, modes.txt)
+        img = s.img(img, mod_img, lanes_img, pos_img, modes.img)
+        cond = s.cond(cond, mod_cond, lanes_cond, pos_cond, modes.cond)
         return (txt, img, cond)
 
     return module(s, forward)
@@ -135,20 +126,28 @@ def denoiser(c):
         computed = merge([cells.on(~reference), ops.gather.concat_cols([thw_ref, l_ref])])
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", rope_axes), computed.on(~given)])
 
-        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        def attention_within(rows):
+            """Attention among `rows` alone, each picture's apart."""
+            g = struct(perm = rows.row_permutation(), csr = rows.group_indptr())
 
-        def attention(q, k, v):
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, joint.perm),
-                ops.gather.pack_rows(k, joint.perm),
-                ops.gather.pack_rows(v, joint.perm),
-                joint.csr,
-                joint.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-            return ops.gather.unpack_rows(o, joint.perm)
+            def attention(q, k, v):
+                o = ops.attn.ragged(
+                    ops.gather.pack_rows(q, g.perm),
+                    ops.gather.pack_rows(k, g.perm),
+                    ops.gather.pack_rows(v, g.perm),
+                    g.csr,
+                    g.csr,
+                    hd,
+                    sm_scale,
+                    group_block_diagonal(),
+                )
+                return ops.gather.unpack_rows(o, g.perm)
+
+            return attention
+
+        # The early blocks attend within each mode, the single blocks across all.
+        attention = attention_within(arm)
+        modes = struct(txt = attention_within(txt_in), img = attention_within(img_in), cond = attention_within(cond_in))
 
         def split_mod(m):
             ss, g = ops.gather.split_cols(m, 2 * dim)
@@ -187,7 +186,7 @@ def denoiser(c):
         cond = s.x_embed_cond(ops.conv.patchify(cond_lat, cond_in.grid(), patch, cond_in.token_grid(patch)))
 
         for b in s.early:
-            txt, img, cond = b((txt, img, cond), em_txt, em_img, em_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, text, image, attention)
+            txt, img, cond = b((txt, img, cond), em_txt, em_img, em_cond, lanes_txt, lanes_img, lanes_cond, pos_txt, pos_img, pos_cond, modes)
         x = merge([txt, img, cond])
         for b in s.single:
             x = b(x, mod_single, lanes, positions, attention)
@@ -343,8 +342,8 @@ def flux3(c, kv = dtype.bf16):
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     # The release's denoiser (diffusers' `Flux3Transformer2DModel`) embeds its text
-    # and references at timestep 0, attends within each mode alone in its early
-    # blocks, and reads its prompt's padding; this one does none of these yet.
+    # and references at timestep 0 and reads its prompt's padding; this one does
+    # neither yet.
     return program(
         s,
         forward,
