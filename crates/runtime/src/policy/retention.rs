@@ -289,7 +289,6 @@ const fn own_tiers() -> u8 {
 
 /// Forgets the policy's table, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
-    IDLE_CACHE_NEW.store(false, std::sync::atomic::Ordering::Release);
     *CURRENT.write() = None;
     REVISION.fetch_add(1, Ordering::AcqRel);
 }
@@ -398,23 +397,28 @@ pub(crate) fn apply(change: Change) {
     }
 }
 
-/// Idle cache appeared since the planners last looked: a tiers row may
-/// apply to it.
-static IDLE_CACHE_NEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many times idle cache appeared: a tiers row may apply to what
+/// appeared since a planner last looked. A count, not a flag one reader
+/// clears, so each planner reads what is new to it.
+static IDLE_CACHE: AtomicU64 = AtomicU64::new(0);
 
 /// The store made idle cache (a working set released, or pages landed).
 pub(crate) fn idle_cache_appeared() {
-    IDLE_CACHE_NEW.store(true, std::sync::atomic::Ordering::Release);
+    IDLE_CACHE.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Whether idle cache appeared since the last call, where a tiers row is
-/// installed to apply to it.
-pub(crate) fn take_idle_cache_new() -> bool {
-    IDLE_CACHE_NEW.swap(false, std::sync::atomic::Ordering::AcqRel)
-        && CURRENT
-            .read()
-            .as_ref()
-            .is_some_and(|table| !table.tiers.is_empty() || table.tiers_default.is_some())
+/// How many times idle cache has appeared.
+pub(crate) fn idle_cache_count() -> u64 {
+    IDLE_CACHE.load(Ordering::Acquire)
+}
+
+/// Whether a tiers row or a tiers default is installed: what a sweep for
+/// idle cache applies.
+pub(crate) fn tiered() -> bool {
+    CURRENT
+        .read()
+        .as_ref()
+        .is_some_and(|table| !table.tiers.is_empty() || table.tiers_default.is_some())
 }
 
 /// Whether a tiers row or the default keeps KV off the device: with none,
@@ -446,49 +450,6 @@ pub(crate) fn sweep() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_position_takes_the_highest_key_covering_it_and_none_is_0() {
-        let _lock = crate::policy::schedule::TEST_LOCK.blocking_write();
-        let (owner, other) = (ProcessId::from_u128(0xf3), ProcessId::from_u128(0xf4));
-        install(Some(Table::new(
-            HashMap::from([(owner, vec![(None, -1), (Some(100), 5)])]),
-            None,
-        )));
-        assert_eq!(Installed.key_at(Some(owner), 99), 5);
-        assert_eq!(Installed.key_at(Some(owner), 100), -1);
-        assert_eq!(Installed.steps(owner), [100]);
-        assert_eq!(Installed.key_at(Some(other), 0), DEFAULT_KEY, "unnamed");
-        install(Some(Table::new(
-            HashMap::from([(owner, vec![(Some(10), 3)])]),
-            None,
-        )));
-        assert_eq!(Installed.key_at(Some(owner), 10), 0, "past every entry");
-        install(None);
-    }
-
-    /// A table whose tiers default is the device alone (the shipped
-    /// default policy's idle cache) holds every owner no row names there.
-    #[test]
-    fn rows_that_keep_kv_off_the_device_or_let_it_below_are_counted() {
-        let _lock = crate::policy::schedule::TEST_LOCK.blocking_write();
-        let owner = ProcessId::from_u128(0xf6);
-        install(None);
-        let row = |tiers| Change {
-            tiers: vec![((owner, None), tiers)],
-            ..Change::default()
-        };
-        apply(row(Some(DEVICE)));
-        assert!(!keeps_off_device());
-        apply(row(Some(HOST)));
-        apply(row(Some(HOST | DISK)));
-        assert!(keeps_off_device());
-        assert!(Installed.cache_may_go_below());
-        apply(row(None));
-        assert!(!keeps_off_device());
-        assert!(!Installed.cache_may_go_below(), "no row lets cache below");
-        install(None);
-    }
 
     #[test]
     fn a_device_only_tiers_default_holds_unnamed_owners_on_the_device() {

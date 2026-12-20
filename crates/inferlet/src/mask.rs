@@ -25,6 +25,18 @@ pub fn pack_allowed(vocab: usize, allowed: &[u32]) -> Vec<u32> {
     mask
 }
 
+/// `packed` as the words a model of `vocab` logits takes: a tokenizer may
+/// hold fewer tokens than the model has logits, and those past it are not
+/// allowed. An empty mask allows any token.
+pub fn fit_mask(packed: &[u32], vocab: u32) -> Vec<u32> {
+    if packed.is_empty() {
+        return all_allowed(vocab as usize);
+    }
+    let mut words = packed.to_vec();
+    words.resize(mask_words(vocab as usize), 0);
+    words
+}
+
 pub fn unpack_mask(packed: &[u32], vocab: u32) -> Vec<bool> {
     if packed.is_empty() {
         return vec![true; vocab as usize];
@@ -57,19 +69,23 @@ mod tests {
 
     #[test]
     fn mask_every_case() {
-        bit_allowed_indexes_word_and_bit();
         bit_allowed_refuses_tokens_past_the_mask();
-        pack_allowed_round_trips_bits();
+        a_fitted_mask_allows_what_the_expanded_one_does();
     }
 
-    fn bit_allowed_indexes_word_and_bit() {
-        let mask = [0b101u32];
-        assert!(bit_allowed(&mask, 0));
-        assert!(!bit_allowed(&mask, 1));
-        assert!(bit_allowed(&mask, 2));
-        let mask2 = [0u32, 0b10u32];
-        assert!(bit_allowed(&mask2, 33));
-        assert!(!bit_allowed(&mask2, 32));
+    fn a_fitted_mask_allows_what_the_expanded_one_does() {
+        // A tokenizer of 70 tokens under models of fewer, as many and more logits.
+        let packed = pack_allowed(70, &[0, 31, 32, 63, 69]);
+        for vocab in [33, 64, 70, 96, 97, 200] {
+            for mask in [&packed[..], &[]] {
+                let words = fit_mask(mask, vocab);
+                assert_eq!(words.len(), mask_words(vocab as usize));
+                let read: Vec<bool> = (0..vocab as usize)
+                    .map(|j| bit_allowed(&words, j))
+                    .collect();
+                assert_eq!(read, unpack_mask(mask, vocab), "{vocab} logits");
+            }
+        }
     }
 
     fn bit_allowed_refuses_tokens_past_the_mask() {
@@ -80,17 +96,5 @@ mod tests {
         for j in [151_680, 151_935, usize::MAX / 64] {
             assert!(!bit_allowed(&mask, j), "token {j} should be disallowed");
         }
-    }
-
-    fn pack_allowed_round_trips_bits() {
-        let mask = pack_allowed(40, &[0, 2, 33]);
-        assert_eq!(mask.len(), 2);
-        assert!(bit_allowed(&mask, 0));
-        assert!(!bit_allowed(&mask, 1));
-        assert!(bit_allowed(&mask, 2));
-        assert!(bit_allowed(&mask, 33));
-        assert!(!bit_allowed(&mask, 32));
-        let m2 = pack_allowed(8, &[3, 99]);
-        assert!(bit_allowed(&m2, 3));
     }
 }

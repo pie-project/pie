@@ -1,0 +1,10 @@
+# backend-cerebras's lib tests that plan flux2-mini whole: past what the
+# regular CI runner holds beside the rest, so `ci.yml` skips them and
+# `cerebras.yml` runs them. One libtest name filter (a substring) a line.
+flux
+the_row_lines_windows_open_when_rebound
+an_attention_with_no_row_ordering_point_is_a_window
+the_column_lines_windows_open_unless_the_attentions_alternate
+a_decode_readings_state_moves_with_it
+blocks_that_share_a_pe_are_refused
+the_pinned_placement_is_the_stream_program

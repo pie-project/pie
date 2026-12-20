@@ -7,7 +7,7 @@
 //! - `Binding::Pack(_)` -> Tier-1 `.poem` `configure(call, dev)` + NVRTC/HIPRTC
 //!   JIT plan or Tier-2 `.so` escape hatch via [`crate::plugins::LoadedPacks`].
 //!
-//! Zero legacy `try_pack_cover` arms exist here; returning `Ok(false)` lets
+//! Returning `Ok(false)` lets
 //! `poem_exec::fire::walk` automatically descend the laminar `Cover` tree to
 //! child covers or Layer-0 Reference Floor primitive leaves.
 

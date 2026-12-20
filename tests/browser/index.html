@@ -19,10 +19,10 @@
 <fieldset>
   <legend>1. Model</legend>
   <label for="model">artifact URL</label>
-  <input id="model" type="text" value="models/qwen--qwen3-5-0-8b.qwen35-d0-8b-u4g64-kv-bf16.wgpu.zt">
+  <input id="model" type="text" value="models/qwen--qwen3-5-0-8b.qwen35_d0p8b.wgpu.zt">
   <br>
   <label for="config">engine config</label>
-  <input id="config" type="text" value='budget_device = "1GiB"'>
+  <input id="config" type="text" value='budget_device = "2GiB"'>
   <br>
   <button id="boot">Load model and boot</button>
   <progress id="progress" value="0" max="1"></progress>
@@ -55,7 +55,7 @@
 
 <script type="module">
   import * as pie from "../../packages/javascript/server-web/dist/pie.mjs";
-  import { connect, run as runProcess } from "./harness.mjs";
+  import { connect, run as runProcess, packagesOf } from "./harness.mjs";
 
   const $ = (id) => document.getElementById(id);
   const log = (s) => { $("log").textContent += s + "\n"; console.log(s); };
@@ -92,6 +92,13 @@
 
   function configToml() {
     const lines = $("config").value.split(",").map((s) => s.trim()).filter(Boolean);
+    // `arch` and `args` (JSON): the architecture the artifact was imported
+    // for; `packages` (JSON): the poem files it is served over.
+    if (params.get("arch")) lines.push(`arch = ${JSON.stringify(params.get("arch"))}`);
+    if (params.get("args")) {
+      const args = Object.entries(JSON.parse(params.get("args")));
+      lines.push(`args = { ${args.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")} }`);
+    }
     return lines.join("\n") + "\n";
   }
 
@@ -111,7 +118,7 @@
         $("progress").value = total ? Math.min(1, got / total) : 0;
         const verb = from === "cache" ? "serving model ranges from the cache" : "serving model ranges";
         $("boot-status").textContent = `${verb}… ${(got / 1048576).toFixed(0)} MiB`;
-      });
+      }, await packagesOf(params));
       log(`model from ${source}`);
       log(`booted in ${(performance.now() - t1).toFixed(0)} ms: ${JSON.stringify(summary)}`);
       log(`wasm memory: ${((await pie.memoryBytes()) / 1048576).toFixed(0)} MiB`);

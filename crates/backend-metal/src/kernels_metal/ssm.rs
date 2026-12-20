@@ -716,6 +716,259 @@ pub fn gated_delta(
     )
 }
 
+/// The gated delta product (`householder` updates a row, Gated
+/// DeltaProduct): a lane a row of `qkv` where `qkv.indptr` is `None` (a
+/// decode step), else each lane's rows in order, over the plain bank,
+/// landing the state as of each of `snapshots`' rows in its slot too. Its
+/// row is `[q | householder k a key head | householder v a value head]`,
+/// its gates `[g | householder beta a value head]`.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product(
+    ctx: &Ctx<'_>,
+    qkv: Tensor,
+    indptr: Option<Tensor>,
+    gates: Tensor,
+    state: &RecurrentPool,
+    dims: (u32, u32, u32, u32, u32),
+    y: Tensor,
+    snapshots: Option<Snapshots>,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.gated_delta";
+    let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gdn_product_bfloat16" });
+    let n = product_shape(OP, qkv, gates, y, dims)?;
+    let (k_heads, v_heads, k_dim, v_dim, _) = dims;
+    let (lanes, rowwise, indptr) = match indptr {
+        Some(indptr) => (
+            requests(OP, RaggedTensor { data: qkv, indptr })?,
+            0i32,
+            indptr,
+        ),
+        None => (nonzero(OP, "rows", qkv.rows)?, 1i32, gates),
+    };
+    let [snaps, lane0] = snapshot_args(ctx, OP, snapshots.filter(|_| rowwise == 0))?;
+    ctx.fire(
+        Fire::at("ssm/gated_delta.metal", entry).apply(recurrence_grid(v_heads, lanes)),
+        &[
+            qkv.arg(),
+            indptr.arg(),
+            gates.arg(),
+            state.state.arg_mut(),
+            state.slots.arg(),
+            y.arg_mut(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            rowwise.arg(),
+            state.segments.arg(),
+            snaps,
+            lane0,
+        ],
+    )
+}
+
+/// The gated delta product's shapes checked against its rows (`y` and
+/// `gates` as many as `qkv`'s): the updates a row.
+fn product_shape(
+    op: &'static str,
+    qkv: Tensor,
+    gates: Tensor,
+    y: Tensor,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+) -> Result<u32, Error> {
+    dtype_dispatch!(op, gates.dtype, { F32 => () });
+    dtype_dispatch!(op, y.dtype, { F32 => () });
+    nonzero(op, "the key heads this statement states", k_heads)?;
+    nonzero(op, "the value heads this statement states", v_heads)?;
+    nonzero(op, "the key head width this statement states", k_dim)?;
+    nonzero(op, "the value head width this statement states", v_dim)?;
+    let n = nonzero(op, "the updates a row this statement states", householder)?;
+    if !v_heads.is_multiple_of(k_heads) {
+        return Err(refuse(
+            op,
+            format!("the {v_heads} value heads are not a whole number of the {k_heads} key heads"),
+        ));
+    }
+    head_width(op, k_dim, "the key head width")?;
+    let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width);
+    let row = widths(k_heads, k_dim) * u64::from(1 + n) + widths(v_heads, v_dim) * u64::from(n);
+    if u64::from(qkv.width) != row
+        || u64::from(gates.width) != widths(v_heads, 1 + n)
+        || u64::from(y.width) != widths(v_heads, v_dim)
+        || gates.rows != qkv.rows
+        || y.rows != qkv.rows
+    {
+        return Err(refuse(
+            op,
+            format!(
+                "rows of {} `q k v`, {} gates and {} outputs, where {n} updates a row of \
+                 {k_heads} key heads of {k_dim} and {v_heads} value heads of {v_dim} read \
+                 {row}, {} and {}",
+                qkv.width,
+                gates.width,
+                y.width,
+                widths(v_heads, 1 + n),
+                widths(v_heads, v_dim)
+            ),
+        ));
+    }
+    Ok(n)
+}
+
+/// The planes a buffering fire's gated delta product lands its own rows'
+/// keys and corrected values in, laid by the fire's rows
+/// ([`gated_delta_product_committed`]): the raw keys (`householder` a key
+/// head, bf16) and `u` (`householder` a value head, f32).
+#[derive(Clone, Copy, Debug)]
+pub struct ProductPlanes {
+    pub keys: Tensor,
+    pub u: Tensor,
+}
+
+/// The gated delta product over a buffering fire's extended rows (each
+/// lane's carried rows, re-stepped from their convolved `q k v` and their
+/// buffered gates, then its own): the state stored as it stands after each
+/// lane's commit and as of each of `snapshots`' rows, `work` a lane's state
+/// as it steps; each own row's keys and `u` landed in `planes` at its own
+/// row, for the fire to scatter into its buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product_committed(
+    ctx: &Ctx<'_>,
+    qkv: Tensor,
+    indptr: Tensor,
+    committed: &Committed,
+    gates: Tensor,
+    state: &RecurrentPool,
+    work: Tensor,
+    dims: (u32, u32, u32, u32, u32),
+    y: Tensor,
+    planes: ProductPlanes,
+    snapshots: Option<Snapshots>,
+) -> Result<(), Error> {
+    const OP: &str = "ssm.gated_delta_committed";
+    let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gdn_product_committed_bfloat16" });
+    let n = product_shape(OP, qkv, gates, y, dims)?;
+    let (k_heads, v_heads, k_dim, v_dim, _) = dims;
+    dtype_dispatch!(OP, planes.keys.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, planes.u.dtype, { F32 => () });
+    let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width) * u64::from(n);
+    if u64::from(planes.keys.width) != widths(k_heads, k_dim)
+        || u64::from(planes.u.width) != widths(v_heads, v_dim)
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "planes of {} keys and {} corrected values a row, where {n} updates a row of \
+                 {k_heads} key heads of {k_dim} and {v_heads} value heads of {v_dim} land {} \
+                 and {}",
+                planes.keys.width,
+                planes.u.width,
+                widths(k_heads, k_dim),
+                widths(v_heads, v_dim)
+            ),
+        ));
+    }
+    let head = u64::from(k_dim) * u64::from(v_dim);
+    if u64::from(work.width) < u64::from(v_heads) * head {
+        return Err(refuse(
+            OP,
+            format!(
+                "a lane's work of {} floats, where its {v_heads} heads of {k_dim} by {v_dim} \
+                 take {}",
+                work.width,
+                u64::from(v_heads) * head
+            ),
+        ));
+    }
+    let lanes = committed_lanes(OP, indptr)?;
+    let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
+    ctx.fire(
+        Fire::at("ssm/gated_delta.metal", entry).apply(recurrence_grid(v_heads, lanes)),
+        &[
+            qkv.arg(),
+            indptr.arg(),
+            committed.replay.arg(),
+            committed.commit.arg(),
+            committed.slots.arg(),
+            stated(OP, committed.lane0)?.arg(),
+            gates.arg(),
+            state.state.arg_mut(),
+            work.arg_mut(),
+            y.arg_mut(),
+            planes.keys.arg_mut(),
+            planes.u.arg_mut(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            snaps,
+            lane0,
+            state.segments.arg(),
+        ],
+    )
+}
+
+/// Each beam group's gated-delta-product fold before the layer's step
+/// (`gdn_product_group_fold`): the rows every live beam shares, read
+/// through the group's first lane's page table row from its buffered
+/// gates, keys and `u`, for the groups whose lane lies in this window
+/// (`lane0`, `lanes`).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product_group_fold(
+    ctx: &Ctx<'_>,
+    folds: GroupFolds,
+    (lane0, lanes): (u32, u32),
+    slots: Tensor,
+    [gates, keys, u]: [Paged; 3],
+    state: &RecurrentPool,
+    (k_heads, v_heads, k_dim, v_dim, householder): (u32, u32, u32, u32, u32),
+) -> Result<(), Error> {
+    const OP: &str = "ssm.gated_delta_group_fold";
+    if folds.count == 0 {
+        return Ok(());
+    }
+    nonzero(OP, "the key heads this statement states", k_heads)?;
+    let v_heads = nonzero(OP, "the value heads this statement states", v_heads)?;
+    nonzero(OP, "the value head width this statement states", v_dim)?;
+    let n = nonzero(OP, "the updates a row this statement states", householder)?;
+    if !v_heads.is_multiple_of(k_heads) {
+        return Err(refuse(
+            OP,
+            format!("the {v_heads} value heads are not a whole number of the {k_heads} key heads"),
+        ));
+    }
+    head_width(OP, k_dim, "the key head width")?;
+    ctx.fire(
+        Fire::at("ssm/gated_delta.metal", "gdn_product_group_fold_bfloat16")
+            .apply(Grid::of([SCAN_WIDTH, v_heads, 1], [SCAN_WIDTH, 1, 1])),
+        &[
+            folds.table.arg(),
+            stated(OP, lane0)?.arg(),
+            stated(OP, lanes)?.arg(),
+            slots.arg(),
+            state.state.arg_mut(),
+            stated(OP, k_heads)?.arg(),
+            stated(OP, v_heads)?.arg(),
+            stated(OP, k_dim)?.arg(),
+            stated(OP, v_dim)?.arg(),
+            stated(OP, n)?.arg(),
+            gates.slab.arg_mut(),
+            gates.pages.arg(),
+            gates.page_tokens.arg(),
+            gates.page_bytes.arg(),
+            gates.row_bytes.arg(),
+            keys.slab.arg_mut(),
+            keys.row_bytes.arg(),
+            u.slab.arg_mut(),
+            u.row_bytes.arg(),
+            state.segments.arg(),
+            gates.page_ints.arg(),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_chunked(
     ctx: &Ctx<'_>,

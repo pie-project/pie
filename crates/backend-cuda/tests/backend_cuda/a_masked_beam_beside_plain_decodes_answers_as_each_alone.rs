@@ -241,8 +241,7 @@ fn serve(graphs: Graphs) {
 
 #[test]
 fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     serve(Graphs::Off);
@@ -261,8 +260,7 @@ fn a_maskless_lane_answers_through_the_masked_arms_as_through_the_plain_ones() {
 }
 
 fn maskless_through_masked_arms(lanes: u32) {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let serve = |mask: bool| -> Vec<Vec<f32>> {

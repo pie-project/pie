@@ -44,6 +44,14 @@ fn read_seat(
 impl Run<'_> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
+            Ssm::GatedDelta { householder, .. } if *householder > 1 => {
+                Err(crate::lower::stablehlo::Error::Backend {
+                    op: "ssm.gated_delta",
+                    detail: format!(
+                        "{householder} updates a row (a gated delta product): this backend steps one"
+                    ),
+                })
+            }
             Ssm::Mamba2 {
                 xbc,
                 dt,
@@ -189,6 +197,7 @@ impl Run<'_> {
                 k_dim,
                 v_dim,
                 y,
+                ..
             } if self.rs_seat().is_some() => {
                 const OP: &str = "ssm.gated_delta_committed";
                 let seat = self.rs_seat().expect("guarded");

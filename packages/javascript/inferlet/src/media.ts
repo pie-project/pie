@@ -1,11 +1,12 @@
 // Multimodal input — `pie:inferlet/media`.
 //
-// The inferlet hands the host raw encoded bytes (`Image.fromBytes` for
-// PNG/JPEG, `Video.fromBytes` for animated GIF, `Audio.fromBytes` for WAV)
-// and the host decodes + preprocesses per the bound model. A span enters the
-// sequence as the token run its handle answers, and the handle crosses again
-// beside the tokens (`fwd.media(0, [img])`).
+// The host decodes and resamples (`Frames.decode`, `resize`, `crop`) and
+// cuts a still a driver laid out into the bound model's patches
+// (`Image.fromFrames`); what size a family reads a still at, and the tokens
+// its run is spelled with, are the driver's. The handle crosses again beside
+// the tokens at its run's offset (`fwd.media(0, [[offset, img]])`).
 
+import * as _blob from 'pie:inferlet/blob@0.3.0';
 import * as _media from 'pie:inferlet/media@0.3.0';
 import type * as _frames from 'pie:inferlet/frames@0.3.0';
 
@@ -35,22 +36,15 @@ export class Image {
   /** @internal */
   constructor(readonly handle: _media.Image) {}
 
-  static fromBytes(data: Uint8Array): Image {
-    return new Image(wit('image', () => _media.Image.fromBytes(data)));
-  }
-
-  /** One picture a process made or a client uploaded, with no codec between. */
+  /** One still, cut as it is: a size the bound model's patches and blocks do not divide is refused. */
   static fromFrames(frames: { readonly handle: _frames.Frames }): Image {
     return new Image(wit('image', () => _media.Image.fromFrames(frames.handle)));
   }
 
-  /** The placeholder run this span enters the sequence as. */
-  tokens(): Uint32Array {
-    return this.handle.tokens();
-  }
   digest(): Uint8Array {
     return this.handle.digest();
   }
+  /** The rows of the span's run. */
   tokenCount(): number {
     return this.handle.tokenCount();
   }
@@ -60,57 +54,31 @@ export class Image {
   grid(): MergedGrid {
     return this.handle.grid();
   }
-  prefixTokens(): Uint32Array {
-    return this.handle.prefixTokens();
-  }
-  suffixTokens(): Uint32Array {
-    return this.handle.suffixTokens();
-  }
 }
 
 export class Audio {
   /** @internal */
   constructor(readonly handle: _media.Audio) {}
 
-  static fromBytes(data: Uint8Array): Audio {
-    return new Audio(wit('audio', () => _media.Audio.fromBytes(data)));
+  /** Encoded audio (WAV), decoded on the host; a blob where it is. */
+  static decode(data: Uint8Array | _blob.Blob): Audio {
+    const blob = data instanceof Uint8Array ? _blob.Blob.fromBytes(data, '') : data;
+    return new Audio(wit('audio', () => _media.Audio.decode(blob)));
   }
 
-  tokens(): Uint32Array {
-    return this.handle.tokens();
-  }
   digest(): Uint8Array {
     return this.handle.digest();
   }
-  tokenCount(): number {
-    return this.handle.tokenCount();
+  /** Its log-mel bands. */
+  mels(): number {
+    return this.handle.mels();
   }
-  positionSpan(): number {
-    return this.handle.positionSpan();
+  /** Its log-mel frames, one a hop. */
+  frames(): number {
+    return this.handle.frames();
   }
-  prefixTokens(): Uint32Array {
-    return this.handle.prefixTokens();
-  }
-  suffixTokens(): Uint32Array {
-    return this.handle.suffixTokens();
-  }
-}
-
-export class Video {
-  /** @internal */
-  constructor(readonly handle: _media.Video) {}
-
-  static fromBytes(data: Uint8Array, maxFrames: number): Video {
-    return new Video(wit('video', () => _media.Video.fromBytes(data, maxFrames)));
-  }
-
-  frameCount(): number {
-    return this.handle.frameCount();
-  }
-  frame(index: number): Image {
-    return new Image(wit(`video frame ${index}`, () => this.handle.frame(index)));
-  }
-  timestamp(index: number): number {
-    return this.handle.timestamp(index);
+  /** Its length in seconds. */
+  seconds(): number {
+    return this.handle.seconds();
   }
 }

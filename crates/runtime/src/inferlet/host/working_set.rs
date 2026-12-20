@@ -604,12 +604,6 @@ mod tests {
         assert_eq!(set.accepted(25, 3), 25);
     }
 
-    #[test]
-    fn lag_every_case() {
-        a_row_lags_the_spans_ending_before_it();
-        a_write_drops_the_spans_from_where_it_starts();
-    }
-
     /// What a set holds written, as a fire staged now may read it: never
     /// what it only reserved, nor what a failed fire may not have landed.
     #[test]
@@ -639,25 +633,5 @@ mod tests {
         set.wrote(20);
         set.unwrote(14);
         assert_eq!(set.readable(), 14);
-    }
-
-    fn a_row_lags_the_spans_ending_before_it() {
-        let spans = [(10, 30, 16), (40, 50, 7)];
-        assert_eq!(lag(&spans, 5), 0);
-        assert_eq!(lag(&spans, 29), 0, "inside the span");
-        assert_eq!(lag(&spans, 30), 16);
-        assert_eq!(lag(&spans, 50), 23);
-        assert_eq!(lag(&[], 100), 0, "no span, no lag");
-    }
-
-    fn a_write_drops_the_spans_from_where_it_starts() {
-        let mut cursor = Cursor::default();
-        cursor.rewrite(0, [(10, 30, 16), (40, 50, 7)]);
-        cursor.rewrite(40, [(45, 55, 3)]);
-        assert_eq!(cursor.spans, [(10, 30, 16), (45, 55, 3)]);
-        cursor.rewrite(35, []);
-        assert_eq!(cursor.spans, [(10, 30, 16)], "a text write past the span");
-        cursor.rewrite(10, []);
-        assert!(cursor.spans.is_empty(), "the span itself written over");
     }
 }

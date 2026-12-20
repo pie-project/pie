@@ -17,8 +17,7 @@ const SIZES: [usize; 4] = [4 << 10, 64 << 10, 1_986_560, 4 << 20];
 
 #[test]
 fn a_closed_contexts_kept_memory_serves_the_next() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let (done, finished) = mpsc::channel();

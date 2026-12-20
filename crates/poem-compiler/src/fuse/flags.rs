@@ -85,6 +85,7 @@ flags! {
     Sink = "fuse.sink" => "fused.sink",
     SinkRows = "fuse.sink_rows" => "fused.sink_rows",
     PoolAttention = "fuse.pool_attention" => "fused.pool_attention",
+    PoolAttentionFloored = "fuse.pool_attention_floored" => "fused.pool_attention_floored",
     MlaPrefillExpanded = "fuse.mla_prefill_expanded" => "fused.mla_prefill_expanded",
     HcPrenormProject = "fuse.hc_prenorm_project" => "fused.hc_prenorm_project",
     HcGatesNorm = "fuse.hc_gates_norm" => "fused.hc_gates_norm",
@@ -140,7 +141,7 @@ mod tests {
 
     #[test]
     fn every_pattern_has_a_flag_and_every_flag_a_pattern() {
-        let all_pats = crate::kernels::all_builtin_patterns();
+        let all_pats = crate::kernels::all_catalog().patterns;
         let pats: Vec<&str> = all_pats.iter().map(|p| p.symbol.as_str()).collect();
         let flagged: Vec<&str> = ALL.iter().map(|(_, k)| *k).collect();
         for k in &pats {

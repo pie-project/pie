@@ -1,0 +1,34 @@
+# What a family's `def model(...)` makes of its arguments: the size its
+# `size` names, and dimensions amended by the others.
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+def sized(family, sizes, size, layers = None, kv_dtype = None, overrides = {}, **fields):
+    """The dimensions of `family`'s size `size` (a key of `sizes`), `layers`
+    deep where given, its kv rows at the dtype `kv_dtype` names (`"e4m3"`)
+    where given, each of `overrides` (a family's arguments named for a field
+    of the size: `hidden = 256`) stated over the field it names, and
+    `fields` stated over them; a size `sizes` has not fails, naming those it
+    has, and an override naming no field of it, or of another type, fails
+    naming it."""
+    if size not in sizes:
+        fail("{} is of the sizes {}, not `{}`".format(family, sorted(sizes.keys()), size))
+    c = sizes[size]
+    for name, value in overrides.items():
+        if not hasattr(c, name):
+            fail("{} `{}` has no field `{}` an argument states: it has {}".format(family, size, name, sorted(dir(c))))
+        held = getattr(c, name)
+        if type(held) != type(value) and not (type(held) == "float" and type(value) == "int"):
+            fail("{} `{}`: `{}` is a {}, not the {} `{}`".format(family, size, name, type(held), type(value), value))
+        fields[name] = float(value) if type(held) == "float" else value
+    if layers != None:
+        if layers < 1 or layers > c.layers:
+            fail("{} `{}` is {} layers deep: a cut keeps 1 to {}, not {}".format(family, size, c.layers, c.layers, layers))
+        fields["layers"] = layers
+    if kv_dtype != None:
+        fields["kv"] = getattr(dtype, kv_dtype)
+    return amended(c, **fields) if fields else c

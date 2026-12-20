@@ -314,6 +314,22 @@ impl Input {
             .refined(self.over.clone())
     }
 
+    /// Each token row's image mark: 1 where a row of a still's blocks ends
+    /// (its `row_end` tokens), 2 where the still ends (its `end` tokens), 0
+    /// elsewhere. The rows a model fills itself, not from its tower.
+    #[must_use]
+    pub fn image_marks(&self) -> Value {
+        self.rec
+            .input(
+                RuntimeInput::ImageMarks,
+                Ty::Tensor {
+                    shape: vec![Dim::Tokens],
+                    dtype: Dtype::I32,
+                },
+            )
+            .refined(self.over.clone())
+    }
+
     #[must_use]
     pub fn patch_positions(&self) -> Value {
         self.rec

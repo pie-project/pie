@@ -98,8 +98,7 @@ fn fire(
 /// what it answers in a load that never ran the three lanes.
 #[test]
 fn a_padded_row_writes_nothing() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("padded-micro", &Micro, Platform::Cuda);

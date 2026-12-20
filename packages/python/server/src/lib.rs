@@ -8,6 +8,7 @@
 //! interpreter exit) still tears the engine down, on a thread of its own so
 //! the GIL is not held.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -133,10 +134,19 @@ fn init_tracing() {
 }
 
 /// Boot from the TOML text `pie-server --config` reads. Blocks, with the GIL
-/// released, until engines are up and weights are loaded.
+/// released, until engines are up and weights are loaded. `share_dir` is the
+/// `share/pie` the wheel ships.
 #[pyfunction]
-fn bootstrap(py: Python<'_>, toml_str: &str) -> PyResult<PyEngineHandle> {
+#[pyo3(signature = (toml_str, share_dir=None))]
+fn bootstrap(
+    py: Python<'_>,
+    toml_str: &str,
+    share_dir: Option<PathBuf>,
+) -> PyResult<PyEngineHandle> {
     init_tracing();
+    if let Some(share) = share_dir {
+        server::set_share_dir(share);
+    }
     let config = server::Config::parse(toml_str)
         .map_err(|e| PyValueError::new_err(format!("config: {e:#}")))?;
     let server = py

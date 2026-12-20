@@ -5,7 +5,7 @@
 //! every logit is the eager walk's.
 
 use crate::backend::{Lane, Seated, Shell};
-use crate::model_logits::{CONTEXT, argmax, fixture, load, prompts, same, word};
+use crate::model_logits::{CONTEXT, DENSE, argmax, fixture, load, prompts, same, word};
 
 /// Prefills two seats, then decodes both `steps` times; before each decode
 /// `churn` may move the pool's segments. Every logit row, in order.
@@ -60,7 +60,7 @@ fn serve(
 #[test]
 fn armed_bodies_replay_across_segment_churn() {
     const STEPS: usize = 8;
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };

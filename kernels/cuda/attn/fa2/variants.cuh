@@ -120,6 +120,28 @@ struct DefaultAttention : AttentionVariantBase {
   })
 };
 
+// PIE: `Base` under a window whose rows read every key ahead of them: a
+// tile's chunks are counted over its whole lane, as its planner counts them.
+template <class Base>
+struct OpenAhead : Base {
+  static constexpr bool open_ahead = true;
+  using Base::Base;
+};
+
+// PIE: `Base` under a window that also ends, `AHEAD` keys past the row's own.
+template <class Base, uint32_t AHEAD>
+struct TwoSided : Base {
+  static constexpr bool bounds_ahead = true;
+  static constexpr uint32_t window_right = AHEAD;
+  using Base::Base;
+
+  REGISTER_LOGITS_MASK(params, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+    return kv_idx + this->qo_len <= this->kv_len + qo_idx + AHEAD &&
+           Base::template LogitsMask<Params>(params, batch_idx, qo_idx, kv_idx, qo_head_idx,
+                                             kv_head_idx);
+  })
+};
+
 };
 
 #endif

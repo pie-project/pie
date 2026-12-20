@@ -121,10 +121,11 @@ __global__ void gather_width_concat(const bf16* __restrict__ src, bf16* __restri
 // A fused projection row [q | k | v] into its three planes. Grid: (rows,
 // blocks striding the wider of q and kv).
 __global__ void split_qkv(const bf16* __restrict__ src, bf16* __restrict__ q, bf16* __restrict__ k,
-                          bf16* __restrict__ v, i32 q_dim, i32 kv_dim, const u32* __restrict__ win) {
+                          bf16* __restrict__ v, i32 q_dim, i32 kv_dim, u32 fan,
+                          const u32* __restrict__ win) {
     const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (!window.live(blockIdx.x, fan)) return;
+    const long long row = window.plane(blockIdx.x, fan);
     const bf16* s = src + row * (q_dim + 2 * kv_dim);
     const int first = blockIdx.y * blockDim.x + threadIdx.x;
     const int stride = blockDim.x * gridDim.y;
@@ -203,10 +204,10 @@ __global__ void split_q_gate(const bf16* __restrict__ packed, bf16* __restrict__
 // all three planes allow it.
 template <class T>
 __global__ void split_rows(const T* __restrict__ src, T* __restrict__ left, T* __restrict__ right,
-                           int left_dim, int right_dim, const u32* __restrict__ win) {
+                           int left_dim, int right_dim, u32 fan, const u32* __restrict__ win) {
     const Window window{win};
-    if (!window.live(blockIdx.x)) return;
-    const long long row = window.plane(blockIdx.x);
+    if (!window.live(blockIdx.x, fan)) return;
+    const long long row = window.plane(blockIdx.x, fan);
     const int total = left_dim + right_dim;
     const int i = (blockIdx.y * blockDim.x + threadIdx.x) * 8;
     if (i >= total) return;

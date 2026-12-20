@@ -201,7 +201,8 @@ pub struct Joint {
     pub scale: f32,
     /// A row attends the rows stored before it alone (a prefill's mask).
     pub causal: bool,
-    /// And of them, the last `window` alone (a sliding window's), where one is stated.
+    /// And of them, the last `window` alone (a sliding window's), where one is stated; not
+    /// causal, the rows up to `window` before and after its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<u32>,
     /// A recurrence's state in place of the stored rows (a gated delta rule, its column's PEs

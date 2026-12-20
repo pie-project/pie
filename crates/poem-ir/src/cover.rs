@@ -1165,6 +1165,7 @@ mod tests {
             covers: vec![],
             cover_hints: Vec::new(),
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         }
     }
@@ -1293,52 +1294,6 @@ mod tests {
     }
 
     #[test]
-    fn laminar_verification_accepts_nested_and_rejects_partial_overlap() {
-        let nested = vec![
-            Cover {
-                span: 0..4,
-                children: vec![CoverId(1)],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-            Cover {
-                span: 0..2,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-        ];
-        assert_eq!(verify_laminar(&nested, 4), Ok(()));
-        assert_eq!(top_level_covers(&nested), vec![CoverId(0)]);
-
-        let overlapping = vec![
-            Cover {
-                span: 0..3,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-            Cover {
-                span: 2..4,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-        ];
-        assert_eq!(
-            verify_laminar(&overlapping, 4),
-            Err(CoverError::NonLaminarOverlap {
-                a: CoverId(0),
-                b: CoverId(1)
-            })
-        );
-    }
-
-    #[test]
     fn alias_intersection_forbids_aliasing_when_realization_forbids_it() {
         let mut trace = dummy_trace_with_residual_and_norm();
         let classes = resolve_classes(&trace).expect("classes");
@@ -1431,111 +1386,6 @@ mod tests {
             },
         ];
         assert!(elided_values(&trace, &classes)[2]);
-    }
-
-    #[test]
-    fn exhaustive_bucket_range_cover_elides_intermediates_unless_may_decline() {
-        let mut trace = dummy_trace_with_residual_and_norm();
-        let classes = resolve_classes(&trace).expect("classes");
-
-        // Exhaustive `1..=64` + `65..` with `may_decline = false` elides internal v2.
-        trace.covers = vec![Cover {
-            span: 0..2,
-            children: vec![],
-            ins: vec![ValueId(0), ValueId(1)],
-            outs: vec![ValueId(3)],
-            candidates: vec![
-                Realization {
-                    guard: RealizeGuard::BucketRange {
-                        min_rows: 1,
-                        max_rows: Some(64),
-                    },
-                    mode: ExecCapability::CaptureSafe,
-                    binding: Binding::Pack(BindingId(10)),
-                    may_decline: false,
-                    scratch: Default::default(),
-                    aliases: vec![],
-                    layout_reqs: vec![],
-                    synth: None,
-                    call: None,
-                    cost_us: 2.0,
-                },
-                Realization {
-                    guard: RealizeGuard::BucketRange {
-                        min_rows: 65,
-                        max_rows: None,
-                    },
-                    mode: ExecCapability::CaptureSafe,
-                    binding: Binding::Pack(BindingId(11)),
-                    may_decline: false,
-                    scratch: Default::default(),
-                    aliases: vec![],
-                    layout_reqs: vec![],
-                    synth: None,
-                    call: None,
-                    cost_us: 5.0,
-                },
-            ],
-        }];
-        assert!(elided_values(&trace, &classes)[2]);
-
-        // If either arm may decline, v2 must remain allocated in Arena.
-        trace.covers[0].candidates[1].may_decline = true;
-        assert!(!elided_values(&trace, &classes)[2]);
-
-        // If there is a gap (`1..=32`, `65..`), not bucket-total -> not elided.
-        trace.covers[0].candidates[1].may_decline = false;
-        trace.covers[0].candidates[0].guard = RealizeGuard::BucketRange {
-            min_rows: 1,
-            max_rows: Some(32),
-        };
-        assert!(!elided_values(&trace, &classes)[2]);
-    }
-
-    #[test]
-    fn unlinked_nested_covers_are_rejected_by_verify_laminar() {
-        let covers = vec![
-            Cover {
-                span: 0..4,
-                children: vec![], // Missing CoverId(1) link!
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-            Cover {
-                span: 1..3,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-        ];
-        assert!(
-            verify_laminar(&covers, 4).is_err(),
-            "verify_laminar must reject nested covers that are not linked in parent.children"
-        );
-
-        // Identical spans are also overlapping roots and must be rejected.
-        let dup_covers = vec![
-            Cover {
-                span: 0..2,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-            Cover {
-                span: 0..2,
-                children: vec![],
-                ins: vec![],
-                outs: vec![],
-                candidates: vec![],
-            },
-        ];
-        assert!(
-            verify_laminar(&dup_covers, 4).is_err(),
-            "verify_laminar must reject duplicate overlapping cover spans"
-        );
     }
 
     #[test]

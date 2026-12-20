@@ -5,7 +5,7 @@
 # token) holds `fan` rows a token.
 
 load("//lib/elemwise.poem", "add_bias", "residual_add")
-load("//lib/mlp.poem", "moe_bias_sum", "moe_sigmoid_gate_add")
+load("//lib/mlp.poem", "gating", "glu", "moe_bias_sum", "moe_sigmoid_gate_add")
 
 W = 64
 
@@ -18,6 +18,47 @@ def _pat_matmul_softcap(p):
     p.name("tanh", t)
     y_out = ops.elemwise.scale(p.f32("cap"), t)
     p.export("y_out", y_out)
+
+# A dense `[gate | up]` product and its gated unit, `act`'s rows by `w`'s
+# `2 W` rows: the gate's `W`, then the up's. Only a plane the weight is
+# stored as (bf16, read as it lies) matches: a quantized one keeps its own
+# covers (`fused.matmul_swiglu_matmul`'s register and Neural Engine forms).
+#
+# The kernels read the weight stored with the gate's and the up's rows
+# interleaved in blocks of `_GATE_UP_BLOCK` rows (the gate's block `j`, then
+# the up's), which the compiler lays the weights this pattern covers in and
+# a load gathers the canonical artifact's rows into: each simdgroup's run
+# over contiguous stored rows is then one gate block and its up block, as the product's run is. The block is the
+# kernels' tile, half the rows one simdgroup of the thin block reads
+# (`gemm::GATE_UP_BLOCK`, which a test holds this to).
+_GATE_UP_BLOCK = 16
+
+def _pat_matmul_glu(act, limit):
+    def trace(p):
+        p.free("width")
+        p.free("widths")
+        p.free("value")
+        p.require("w", req(param_dtype = dtype.bf16, gate_up_block = _GATE_UP_BLOCK))
+        packed = ops.linear.matmul(p.rows("act", W), p.weight("w", [2 * W, W]))
+        p.name("packed", packed)
+        y = glu(packed, act, W, None, None, limit)
+        p.export("y", y)
+    return trace
+
+# Every gated unit the Metal GLU kernels land over a packed plane, clamped
+# where the activation takes a limit.
+_MATMUL_GLU_ALTS = []
+for _limit in [7.0, None]:
+    for _kind, _act in [
+        ("swiglu", gating.swiglu()),
+        ("swiglu_alpha", gating.swiglu_alpha(1.702)),
+        ("geglu_tanh", gating.geglu_tanh()),
+        ("situ_cap", gating.situ(2.0, up_cap = 10.0)),
+        ("situ", gating.situ(2.0, up_cap = None)),
+    ]:
+        if _limit != None and _kind not in ["swiglu", "swiglu_alpha"]:
+            continue
+        _MATMUL_GLU_ALTS.append(_pat_matmul_glu(_act, _limit))
 
 def _pat_matmul_bias(p):
     y = ops.linear.matmul(p.rows("act", W), p.weight("w", [W, W]))
@@ -68,6 +109,19 @@ pattern_def(
     outs = ["y_out"],
     attrs = ["quant"],
     priority = 440,
+)
+
+# Above `fused.matmul_swiglu_matmul` (600): on a plain plane that cover's
+# arm runs its three nodes as they are, and this one never lays the
+# `[gate | up]` plane between them.
+pattern_def(
+    symbol = "fused.matmul_glu",
+    form = "interleaved",
+    patterns = _MATMUL_GLU_ALTS,
+    ins = ["act", "w", "in_s", "sc"],
+    outs = ["y"],
+    attrs = ["act", "param", "up_cap", "limit", "inter", "quant"],
+    priority = 610,
 )
 
 pattern_def(
@@ -153,6 +207,27 @@ kernel(
     target = "metal",
     stage = "post_chain",
     variants = [variant(when = {"act.dtype": dtype.bf16}, configure = _metal_matmul_bias_bf16)],
+)
+
+# The gated unit straight from the product (`blas_gemm(kind = "glu")`, the
+# host's dense route with the activation in its epilogue): the `[m, 2 inter]`
+# product is never written, so the cover is unconditional and its plane is
+# laid nowhere.
+def _metal_matmul_glu_bf16(call, dev):
+    m = _rows(call)
+    k = call.cols("act")
+    n = call.attr("inter", call.cols("y"))
+    if m <= 0 or n <= 0 or k <= 0:
+        return None
+    return plan(passes = [blas_gemm("act", "w", "y", m, n, k, kind = "glu")])
+
+kernel(
+    "fused.matmul_glu",
+    form = "interleaved",
+    target = "metal",
+    stage = "pre",
+    unconditional = True,
+    variants = [variant(when = {"act.dtype": dtype.bf16, "y.dtype": dtype.bf16}, configure = _metal_matmul_glu_bf16)],
 )
 
 def _metal_matmul_softcap_bf16(call, dev):

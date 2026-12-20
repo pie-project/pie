@@ -453,6 +453,8 @@ fn expand(source: &str) -> String {
 pub struct Region {
     pub region_index: u32,
     pub steps: Arc<Vec<StreamedStep>>,
+    #[cfg(target_vendor = "apple")]
+    pub(super) bindings: Option<super::streamed_bindings::Bindings>,
     pub form: Form,
     pub module: Arc<Module>,
     /// A streamed region's nodes as its dispatches compute them, a list a
@@ -924,6 +926,8 @@ impl Builder<'_> {
             regions.push(Region {
                 region_index,
                 steps: Arc::new(Vec::new()),
+                #[cfg(target_vendor = "apple")]
+                bindings: None,
                 form: Form::Fused,
                 module,
                 launches: Arc::default(),
@@ -1036,6 +1040,8 @@ impl Builder<'_> {
         Ok(GroupedAnswer::Served(Region {
             region_index,
             steps: Arc::new(Vec::new()),
+            #[cfg(target_vendor = "apple")]
+            bindings: None,
             form: if library {
                 Form::GroupedLibrary
             } else {
@@ -1069,6 +1075,9 @@ impl Builder<'_> {
                 } => (source, entry, steps),
                 _ => return Ok(None),
             };
+        let (table, bindings) = eta_compiler::codegen::metal::split_streamed_bindings(table);
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = bindings;
         let (table, published) = eta_compiler::codegen::metal::step_node_table(table);
         let launches = published
             .map(|published| step_launches(published, &plan.fused[region_index as usize].nodes))
@@ -1101,6 +1110,8 @@ impl Builder<'_> {
         Ok(Some(Region {
             region_index,
             steps: Arc::new(steps),
+            #[cfg(target_vendor = "apple")]
+            bindings: super::streamed_bindings::Bindings::new(&self.device.device, bindings)?,
             form: Form::Streamed,
             module,
             launches: Arc::new(launches),
@@ -1178,7 +1189,9 @@ fn rows_run_streamed(
             continue;
         };
         if let Slot::Kernel { steps, .. } = index.get(KernelKind::Streamed, stage_index, at)
-            && let (_, Some(published)) = eta_compiler::codegen::metal::step_node_table(steps)
+            && let (_, Some(published)) = eta_compiler::codegen::metal::step_node_table(
+                eta_compiler::codegen::metal::split_streamed_bindings(steps).0,
+            )
         {
             in_place.extend(published.rows);
         }

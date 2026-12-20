@@ -81,7 +81,7 @@ impl Run<'_> {
     fn linear(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Linear::Matmul { .. } | Linear::RelBias { .. } => self.linear_matmul(op),
-            Linear::BatchedMatmul { .. } => {
+            Linear::BatchedMatmul { .. } | Linear::MixHeads { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
             }
             Linear::MoeRoute { .. } | Linear::GroupRoutes { .. } => self.linear_moe_route(op),

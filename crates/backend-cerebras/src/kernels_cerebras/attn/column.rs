@@ -194,10 +194,29 @@ impl UnitKernel for Attention {
                 sm_scale,
                 causal,
                 window,
+                ahead,
                 o,
                 lse,
                 ..
             }) => {
+                // the column reads as many rows on either side of a query or every one
+                let window = match (*causal, *window, *ahead) {
+                    (true, window, None) => window,
+                    (false, None, None) => None,
+                    (false, Some(window), Some(ahead)) if ahead > 0 && window == ahead + 1 => {
+                        Some(ahead)
+                    }
+                    _ => {
+                        return Err(refuse(
+                            at,
+                            format!(
+                                "attn.paged, causal {causal}, over a window of {window:?} keys \
+                                 and {ahead:?} ahead: a column's window is as wide behind a row \
+                                 as ahead of it"
+                            ),
+                        ));
+                    }
+                };
                 // its log-sum-exp read by a sink alone: the sink folded in (the Attend's)
                 let sink = match lse {
                     None => None,
@@ -250,7 +269,7 @@ impl UnitKernel for Attention {
                     head_dim: *head_dim,
                     scale: *sm_scale,
                     causal: *causal,
-                    window: *window,
+                    window,
                     state: None,
                     sink,
                     kv_rep: 1,
@@ -575,8 +594,8 @@ fn kv_pe_file(p: &Program, k: usize, ks: &KvSched) -> R<(String, String)> {
             }
         } else {
             match kv_joint(p, ks).window {
-                // an encoder's window: the rows within half of it, either side
-                Some(w) => format!(", .BWIN = {}", w / 2),
+                // an encoder's window: the rows within it, either side
+                Some(w) => format!(", .BWIN = {w}"),
                 _ => String::new(),
             }
         }

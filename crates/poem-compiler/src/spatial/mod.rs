@@ -10,7 +10,7 @@
 //! takes, how its dims are cut, which layers share a region), refuses those
 //! that do not fit, and costs the rest; [`plan`] keeps the cheapest that fits.
 //! Coordinates, routes, kernels and memory placement are the target's, after
-//! the plan. `SPATIAL.md` beside this crate says how targets map onto it.
+//! the plan.
 
 pub mod layer;
 pub mod partition;

@@ -1,26 +1,81 @@
+use std::path::Path;
+
 use anyhow::Result;
-use checkpoint::{file::write::Writer, serving::Stamp};
 use client::{ClientMessage, HandleOp, ServerMessage};
 use serde_json::{Value, json};
 use server::{Engine, Server, Settings};
+
+/// A two-matrix program, written in `home` with the library it loads: its
+/// path, the architecture served.
+fn program(home: &Path) -> Result<String> {
+    let lib = home.join("lib");
+    std::fs::create_dir_all(&lib)?;
+    std::fs::write(
+        lib.join("checkpoints.poem"),
+        include_str!("../../../importers/lib/codec.poem"),
+    )?;
+    let entry = home.join("tiny_lm.poem");
+    std::fs::write(
+        &entry,
+        r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+
+def model():
+    return program(
+    struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+    )?;
+    Ok(entry.to_string_lossy().into_owned())
+}
+
+/// The program's checkpoint, an artifact: its two matrices, and the config
+/// it carries.
+fn artifact_at(path: &Path) -> Result<()> {
+    use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
+    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
+        let decl = TensorDecl {
+            id: TensorId(u32::try_from(id)?),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: Encoding::Raw(DType::Bf16),
+            alignment: 1,
+            visibility: Default::default(),
+        };
+        writer.add_tensor(&decl, &[0u8; 64 * 16 * 2])?;
+    }
+    // The configuration sorts after both matrices.
+    writer.add_profiled(
+        ztensor::vocab::CONFIG,
+        server::weights::CONFIG_OBJECT,
+        b"{}",
+    )?;
+    writer.finish()?;
+    Ok(())
+}
 
 #[test]
 fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
     let home = tempfile::tempdir()?;
     let artifact = home.path().join("model.zt");
-    let package = runtime::catalog::package("vit").unwrap();
-    let mut writer = Writer::create_serving(
-        &artifact,
-        &Default::default(),
-        Stamp::of("metal", "vit-mini-bf16-kv-bf16").with_package(package.name(), &package.digest()),
-    )?;
-    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
-    writer.finish()?;
+    artifact_at(&artifact)?;
+    let spec = program(home.path())?;
     // The test lists state and never runs a forward pass. Snapshots persist
     // only where `[runtime] snapshot_dir` names a directory.
     let mut config = Settings {
         engine: false,
         cache_dir: Some(home.path().join("cache")),
+        arch: Some(spec),
         ..Settings::default()
     }
     .config(&artifact)?;

@@ -1,129 +1,58 @@
-# OWLv2 (`google/owlv2-base-patch16-ensemble`, `google/owlv2-large-patch14-ensemble`):
-# Open-vocabulary object detector combining a causal CLIP text encoder, a
-# high-resolution CLIP ViT vision backbone with class-token feature fusion, and
-# per-patch classification (`class_head`), bounding-box (`box_head`), and
-# objectness (`objectness_head`) prediction heads.
+# OWLv2 as a program: `model(size)` is the model of a size
+# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.poem reads
+# its releases. An open-vocabulary object
+# detector: a causal CLIP text encoder embedding the class queries, and a
+# CLIP ViT backbone with class-token feature fusion and per-patch class,
+# box and objectness heads, each read by its own value of the switch
+# `reading`. Its weights state no dtype: the deployment's precisions hold
+# them; its text encoder's kv rows are kept at the deployment's kv dtype. A
+# deployment imports its weights to the dtype its `weights` knob states: the
+# encoders' projections (the group `proj`); the tables, embeddings and heads
+# (the group `dense`) at the compute dtype.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "layernorm")
-load("//lib/reads.poem", "flattened")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "quick_gelu")
+load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("raw", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "owlv2-base-patch16-ensemble",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "owl2",
-        layers = 12,
-        vocab = 49408,
-        proj_dim = 512,
-        t_hidden = 512,
-        t_layers = 12,
-        t_heads = 8,
-        t_head_dim = 64,
-        t_inter = 2048,
-        t_max_pos = 16,
-        v_hidden = 768,
-        v_layers = 12,
-        v_heads = 12,
-        v_head_dim = 64,
-        v_inter = 3072,
-        patch = 16,
-        image_size = 960,
-        grid_side = 60,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "owlv2-large-patch14-ensemble",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "owl2",
-        layers = 24,
-        vocab = 49408,
-        proj_dim = 768,
-        t_hidden = 768,
-        t_layers = 12,
-        t_heads = 12,
-        t_head_dim = 64,
-        t_inter = 3072,
-        t_max_pos = 16,
-        v_hidden = 1024,
-        v_layers = 24,
-        v_heads = 16,
-        v_head_dim = 64,
-        v_inter = 4096,
-        patch = 14,
-        image_size = 1008,
-        grid_side = 72,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "owl2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "owl2",
-        layers = 2,
-        vocab = 4096,
-        proj_dim = 256,
-        t_hidden = 256,
-        t_layers = 2,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_inter = 512,
-        t_max_pos = 16,
-        v_hidden = 256,
-        v_layers = 2,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_inter = 512,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        eps = 1e-5,
-    ),
-]
-
-# Submodules: QuickGELU / ELU+1 activations, causal CLIP text encoder, and
-# ViT vision backbone with OWLv2 class/box/objectness detection heads.
-
-def quick_gelu(x):
-    """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
-    xf = x.cast(dtype.f32)
-    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
+# CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
+# whitespace collapsed, each word's last piece ending in `</w>`; its split
+# CLIP's own (its specials first, each match kept, the gaps dropped). The
+# release ships it as `vocab.json` and `merges.txt`, and adds `!`, what it
+# pads with: matched whole, never the word's last piece `!</w>`.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 49408,
+    split = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+",
+    nfc = True,
+    collapse_whitespace = True,
+    lowercase = True,
+    end_of_word = "</w>",
+    specials = {"!": 0, "<|startoftext|>": 49406, "<|endoftext|>": 49407},
+    # What the release wraps every encoding in.
+    roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
+)
 
 def elu_plus_one(x):
     """Positive logit scale `ELU(x) + 1 = x + 1 (x > 0) else exp(x)`."""
     xf = x.cast(dtype.f32)
     return xf.gt(0.0).select(xf + 1.0, xf.exp()).cast(x.dtype)
 
-def text_layer(c, proj_dt, dense_dt, kv_dt):
+def text_layer(c):
     """Causal CLIP text encoder block with pre-LN and QuickGELU MLP."""
     dim = c.t_hidden
     hd = c.t_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm1 = layernorm(dim, dense_dt, eps = c.eps),
-        q = linear(dim, dim, proj_dt, bias = dense_dt),
-        k = linear(dim, dim, proj_dt, bias = dense_dt),
-        v = linear(dim, dim, proj_dt, bias = dense_dt),
-        out = linear(dim, dim, proj_dt, bias = dense_dt),
-        kv = state([tokens, 2, c.t_heads, hd], kv_dt),
-        norm2 = layernorm(dim, dense_dt, eps = c.eps),
-        fc1 = linear(dim, c.t_inter, proj_dt, bias = dense_dt),
-        fc2 = linear(c.t_inter, dim, proj_dt, bias = dense_dt),
+        norm1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.t_heads, hd]),
+        norm2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.t_inter, bias = True, group = "proj"),
+        fc2 = linear(c.t_inter, dim, bias = True, group = "proj"),
     )
 
     def forward(s, y, arm):
@@ -135,14 +64,14 @@ def text_layer(c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-def text_encoder(c, n_layers, proj_dt, dense_dt, kv_dt):
+def text_encoder(c):
     """CLIP text encoder producing projected query embeddings for open-vocabulary classes."""
     s = struct(
-        tok_embed = embed(c.vocab, c.t_hidden, dense_dt),
-        pos_embed = weight([c.t_max_pos, c.t_hidden], dense_dt),
-        layers = [text_layer(c, proj_dt, dense_dt, kv_dt) for _ in range(n_layers)],
-        final_ln = layernorm(c.t_hidden, dense_dt, eps = c.eps),
-        text_proj = linear(c.t_hidden, c.proj_dim, dense_dt),
+        tok_embed = embed(c.vocab, c.t_hidden, group = "dense"),
+        pos_embed = weight([c.t_max_pos, c.t_hidden]),
+        layers = [text_layer(c) for _ in range(c.t_layers)],
+        final_ln = layernorm(c.t_hidden, eps = c.eps),
+        text_proj = linear(c.t_hidden, c.proj_dim, group = "dense"),
         logit_scale = weight([1], dtype.f32),
     )
 
@@ -160,20 +89,20 @@ def text_encoder(c, n_layers, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-def vision_layer(c, proj_dt, dense_dt):
+def vision_layer(c):
     """Pre-LN ViT encoder block with bidirectional self-attention and QuickGELU MLP."""
     dim = c.v_hidden
     hd = c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm1 = layernorm(dim, dense_dt, eps = c.eps),
-        q = linear(dim, dim, proj_dt, bias = dense_dt),
-        k = linear(dim, dim, proj_dt, bias = dense_dt),
-        v = linear(dim, dim, proj_dt, bias = dense_dt),
-        out = linear(dim, dim, proj_dt, bias = dense_dt),
-        norm2 = layernorm(dim, dense_dt, eps = c.eps),
-        fc1 = linear(dim, c.v_inter, proj_dt, bias = dense_dt),
-        fc2 = linear(c.v_inter, dim, proj_dt, bias = dense_dt),
+        norm1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        norm2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.v_inter, bias = True, group = "proj"),
+        fc2 = linear(c.v_inter, dim, bias = True, group = "proj"),
     )
 
     def forward(s, y, g):
@@ -193,31 +122,32 @@ def vision_layer(c, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def detection_tower(c, n_layers, proj_dt, dense_dt):
+def detection_tower(c):
     """OWLv2 vision backbone with per-patch class, bounding-box, and objectness heads."""
     vh = c.v_hidden
     patch = [1, c.patch, c.patch]
     patch_w = 3 * c.patch * c.patch
     n_patches = c.grid_side * c.grid_side
+    dense = lambda i, o: linear(i, o, bias = True, group = "dense")
     s = struct(
-        patch_embed = linear(patch_w, vh, dense_dt),
-        class_embed = weight([vh], dense_dt),
-        cls_pos_embed = weight([vh], dense_dt),
-        pos_embed = weight([n_patches, vh], dense_dt),
-        pre_ln = layernorm(vh, dense_dt, eps = c.eps),
-        layers = [vision_layer(c, proj_dt, dense_dt) for _ in range(n_layers)],
-        post_ln = layernorm(vh, dense_dt, eps = c.eps),
-        visual_proj = linear(vh, c.proj_dim, dense_dt),
-        det_ln = layernorm(vh, dense_dt, eps = c.eps),
-        class_dense = linear(vh, c.proj_dim, dense_dt, bias = dense_dt),
-        class_scale = linear(vh, 1, dense_dt, bias = dense_dt),
-        class_shift = linear(vh, 1, dense_dt, bias = dense_dt),
-        box_dense0 = linear(vh, vh, dense_dt, bias = dense_dt),
-        box_dense1 = linear(vh, vh, dense_dt, bias = dense_dt),
-        box_dense2 = linear(vh, 4, dense_dt, bias = dense_dt),
-        obj_dense0 = linear(vh, vh, dense_dt, bias = dense_dt),
-        obj_dense1 = linear(vh, vh, dense_dt, bias = dense_dt),
-        obj_dense2 = linear(vh, 1, dense_dt, bias = dense_dt),
+        patch_embed = linear(patch_w, vh, group = "dense"),
+        class_embed = weight([vh]),
+        cls_pos_embed = weight([vh]),
+        pos_embed = weight([n_patches, vh]),
+        pre_ln = layernorm(vh, eps = c.eps),
+        layers = [vision_layer(c) for _ in range(c.v_layers)],
+        post_ln = layernorm(vh, eps = c.eps),
+        visual_proj = linear(vh, c.proj_dim, group = "dense"),
+        det_ln = layernorm(vh, eps = c.eps),
+        class_dense = dense(vh, c.proj_dim),
+        class_scale = dense(vh, 1),
+        class_shift = dense(vh, 1),
+        box_dense0 = dense(vh, vh),
+        box_dense1 = dense(vh, vh),
+        box_dense2 = dense(vh, 4),
+        obj_dense0 = dense(vh, vh),
+        obj_dense1 = dense(vh, vh),
+        obj_dense2 = dense(vh, 1),
     )
 
     def forward(s, arm):
@@ -246,17 +176,12 @@ def detection_tower(c, n_layers, proj_dt, dense_dt):
 
     return module(s, forward)
 
-# Root model: OWLv2 open-vocabulary object detector.
-
-def model(c, deploy):
-    proj_dt = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj_dt)
-    t_layers = min(deploy.layers, c.t_layers) if deploy.layers else c.t_layers
-    v_layers = deploy.layers or c.v_layers
-
+def owl2(c):
+    """The OWLv2 model of dimensions `c`, reading by CLIP's tokenizer."""
     s = struct(
-        text = text_encoder(c, t_layers, proj_dt, dense_dt, deploy.kv),
-        vision = detection_tower(c, v_layers, proj_dt, dense_dt),
+        text = text_encoder(c),
+        vision = detection_tower(c),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -264,83 +189,65 @@ def model(c, deploy):
         s.text(inputs.on(fact.switch("reading", "text")))
         s.vision(inputs.on(fact.switch("reading", "detect")))
 
-    return module(s, forward)
+    # Imported to `target`: the encoders' projections at it, the tables,
+    # embeddings and heads at the compute dtype.
+    def precisions(target):
+        return {"dense": compute(target)}
 
-# Checkpoints: Hugging Face `Owlv2ForObjectDetection` (`google/owlv2-{base-patch16,large-patch14}-ensemble`).
+    return program(s, forward, precisions = precisions)
 
-def checkpoints(m):
-    c = m.spec
+# The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
+SIZES = {
+    # OWLv2 base (google/owlv2-base-patch16-ensemble): a 12-layer CLIP text
+    # encoder and a 12-layer ViT-B/16 detection backbone over 960-pixel stills.
+    "base_patch16": struct(
+        vocab = 49408,
+        proj_dim = 512,
+        t_hidden = 512,
+        t_layers = 12,
+        t_heads = 8,
+        t_head_dim = 64,
+        t_inter = 2048,
+        t_max_pos = 16,
+        v_hidden = 768,
+        v_layers = 12,
+        v_heads = 12,
+        v_head_dim = 64,
+        v_inter = 3072,
+        patch = 16,
+        image_size = 960,
+        grid_side = 60,
+        eps = 1e-5,
+    ),
+    # OWLv2 large (google/owlv2-large-patch14-ensemble): a 12-layer CLIP text
+    # encoder and a 24-layer ViT-L/14 detection backbone over 1008-pixel stills.
+    "large_patch14": struct(
+        vocab = 49408,
+        proj_dim = 768,
+        t_hidden = 768,
+        t_layers = 12,
+        t_heads = 12,
+        t_head_dim = 64,
+        t_inter = 3072,
+        t_max_pos = 16,
+        v_hidden = 1024,
+        v_layers = 24,
+        v_heads = 16,
+        v_head_dim = 64,
+        v_inter = 4096,
+        patch = 14,
+        image_size = 1008,
+        grid_side = 72,
+        eps = 1e-5,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def config(size = "base_patch16", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("OWLv2", SIZES, size, overrides = overrides)
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read_enc_layer(reads, blk, stem):
-        read_ln(reads, blk.norm1, stem + ".layer_norm1")
-        read_b(reads, blk.q, stem + ".self_attn.q_proj")
-        read_b(reads, blk.k, stem + ".self_attn.k_proj")
-        read_b(reads, blk.v, stem + ".self_attn.v_proj")
-        read_b(reads, blk.out, stem + ".self_attn.out_proj")
-        read_ln(reads, blk.norm2, stem + ".layer_norm2")
-        read_b(reads, blk.fc1, stem + ".mlp.fc1")
-        read_b(reads, blk.fc2, stem + ".mlp.fc2")
-
-    def read(reads, m):
-        t = m.text
-        reads.read(t.tok_embed, "owlv2.text_model.embeddings.token_embedding.weight")
-        reads.read(t.pos_embed, "owlv2.text_model.embeddings.position_embedding.weight")
-        for l, blk in enumerate(t.layers):
-            read_enc_layer(reads, blk, "owlv2.text_model.encoder.layers.{}".format(l))
-        read_ln(reads, t.final_ln, "owlv2.text_model.final_layer_norm")
-        reads.read(t.text_proj, "owlv2.text_projection.weight")
-        reads.read_expr(t.logit_scale, flattened("owlv2.logit_scale", [1]))
-
-        v = m.vision
-        pw = "owlv2.vision_model.embeddings.patch_embedding.weight"
-        reads.read_expr(
-            v.patch_embed,
-            src(pw)
-                .permute([c.v_hidden, 3, c.patch, c.patch], [0, 2, 3, 1], stored(pw))
-                .transmute([c.v_hidden, 3 * c.patch * c.patch], stored(pw)),
-        )
-        reads.read(v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
-        pos_w = "owlv2.vision_model.embeddings.position_embedding.weight"
-        n_patches = c.grid_side * c.grid_side
-        reads.read_expr(v.cls_pos_embed, src(pos_w).slice(0, 0, 1).transmute([c.v_hidden], stored(pos_w)))
-        reads.read_expr(v.pos_embed, src(pos_w).slice(0, 1, n_patches))
-        read_ln(reads, v.pre_ln, "owlv2.vision_model.pre_layernorm")
-        for l, blk in enumerate(v.layers):
-            read_enc_layer(reads, blk, "owlv2.vision_model.encoder.layers.{}".format(l))
-        read_ln(reads, v.post_ln, "owlv2.vision_model.post_layernorm")
-        reads.read(v.visual_proj, "owlv2.visual_projection.weight")
-
-        read_ln(reads, v.det_ln, "layer_norm")
-        read_b(reads, v.class_dense, "class_head.dense0")
-        read_b(reads, v.class_scale, "class_head.logit_scale")
-        read_b(reads, v.class_shift, "class_head.logit_shift")
-        read_b(reads, v.box_dense0, "box_head.dense0")
-        read_b(reads, v.box_dense1, "box_head.dense1")
-        read_b(reads, v.box_dense2, "box_head.dense2")
-        read_b(reads, v.obj_dense0, "objectness_head.dense0")
-        read_b(reads, v.obj_dense1, "objectness_head.dense1")
-        read_b(reads, v.obj_dense2, "objectness_head.dense2")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: (
-                has("owlv2.vision_model.embeddings.patch_embedding.weight")
-                and has("objectness_head.dense2.weight")
-            ),
-            states = {
-                "projection_dim": c.proj_dim,
-                "vision_config.image_size": c.image_size,
-                "vision_config.patch_size": c.patch,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "base_patch16", **overrides):
+    """OWLv2 of the size `size` names (`SIZES`)."""
+    return owl2(config(size = size, **overrides))

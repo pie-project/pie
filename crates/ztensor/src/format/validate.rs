@@ -342,6 +342,15 @@ pub(crate) fn validate_manifest(
                 }
             }
         }
+        if let Some(id) = crate::vocab::profile_of(obj) {
+            let profile = vocab.profile(id).ok_or_else(|| {
+                Error::reject(
+                    Rule::LayoutRule,
+                    format!("{name:?}: names the profile {id:?}, which this reader knows not"),
+                )
+            })?;
+            profile.validate(name, obj)?;
+        }
     }
 
     for (shard, refs) in &mut refs_by_shard {

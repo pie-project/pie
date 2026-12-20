@@ -1,0 +1,43 @@
+# The stock PLEX 1.1 policies, one cargo workspace targeting
+# wasm32-unknown-unknown, each a core module carrying its component type,
+# which the policy host (crates/policy) makes the component as it loads it.
+# They are not embedded in any binary: pie loads `<name>.wasm` from
+# `<exe_dir>/../share/pie/policies` (crates/daemon/src/paths.rs), and
+# `scripts/build-policies.sh` builds them there.
+# `default` and `default-cluster` are what a worker and a cluster run when
+# the configuration names none, and the rest are built on the same two libs
+# (`worker-defaults`, `cluster-defaults`; README.md says what each does);
+# `noop` writes no rows. `test-*` policies
+# misbehave on purpose; they are for the hosts' own tests (`policy`'s
+# `testing` feature builds every policy, those included), and never
+# shipped. Other policies are the PLEX corpus
+# (plex `policies-1.1`), loaded by `.wasm` path.
+[workspace]
+resolver = "2"
+members = [
+    "cluster-defaults",
+    "deadline",
+    "default",
+    "default-cluster",
+    "drain-migrate",
+    "fair",
+    "keep-session",
+    "noop",
+    "pin",
+    "priority",
+    "rebalance",
+    "replicate",
+    "test-pause",
+    "test-route",
+    "test-share",
+    "test-spin",
+    "test-trap",
+    "test-watch",
+    "worker-defaults",
+]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

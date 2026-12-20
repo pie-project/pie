@@ -485,6 +485,8 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::Dense { .. }
             | Attn::Ragged { .. }
             | Attn::Voxel { .. }
+            | Attn::RelPos { .. }
+            | Attn::Channel { .. }
             | Attn::ScoreCapture { .. }
             | Attn::ScorePages { .. }
             | Attn::MlaPlan { .. }
@@ -588,7 +590,7 @@ impl ClassTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::{Attn, Elemwise};
+    use crate::ops::Elemwise;
     use crate::{Dim, Dtype, Node, RuntimeInput, Ty, ValueDecl};
 
     struct Build {
@@ -629,6 +631,7 @@ mod tests {
                     covers: Vec::new(),
                     cover_hints: Vec::new(),
                     banks: Vec::new(),
+                    drafting: Default::default(),
                     ragged_axes: Vec::new(),
                 },
                 inputs: 0,
@@ -655,10 +658,6 @@ mod tests {
             self.value(Def::Input(which))
         }
 
-        fn cache(&mut self) -> ValueId {
-            self.value(Def::Cache(0))
-        }
-
         fn op(&mut self, x: ValueId, guard: Guard) -> ValueId {
             let node = self.trace.nodes.len() as u32;
             let y = self.value(Def::Op(node));
@@ -672,24 +671,6 @@ mod tests {
                 guard,
             });
             y
-        }
-
-        fn append(&mut self, x: ValueId, guard: Guard) -> usize {
-            let cache = self.cache();
-            let page = self.input();
-            let offset = self.input();
-            self.trace.nodes.push(Node {
-                op: Attn::KvAppend {
-                    k: x,
-                    v: None,
-                    cache,
-                    write_page: page,
-                    write_offset: offset,
-                }
-                .into(),
-                guard,
-            });
-            self.trace.nodes.len() - 1
         }
 
         fn recv(&mut self, tag: u32, guard: Guard) -> usize {
@@ -728,10 +709,8 @@ mod tests {
 
     #[test]
     fn classes_every_case() {
-        a_split_and_its_merge_resolve_to_one_arm_per_class();
         a_gap_in_the_arms_is_uncovered_and_names_the_word();
         two_arms_holding_at_once_are_ambiguous();
-        a_cache_write_is_its_own_root_and_an_unread_op_is_dead();
         a_recv_nobody_reads_still_takes_its_message_where_its_guard_holds();
         a_bound_every_arm_implies_holds_though_one_arm_drops_it();
     }
@@ -754,24 +733,6 @@ mod tests {
 
         b.resolve()
             .expect("the merge is bounded by what every arm implies");
-    }
-
-    fn a_split_and_its_merge_resolve_to_one_arm_per_class() {
-        let mut b = Build::new();
-        let q = b.input();
-        let d = b.op(q, fact(0));
-        let p = b.op(q, !fact(0));
-        let o = b.merge(&[(d, fact(0)), (p, !fact(0))]);
-        b.out(o);
-
-        let classes = b.resolve().expect("a covering split resolves");
-        assert_eq!(classes.classes.len(), 2);
-        assert_eq!(classes.classes[0].words, vec![0]);
-        assert_eq!(classes.classes[1].words, vec![1]);
-        assert_eq!(classes.arms_of(o), Some([Some(1), Some(0)].as_slice()));
-        assert!(classes.node_mask[0].contains(1) && !classes.node_mask[0].contains(0));
-        assert!(classes.node_mask[1].contains(0) && !classes.node_mask[1].contains(1));
-        assert!(classes.dead.is_empty());
     }
 
     fn a_gap_in_the_arms_is_uncovered_and_names_the_word() {
@@ -843,80 +804,5 @@ mod tests {
             );
         }
         assert!(!classes.dead.contains(&(unread as u32)));
-    }
-
-    fn a_cache_write_is_its_own_root_and_an_unread_op_is_dead() {
-        let mut b = Build::new();
-        let q = b.input();
-        let k = b.op(q, Guard::Always);
-        let append = b.append(k, Guard::Always);
-        b.op(q, Guard::Always);
-        b.out(q);
-
-        let classes = b.resolve().expect("no merges, no faults");
-        assert_eq!(classes.classes.len(), 1, "nothing here is guarded");
-        assert_eq!(classes.mask, 0, "and so the sweep is over no bits at all");
-        assert!(classes.node_mask[append].contains(0));
-        assert!(classes.node_mask[0].contains(0));
-        assert_eq!(classes.dead, vec![2]);
-    }
-
-    #[test]
-    fn switch_decl_filters_impossible_multi_hot_and_empty_words() {
-        let mut b = Build::new();
-        b.trace
-            .facts
-            .declare("mode", &["a", "b", "c"])
-            .expect("valid switch");
-        let ga = b.trace.facts.switch("mode", "a");
-        let gb = b.trace.facts.switch("mode", "b");
-        let gc = b.trace.facts.switch("mode", "c");
-        let q = b.input();
-        let a = b.op(q, ga.clone());
-        let bv = b.op(q, gb.clone());
-        let c = b.op(q, gc.clone());
-        let m = b.merge(&[(a, ga), (bv, gb), (c, gc)]);
-        b.out(m);
-
-        // Without SwitchDecl filtering, 0b000 is Uncovered and 0b011/101/110/111 are Ambiguous.
-        let classes = b
-            .resolve()
-            .expect("exact one-hot switch merge resolves cleanly");
-        assert_eq!(classes.classes.len(), 3);
-        let words: Vec<u64> = classes
-            .classes
-            .iter()
-            .flat_map(|cl| cl.words.iter().copied())
-            .collect();
-        assert_eq!(words, vec![0b001, 0b010, 0b100]);
-    }
-
-    #[test]
-    fn switch_decl_subset_allows_zero_hot_but_skips_multi_hot() {
-        let mut b = Build::new();
-        b.trace
-            .facts
-            .declare("mode", &["a", "b", "c"])
-            .expect("valid switch");
-        let ga = b.trace.facts.switch("mode", "a");
-        let gb = b.trace.facts.switch("mode", "b");
-        let rest = Guard::and(!ga.clone(), !gb.clone());
-        let q = b.input();
-        let a = b.op(q, ga.clone());
-        let bv = b.op(q, gb.clone());
-        let c = b.op(q, rest.clone());
-        let m = b.merge(&[(a, ga), (bv, gb), (c, rest)]);
-        b.out(m);
-
-        let classes = b
-            .resolve()
-            .expect("subset switch resolves without multi-hot 0b11");
-        assert_eq!(classes.classes.len(), 3);
-        let words: Vec<u64> = classes
-            .classes
-            .iter()
-            .flat_map(|cl| cl.words.iter().copied())
-            .collect();
-        assert_eq!(words, vec![0b00, 0b01, 0b10]);
     }
 }

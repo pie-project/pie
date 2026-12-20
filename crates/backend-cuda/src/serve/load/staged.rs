@@ -18,6 +18,26 @@ pub struct Staged {
     pub(super) profiles: Option<std::path::PathBuf>,
 }
 
+impl Shell {
+    /// Whether this load seats its weights in the pool before it arms
+    /// ([`Shell::preseat_weights`]), and why: `(filed, held_copied)`.
+    /// Weights left in the serving file are on no tier a fire can read, so
+    /// they are seated in the pool before the lattice is armed over them.
+    /// So are those a load told they are held keeps a host copy of (planes
+    /// laid at load, which the file does not hold as served).
+    pub(super) fn preseats(&self, weights_held: bool) -> (bool, bool) {
+        let filed = self
+            .weights
+            .experts()
+            .is_some_and(|tier| tier.plan().files());
+        let held_copied = weights_held
+            && self.weights.experts().is_some_and(|tier| {
+                !tier.plan().cached_experts().is_empty() || !self.pools.row_params().is_empty()
+            });
+        (filed, held_copied)
+    }
+}
+
 impl Staged {
     /// Arms the bodies and fits the cache rows to what the card has left.
     pub fn finish(self) -> Result<Shell> {
@@ -36,18 +56,7 @@ impl Staged {
                 crate::device::free_bytes().unwrap_or(0) >> 20
             );
         }
-        // Weights left in the serving file are on no tier a fire can read:
-        // they are seated in the pool before the lattice is armed over them.
-        // So are those a load told they are held keeps a host copy of
-        // (planes laid at load, which the file does not hold as served).
-        let filed = shell
-            .weights
-            .experts()
-            .is_some_and(|tier| tier.plan().files());
-        let held_copied = weights_held
-            && shell.weights.experts().is_some_and(|tier| {
-                !tier.plan().cached_experts().is_empty() || !shell.pools.row_params().is_empty()
-            });
+        let (filed, held_copied) = shell.preseats(weights_held);
         if filed || held_copied {
             shell.preseat_weights(filed, held_copied)?;
         }

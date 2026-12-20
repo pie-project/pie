@@ -24,10 +24,9 @@ for p in t.planes()? {             // 256-byte aligned planes
 # Ok::<(), ztensor::Error>(())
 ```
 
-Each tensor in a canonical `.zt` file is 64 KiB-aligned and carries an XXH3
-digest, with its planes aligned to 256-byte boundaries. Access tensor data via
-`map()` (zero-copy borrow), `bytes()` (borrow or copy), or `locate()` (raw byte
-range).
+Tensors are 64 KiB-aligned with an XXH3 digest; planes are 256-byte aligned.
+Read data with `map()` (zero-copy), `bytes()` (borrow or copy) or `locate()`
+(byte range).
 
 - Foreign formats (`.safetensors`, `.gguf`, `.npz`, `.pt`, HDF5, ONNX): [`ztensor-compat`](../ztensor-compat)
 - Spec: [`ztensor-v3-spec.md`](https://github.com/pie-project/ztensor/blob/main/spec/ztensor-v3-spec.md)

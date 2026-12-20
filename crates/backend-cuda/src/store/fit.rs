@@ -48,6 +48,34 @@ pub fn holds(
     Ok((bodies, programs.min(spare - bodies)))
 }
 
+/// The pool's claim where no budget states it: one working set (`need`)
+/// and beside it the `weights` the pool would hold, where `live` holds them
+/// with the guests' `programs`; else the working set alone, and the weights
+/// stream (the runtime's call).
+///
+/// Bodies still to arm ([`MEASURING`]) take every byte past the claim, so
+/// where the card holds the weights but not a working set beside them, the
+/// claim is still what seats the weights whole: `seated`, the backing of
+/// the pool's first chunk, the weights' and one past them, as the fit's
+/// growth counts it. The cache rows are then
+/// what the bodies leave, as on a load that reads their measured figure,
+/// and a first boot holds the weights a later one does.
+pub(super) fn claim(
+    need: u64,
+    weights: u64,
+    seated: Option<u64>,
+    live: u64,
+    programs: u64,
+    bodies: u64,
+) -> u64 {
+    let whole = need.saturating_add(weights);
+    match seated.map(|seated| seated.max(need)) {
+        _ if live >= whole.saturating_add(programs) => whole,
+        Some(seated) if bodies == MEASURING && live >= seated.saturating_add(programs) => seated,
+        _ => need,
+    }
+}
+
 /// What the card has left to grow the pool's range by, in whole pages of
 /// `page`: its `free` bytes past the activation's span still to back
 /// (`unbacked`) and what is `held` beside the pool, counted once.
@@ -555,6 +583,7 @@ impl Pools {
         programs: u64,
         live: u64,
         stated: Option<u64>,
+        seated: Option<u64>,
     ) -> core::result::Result<WorkingSet, u64> {
         let slots = u32::from(self.has_record());
         let least = chunks_at(self.chunks.layout(), &self.paging, pages, slots);
@@ -566,14 +595,16 @@ impl Pools {
         // bodies are held out of what is left after the weights, so their
         // allowance never turns weights that fit into weights that stream.
         // A card short of that streams them (the runtime's call).
-        let whole = need.saturating_add(self.weight_pool_bytes());
-        let claim = stated
-            .or(self.budget)
-            .unwrap_or(if live >= whole.saturating_add(programs) {
-                whole
-            } else {
-                need
-            });
+        let claim = stated.or(self.budget).unwrap_or_else(|| {
+            claim(
+                need,
+                self.weight_pool_bytes(),
+                seated,
+                live,
+                programs,
+                bodies,
+            )
+        });
         let (bodies, programs) = holds(claim, live, bodies, programs)?;
         let room = live.saturating_sub(programs.saturating_add(bodies));
         // Whole map units of the room, in whole chunks, of the range's.
@@ -735,6 +766,19 @@ impl Pools {
             )?),
             None => None,
         };
+        // What backing the chunks a held load's weights seat in takes of
+        // the card, counted as the growth below counts it: the pool's first
+        // chunk, which seats none, the weights' and one past them
+        // ([`Pools::preseat_plan`]). A range that cannot grow to them has
+        // none, and the weights stream.
+        let weight_seats = self.weight_pool_bytes() / chunk.max(1);
+        let seated = (weight_seats > 0)
+            .then(|| {
+                let chunks = u32::try_from(weight_seats + 2).ok()?;
+                self.backing_bytes(chunks, placed, activation.saturating_sub(unbacked))
+                    .ok()
+            })
+            .flatten();
         // One working set at the declared context beside the null chunk:
         // its kv pages, its windowed pages and its recurrent record.
         let mut one_slot = u64::from(self.paging.pages_per_slot).min(self.ceiling);
@@ -747,7 +791,8 @@ impl Pools {
         // shortened and is refused by name below.
         if can_shorten_declared_context(self.declared, self.stated.is_some()) {
             let seats = |pages: u64| {
-                let Ok(set) = self.working_set(pages, bodies, programs, live, stated) else {
+                let Ok(set) = self.working_set(pages, bodies, programs, live, stated, seated)
+                else {
                     return false;
                 };
                 set.programs >= programs
@@ -792,7 +837,7 @@ impl Pools {
             room,
             limit,
         } = self
-            .working_set(one_slot, bodies, programs, live, stated)
+            .working_set(one_slot, bodies, programs, live, stated, seated)
             .map_err(|spare| {
                 short(format!(
                     "the card does not hold this deployment's graph bodies: {resident}; past \
@@ -1097,5 +1142,68 @@ mod tests {
         // context and pool geometry, so shrinking is forbidden.
         assert!(!can_shorten_declared_context(true, true));
         assert!(!can_shorten_declared_context(false, true));
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// gpt-oss-20b on a 16 GB budget of a 48 GB card, as a first boot found the
+    /// card: its experts take 768 of the pool's 13 MB chunks and are held,
+    /// and one sequence at the declared context takes 960 MiB beside them,
+    /// past what the card has. Measured, its bodies took 682 MiB, and the
+    /// pool held the experts whole. A first boot, with no record of the
+    /// bodies, claimed the working set alone: the bodies' allowance took the
+    /// rest, the pool held 73 of the 768 weight chunks, and the experts
+    /// streamed for the boot's life.
+    #[test]
+    fn a_measuring_fit_claims_the_weights_it_holds() {
+        let (page, chunk) = (2 * MIB, 13_236_480);
+        // The range's backing past the activation's span and the fires'
+        // span still to back, as the card stood.
+        let (free, backed, activation, unbacked) =
+            (11_390_459_904, 503_316_480, 728_006_400, 235_705_856);
+        let live = free + backed - activation;
+        let (need, weights, programs) = (960 * MIB, 768 * chunk, 0);
+        // The range's pages for the first chunk, the weights' 768 and one
+        // past them, in whole map units from its base.
+        let growth = 4864;
+        let seated = claim_of(growth, page, backed, activation - unbacked);
+        assert!(
+            live < need + weights + programs,
+            "the working set does not fit beside them"
+        );
+
+        let claimed = claim(need, weights, Some(seated), live, programs, MEASURING);
+        let (bodies, programs) = holds(claimed, live, MEASURING, programs).expect("held");
+        assert!(
+            growth_room(free, unbacked, bodies + programs, page) >= growth,
+            "the fit grows the range to the 770 chunks that seat the weights: claimed {} MiB",
+            claimed / MIB
+        );
+        assert!(
+            bodies >= 682 * MIB,
+            "the bodies arm in what is left: {} MiB",
+            bodies / MIB
+        );
+
+        // A recorded figure claims as before: the working set, the bodies'
+        // figure held past it, the pool the rest.
+        assert_eq!(
+            claim(need, weights, Some(seated), live, programs, 682 * MIB),
+            need
+        );
+        // Room for both: the working set and the weights, whatever the
+        // bodies.
+        let roomy = need + weights + programs;
+        assert_eq!(
+            claim(need, weights, Some(seated), roomy, programs, MEASURING),
+            need + weights
+        );
+        // A card that holds not even the weights streams them, as does a
+        // range that cannot grow to them.
+        assert_eq!(
+            claim(need, weights, Some(seated), weights, programs, MEASURING),
+            need
+        );
+        assert_eq!(claim(need, weights, None, live, programs, MEASURING), need);
     }
 }

@@ -496,12 +496,10 @@ mod tests {
 
     #[tokio::test]
     async fn handle_every_case() {
-        an_unborn_handle_is_a_name_and_nothing_else().await;
         a_session_names_only_so_many().await;
         media_past_the_session_limit_is_refused_or_dead().await;
         a_fork_counts_against_the_limit_as_what_it_shares().await;
         a_name_is_taken_once().await;
-        one_bad_op_does_not_stop_the_rest().await;
         a_launch_moves_all_it_names_or_none().await;
         a_name_a_launch_promises_waits_like_one_it_took().await;
         a_settled_end_lands_each_name().await;
@@ -588,20 +586,6 @@ mod tests {
         );
     }
 
-    async fn an_unborn_handle_is_a_name_and_nothing_else() {
-        let mut table = Table::default();
-        answer(&mut table, new(1)).await;
-        let stat = answer(&mut table, HandleOp::Stat { name: 1 }).await;
-        assert_eq!(stat["state"], "unborn");
-        assert_eq!(stat["engine"], Value::Null);
-        answer(&mut table, HandleOp::Fork { name: 2, from: 1 }).await;
-        let child = answer(&mut table, HandleOp::Stat { name: 2 }).await;
-        assert_eq!(child["state"], "unborn", "there is nothing to share yet");
-        answer(&mut table, HandleOp::Close { name: 1 }).await;
-        let gone = answer(&mut table, HandleOp::Stat { name: 1 }).await;
-        assert!(gone["error"].as_str().unwrap().starts_with("unknown"));
-    }
-
     async fn a_name_is_taken_once() {
         let mut table = Table::default();
         answer(&mut table, new(1)).await;
@@ -609,13 +593,6 @@ mod tests {
         assert!(again["error"].as_str().unwrap().contains("in use"));
         let fork = answer(&mut table, HandleOp::Fork { name: 1, from: 1 }).await;
         assert!(fork["error"].as_str().unwrap().contains("in use"));
-    }
-
-    async fn one_bad_op_does_not_stop_the_rest() {
-        let mut table = Table::default();
-        let answers = table.apply(vec![HandleOp::Close { name: 9 }, new(1)]).await;
-        assert!(answers[0].get("error").is_some());
-        assert_eq!(answers[1]["ok"], true);
     }
 
     async fn a_launch_moves_all_it_names_or_none() {

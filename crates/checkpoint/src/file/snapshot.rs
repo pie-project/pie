@@ -1,5 +1,5 @@
 //! A checkpoint as it lies on disk, opened as one tensor name space: a
-//! diffusers pipeline, a stamped artifact, or the safetensors / zt containers of
+//! diffusers pipeline, a serving artifact, or the safetensors / zt containers of
 //! a snapshot directory. The configuration a snapshot ships beside its weights
 //! rides along as the source's `config` attribute, so an import reads what the
 //! checkpoint states of itself from the source it reads the weights from.
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use ztensor::format::cbor::Value;
 
 use crate::error::Error;
+#[cfg(feature = "import")]
 use crate::file::diffusers;
 
 /// The attribute a snapshot's configuration rides under: the snapshot's
@@ -16,8 +17,34 @@ use crate::file::diffusers;
 /// name prefix (`dit`, `te`, `vae`, ...) to that component's `config.json`.
 pub const CONFIG: &str = "config";
 
+/// The container at `path`: any format this build reads.
+fn opened(path: &Path) -> Result<ztensor::Source, Error> {
+    #[cfg(feature = "import")]
+    return ztensor_compat::index(path)
+        .or_else(|_| ztensor::Source::open(path))
+        .map_err(Error::from);
+    #[cfg(not(feature = "import"))]
+    crate::file::zt::native(path)
+}
+
+/// The containers `paths` as one name space: any formats this build reads.
+fn opened_all(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    #[cfg(feature = "import")]
+    return ztensor_compat::index_all(paths)
+        .or_else(|_| ztensor::Source::open_all(paths))
+        .map_err(Error::from);
+    #[cfg(not(feature = "import"))]
+    {
+        let sources = (paths.iter())
+            .map(|path| crate::file::zt::native(path))
+            .collect::<Result<_, _>>()?;
+        ztensor::Source::merge(sources).map_err(Error::from)
+    }
+}
+
 /// The checkpoint at `path` as one source, its configuration attached.
 pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
+    #[cfg(feature = "import")]
     if diffusers::is_pipeline(path) {
         let components = diffusers::components(path)?;
         let source = diffusers::open_from(&components, path)?;
@@ -37,24 +64,20 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
     }
     let containers = containers(path)?;
     let source = if let [container] = containers.as_slice() {
-        ztensor_compat::index(container)
-            .or_else(|_| ztensor::Source::open(container))
-            .map_err(|why| {
-                Error::Checkpoint(format!(
-                    "cannot open {} as a tensor container: {why}",
-                    container.display()
-                ))
-            })?
+        opened(container).map_err(|why| {
+            Error::Checkpoint(format!(
+                "cannot open {} as a tensor container: {why}",
+                container.display()
+            ))
+        })?
     } else {
-        ztensor_compat::index_all(&containers)
-            .or_else(|_| ztensor::Source::open_all(&containers))
-            .map_err(|why| {
-                Error::Checkpoint(format!(
-                    "cannot open the {} containers under {} as one tensor name space: {why}",
-                    containers.len(),
-                    path.display()
-                ))
-            })?
+        opened_all(&containers).map_err(|why| {
+            Error::Checkpoint(format!(
+                "cannot open the {} containers under {} as one tensor name space: {why}",
+                containers.len(),
+                path.display()
+            ))
+        })?
     };
     let config = path.join("config.json");
     Ok(if path.is_dir() && config.is_file() {

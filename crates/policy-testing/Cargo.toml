@@ -1,0 +1,10 @@
+[package]
+name = "policy-testing"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The stock policies of `policies/`, built at test time, for the policy hosts' tests"
+
+[lints]
+

@@ -1,7 +1,9 @@
 /* The C ABI end to end: the version, a refused boot, then (given models) a
    real one of each, one after another in this process, each exercised via an
    in-process session and shut down before the next boots: a shutdown frees
-   the process for the next model.
+   the process for the next model. Every model is served by the architecture
+   PIE_ARCH names (`qwen35.poem`), with PIE_ARGS, a JSON object, its arguments
+   (`{"size": "d0p8b"}`), as the models were imported.
      cc test/smoke.c -Iinclude -L<target>/debug -lpie -o smoke && ./smoke [model.zt...] */
 
 #include <stdio.h>
@@ -51,11 +53,13 @@ int main(int argc, char **argv) {
 
     pie_server *server = NULL;
     char *error = NULL;
-    pie_status status = pie_server_start("/nonexistent.zt", NULL, &server, &error);
+    /* An architecture stated, so the boot reaches the artifact. */
+    pie_status status = pie_server_start("/nonexistent.zt", "{\"arch\": \"qwen35.poem\"}", &server, &error);
     if (status == PIE_OK || server != NULL || error == NULL) {
         fprintf(stderr, "a missing artifact booted\n");
         return 1;
     }
+    if (strstr(error, "/nonexistent.zt") == NULL) return fail("a missing artifact, refused for another reason", status, error);
     printf("refused (%d): %s\n", (int)status, error);
     pie_string_free(error);
     error = NULL;
@@ -65,10 +69,26 @@ int main(int argc, char **argv) {
     pie_string_free(error);
     error = NULL;
 
+    const char *arch = getenv("PIE_ARCH");
+    const char *args = getenv("PIE_ARGS");
+    if (argc > 1 && arch == NULL) {
+        fprintf(stderr, "PIE_ARCH names the architecture the models were imported for\n");
+        return 2;
+    }
+    char config[4096];
+    if (argc > 1) {
+        int n = snprintf(config, sizeof config, "{\"budget_device\": \"1GiB\", \"arch\": \"%s\", \"args\": %s}", arch,
+                         args ? args : "null");
+        if (n < 0 || (size_t)n >= sizeof config) {
+            fprintf(stderr, "PIE_ARCH and PIE_ARGS do not fit the config\n");
+            return 2;
+        }
+    }
+
     for (int i = 1; i < argc; i++) {
         printf("boot %d: %s\ndevice bytes before boot: %lld\n", i, argv[i], device_bytes());
         double start = now();
-        status = pie_server_start(argv[i], "{\"budget_device\": \"1GiB\"}", &server, &error);
+        status = pie_server_start(argv[i], config, &server, &error);
         if (status != PIE_OK) return fail("boot", status, error);
         printf("booted in %.2f s: %s\n", now() - start, pie_server_summary(server));
         printf("device bytes serving: %lld\n", device_bytes());

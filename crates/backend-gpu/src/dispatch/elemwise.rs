@@ -135,6 +135,11 @@ impl<B: GpuApi> Run<'_, B> {
                     poem_ir::UnaryOp::Silu => ("silu", 14),
                     poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
                     poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
+                    // No Slang kernel computes an arctangent yet: refused
+                    // by name.
+                    poem_ir::UnaryOp::Atan => {
+                        return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
+                    }
                 };
                 if self.try_elemwise_primitive(
                     "elemwise.unary",
@@ -594,12 +599,25 @@ impl<B: GpuApi> Run<'_, B> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
-                        form: MropeForm::Interleaved,
+                        form,
                         rotary_dim,
                         ..
                     },
                 ..
             } => {
+                use crate::kernels_slang::elemwise::rope;
+                let f = match form {
+                    MropeForm::Interleaved => rope::mrope_interleaved,
+                    MropeForm::Blocked => rope::mrope_blocked,
+                    MropeForm::Split => rope::mrope_split,
+                    MropeForm::Sections => rope::mrope_sections,
+                };
+                let mode = match form {
+                    MropeForm::Interleaved => "mrope_interleaved",
+                    MropeForm::Blocked => "mrope_blocked",
+                    MropeForm::Split => "mrope_split",
+                    MropeForm::Sections => "mrope_sections",
+                };
                 let ([q_t, k_t], window) = self.windowed([*q, *k]);
                 let (positions_t, pos0, _) = self.rowed(*positions);
                 if window.row0 == 0
@@ -608,7 +626,7 @@ impl<B: GpuApi> Run<'_, B> {
                         *q,
                         Some(*k),
                         *positions,
-                        "mrope_interleaved",
+                        mode,
                         *head_dim,
                         *rotary_dim,
                         *rotary_dim / 2,
@@ -624,119 +642,7 @@ impl<B: GpuApi> Run<'_, B> {
                 {
                     return Ok(());
                 }
-                crate::kernels_slang::elemwise::rope::mrope_interleaved(
-                    self.ctx,
-                    q_t,
-                    k_t,
-                    positions_t,
-                    window,
-                    pos0,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
-            }
-
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Split,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => {
-                let ([q_t, k_t], window) = self.windowed([*q, *k]);
-                let (positions_t, pos0, _) = self.rowed(*positions);
-                if window.row0 == 0
-                    && pos0 == 0
-                    && self.try_elemwise_rope(
-                        *q,
-                        Some(*k),
-                        *positions,
-                        "mrope_split",
-                        *head_dim,
-                        *rotary_dim,
-                        *rotary_dim / 2,
-                        *theta,
-                        false,
-                        false,
-                        *sections,
-                        1.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                    )?
-                {
-                    return Ok(());
-                }
-                crate::kernels_slang::elemwise::rope::mrope_split(
-                    self.ctx,
-                    q_t,
-                    k_t,
-                    positions_t,
-                    window,
-                    pos0,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
-            }
-
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Blocked,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => {
-                let ([q_t, k_t], window) = self.windowed([*q, *k]);
-                let (positions_t, pos0, _) = self.rowed(*positions);
-                if window.row0 == 0
-                    && pos0 == 0
-                    && self.try_elemwise_rope(
-                        *q,
-                        Some(*k),
-                        *positions,
-                        "mrope_blocked",
-                        *head_dim,
-                        *rotary_dim,
-                        *rotary_dim / 2,
-                        *theta,
-                        false,
-                        false,
-                        *sections,
-                        1.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                    )?
-                {
-                    return Ok(());
-                }
-                crate::kernels_slang::elemwise::rope::mrope_blocked(
+                f(
                     self.ctx,
                     q_t,
                     k_t,

@@ -337,6 +337,7 @@ struct Staged {
     patches: Option<PatchHandles>,
     voxels: Option<crate::voxels::Handles>,
     mrope: Option<crate::kernels_cuda::Tensor>,
+    marks: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
     slots: std::sync::Arc<SlotTable>,
@@ -572,6 +573,14 @@ impl FireCtx<'_> {
             Some(
                 self.inputs
                     .stage_mrope_positions(self.device.stream(), &p.mrope_positions)?,
+            )
+        };
+        let marks = if p.image_marks.is_empty() {
+            None
+        } else {
+            Some(
+                self.inputs
+                    .stage_image_marks(self.device.stream(), &p.image_marks)?,
             )
         };
         let group_masks = self.inputs.stage_group_masks(
@@ -842,6 +851,7 @@ impl FireCtx<'_> {
             patches,
             voxels,
             mrope,
+            marks,
             group_masks,
             inputs,
             slots,
@@ -928,6 +938,7 @@ impl FireCtx<'_> {
             patch_positions: staged.patches.as_ref().map(|seats| seats.positions),
             patch_grids: staged.patches.as_ref().map(|seats| seats.grids),
             mrope_positions: staged.mrope,
+            image_marks: staged.marks,
             grid: staged.voxels.as_ref().map(|seats| seats.grid),
             token_grid: staged.voxels.as_ref().and_then(|seats| seats.token_grid),
             voxels: staged.voxels.as_ref().and_then(|seats| seats.voxels),
@@ -1380,7 +1391,15 @@ impl FireCtx<'_> {
                 if pixels.is_none() && p.composition.voxel_rows() > 0 {
                     pixels = Some(super::settle::PixelsReadback {
                         plane,
-                        grid: plane_of(grid, &out.decl.name)?,
+                        // (the fire's own clip grid is an input, carved nowhere: the host's
+                        // table is it)
+                        grid: match plane_of(grid, &out.decl.name) {
+                            Ok(written) => super::settle::ClipGrid::Device(written),
+                            Err(unbound) => super::settle::ClipGrid::Host(
+                                crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
+                                    .ok_or(unbound)?,
+                            ),
+                        },
                         lane_clips: lane_clips.clone(),
                     });
                 }

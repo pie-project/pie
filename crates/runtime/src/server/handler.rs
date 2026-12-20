@@ -530,7 +530,7 @@ impl Session {
                 .map(|(name, value)| (format!("{}{name}", client::props::CLUSTER_PREFIX), value)),
         );
         // A bare `name` runs its latest install, the tenant's own before the
-        // system's: how the gateway's fixed routes reach the built-ins.
+        // system's: how the gateway's relay reaches the bound driver.
         let program = match self.launchable(&inferlet).await {
             Ok(program) => program,
             Err(e) => {
@@ -538,6 +538,11 @@ impl Session {
                 return;
             }
         };
+        // A driver answers requests on a route; a launch runs a program.
+        if let Err(why) = program::expect_world(&program, program::World::Inferlet).await {
+            self.send_response(corr_id, false, format!("{why:#}")).await;
+            return;
+        }
 
         if crate::store::registry::all_for_model(0).is_empty() {
             self.send_response(
@@ -847,4 +852,246 @@ impl Session {
             .await;
         }
     }
+}
+
+impl Session {
+    /// An HTTP request for the driver its path's route mounts, answered as
+    /// [`ServerMessage::ServeHead`], chunks and an end. A request no route
+    /// takes, for the gateway's `/_pie` tree, or of a method no driver
+    /// serves is answered 404 or 405 here; one no launch can serve is
+    /// refused with a failed response.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the serve message's fields, destructured where it is matched"
+    )]
+    pub(super) async fn handle_serve(
+        &mut self,
+        corr_id: u32,
+        method: String,
+        path: String,
+        query: String,
+        headers: Vec<(String, String)>,
+        body: client::ServeBody,
+        mut props: client::Props,
+        session: Option<String>,
+        cluster_props: client::Props,
+        executors: Vec<String>,
+    ) {
+        if let Err(why) = client::props::from_client(&mut props)
+            .and_then(|()| client::props::check_session(session.as_deref()))
+        {
+            self.send_response(corr_id, false, format!("serve refused: {why}"))
+                .await;
+            return;
+        }
+        // The gateway's cluster policy speaks for itself, under its prefix.
+        props.extend(
+            cluster_props
+                .into_iter()
+                .map(|(name, value)| (format!("{}{name}", client::props::CLUSTER_PREFIX), value)),
+        );
+        if client::route::is_reserved(&path) {
+            self.answer_serve(
+                corr_id,
+                404,
+                format!("no driver serves `{path}`: it is the gateway's"),
+            )
+            .await;
+            return;
+        }
+        let Some(mount) = crate::inferlet::routes::route(&path) else {
+            self.answer_serve(corr_id, 404, format!("no route serves `{path}`"))
+                .await;
+            return;
+        };
+        let Some(method) = served_method(&method) else {
+            self.answer_serve(
+                corr_id,
+                405,
+                format!("a driver serves no `{method}` request"),
+            )
+            .await;
+            return;
+        };
+        let body = match body {
+            client::ServeBody::Inline(bytes) => Bytes::from(bytes.into_vec()),
+            client::ServeBody::Blob { hash, .. } => {
+                self.send_response(
+                    corr_id,
+                    false,
+                    format!("the request body {hash} is held at its gateway, and this worker reads none there"),
+                )
+                .await;
+                return;
+            }
+        };
+        let program = match self.launchable(&mount.program).await {
+            Ok(program) => program,
+            Err(why) => {
+                self.send_response(corr_id, false, format!("{why:#}")).await;
+                return;
+            }
+        };
+        if let Err(why) = program::expect_world(&program, program::World::Driver).await {
+            self.send_response(corr_id, false, format!("{why:#}")).await;
+            return;
+        }
+        let (sink, mut events) =
+            tokio::sync::mpsc::channel(crate::inferlet::host::serve::SERVE_EVENTS_HELD);
+        let served = process::Served {
+            request: process::ServedRequest {
+                method,
+                path,
+                query,
+                headers,
+                body,
+            },
+            args: mount.args.to_string(),
+            sink,
+        };
+        let arrival = crate::policy::Arrival {
+            tenant: self.tenant.clone(),
+            session,
+            props,
+            keys_under: None,
+        };
+        let process_id =
+            match process::spawn_served(self.username.clone(), program, served, arrival, executors)
+            {
+                Ok(process_id) => process_id,
+                Err(why) => {
+                    self.send_response(corr_id, false, why.to_string()).await;
+                    return;
+                }
+            };
+        self.serving.lock().unwrap().insert(corr_id, process_id);
+        // The response goes out as the driver makes it, until its end; a
+        // session that can take no more of it ends the driver.
+        let out = self.out_tx.clone();
+        let serving = self.serving.clone();
+        crate::rt::spawn(async move {
+            let gone = || {
+                let ours = {
+                    let mut serving = serving.lock().unwrap();
+                    let ours = serving.get(&corr_id) == Some(&process_id);
+                    if ours {
+                        serving.remove(&corr_id);
+                    }
+                    ours
+                };
+                if ours {
+                    process::terminate(process_id, Err("client disconnected".to_string()));
+                }
+            };
+            let done = || {
+                let mut serving = serving.lock().unwrap();
+                if serving.get(&corr_id) == Some(&process_id) {
+                    serving.remove(&corr_id);
+                }
+            };
+            use crate::inferlet::host::serve::ServeEvent;
+            while let Some(event) = events.recv().await {
+                let (message, last) = match event {
+                    ServeEvent::Head { status, headers } => (
+                        ServerMessage::ServeHead {
+                            corr_id,
+                            status,
+                            headers,
+                        },
+                        false,
+                    ),
+                    ServeEvent::Chunk(data) => {
+                        // Each chunk fits a link frame with room to spare.
+                        let mut rest = data;
+                        while rest.len() > SERVE_CHUNK_MAX {
+                            let part = rest.split_to(SERVE_CHUNK_MAX);
+                            let chunk = ServerMessage::ServeChunk {
+                                corr_id,
+                                data: part.to_vec(),
+                            };
+                            if out.send(chunk).await.is_err() {
+                                gone();
+                                return;
+                            }
+                        }
+                        (
+                            ServerMessage::ServeChunk {
+                                corr_id,
+                                data: rest.to_vec(),
+                            },
+                            false,
+                        )
+                    }
+                    ServeEvent::End => (ServerMessage::ServeEnd { corr_id }, true),
+                    ServeEvent::Abort => (
+                        ServerMessage::ServeAbort {
+                            corr_id,
+                            reason: "the driver cut its response short".into(),
+                        },
+                        true,
+                    ),
+                };
+                if out.send(message).await.is_err() {
+                    gone();
+                    return;
+                }
+                if last {
+                    done();
+                    return;
+                }
+            }
+            done();
+            // The launch went without ending its response.
+            let _ = out
+                .send(ServerMessage::ServeAbort {
+                    corr_id,
+                    reason: "the driver ended without a response".into(),
+                })
+                .await;
+        });
+    }
+}
+
+impl Session {
+    /// Answers the served request `corr_id` itself: `status`, with `text`.
+    async fn answer_serve(&self, corr_id: u32, status: u16, mut text: String) {
+        text.push('\n');
+        for message in [
+            ServerMessage::ServeHead {
+                corr_id,
+                status,
+                headers: vec![(
+                    "content-type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )],
+            },
+            ServerMessage::ServeChunk {
+                corr_id,
+                data: text.into_bytes(),
+            },
+            ServerMessage::ServeEnd { corr_id },
+        ] {
+            if self.out_tx.send(message).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The most bytes one served chunk carries: a larger write goes as several.
+const SERVE_CHUNK_MAX: usize = 1 << 20;
+
+/// The WIT method `method` names, where a driver serves it.
+fn served_method(method: &str) -> Option<crate::inferlet::host::pie::inferlet::serve::Method> {
+    use crate::inferlet::host::pie::inferlet::serve::Method;
+    Some(match method.to_ascii_uppercase().as_str() {
+        "GET" => Method::Get,
+        "HEAD" => Method::Head,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "DELETE" => Method::Delete,
+        "PATCH" => Method::Patch,
+        "OPTIONS" => Method::Options,
+        _ => return None,
+    })
 }

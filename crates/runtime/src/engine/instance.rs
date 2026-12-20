@@ -43,6 +43,7 @@ impl InstanceBindingPlan {
             engine_id,
             pacing_wait_id,
             binding: InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels,
                 seeds,
@@ -76,7 +77,7 @@ pub struct BoundWaitSlots {
 }
 
 impl BoundWaitSlots {
-    fn new(pacing_wait_id: u64) -> Self {
+    pub(crate) fn new(pacing_wait_id: u64) -> Self {
         Self {
             pacing_wait_id,
             completion_wait_ids: Mutex::new(Vec::new()),

@@ -1,148 +1,72 @@
-# SigLIP 2 & SigLIP (`google/siglip2-so400m-patch14-384`,
-# `google/siglip2-base-patch16-224`, `google/siglip-so400m-patch14-384`):
-# dual-encoder vision-language model with pre-LayerNorm ViT (gelu_tanh MLP,
-# learned 2D patch positions, Multihead Attention Pooling probe head) and
-# bidirectional pre-LayerNorm text encoder with linear head, emitting
-# L2-normalized `"embeddings"` on both `"vision"` and `"text"` readings.
+# SigLIP 2 and SigLIP as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=base_patch16_224`), `siglip2(c)` the model
+# of dimensions `c`. A dual encoder: a pre-LayerNorm ViT (gelu_tanh MLPs,
+# learned positions over its patches, a Multihead Attention Pooling head) and a
+# bidirectional pre-LayerNorm text encoder with a linear head, each emitting
+# L2-normalized `embeddings`, read from Hugging Face `SiglipModel` safetensors.
+# Its tokenizer is the one `c.tokenizer` states: Gemma's BPE for SigLIP 2, a
+# SentencePiece unigram for SigLIP.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The
+# encoders' projections are the group `proj`, or `dense` where their width
+# is no multiple of 64; the patch embedding, the pooling head and the text
+# head are `dense` and the token table `table`, both held at the compute
+# dtype whatever the import's target. It is given pixels; it states
+# no media.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/mlp.poem", "gelu_tanh")
-load("//lib/nn.poem", "layernorm")
-load("//lib/norm.poem", "l2_normalize")
-load("//lib/reads.poem", "flattened")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "gelu_tanh")
+load("./lib/nn.poem", "layernorm")
+load("./lib/norm.poem", "l2_normalize")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["</s>"]])
+# SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
+# spaces (each a `▁`), no prefix space, bytes falling back.
+GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 256000,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+    },
+    # Its post-processor ends a text with `<eos>` and begins it with nothing.
+    roles = {"eos": "<eos>"},
+)
+# SigLIP's tokenizer: a SentencePiece unigram, a prefix space always, a
+# character no piece spells falling back to its bytes. Its normalizer
+# (lowercase, punctuation dropped, whitespace collapsed and stripped, the
+# precompiled charsmap) is the release's, read from its tokenizer.json.
+SIGLIP_TOKENIZER = tokenizer.unigram(
+    vocab = 32000,
+    prepend_always = True,
+    unk_id = 2,
+    byte_fallback = True,
+    specials = {
+        "<pad>": 0,
+        "</s>": 1,
+        "<unk>": 2,
+    },
+    # Its post-processor ends a text with `</s>` and begins it with nothing.
+    roles = {"eos": "</s>"},
+)
 
-SPECS = [
-    spec(
-        "siglip2-so400m-patch14-384",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "siglip2",
-        layers = 27,
-        vocab = 256000,
-        v_hidden = 1152,
-        v_inter = 4304,
-        v_heads = 16,
-        v_head_dim = 72,
-        v_layers = 27,
-        patch = 14,
-        image_size = 384,
-        grid_side = 27,
-        t_hidden = 1152,
-        t_inter = 4304,
-        t_heads = 16,
-        t_head_dim = 72,
-        t_layers = 27,
-        max_pos = 64,
-        proj_dim = 1152,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "siglip2-base-patch16-224",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "siglip2",
-        layers = 12,
-        vocab = 256000,
-        v_hidden = 768,
-        v_inter = 3072,
-        v_heads = 12,
-        v_head_dim = 64,
-        v_layers = 12,
-        patch = 16,
-        image_size = 224,
-        grid_side = 14,
-        t_hidden = 768,
-        t_inter = 3072,
-        t_heads = 12,
-        t_head_dim = 64,
-        t_layers = 12,
-        max_pos = 64,
-        proj_dim = 768,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "siglip-so400m-patch14-384",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "siglip2",
-        layers = 27,
-        vocab = 32000,
-        v_hidden = 1152,
-        v_inter = 4304,
-        v_heads = 16,
-        v_head_dim = 72,
-        v_layers = 27,
-        patch = 14,
-        image_size = 384,
-        grid_side = 27,
-        t_hidden = 1152,
-        t_inter = 4304,
-        t_heads = 16,
-        t_head_dim = 72,
-        t_layers = 27,
-        max_pos = 64,
-        proj_dim = 1152,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "siglip2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "siglip2",
-        layers = 2,
-        vocab = 4096,
-        v_hidden = 256,
-        v_inter = 512,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_layers = 2,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        t_hidden = 256,
-        t_inter = 512,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_layers = 2,
-        max_pos = 64,
-        proj_dim = 256,
-        eps = 1e-6,
-    ),
-]
-
-# Submodules: SigLIP pre-LN encoder layer (arbitrary head_dim via
-# `ops.attn.dense`, including SO400M head_dim=72), Multihead Attention Pooling
-# (MAP) head, vision encoder, and text encoder.
-
-def siglip_layer(dim, inter, hd, eps, proj, dense_dt):
+def siglip_layer(dim, inter, hd, eps):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    attn_dt = proj if (dim % 64 == 0) else dense_dt
-    ffn_dt = proj if (dim % 64 == 0 and inter % 64 == 0) else dense_dt
+    # A width the 64-wide codes do not tile computes as it is.
+    attn = "proj" if dim % 64 == 0 else "dense"
+    ffn = "proj" if dim % 64 == 0 and inter % 64 == 0 else "dense"
     s = struct(
-        ln1 = layernorm(dim, dense_dt, eps = eps),
-        q = linear(dim, dim, attn_dt, bias = True),
-        k = linear(dim, dim, attn_dt, bias = True),
-        v = linear(dim, dim, attn_dt, bias = True),
-        o = linear(dim, dim, attn_dt, bias = True),
-        ln2 = layernorm(dim, dense_dt, eps = eps),
-        fc1 = linear(dim, inter, ffn_dt, bias = True),
-        fc2 = linear(inter, dim, ffn_dt, bias = True),
+        ln1 = layernorm(dim, eps = eps),
+        q = linear(dim, dim, bias = True, group = attn),
+        k = linear(dim, dim, bias = True, group = attn),
+        v = linear(dim, dim, bias = True, group = attn),
+        o = linear(dim, dim, bias = True, group = attn),
+        ln2 = layernorm(dim, eps = eps),
+        fc1 = linear(dim, inter, bias = True, group = ffn),
+        fc2 = linear(inter, dim, bias = True, group = ffn),
     )
 
     def forward(s, y, perm, segs):
@@ -165,18 +89,18 @@ def siglip_layer(dim, inter, hd, eps, proj, dense_dt):
 
     return module(s, forward)
 
-def map_head(dim, inter, hd, eps, dense_dt):
+def map_head(dim, inter, hd, eps):
     """SigLIP Multihead Attention Pooling head with learned query `probe`."""
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        probe = weight([dim], dense_dt),
-        q = linear(dim, dim, dense_dt, bias = True),
-        k = linear(dim, dim, dense_dt, bias = True),
-        v = linear(dim, dim, dense_dt, bias = True),
-        o = linear(dim, dim, dense_dt, bias = True),
-        ln = layernorm(dim, dense_dt, eps = eps),
-        fc1 = linear(dim, inter, dense_dt, bias = True),
-        fc2 = linear(inter, dim, dense_dt, bias = True),
+        probe = weight([dim]),
+        q = linear(dim, dim, bias = True, group = "dense"),
+        k = linear(dim, dim, bias = True, group = "dense"),
+        v = linear(dim, dim, bias = True, group = "dense"),
+        o = linear(dim, dim, bias = True, group = "dense"),
+        ln = layernorm(dim, eps = eps),
+        fc1 = linear(dim, inter, bias = True, group = "dense"),
+        fc2 = linear(inter, dim, bias = True, group = "dense"),
     )
 
     def forward(s, y, segs):
@@ -187,19 +111,19 @@ def map_head(dim, inter, hd, eps, dense_dt):
 
     return module(s, forward)
 
-def vision_encoder(c, n_layers, proj, dense_dt):
+def vision_encoder(c, n_layers):
     patch_w = 3 * c.patch * c.patch
     positions = c.grid_side * c.grid_side
     patch = [1, c.patch, c.patch]
     s = struct(
-        patch_embed = linear(patch_w, c.v_hidden, dense_dt, bias = True),
-        pos_embed = weight([positions, c.v_hidden], dense_dt),
+        patch_embed = linear(patch_w, c.v_hidden, bias = True, group = "dense"),
+        pos_embed = weight([positions, c.v_hidden]),
         layers = [
-            siglip_layer(c.v_hidden, c.v_inter, c.v_head_dim, c.eps, proj, dense_dt)
+            siglip_layer(c.v_hidden, c.v_inter, c.v_head_dim, c.eps)
             for _ in range(n_layers)
         ],
-        post_ln = layernorm(c.v_hidden, dense_dt, eps = c.eps),
-        head = map_head(c.v_hidden, c.v_inter, c.v_head_dim, c.eps, dense_dt),
+        post_ln = layernorm(c.v_hidden, eps = c.eps),
+        head = map_head(c.v_hidden, c.v_inter, c.v_head_dim, c.eps),
     )
 
     def forward(s, arm):
@@ -217,16 +141,16 @@ def vision_encoder(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-def text_encoder(c, n_layers, proj, dense_dt):
+def text_encoder(c, n_layers):
     s = struct(
-        tok_embed = embed(c.vocab, c.t_hidden, dense_dt),
-        pos_embed = weight([c.max_pos, c.t_hidden], dense_dt),
+        tok_embed = embed(c.vocab, c.t_hidden, group = "table"),
+        pos_embed = weight([c.max_pos, c.t_hidden]),
         layers = [
-            siglip_layer(c.t_hidden, c.t_inter, c.t_head_dim, c.eps, proj, dense_dt)
+            siglip_layer(c.t_hidden, c.t_inter, c.t_head_dim, c.eps)
             for _ in range(n_layers)
         ],
-        final_ln = layernorm(c.t_hidden, dense_dt, eps = c.eps),
-        head = linear(c.t_hidden, c.proj_dim, dense_dt, bias = True),
+        final_ln = layernorm(c.t_hidden, eps = c.eps),
+        head = linear(c.t_hidden, c.proj_dim, bias = True, group = "dense"),
     )
 
     def forward(s, arm):
@@ -245,20 +169,17 @@ def text_encoder(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-# Root model: SigLIP 2 / SigLIP dual encoder.
-
-def model(c, deploy):
+def siglip2(c, layers = None):
+    """The SigLIP of dimensions `c`, each encoder `layers` deep (its own
+    depth if none)."""
     if c.v_heads * c.v_head_dim != c.v_hidden:
         fail("SigLIP2 vision: v_heads * v_head_dim must equal v_hidden")
     if c.t_heads * c.t_head_dim != c.t_hidden:
         fail("SigLIP2 text: t_heads * t_head_dim must equal t_hidden")
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    v_layers = deploy.layers or c.v_layers
-    t_layers = deploy.layers or c.t_layers
     s = struct(
-        text = text_encoder(c, t_layers, proj, dense_dt),
-        vision = vision_encoder(c, v_layers, proj, dense_dt),
+        text = text_encoder(c, layers or c.t_layers),
+        vision = vision_encoder(c, layers or c.v_layers),
+        tokenizer = getattr(c, "tokenizer", None) or GEMMA_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -267,86 +188,90 @@ def model(c, deploy):
         s.text(reading("text"))
         s.vision(reading("vision"))
 
-    return module(s, forward)
+    def precisions(target):
+        return {"table": compute(target), "dense": compute(target)}
 
-# Checkpoints: Hugging Face SiglipModel (`text_model.*`, `vision_model.*`).
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+    )
 
-def checkpoints(m):
-    c = m.spec
-    states = [
-        config("text_config.hidden_size", c.t_hidden),
-        config("text_config.vocab_size", c.vocab),
-        config("text_config.num_hidden_layers", len(m.text.layers), or_deeper = True),
-        config("text_config.num_attention_heads", c.t_heads),
-        config("text_config.intermediate_size", c.t_inter),
-        config("vision_config.hidden_size", c.v_hidden),
-        config("vision_config.num_hidden_layers", len(m.vision.layers), or_deeper = True),
-        config("vision_config.num_attention_heads", c.v_heads),
-        config("vision_config.intermediate_size", c.v_inter),
-        config("vision_config.patch_size", c.patch),
-        config("vision_config.image_size", c.image_size),
-    ]
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # siglip2-base-patch16-224: the release's dimensions.
+    "base_patch16_224": struct(
+        layers = 12,
+        vocab = 256000,
+        v_hidden = 768,
+        v_inter = 3072,
+        v_heads = 12,
+        v_head_dim = 64,
+        v_layers = 12,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        t_hidden = 768,
+        t_inter = 3072,
+        t_heads = 12,
+        t_head_dim = 64,
+        t_layers = 12,
+        max_pos = 64,
+        proj_dim = 768,
+        eps = 1e-6,
+    ),
+    # siglip2-so400m-patch14-384: the release's dimensions.
+    "so400m_patch14_384": struct(
+        layers = 27,
+        vocab = 256000,
+        v_hidden = 1152,
+        v_inter = 4304,
+        v_heads = 16,
+        v_head_dim = 72,
+        v_layers = 27,
+        patch = 14,
+        image_size = 384,
+        grid_side = 27,
+        t_hidden = 1152,
+        t_inter = 4304,
+        t_heads = 16,
+        t_head_dim = 72,
+        t_layers = 27,
+        max_pos = 64,
+        proj_dim = 1152,
+        eps = 1e-6,
+    ),
+    # siglip-so400m-patch14-384: the release's dimensions.
+    "v1_so400m_patch14_384": struct(
+        layers = 27,
+        vocab = 32000,
+        v_hidden = 1152,
+        v_inter = 4304,
+        v_heads = 16,
+        v_head_dim = 72,
+        v_layers = 27,
+        patch = 14,
+        image_size = 384,
+        grid_side = 27,
+        t_hidden = 1152,
+        t_inter = 4304,
+        t_heads = 16,
+        t_head_dim = 72,
+        t_layers = 27,
+        max_pos = 64,
+        proj_dim = 1152,
+        eps = 1e-6,
+        tokenizer = SIGLIP_TOKENIZER,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def config(size = "base_patch16_224", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides)
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read_encoder_layers(reads, layers, prefix):
-        for l, w in enumerate(layers):
-            bp = "{}.encoder.layers.{}.".format(prefix, l)
-            read_ln(reads, w.ln1, bp + "layer_norm1")
-            read_b(reads, w.q, bp + "self_attn.q_proj")
-            read_b(reads, w.k, bp + "self_attn.k_proj")
-            read_b(reads, w.v, bp + "self_attn.v_proj")
-            read_b(reads, w.o, bp + "self_attn.out_proj")
-            read_ln(reads, w.ln2, bp + "layer_norm2")
-            read_b(reads, w.fc1, bp + "mlp.fc1")
-            read_b(reads, w.fc2, bp + "mlp.fc2")
-
-    def read(reads, m):
-        t = m.text
-        reads.read(t.tok_embed, "text_model.embeddings.token_embedding.weight")
-        reads.read(t.pos_embed, "text_model.embeddings.position_embedding.weight")
-        read_encoder_layers(reads, t.layers, "text_model")
-        read_ln(reads, t.final_ln, "text_model.final_layer_norm")
-        read_b(reads, t.head, "text_model.head")
-
-        v = m.vision
-        reads.read_expr(v.patch_embed.w, flattened("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
-        reads.read(v.patch_embed.bias, "vision_model.embeddings.patch_embedding.bias")
-        reads.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
-        read_encoder_layers(reads, v.layers, "vision_model")
-        read_ln(reads, v.post_ln, "vision_model.post_layernorm")
-
-        h = v.head
-        reads.read_expr(h.probe, flattened("vision_model.head.probe", [c.v_hidden]))
-        in_w = "vision_model.head.attention.in_proj_weight"
-        in_b = "vision_model.head.attention.in_proj_bias"
-        d = c.v_hidden
-        reads.read_expr(h.q.w, src(in_w).slice(0, 0, d))
-        reads.read_expr(h.q.bias, src(in_b).slice(0, 0, d))
-        reads.read_expr(h.k.w, src(in_w).slice(0, d, d))
-        reads.read_expr(h.k.bias, src(in_b).slice(0, d, d))
-        reads.read_expr(h.v.w, src(in_w).slice(0, 2 * d, d))
-        reads.read_expr(h.v.bias, src(in_b).slice(0, 2 * d, d))
-        read_b(reads, h.o, "vision_model.head.attention.out_proj")
-        read_ln(reads, h.ln, "vision_model.head.layernorm")
-        read_b(reads, h.fc1, "vision_model.head.mlp.fc1")
-        read_b(reads, h.fc2, "vision_model.head.mlp.fc2")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: (
-                has("vision_model.head.probe")
-                and has("vision_model.embeddings.patch_embedding.weight")
-                and has("text_model.head.weight")
-            ),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "base_patch16_224", layers = None, **overrides):
+    """SigLIP 2 of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers)."""
+    return siglip2(config(size = size, layers = layers, **overrides), layers = layers)

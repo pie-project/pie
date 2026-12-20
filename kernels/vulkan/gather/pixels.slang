@@ -5,9 +5,10 @@
 // normalized bf16 rows, channel-major (order 0) or pixel-major (order 1),
 // the frame repeated `width / (3 patch^2)` times; a word a lane.
 // `PIE_GRID_TAPS`: position-table taps per patch, bilinear (kind 0) over its
-// image's grid stretched onto a `side x side` table, or axes (kind 1), one
-// unit tap on the column and one on the row offset by `side`; a patch a
-// lane.
+// image's grid stretched onto a `side x side` table, axes (kind 1), one
+// unit tap on the column and one on the row offset by `side`, or centered
+// (kind 2), bilinear at each patch's centre with a tap off the table
+// weighing nothing; a patch a lane.
 
 #if defined(PIE_PIXELS)
 
@@ -76,13 +77,27 @@ struct Params {
 PIE_PARAMS(5, Params, params);
 
 // The two table rows (or columns) an index of a `size`-long grid axis falls
-// between, stretched onto the table's side, and their linear weights.
+// between, stretched onto the table's side or, centered, sampled at the
+// index's centre (`(index + 0.5) side / size - 0.5`, a tap off the table
+// weighing nothing), and their linear weights.
 void axis_taps(int index, int size, out int2 taps, out float2 w) {
     int side = params.side;
-    float src = float(index) * float(side - 1) / float(max(size - 1, 1));
+    bool centered = params.kind == 2;
+    float src = centered
+        ? (float(index) + 0.5) * float(side) / float(size) - 0.5
+        : float(index) * float(side - 1) / float(max(size - 1, 1));
     float fl = floor(src);
-    taps = int2(clamp(int(fl), 0, side - 1), clamp(int(fl) + 1, 0, side - 1));
+    int raw = int(fl);
+    taps = int2(clamp(raw, 0, side - 1), clamp(raw + 1, 0, side - 1));
     w = float2(max(1.0 - abs(src - fl), 0.0), max(1.0 - abs(src - fl - 1.0), 0.0));
+    if (centered) {
+        if (raw < 0 || raw > side - 1) {
+            w.x = 0.0;
+        }
+        if (raw + 1 < 0 || raw + 1 > side - 1) {
+            w.y = 0.0;
+        }
+    }
 }
 
 [shader("compute")]

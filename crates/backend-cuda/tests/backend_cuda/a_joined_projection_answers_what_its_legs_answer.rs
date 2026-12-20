@@ -15,7 +15,7 @@ use poem_compiler::Budget;
 use poem_ir::Trace;
 
 /// A dense model whose package states q, k and v apart.
-const ROW: &str = "qwen3-0.6b-bf16-kv-bf16";
+const ROW: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
 
@@ -68,6 +68,10 @@ fn scratch_root() -> &'static Path {
 /// score keys 16 apart, an argmax whose near ties a last-place rounding
 /// flips: its joined trace answered 6 apart over a spread of 10 with its
 /// qkv write fused and with it unfused.
+///
+/// Each value is the next step of one generator seeded by the name; a
+/// chunk starts at its first value's step, jumped to, so the chunks fill
+/// on every core the values one walk would.
 fn values(name: &str, count: usize) -> Vec<u16> {
     let norm = crate::common::is_norm_plane(name);
     let scale = if crate::common::is_qk_norm_plane(name) {
@@ -75,19 +79,68 @@ fn values(name: &str, count: usize) -> Vec<u16> {
     } else {
         1.0
     };
-    let mut seed = fnv(name);
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    let seed = fnv(name);
+    let mut plane = vec![0u16; count];
+    in_parallel(&mut plane, 1, |at, chunk| {
+        let (times, plus) = steps(at as u64);
+        let mut seed = seed.wrapping_mul(times).wrapping_add(plus);
+        for slot in chunk {
+            seed = seed.wrapping_mul(STEP).wrapping_add(1);
             let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
             let value = if norm {
                 scale * (1.0 + 0.05 * unit)
             } else {
                 0.08 * unit
             };
-            (value.to_bits() >> 16) as u16
-        })
-        .collect()
+            *slot = (value.to_bits() >> 16) as u16;
+        }
+    });
+    plane
+}
+
+/// The generator's multiplier: a step takes `seed` to `seed * STEP + 1`.
+const STEP: u64 = 6_364_136_223_846_793_005;
+
+/// `n` steps of the generator as one, `seed * times + plus`: the step's
+/// powers by squaring, each composed in where `n` has its bit.
+fn steps(mut n: u64) -> (u64, u64) {
+    let (mut times, mut plus) = (1u64, 0u64);
+    let (mut power, mut power_plus) = (STEP, 1u64);
+    while n > 0 {
+        if n & 1 == 1 {
+            times = times.wrapping_mul(power);
+            plus = plus.wrapping_mul(power).wrapping_add(power_plus);
+        }
+        power_plus = power_plus.wrapping_mul(power).wrapping_add(power_plus);
+        power = power.wrapping_mul(power);
+        n >>= 1;
+    }
+    (times, plus)
+}
+
+/// `fill` over `out` a chunk to each core, told where (in `unit`s of
+/// `out`) its chunk starts: a plane is some GB, and a debug build walks
+/// it a value at a time.
+fn in_parallel<T: Send>(out: &mut [T], unit: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = (out.len() / unit).div_ceil(cores).max(1 << 16) * unit;
+    let fill = &fill;
+    std::thread::scope(|scope| {
+        for (at, chunk) in out.chunks_mut(per).enumerate() {
+            scope.spawn(move || fill(at * per / unit, chunk));
+        }
+    });
+}
+
+/// `plane`'s values laid as bytes, `W` to a value by `lay`.
+fn laid<const W: usize>(plane: &[u16], lay: impl Fn(u16) -> [u8; W] + Sync) -> Vec<u8> {
+    let mut bytes = vec![0u8; plane.len() * W];
+    in_parallel(&mut bytes, W, |at, chunk| {
+        for (value, out) in plane[at..].iter().zip(chunk.as_chunks_mut::<W>().0) {
+            *out = lay(*value);
+        }
+    });
+    bytes
 }
 
 /// `trace`'s planes, a joined one its legs' values (`joins`) one after the
@@ -110,8 +163,9 @@ fn write_checkpoint(path: &Path, trace: &Trace, joins: &[Join], unjoined: &Trace
             Some(join) if join.axis == 0 => join
                 .legs
                 .iter()
-                .flat_map(|leg| values(leg, count(&shape(unjoined, leg))))
-                .collect(),
+                .map(|leg| values(leg, count(&shape(unjoined, leg))))
+                .collect::<Vec<_>>()
+                .concat(),
             Some(join) => {
                 // A bank: expert by expert, each leg's rows of it.
                 let legs: Vec<(Vec<u16>, usize)> = join
@@ -122,26 +176,21 @@ fn write_checkpoint(path: &Path, trace: &Trace, joins: &[Join], unjoined: &Trace
                         (values(leg, count(&s)), count(&s) / s[0] as usize)
                     })
                     .collect();
-                (0..param.shape[0] as usize)
-                    .flat_map(|e| {
-                        legs.iter()
-                            .flat_map(move |(v, per)| v[e * per..(e + 1) * per].to_vec())
-                    })
-                    .collect()
+                let mut bank = Vec::with_capacity(count(&param.shape));
+                for e in 0..param.shape[0] as usize {
+                    for (v, per) in &legs {
+                        bank.extend_from_slice(&v[e * per..(e + 1) * per]);
+                    }
+                }
+                bank
             }
             None => values(&param.name, count(&param.shape)),
         };
         let (leaf, bytes): (ztensor::Leaf, Vec<u8>) = match param.dtype {
-            Dtype::Bf16 => (
-                ztensor::Leaf::BF16,
-                plane.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            ),
+            Dtype::Bf16 => (ztensor::Leaf::BF16, laid(&plane, u16::to_le_bytes)),
             Dtype::F32 => (
                 ztensor::Leaf::F32,
-                plane
-                    .iter()
-                    .flat_map(|v| f32::from_bits(u32::from(*v) << 16).to_le_bytes())
-                    .collect(),
+                laid(&plane, |v| f32::from_bits(u32::from(v) << 16).to_le_bytes()),
             ),
             other => panic!(
                 "`{}` is {other:?}, which this fixture does not write",
@@ -221,41 +270,21 @@ fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[
 /// apart (the trace as the package records it) and joined (as it serves).
 const ROWS: [&str; 11] = [
     ROW,
-    "llama33-70b-mini-l4-bf16-kv-bf16",
-    "glm45-air-mini-bf16-kv-bf16",
-    "gemma4-e4b-mini-l6-bf16-kv-bf16",
-    "hy4-mini-bf16-kv-bf16",
-    "minimax-m3-mini-bf16-kv-bf16",
-    "nemotron3-nano-mini-bf16-kv-bf16",
-    "qwen3-30b-a3b-mini-bf16-kv-bf16",
-    "qwen35-d0.8b-bf16-kv-bf16",
-    "dots3-note-mini-bf16-kv-bf16",
-    "inkling-mini-l7-e8-bf16-kv-bf16",
+    "llama3(layers=4,size=70b)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
+    "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+    "hunyuan4(experts=16,layers=4,size=preview)-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
+    "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
+    "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+    "qwen35(size=d0p8b)-bf16-kv-bf16",
+    "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
+    "inkling(experts=8,layers=7,size=small)-bf16-kv-bf16",
 ];
-
-/// Rows whose legs apart this engine does not yet answer as joined: the
-/// apart form is what serves only where the compiler cannot join them.
-/// Muse's apart answers 0.17 off over a spread of 3.2, as its joined trace
-/// does with its qkv write unfused: its unit-RMS q and k heads, unscaled,
-/// score keys 3.9 apart under its softmax scale, and its eight layers carry
-/// a last-place rounding 5% of the spread.
-const APART_OPEN: [&str; 1] = ["muse-glimmer-30b-mini-l8-bf16-kv-bf16"];
-
-#[test]
-#[ignore = "the engine's apart forms of these rows are open"]
-fn the_open_rows_answer_apart_what_they_answer_joined() {
-    if !backend_cuda::device::present() {
-        return;
-    }
-    for name in APART_OPEN {
-        check(name);
-    }
-}
 
 #[test]
 fn a_joined_projection_answers_what_its_legs_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let failed: Vec<String> = ROWS
@@ -277,11 +306,8 @@ fn a_joined_projection_answers_what_its_legs_answer() {
 fn check(name: &str) {
     let row =
         poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
-    let mut unjoined = row
-        .package
-        .trace(&row.model.id, &row.deploy, &row.name, Platform::Cuda)
-        .expect("the row traces");
-    // A package leaving its cuts to the compiler states them once they are
+    let mut unjoined = row.recorded(Platform::Cuda).expect("the row traces");
+    // A model leaving its cuts to the compiler states them once they are
     // inferred, as the lowering does before it joins.
     poem_compiler::shard::infer::resolve(&mut unjoined, row.deploy.tp);
     let joins = poem_compiler::pack::joins(&unjoined);
@@ -348,6 +374,6 @@ fn check(name: &str) {
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.
 const ROUTED: [&str; 2] = [
-    "glm45-air-mini-bf16-kv-bf16",
-    "minimax-m3-mini-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
+    "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
 ];

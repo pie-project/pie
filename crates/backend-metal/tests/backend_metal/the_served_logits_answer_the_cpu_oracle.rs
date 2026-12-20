@@ -78,7 +78,7 @@ fn floats(trace: &poem_ir::Trace) -> HashMap<String, Vec<f32>> {
 /// `ssm.causal_conv1d` nor of Gemma 4's custom masks, so neither is here.)
 #[test]
 fn the_served_logits_answer_the_cpu_oracle() {
-    answers_the_oracle("qwen3-0.6b", 4);
+    answers_the_oracle("qwen3(size=0p6b)", 4);
 }
 
 fn answers_the_oracle(model: &str, layers: u32) {

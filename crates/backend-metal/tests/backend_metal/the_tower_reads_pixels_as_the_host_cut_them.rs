@@ -195,7 +195,7 @@ fn run(
         positions_t,
         grids,
         segments,
-        bilinear,
+        u32::from(!bilinear),
         side,
         ids,
         weights,
@@ -265,8 +265,9 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
         patch: 16,
         block: 2,
         mrope: true,
+        ..Image::default()
     }
-    .encode(&src, (h, w), |s, _, _| s.clone())
+    .cut(&src)
     .expect("cut");
     let got = run(&device, &handles, &pipelines, &span, 16, true, 2, true, 48);
     let want = qwen_reference(&src.data, h as usize, w as usize, 16, 2, 2);
@@ -296,8 +297,9 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
         patch: 16,
         block: 3,
         mrope: false,
+        ..Image::default()
     }
-    .encode(&src, (h, w), |s, _, _| s.clone())
+    .cut(&src)
     .expect("cut");
     let got = run(
         &device, &handles, &pipelines, &span, 16, false, 1, false, 10240,

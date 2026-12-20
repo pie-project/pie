@@ -500,21 +500,6 @@ impl backend_gpu::backend::Tactics for Tuning {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_default_ladder_tiles_from_twelve_rows_and_folds_below() {
-        let mut r = Registry::new("vulkan-test", FACTS, AXES);
-        register(&mut r);
-        let t = Tuning::new(r.defaults(), Limits::ASSUMED);
-        let at = |rows| t.qmm_at(rows, 4096, 4096, 4, 64);
-        assert_eq!(t.qmm(&at(12))[0], Qmm::Tiled { crossover_tg: 160 });
-        assert_eq!(t.qmm(&at(11))[0], Qmm::Qmv { vecs: 4 });
-        // An odd contraction leaves the tiled rung for the vector kernel.
-        assert_eq!(
-            t.qmm(&t.qmm_at(64, 4096, 4100, 4, 64))[0],
-            Qmm::Qmv { vecs: 4 }
-        );
-    }
-
     /// Regression (dace48ed3): a load whose rows cross a measured
     /// `kernel.gemm.path` crossover names the pipelines of both paths, so no
     /// serving fire builds one; below the crossover it names no

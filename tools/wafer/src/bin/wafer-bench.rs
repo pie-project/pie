@@ -429,8 +429,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
         None => (need("reading")?, need("program")?),
         Some(cache) => {
             let model = need("model")?;
-            let trace = poem_compiler::catalog::repository()
-                .parse(&model)
+            let trace = poem_compiler::catalog::parse(&model)
                 .ok_or_else(|| format!("{model}: no such deployment"))?
                 .trace(poem_ir::Platform::Cerebras);
             let cfg = backend_cerebras::config::Config {
@@ -489,7 +488,7 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
         std::fs::canonicalize(need("checkpoint")?).map_err(|e| format!("--checkpoint: {e}"))?;
     let t0 = std::time::Instant::now();
     // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
-    let contract = poem_compiler::catalog::repository().contract_for(&trace, &ckpt)?;
+    let contract = poem_compiler::catalog::contract_for(&trace, &ckpt)?;
     let landed =
         std::cell::RefCell::new(backend_cerebras::prepare::land(&trace, &contract, &ckpt)?);
     let of =
@@ -758,7 +757,7 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
             let ckpt = std::fs::canonicalize(c).map_err(|e| format!("--checkpoint: {e}"))?;
             let t0 = std::time::Instant::now();
             // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
-            let contract = poem_compiler::catalog::repository().contract_for(&trace, &ckpt)?;
+            let contract = poem_compiler::catalog::contract_for(&trace, &ckpt)?;
             let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt)?;
             let of =
                 |name: &str, count: usize| backend_cerebras::prepare::plane(&landed, name, count);
@@ -786,7 +785,7 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
         .filter(|(_, l)| l.clip.is_some())
         .map(|(c, _)| c.rows)
         .sum::<u32>();
-    let d = Denoise::of(&reading.model, steps, Some(image_rows))?;
+    let d = Denoise::of(&trace, steps, image_rows)?;
     let platform = match get.get("cmaddr") {
         Some(c) => Platform::System { cmaddr: c.clone() },
         None => Platform::Simulator(Simulator::new(Target::Wse3, 8)),

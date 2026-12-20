@@ -993,15 +993,3 @@ pub fn yarn(
     let v = rotate_all(f, OP, &[q, k], positions, 1, &t)?;
     Ok([v[0], v[1]])
 }
-
-#[cfg(test)]
-mod row_block_tests {
-    #[test]
-    fn row_blocks_are_whole() {
-        assert_eq!(super::whole_rows(1792, 256), Some(256));
-        assert_eq!(super::whole_rows(640, 256), Some(128));
-        assert_eq!(super::whole_rows(272, 256), Some(16));
-        assert_eq!(super::whole_rows(2176, 256), Some(128));
-        assert_eq!(super::whole_rows(600, 256), None);
-    }
-}

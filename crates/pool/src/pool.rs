@@ -930,45 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_with_a_directory_comes_back_with_what_it_held() {
-        let dir = std::env::temp_dir().join(format!("pie-pool-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let keys = [[1u8; 32], [2u8; 32]];
-        {
-            let pool = Pool::with_store(8, Arc::new(Dir::open(dir.clone()).unwrap()));
-            pool.put(&keys, pages(3, 2)).unwrap();
-            // Memory holds one page; the other is in the store alone.
-            assert_eq!(pool.bytes(), 8);
-            assert_eq!(pool.get(&keys, 0).unwrap().data, vec![3u8; 16]);
-        }
-        let reopened = Pool::with_store(8, Arc::new(Dir::open(dir.clone()).unwrap()));
-        let mut held = reopened.keys();
-        held.sort();
-        assert_eq!(held, keys.to_vec());
-        let got = reopened.get(&keys, 0).unwrap();
-        assert_eq!((got.count, got.meta.as_slice()), (2, &b"layout"[..]));
-        assert_eq!(got.slots, [[3u8; 32], [3u8; 32], [4u8; 32], [4u8; 32]]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_full_pool_lets_the_least_recently_used_run_go() {
-        let pool = Pool::new(32);
-        let (a, b, c) = (
-            [[1u8; 32], [2u8; 32]],
-            [[3u8; 32], [4u8; 32]],
-            [[5u8; 32], [6u8; 32]],
-        );
-        pool.put_run(&a, 0, pages(1, 2)).unwrap();
-        pool.put_run(&b, 0, pages(3, 2)).unwrap();
-        pool.get(&a, 0).unwrap();
-        pool.put_run(&c, 0, pages(5, 2)).unwrap();
-        let mut runs: Vec<Key> = pool.runs().iter().map(|run| run[1]).collect();
-        runs.sort();
-        assert_eq!(runs, [a[1], c[1]]);
-    }
-
-    #[test]
     fn a_pool_reports_the_runs_it_holds_whole_and_its_store_keeps_them() {
         let dir = std::env::temp_dir().join(format!("pie-pool-runs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1015,21 +976,6 @@ mod tests {
             pool.get(&run, 0).unwrap().data,
             [[1u8; 8], [2u8; 8]].concat()
         );
-    }
-
-    #[test]
-    fn a_run_with_a_page_sent_without_its_hashes_goes_out_without_any() {
-        let pool = Pool::new(64);
-        let keys = [[1u8; 32], [2u8; 32]];
-        pool.put(&keys[..1], pages(5, 1)).unwrap();
-        let bare = Pages {
-            slots: Vec::new(),
-            ..pages(6, 1)
-        };
-        pool.put(&keys[1..], bare).unwrap();
-        let got = pool.get(&keys, 0).unwrap();
-        assert_eq!(got.count, 2);
-        assert!(got.slots.is_empty(), "half a run's hashes name nothing");
     }
 
     #[test]

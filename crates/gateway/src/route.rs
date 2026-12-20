@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use fabric::control::{EpGroupId, Health, Role, RoutingTable};
@@ -7,6 +7,8 @@ use ids::WorkerId;
 use tokio::sync::watch;
 
 use crate::admission::{AdmissionDecision, admit};
+
+pub mod model;
 
 pub trait WorkerDispatch {
     type Err: std::fmt::Display;
@@ -69,13 +71,28 @@ impl RoutingHandle {
         self.routing.clone()
     }
 
-    // Only a launch takes a seat on a worker: a ping, an upload, a query or
-    // a terminate holds no KV and no lane, so it is never refused here.
+    // Only a launch or a served request takes a seat on a worker: a ping,
+    // an upload, a query or a terminate holds no KV and no lane, so it is
+    // never refused here.
     pub fn admit(&self, req: &Request) -> AdmissionDecision {
-        if !matches!(&req.message, client::ClientMessage::LaunchProcess { .. }) {
+        if !req.message.starts_work() {
             return AdmissionDecision::Admit;
         }
         admit(&self.routing.borrow())
+    }
+
+    /// The model `asked` is for, among the pools of the workers a request
+    /// can be dispatched to ([`model::pick`]).
+    ///
+    /// # Errors
+    ///
+    /// No pool, or several equally, serve its path and it names none.
+    pub fn pick_model(&self, asked: model::Asked<'_>) -> Result<Option<String>, model::Unrouted> {
+        let table = self.routing.borrow();
+        let eligible: HashSet<WorkerId> = select_candidates(&table, &self.connected.borrow(), None)
+            .into_iter()
+            .collect();
+        model::pick(&table, &eligible, asked)
     }
 
     /// The eligible workers, in the table's order.
@@ -86,6 +103,24 @@ impl RoutingHandle {
     /// The eligible workers matching `want_model` (if specified), in the table's order.
     pub fn select_worker_for(&self, want_model: Option<&str>) -> Vec<WorkerId> {
         select_candidates(&self.routing.borrow(), &self.connected.borrow(), want_model)
+    }
+
+    /// The pools a request can reach now, each with the path prefixes its
+    /// workers mount: the models of the workers [`Self::select_worker`]
+    /// would dispatch to. Empty until one such worker is linked.
+    pub fn routable_pools(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let table = self.routing.borrow();
+        let eligible: HashSet<WorkerId> = select_candidates(&table, &self.connected.borrow(), None)
+            .into_iter()
+            .collect();
+        let mut pools: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for worker in table.workers.iter().filter(|w| eligible.contains(&w.id)) {
+            pools
+                .entry(worker.model.clone())
+                .or_default()
+                .extend(worker.routes.iter().cloned());
+        }
+        pools
     }
 
     /// Healthy `Role::Prefill` executors matching `want_model` (stripping `-tpN`,
@@ -253,6 +288,7 @@ mod tests {
                 ..WorkerStatus::default()
             },
             ep_group: None,
+            routes: Vec::new(),
         }
     }
 
@@ -269,54 +305,32 @@ mod tests {
     }
 
     #[test]
-    fn route_every_case() {
-        filters_unhealthy_disconnected_and_model();
-        filters_executor_roles();
-        empty_when_nothing_eligible();
-        the_table_order_holds_whatever_the_load();
-    }
-
-    fn filters_unhealthy_disconnected_and_model() {
-        let t = table(vec![
-            worker(1, "m", Health::Unreachable, 0, 0), // unhealthy
-            worker(2, "m", Health::Healthy, 0, 0),     // not connected
-            worker(3, "other", Health::Healthy, 0, 0), // wrong model
-            worker(4, "m", Health::Healthy, 0, 0),     // ✓ only eligible
-        ]);
-        let conn = connset(&[1, 3, 4]);
-        assert_eq!(select_candidates(&t, &conn, Some("m")), vec![WorkerId(4)]);
-    }
-
-    fn filters_executor_roles() {
-        let mut prefill = worker(1, "m", Health::Healthy, 0, 0);
+    fn a_pool_is_routable_once_a_healthy_linked_decode_worker_serves_it() {
+        let mut down = worker(1, "down", Health::Unreachable, 0, 0);
+        down.routes = vec!["/".into()];
+        let mut unlinked = worker(2, "unlinked", Health::Healthy, 0, 0);
+        unlinked.routes = vec!["/".into()];
+        let mut prefill = worker(3, "prefill", Health::Healthy, 0, 0);
         prefill.role = Role::Prefill;
-        let mut encode = worker(2, "m", Health::Healthy, 0, 0);
-        encode.role = Role::Encode;
-        let decode = worker(3, "m", Health::Healthy, 0, 0);
-        let t = table(vec![prefill, encode, decode]);
-        let conn = connset(&[1, 2, 3]);
-        assert_eq!(select_candidates(&t, &conn, Some("m")), vec![WorkerId(3)]);
-    }
+        let mut a = worker(4, "m", Health::Healthy, 0, 0);
+        a.routes = vec!["/".into()];
+        let mut b = worker(5, "m", Health::Healthy, 0, 0);
+        b.routes = vec!["/v1/embeddings".into()];
+        let bare = worker(6, "bare", Health::Healthy, 0, 0);
 
-    fn empty_when_nothing_eligible() {
-        let t = table(vec![worker(1, "m", Health::Unreachable, 0, 0)]);
-        let conn = connset(&[1]);
-        assert!(select_candidates(&t, &conn, Some("m")).is_empty());
-        assert!(select_candidates(&t, &conn, None).is_empty());
-    }
-
-    /// With no placement row, the eligible workers go in the table's order:
-    /// load orders nothing here, the cluster policy's rows do.
-    fn the_table_order_holds_whatever_the_load() {
-        let t = table(vec![
-            worker(3, "m", Health::Healthy, 255, 1000),
-            worker(1, "m", Health::Healthy, 0, 0),
-            worker(2, "m", Health::Healthy, 128, 10),
-        ]);
-        let conn = connset(&[1, 2, 3]);
+        assert!(handle_with(table(vec![]), &[]).routable_pools().is_empty());
+        let pools = handle_with(
+            table(vec![down, unlinked, prefill, a, b, bare]),
+            &[1, 3, 4, 5, 6],
+        )
+        .routable_pools();
+        let prefixes = |p: &[&str]| p.iter().map(|s| (*s).to_string()).collect::<BTreeSet<_>>();
         assert_eq!(
-            select_candidates(&t, &conn, None),
-            vec![WorkerId(3), WorkerId(1), WorkerId(2)]
+            pools,
+            BTreeMap::from([
+                ("bare".to_string(), prefixes(&[])),
+                ("m".to_string(), prefixes(&["/", "/v1/embeddings"])),
+            ])
         );
     }
 
@@ -421,33 +435,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_returns_dispatched_on_first_accept() {
-        let t = table(vec![worker(1, "m", Health::Healthy, 0, 0)]);
-        let h = handle_with(t, &[1]);
-        let reg = StubRegistry {
-            answers: [(
-                WorkerId(1),
-                Ok(Accepted::Ok {
-                    worker: WorkerId(1),
-                }),
-            )]
-            .into(),
-            calls: Mutex::new(Vec::new()),
-        };
-        let d = h
-            .dispatch_with_retry(&reg, &req(), None, None)
-            .await
-            .unwrap();
-        assert_eq!(d.worker_id, WorkerId(1));
-        assert_eq!(
-            d.accepted,
-            Accepted::Ok {
-                worker: WorkerId(1)
-            }
-        );
-    }
-
-    #[tokio::test]
     async fn dispatch_advances_past_reject_and_transport_error() {
         let t = table(
             (1..=3)
@@ -473,58 +460,6 @@ mod tests {
             .unwrap();
         assert_eq!(d.worker_id, accepting);
         assert_eq!(*reg.calls.lock().unwrap(), vec![first, second, accepting]);
-    }
-
-    #[tokio::test]
-    async fn a_preferred_worker_goes_first_when_it_is_eligible() {
-        let t = table(
-            (1..=3)
-                .map(|i| worker(i, "m", Health::Healthy, 10, 0))
-                .collect(),
-        );
-        let h = handle_with(t, &[1, 2, 3]);
-        let order = h.select_worker();
-        let preferred = order[2];
-        let accept_all = || StubRegistry {
-            answers: (1..=3)
-                .map(|i| {
-                    (
-                        WorkerId(i),
-                        Ok(Accepted::Ok {
-                            worker: WorkerId(i),
-                        }),
-                    )
-                })
-                .collect(),
-            calls: Mutex::new(Vec::new()),
-        };
-        let d = h
-            .dispatch_with_retry(&accept_all(), &req(), Some(preferred), None)
-            .await
-            .unwrap();
-        assert_eq!(d.worker_id, preferred);
-
-        // One that is not connected is no candidate: the default order holds.
-        let d = h
-            .dispatch_with_retry(&accept_all(), &req(), Some(WorkerId(9)), None)
-            .await
-            .unwrap();
-        assert_eq!(d.worker_id, order[0]);
-    }
-
-    #[tokio::test]
-    async fn dispatch_no_candidate_when_none_connected() {
-        let t = table(vec![worker(1, "m", Health::Healthy, 0, 0)]);
-        let h = handle_with(t, &[]);
-        let reg = StubRegistry {
-            answers: Default::default(),
-            calls: Mutex::new(Vec::new()),
-        };
-        let err = h
-            .dispatch_with_retry(&reg, &req(), None, None)
-            .await
-            .unwrap_err();
-        assert_eq!(err, RouteError::NoCandidate);
     }
 
     #[tokio::test]

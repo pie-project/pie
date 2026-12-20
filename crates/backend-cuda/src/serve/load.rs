@@ -59,6 +59,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if boot.world.size > 1 && boot.comm.is_null() {
         device.set_rank(boot.world.rank);
     }
+    // A stated reservation of the local memory kernels spill to is laid
+    // for every thread before the ceiling below reads the card's room;
+    // without one, each kernel reserves what it reports as it loads
+    // (`Regions::load`, before the pool reads the room it sizes in).
+    #[cfg(not(feature = "rocm"))]
+    if let Some(bytes) = boot.knobs.spill_per_thread {
+        crate::program::compile::reserve_spill("[engine] spill_per_thread", bytes)?;
+    }
     // What the card may hold while this load runs, resolved here before the
     // load takes anything: every later reading of its room is under it.
     let ceiling = crate::store::load_ceiling(boot.allowance, true)?;
@@ -155,9 +163,27 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A serving load on a device whose profile states its fire top
     // (`engine.fire_rows`, from a measured sweep) takes it; else the rule
     // weighs it below. A check's load lays its rungs as it asks.
-    let stated_top =
-        (boot.budget.max_tokens == 0 && boot.knobs.every_rung.is_none() && engine.fire_rows > 0)
-            .then_some(engine.fire_rows);
+    //
+    // The profile's top is a throughput preference measured on prompt
+    // fires, which chunk; a load that seats a voxel axis fires a clip's
+    // patches in one pass, which nothing chunks. For it the profile's top is
+    // a floor, not a cap: the widest rung the room holds, up to the most a
+    // fire may take (`MOST_FIRE_ROWS`).
+    //
+    // So a voxel load is never weighed: the estimate prices prompt rows a
+    // chunk at a time, and may pick a rung narrower than the lanes one
+    // clip's fire groups (a pooling model's two clips at rung 1). Its top is
+    // the widest rung the room holds, whatever rows the load states.
+    let voxel_floor = boot.voxels.is_some();
+    let stated_top = (boot.knobs.every_rung.is_none()
+        && (voxel_floor || (boot.budget.max_tokens == 0 && engine.fire_rows > 0)))
+        .then(|| {
+            if voxel_floor {
+                engine.fire_rows.max(MOST_FIRE_ROWS)
+            } else {
+                engine.fire_rows
+            }
+        });
     if boot.budget.max_tokens == 0 {
         boot.budget.max_tokens = lattice_top;
         // only where it at least halves the fire: a trunk of few value heads seats enough lanes that the
@@ -172,7 +198,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             );
             boot.budget.max_tokens = fit;
         }
-        if engine.fire_rows > 0 && engine.fire_rows < boot.budget.max_tokens {
+        if engine.fire_rows > 0 && engine.fire_rows < boot.budget.max_tokens && !voxel_floor {
             boot.budget.max_tokens = engine.fire_rows;
         }
     }
@@ -302,6 +328,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         let tuning = crate::kernels_cuda::tuning::Tuning::of(&chip);
         boot.trace = crate::narrow::gdn_out_bf16(boot.trace.clone(), || tuning.ssm_gdn_out_bf16());
     }
+    // The sole readers, before a join's branches are laid side by side: a
+    // branch moved between a floored attention and the pool it merges with
+    // would leave the floored span without its reader.
+    boot.trace = poem_compiler::fuse::select::annotate_specs_where(
+        boot.trace.clone(),
+        &catalog,
+        crate::sole_reader,
+        &locked_benefits,
+    );
     // A join's independent branches side by side, where the profile forks
     // them onto side streams (`compiler.branches`).
     if profile.branches {
@@ -334,14 +369,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     profile.synth_anchors = false;
     {
-        let allow_optional_post_anchor = !profile.synth_regions;
+        let synth_regions = profile.synth_regions;
         boot.trace = poem_compiler::fuse::select::annotate_specs_where(
             boot.trace.clone(),
             &catalog,
-            |spec| {
-                spec.stage == poem_ir::KernelStage::PostAnchor
-                    && (spec.unconditional || allow_optional_post_anchor)
-            },
+            |spec| crate::annotates_post_anchor(spec, synth_regions),
             &locked_benefits,
         );
     }
@@ -418,9 +450,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let mut pack_specs = specs.clone();
     // Always keep built-in Tier-1 primitive `.poem` specs (non-`fused.*`)
     // loaded in `LoadedPacks` — even under `--no-kernels`, `fuse_chains=off`,
-    // or stripped chip profiles — so direct primitive dispatch runs without
-    // legacy CUDA Rust fallback launchers while `specs` / `Binding::Pack`
-    // covers remain governed strictly by `catalog`.
+    // or stripped chip profiles — so direct primitive dispatch always finds
+    // them, while `specs` / `Binding::Pack` covers remain governed strictly
+    // by `catalog`.
     for builtin in crate::specs() {
         if !builtin.symbol.starts_with("fused.")
             && matches!(builtin.impl_, poem_ir::KernelImpl::PoemConfigure(_))
@@ -520,9 +552,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         after_weights,
     );
     tracing::info!("{room_line}");
-    let (banks, banks_said) = room::beside(boot, after_weights)?;
-    let after_weights = after_weights - banks;
-    let room_line = format!("{room_line}{banks_said}");
+    let (mut banks, banks_said) = room::beside(boot, after_weights)?;
+    let mut after_weights = after_weights - banks;
+    let mut room_line = format!("{room_line}{banks_said}");
     // A declared context is the model's, not the operator's: it is served at
     // the longest one sequence of which takes half the room this line leaves
     // (this process's context and modules already out of it), and the fit
@@ -654,6 +686,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 beside: sequence,
             });
         }
+        // Banks held beside the fires that leave no rung room for one
+        // sequence are streamed instead: the fires are sized in the room
+        // as it is, and the banks take what the pool has past them.
+        let fits = |live: u64| {
+            candidates.iter().any(|candidate| {
+                candidate
+                    .plan
+                    .is_ok_and(|(span, _)| span.saturating_add(candidate.beside) <= live)
+            })
+        };
+        if banks > 0 && !fits(after_weights) && fits(after_weights + banks) {
+            tracing::info!(
+                "the weight cache streams its routed banks ({} MiB): held beside the fires, \
+                 they would leave no rung room for one sequence",
+                banks >> 20
+            );
+            after_weights += banks;
+            banks = 0;
+            room_line = room_line.replace(&banks_said, "");
+        }
         // The lanes one fire carries (`Shell::fire_lanes`): the runtime
         // fires a wider wave as fires of this many, and a rung's check fire
         // (`RungFacts::check_fire`) lays its rows over them.
@@ -687,10 +739,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         );
         let top_tokens = if let Some(asked) = stated_top {
             let top = crate::top::stated(&rungs, asked).map_err(refused)?;
-            tracing::info!(
-                "top rung {top}: the device's profile states a fire top of {asked} rows \
-                 (`engine.fire_rows`); the estimate is not weighed"
-            );
+            if voxel_floor {
+                tracing::info!(
+                    "top rung {top}: a voxel load fires a clip's patches in one pass, so the \
+                     profile's fire top of {} rows (`engine.fire_rows`) is its floor; the \
+                     widest rung the room holds up to {asked}; the estimate is not weighed",
+                    engine.fire_rows
+                );
+            } else {
+                tracing::info!(
+                    "top rung {top}: the device's profile states a fire top of {asked} rows \
+                     (`engine.fire_rows`); the estimate is not weighed"
+                );
+            }
             weighed = choice.ok().map(|(_, estimate)| crate::top::Weighed {
                 rungs: rungs.clone(),
                 estimate,
@@ -903,6 +964,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        banks_beside: banks > 0,
         device,
         engine,
         compiled,
@@ -924,6 +986,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     })
 }
 
+/// What a trace may ask of this backend beyond the ops every backend runs: ROCm ships no
+/// relative-position or channel attention.
+#[cfg(not(feature = "rocm"))]
+const SERVES: &[poem_exec::Feature] = poem_exec::Feature::ALL;
+#[cfg(feature = "rocm")]
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+];
+
 impl Shell {
     pub fn load(boot: Boot<'_>) -> Result<Shell> {
         Self::stage(boot)?.finish()
@@ -935,10 +1007,12 @@ impl Shell {
     /// collectives.
     pub fn stage(boot: Boot<'_>) -> Result<Staged> {
         let mut boot = boot;
+        poem_exec::admit(&boot.trace, SERVES)?;
         let rules = boot.steps.clone();
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            banks_beside,
             mut device,
             engine,
             compiled,
@@ -970,7 +1044,9 @@ impl Shell {
             boot.knobs.weights_held,
         );
         // Every generated kernel compiled and loaded now, before a fire can
-        // ask for one.
+        // ask for one; each grows the context's spill reservation to what it
+        // reports, so the room read below is what is left after the most
+        // any of them spills.
         let regions =
             crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
         let (free_before, device_total) = crate::store::device_memory()?;
@@ -1154,6 +1230,7 @@ impl Shell {
             engine,
             &asked,
             ceiling,
+            banks_beside,
         )?;
         let paging = paging
             .windowed(
@@ -1545,6 +1622,12 @@ impl Shell {
                 poem_ir::Def::Input(poem_ir::RuntimeInput::MropePositions)
             )
         });
+        let marks_seat = boot.trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
+            )
+        });
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
@@ -1596,6 +1679,7 @@ impl Shell {
             boot.runahead,
             patch_seat,
             mrope_seat,
+            marks_seat,
             &feeds.seats(),
             feeds.selections.len(),
             !mask_read.is_empty() || !wide.is_empty(),
@@ -1614,6 +1698,12 @@ impl Shell {
                 .map_or(0, |planes| planes.len()),
             // A stretch a packing an attention stating a mask reads.
             stated_feeds.len(),
+            // A fire's beam work names no more pages than the pool seats.
+            pools.seatable_pages(),
+            // The lanes stating masks are held to an allowance, the runtime
+            // cutting a pass to it; a wide class stages a plane for lanes
+            // stating none, which the runtime does not count.
+            wide.is_empty().then_some(mask_allowance(&boot.knobs)),
         )?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
@@ -1739,6 +1829,7 @@ impl Shell {
             budgets,
             patch_seat,
             mrope_seat,
+            marks_seat,
             drops_patch_rows,
             towered: compiled_towered,
             patch_fold,
@@ -2252,17 +2343,7 @@ impl Shell {
 }
 
 fn patch_fold(trace: &poem_ir::Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(
-                poem_ir::Gather::MergeRows { side, .. } | poem_ir::Gather::PoolRows { side, .. },
-            ) => Some(side.saturating_mul(*side)),
-            _ => None,
-        })
-        .fold(1u32, |fold, side| fold.saturating_mul(side))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) -> Option<u32> {
@@ -2270,6 +2351,10 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// Whether the routed banks the weight cache takes are held beside the
+    /// fires ([`room::beside`]), or streamed, the fires sized in the room
+    /// as it is.
+    pub(super) banks_beside: bool,
     pub(super) device: Context,
     pub(super) engine: crate::chip::Engine,
     pub(super) compiled: CompiledModel,
@@ -2351,6 +2436,17 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
         })
         .max()?;
     Some((sms / heads.max(1)).max(1) * rows)
+}
+
+/// The pinned bytes a staging slot gives the masks one fire's lanes state:
+/// [`crate::inputs::MASK_ALLOWANCE`], or a test's.
+fn mask_allowance(knobs: &crate::Knobs) -> u64 {
+    #[cfg(feature = "test-pins")]
+    if let Some(bytes) = knobs.mask_allowance {
+        return bytes;
+    }
+    let _ = knobs;
+    crate::inputs::MASK_ALLOWANCE
 }
 
 /// The activation rungs below the largest (SPEC decision 6): for every

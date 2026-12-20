@@ -13,7 +13,8 @@ pub const PIE_U4G64_GROUP_SIZE: u32 = 64;
 pub const PIE_U4G64_CODES_PER_U32: u32 = 8;
 pub const PIE_U4G64_WORDS_PER_GROUP: u32 = 8;
 
-/// DeepSeek compressed MLA KV row physical layout constants (`prim/kv_rows.cuh`).
+/// Compressed MLA KV row physical layout constants (`prim/kv_rows.cuh`), named
+/// as `pie_layout.cuh` names them.
 pub const PIE_DS_MLA_DIM: u32 = 512;
 pub const PIE_DS_MLA_NOPE: u32 = 448;
 pub const PIE_DS_MLA_SCALE_TILE: u32 = 64;

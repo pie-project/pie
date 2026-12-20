@@ -47,6 +47,12 @@ pub(crate) fn dsl<R>(what: &str, op: impl FnOnce() -> R) -> anyhow::Result<R> {
         .map_err(|panic| anyhow::anyhow!("{what}: {}", panic_message(&*panic)))
 }
 
+/// [`dsl`] of an op that refuses its arguments with an error of its own,
+/// named by `what` as a panic is.
+pub(crate) fn dsl_try<R>(what: &str, op: impl FnOnce() -> anyhow::Result<R>) -> anyhow::Result<R> {
+    dsl(what, op)?.map_err(|why| anyhow::anyhow!("{what}: {why:#}"))
+}
+
 /// What a panic said.
 pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     panic
@@ -484,6 +490,11 @@ fn value_methods(builder: &mut MethodsBuilder) {
         unary_method(this, "cos", ew::cos)
     }
 
+    /// Elementwise `atan(x)`.
+    fn atan(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "atan", ew::atan)
+    }
+
     /// Elementwise `1 / sqrt(x)`.
     fn rsqrt(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
         unary_method(this, "rsqrt", ew::rsqrt)
@@ -850,15 +861,6 @@ pub(crate) fn forward(builder: &mut GlobalsBuilder) {
             .ok_or_else(|| anyhow::anyhow!("a switch is declared while `forward` runs"))?;
         let values: Vec<&str> = values.items.iter().map(String::as_str).collect();
         dsl("switch", || rec.declare_switch(name, &values))?;
-        Ok(NoneType)
-    }
-
-    /// States how many tokens the model's draft head chains in one pass:
-    /// what a guest may draft a round, whatever width `mtp.drafts` has.
-    fn draft_depth(#[starlark(require = pos)] depth: u32) -> anyhow::Result<NoneType> {
-        let rec = with(|t| t.inputs.first().map(|i| i.recorder().clone()))
-            .ok_or_else(|| anyhow::anyhow!("a draft depth is stated while `forward` runs"))?;
-        dsl("draft_depth", || rec.draft_depth(depth))?;
         Ok(NoneType)
     }
 

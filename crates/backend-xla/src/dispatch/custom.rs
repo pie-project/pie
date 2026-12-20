@@ -1380,6 +1380,15 @@ impl Run<'_> {
                 let v = conv::rule::cells(l.f(), tgrid_v, positions_v, *axis, o_y.landing(), base)?;
                 l.land(o_y, v)
             }),
+            Conv::MaxDown { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
+                op: "conv.max_down",
+            }),
+            Conv::Windows { .. } => {
+                Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" })
+            }
+            Conv::Unwindows { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
+                op: "conv.unwindows",
+            }),
         }
     }
 }

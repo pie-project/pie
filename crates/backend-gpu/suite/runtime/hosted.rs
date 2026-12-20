@@ -115,6 +115,7 @@ fn each_lane_hosts_what_it_reads_out_and_a_program_reads_its_rows_on_the_device(
             },
             device_resolved: Default::default(),
             instance_slots: Vec::new(),
+            instance_chunks: None,
             ring_slots: Vec::new(),
             adapter_slots: Vec::new(),
             scratch: engine::ScratchPlace::None,

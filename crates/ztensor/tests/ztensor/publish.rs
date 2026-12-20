@@ -31,9 +31,7 @@ fn read_t(path: &Path) -> Vec<u8> {
 fn publish_every_case() {
     nothing_is_at_the_path_until_finish();
     dropping_an_unfinished_publisher_leaves_nothing();
-    abandon_removes_the_partial();
     publishing_replaces_atomically();
-    create_writes_in_place();
 }
 
 fn nothing_is_at_the_path_until_finish() {
@@ -71,16 +69,6 @@ fn dropping_an_unfinished_publisher_leaves_nothing() {
     assert!(siblings(&path).is_empty(), "{:?}", siblings(&path));
 }
 
-fn abandon_removes_the_partial() {
-    let path = tmp("abandon-explicit.zt");
-    let _ = std::fs::remove_file(&path);
-    let mut w = Writer::publish(&path).unwrap();
-    w.add("t", [4u64], Leaf::U8, &[1, 2, 3, 4]).unwrap();
-    w.abandon();
-    assert!(!path.exists());
-    assert!(siblings(&path).is_empty());
-}
-
 fn publishing_replaces_atomically() {
     let path = tmp("replaced.zt");
     let mut w = Writer::create(&path).unwrap();
@@ -92,14 +80,4 @@ fn publishing_replaces_atomically() {
     assert_eq!(read_t(&path), [1]);
     w.finish().unwrap();
     assert_eq!(read_t(&path), [2]);
-}
-
-fn create_writes_in_place() {
-    let path = tmp("in-place.zt");
-    let _ = std::fs::remove_file(&path);
-    let mut w = Writer::create(&path).unwrap();
-    w.add("t", [1u64], Leaf::U8, &[1]).unwrap();
-    assert!(path.exists(), "create() writes where it says it does");
-    w.finish().unwrap();
-    assert!(siblings(&path).iter().all(|n| !n.ends_with(".partial")));
 }

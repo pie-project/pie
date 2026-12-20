@@ -24,7 +24,7 @@ use crate::error::Fault;
 use crate::program::Session as ProgramSession;
 use crate::serve::{Attached, Boot, Knobs, Lane, Seated, Shell};
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct World {
@@ -241,8 +241,12 @@ impl Cuda {
         &self,
         trace: &Trace,
         path: &Path,
+        sent: Option<ModelContract>,
     ) -> EngineResult<(ModelContract, crate::experts::Plan)> {
-        let contract = (self.contract_for)(trace, path).map_err(Error::Load)?;
+        let contract = match sent {
+            Some(sent) => sent,
+            None => (self.contract_for)(trace, path).map_err(Error::Load)?,
+        };
         let prospect =
             crate::weights::prospect(trace, &contract, path, self.target()).map_err(fault)?;
         // Dense weights always live on the device. The weight cache streams
@@ -316,6 +320,12 @@ fn fault(fault: Fault) -> Error {
             available: have,
         },
         Fault::Residency(_) | Fault::Card(_) => Error::Impossible(fault.to_string()),
+        // The device's room for the spill, which frees as other work does.
+        Fault::Spill { need, have, .. } => Error::Exhausted {
+            resource: "local memory (bytes a thread)",
+            wanted: need,
+            available: have,
+        },
         Fault::Ceiling { what, need, have } => Error::Impossible(format!(
             "this fire wants {need} {what} and the load reserved {have}"
         )),
@@ -768,6 +778,7 @@ impl Engine for Cuda {
             ordinal,
             frames_in_flight,
             steps,
+            contract,
         } = request;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
@@ -791,12 +802,7 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        refuse_an_artifact_for_another_deployment(
-            &path,
-            trace.platform.backend(),
-            width_free(&trace.name),
-        )?;
-        let (contract, plan) = self.settle_plan(&trace, &path)?;
+        let (contract, plan) = self.settle_plan(&trace, &path, contract)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
                 return Err(Error::Load(
@@ -979,9 +985,6 @@ impl Engine for Cuda {
         let weights_from_cache = shell.weights_from_cache();
         let weights_resident = shell.weights_resident();
         let paging = shell.paging();
-        let trace = shell.trace();
-        let drafter = trace.drafter;
-
         let caps = Capabilities {
             device: DeviceFacts {
                 backend: "cuda".to_string(),
@@ -1030,14 +1033,12 @@ impl Engine for Cuda {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: shell.mask_bits(),
             },
             has_lora: true,
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: drafter.map_or(0, |d| d.rows),
-            draft_mask_token: drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)
@@ -1048,6 +1049,7 @@ impl Engine for Cuda {
             rs_verbs: true,
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
+            picture_row_cuts: false,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -1286,6 +1288,7 @@ impl Programs for Cuda {
                     .rebind_program(
                         id,
                         crate::program::Slots {
+                            instance_chunks: None,
                             instance,
                             rings,
                             scratch,
@@ -1402,6 +1405,7 @@ impl Programs for Cuda {
                 &binding.channels,
                 crate::program::Slots {
                     instance: binding.instance_slots.clone(),
+                    instance_chunks: binding.instance_chunks,
                     rings: binding.ring_slots.clone(),
                     scratch: binding.scratch.clone(),
                     pair: binding.pair.clone(),
@@ -1849,11 +1853,6 @@ impl Cuda {
             .shell
             .as_mut()
             .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
-        refuse_an_artifact_for_another_deployment(
-            path,
-            shell.trace().platform.backend(),
-            width_free(&shell.trace().name),
-        )?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, target, &mut self.torn)
@@ -2376,6 +2375,7 @@ impl Cuda {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                marks: &row.marks,
             })
             .collect();
 
@@ -2565,6 +2565,7 @@ mod tests {
             covers: Vec::new(),
             cover_hints: Vec::new(),
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         }
     }
@@ -2619,100 +2620,6 @@ mod tests {
         let raised = patch_ladder(&trace_with(vec![Dim::Patches]), &tiny).expect("a ladder");
         assert_eq!(raised.max_patches, PATCH_LATTICE_FLOOR);
         assert_eq!(raised.buckets, vec![PATCH_LATTICE_FLOOR]);
-    }
-}
-
-fn width_free(mut deployment: &str) -> &str {
-    loop {
-        if let Some((base, rest)) = deployment.rsplit_once("-pp")
-            && let Some((stage, total)) = rest.split_once("of")
-            && !stage.is_empty()
-            && !total.is_empty()
-            && stage.bytes().all(|b| b.is_ascii_digit())
-            && total.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-tp")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-ep")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        return deployment;
-    }
-}
-
-fn refuse_an_artifact_for_another_deployment(
-    path: &std::path::Path,
-    backend: &str,
-    deployment: &str,
-) -> EngineResult<()> {
-    let stamp = match checkpoint::file::serve::stamp_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
-        Err(why) => return Err(Error::Load(why.to_string())),
-    };
-    let wanted = checkpoint::serving::Stamp::of(backend, deployment);
-    stamp
-        .check(&wanted)
-        .map_err(|mismatch| Error::Load(mismatch.refuse(&path.display().to_string())))
-}
-
-#[cfg(test)]
-mod serving_stamp_tests {
-    use super::refuse_an_artifact_for_another_deployment as refuse;
-    use checkpoint::file::emit::{self, Object};
-    use checkpoint::serving::Stamp;
-    use std::collections::BTreeMap;
-
-    fn artifact(dir: &std::path::Path, backend: &str, deployment: &str) -> std::path::PathBuf {
-        let path = dir.join(format!("{backend}-{deployment}.zt"));
-        let bytes = vec![7u8; 8192];
-        emit::write(
-            &path,
-            &Stamp::of(backend, deployment),
-            &BTreeMap::new(),
-            4096,
-            &[Object::leaf("embed", vec![8192], ztensor::Leaf::U8, &bytes)],
-            |o, p, _| panic!("{o}/{p} is not streamed here"),
-        )
-        .expect("the fixture artifact writes");
-        path
-    }
-
-    fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuda_stamp_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn an_artifact_for_another_shell_is_refused_before_anything_is_opened() {
-        let dir = tmp("cross");
-        let foreign = artifact(&dir, "metal", "qwen_3");
-        let why =
-            refuse(&foreign, "cuda", "qwen_3").expect_err("a metal artifact is not servable here");
-        let said = format!("{why}");
-        for wanted in ["backend", "\"metal\"", "\"cuda\"", "ztensor import --force"] {
-            assert!(
-                said.contains(wanted),
-                "the refusal does not say {wanted:?}: {said}"
-            );
-        }
-        refuse(&artifact(&dir, "cuda", "qwen_3"), "cuda", "qwen_3")
-            .expect("a cuda artifact serves on cuda");
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

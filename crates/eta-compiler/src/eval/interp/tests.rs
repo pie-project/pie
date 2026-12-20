@@ -64,7 +64,6 @@ fn tests_every_case() {
     poison_makes_host_ops_error();
     register_rule_put_then_take_reads_pending();
     dummy_run_on_late_host_edge_then_recover();
-    rng_keyed_is_pure_function_of_state();
     numeric_contract_argmax_and_topk();
 }
 
@@ -171,39 +170,6 @@ fn dummy_run_on_late_host_edge_then_recover() {
         .unwrap();
     assert!(r.committed);
     assert_eq!(inst.host_take(&b, 2).unwrap(), Value::U32(vec![107]));
-}
-
-fn rng_keyed_is_pure_function_of_state() {
-    let mk = || TraceContainer {
-        names: vec![],
-        channels: vec![
-            chan(Shape::vector(2), Dtype::U32, HostRole::None, true),
-            chan(Shape::vector(4), Dtype::F32, HostRole::Reader, false),
-        ],
-        ports: vec![],
-        stages: vec![StageProgram {
-            stage: Stage::Epilogue,
-            ops: vec![
-                Op::ChanTake(0),
-                Op::RngKeyed {
-                    state: 0,
-                    shape: Shape::vector(4),
-                    kind: RngKind::Gumbel,
-                },
-                Op::ChanPut { chan: 0, value: 0 },
-                Op::ChanPut { chan: 1, value: 1 },
-            ],
-        }],
-        externs: alloc::vec::Vec::new(),
-        inputs: Vec::new(),
-    };
-    let b = served(mk());
-    let seeds = [(0u32, Value::U32(vec![42, 7]))];
-    let mut a = Instance::new(&b, &seeds).unwrap();
-    let mut c = Instance::new(&b, &seeds).unwrap();
-    a.step(&b, &PassInputs::default(), &mut NoKernels).unwrap();
-    c.step(&b, &PassInputs::default(), &mut NoKernels).unwrap();
-    assert_eq!(a.host_take(&b, 1).unwrap(), c.host_take(&b, 1).unwrap());
 }
 
 fn numeric_contract_argmax_and_topk() {

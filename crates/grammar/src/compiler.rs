@@ -23,6 +23,7 @@ pub struct GrammarLimits {
     pub max_dfa_states_per_rule: usize,
     pub max_total_dfa_states: usize,
     pub max_token_mask_bytes: usize,
+    /// CPU time of the compiling thread.
     pub max_compile_duration: Duration,
 }
 
@@ -120,7 +121,7 @@ impl GrammarCompiler {
         build_grammar: impl FnOnce() -> Result<Grammar>,
     ) -> Result<Arc<CompiledGrammar>> {
         self.get_or_insert(key, || {
-            let started = crate::compiled_grammar::started_now();
+            let started = crate::compiled_grammar::thread_time();
             let grammar = build_grammar()?;
             self.validate_grammar(&grammar)?;
             Ok(Arc::new(CompiledGrammar::try_new(

@@ -1,0 +1,204 @@
+//! A program the latent driver serves (`drivers/README.md`) gives it what it runs on: a latent
+//! space, the `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions
+//! make of it, and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
+
+use std::collections::BTreeSet;
+
+use poem::star::{Knobs, Program, Source};
+use poem_ir::Platform;
+
+/// What the driver binds of a denoiser's lanes.
+const BOUND: [&str; 6] = [
+    "latents",
+    "timestep",
+    "target_timestep",
+    "guidance",
+    "context",
+    "length",
+];
+
+/// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s,
+/// the `given` positions' and a `reference` picture's.
+const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
+
+/// The programs of the diffusion families the driver serves.
+const SERVED: [&str; 9] = [
+    "flux(size=dev)",
+    "flux(size=schnell)",
+    "flux2(size=dev).poem",
+    "flux2(size=klein_4b).poem",
+    "flux2(size=klein_9b).poem",
+    "krea2(size=12b)",
+    "p_image(size=oss)",
+    "qwen_image(size=2p1)",
+    "z_image(size=turbo)",
+];
+
+/// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
+/// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
+/// encoder or tokenizer, or a canvas in the language model's own lane.
+const APART: [&str; 11] = [
+    "flux3(size=klein)",
+    "hunyuan_video(size=13b)",
+    "hunyuan3_image(size=80b_a13b)",
+    "kandinsky_sr(size=2p0)",
+    "ltx2(size=2p5)",
+    "sd15(size=base)",
+    "sd35(size=large)",
+    "sdxl(size=base_1p0)",
+    "wan2(size=t2v_1p3b)",
+    "wan2(size=t2v_a14b)",
+    "wan2(size=ti2v_5b)",
+];
+
+/// One encoding a condition states: the reading, its output and the tokenizer it is read by.
+struct Encoding {
+    reading: String,
+    output: String,
+    tokenizer: String,
+}
+
+/// The program's meta (`program(..., meta = ...)`).
+fn meta(program: &Program) -> serde_json::Value {
+    serde_json::from_str(&program.meta()).expect("meta is JSON")
+}
+
+/// Each denoiser input a prompt makes, as the program's meta states it (`conditions`): the input
+/// and its blocks' encodings.
+fn conditions(program: &Program) -> Vec<(String, Vec<Vec<Encoding>>)> {
+    let meta = meta(program);
+    let Some(stated) = meta.get("conditions").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("a condition's `{key}`: {v}"))
+            .to_string()
+    };
+    stated
+        .iter()
+        .map(|c| {
+            let blocks = c["blocks"].as_array().expect("blocks").iter().map(|block| {
+                block
+                    .as_array()
+                    .expect("a block")
+                    .iter()
+                    .map(|e| Encoding {
+                        reading: text(e, "reading"),
+                        output: text(e, "output"),
+                        tokenizer: text(e, "tokenizer"),
+                    })
+                    .collect()
+            });
+            (text(c, "input"), blocks.collect())
+        })
+        .collect()
+}
+
+fn opened(entry: &str) -> Program {
+    crate::programs::program(entry)
+}
+
+/// The inputs `entry` reads that the driver neither binds, nor makes as its conditions state,
+/// nor leaves to another lane.
+fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
+    let trace = program
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let made: BTreeSet<String> = conditions(program).into_iter().map(|(i, _)| i).collect();
+    (trace.inputs.iter().map(|i| i.name.clone()))
+        .filter(|n| !BOUND.contains(&n.as_str()) && !ELSEWHERE.contains(&n.as_str()))
+        .filter(|n| !made.contains(n))
+        .collect()
+}
+
+#[test]
+fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
+    for entry in SERVED {
+        let program = opened(entry);
+        let latent = meta(&program)["latent"].clone();
+        for fact in ["channels", "spatial_compression", "first_frames"] {
+            assert!(
+                latent[fact].as_i64().is_some_and(|n| n >= 1),
+                "{entry}: no `latent.{fact}`"
+            );
+        }
+        assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let reads = |reading: &str| {
+            (trace.facts.check("reading", reading)).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        };
+        if conditions(&program).is_empty() {
+            assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
+            reads("text");
+        }
+        stated_as_it_has(entry, &program);
+        for reading in ["denoise", "vae.decode", "schedule"] {
+            reads(reading);
+        }
+        assert_eq!(unbound(entry, &program), BTreeSet::new(), "{entry}");
+    }
+}
+
+/// `entry`'s conditions, each encoding a reading's output in a tokenizer the program states,
+/// for an input its denoiser reads.
+fn stated_as_it_has(entry: &str, program: &Program) {
+    let trace = program
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    for (input, blocks) in conditions(program) {
+        assert!(
+            trace.inputs.iter().any(|i| i.name == input),
+            "{entry}: `{input}` is no input"
+        );
+        for encoding in blocks.iter().flatten() {
+            (trace.facts.check("reading", &encoding.reading))
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            assert!(
+                trace.outputs.iter().any(|o| o.name == encoding.output),
+                "{entry}: no output `{}`",
+                encoding.output
+            );
+            assert!(
+                program.tokenizers().contains_key(&encoding.tokenizer),
+                "{entry}: no tokenizer `{}`",
+                encoding.tokenizer
+            );
+        }
+    }
+}
+
+#[test]
+fn each_program_stating_conditions_names_what_it_has() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    for file in std::fs::read_dir(&dir).expect("the models") {
+        let name = file
+            .expect("an entry")
+            .file_name()
+            .into_string()
+            .expect("UTF-8");
+        if !name.ends_with(".poem") {
+            continue;
+        }
+        let Ok(program) = Program::open(&Source::dir(&dir), &name) else {
+            continue;
+        };
+        if !conditions(&program).is_empty() {
+            stated_as_it_has(&name, &program);
+            stating.push(name);
+        }
+    }
+    stating.sort();
+    assert_eq!(stating, ["flux.poem", "sd35.poem"]);
+}
+
+#[test]
+fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
+    for entry in APART {
+        opened(entry);
+    }
+}

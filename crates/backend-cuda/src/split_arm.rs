@@ -547,7 +547,7 @@ fn apply(
 mod tests {
     use super::*;
 
-    const QWEN35: &str = "qwen35-d0.8b-vision-mtp-bf16-kv-bf16";
+    const QWEN35: &str = "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16";
 
     /// Qwen3.5's trace as the load hands it to the cover annotation:
     /// regime splits desugared into guarded twins.

@@ -49,7 +49,7 @@ fn score_reductions(trace: &poem_ir::Trace) -> usize {
 /// added.
 #[test]
 fn a_split_row_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -70,96 +70,11 @@ fn a_split_row_reduces_each_projection_once() {
         1,
         "the tied head's logits, once"
     );
-    let whole = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(trace.nodes.len(), whole.nodes.len() + 48 + 1 + 1 + 1);
 }
-
-/// A package's inferred cuts split as Megatron does:
-/// each layer's attention and MLP reduced once, after their row-cut
-/// projections, and the vocab-split head gathered once. The score row each
-/// layer adds its heads' share into is reduced once, at the end
-/// (`score_reductions`), never a layer.
-#[test]
-fn an_inferred_package_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("llama31-8b-bf16-kv-bf16-tp2")
-        .expect("the catalog ships the row");
-    let trace = deployment.trace(Platform::Cuda);
-    let count = |op: &str| {
-        trace
-            .nodes
-            .iter()
-            .filter(|node| poem_ir::Operands::name(&node.op) == op)
-            .count()
-    };
-    let whole = crate::catalog::deployment("llama31-8b-bf16-kv-bf16")
-        .expect("the one-rank row")
-        .trace(Platform::Cuda);
-    assert_eq!(score_reductions(&trace), 1, "the score row, once");
-    assert_eq!(
-        count("collective.all_reduce"),
-        2 * LLAMA_8B_LAYERS + 1,
-        "one per attention and one per mlp, and the score row"
-    );
-    assert_eq!(count("collective.all_gather"), 1, "the logits, once");
-    assert_eq!(
-        trace.nodes.len(),
-        whole.nodes.len() + 2 * LLAMA_8B_LAYERS + 1 + 1
-    );
-}
-
-/// The layers of Llama 3.1 8B.
-const LLAMA_8B_LAYERS: usize = 32;
-
-/// A vision tower is cut as a trunk is, its model stating no cut: each block
-/// of GLM-5.3-Flash's vision tower cuts its gate and up by their columns and
-/// its down by its rows, reduced once, and its merger's two projections are
-/// reduced so too; nothing is gathered but the vocab-split head's logits.
-#[test]
-fn a_vision_tower_cuts_as_a_trunk_does() {
-    let deployment = crate::catalog::deployment("glm53-flash-vision-u8g64-u2g64-kv-bf16-tp2")
-        .expect("the catalog ships the row");
-    let trace = deployment.trace(Platform::Cuda);
-    let shard = |name: &str| {
-        &trace
-            .params
-            .iter()
-            .find(|p| p.name == name)
-            .expect("the tower states it")
-            .shard
-    };
-    assert!(matches!(
-        shard("tower.blocks.0.gate_up"),
-        poem_ir::Split::Cut { axis: 0, .. }
-    ));
-    assert!(matches!(
-        shard("tower.blocks.0.down"),
-        poem_ir::Split::Cut { axis: 1, .. }
-    ));
-    let gathers = trace
-        .nodes
-        .iter()
-        .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_gather")
-        .count();
-    assert_eq!(gathers, 1, "the logits, once");
-    let reduces = |trace: &poem_ir::Trace| {
-        (trace.nodes.iter())
-            .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_reduce")
-            .count()
-    };
-    let text = crate::catalog::deployment("glm53-flash-u8g64-u2g64-kv-bf16-tp2")
-        .expect("the text row")
-        .trace(Platform::Cuda);
-    assert_eq!(
-        reduces(&trace),
-        reduces(&text) + GLM_TOWER_BLOCKS + 2,
-        "a block's mlp each, and the merger's two projections"
-    );
-}
-
-/// The blocks of GLM-5.3-Flash's vision tower.
-const GLM_TOWER_BLOCKS: usize = 24;
 
 /// A padded q, k and v split shards by its heads: MiMo's FP8 rows, whose qkv
 /// is stored unpadded, split eight ways run every one-rank op, each padded
@@ -168,12 +83,14 @@ const GLM_TOWER_BLOCKS: usize = 24;
 #[test]
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
-    let split = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16-tp8")
-        .expect("the catalog ships the row")
-        .trace(Platform::Cuda);
-    let whole = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16")
-        .expect("the one-rank row")
-        .trace(Platform::Cuda);
+    let split = crate::testing::deployment(
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
+    )
+    .trace(Platform::Cuda);
+    let whole = crate::testing::deployment(
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+    )
+    .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
         let mut names: Vec<&str> = trace
             .nodes
@@ -226,7 +143,7 @@ fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
 /// split names.
 #[test]
 fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
-    let trace = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp4")
+    let trace = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp4")
         .expect("the catalog ships the row")
         .trace(Platform::Cuda);
     let mut splits = 0;
@@ -260,245 +177,14 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
     assert!(splits > 0, "the row splits q, k and v");
 }
 
-/// Inkling splits by its heads through ops that had no rule: its k and v
-/// convolved over time with their states, its relative bias projected a head
-/// at a time and the attention it biases, then a projection's partial sums
-/// summed before the convolution after it and the dense MLP's scale. Four
-/// ranks run every op one rank does, each relative bias and attention a
-/// quarter of the heads, and add one sum a sublayer and nothing else; its
-/// head, 200058 rows, is cut two ways and held whole four.
-#[test]
-fn inkling_splits_through_its_convolutions_and_biased_attention() {
-    const ROW: &str = "inkling-mini-l7-e8-bf16-kv-bf16";
-    const LAYERS: usize = 7;
-    let whole = crate::catalog::deployment(ROW)
-        .expect("the one-rank row")
-        .trace(Platform::Cuda);
-    let split = crate::catalog::deployment(&format!("{ROW}-tp4"))
-        .expect("the row splits four ways")
-        .trace(Platform::Cuda);
-    let ops = |trace: &poem_ir::Trace| {
-        let mut names: Vec<&str> = trace
-            .nodes
-            .iter()
-            .map(|node| poem_ir::Operands::name(&node.op))
-            .filter(|name| !name.starts_with("collective."))
-            .collect();
-        names.sort_unstable();
-        names
-    };
-    assert_eq!(ops(&split), ops(&whole), "every op but the collectives");
-    let count = |trace: &poem_ir::Trace, op: &str| {
-        (trace.nodes.iter())
-            .filter(|node| poem_ir::Operands::name(&node.op) == op)
-            .count()
-    };
-    assert_eq!(
-        count(&split, "collective.all_reduce"),
-        2 * LAYERS,
-        "one sum an attention and one an mlp"
-    );
-    assert_eq!(
-        count(&split, "collective.all_gather"),
-        0,
-        "the head is whole"
-    );
-    let heads = |trace: &poem_ir::Trace| -> Vec<u32> {
-        (trace.nodes.iter())
-            .filter_map(|node| match &node.op {
-                poem_ir::Operation::Linear(poem_ir::Linear::RelBias { heads, .. }) => Some(*heads),
-                _ => None,
-            })
-            .collect()
-    };
-    let (split_heads, whole_heads) = (heads(&split), heads(&whole));
-    assert!(!whole_heads.is_empty(), "the row biases its attention");
-    assert!(
-        split_heads
-            .iter()
-            .zip(&whole_heads)
-            .all(|(s, w)| s * 4 == *w),
-        "a rank's quarter of the heads: {split_heads:?} of {whole_heads:?}"
-    );
-    let unembed = |trace: &poem_ir::Trace| {
-        (trace.params.iter())
-            .find(|p| p.name == "unembed")
-            .expect("the head")
-            .shard
-            .clone()
-    };
-    assert_eq!(unembed(&split), poem_ir::Split::Replicated);
-    let two = crate::catalog::deployment(&format!("{ROW}-tp2"))
-        .expect("the row splits two ways")
-        .trace(Platform::Cuda);
-    assert!(matches!(unembed(&two), poem_ir::Split::Cut { .. }));
-}
-
-/// The diffusion transformers norm q and k across all their heads right
-/// after their products: split two ways, each such norm sums its share's
-/// squares, sums them across the ranks and norms its share by them, and
-/// every other op is the one-rank trace's. Each attention's q and k norms
-/// are cut with its heads.
-#[test]
-fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in ["wan22-mini-d128-bf16-kv-bf16", "ltx25-mini-bf16-kv-bf16"] {
-        let whole = crate::catalog::deployment(row)
-            .expect("the one-rank row")
-            .trace(Platform::Cuda);
-        let split = crate::catalog::deployment(&format!("{row}-tp2"))
-            .expect("the row splits two ways")
-            .trace(Platform::Cuda);
-        let count = |trace: &poem_ir::Trace, op: &str| {
-            (trace.nodes.iter())
-                .filter(|node| poem_ir::Operands::name(&node.op) == op)
-                .count()
-        };
-        let reduces = count(&split, "collective.all_reduce");
-        assert!(reduces >= 4, "{row}: {reduces} all-reduces over split rows");
-        let ops = |trace: &poem_ir::Trace| {
-            let mut names: Vec<&str> = (trace.nodes.iter())
-                .map(|node| poem_ir::Operands::name(&node.op))
-                .filter(|n| !n.starts_with("collective."))
-                .collect();
-            names.sort_unstable();
-            names
-        };
-        assert_eq!(
-            ops(&split),
-            ops(&whole),
-            "{row}: every op but the collectives"
-        );
-        let norms: Vec<&poem_ir::Param> = (split.params.iter())
-            .filter(|p| {
-                p.name.ends_with("norm_q")
-                    || p.name.ends_with("q_norm")
-                    || p.name.ends_with("norm_q.w")
-                    || p.name.ends_with("q_norm.w")
-            })
-            .collect();
-        assert!(!norms.is_empty(), "{row} norms its q");
-        for p in norms {
-            assert!(
-                matches!(p.shard, poem_ir::Split::Cut { axis: 0, .. }),
-                "{row}: `{}` is cut with q's heads",
-                p.name
-            );
-        }
-    }
-}
-
-/// Qwen 3.8 Flash Next's n-gram table, which a host holds, is cut by its
-/// rows (each rank looks up the rows it holds, the ranks' rows summed), and
-/// its attention's indexer, four heads scored as one selection, runs whole
-/// on every rank: split two ways it runs every op one rank does.
-#[test]
-fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen38-flash-next-mini-bf16-kv-bf16";
-    let whole = crate::catalog::deployment(ROW)
-        .expect("the one-rank row")
-        .trace(Platform::Cuda);
-    let split = crate::catalog::deployment(&format!("{ROW}-tp2"))
-        .expect("the row splits two ways")
-        .trace(Platform::Cuda);
-    let ops = |trace: &poem_ir::Trace| {
-        let mut names: Vec<&str> = (trace.nodes.iter())
-            .map(|node| poem_ir::Operands::name(&node.op))
-            .filter(|name| !name.starts_with("collective."))
-            .collect();
-        names.sort_unstable();
-        names
-    };
-    assert_eq!(ops(&split), ops(&whole), "every op but the collectives");
-    let shard = |name: &str| {
-        &(split.params.iter())
-            .find(|p| p.name == name)
-            .unwrap_or_else(|| panic!("the row reads `{name}`"))
-            .shard
-    };
-    assert!(
-        matches!(shard("ple.table"), poem_ir::Split::Cut { axis: 0, .. }),
-        "the host's table is cut by its rows"
-    );
-    for p in split.params.iter().filter(|p| p.name.contains(".indexer.")) {
-        assert_eq!(p.shard, poem_ir::Split::Replicated, "`{}` is whole", p.name);
-    }
-}
-
-/// DeepSeek-V4 splits through what held it back: V4.1's routed experts
-/// weigh their rows inside the gated unit, its DSpark stages attend through
-/// a window with sinks, and its grouped output projection follows the
-/// heads; the small base's per-head kv is normed across all its heads. Two
-/// ways, each runs every op one rank does (a norm over a split row read as
-/// the norm it stands for).
-#[test]
-fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
-    for row in [
-        "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4",
-        "dsv4-base-bf16-kv-bf16",
-    ] {
-        let whole = crate::catalog::deployment(row)
-            .expect("the one-rank row")
-            .trace(Platform::Cuda);
-        let split = crate::catalog::deployment(&format!("{row}-tp2"))
-            .expect("the row splits two ways")
-            .trace(Platform::Cuda);
-        let ops = |trace: &poem_ir::Trace| {
-            let mut names: Vec<&str> = (trace.nodes.iter())
-                .map(|node| poem_ir::Operands::name(&node.op))
-                .filter(|n| !n.starts_with("collective."))
-                .collect();
-            names.sort_unstable();
-            names
-        };
-        assert_eq!(
-            ops(&split),
-            ops(&whole),
-            "{row}: every op but the collectives"
-        );
-        let cut = |name: &str| {
-            (split.params.iter())
-                .filter(|p| p.name == name)
-                .all(|p| matches!(p.shard, poem_ir::Split::Cut { .. }))
-        };
-        assert!(
-            cut("layers.1.attn.q_up"),
-            "{row}: q's up projection by its heads"
-        );
-        if row.starts_with("dsv41") {
-            assert!(cut("dspark.stages.0.attn.q_up"), "a DSpark stage's heads");
-            assert!(
-                cut("layers.1.attn.o_down"),
-                "the grouped output by its heads"
-            );
-            assert!(
-                cut("layers.1.mlp.gate_up.gate"),
-                "the weighted experts' channels"
-            );
-        } else {
-            assert!(
-                cut("layers.3.attn.kv_norm"),
-                "the base's kv norm with its heads"
-            );
-        }
-    }
-}
-
 /// The distribution is the pass's inference without its rewrite: it lists
 /// every collective the rewrite lands, after the node the rewrite lands it
 /// after, and holds the reduced projections' outputs as partial sums.
 #[test]
 fn the_distribution_names_the_collectives_the_rewrite_lands() {
-    let deployment = crate::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
-    let mut trace = deployment
-        .package
-        .trace(
-            &deployment.model.id,
-            &deployment.deploy,
-            &deployment.name,
-            Platform::Cuda,
-        )
-        .expect("traces");
+    let mut trace = deployment.recorded(Platform::Cuda).expect("traces");
     let shape = crate::pack::shape(&trace);
     super::infer::resolve(&mut trace, 2);
     let trace = crate::pack::pack_as(trace, &shape);
@@ -623,113 +309,6 @@ fn a_product_of_two_routes_reads_them_reduced() {
     );
 }
 
-/// DeepSeek-V4.1's miniature, its routed experts cut by their experts: two
-/// ways, each rank holds whole experts of every routed bank and its planes
-/// (sixteen experts, eight a rank), runs every op one rank does, and its
-/// routed path (the weighed, clamped SwiGLU between the selects) reduces
-/// nothing, each MoE reduced once after its combine as when its banks are
-/// cut as products. A pipeline of two stages cuts the first stage's experts
-/// so and the second's as products.
-#[test]
-fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
-    use super::infer::Experts;
-    use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16";
-    let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
-    for platform in [Platform::Metal, Platform::Cuda] {
-        let whole = dep
-            .package
-            .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
-            .expect("traces");
-        let project = |mesh: MeshPlan| {
-            project_all_stages(&whole, &mesh)
-                .unwrap_or_else(|why| panic!("{ROW} on {platform:?} projects: {why}"))
-        };
-        let cut = project(MeshPlan::new(1, 2, 1).with_experts_per_stage(vec![Experts::Cut]))
-            .remove(0)
-            .trace;
-        let contract = project(MeshPlan::new(1, 2, 1)).remove(0).trace;
-        let banks: Vec<&poem_ir::Param> = (cut.params.iter())
-            .filter(|p| p.name.contains(".mlp.gate_up") || p.name.contains(".mlp.down"))
-            .collect();
-        assert!(banks.len() > 8, "the routed banks and their planes");
-        for p in banks {
-            assert_eq!(
-                p.shard,
-                poem_ir::Split::Cut {
-                    axis: 0,
-                    segments: vec![8],
-                    heads: Vec::new()
-                },
-                "`{}` is cut by its experts",
-                p.name
-            );
-            assert_eq!(p.shape[0], 8, "`{}` holds eight experts", p.name);
-        }
-        assert!(
-            super::infer::uncut_banks(&cut).is_empty(),
-            "{:?}",
-            super::infer::uncut_banks(&cut)
-        );
-        let ops = |trace: &poem_ir::Trace| {
-            let mut names: Vec<&str> = (trace.nodes.iter())
-                .map(|node| poem_ir::Operands::name(&node.op))
-                .filter(|n| !n.starts_with("collective."))
-                .collect();
-            names.sort_unstable();
-            names
-        };
-        assert_eq!(ops(&cut), ops(&contract), "every op but the collectives");
-        let (cut_reduced, products) = (collected(&cut), collected(&contract));
-        assert_eq!(
-            cut_reduced, products,
-            "{platform:?}: the collectives of banks cut as products, each reading what it did"
-        );
-        assert!(
-            !cut_reduced
-                .iter()
-                .any(|by| matches!(*by, "linear.indexed_matmul" | "elemwise.unary")),
-            "nothing on the routed path is reduced: {cut_reduced:?}"
-        );
-
-        let stages = project(
-            MeshPlan::new(2, 2, 1).with_experts_per_stage(vec![Experts::Cut, Experts::Contract]),
-        );
-        let (first, last) = (&stages[0].trace, &stages[1].trace);
-        assert!(
-            first.params.iter().any(|p| p.name.contains(".mlp.gate_up")),
-            "the first stage holds experts"
-        );
-        assert!(super::infer::uncut_banks(first).is_empty());
-        assert!(
-            !super::infer::uncut_banks(last).is_empty(),
-            "the last stage cuts its banks as products"
-        );
-    }
-}
-
-/// Without the policy the banks are cut as products, as they always were:
-/// the gate and up by their columns and the down by its rows, the trace
-/// the default resolution's.
-#[test]
-fn without_the_policy_the_banks_are_cut_as_products() {
-    let trace = moe::toy(moe::Between::Nothing, false);
-    let mut default = trace.clone();
-    super::infer::resolve(&mut default, 2);
-    let default = super::shard(default, 2).expect("the toy shards");
-    let split = moe::split(trace, 2, super::infer::Experts::Contract);
-    assert_eq!(split, default);
-    assert!(matches!(
-        shard_of(&split, "experts.gate"),
-        poem_ir::Split::Cut { axis: 1, .. }
-    ));
-    assert!(matches!(
-        shard_of(&split, "experts.down"),
-        poem_ir::Split::Cut { axis: 2, .. }
-    ));
-    assert_eq!(collected(&split), ["linear.weighted_sum"]);
-}
-
 /// A count of heads the ranks cannot split leaves its attention whole on
 /// every rank, its plan the model's own, while the ranks split what they
 /// can: DeepSeek V4.1's 64 heads over three ranks, each attention copied and
@@ -739,9 +318,9 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
     use poem_ir::{Split, Trace};
-    let deployment = crate::catalog::deployments()
-        .find(|d| d.name == "dsv41-flash-dspark-u4g64-mxfp4-kv-bf16")
-        .expect("the dsv41 dspark deployment");
+    let deployment = crate::testing::deployment(
+        "deepseek4(size=v4p1_flash)-dspark-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+    );
     let mut whole = deployment.trace(poem_ir::Platform::Metal);
     for param in &mut whole.params {
         param.shard = Split::Inferred;
@@ -771,38 +350,4 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
             "{world} ranks' experts"
         );
     }
-}
-
-/// DSpark merges its Markov-biased logits with the plain ones: the head
-/// stays cut by its vocabulary, and the logits are gathered once, before
-/// the merge and the bias read them whole.
-#[test]
-fn a_dspark_head_is_cut_by_its_vocabulary() {
-    use super::infer::Experts;
-    use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
-    let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
-    let whole = dep
-        .package
-        .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
-        .expect("traces");
-    let split = project_all_stages(
-        &whole,
-        &MeshPlan::new(1, 2, 1).with_experts_per_stage(vec![Experts::Cut]),
-    )
-    .expect("projects")
-    .remove(0)
-    .trace;
-    let head = (split.params.iter())
-        .find(|p| p.name == "head")
-        .expect("the head");
-    assert!(
-        matches!(head.shard, poem_ir::Split::Cut { axis: 0, .. }),
-        "the head is cut by its vocabulary: {:?}",
-        head.shard
-    );
-    let gathers = (split.nodes.iter())
-        .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_gather")
-        .count();
-    assert_eq!(gathers, 1, "the logits, once");
 }

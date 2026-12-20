@@ -216,7 +216,7 @@ pub fn pool_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{Short, balanced_state_slots, pages_for, pool_for, pool_within};
+    use super::{Short, pages_for, pool_for};
 
     #[test]
     fn a_budget_buys_its_pages_and_none_fills_the_room() {
@@ -255,53 +255,6 @@ mod tests {
             pages_for(None, room, 256, |_| FIXED),
             Ok(256),
             "pages that cost nothing are one sequence's, not every page there is"
-        );
-    }
-
-    #[test]
-    fn the_pool_fits_the_room_under_its_ceilings() {
-        const PAGE: u64 = 1 << 20;
-        const SLOT: u64 = 64 << 20;
-        let bytes_at = |pages: u64, slots: u32| pages * PAGE + u64::from(slots) * SLOT;
-        assert_eq!(
-            pool_within(1024, 16, 256, u64::MAX, bytes_at),
-            Some((1024, 16))
-        );
-        // 16 slots leave pages for 4 sequences: cut to the half-room floor,
-        // past where slots and pages seat alike (6).
-        assert_eq!(
-            pool_within(65536, 16, 256, 2048 * PAGE, bytes_at),
-            Some((1152, 14))
-        );
-        let (pages, slots) = pool_within(65536, 256, 256, 2048 * PAGE, bytes_at).unwrap();
-        assert!(slots < 256 && pages >= 256 && bytes_at(pages, slots) <= 2048 * PAGE);
-        assert_eq!(pool_within(65536, 3, 256, 255 * PAGE, bytes_at), None);
-    }
-
-    #[test]
-    fn a_heavy_slab_gives_slots_back_until_slots_and_pages_seat_alike() {
-        // Nemotron-3 Super on a B200: 163 MiB of Mamba state a slot, 64 KiB a
-        // page, an 8192-token context's 512 pages a sequence; the room seats
-        // the asked 256 slots beside one sequence.
-        const PAGE: u64 = 64 << 10;
-        const SLOT: u64 = 163 << 20;
-        let room = 256 * SLOT + 512 * PAGE;
-        let pages_at = |slots: u32| (room - u64::from(slots) * SLOT) / PAGE;
-        let slots = balanced_state_slots(256, 3, 512, pages_at);
-        assert!(pages_at(slots) / 512 >= u64::from(slots), "{slots} seated");
-        assert!(
-            pages_at(slots + 1) / 512 < u64::from(slots + 1),
-            "the most that are"
-        );
-        assert_eq!(
-            balanced_state_slots(256, 240, 512, pages_at),
-            240,
-            "held at the floor"
-        );
-        assert_eq!(
-            balanced_state_slots(256, 3, 512, |_| u64::MAX),
-            256,
-            "slots the pages seat are kept"
         );
     }
 

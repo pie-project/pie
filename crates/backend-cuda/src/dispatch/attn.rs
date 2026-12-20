@@ -185,6 +185,106 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
                 }
             }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                const OP: &str = "attn.channel";
+                #[cfg(feature = "device")]
+                {
+                    let q_t = self.tensor(*q);
+                    let g_t = self.tensor(*grid);
+                    if q_t.rows == 0 || g_t.rows == 0 {
+                        return Ok(());
+                    }
+                    if self.try_attn_primitive(
+                        OP,
+                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
+                        vec![Some(*o)],
+                        vec![
+                            poem_ir::BoundAttr::U32(*head_dim),
+                            poem_ir::BoundAttr::U32(q_t.rows),
+                            poem_ir::BoundAttr::U32(g_t.rows),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            grid_bases: [self.grid_base(*grid, *q), 0],
+                            unwindowed: true,
+                            live_rows: q_t.rows,
+                            ..Default::default()
+                        },
+                    )? {
+                        return Ok(());
+                    }
+                }
+                // (only the CUDA pack's `cuda/attn/channel.cu` runs it: ROCm ships none)
+                let _ = (q, k, v, grid, head_dim, o);
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
+            }
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                const OP: &str = "attn.rel_pos";
+                #[cfg(feature = "device")]
+                {
+                    let q_t = self.tensor(*q);
+                    let g_t = self.tensor(*grid);
+                    let (chunk, left) = chunks.map_or((0, 0), |c| (c.size, c.left));
+                    if q_t.rows > 0
+                        && g_t.rows > 0
+                        && self.try_attn_primitive(
+                            OP,
+                            vec![
+                                Some(*q),
+                                Some(*k),
+                                Some(*v),
+                                Some(*grid),
+                                Some(*rel_k),
+                                Some(*bias_u),
+                                Some(*bias_v),
+                            ],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::F32(*base),
+                                poem_ir::BoundAttr::U32(chunk),
+                                poem_ir::BoundAttr::U32(left),
+                                poem_ir::BoundAttr::U32(q_t.rows),
+                                poem_ir::BoundAttr::U32(g_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                unwindowed: true,
+                                live_rows: q_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                // (only the CUDA pack's `cuda/attn/rel_pos.cu` runs it: ROCm ships none, and no
+                // other attention stands in for it)
+                let _ = (
+                    q, k, v, grid, rel_k, bias_u, bias_v, heads, sm_scale, base, chunks, o,
+                );
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
+            }
             Attn::Plan {
                 kv_indptr,
                 kv_indices: _,
@@ -320,6 +420,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 selection: Some(selection),
@@ -423,6 +524,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -511,6 +613,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ahead,
                 q,
                 plan,
                 cache,
@@ -541,7 +644,9 @@ impl Run<'_> {
                 #[cfg(feature = "rocm")]
                 let use_poem_paged = {
                     let span_rows = self.window().span().rows;
-                    self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16)
+                    self.is_decode_plan(*plan)
+                        || (span_rows > 0 && span_rows <= 16)
+                        || ahead.is_some()
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
@@ -612,6 +717,7 @@ impl Run<'_> {
                                     poem_ir::BoundAttr::Bool(hnd_layout),
                                     poem_ir::BoundAttr::Bool(has_mask),
                                     poem_ir::BoundAttr::U32(chunk_floor_tokens),
+                                    ahead.map_or(poem_ir::BoundAttr::None, poem_ir::BoundAttr::U32),
                                 ]
                                 .into(),
                             };
@@ -634,7 +740,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                if self.is_device_planned(*plan) {
+                // (the arms below know no bound ahead of a row)
+                if self.is_device_planned(*plan) || ahead.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -744,6 +851,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ahead,
                 q,
                 plan,
                 cache,
@@ -826,6 +934,10 @@ impl Run<'_> {
                                         poem_ir::BoundAttr::Bool(hnd_layout),
                                         poem_ir::BoundAttr::Bool(has_mask),
                                         poem_ir::BoundAttr::U32(0),
+                                        ahead.map_or(
+                                            poem_ir::BoundAttr::None,
+                                            poem_ir::BoundAttr::U32,
+                                        ),
                                     ]
                                     .into(),
                                 };
@@ -849,7 +961,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                if self.is_device_planned(*plan) {
+                // (the arms below know no bound ahead of a row)
+                if self.is_device_planned(*plan) || ahead.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -898,15 +1011,15 @@ impl Run<'_> {
                     return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
                         detail: "the window is held above a replay floor, which only the fused \
-                                 `fused.pool_attention` reads"
+                                 `fused.pool_attention_floored` reads"
                             .to_string(),
                     });
                 }
-                if attn::compressed::decode::ds_rows(&self.pool(*cache)) {
+                if attn::compressed::decode::quantized_rows(&self.pool(*cache)) {
                     return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
-                        detail: "the cache holds DeepSeek's quantized rows, which only the fused \
-                                 `fused.pool_attention` and `fused.lse_sink` read"
+                        detail: "the cache holds compressed rows quantized on the way in, which \
+                                 only the fused `fused.pool_attention` and `fused.lse_sink` read"
                             .to_string(),
                     });
                 }
@@ -1016,8 +1129,8 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
-                    // DeepSeek's quantized rows, quantized on the way in.
+                if attn::compressed::decode::quantized_rows(&pool) {
+                    // Quantized MLA rows, quantized on the way in.
                     attn::compressed::kv_fp8::append(
                         self.ctx(),
                         self.ragged_lanes(*plane).data,
@@ -1917,7 +2030,7 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
+                if attn::compressed::decode::quantized_rows(&pool) {
                     attn::compressed::kv_fp8::store_entries(
                         self.ctx(),
                         self.tensor(*entries),

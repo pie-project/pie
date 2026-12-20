@@ -1,6 +1,12 @@
 /** @module Interface pie:inferlet/pipeline@0.3.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
 
+/**
+* A run-ahead ordering domain. Commands on the same pipeline execute in
+* deterministic submission order; different pipelines promise nothing
+* beyond the sequencer's linearization. Creating a working set on one
+* pipeline and firing it from another is safe by construction.
+*/
 export class Pipeline {
   constructor()
   /**
@@ -24,6 +30,8 @@ export class Pipeline {
   * placed them, a fold sealed the page they end in) fails the
   * pipeline by that name: the set is refused wherever it is used
   * next.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   retract(fires: number): void;
   /**

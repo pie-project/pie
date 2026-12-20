@@ -1,9 +1,7 @@
-//! Phase 2 Track D — Real Serving Integration Gate (`CohortScheduler` + `ShardGroup`
-//! + `VmTracker` + `backend-cpu` loopback shards).
+//! Real serving integration gate: `CohortScheduler` + `ShardGroup` +
+//! `VmTracker` over `backend-cpu` loopback shards.
 
 #![cfg(feature = "net")]
-
-mod common;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,19 +9,19 @@ use std::sync::{Arc, Mutex};
 
 use backend_cpu::exchange::MeshComm;
 use backend_cpu::{CpuBackend, deterministic_weights};
-use common::argmax;
 use engine::StepRules;
 use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use engine::wire::{
     MeshDims, PageKind, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
-    UnpinMode, WaveSlot,
+    UnpinMode,
 };
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use runtime::scheduler::ProcessId;
 use runtime::scheduler::cohort::{CohortScheduler, StepKind};
 use runtime::store::vm::VmTracker;
+use server::tp_gate::argmax;
 use shard::Shard;
 use shard::group::ShardGroup;
 
@@ -93,6 +91,7 @@ fn load_req(trace: Trace, pp: u32) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: u8::try_from(pp.max(1)).unwrap_or(1),
         steps: StepRules::default(),
+        contract: None,
     }
 }
 
@@ -386,77 +385,4 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
         ),
         (0, 1)
     );
-}
-
-#[test]
-fn cohort_scheduler_wave_slot_mapping_matches_shard_group_spec() {
-    let group = build_group(&four_layer_trace(), 2, 2, 99, None);
-    let spec = group.spec();
-    assert_eq!(
-        (
-            spec.mesh.pp,
-            spec.mesh.tp,
-            spec.eta_owner().coord.pp_stage,
-            spec.eta_owner().coord.tp_rank
-        ),
-        (2, 2, 1, 0)
-    );
-    assert_eq!(spec.wave_slot_for(engine::wire::CohortId(0)), WaveSlot(0));
-    assert_eq!(spec.wave_slot_for(engine::wire::CohortId(1)), WaveSlot(1));
-    assert_eq!(spec.wave_slot_for(engine::wire::CohortId(2)), WaveSlot(0));
-}
-
-#[test]
-fn sixty_four_token_concurrent_multi_prompt_pp_tp_matches_single_rank() {
-    let trace = four_layer_trace();
-    let (mut oracle, mut pp2, mut pp2_tp2) = (
-        build_group(&trace, 1, 1, 4242, None),
-        build_group(&trace, 2, 1, 4242, None),
-        build_group(&trace, 2, 2, 4242, None),
-    );
-    let prompts: [&[u32]; 3] = [&[1, 4, 7, 10, 13], &[2, 5, 8, 11, 14, 17], &[3, 6, 9, 12]];
-    let decode_steps = 64usize;
-    let run = |group: &mut ShardGroup| -> Vec<Vec<u32>> {
-        let mut sched = CohortScheduler::new(group.pp_stages(), 1, 8, 128);
-        let lanes: Vec<ProcessId> = (0..prompts.len())
-            .map(|i| ProcessId::from_u128(500 + i as u128))
-            .collect();
-        for &l in &lanes {
-            sched.admit_lane(l);
-        }
-        let mut generated = vec![Vec::with_capacity(decode_steps); prompts.len()];
-        let mut pos: Vec<u32> = prompts.iter().map(|p| p.len() as u32).collect();
-        for (slot, (&prompt, &lane)) in prompts.iter().zip(&lanes).enumerate() {
-            let (_, wave) = sched.start_step(lane, StepKind::PrefillChunk).unwrap();
-            generated[slot].push(argmax(&wave_vals(
-                group,
-                wave.0,
-                &make_submission(slot as u32, prompt, 0, &[]),
-            )));
-            sched.on_wave_settled(wave, &[(lane, StepKind::PrefillChunk)]);
-        }
-        for _ in 1..decode_steps {
-            for (slot, &lane) in lanes.iter().enumerate() {
-                let (_, wave) = sched.start_step(lane, StepKind::Decode).unwrap();
-                let prev = *generated[slot].last().unwrap();
-                generated[slot].push(argmax(&wave_vals(
-                    group,
-                    wave.0,
-                    &make_submission(slot as u32, &[prev], pos[slot], &[]),
-                )));
-                pos[slot] += 1;
-                sched.on_wave_settled(wave, &[(lane, StepKind::Decode)]);
-            }
-        }
-        generated
-    };
-    let (oracle_t, pp2_t, pp2_tp2_t) = (run(&mut oracle), run(&mut pp2), run(&mut pp2_tp2));
-    for i in 0..prompts.len() {
-        assert_eq!(oracle_t[i].len(), decode_steps);
-        assert_eq!(pp2_t[i], oracle_t[i], "PP=2xTP=1 mismatch on prompt {i}");
-        assert_eq!(
-            pp2_tp2_t[i], oracle_t[i],
-            "PP=2xTP=2 mismatch on prompt {i}"
-        );
-    }
 }

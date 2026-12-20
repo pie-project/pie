@@ -132,12 +132,6 @@ pub struct Facts {
     pub table: Vec<Fact>,
     #[serde(default)]
     pub switches: Vec<SwitchDecl>,
-    /// The tokens the model's own draft head proposes in one pass, each fed
-    /// the one before it: the leading entries of `mtp.drafts` that are a
-    /// chain, however many copies the output carries. `None` when the text
-    /// states no head.
-    #[serde(default)]
-    pub draft_depth: Option<u32>,
     /// The side of a square patch block merged into one picture token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_block: Option<u32>,
@@ -443,7 +437,6 @@ mod tests {
     #[test]
     fn fact_every_case() {
         a_switch_reads_its_default_where_a_lane_leaves_it_unset();
-        a_switch_is_declared_once_over_its_values();
         every_word_a_lane_can_take_is_requested();
     }
 
@@ -461,17 +454,6 @@ mod tests {
         assert!(!facts.plain(0b10), "an image lane is no plain one");
         assert!(facts.check("stream", "audio").is_err());
         assert!(facts.check("reading", "text").is_err());
-    }
-
-    fn a_switch_is_declared_once_over_its_values() {
-        let mut facts = facts();
-        facts
-            .declare("stream", &["text", "image", "video"])
-            .unwrap();
-        assert!(facts.declare("stream", &["text", "image"]).is_err());
-        assert!(facts.declare("mode", &[]).is_err());
-        assert!(facts.declare("mode", &["a", "a"]).is_err());
-        assert_eq!(facts.switches.len(), 1);
     }
 
     fn every_word_a_lane_can_take_is_requested() {

@@ -428,6 +428,7 @@ impl Run<'_> {
                     MropeForm::Interleaved => elemwise::rope::interleaved,
                     MropeForm::Blocked => elemwise::rope::blocked,
                     MropeForm::Split => elemwise::rope::split,
+                    MropeForm::Sections => elemwise::rope::sections,
                 };
                 let k_out_id = k_out.unwrap_or(*k);
                 #[cfg_attr(not(feature = "rocm"), allow(unused_variables, unused_mut))]
@@ -439,6 +440,7 @@ impl Run<'_> {
                         MropeForm::Interleaved => "mrope_interleaved",
                         MropeForm::Blocked => "mrope_blocked",
                         MropeForm::Split => "mrope_split",
+                        MropeForm::Sections => "mrope_sections",
                     };
                     if self.try_elemwise_rope(
                         *q_out,
@@ -853,6 +855,7 @@ impl Run<'_> {
                         (*y, yt),
                         zt,
                         *binary,
+                        self.floor_staged(*z, &[*x, *y]),
                     ),
                 }
             }
@@ -884,7 +887,7 @@ impl Run<'_> {
                         &mut dst,
                     );
                 }
-                crate::floor::dispatch_cast(self.ctx(), src, dst)
+                crate::floor::dispatch_cast(self.ctx(), src, dst, self.floor_staged(*y, &[*x]))
             }
             Elemwise::Unary { x, op, y } => {
                 let xt = self.tensor(*x);
@@ -905,11 +908,7 @@ impl Run<'_> {
                         _ => None,
                     };
                     if let Some(op_name) = op_name {
-                        let fan = if matches!(op, poem_ir::UnaryOp::Gelu { tanh: true }) {
-                            self.plane_fan(*y)
-                        } else {
-                            1
-                        };
+                        let fan = self.plane_fan(*y);
                         if self.try_elemwise_primitive(
                             "elemwise.unary",
                             vec![Some(*x)],
@@ -946,7 +945,13 @@ impl Run<'_> {
                     poem_ir::UnaryOp::Sqrt if fast_dt => {
                         elemwise::pointwise::sqrt(self.ctx(), xt, &mut yt)
                     }
-                    _ => crate::floor::dispatch_unary(self.ctx(), xt, yt, *op),
+                    _ => crate::floor::dispatch_unary(
+                        self.ctx(),
+                        xt,
+                        yt,
+                        *op,
+                        self.floor_staged(*y, &[*x]),
+                    ),
                 }
             }
             Elemwise::Select { cond, a, b, y } => {
@@ -963,24 +968,32 @@ impl Run<'_> {
                     b_t,
                     is_weight_bcast(self.values(), *b, b_t, y_t.width),
                     y_t,
+                    self.floor_staged(*y, &[*cond, *a, *b]),
                 )
             }
-            Elemwise::Fill { value, y, .. } => {
-                crate::floor::dispatch_fill(self.ctx(), self.tensor(*y), *value)
-            }
+            Elemwise::Fill { value, y, .. } => crate::floor::dispatch_fill(
+                self.ctx(),
+                self.tensor(*y),
+                *value,
+                self.floor_staged(*y, &[]),
+            ),
             Elemwise::Reduce { x, op, axis, y } => crate::floor::dispatch_reduce(
                 self.ctx(),
                 self.tensor(*x),
                 self.tensor(*y),
                 *op,
                 *axis,
+                self.floor_staged(*y, &[*x]),
             ),
-            Elemwise::Iota { y, .. } => crate::floor::dispatch_iota(self.ctx(), self.tensor(*y)),
+            Elemwise::Iota { y, .. } => {
+                crate::floor::dispatch_iota(self.ctx(), self.tensor(*y), self.floor_staged(*y, &[]))
+            }
             Elemwise::Peer { x, at, y } => crate::floor::dispatch_peer(
                 self.ctx(),
                 self.tensor(*x),
                 self.tensor(*at),
                 self.tensor(*y),
+                self.floor_staged(*y, &[*x, *at]),
             ),
             Elemwise::BitUnpack { .. } => {
                 Err(crate::kernels_cuda::Error::Unsupported { op: op.name() })
@@ -1092,8 +1105,9 @@ fn dispatch_floor_binary_with_decls(
     (y_id, yt): (poem_ir::ValueId, Tensor),
     zt: Tensor,
     binary: poem_ir::BinaryOp,
+    staged: crate::floor::Staged,
 ) -> Result<(), crate::kernels_cuda::Error> {
     let x_is_w = is_weight_bcast(values, x_id, xt, zt.width);
     let y_is_w = is_weight_bcast(values, y_id, yt, zt.width);
-    crate::floor::dispatch_binary(ctx, xt, x_is_w, yt, y_is_w, zt, binary)
+    crate::floor::dispatch_binary(ctx, xt, x_is_w, yt, y_is_w, zt, binary, staged)
 }

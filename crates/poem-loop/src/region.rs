@@ -112,6 +112,8 @@ pub enum Unary {
     Abs,
     Sign,
     Not,
+    /// `atan(x)`, as `atanf` computes it.
+    Atan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

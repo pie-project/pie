@@ -18,7 +18,7 @@ checkpoint = { path = "../checkpoint", default-features = false }
 dirs = "7.0"
 engine = { path = "../engine" }
 profile = { package = "pie-profile", path = "../profile" }
-runtime = { path = "../runtime", optional = true }
+runtime = { path = "../runtime" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
@@ -36,8 +36,8 @@ cuda = ["backend-cuda", "backend-cuda/cuda"]
 rocm = ["backend-cuda", "backend-cuda/rocm"]
 backend-cuda = ["dep:backend-cuda"]
 metal = ["dep:backend-metal"]
-vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan", "dep:runtime"]
-wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu", "dep:runtime"]
+vulkan = ["dep:backend-vulkan", "backend-vulkan/vulkan"]
+wgpu = ["dep:backend-wgpu", "backend-wgpu/wgpu"]
 xla = ["dep:backend-xla"]
 cerebras = ["dep:backend-cerebras"]
 

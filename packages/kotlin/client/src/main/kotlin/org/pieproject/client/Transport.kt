@@ -23,7 +23,7 @@ public interface PieTransport : AutoCloseable {
 }
 
 /**
- * A `pie serve` gateway at `ws://host:port` (its `/v1/ws` route when the URL
+ * A `pie serve` gateway at `ws://host:port` (its `/_pie/ws` route when the URL
  * names no path). [identity] is the `x-pie-identity` header (`tenant/user`)
  * the gateway requires of a client no edge proxy fronts.
  */
@@ -37,7 +37,7 @@ public class WebSocketTransport(
     private val socket: WebSocket
 
     init {
-        val target = if (URI(url).path.trim('/').isEmpty()) url.trimEnd('/') + "/v1/ws" else url
+        val target = if (URI(url).path.trim('/').isEmpty()) url.trimEnd('/') + "/_pie/ws" else url
         val request = Request.Builder().url(target)
         identity?.let { request.header("x-pie-identity", it) }
         socket = client.newWebSocket(request.build(), object : WebSocketListener() {

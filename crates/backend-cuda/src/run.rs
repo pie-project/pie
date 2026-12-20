@@ -433,6 +433,8 @@ pub struct FireBindings {
     pub patch_positions: Option<Tensor>,
     pub patch_grids: Option<Tensor>,
     pub mrope_positions: Option<Tensor>,
+    /// Each token row's image mark, `[rows]` i32, where the trace reads it.
+    pub image_marks: Option<Tensor>,
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
     pub voxels: Option<Tensor>,
@@ -1219,17 +1221,6 @@ impl<'c> Run<'c> {
         rows: Tensor,
         plane: Option<crate::store::rs::Plane>,
     ) -> Result<u32, crate::kernels_cuda::Error> {
-        if let Some(plane) = plane
-            && plane.width != u64::from(rows.width)
-        {
-            return Err(crate::kernels_cuda::Error::Backend {
-                op,
-                detail: format!(
-                    "a buffered plane reserved at {} elements a token is bound {} wide this fire",
-                    plane.width, rows.width
-                ),
-            });
-        }
         let elem = poem_compiler::arena::elem_bytes(rows.dtype).ok_or_else(|| {
             crate::kernels_cuda::Error::Backend {
                 op,
@@ -1237,6 +1228,20 @@ impl<'c> Run<'c> {
             }
         })?;
         let bytes = u64::from(rows.width) * elem;
+        // A plane counts bf16 elements: an f32 row (a gated delta product's
+        // gates) takes two a value.
+        if let Some(plane) = plane
+            && plane.width * 2 != bytes
+        {
+            return Err(crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!(
+                    "a buffered plane reserved at {} elements a token is bound {} wide ({:?}) \
+                     this fire",
+                    plane.width, rows.width, rows.dtype
+                ),
+            });
+        }
         u32::try_from(bytes)
             .ok()
             .filter(|bytes| bytes % 2 == 0)
@@ -1807,6 +1812,52 @@ impl<'c> Run<'c> {
         self.standing().absolute()
     }
 
+    /// Whether `id`'s rows are laid at its plane's base under this window,
+    /// the window's own `win[1]` rows in (`Run::cut` leaves a token-rowed
+    /// value of the primary axis uncut under a moving window): a kernel
+    /// reading them adds the staged offset itself.
+    fn at_plane_base(&self, id: ValueId) -> bool {
+        let at = id.0 as usize;
+        if !self.plane_base()
+            || self.window().gathered.is_some()
+            || self.expert.get(at).copied().unwrap_or(false)
+            || self.readout_rowed_shaped(id)
+        {
+            return false;
+        }
+        let Some(Ty::Tensor { shape, .. }) = self.values.get(at).map(|decl| &decl.ty) else {
+            return false;
+        };
+        shape.first().is_some_and(|dim| {
+            matches!(
+                dim,
+                Dim::Tokens | Dim::TokensTimes(_) | Dim::Patches | Dim::Voxels
+            ) && dim.axis() == Some(poem_ir::RowAxis::PRIMARY)
+        })
+    }
+
+    /// The staged window a floor launch over result `out` and parameters
+    /// `ins` reads: under a recorded body a token-rowed result sits at its
+    /// plane's base with the window `win[1]` rows in, and the floor's
+    /// kernels land only what the window says; none where `out` is cut to
+    /// its rows already.
+    pub(crate) fn floor_staged(&self, out: ValueId, ins: &[ValueId]) -> crate::floor::Staged {
+        let win = self.live_at();
+        if win == 0 || !self.at_plane_base(out) {
+            return crate::floor::Staged::NONE;
+        }
+        let follows = ins
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| self.at_plane_base(v))
+            .fold(crate::floor::Staged::RESULT, |bits, (k, _)| bits | (1 << k));
+        crate::floor::Staged {
+            win,
+            follows,
+            fan: self.plane_fan(out).max(1),
+        }
+    }
+
     fn live_at(&self) -> u64 {
         let at = self
             .windows
@@ -1856,7 +1907,11 @@ impl<'c> Run<'c> {
         {
             return 1;
         }
-        if self.expert.get(plane.0 as usize).copied().unwrap_or(false)
+        // An expert region's value, or a readout-rowed one, is laid over
+        // other rows than the token window's (every rank's tokens at the
+        // bucket; the fire's readout rows): its fan is the one it states.
+        if (self.expert.get(plane.0 as usize).copied().unwrap_or(false)
+            || self.readout_rowed_shaped(plane))
             && let Some(Ty::Tensor { shape, .. }) =
                 self.values.get(plane.0 as usize).map(|decl| &decl.ty)
         {
@@ -2322,7 +2377,23 @@ impl<'c> Run<'c> {
     /// (`lane_shaped`, `voxel_shaped` or `scaled_shaped`), requiring unwindowed dispatch against
     /// `run.tensor(id)`'s own pointer and row count.
     pub(crate) fn unwindowed_shaped(&self, id: ValueId) -> bool {
-        self.lane_shaped(id) || self.voxel_shaped(id) || self.scaled_shaped(id)
+        self.lane_shaped(id)
+            || self.voxel_shaped(id)
+            || self.scaled_shaped(id)
+            || self.readout_rowed_shaped(id)
+    }
+
+    /// Whether `id` is declared over tokens (`Dim::Tokens`,
+    /// `Dim::TokensTimes(k)`) but made on a purely readout-rowed path (an
+    /// MoE inside an MTP head): its rows are the fire's readout rows, as
+    /// [`Run::tensor`] cuts them, not the token window's, so the window's
+    /// span and staged seat say nothing of them.
+    pub(crate) fn readout_rowed_shaped(&self, id: ValueId) -> bool {
+        self.readout_rowed
+            .0
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether attention over query `id` attends one row a lane, as a decode
@@ -2418,6 +2489,7 @@ impl<'c> Run<'c> {
                 RuntimeInput::Patches => self.fire.patches.is_some(),
                 RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
                 RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
+                RuntimeInput::ImageMarks => self.fire.image_marks.is_some(),
                 RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
                 RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
                 RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
@@ -2529,6 +2601,12 @@ impl<'c> Run<'c> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!(
+                    "value {at} reads this fire's image marks, which this load reserved no \
+                     stream for"
+                )
+            }),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, and no lane of it \
@@ -3524,7 +3602,7 @@ impl<'c> Run<'c> {
             .map(|(_, slabs)| *slabs)
             .unwrap_or_else(|| {
                 panic!(
-                    "this fire binds no dsv4 compressor slabs for cache row {row}, which \
+                    "this fire binds no compressor slabs for cache row {row}, which \
                      `attention.pool_gather` reads beside the pool"
                 )
             })

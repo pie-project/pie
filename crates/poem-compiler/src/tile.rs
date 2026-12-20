@@ -82,6 +82,7 @@ mod tests {
             layout: Default::default(),
             placement: Default::default(),
             experts: None,
+            format: None,
         });
         let w = b.value(
             Def::Weight(0),

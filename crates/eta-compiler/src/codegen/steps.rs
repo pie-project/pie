@@ -170,6 +170,20 @@ pub enum Call {
     SelWalk,
     /// A top-k's candidates, sorted, its first `k` written as its results.
     SelTopK,
+    /// The select of every row ([`Ladder::SelectRows`]). Rung: the pass.
+    RowsHist,
+    /// Rung: the pass.
+    RowsPick,
+    /// Each group of a row's keys before its cut, and its ties at the cut,
+    /// counted.
+    RowsTally,
+    /// Each row's candidates placed: every key before the cut, then ties at
+    /// it in index order where the candidates hold not all of them.
+    RowsPlace,
+    /// Each row's candidates sorted, its first `k` indices written.
+    RowsTop,
+    /// The values at those indices written.
+    RowsFinish,
 }
 
 /// How a node's steps are laid: none (a sink call, the engine's own), one
@@ -178,9 +192,21 @@ pub enum Call {
 pub enum Ladder {
     None,
     Plain,
-    Select { rank: bool, rounds: u32 },
-    Sort { rounds: u32 },
-    Reduce { levels: u32 },
+    Select {
+        rank: bool,
+        rounds: u32,
+    },
+    /// A top-k's every row by radix select, each row's state of its own in
+    /// the node's temporary area, no sort behind it: for a `k` the
+    /// candidates hold and a row long enough that a row's state takes fewer
+    /// bytes than the sort's area of the row ([`select_rows`]).
+    SelectRows,
+    Sort {
+        rounds: u32,
+    },
+    Reduce {
+        levels: u32,
+    },
 }
 
 /// One step of a node: its call, a reader's name for it (`sel`, `h0`,
@@ -315,30 +341,32 @@ pub fn sort_rounds(plan: &LaunchStagePlan, at: usize) -> u32 {
     rounds.min(SORT_ROUNDS)
 }
 
-/// The fold levels a reduce over `at`'s argument needs: one per 32-fold
-/// until a row is one cell. A row of unknown length gets the full ladder.
+/// The fold levels a reduce over `at`'s argument needs: the first's, to
+/// [`FIRST_PARTS`] partials a row, then one per 32-fold until a row is one
+/// cell. A row of unknown length gets the full ladder.
 #[must_use]
 pub fn reduce_levels(plan: &LaunchStagePlan, at: usize) -> u32 {
     let Some(mut len) = last_extent(plan, at) else {
         return REDUCE_LEVELS;
     };
-    let first = plan.ops.get(at).map_or(32, |op| first_fan(op.tag));
     let mut levels = 0;
     while len > 1 && levels < REDUCE_LEVELS {
-        len = len.div_ceil(if levels == 0 { first } else { 32 });
+        len = if levels == 0 {
+            len.min(FIRST_PARTS)
+        } else {
+            len.div_ceil(32)
+        };
         levels += 1;
     }
     levels
 }
 
-/// The lanes a job of a reduction's first level folds (the runtime's
-/// `red_fan0`): 32, but 8 for a `gumbel_argmax`, whose lanes each hash the
-/// rng and take two logs, so a row spreads over four times the
-/// invocations. Every level above folds 32.
-#[must_use]
-pub const fn first_fan(tag: u8) -> u64 {
-    if tag == tags::GUMBEL_ARGMAX { 8 } else { 32 }
-}
+/// The partials a reduction's first level leaves of a row (the runtime's
+/// `RED_PARTS`): the row in runs, each a workgroup's job, as many as one
+/// job of a level above folds (32), so a row's partials, the reduction's
+/// temporary area, are 32 at any length, and the level above them the
+/// last. A row shorter leaves an element a run. Every level above folds 32.
+pub const FIRST_PARTS: u64 = 32;
 
 /// Whether `at`'s argument is one row, which the one-row select handles.
 #[must_use]
@@ -352,6 +380,30 @@ pub fn one_row(plan: &LaunchStagePlan, at: usize) -> bool {
     leading
         .iter()
         .all(|axis| matches!(axis, crate::plan::Dimension::Static(1)))
+}
+
+/// The candidates a row's select keeps at most (`SEL_CAP` in the runtime):
+/// a `k` past them is the sort's.
+pub const SELECT_CAP: u32 = 1024;
+
+/// Whether top-k node `at` takes [`Ladder::SelectRows`]: its `k` within
+/// the candidates the select keeps, its row of a static length whose
+/// state there ([`super::wgsl::SELECT_WORDS`]) takes fewer bytes than the
+/// sort's area of the row ([`super::wgsl::temporary_bytes`]). Every row
+/// count alike: a row's state and a row's sort area each grow with rows.
+#[must_use]
+pub fn select_rows(plan: &LaunchStagePlan, at: usize) -> bool {
+    let Some(op) = plan.ops.get(at) else {
+        return false;
+    };
+    let Some(crate::plan::Dimension::Static(len)) =
+        arg_axes(plan, at).and_then(|axes| axes.last().copied())
+    else {
+        return false;
+    };
+    op.imm <= SELECT_CAP
+        && u64::from(super::wgsl::SELECT_WORDS) * 4
+            < super::wgsl::temporary_bytes(tags::TOP_K, u64::from(len), 1)
 }
 
 /// The ladder node `at` (of `tag`) takes.
@@ -369,6 +421,8 @@ pub fn ladder_of(plan: &LaunchStagePlan, at: usize, tag: u8) -> Ladder {
             rank: pivot == Some(0),
             rounds: sort_rounds(plan, at),
         }
+    } else if tag == tags::TOP_K && select_rows(plan, at) {
+        Ladder::SelectRows
     } else if tag == tags::TOP_K && one_row(plan, at) {
         // One row's top `k`: its `k`-th key selected, the keys past it
         // sorted; the row's sort where the select hands it over.
@@ -414,6 +468,7 @@ pub fn ladders_of(tag: u8) -> Vec<Ladder> {
                 rank: false,
                 rounds: 1
             },
+            Ladder::SelectRows,
             Ladder::Sort { rounds: 1 },
         ]
     } else if is_sort(tag) {
@@ -462,6 +517,16 @@ pub fn steps_of(tag: u8, ladder: Ladder) -> Option<Vec<NodeStep>> {
                 }
                 sort_steps(&mut push, tag, rounds, true)?;
             }
+        }
+        Ladder::SelectRows => {
+            for pass in 0..4 {
+                push(Call::RowsHist, alloc::format!("h{pass}"), pass, 0);
+                push(Call::RowsPick, alloc::format!("p{pass}"), pass, 0);
+            }
+            push(Call::RowsTally, "tally".into(), 0, 0);
+            push(Call::RowsPlace, "place".into(), 0, 0);
+            push(Call::RowsTop, "top".into(), 0, 0);
+            push(Call::RowsFinish, "step".into(), 0, 0);
         }
         Ladder::Sort { rounds } => sort_steps(&mut push, tag, rounds, false)?,
         Ladder::Reduce { levels } => {

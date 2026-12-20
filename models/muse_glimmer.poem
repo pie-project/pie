@@ -1,111 +1,135 @@
-# Muse Glimmer 30B, and its eight-layer miniature, which reads the first
-# eight layers of the whole model's checkpoint.
+# Muse Glimmer: `def model(size, layers, kv_dtype)` is the program its
+# arguments name (`-a size=1p5_30b`), `muse_glimmer(c)` the model of
+# dimensions `c`; `layers`, a miniature's depth, reads the first layers of
+# the whole model's checkpoint.
+# A dense decoder of sliding-window layers with a full-attention (and
+# unrotated) layer every `c.full_every`-th, gated attention and sandwich
+# norms. Where `c.vision`, a ViT of learned and 2D-rotary positions,
+# windowed and full attention, merging 2x2 patches into a GELU adapter (the
+# part `vision`), writes each still's rows over its placeholder tokens. Its
+# weights state no dtype: the deployment's precisions hold them, each
+# projection in the group `proj`, the table `table`, the head `head` and the
+# tower `tower` (imported at the compute dtype). Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by importers/muse_glimmer.poem.
 
-load("//lib/attn.poem", "attend", "logit_softcap")
-load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
-load("//lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/attn.poem", "attend", "logit_softcap")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
+load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
-TEMPLATE = template("atem")
-TOKENIZER = tokenizer(markers = [["<|eot|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>"]])
+# The tower's patches: 14 pixels, two frames deep (a still's one frame twice,
+# frame-major), merged 2x2.
+PATCH = 14
+TEMPORAL = 2
+MERGE = 2
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
 
-SPECS = [
-    spec(
-        "muse-glimmer-30b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 52,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "muse-glimmer-30b-mini-l24",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 24,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "muse-glimmer-30b-mini-l8",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "muse_glimmer",
-        layers = 8,
-        vocab = 202048,
-        hidden = 6656,
-        full_every = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 19968,
-        window = 2048,
-        theta = 500000.0,
-        qk_scale = 3.87,
-        softcap = 20.0,
-        output_multiplier = 0.19611613,
-        norm_eps = 1e-5,
-        post_norm_eps = 1e-8,
-    ),
-]
+# How a still is cut: into 14x14 patches in 2x2 merge blocks, its tokens
+# placed in the sequence as text's are.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = False,
+    mean = MEAN,
+    std = STD,
+)
 
-# Muse Glimmer: a dense decoder of sliding-window layers with a full-attention
-# layer every fourth, gated attention and sandwich norms.
+def vision_block(v):
+    th = v.hidden
+    hd = th // v.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, eps = v.eps),
+        q = linear(th, th, bias = True, group = "tower"),
+        k = linear(th, th, bias = True, group = "tower"),
+        v = linear(th, th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = v.eps),
+        fc1 = linear(th, v.inter, bias = True, group = "tower"),
+        fc2 = linear(v.inter, th, bias = True, group = "tower"),
+    )
 
-def layer(l, c, proj, kv):
+    # Each head turned over its whole width, its first half's quarters by the
+    # patch's column and row (each counted from one).
+    def forward(s, y, turns, segments, windows):
+        x = s.norm1(y)
+        q, k = ops.elemwise.rope(
+            s.q(x),
+            turns,
+            hd,
+            v.theta,
+            rotary.mrope([0, hd // 4, hd // 4], "blocked", hd),
+            k = s.k(x),
+        )
+        o = windowed_dense(q, k, s.v(x), segments, hd, sm_scale, windows)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    """The tower of dimensions `v`, its merged rows projected to `out` and
+    normed as the trunk's table is."""
+    th = v.hidden
+    table = v.grid_side * v.grid_side
+    merged = MERGE * MERGE * th
+    s = struct(
+        patch_embed = linear(3 * TEMPORAL * PATCH * PATCH, th, group = "tower"),
+        pos_embed = weight([table, th]),
+        ln_pre = layernorm(th, eps = v.eps),
+        blocks = [vision_block(v) for _ in range(v.depth)],
+        ln_post = layernorm(th, eps = v.eps),
+        # Its input a merged block's four patches side by side, row by row.
+        fc1 = linear(merged, v.adapter, group = "tower"),
+        fc2 = linear(v.adapter, v.adapter, group = "tower"),
+        projection = linear(v.adapter, out, group = "tower"),
+    )
+
+    def forward(s, inputs):
+        frame = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", 1)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(ops.gather.concat_cols([frame] * TEMPORAL))
+
+        # The learned table resampled onto the still's grid at each patch's
+        # centre, as `grid_sample` reads it.
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "centered", v.grid_side)
+        y = s.ln_pre(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, table), y))
+
+        t, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        turns = ops.gather.concat_cols([t, col + 1.0, row + 1.0]).cast(dtype.i32)
+        windows = window_geometry(grid, th, v.heads, v.window)
+        for i, b in enumerate(s.blocks):
+            y = b(y, turns, segments, None if i in v.full else windows)
+
+        h = ops.gather.merge_rows(s.ln_post(y), MERGE)
+        h = ops.elemwise.gelu(s.fc2(ops.elemwise.gelu(s.fc1(h), False)), False)
+        return rmsnorm_no_scale(s.projection(h), out, v.out_eps)
+
+    return module(s, forward)
+
+def layer(l, c):
     full = l % c.full_every == c.full_every - 1
     q_w = c.q_heads * c.head_dim
     kv_w = c.kv_heads * c.head_dim
     sm_scale = f32(f32(c.qk_scale) / f32(sqrt(c.head_dim)))
     s = struct(
-        q = linear(c.hidden, q_w, proj),
-        k = linear(c.hidden, kv_w, proj),
-        v = linear(c.hidden, kv_w, proj),
-        gate = linear(c.hidden, q_w, proj),
-        o_proj = lora(linear(q_w, c.hidden, proj)),
-        kv = kv,
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        gate = linear(c.hidden, q_w, group = "proj"),
+        o_proj = lora(linear(q_w, c.hidden, group = "proj")),
+        kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_attn_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.post_norm_eps, plus_one = True),
-        mlp = swiglu(c.hidden, c.inter, proj),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
     )
 
     def forward(s, y, inputs, positions, windows):
@@ -131,58 +155,95 @@ def layer(l, c, proj, kv):
 
     return module(s, forward)
 
-def model(c, deploy):
-    w = roles(deploy, "w", exact = True).w
-    n_layers = deploy.layers or c.layers
+def muse_glimmer(c):
+    """The Muse Glimmer model of dimensions `c`."""
+    vision = getattr(c, "vision", None)
     s = struct(
-        embed = embed(c.vocab, c.hidden, w),
-        lm_head = linear(c.hidden, c.vocab, w),
-        layers = [layer(l, c, w, state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv)) for l in range(n_layers)],
+        tokenizer = MUSE_GLIMMER_TOKENIZER,
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        lm_head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tower = vision_tower(vision, c.hidden) if vision != None else None,
     )
 
     def forward(s, inputs):
+        # The tower runs ahead of the trunk that reads its rows.
+        towered = s.tower(inputs) if s.tower != None else None
         windows = [c.window, None]
         positions = inputs.positions()
         y = rmsnorm_no_scale(s.embed(inputs.tokens()), c.hidden, c.norm_eps)
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         for blk in s.layers:
             y = blk(y, inputs, positions, windows)
         x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
-    return module(s, forward)
+    if vision == None:
+        return program(s, forward)
+    return program(
+        s,
+        forward,
+        parts = {"vision": "tower"},
+        media = {"vision": IMAGE},
+        precisions = lambda target: {"tower": compute(target)},
+    )
 
-# How a Muse Glimmer checkpoint is laid out: Hugging Face's names, the text
-# model under `model.language_model.`, and MLX's, under `language_model.model.`.
+# The trunk both releases share: a dense decoder, sliding-window layers with
+# a full one every fourth.
+TRUNK = dict(
+    vocab = 202048,
+    hidden = 6656,
+    layers = 52,
+    full_every = 4,
+    q_heads = 32,
+    kv_heads = 2,
+    head_dim = 128,
+    inter = 19968,
+    window = 2048,
+    theta = 500000.0,
+    qk_scale = 3.87,
+    softcap = 20.0,
+    output_multiplier = 0.19611613513818404,
+    norm_eps = 1e-5,
+    post_norm_eps = 1e-8,
+)
 
-def checkpoints(m):
-    def glimmer_checkpoint(name, trunk, lm_head):
-        t = lambda leaf: trunk + leaf
-        n = lambda leaf: t("layers.{l}." + leaf)
-        return checkpoint(
-            name,
-            recognizes = lambda checkpoint: has(trunk + "embed_tokens.weight"),
-            quantized = "read",
-            map = [
-                (t("embed_tokens.weight"), "embed"),
-                (t("norm.weight"), "final_norm.w"),
-                (lm_head, "lm_head"),
-                (n("input_layernorm.weight"), "layers.{l}.attn_norm.w"),
-                (n("post_attention_layernorm.weight"), "layers.{l}.post_attn_norm.w"),
-                (n("pre_feedforward_layernorm.weight"), "layers.{l}.pre_ffw_norm.w"),
-                (n("post_feedforward_layernorm.weight"), "layers.{l}.post_ffw_norm.w"),
-                (n("self_attn.q_proj.weight"), "layers.{l}.q"),
-                (n("self_attn.k_proj.weight"), "layers.{l}.k"),
-                (n("self_attn.v_proj.weight"), "layers.{l}.v"),
-                (n("self_attn.gate_proj.weight"), "layers.{l}.gate"),
-                (n("self_attn.o_proj.weight"), "layers.{l}.o_proj"),
-                (n("mlp.gate_proj.weight"), "layers.{l}.mlp.gate"),
-                (n("mlp.up_proj.weight"), "layers.{l}.mlp.up"),
-                (n("mlp.down_proj.weight"), "layers.{l}.mlp.down"),
-            ],
-        )
+# The sizes of the release, each its dimensions.
+SIZES = {
+    # Muse Glimmer 30B, served as text.
+    "30b": struct(**TRUNK),
+    # Muse Glimmer 1.5 30B: the 30B trunk under a 50-layer ViT whose every
+    # fourth layer and last attend the whole still, the rest a 32-patch
+    # window, its position table read row-major.
+    "1p5_30b": struct(
+        vision = struct(
+            depth = 50,
+            hidden = 1536,
+            heads = 16,
+            inter = 8960,
+            eps = 1e-5,
+            theta = 10000.0,
+            grid_side = 32,
+            window = 32,
+            full = [i for i in range(50) if i % 4 == 3] + [49],
+            adapter = 4096,
+            out_eps = 1e-5,
+        ),
+        **TRUNK
+    ),
+}
 
-    return [
-        glimmer_checkpoint("hf", "model.language_model.", "lm_head.weight"),
-        glimmer_checkpoint("mlx", "language_model.model.", "language_model.lm_head.weight"),
-    ]
+def config(size = "30b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "30b", layers = None, kv_dtype = None, **overrides):
+    """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading the release's first layers); its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return muse_glimmer(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

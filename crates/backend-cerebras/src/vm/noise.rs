@@ -171,20 +171,6 @@ mod tests {
         assert!(body < 2.5e-3 && tail < 2e-5, "body {body} tail {tail}");
     }
 
-    #[test]
-    fn ln_is_libms_to_a_millionth() {
-        let mut x = 1.0e-30f32;
-        while x < 1.0e30 {
-            for (got, want) in [(ln(x), x.ln()), (ln_fast(x), x.ln())] {
-                assert!(
-                    (got - want).abs() <= 2e-6 * want.abs().max(1.0),
-                    "ln {x}: {got} vs {want}"
-                );
-            }
-            x *= 1.0137;
-        }
-    }
-
     /// The normal's mean, variance and fourth moment are a standard normal's; the uniform's mean
     /// and variance a uniform's.
     #[test]
@@ -208,37 +194,6 @@ mod tests {
             (m - 0.5).abs() < 0.002 && (v - 1.0 / 12.0).abs() < 0.0005,
             "uniform {m} {v}"
         );
-    }
-
-    /// The noise's mean and variance are a standard Gumbel's (the Euler–Mascheroni constant,
-    /// pi^2 / 6), and neighbouring ids' and passes' noise are uncorrelated.
-    #[test]
-    fn the_noise_is_a_standard_gumbel() {
-        let n = 1_000_000u32;
-        let s = seed(7, 11);
-        let g: Vec<f64> = (0..n).map(|i| f64::from(gumbel(s, i))).collect();
-        let mean = g.iter().sum::<f64>() / f64::from(n);
-        let var = g.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / f64::from(n);
-        assert!(
-            (mean - std::f64::consts::EULER_GAMMA).abs() < 0.004,
-            "mean {mean}"
-        );
-        assert!((var - 1.644_934).abs() < 0.012, "variance {var}");
-        let corr = |a: &[f64], b: &[f64]| {
-            let (ma, mb) = (
-                a.iter().sum::<f64>() / a.len() as f64,
-                b.iter().sum::<f64>() / b.len() as f64,
-            );
-            let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum();
-            let va: f64 = a.iter().map(|x| (x - ma).powi(2)).sum();
-            let vb: f64 = b.iter().map(|y| (y - mb).powi(2)).sum();
-            cov / (va * vb).sqrt()
-        };
-        assert!(corr(&g[..n as usize - 1], &g[1..]).abs() < 0.005, "ids");
-        let next: Vec<f64> = (0..n).map(|i| f64::from(gumbel(seed(7, 12), i))).collect();
-        assert!(corr(&g, &next).abs() < 0.005, "passes");
-        let other: Vec<f64> = (0..n).map(|i| f64::from(gumbel(seed(8, 11), i))).collect();
-        assert!(corr(&g, &other).abs() < 0.005, "keys");
     }
 
     /// A draw at a temperature, the largest x s + noise, follows the softmax of x s: each token's

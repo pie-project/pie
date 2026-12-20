@@ -46,14 +46,25 @@ export function memoryBytes(): Promise<number>;
 export { registerLanguage, registeredLanguages, attachLanguages } from "./src/languages.js";
 
 export interface StartOptions extends LoadOptions {
-  /** The URL of the `.wgpu.zt` artifact, served with Range support. */
+  /** The URL of the `.zt` artifact, served with Range support. */
   model: string;
-  /** The boot config: an object, or TOML text. */
+  /**
+   * The boot config: an object, or TOML text. `arch` and `args` name the
+   * architecture serving the artifact (`qwen35.poem`, `{ size: "d0p8b" }`), as
+   * `[model] arch` and `args` do for `pie serve`; an object in the Node
+   * host's shape (`model: { arch, args }`) is read the same, its `server`
+   * table dropped. `routes` mounts the drivers
+   * at path prefixes (`{ "/": { driver: "chatml.wasm", args: { format:
+   * "qwen35" } } }`), as `[routes]` does (drivers/README.md gives each
+   * model's); with none, the API routes answer 404. The drivers lie beside
+   * the bundle (`drivers/<name>.wasm`), and only those mounted are fetched;
+   * a name of none of them is refused with their list.
+   */
   config?: Record<string, unknown> | string;
   /**
-   * Poem files over the ones this build embeds, as `[runtime] models_dir`
-   * does for `pie serve`: a path under that directory (`qwen_3.poem`,
-   * `mimo_v2/model.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
+   * Poem files over the ones this package ships, as `[runtime] models_dir`
+   * does for `pie serve`: a path under that directory (`qwen3.poem`,
+   * `mimo2.poem`, `lib/nn.poem`) to its text, or a URL to fetch it
    * from. The boot is refused if one does not load.
    */
   packages?: Record<string, string | URL>;

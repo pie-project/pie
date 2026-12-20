@@ -13,6 +13,11 @@ pub enum ConvOut {
     Residual,
 }
 
+/// A gated delta rule's updates a row, where its op states none.
+const fn one_update() -> u32 {
+    1
+}
+
 /// Recurrent sequence mixers: each reads and advances a per-request state
 /// held in a cache. Single-token vs. multi-token chunked execution is selected
 /// by backend `.piepack` `RegimeSplit` (`lane.tokens == 1` vs. `> 1`) or
@@ -64,6 +69,15 @@ pub enum Ssm {
         #[output]
         y: ValueId,
     },
+    /// The gated delta rule over the convolved rows `qkv` (`q`, `k`, then
+    /// `v`), each head's state decayed by `exp(g)` and updated by
+    /// `beta (v - S k) kᵀ` from `gates` (`[g | beta]`, f32), its `q` and `k`
+    /// L2-normed and `q` scaled by `1 / sqrt(k_dim)`. With `householder > 1`
+    /// (Gated DeltaProduct) a row brings that many `k`, `v` and `beta` a
+    /// head (`k` is `k_heads * householder * k_dim` wide, `v` and `beta`
+    /// likewise, each head's run of them together): the row's decay
+    /// applies once, then its updates in order, and `q` reads the state
+    /// after the last.
     GatedDelta {
         #[input]
         qkv: ValueId,
@@ -77,6 +91,8 @@ pub enum Ssm {
         v_heads: u32,
         k_dim: u32,
         v_dim: u32,
+        #[serde(default = "one_update")]
+        householder: u32,
         #[output]
         y: ValueId,
     },

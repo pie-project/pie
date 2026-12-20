@@ -70,6 +70,15 @@ pub(crate) fn singleton_partition(stage: &NormalizedStage, index: &StageIndex) -
 /// threads cover it two cells a thread). A device fact, not a tuned cut.
 pub(crate) const BLOCK_CELLS: u64 = 1024;
 
+/// The most lanes whose outputs one generated region reads. A region's ops
+/// run in one kernel, each its own straight-line block, so a region reading
+/// one output a lane (an embedder's epilogue putting each lane's row) grows
+/// with its lanes, and its threads spill: a load reserves the most any of
+/// its kernels spills for every thread the device holds at once, so a run
+/// past this many lanes is cut into regions of this many, launched one after
+/// another, which holds each region's spill to what its lanes need.
+pub const LANES_PER_REGION: usize = 32;
+
 pub(crate) fn fused_partition(
     stage: &NormalizedStage,
     index: &StageIndex,
@@ -153,7 +162,12 @@ pub(crate) fn fused_partition(
     let mut regions = Vec::new();
     let mut generated = Vec::new();
     let mut run: Option<(Geometry, Option<ValueId>)> = None;
+    // The lanes the generated run's outputs read ([`LANES_PER_REGION`]).
+    let mut run_lanes: BTreeSet<u32> = BTreeSet::new();
     for node in (0..stage.ops.len() as u32).map(NodeIndex) {
+        if generated.is_empty() {
+            run_lanes.clear();
+        }
         if matched_nodes.contains(&node) {
             flush_generated_run(stage, index, &mut regions, &mut generated, &mut run, alias);
             if let Some(candidate) = matches_by_end.get(&node) {
@@ -178,11 +192,20 @@ pub(crate) fn fused_partition(
             continue;
         }
         let (geometry, witness) = class(node);
+        let read_lane = match stage.ops[node.index()] {
+            Op::Output { lane, .. } => Some(lane),
+            _ => None,
+        };
+        let past_lanes = read_lane
+            .is_some_and(|lane| !run_lanes.contains(&lane) && run_lanes.len() >= LANES_PER_REGION);
         if run.is_some_and(|(seen, _)| seen != geometry)
+            || past_lanes
             || splits_a_view(stage, index, &generated, node, geometry, alias)
         {
             flush_generated_run(stage, index, &mut regions, &mut generated, &mut run, alias);
+            run_lanes.clear();
         }
+        run_lanes.extend(read_lane);
         match run {
             None => run = Some((geometry, witness)),
             Some((seen, None)) if witness.is_some() => run = Some((seen, witness)),

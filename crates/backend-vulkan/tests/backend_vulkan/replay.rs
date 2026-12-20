@@ -2,11 +2,11 @@
 //! armed: the page count is no part of what a recording binds.
 
 use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, PAGE, fixture, load, word};
+use crate::model_logits::{CONTEXT, DENSE, PAGE, fixture, load, word};
 
 #[test]
 fn a_decode_whose_keys_grow_past_its_pages_replays_its_recording() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };

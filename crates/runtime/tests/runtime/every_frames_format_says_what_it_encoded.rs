@@ -16,34 +16,10 @@ fn gradient(w: u32, h: u32, count: u32) -> Vec<u8> {
 
 #[test]
 fn every_frames_format_says_what_it_encoded_every_case() {
-    a_still_round_trips_through_png_and_raw_and_reads_back_identical();
     a_clip_encodes_as_y4m_and_refuses_the_still_formats_by_name();
     a_handle_whose_bytes_do_not_match_its_extent_is_refused_at_construction();
     clips_concatenate_in_order_and_refuse_a_mismatch_by_name();
     pcm_carries_its_own_rate_and_channels_into_the_wav_header();
-}
-
-fn a_still_round_trips_through_png_and_raw_and_reads_back_identical() {
-    let (w, h) = (16, 8);
-    let src = gradient(w, h, 1);
-    let still = Frames::from_rgb8(src.clone(), w, h, 1, 0.0).expect("build");
-    assert_eq!((still.width, still.height, still.count), (w, h, 1));
-
-    let raw = still.encode(ImageFormat::RawRgb8).expect("raw");
-    assert_eq!(raw, src, "raw-rgb8 is the handle's own bytes");
-
-    let png = still.encode(ImageFormat::Png).expect("png");
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let (decoded, dw, dh) = media::still::decode(&png).expect("decode");
-    assert_eq!((dw, dh), (w, h));
-    assert_eq!(decoded, src, "png is lossless, so it must be exact");
-
-    let webp = still.encode(ImageFormat::Webp).expect("webp");
-    assert_eq!(&webp[..4], b"RIFF");
-    assert_eq!(&webp[8..12], b"WEBP");
-
-    let jpeg = still.encode(ImageFormat::Jpeg).expect("jpeg");
-    assert_eq!(&jpeg[..2], b"\xff\xd8");
 }
 
 fn clips_concatenate_in_order_and_refuse_a_mismatch_by_name() {

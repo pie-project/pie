@@ -1608,6 +1608,9 @@ fn candidates(
             listed.push(skinny);
             listed.extend(lt.into_iter().skip(1));
         }
+        // cuBLASLt may rank one algorithm twice: one candidate, timed once.
+        let mut held = std::collections::BTreeSet::new();
+        listed.retain(|candidate| held.insert(candidate.code));
         let listed = Arc::new(listed);
         device
             .listed
@@ -1681,5 +1684,36 @@ mod tests {
         clear_lt_pick(m, n, k);
         assert_eq!(tile(&tuning, m, n, k), before_tile);
         assert_eq!(skinny_rows(&tuning, m, n, k), before_skinny);
+    }
+
+    /// The table keeps one time a code, and a profile that states one twice
+    /// for a bank is read without its product times: every load after it
+    /// would measure them again.
+    #[test]
+    fn a_products_candidates_each_have_a_code_of_their_own() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
+        let mut twice = Vec::new();
+        for n in [256u32, 512, 1024, 2048, 4096, 8192] {
+            for k in [1024u32, 2048, 2560, 4096] {
+                for m in [1u32, 2, 4, 8, 16, 32, 64] {
+                    let codes: Vec<u32> = candidates(&tuning, m, n, k, false)
+                        .iter()
+                        .map(|c| c.code)
+                        .collect();
+                    let own: std::collections::BTreeSet<u32> = codes.iter().copied().collect();
+                    if own.len() < codes.len() {
+                        twice.push((m, n, k));
+                    }
+                }
+            }
+        }
+        assert!(
+            twice.is_empty(),
+            "m x n x k listing a code twice: {twice:?}"
+        );
     }
 }

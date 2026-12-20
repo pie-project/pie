@@ -89,6 +89,28 @@ pub enum ParamLayout {
         c_in: u32,
         taps: u32,
     },
+    /// A joined `[gate | up]` weight (its gate's rows, then its up's, as
+    /// many of each) stored with the two interleaved in `block`-row blocks:
+    /// the gate's block `j`, then the up's block `j`. Its logical rows are
+    /// still `[gate | up]`; the stored order is the one the gated unit's
+    /// kernel reads, one contiguous run a tile ([`gate_up_row`]), as that
+    /// kernel's pattern states it (`TensorReq::gate_up_block`).
+    GateUpBlocks {
+        block: u32,
+    },
+}
+
+/// The stored row of logical row `row` of a `[gate | up]` weight of `rows`
+/// rows laid in `block`-row blocks ([`ParamLayout::GateUpBlocks`]).
+#[must_use]
+pub fn gate_up_row(row: u64, rows: u64, block: u64) -> u64 {
+    let half = rows / 2;
+    let (unit, up) = if row < half {
+        (row, 0)
+    } else {
+        (row - half, 1)
+    };
+    (unit / block) * 2 * block + up * block + unit % block
 }
 
 /// Where a plane may be served from. `Host`: read only by row gathers (a
@@ -103,7 +125,7 @@ pub enum ParamPlacement {
     Host,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
     pub shape: Vec<u64>,
@@ -118,6 +140,45 @@ pub struct Param {
     /// engine's placement of MoE layer `layer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experts: Option<ExpertSlots>,
+    /// The format of the weight whose codes this plane is, where its dtype
+    /// is not it: block FP8 and MXFP8 codes are all raw `e4m3`, and what
+    /// their factors cover tells one from another. An artifact states it of
+    /// the plane. Left out of a written trace and of its `Debug` text, which
+    /// digests of a trace are taken of: nothing a trace runs reads it.
+    #[serde(skip)]
+    pub format: Option<Dtype>,
+}
+
+impl std::fmt::Debug for Param {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Param {
+            name,
+            shape,
+            shard,
+            dtype,
+            layout,
+            placement,
+            experts,
+            format: _,
+        } = self;
+        f.debug_struct("Param")
+            .field("name", name)
+            .field("shape", shape)
+            .field("shard", shard)
+            .field("dtype", dtype)
+            .field("layout", layout)
+            .field("placement", placement)
+            .field("experts", experts)
+            .finish()
+    }
+}
+
+impl Param {
+    /// The format of the weight this plane is the codes of.
+    #[must_use]
+    pub fn weight_format(&self) -> Dtype {
+        self.format.unwrap_or(self.dtype)
+    }
 }
 
 /// How an expert-parallel group holds a routed bank ([`Param::experts`]).
@@ -182,6 +243,16 @@ impl KvRows {
     pub const fn bytes(self) -> u64 {
         self.data() + self.scales()
     }
+
+    /// The columns a row codes: the width of the head it stands for.
+    #[must_use]
+    pub const fn columns(self) -> u64 {
+        match self {
+            Self::Fp8Mla576 | Self::Mx8 | Self::Nv4 => 512,
+            Self::Fp4Keys => 128,
+            Self::Fp8 { width } => width as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,11 +267,9 @@ pub enum CacheRow {
         window: Option<u32>,
         /// The attention head_dim this cache stores. It is the packing block of
         /// the `KvU4` codec (a head packs to `head_dim/2 + 2` bytes), so the
-        /// pre-facts demand estimate needs it to size a packed cache exactly at
-        /// any head_dim rather than falling back to the codec's 256 anchor.
-        /// `#[serde(default)]` keeps traces serialized before this field
-        /// readable (they deserialize to 0, which reproduces the old anchor).
-        #[serde(default)]
+        /// demand estimate made from the trace alone sizes a packed cache
+        /// exactly at any head_dim; 0 states none, and the estimate takes the
+        /// codec's 256 anchor.
         head_dim: u32,
         /// Where heads are zero-padded to `head_dim`: the widths a key head
         /// and a value head carry, the rest zeros an engine may skip.
@@ -325,9 +394,53 @@ pub struct Trace {
     /// Model-declared named ragged row axes (`AxisId(u8)`, Poem v3.5 §6.2).
     #[serde(default)]
     pub ragged_axes: Vec<RaggedAxisDecl>,
+    /// The params, caches and banks, by name, the program's drafting heads
+    /// hold alone (`program(..., drafting = [...])`): what no trunk layer
+    /// reads.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub drafting: std::collections::BTreeSet<String>,
 }
 
 impl Trace {
+    /// How many patch rows fold into one row a tower hands the trunk: the
+    /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
+    /// after another on a path, each `side * side`. Merges side by side
+    /// (DeepStack's mergers beside the last) fold the rows once, not again.
+    #[must_use]
+    pub fn patch_fold(&self) -> u32 {
+        use crate::operands::Operands;
+        use crate::ops::Gather;
+        let mut folded: std::collections::HashMap<ValueId, u32> = std::collections::HashMap::new();
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let mut most = 1u32;
+        for node in &self.nodes {
+            reads.clear();
+            writes.clear();
+            node.op.inputs(&mut reads);
+            let read = reads
+                .iter()
+                .filter_map(|v| folded.get(v))
+                .copied()
+                .max()
+                .unwrap_or(1);
+            let own = match &node.op {
+                Operation::Gather(
+                    Gather::MergeRows { side, .. } | Gather::PoolRows { side, .. },
+                ) => side.saturating_mul(*side).max(1),
+                _ => 1,
+            };
+            let fold = read.saturating_mul(own);
+            if fold > 1 {
+                node.op.outputs(&mut writes);
+                for value in &writes {
+                    folded.insert(*value, fold);
+                }
+                most = most.max(fold);
+            }
+        }
+        most
+    }
+
     /// Approximate decoder depth: the number of distinct sequence-mixer
     /// blocks (attention / SSM recurrences, deduplicating mutually-exclusive
     /// regime arms that read the same primary input) in `self`.
@@ -393,7 +506,9 @@ impl InputDecl {
 /// An output as a lane reads it: `width` values of `dtype` per `axis` entry,
 /// stacked `layers` deep when it is written per layer (0 when it is not).
 /// `readout`: its rows are the lane's readout rows. `tail`: the last rows of
-/// a lane it is computed over, which a lane's last fire must hold. `planes`:
+/// a lane it is computed over, which a lane's last fire must hold (`u32::MAX`:
+/// every row, as a pool of each lane's first row or mean is, so a pass reading
+/// it is never cut). `planes`:
 /// how one entry's `width` factors, outermost first ([`Output::planes`]);
 /// empty when flat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

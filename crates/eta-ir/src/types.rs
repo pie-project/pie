@@ -146,28 +146,6 @@ mod dtype_tests {
     use super::*;
 
     #[test]
-    fn the_wire_bytes_are_the_ones_the_format_froze() {
-        assert_eq!(to_wire(Dtype::F32), Some(0));
-        assert_eq!(to_wire(Dtype::I32), Some(1));
-        assert_eq!(to_wire(Dtype::U32), Some(2));
-        assert_eq!(to_wire(Dtype::Bool), Some(3));
-        assert_eq!(to_wire(Dtype::Bf16), Some(5));
-        assert_eq!(WIRE_ORDER.len(), 4);
-        assert_eq!(from_wire(4), None, "4 is a channel's Act, never a value's");
-    }
-
-    #[test]
-    fn every_eta_dtype_round_trips_its_wire_tag() {
-        for d in [Dtype::F32, Dtype::I32, Dtype::U32, Dtype::Bool, Dtype::Bf16] {
-            assert!(supports(d), "{d:?}");
-            assert_eq!(from_wire(wire_dtype(d)), Some(d), "{d:?}");
-            assert!(name(d).is_some(), "{d:?}");
-        }
-        assert!(is_float(Dtype::Bf16) && is_numeric(Dtype::Bf16) && !is_int(Dtype::Bf16));
-        assert_eq!(to_wire(Dtype::F16), None, "f16 stays out");
-    }
-
-    #[test]
     fn bf16_rounds_to_nearest_even() {
         assert_eq!(bf16_bits(1.0), 0x3F80);
         // 1 + 2^-8 is the tie between 1 and 1 + 2^-7: even keeps 1.

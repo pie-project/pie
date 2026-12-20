@@ -27,6 +27,18 @@ import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
 
+@dataclass
+class PassRows:
+    """
+    The rows one fire of a pass binds, as `program` and the engine count
+    them: `total` against `model.max-pass-rows()`, `widest-lane` (the
+    most rows any one lane binds) against `model.max-sequence-tokens()`,
+    a lane's seat. `widest-lane` is none for a pass that embeds tokens:
+    its lanes' spans are the guest's own `indptr`.
+    """
+    total: int
+    widest_lane: Optional[int]
+
 
 @dataclass
 class MediaSpan_Image:
@@ -44,6 +56,16 @@ One attached media span, borrowed: the pass reads the payload out and
 the guest keeps its handle, so one decoded image may feed two passes.
 """
 
+
+@dataclass
+class MediaAt:
+    """
+    A media span and where its run stands: `token-offset` is the row,
+    among the tokens the pass binds the lane, of the run's first token;
+    the run is the span's `token-count` rows from there.
+    """
+    token_offset: int
+    span: MediaSpan
 
 @dataclass
 class StateGeometry:
@@ -199,11 +221,12 @@ class ForwardPass:
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
-    def media(self, lane: int, spans: List[MediaSpan]) -> None:
+    def media(self, lane: int, spans: List[MediaAt]) -> None:
         """
-        The payloads of the media spans lane `lane`'s tokens carry, in
-        placeholder order; a count or run length that disagrees is refused
-        at `submit`.
+        The media spans lane `lane`'s tokens carry, each at its run. The
+        host reads no token to find a run: what ids fill it is the
+        caller's. Runs ascend and do not overlap; one that does, or that
+        reaches past the lane's tokens, is refused at `submit`.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
@@ -213,6 +236,19 @@ class ForwardPass:
         Attach canonical ETA bytes and channel handles in dense declaration
         order. Validation checks the program against what each lane reads
         out and rejects any stage this interface does not admit.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def rows(self) -> PassRows:
+        """
+        The rows one fire of this pass binds (`pass-rows`): the tokens
+        bound to `embed` for a pass that embeds, else each lane's row
+        inputs' rows, or its clips' patches padded to its voxel input's
+        rows. A guest holds them to the deployment's limits before
+        `program` and refuses a request too large for them by the
+        figures. Refused while a lane's switches or inputs leave its rows
+        unstated.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

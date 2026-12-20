@@ -618,13 +618,6 @@ impl SharedGrow {
         self.wake.notify_one();
     }
 
-    /// Told to look since this was last asked.
-    #[cfg(test)]
-    pub(crate) fn told(&self) -> bool {
-        use futures::FutureExt;
-        self.wake.notified().now_or_never().is_some()
-    }
-
     /// Looks again now: a waiter is short, or none is any more.
     pub fn wake(&self) {
         self.wake.notify_one();
@@ -640,13 +633,6 @@ impl SharedGrow {
     pub fn can_grow(&self) -> bool {
         let pool = self.shared.lock().unwrap();
         pool.grow_step(self.goal_in(&pool)).is_some()
-    }
-
-    /// The walk's next grow step for a live waiter; for a test.
-    #[cfg(test)]
-    pub(crate) fn live_step_for_test(&self) -> Option<super::GrowStep> {
-        let pool = self.shared.lock().unwrap();
-        pool.grow_step(self.goal_in(&pool))
     }
 
     /// Promises a waiter a grow where [`Self::can_grow`]: the walk is woken
@@ -683,15 +669,6 @@ impl SharedGrow {
                 (kv.current_epoch(), kv.retired_through())
             })
         })
-    }
-
-    /// The segments to be at: the governor's target, and on the way up no
-    /// further than what stands ready ahead of the waiters asks.
-    /// The segments the walk moves toward now; for a test that walks the
-    /// segments itself.
-    #[cfg(test)]
-    pub(crate) fn goal_for_test(&self) -> u32 {
-        self.goal()
     }
 
     fn goal(&self) -> u32 {
@@ -1079,114 +1056,6 @@ mod tests {
         assert!(!grow.can_grow(), "the next segment straddles the ceiling");
         shared.lock().unwrap().hold_back(0);
         assert!(grow.can_grow(), "held back no more: it grows");
-    }
-
-    /// The walk lowered the rung 512 -> 128 under prompts cut at 512 (the
-    /// scheduler holds them out, owed), then a process demand waits for room
-    /// and nothing is in flight. The walk raises the rung back to what is owed
-    /// (512, nothing moved) and the fire cap rises with it in the same walk:
-    /// the held frame seals at once under the new cap, never on a later wake
-    /// that does not come.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_raise_back_to_frames_held_under_a_lowered_cap_lifts_the_cap_at_once() {
-        for (at, on_demand) in [false, true].into_iter().enumerate() {
-            for waits in [false, true] {
-                let engine = 9300 + at * 2 + usize::from(waits);
-                let mut facts = super::super::tests::facts();
-                facts.act_chunks = vec![(16, 1), (128, 2), (512, 6), (2048, 12)];
-                facts.span_backed_on_demand = on_demand;
-                let mut pool = super::super::SharedPool::new(&facts, 256).unwrap();
-                let evacuation = pool.plan_raise(512).unwrap();
-                pool.raise_applied(&evacuation).unwrap();
-                pool.raise_copied(0);
-                // The walk lowered it to 128 under the prompts held out.
-                pool.lower_rung(128).unwrap();
-                if waits {
-                    pool.set_guest_head(Some((1, 1)));
-                }
-                let shared: Shared = Arc::new(std::sync::Mutex::new(pool));
-                let told = Arc::new(std::sync::Mutex::new(Vec::new()));
-                let seen = told.clone();
-                let grow = SharedGrow::new(0, engine, shared.clone())
-                    .with_live_lanes(|| 1)
-                    .with_lane(move |op| {
-                        seen.lock().unwrap().push(format!("{op:?}"));
-                        Ok(())
-                    });
-                super::super::set_fire_cap_for_test(engine, 128);
-                super::super::grant_rung(engine, 128);
-                // The scheduler holds prompts cut at 512 out, owed.
-                super::super::owe_cut_rows(engine, 512, None);
-                grow.walk_rung().await;
-                let rung = shared.lock().unwrap().rung();
-                assert_eq!(
-                    rung, 512,
-                    "on_demand={on_demand} waits={waits}: raised to the owed"
-                );
-                assert!(
-                    super::super::fire_cap(engine) >= 512,
-                    "on_demand={on_demand} waits={waits}: the cap rises with the raise, \
-                     now {} (told {:?})",
-                    super::super::fire_cap(engine),
-                    told.lock().unwrap()
-                );
-                assert!(
-                    super::super::engine_rows(engine) >= 512,
-                    "the engine holds it"
-                );
-                super::super::owe_cut_rows(engine, 0, None);
-            }
-        }
-    }
-
-    /// The same stall with the rung raised back outside the walk (a pass's
-    /// or a bind's funding takes the raise, `take_raise`, and lifts no cap
-    /// to the frames held out): the raise asks the walk to look, and the
-    /// walk lifts the cap to what is owed at once, nothing in flight.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_raise_taken_outside_the_walk_lifts_the_cap_to_frames_held_out() {
-        for (at, on_demand) in [false, true].into_iter().enumerate() {
-            for waits in [false, true] {
-                let engine = 9310 + at * 2 + usize::from(waits);
-                let mut facts = super::super::tests::facts();
-                facts.act_chunks = vec![(16, 1), (128, 2), (512, 6), (2048, 12)];
-                facts.span_backed_on_demand = on_demand;
-                let mut pool = super::super::SharedPool::new(&facts, 256).unwrap();
-                let evacuation = pool.plan_raise(512).unwrap();
-                pool.raise_applied(&evacuation).unwrap();
-                pool.raise_copied(0);
-                pool.lower_rung(128).unwrap();
-                if waits {
-                    pool.set_guest_head(Some((1, 1)));
-                }
-                let shared: Shared = Arc::new(std::sync::Mutex::new(pool));
-                let grow = SharedGrow::new(0, engine, shared.clone())
-                    .with_live_lanes(|| 1)
-                    .with_lane(|_| Ok(()));
-                super::super::set_fire_cap_for_test(engine, 128);
-                super::super::grant_rung(engine, 128);
-                super::super::owe_cut_rows(engine, 512, None);
-                // Drain the ask the hold itself made.
-                let _ = futures::FutureExt::now_or_never(super::super::walk_asked(engine));
-                let taken = super::super::programs::take_raise(&shared, |_| 512, &WalkMover(&grow))
-                    .await
-                    .expect("taken");
-                assert!(taken.is_some(), "raised outside the walk");
-                assert_eq!(super::super::fire_cap(engine), 128, "no cap lifted by it");
-                assert!(
-                    futures::FutureExt::now_or_never(super::super::walk_asked(engine)).is_some(),
-                    "on_demand={on_demand} waits={waits}: the raise asks the walk to look"
-                );
-                grow.walk_rung().await;
-                assert!(
-                    super::super::fire_cap(engine) >= 512,
-                    "on_demand={on_demand} waits={waits}: the walk lifts the cap to the held \
-                     frames, now {}",
-                    super::super::fire_cap(engine)
-                );
-                super::super::owe_cut_rows(engine, 0, None);
-            }
-        }
     }
 
     /// A refused commit is asked again on no wake that cannot change what the

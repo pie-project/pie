@@ -1,9 +1,29 @@
 import init, * as bindings from "../pkg/pie_browser.js";
 import * as platform from "../pkg/platform.mjs";
+import models from "../pkg/models.mjs";
+import drivers from "../pkg/drivers.mjs";
+
+// Where the drivers lie, each a file of its own: only the one a boot binds is fetched.
+const DRIVERS = typeof __PIE_DRIVERS__ === "undefined" ? "../pkg/drivers/" : __PIE_DRIVERS__;
 
 globalThis.__pieHost = {
   fetchRange(offset, len, request) {
     queueMicrotask(() => bindings.pie_range_failed(request, "no artifact is being served lazily"));
+  },
+  // `name` is one of `drivers`: the runtime refuses any other before it asks.
+  fetchDriver(name, request) {
+    const url = new URL(`${DRIVERS}${name}.wasm`, import.meta.url);
+    fetch(url)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`${url}: ${res.status}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        console.log(`pie: driver ${name} fetched (${(bytes.length / 1048576).toFixed(1)} MiB)`);
+        return bytes;
+      })
+      .then(
+        (bytes) => bindings.pie_range_ready(request, bytes),
+        (e) => bindings.pie_range_failed(request, String(e?.message ?? e)),
+      );
   },
 };
 
@@ -163,7 +183,7 @@ export const host = {
     const t0 = performance.now();
     let summary;
     try {
-      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, packages)));
+      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, JSON.stringify(models), packages, JSON.stringify(drivers))));
     } finally {
       globalThis.__pieHost.fetchRange = refuse;
       console.log(`pie: lazy boot served ${requests} range request(s), ${(served / 1048576).toFixed(0)} MiB from ${from}, in ${(performance.now() - t0).toFixed(0)} ms`);

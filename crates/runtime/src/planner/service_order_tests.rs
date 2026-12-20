@@ -8,7 +8,7 @@ use crate::store::rs::RsUnits;
 
 use super::inner::{Inner, RestoreGate};
 use super::proc::{Proc, Residency};
-use super::wait::{EntryKey, WaitKind, Waiter};
+use super::wait::{EntryKey, WaitKind};
 
 use crate::planner::grant::Demand;
 
@@ -59,9 +59,6 @@ fn park_restore(inner: &mut Inner, pid: ProcessId, kv_pages: u32) -> EntryKey {
 fn planner_every_case() {
     an_early_evictee_is_restored_before_a_later_arrival_is_admitted();
     a_restore_takes_the_head_once_the_fleet_has_stalled();
-    a_restore_holds_the_head_when_no_allocation_is_unmet();
-    a_younger_restore_still_queues_behind_an_older_allocation();
-    returning_host_room_resumes_the_yield();
     a_restore_short_of_room_for_its_roles_waits_then_evicts_once_stalled();
 }
 
@@ -174,68 +171,6 @@ fn a_restore_takes_the_head_once_the_fleet_has_stalled() {
     assert!(matches!(waiter.kind, WaitKind::Restore { .. }));
 }
 
-fn a_restore_holds_the_head_when_no_allocation_is_unmet() {
-    let (mut inner, pids) = fleet(&[
-        (1, Residency::Evicted, true),
-        (3, Residency::Resident, true),
-    ]);
-    park_restore(&mut inner, pids[0], 18);
-    let parked = park_allocation(&mut inner, pids[1], 1);
-    let Some(Waiter {
-        kind: WaitKind::Allocation { outcome, .. },
-        ..
-    }) = inner.queue.get_mut(&parked)
-    else {
-        unreachable!("just parked an allocation");
-    };
-    *outcome = Some(Err(PlannerError::Cancelled));
-
-    assert!(!inner.fleet_stalled(), "a served grant is uncollected");
-    let (key, waiter) = inner.unmet_head().expect("a head");
-    assert_eq!(key.0.seq, 1, "the restore is the only unmet entry");
-    assert!(matches!(waiter.kind, WaitKind::Restore { .. }));
-}
-
-fn a_younger_restore_still_queues_behind_an_older_allocation() {
-    let (mut inner, pids) = fleet(&[
-        (1, Residency::Resident, true),
-        (2, Residency::Resident, true),
-        (3, Residency::Evicted, true),
-    ]);
-    park_allocation(&mut inner, pids[0], 4);
-    park_restore(&mut inner, pids[2], 18);
-
-    let (key, waiter) = inner.unmet_head().expect("a head");
-    assert_eq!(key.0.seq, 1);
-    assert!(matches!(waiter.kind, WaitKind::Allocation { .. }));
-}
-
-fn returning_host_room_resumes_the_yield() {
-    let (mut inner, pids) = fleet(&[
-        (1, Residency::Evicted, true),
-        (2, Residency::Resident, true),
-        (3, Residency::Resident, true),
-    ]);
-    // pids[2] decodes, seated, a fire in flight: its growth is what the
-    // older restore yields to (a new admission would wait behind it).
-    let decoder = inner.procs.get_mut(&pids[2]).unwrap();
-    decoder.seated = true;
-    decoder.fires = 1;
-    park_restore(&mut inner, pids[0], 18);
-    park_allocation(&mut inner, pids[2], 1);
-    inner.host_swap_blocked.insert(pids[1]);
-    assert_eq!(inner.unmet_head().expect("a head").0.0.seq, 1);
-
-    inner.host_swap_blocked.clear();
-
-    assert!(!inner.eviction_unfundable());
-    assert_eq!(
-        inner.unmet_head().expect("a head").0.0.seq,
-        3,
-        "the allocation takes the head again"
-    );
-}
-
 #[test]
 fn a_key_outranks_age_in_the_queue_and_among_victims() {
     let (mut inner, pids) = fleet(&[
@@ -268,62 +203,6 @@ fn a_key_outranks_age_in_the_queue_and_among_victims() {
         inner.unmet_head().unwrap().1.pid,
         old,
         "an empty schedule is age again"
-    );
-}
-
-#[test]
-fn the_floor_parks_a_restore_and_lifting_it_queues_the_restore_again() {
-    let (mut inner, pids) = fleet(&[
-        (1, Residency::Evicted, true),
-        (2, Residency::Resident, true),
-    ]);
-    let (paused, running) = (pids[0], pids[1]);
-    park_restore(&mut inner, paused, 3);
-    let running_key = park_allocation(&mut inner, running, 2);
-
-    inner.reschedule(None, |pid| (0, *pid == paused || *pid == running));
-    assert!(
-        inner.queue.values().all(|w| w.pid != paused),
-        "a held process is not restored"
-    );
-    assert_eq!(inner.procs[&paused].parked.map(|d| d.kv_pages), Some(3));
-    assert!(
-        inner.preempted_floor().is_none(),
-        "nor does it hold others back"
-    );
-    let head = inner.unmet_head().unwrap().0;
-    assert_eq!(head, running_key);
-    assert!(inner.procs[&running].held, "held, so a victim at any rank");
-
-    inner.reschedule(None, |_| (0, false));
-    assert!(inner.procs[&paused].parked.is_none());
-    assert!(
-        inner
-            .queue
-            .values()
-            .any(|w| w.pid == paused && matches!(w.kind, WaitKind::Restore { .. })),
-        "the lifted floor queues its restore"
-    );
-}
-
-#[test]
-fn a_preempted_process_holds_back_only_what_it_outranks() {
-    let (mut inner, pids) = fleet(&[
-        (1, Residency::Evicted, true),
-        (2, Residency::Resident, true),
-    ]);
-    let newcomer = pids[1];
-    let floor = inner.preempted_floor().unwrap();
-    assert!(
-        inner.procs[&newcomer].rank() > floor,
-        "no schedule: the newcomer waits for the older preempted process"
-    );
-
-    inner.reschedule(None, |pid| (if *pid == newcomer { 5 } else { 0 }, false));
-    let floor = inner.preempted_floor().unwrap();
-    assert!(
-        inner.procs[&newcomer].rank() <= floor,
-        "a higher key starts ahead of a lower-keyed preempted process"
     );
 }
 

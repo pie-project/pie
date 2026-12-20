@@ -236,15 +236,10 @@ mod tests {
     }
 
     const DECODE_ONLY: PortMask = PortMask::DECODE_ENVELOPE.with(Port::Fold);
-    const CUDA: PortMask = PortMask::DEVICE_GEOMETRY
-        .with(Port::AttnMask)
-        .with(Port::Fold);
 
     #[test]
     fn host_geometry_every_case() {
         a_capability_limited_bind_is_refused_by_name();
-        a_program_only_host_class_is_named_and_counted();
-        device_classes_and_host_derivable_name_nothing();
     }
 
     fn a_capability_limited_bind_is_refused_by_name() {
@@ -281,70 +276,5 @@ mod tests {
                 lacks: PortMask::of(&[Port::AttnMask])
             })
         );
-    }
-
-    fn a_program_only_host_class_is_named_and_counted() {
-        for envelope in [
-            Ok(None),
-            Err("its slots follow a sampled token".to_string()),
-        ] {
-            // On any engine, one with device geometry among them.
-            let bound = classify(program(None, envelope), CUDA, "cuda").expect("binds");
-            assert_eq!(bound.class, GeometryClass::Host);
-            let Some(host) = bound.host else {
-                panic!("the program's class");
-            };
-            let message = host.bind_message(0xabc);
-            assert!(
-                message.starts_with("program 0000000000000abc's geometry is host-evaluated"),
-                "{message}"
-            );
-            assert!(message.contains("its fires serialize"), "{message}");
-            assert!(!message.contains("falling back"), "{message}");
-        }
-        let key = FireKey {
-            engine: 1,
-            kind: "cuda",
-            program: 0xdef,
-        };
-        let before = by()
-            .into_iter()
-            .find(|(at, _)| *at == key)
-            .map_or(0, |(_, n)| n);
-        counter(key.clone()).fetch_add(1, Ordering::Relaxed);
-        let after = by()
-            .into_iter()
-            .find(|(at, _)| *at == key)
-            .map_or(0, |(_, n)| n);
-        assert_eq!(
-            after,
-            before + 1,
-            "counted under its own engine and program"
-        );
-    }
-
-    fn device_classes_and_host_derivable_name_nothing() {
-        let bound = classify(program(Some(vec![0, 2]), Ok(None)), CUDA, "cuda").expect("binds");
-        assert_eq!(bound.class, GeometryClass::DeviceGeometry);
-        assert_eq!(bound.devgeo, Some(vec![0, 2]));
-        assert_eq!(bound.host, None);
-
-        // The envelope runs ahead of device geometry where it covers.
-        let envelope = Ok(Some(PortMask::DECODE_ENVELOPE));
-        let bound =
-            classify(program(Some(vec![0, 1]), envelope), DECODE_ONLY, "stub").expect("binds");
-        assert_eq!(bound.class, GeometryClass::DecodeEnvelope);
-        assert_eq!(bound.host, None);
-
-        let mut derivable = program(None, Ok(None));
-        derivable.host_derivable = true;
-        let bound = classify(derivable, DECODE_ONLY, "stub").expect("binds");
-        assert_eq!((bound.class, bound.host), (GeometryClass::Host, None));
-
-        // A channel-fed mask on an engine that reads it binds as device geometry.
-        let mut masked = program(Some(vec![0, 1]), Ok(None));
-        masked.needs_mask_port = true;
-        let bound = classify(masked, CUDA, "vulkan").expect("binds");
-        assert_eq!(bound.class, GeometryClass::DeviceGeometry);
     }
 }

@@ -1,70 +1,14 @@
-# Stable Audio Open 1.0 (`Comfy-Org/stable-audio-open-1.0`,
-# `stabilityai/stable-audio-open-1.0`): 24-layer continuous-latent DiT with
-# partial 1D RoPE, GQA cross-attention over T5 + Fourier timing embeddings,
-# packed SwiGLU FFN, and Oobleck 1D Snake-dilated stereo autoencoder (2048x
-# compression between 44.1 kHz stereo audio and 64-ch latents).
+# Stable Audio Open as a program: `model(size)` is the model of the size
+# `size` names (`SIZES`). A continuous-latent DiT with Fourier timing
+# conditioners and cross-attention over a text encoder's context, and the
+# Oobleck stereo VAE, each its own reading. The DiT layers' projections state
+# no dtype: the deployment's precisions hold them.
 
-load("//lib/elemwise.poem", "residual_add", _snake = "snake")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "conv3d", "layernorm")
-
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-
-SPECS = [
-    spec(
-        "stable-audio-open-1.0",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "stable_audio",
-        layers = 24,
-        vocab = 32128,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        dim = 1536,
-        heads = 24,
-        kv_heads = 12,
-        head_dim = 64,
-        rotary_dim = 32,
-        ffn = 6144,
-        cond_dim = 768,
-        latent_dim = 64,
-        fourier_dim = 128,
-        theta = 10000.0,
-        eps = 1e-6,
-        audio_ch = 2,
-        vae_channels = [128, 128, 256, 512, 1024, 2048],
-        vae_strides = [2, 4, 4, 8, 8],
-        vae_dilations = [1, 3, 9],
-    ),
-    spec(
-        "stable-audio-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "stable_audio",
-        layers = 2,
-        vocab = 4096,
-        dim = 256,
-        heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 32,
-        ffn = 512,
-        cond_dim = 128,
-        latent_dim = 64,
-        fourier_dim = 32,
-        theta = 10000.0,
-        eps = 1e-6,
-        audio_ch = 2,
-        vae_channels = [32, 32, 64],
-        vae_strides = [2, 4],
-        vae_dilations = [1, 3],
-    ),
-]
+load("./lib/elemwise.poem", "residual_add", _snake = "snake")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/audio_schedules.poem", "exponential_sigmas")
+load("./lib/sizes.poem", "sized")
 
 # Submodules: SnakeBeta activation, Oobleck residual unit, Oobleck stereo VAE
 # encoder & decoder (Voxel), Fourier timing conditioners, and DiT transformer
@@ -299,10 +243,11 @@ def dit_backbone(c, dt):
 
     return module(s, forward)
 
-# Root model: Stable Audio Open 1.0.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def stable_audio(c):
+    """The model of dimensions `c`."""
+    # The weights stating no dtype the deployment's precisions hold; its kv
+    # rows are kept at its kv dtype.
+    dt = None
     s = struct(
         vae_enc = oobleck_encoder(c),
         vae_dec = oobleck_decoder(c),
@@ -310,124 +255,50 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["dit", "vae.encode", "vae.decode"])
+        switch("reading", ["dit", "vae.encode", "vae.decode", "schedule"])
         switch("stream", ["tokens", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The release scheduler's exponential sigmas, 256 wide.
+        exponential_sigmas(reading("schedule"), 256, c.sigma_min, c.sigma_max)
         s.dit(reading("dit"))
         s.vae_enc(reading("vae.encode"))
         s.vae_dec(reading("vae.decode"))
 
-    return module(s, forward)
+    return program(s, forward)
 
-def checkpoints(m):
-    c = m.spec
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Stable Audio Open 1.0 (`stabilityai/stable-audio-open-1.0`): a 24-layer
+    # latent DiT and the Oobleck stereo VAE, 44.1 kHz.
+    "open_1p0": struct(
+        layers = 24,
+        vocab = 32128,
+        dim = 1536,
+        heads = 24,
+        kv_heads = 12,
+        head_dim = 64,
+        rotary_dim = 32,
+        ffn = 6144,
+        cond_dim = 768,
+        latent_dim = 64,
+        fourier_dim = 128,
+        theta = 10000.0,
+        eps = 1e-6,
+        audio_ch = 2,
+        vae_channels = [128, 128, 256, 512, 1024, 2048],
+        vae_strides = [2, 4, 4, 8, 8],
+        vae_dilations = [1, 3, 9],
+        sigma_min = 0.3,
+        sigma_max = 500.0,
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def config(size = "open_1p0", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Stable Audio Open", SIZES, size, overrides = overrides)
 
-    def read_gb(reads, ln, stem):
-        reads.read(ln.w, stem + ".gamma")
-        reads.read(ln.bias, stem + ".beta")
-
-    def read_snake(reads, sn, stem):
-        reads.read(sn.alpha, stem + ".alpha")
-        reads.read(sn.beta, stem + ".beta")
-
-    def wn_name(stem):
-        if has(stem + ".weight"):
-            return stem + ".weight"
-        if has(stem + ".weight_v"):
-            return stem + ".weight_v"
-        return stem + ".parametrizations.weight.original1"
-
-    def read_wn_conv(reads, cv, stem, biased = True):
-        name = wn_name(stem)
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        if biased:
-            reads.read(cv.bias, stem + ".bias")
-
-    def read_res_unit(reads, u, stem):
-        read_snake(reads, u.snake1, stem + ".layers.0")
-        read_wn_conv(reads, u.conv1, stem + ".layers.1")
-        read_snake(reads, u.snake2, stem + ".layers.2")
-        read_wn_conv(reads, u.conv2, stem + ".layers.3")
-
-    def read(reads, m):
-        d = m.dit
-        cp = "conditioner.conditioners."
-        reads.read(d.sec_start.freqs, cp + "seconds_start.embedder.embedding.0.weights")
-        read_b(reads, d.sec_start.proj, cp + "seconds_start.embedder.embedding.1")
-        reads.read(d.sec_total.freqs, cp + "seconds_total.embedder.embedding.0.weights")
-        read_b(reads, d.sec_total.proj, cp + "seconds_total.embedder.embedding.1")
-
-        mp = "model.model."
-        tf = mp + "timestep_features.weight"
-        reads.read_expr(d.t_freqs, src(tf).transmute([c.fourier_dim], stored(tf)))
-        read_b(reads, d.t_fc1, mp + "to_timestep_embed.0")
-        read_b(reads, d.t_fc2, mp + "to_timestep_embed.2")
-        reads.read(d.cond_fc1, mp + "to_cond_embed.0.weight")
-        reads.read(d.cond_fc2, mp + "to_cond_embed.2.weight")
-        reads.read(d.global_fc1, mp + "to_global_embed.0.weight")
-        reads.read(d.global_fc2, mp + "to_global_embed.2.weight")
-
-        pre_w = mp + "preprocess_conv.weight"
-        post_w = mp + "postprocess_conv.weight"
-        reads.read_expr(d.pre_conv, src(pre_w).transmute([c.latent_dim, c.latent_dim], stored(pre_w)))
-        reads.read_expr(d.post_conv, src(post_w).transmute([c.latent_dim, c.latent_dim], stored(post_w)))
-        reads.read(d.project_in, mp + "transformer.project_in.weight")
-        reads.read(d.project_out, mp + "transformer.project_out.weight")
-
-        for i, layer in enumerate(d.layers):
-            lp = "{}transformer.layers.{}.".format(mp, i)
-            read_gb(reads, layer.pre_norm, lp + "pre_norm")
-            reads.read(layer.self_qkv, lp + "self_attn.to_qkv.weight")
-            reads.read(layer.self_out, lp + "self_attn.to_out.weight")
-            read_gb(reads, layer.cross_norm, lp + "cross_attend_norm")
-            reads.read(layer.cross_q, lp + "cross_attn.to_q.weight")
-            reads.read(layer.cross_kv, lp + "cross_attn.to_kv.weight")
-            reads.read(layer.cross_out, lp + "cross_attn.to_out.weight")
-            read_gb(reads, layer.ff_norm, lp + "ff_norm")
-            read_b(reads, layer.ff1, lp + "ff.ff.0.proj")
-            read_b(reads, layer.ff2, lp + "ff.ff.2")
-
-        ep = "pretransform.model.encoder.layers."
-        read_wn_conv(reads, m.vae_enc.first, ep + "0")
-        for i, blk in enumerate(m.vae_enc.blocks):
-            bp = "{}{}.".format(ep, i + 1)
-            for j, u in enumerate(blk.units):
-                read_res_unit(reads, u, bp + "layers.{}".format(j))
-            read_snake(reads, blk.snake, bp + "layers.{}".format(len(blk.units)))
-            read_wn_conv(reads, blk.down, bp + "layers.{}".format(len(blk.units) + 1))
-        read_snake(reads, m.vae_enc.snake, ep + "{}".format(len(m.vae_enc.blocks) + 1))
-        read_wn_conv(reads, m.vae_enc.last, ep + "{}".format(len(m.vae_enc.blocks) + 2))
-
-        dp = "pretransform.model.decoder.layers."
-        chs = list(reversed(c.vae_channels))
-        strides = list(reversed(c.vae_strides))
-        read_wn_conv(reads, m.vae_dec.first, dp + "0")
-        for i, blk in enumerate(m.vae_dec.blocks):
-            bp = "{}{}.".format(dp, i + 1)
-            c_in, c_out, r = chs[i], chs[i + 1], strides[i]
-            read_snake(reads, blk.snake, bp + "layers.0")
-            up_stem = bp + "layers.1"
-            up_w = wn_name(up_stem)
-            reads.read_expr(
-                blk.up.w,
-                src(up_w).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up_w)),
-            )
-            reads.read_expr(blk.up.bias, src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
-            for j, u in enumerate(blk.units):
-                read_res_unit(reads, u, bp + "layers.{}".format(j + 2))
-        read_snake(reads, m.vae_dec.snake, dp + "{}".format(len(m.vae_dec.blocks) + 1))
-        read_wn_conv(reads, m.vae_dec.last, dp + "{}".format(len(m.vae_dec.blocks) + 2), biased = False)
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and (
-                has("pretransform.model.decoder.layers.0.weight_v") or has("pretransform.model.decoder.layers.0.weight")
-            ),
-            extra = read,
-        ),
-    ]
+def model(size = "open_1p0", **overrides):
+    """Stable Audio Open of the size `size` names (`SIZES`)."""
+    return stable_audio(config(size = size, **overrides))

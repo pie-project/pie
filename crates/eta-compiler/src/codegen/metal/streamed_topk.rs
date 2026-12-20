@@ -10,6 +10,7 @@ use super::rows::Rows;
 use super::streamed::{
     STEP_FOLD, STEP_NODE, STEP_NODES, STEP_ROWS, StepKind, kernel_head, streamed_step,
 };
+use super::streamed_bindings::finish;
 use super::topk::SELECT_MAX_K;
 use super::validate::{is_library, library_op_byte, library_region_valid, used_channel_slots};
 use crate::codegen::op_view::{OpView, result_bases};
@@ -465,14 +466,14 @@ pub fn emit_streamed_topk(
             .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedTopK))?;
         let _ = writeln!(
             source,
-            "#define M4_TOPK_IN(at) float(m4_r{from}(m4_rows, (at) / last, (at) % last))"
+            "#define M4_TOPK_IN(at) float(m4_r\u{1}n{from}(m4_rows, (at) / last, (at) % last))"
         );
     }
-    let _ = writeln!(source, "  constexpr uint kInput = {input}u;");
-    let _ = writeln!(source, "  constexpr uint kValues = {}u;", bases[topk_node]);
+    let _ = writeln!(source, "  const uint kInput = \u{1}v{input};");
+    let _ = writeln!(source, "  const uint kValues = \u{1}v{};", bases[topk_node]);
     let _ = writeln!(
         source,
-        "  constexpr uint kIndices = {}u;",
+        "  const uint kIndices = \u{1}v{};",
         bases[topk_node] + 1
     );
     let _ = writeln!(source, "  constexpr uint kK = {}u;", topk.imm);
@@ -508,7 +509,7 @@ pub fn emit_streamed_topk(
             streamed_step(input, StepKind::Wide),
             streamed_step(input, StepKind::Single),
         ];
-        return Ok((source, published(steps, topk_node, &chain)));
+        return finish(source, published(steps, topk_node, &chain));
     }
     let steps = alloc::vec![
         streamed_step(input, StepKind::Single),
@@ -523,7 +524,7 @@ pub fn emit_streamed_topk(
         streamed_step(input, StepKind::Wide),
         streamed_step(input, StepKind::Single),
     ];
-    Ok((source, published(steps, topk_node, &chain)))
+    finish(source, published(steps, topk_node, &chain))
 }
 
 /// The step table: `steps` alone where the input is stored; where it is

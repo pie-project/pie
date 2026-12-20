@@ -315,7 +315,13 @@ impl Run<'_> {
                     }
                 }
                 if let Some((codes, scales, biases)) = self.maybe_tiled_planes(*w) {
-                    return self.matmul_tiled_f32(act_t, codes, scales, biases, &mut y_t);
+                    return self.matmul_tiled_f32(
+                        (*act, act_t),
+                        codes,
+                        scales,
+                        biases,
+                        (*y, &mut y_t),
+                    );
                 }
                 let weight = self.dense_or_decoded("linear.matmul", *w, y_t.width, act_t.width)?;
                 if y_t.dtype == Dtype::F32
@@ -369,7 +375,13 @@ impl Run<'_> {
                 let act_t = self.tensor(*act);
                 let mut y_t = self.tensor(*y);
                 if let Some((codes, scales, biases)) = self.maybe_tiled_planes(*w) {
-                    return self.matmul_tiled_f32(act_t, codes, scales, biases, &mut y_t);
+                    return self.matmul_tiled_f32(
+                        (*act, act_t),
+                        codes,
+                        scales,
+                        biases,
+                        (*y, &mut y_t),
+                    );
                 }
                 let weight = self.dense_or_decoded("linear.matmul", *w, y_t.width, act_t.width)?;
                 linear::gemm::matmul_f32(self.ctx(), act_t, weight, &mut y_t)
@@ -714,6 +726,24 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::kernels_cuda::attn::mla::mix_heads(
+                self.ctx(),
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                &mut self.tensor(*y),
+            ),
             Linear::MoeRoute {
                 logits,
                 bias: Some(bias),
@@ -2526,18 +2556,28 @@ impl Run<'_> {
     /// by casting `F32` operands through BF16 scratch around the tiled kernel.
     fn matmul_tiled_f32(
         &mut self,
-        act: Tensor,
+        (act_id, act): (ValueId, Tensor),
         codes: Tensor,
         scales: Tensor,
         biases: Tensor,
-        y: &mut Tensor,
+        (y_id, y): (ValueId, &mut Tensor),
     ) -> Result<(), crate::kernels_cuda::Error> {
         const OP: &str = "linear.matmul";
         if act.rows == 0 || y.rows == 0 {
             return Ok(());
         }
+        // Under a recorded body's moving window `act` and `y` sit at their
+        // planes' bases, the window's rows `win[1]` in, and a scratch holds
+        // the launch's rows from its first (it is sized to them, and none
+        // grows): the cast in reads the window's rows and lands them from
+        // the scratch's first, the product runs over the scratch blind to
+        // the window, and the cast out lands the window's rows. Eager (or
+        // a window cut on the host) the planes are the launch's rows already.
+        let into = self.floor_staged(act_id, &[act_id]);
+        let back = self.floor_staged(y_id, &[]);
+        let unseat = into.win != 0 || back.win != 0;
         let act_bf16 =
-            if act.dtype == Dtype::Bf16 {
+            if act.dtype == Dtype::Bf16 && !unseat {
                 act
             } else {
                 let bytes = usize::try_from(u64::from(act.rows) * u64::from(act.width) * 2)
@@ -2547,10 +2587,14 @@ impl Run<'_> {
                     })?;
                 let ptr = self.ctx().scratch(OP, "linear.f32_tiled.act", bytes)? as u64;
                 let dst = Tensor::new(ptr, act.rows, act.width, Dtype::Bf16);
-                crate::floor::dispatch_cast(self.ctx(), act, dst)?;
+                let into = crate::floor::Staged {
+                    follows: into.follows & !crate::floor::Staged::RESULT,
+                    ..into
+                };
+                crate::floor::dispatch_cast(self.ctx(), act, dst, into)?;
                 dst
             };
-        let mut y_bf16 = if y.dtype == Dtype::Bf16 {
+        let mut y_bf16 = if y.dtype == Dtype::Bf16 && !unseat {
             *y
         } else {
             let bytes =
@@ -2568,17 +2612,24 @@ impl Run<'_> {
         } else {
             linear::affine::tiled::matmul_gemv
         };
-        entry(
-            self.ctx(),
-            act_bf16,
-            codes,
-            scales,
-            biases,
-            &mut y_bf16,
-            GroupSeat::RESIDENT,
-        )?;
-        if y.dtype != Dtype::Bf16 {
-            crate::floor::dispatch_cast(self.ctx(), y_bf16, *y)?;
+        let product = |y_bf16: &mut Tensor| {
+            entry(
+                self.ctx(),
+                act_bf16,
+                codes,
+                scales,
+                biases,
+                y_bf16,
+                GroupSeat::RESIDENT,
+            )
+        };
+        if unseat {
+            self.unseated(|| product(&mut y_bf16))?;
+        } else {
+            product(&mut y_bf16)?;
+        }
+        if y.dtype != Dtype::Bf16 || unseat {
+            crate::floor::dispatch_cast(self.ctx(), y_bf16, *y, back)?;
         }
         Ok(())
     }

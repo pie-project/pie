@@ -84,7 +84,7 @@ pub async fn memory_budget(
 }
 
 use crate::GatewayState;
-use crate::ingress::compat::tenant;
+use crate::ingress::serve::tenant;
 
 pub async fn session_props(
     State(state): State<GatewayState>,
@@ -140,10 +140,12 @@ async fn fan_out(state: &GatewayState, session: String, changes: Option<String>)
     futures::future::join_all(calls).await;
 }
 
+/// A refusal in the shape these endpoints answer in: `{"ok": false,
+/// "error": why}`, as a success is `{"ok": true}`.
 fn refused(why: String) -> Response {
     (
         StatusCode::BAD_REQUEST,
-        Json(json!({"error": {"message": why, "type": "invalid_request_error"}})),
+        Json(json!({"ok": false, "error": why})),
     )
         .into_response()
 }

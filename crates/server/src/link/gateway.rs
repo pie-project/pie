@@ -443,14 +443,17 @@ impl WorkerControl for WorkerControlServer {
 }
 
 impl WorkerControlServer {
-    async fn admit(&self, req: Request) -> Result<()> {
+    async fn admit(&self, mut req: Request) -> Result<()> {
         for blob in &req.blobs {
             let bytes = super::blob::fetch(blob).await?;
-            tracing::debug!(
-                hash = %blob.hash,
-                bytes = bytes.len(),
-                "blob fetched + verified (runtime-consume pending)"
-            );
+            tracing::debug!(hash = %blob.hash, bytes = bytes.len(), "blob fetched + verified");
+            // A served request's body crossed by reference: the runtime is
+            // handed its bytes.
+            if let ClientMessage::Serve { body, .. } = &mut req.message
+                && matches!(body, client::ServeBody::Blob { hash, .. } if *hash == blob.hash)
+            {
+                *body = client::ServeBody::inline(bytes.to_vec());
+            }
         }
 
         let turns = self
@@ -566,6 +569,10 @@ impl TurnRoutes {
             }
             ServerMessage::ProcessEvent { process_id, .. }
             | ServerMessage::File { process_id, .. } => self.by_pid.get(process_id).copied(),
+            ServerMessage::ServeHead { corr_id, .. }
+            | ServerMessage::ServeChunk { corr_id, .. }
+            | ServerMessage::ServeEnd { corr_id }
+            | ServerMessage::ServeAbort { corr_id, .. } => self.by_corr.get(corr_id).copied(),
         }
     }
 }
@@ -607,6 +614,11 @@ async fn session_driver(
 
         let mut message = req.message;
         if let ClientMessage::LaunchProcess {
+            cluster_props,
+            executors,
+            ..
+        }
+        | ClientMessage::Serve {
             cluster_props,
             executors,
             ..
@@ -820,8 +832,14 @@ async fn run_turn(
             Ok(Control::Continue) => {}
             Ok(Control::Abort) => {
                 tracing::debug!(%req_id, "gateway piggybacked abort");
-                if !terminal && let Some(pid) = &process_id {
-                    let _ = runtime::server::send_client_message(client_id, terminate(pid));
+                if !terminal {
+                    match (&process_id, corr) {
+                        (Some(pid), _) => {
+                            let _ = runtime::server::send_client_message(client_id, terminate(pid));
+                        }
+                        (None, Some(corr)) => runtime::server::forget_frame(client_id, corr),
+                        (None, None) => {}
+                    }
                 }
                 return TurnEnd::Aborted;
             }
@@ -858,6 +876,16 @@ fn estimated_wire_bytes(msg: &ServerMessage) -> usize {
                 + chunk_data.len()
                 + name.as_ref().map_or(0, String::len)
         }
+        ServerMessage::ServeHead { headers, .. } => {
+            PER_MSG_OVERHEAD
+                + headers
+                    .iter()
+                    .map(|(name, value)| name.len() + value.len())
+                    .sum::<usize>()
+        }
+        ServerMessage::ServeChunk { data, .. } => PER_MSG_OVERHEAD + data.len(),
+        ServerMessage::ServeEnd { .. } => PER_MSG_OVERHEAD,
+        ServerMessage::ServeAbort { reason, .. } => PER_MSG_OVERHEAD + reason.len(),
     }
 }
 
@@ -958,6 +986,8 @@ fn turn_terminal(
             event,
             ..
         } => process_id.as_deref() == Some(pid.as_str()) && (event == "return" || event == "error"),
+        // A served response ends its turn at its end.
+        served if served.ends_serving() => served.served() == corr,
         _ => false,
     }
 }
@@ -984,7 +1014,8 @@ fn corr_id_of(m: &ClientMessage) -> Option<u32> {
         | TerminateProcess { corr_id, .. }
         | ListProcesses { corr_id }
         | Ping { corr_id }
-        | ReloadWeights { corr_id, .. } => Some(*corr_id),
+        | ReloadWeights { corr_id, .. }
+        | Serve { corr_id, .. } => Some(*corr_id),
         SignalProcess { .. } | TransferFile { .. } => None,
     }
 }

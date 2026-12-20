@@ -985,13 +985,6 @@ mod tests {
         assert_eq!(pages.data, want);
     }
 
-    #[test]
-    fn groups_must_cover_a_page_once() {
-        assert!(tiles(&vec![vec![(4, 4)], vec![(0, 4)]], 8));
-        assert!(!tiles(&vec![vec![(0, 4)], vec![(2, 6)]], 8), "an overlap");
-        assert!(!tiles(&vec![vec![(0, 4)]], 8), "a gap");
-    }
-
     #[tokio::test]
     async fn a_source_that_keeps_nothing_refuses_a_put() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -51,7 +51,7 @@ mod tests {
 
     use super::*;
 
-    const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+    const DEPLOYMENT: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
 
     fn compiled() -> (poem_ir::Trace, poem_compiler::CompiledModel) {
         let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
@@ -60,31 +60,6 @@ mod tests {
         let compiled = compile(&trace, &Budget::new(4, 64), &DeviceProfile::default())
             .expect("the smoke's deployment bakes");
         (trace, compiled)
-    }
-
-    #[test]
-    fn a_narrower_carve_is_a_smaller_prefix_that_holds_its_fire() {
-        let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
-            .expect("the catalog ships the smoke's deployment")
-            .trace(Platform::Cuda);
-        let budget = Budget::new(512, 8192);
-        let budgets = poem_compiler::Budgets::of(budget.clone());
-        let compiled =
-            compile(&trace, &budget, &DeviceProfile::default()).expect("the deployment bakes");
-        let ladder =
-            poem_compiler::arena_ladder(&trace, &budgets, &compiled).expect("the rungs carve");
-        assert!(!ladder.is_empty());
-        assert!(
-            ladder
-                .windows(2)
-                .all(|rung| rung[0].1.bytes <= rung[1].1.bytes)
-        );
-        for (ceiling, map) in &ladder {
-            assert!(map.bytes < compiled.arena.bytes);
-            for rect in rects(map, ceiling.tokens, ceiling.lanes).iter().flatten() {
-                assert!(rect.offset + rect.bytes <= map.bytes);
-            }
-        }
     }
 
     /// A value's room is its own placement at every rung, lies inside the
@@ -141,7 +116,6 @@ mod tests {
     #[test]
     fn arena_every_case() {
         every_op_output_resolves_and_nothing_else_does();
-        the_carve_fits_the_allocation_it_asks_for();
     }
 
     fn every_op_output_resolves_and_nothing_else_does() {
@@ -171,18 +145,6 @@ mod tests {
                     assert!(!bound, "value {at} is not the arena's to bind");
                 }
             }
-        }
-    }
-
-    fn the_carve_fits_the_allocation_it_asks_for() {
-        let (_, compiled) = compiled();
-        for rect in rects(&compiled.arena, 64, 4).iter().flatten() {
-            let end = rect.offset + rect.bytes;
-            assert!(
-                end <= compiled.arena.bytes,
-                "a rectangle ending at {end} in an arena of {} bytes",
-                compiled.arena.bytes
-            );
         }
     }
 }

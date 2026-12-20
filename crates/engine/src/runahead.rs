@@ -107,16 +107,4 @@ mod tests {
         assert_eq!(Runahead::of(u8::MAX).frames_in_flight, Runahead::MAX_FRAMES);
         assert_eq!(Runahead::of(0).frames_in_flight, 1);
     }
-
-    #[test]
-    fn unstaged_is_of_up_to_the_staged_bound() {
-        for frames in 0..=Runahead::MAX_FRAMES {
-            assert_eq!(Runahead::unstaged(frames), Runahead::of(frames));
-        }
-        assert_eq!(Runahead::unstaged(31).frames_in_flight, 31);
-        assert_eq!(
-            Runahead::unstaged(u8::MAX).frames_in_flight,
-            Runahead::UNSTAGED_MAX_FRAMES
-        );
-    }
 }

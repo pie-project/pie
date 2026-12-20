@@ -46,7 +46,7 @@ async fn main() {
         panic!("usage: handles <uri> <prog> <see> <png> <prompt>");
     };
     let prompt: Vec<u32> = serde_json::from_str(prompt).expect("prompt");
-    let client = Client::connect_with_identity(&format!("{uri}/v1/ws"), "default/bench")
+    let client = Client::connect_with_identity(&format!("{uri}/_pie/ws"), "default/bench")
         .await
         .expect("connect");
 

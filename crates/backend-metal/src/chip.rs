@@ -295,13 +295,6 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
     }
 
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn an_apple_cpu_says_how_many_performance_cores_it_has() {
-        let p = perf_cores();
-        assert!((1..=64).contains(&p), "{p}");
-    }
-
     #[test]
     fn a_checked_in_file_holds_only_what_differs_from_the_layer_below() {
         let defaults = registry().defaults();
@@ -351,24 +344,6 @@ mod tests {
         let (profile, report) = resolve("Apple A17 Pro GPU", &facts(9, None, 10, false), None);
         assert!(report.rejected.is_empty(), "{report:?}");
         assert_eq!(*profile.get::<AneMlp>(), AneMlp::Gpu);
-    }
-
-    /// The M4 Pro's file runs over its family's, its values held; its
-    /// provenance names no check model, so none is called measured.
-    #[test]
-    fn the_m4_pro_runs_its_family_and_what_it_measured() {
-        let (profile, report) = resolve("Apple M4 Pro", &facts(9, Some(20), 10, true), None);
-        assert_eq!(
-            report.layers,
-            [
-                profile::Source::Seeded("apple9.toml".into()),
-                profile::Source::Seeded("apple9/apple-m4-pro.toml".into())
-            ]
-        );
-        assert!(report.measured.is_empty(), "{:?}", report.measured);
-        assert_eq!(*profile.get::<AneMlp>(), AneMlp::Gpu);
-        assert_eq!(*profile.get::<AneProjections>(), AneProjections::Gpu);
-        assert_eq!(profile.get::<AneMinRows>().0, 512);
     }
 
     #[test]

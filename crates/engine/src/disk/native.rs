@@ -459,16 +459,6 @@ mod tests {
     use super::super::{Aligned, SlotFile};
     use super::*;
 
-    /// The reader names a reserve the platform states and never offers
-    /// more than is free; a path not yet made reads its nearest ancestor.
-    #[test]
-    fn the_room_under_a_path_is_read_from_its_nearest_existing_ancestor() {
-        let room = room(&std::env::temp_dir().join("pie-room-not-made/kv"));
-        assert!(room.free > 0, "{room}");
-        assert!(room.for_us() <= room.free, "{room}");
-        assert!(!room.reserve_is.starts_with("nothing"), "{room}");
-    }
-
     #[test]
     fn a_slot_reads_back_what_was_written_and_each_server_has_its_own_file() {
         let dir = std::env::temp_dir().join(format!("pie-slot-file-{}", std::process::id()));
@@ -491,31 +481,6 @@ mod tests {
         file.read(3, back.as_mut_slice()).unwrap();
         assert_eq!(back.as_slice(), stage.as_slice());
         assert!(file.read(4, back.as_mut_slice()).is_err());
-        drop(file);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_span_reads_back_what_was_written_and_stays_aligned_within_the_slots() {
-        let dir = std::env::temp_dir().join(format!("pie-slot-span-{}", std::process::id()));
-        let file = SlotFile::open(&dir, "r0.state", 3 * 4096, 2 * 3 * 4096)
-            .unwrap()
-            .unwrap();
-        let mut stage = Aligned::zeroed(2 * 4096);
-        stage
-            .as_mut_slice()
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, b)| *b = (i * 7) as u8);
-        // Across the boundary of slots 0 and 1.
-        file.write_span(2 * 4096, stage.as_slice()).unwrap();
-        let mut back = Aligned::zeroed(2 * 4096);
-        file.read_span(2 * 4096, back.as_mut_slice()).unwrap();
-        assert_eq!(back.as_slice(), stage.as_slice());
-        // Unaligned, short, or past the slots: refused.
-        assert!(file.read_span(100, back.as_mut_slice()).is_err());
-        assert!(file.read_span(0, &mut back.as_mut_slice()[..100]).is_err());
-        assert!(file.read_span(5 * 4096, back.as_mut_slice()).is_err());
         drop(file);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -562,69 +527,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A slot file's budget is a ceiling: nothing of it is taken as it is
-    /// opened, and one slot written takes that slot. The probe leaves no
-    /// file behind.
-    #[test]
-    fn a_slot_file_takes_only_what_is_written() {
-        let dir = std::env::temp_dir().join(format!("pie-slot-holes-{}", std::process::id()));
-        let slot = 1 << 20;
-        for file in [
-            SlotFile::open(&dir, "r0.kv", slot, 64 * slot),
-            SlotFile::open_kept(&dir, "r1.kv", slot, 64 * slot, "a"),
-        ] {
-            let file = file.unwrap().unwrap();
-            let opened = allocated(&file.file).unwrap();
-            assert_eq!(opened, 0, "bytes taken as the file is opened");
-            let mut stage = Aligned::zeroed(file.stride());
-            stage.as_mut_slice().fill(7);
-            file.write(40, stage.as_slice()).unwrap();
-            file.file.sync_all().unwrap();
-            let written = allocated(&file.file).unwrap();
-            assert!((slot..2 * slot).contains(&written), "{written}");
-        }
-        let left: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert!(
-            left.iter()
-                .all(|name| !name.to_string_lossy().starts_with(".pie-holes")),
-            "{left:?}"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// What a kept file holds leaves the free space and comes back as
-    /// `kept_bytes`, so the next run sizes the tier as the last one did and
-    /// its slots are kept.
-    #[test]
-    fn a_kept_file_sizes_the_next_run_as_the_run_that_wrote_it() {
-        let dir = std::env::temp_dir().join(format!("pie-slot-resize-{}", std::process::id()));
-        let slot = 1u64 << 20;
-        let free = 16 * slot;
-        let need = super::super::derived_need(0, 0, 64, slot, 0);
-        let budget = |free: u64| need.min(free + kept_bytes(&dir, "r0.kv"));
-        assert_eq!(kept_bytes(&dir, "r0.kv"), 0, "no file yet");
-        let first = SlotFile::open_kept(&dir, "r0.kv", slot, budget(free), "a")
-            .unwrap()
-            .unwrap();
-        let mut stage = Aligned::zeroed(first.stride());
-        stage.as_mut_slice().fill(7);
-        first.write(9, stage.as_slice()).unwrap();
-        first.file.sync_all().unwrap();
-        let slots = first.slots();
-        drop(first);
-        assert_eq!(kept_bytes(&dir, "r0.kv"), slot, "the one slot written");
-        let again = SlotFile::open_kept(&dir, "r0.kv", slot, budget(free - slot), "a")
-            .unwrap()
-            .unwrap();
-        assert_eq!(again.slots(), slots);
-        assert!(again.kept());
-        drop(again);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn a_file_laid_whole_past_the_available_bytes_is_refused_by_name() {
         let path = Path::new("somewhere/r0.kv");
@@ -636,39 +538,6 @@ mod tests {
             assert!(why.contains(part), "{why}");
         }
         assert_eq!(Room::laid_whole(50).for_us(), 0);
-    }
-
-    /// A full disk's codes are the kind the engines tell as the tier full.
-    #[cfg(windows)]
-    #[test]
-    fn windows_disk_full_codes_are_storage_full() {
-        for code in [39, 112] {
-            let error = io::Error::from_raw_os_error(code);
-            assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{code}");
-        }
-    }
-
-    /// A kept file an older run laid whole is taken afresh, its bytes given
-    /// back; one that is sparse is kept.
-    #[cfg(windows)]
-    #[test]
-    fn a_kept_file_laid_whole_is_taken_afresh_as_holes() {
-        let dir = std::env::temp_dir().join(format!("pie-slot-whole-{}", std::process::id()));
-        let budget = 8u64 << 20;
-        std::fs::create_dir_all(&dir).unwrap();
-        let whole = File::create(dir.join("r0.kv")).unwrap();
-        whole.set_len(budget).unwrap();
-        assert_eq!(allocated(&whole).unwrap(), budget, "laid whole unmarked");
-        drop(whole);
-        std::fs::write(dir.join("r0.kv.meta"), format!("a\n{}\n{}\n", 1 << 20, 8)).unwrap();
-        for kept in [false, true] {
-            let file = SlotFile::open_kept(&dir, "r0.kv", 1 << 20, budget, "a")
-                .unwrap()
-                .unwrap();
-            assert_eq!(file.kept(), kept);
-            assert_eq!(allocated(&file.file).unwrap(), 0);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

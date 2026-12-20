@@ -1,81 +1,55 @@
-# Nanbeige 4.3 (Nanbeige/Nanbeige4.3-3B): a looped dense transformer. Its
-# whole stack (pre-norm layers of full grouped-query attention, rotated in
-# full, and a SwiGLU MLP) runs twice over shared weights, each pass with keys
-# and values of its own, and the final norm closes each pass: the second
-# pass reads the first's normed output, the head the second's. Its miniature
-# keeps the first four layers, still looped, reading a prefix of the full
-# checkpoint.
+# Nanbeige 4.3 as a program: `model(size)` is Nanbeige 4.3 of a size
+# (`SIZES`), `nanbeige4(c)` the model of dimensions `c`. A looped dense
+# transformer: its whole stack (pre-norm layers of full grouped-query
+# attention, rotated in full, and a SwiGLU MLP) runs `c.passes` times over
+# shared weights, each pass with keys and values of its own, and the final
+# norm closes each pass: the second pass reads the first's normed output,
+# the head the last's. Its weights state no dtype: the deployment's
+# precisions hold them; its kv rows are kept at the `kv_dtype` it is given,
+# else at the deployment's kv dtype. Read from Transformers' safetensors by
+# `importers/nanbeige4.poem`; a miniature (`layers`) reads the first layers of
+# the whole model's checkpoint.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
-# Its template ends a thinking request's prompt inside an open `<think>`,
-# replays every earlier turn's reasoning (unless told not to) and, asked for
-# `tool_call_format = 'json'`, describes tools and reads calls as Hermes does.
-TEMPLATE = template(
-    "chatml",
-    thinking = True,
-    preserve_thinking = True,
-    tools = True,
-    generation_suffix = "<think>\n",
-    stop = ["<|im_end|>", "<|endoftext|>"],
+# Nanbeige 4.3's tokenizer: SentencePiece-style BPE (byte fallback, a
+# leading space marker on the first segment), its 166100 pieces then 7
+# added tokens, each pinned where the release spells it.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 166107,
+    prepend = "first",
+    unk_id = 0,
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "<|im_start|>": 166100,
+        "<|im_end|>": 166101,
+        "<|endoftext|>": 166102,
+        "<think>": 166103,
+        "</think>": 166104,
+        "<tool_call>": 166105,
+        "</tool_call>": 166106,
+    },
+    # What the release opens every encoding with.
+    roles = {"bos": "<|im_start|>"},
 )
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"], ["<|im_start|>", "<think>", "</think>"]])
-
-SPECS = [
-    spec(
-        "nanbeige43-3b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "nanbeige",
-        layers = 22,
-        passes = 2,
-        vocab = 166144,
-        hidden = 3072,
-        q_heads = 48,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 10752,
-        theta = 120000000.0,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g32, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "nanbeige43-3b-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "nanbeige",
-        layers = 4,
-        passes = 2,
-        vocab = 166144,
-        hidden = 3072,
-        q_heads = 48,
-        kv_heads = 8,
-        head_dim = 128,
-        inter = 10752,
-        theta = 120000000.0,
-        eps = 1e-5,
-        schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-    ),
-]
 
 # Grouped-query attention whose keys and values are a pass's own: `kv[p]`.
 
-def attention(c, w, kv_dt):
+def attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(c.hidden, c.q_heads * hd, w),
-        k = linear(c.hidden, c.kv_heads * hd, w),
-        v = linear(c.hidden, c.kv_heads * hd, w),
-        o = linear(c.q_heads * hd, c.hidden, w),
+        q = linear(c.hidden, c.q_heads * hd, group = "proj"),
+        k = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.q_heads * hd, c.hidden, group = "proj"),
         # A pass's keys and values, two planes of its kv heads a token.
-        kv = [state([tokens, 2, c.kv_heads, hd], kv_dt) for _ in range(c.passes)],
+        kv = [state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)) for _ in range(c.passes)],
     )
 
     def forward(s, x, inputs, positions, p):
@@ -87,12 +61,12 @@ def attention(c, w, kv_dt):
 
     return module(s, forward)
 
-def layer(c, w, kv_dt):
+def layer(c):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, w, kv_dt),
+        attn = attention(c),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, w),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
     )
 
     def forward(s, y, inputs, positions, p):
@@ -102,17 +76,14 @@ def layer(c, w, kv_dt):
 
     return module(s, forward)
 
-# The weights and forward of Nanbeige 4.3: the stack `passes` times, the
-# final norm after each; the head untied.
-
-def model(c, deploy):
-    w = roles(deploy, "w", exact = True).w
-    n_layers = deploy.layers or c.layers
+def nanbeige4(c):
+    """The Nanbeige 4 model of dimensions `c`; the head untied."""
     s = struct(
-        embed = embed(c.vocab, c.hidden, w),
-        layers = [layer(c, w, deploy.kv) for _ in range(n_layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, w),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -127,45 +98,37 @@ def model(c, deploy):
         x = s.final_norm(ops.gather.rows(y, inputs.readout_rows()))
         output("logits", ops.linear.lm_head(x, s.head))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+    )
 
-# How a Nanbeige 4.3 checkpoint is laid out: transformers' safetensors under
-# `model.`, as released (bf16), checked against its config; the miniature
-# reads the first layers of the whole model's, so its depth goes unchecked.
+# The sizes: Nanbeige 4.3 3B (`Nanbeige/Nanbeige4.3-3B`), 22 layers looped
+# twice.
+SIZES = {
+    "3b": struct(
+        vocab = 166144,
+        hidden = 3072,
+        layers = 22,
+        passes = 2,
+        q_heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 10752,
+        theta = 120000000.0,
+        eps = 1e-5,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    states = {
-        "hidden_size": c.hidden,
-        "vocab_size": c.vocab,
-        "num_attention_heads": c.q_heads,
-        "num_key_value_heads": c.kv_heads,
-        "head_dim": c.head_dim,
-        "intermediate_size": c.inter,
-        "num_loops": c.passes,
-        "rms_norm_eps": c.eps,
-        "rope_theta": c.theta,
-    }
-    if not c.mini:
-        states["num_hidden_layers"] = len(m.layers)
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_proj.weight") and not has("model.layers.0.self_attn.q_norm.weight"),
-            states = states,
-            map = [
-                ("model.embed_tokens.weight", "embed"),
-                ("model.norm.weight", "final_norm.w"),
-                ("lm_head.weight", "head"),
-                ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
-                ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.attn.q"),
-                ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.attn.k"),
-                ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.attn.v"),
-                ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.attn.o"),
-                ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
-                ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
-                ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
-                ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
-            ],
-        ),
-    ]
+def config(size = "3b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Nanbeige 4.3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "3b", layers = None, kv_dtype = None, **overrides):
+    """Nanbeige 4.3 of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers, still looped
+    `passes` times), its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return nanbeige4(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

@@ -19,5 +19,8 @@ lru = "0.19.0"
 rustc-hash = "2.1"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "time"] }
+
 [lints]
 workspace = true

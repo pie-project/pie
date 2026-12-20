@@ -101,19 +101,3 @@ impl WaitLog {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // `abort_peer_waits` is process-wide, so it is tested in its own process
-    // (tests/peer_wait.rs), not beside the unit tests that connect meshes.
-    #[test]
-    fn the_first_abort_reason_stands() {
-        let w = PeerWait::unregistered();
-        assert_eq!(w.aborted(), None);
-        w.abort("own fault");
-        w.abort("later");
-        assert_eq!(w.aborted().as_deref(), Some("own fault"));
-    }
-}

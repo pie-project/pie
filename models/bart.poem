@@ -1,88 +1,45 @@
-# BART (`facebook/bart-base`, `facebook/bart-large`): classic post-LayerNorm
-# Transformer encoder-decoder with offset-2 learned positional embeddings,
-# embedding LayerNorm, exact-GELU FFN, bidirectional ragged encoder, KV-cached
-# causal + cross-attention decoder, and tied shared token embeddings.
+# BART as a program: `def model(size, ...)` is the program its arguments name
+# (`-a size=base`), `bart(c)` the model of dimensions `c`. A
+# post-LayerNorm encoder-decoder with offset-2 learned positions, an embedding
+# LayerNorm, exact-GELU FFNs, a bidirectional ragged encoder, a causal decoder
+# over its rows kept at the deployment's kv dtype, cross-attention over the
+# encoder's memory and the shared table as its head. One program reads both
+# halves: `switch("reading", ["encode", "decode"])`, the decoder given the
+# memory as its `"memory"` stream's input rows.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection; `table` the shared token table, at the compute
+# dtype whatever an import's target.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "layernorm")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "amended", "sized")
 
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["<s>", "</s>"]])
-
-SPECS = [
-    spec(
-        "bart-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "bart",
-        layers = 6,
-        vocab = 50265,
-        d_model = 768,
-        heads = 12,
-        ffn = 3072,
-        enc_layers = 6,
-        dec_layers = 6,
-        max_pos = 1024,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "bart-large",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "bart",
-        layers = 12,
-        vocab = 50265,
-        d_model = 1024,
-        heads = 16,
-        ffn = 4096,
-        enc_layers = 12,
-        dec_layers = 12,
-        max_pos = 1024,
-        eps = 1e-5,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "bart-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "bart",
-        layers = 2,
-        vocab = 4096,
-        d_model = 256,
-        heads = 4,
-        ffn = 512,
-        enc_layers = 2,
-        dec_layers = 2,
-        max_pos = 128,
-        eps = 1e-5,
-    ),
-]
+# BART's byte-level BPE (GPT-2's merges): 50265 ids, its markers.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 50265,
+    specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 50264},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<s>", "eos": "</s>"},
+)
 
 # Submodules: post-LN bidirectional BART encoder and post-LN KV-cached causal +
 # cross-attention BART decoder.
 
-def bart_encoder_layer(c, proj_dt, dense_dt):
+def bart_encoder_layer(c):
     dim = c.d_model
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(dim, dim, proj_dt, bias = True),
-        k = linear(dim, dim, proj_dt, bias = True),
-        v = linear(dim, dim, proj_dt, bias = True),
-        o = linear(dim, dim, proj_dt, bias = True),
-        self_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
-        fc1 = linear(dim, c.ffn, proj_dt, bias = True),
-        fc2 = linear(c.ffn, dim, proj_dt, bias = True),
-        final_ln = layernorm(dim, dense_dt, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
+        self_attn_ln = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
+        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        final_ln = layernorm(dim, eps = c.eps),
     )
 
     def forward(s, y, g):
@@ -101,12 +58,12 @@ def bart_encoder_layer(c, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def bart_encoder(c, n_layers, proj_dt, dense_dt):
+def bart_encoder(c, n_layers):
     pos_slots = c.max_pos + 2
     s = struct(
-        pos_embed = weight([pos_slots, c.d_model], dense_dt),
-        emb_norm = layernorm(c.d_model, dense_dt, eps = c.eps),
-        layers = [bart_encoder_layer(c, proj_dt, dense_dt) for _ in range(n_layers)],
+        pos_embed = weight([pos_slots, c.d_model]),
+        emb_norm = layernorm(c.d_model, eps = c.eps),
+        layers = [bart_encoder_layer(c) for _ in range(n_layers)],
     )
 
     def forward(s, arm, shared):
@@ -121,25 +78,25 @@ def bart_encoder(c, n_layers, proj_dt, dense_dt):
 
     return module(s, forward)
 
-def bart_decoder_layer(c, proj_dt, dense_dt, kv_dt):
+def bart_decoder_layer(c):
     dim = c.d_model
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        self_q = linear(dim, dim, proj_dt, bias = True),
-        self_k = linear(dim, dim, proj_dt, bias = True),
-        self_v = linear(dim, dim, proj_dt, bias = True),
-        self_o = linear(dim, dim, proj_dt, bias = True),
-        kv = state([tokens, 2, c.heads, hd], kv_dt),
-        self_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
-        cross_q = linear(dim, dim, proj_dt, bias = True),
-        cross_k = linear(dim, dim, proj_dt, bias = True),
-        cross_v = linear(dim, dim, proj_dt, bias = True),
-        cross_o = linear(dim, dim, proj_dt, bias = True),
-        cross_attn_ln = layernorm(dim, dense_dt, eps = c.eps),
-        fc1 = linear(dim, c.ffn, proj_dt, bias = True),
-        fc2 = linear(c.ffn, dim, proj_dt, bias = True),
-        final_ln = layernorm(dim, dense_dt, eps = c.eps),
+        self_q = linear(dim, dim, bias = True, group = "proj"),
+        self_k = linear(dim, dim, bias = True, group = "proj"),
+        self_v = linear(dim, dim, bias = True, group = "proj"),
+        self_o = linear(dim, dim, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
+        self_attn_ln = layernorm(dim, eps = c.eps),
+        cross_q = linear(dim, dim, bias = True, group = "proj"),
+        cross_k = linear(dim, dim, bias = True, group = "proj"),
+        cross_v = linear(dim, dim, bias = True, group = "proj"),
+        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        cross_attn_ln = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
+        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
+        final_ln = layernorm(dim, eps = c.eps),
     )
 
     def forward(s, y, dec_arm, mem, dec_g, mem_g):
@@ -162,18 +119,20 @@ def bart_decoder_layer(c, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
+def bart_decoder(c, n_layers):
     pos_slots = c.max_pos + 2
     s = struct(
-        pos_embed = weight([pos_slots, c.d_model], dense_dt),
-        emb_norm = layernorm(c.d_model, dense_dt, eps = c.eps),
-        layers = [bart_decoder_layer(c, proj_dt, dense_dt, kv_dt) for _ in range(n_layers)],
+        pos_embed = weight([pos_slots, c.d_model]),
+        emb_norm = layernorm(c.d_model, eps = c.eps),
+        layers = [bart_decoder_layer(c) for _ in range(n_layers)],
     )
 
     def forward(s, arm, shared):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dense_dt, "row", c.d_model)
+        # The memory comes in at the compute dtype, which a weight stating
+        # none (the embedding norm's) is held at.
+        mem = mem_arm.input("memory", s.emb_norm.w.dtype, "row", c.d_model)
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
 
@@ -187,17 +146,14 @@ def bart_decoder(c, n_layers, proj_dt, dense_dt, kv_dt):
 
     return module(s, forward)
 
-# Root model: BART post-LN encoder-decoder.
-
-def model(c, deploy):
-    proj_dt = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj_dt)
-    enc_layers = deploy.layers or c.enc_layers
-    dec_layers = deploy.layers or c.dec_layers
+def bart(c, layers = None):
+    """The BART model of dimensions `c`, its encoder and decoder each `layers`
+    deep (`c.enc_layers` and `c.dec_layers` if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, dense_dt),
-        encoder = bart_encoder(c, enc_layers, proj_dt, dense_dt),
-        decoder = bart_decoder(c, dec_layers, proj_dt, dense_dt, deploy.kv),
+        shared = embed(c.vocab, c.d_model, group = "table"),
+        encoder = bart_encoder(c, layers or c.enc_layers),
+        decoder = bart_decoder(c, layers or c.dec_layers),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -207,81 +163,48 @@ def model(c, deploy):
         s.encoder(reading("encode"), s.shared)
         s.decoder(reading("decode"), s.shared)
 
-    return module(s, forward)
+    def precisions(target):
+        return {"table": compute(target)}
 
-# Checkpoints: Hugging Face `BartModel` (bare `shared.weight`, `encoder.*`,
-# `decoder.*`) and `BartForConditionalGeneration` (`model.` prefix).
+    return program(s, forward, precisions = precisions)
 
-def checkpoints(m):
-    c = m.spec
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # BART base (`facebook/bart-base`): six layers each side at 768 wide.
+    "base": struct(
+        enc_layers = 6,
+        dec_layers = 6,
+        vocab = 50265,
+        d_model = 768,
+        heads = 12,
+        ffn = 3072,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
+    # BART large (`facebook/bart-large`): twelve layers each side at 1024 wide.
+    "large": struct(
+        enc_layers = 12,
+        dec_layers = 12,
+        vocab = 50265,
+        d_model = 1024,
+        heads = 16,
+        ffn = 4096,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("BART", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+    if layers != None:
+        c = amended(c, layers = layers)
+    return c
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        p = "model." if has("model.shared.weight") else ""
-        reads.read(m.shared, p + "shared.weight")
-
-        reads.read(m.encoder.pos_embed, p + "encoder.embed_positions.weight")
-        read_ln(reads, m.encoder.emb_norm, p + "encoder.layernorm_embedding")
-        for l, layer in enumerate(m.encoder.layers):
-            ep = lambda leaf: "{}encoder.layers.{}.{}".format(p, l, leaf)
-            read_b(reads, layer.q, ep("self_attn.q_proj"))
-            read_b(reads, layer.k, ep("self_attn.k_proj"))
-            read_b(reads, layer.v, ep("self_attn.v_proj"))
-            read_b(reads, layer.o, ep("self_attn.out_proj"))
-            read_ln(reads, layer.self_attn_ln, ep("self_attn_layer_norm"))
-            read_b(reads, layer.fc1, ep("fc1"))
-            read_b(reads, layer.fc2, ep("fc2"))
-            read_ln(reads, layer.final_ln, ep("final_layer_norm"))
-
-        reads.read(m.decoder.pos_embed, p + "decoder.embed_positions.weight")
-        read_ln(reads, m.decoder.emb_norm, p + "decoder.layernorm_embedding")
-        for l, layer in enumerate(m.decoder.layers):
-            dp = lambda leaf: "{}decoder.layers.{}.{}".format(p, l, leaf)
-            read_b(reads, layer.self_q, dp("self_attn.q_proj"))
-            read_b(reads, layer.self_k, dp("self_attn.k_proj"))
-            read_b(reads, layer.self_v, dp("self_attn.v_proj"))
-            read_b(reads, layer.self_o, dp("self_attn.out_proj"))
-            read_ln(reads, layer.self_attn_ln, dp("self_attn_layer_norm"))
-            read_b(reads, layer.cross_q, dp("encoder_attn.q_proj"))
-            read_b(reads, layer.cross_k, dp("encoder_attn.k_proj"))
-            read_b(reads, layer.cross_v, dp("encoder_attn.v_proj"))
-            read_b(reads, layer.cross_o, dp("encoder_attn.out_proj"))
-            read_ln(reads, layer.cross_attn_ln, dp("encoder_attn_layer_norm"))
-            read_b(reads, layer.fc1, dp("fc1"))
-            read_b(reads, layer.fc2, dp("fc2"))
-            read_ln(reads, layer.final_ln, dp("final_layer_norm"))
-
-    def matches(chk):
-        p = "model." if has("model.shared.weight") else ""
-        return (
-            has(p + "shared.weight")
-            and has(p + "encoder.embed_positions.weight")
-            and has(p + "encoder.layernorm_embedding.weight")
-            and has(p + "decoder.layers.0.encoder_attn.q_proj.weight")
-        )
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = matches,
-            states = {
-                "d_model": c.d_model,
-                "vocab_size": c.vocab,
-                "encoder_layers": len(m.encoder.layers),
-                "decoder_layers": len(m.decoder.layers),
-                "encoder_attention_heads": c.heads,
-                "decoder_attention_heads": c.heads,
-                "encoder_ffn_dim": c.ffn,
-                "decoder_ffn_dim": c.ffn,
-                "max_position_embeddings": c.max_pos,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
+    """BART of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return bart(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

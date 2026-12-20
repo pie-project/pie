@@ -262,9 +262,50 @@ fn window_extent(op: &'static str, window: Option<u32>) -> Result<i32, Error> {
     }
 }
 
-fn encoded_window(op: &'static str, window: Option<u32>, causal: bool) -> Result<i32, Error> {
+/// The keys a row reads past its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Front {
+    /// None: a causal row.
+    Causal,
+    /// Every one its lane holds, or this many.
+    Keys(Option<u32>),
+}
+
+impl Front {
+    #[must_use]
+    pub const fn of(causal: bool, ahead: Option<u32>) -> Self {
+        if causal {
+            Self::Causal
+        } else {
+            Self::Keys(ahead)
+        }
+    }
+
+    #[must_use]
+    pub const fn causal(self) -> bool {
+        matches!(self, Self::Causal)
+    }
+}
+
+/// The word the shaders read a window from (`prim/kv_page.h`'s
+/// `pie_window_*`): a causal row's extent, or `-1 - (extent | (ahead + 1) <<
+/// 16)`, the high half 0 where nothing bounds the keys ahead.
+fn encoded_window(op: &'static str, window: Option<u32>, front: Front) -> Result<i32, Error> {
     let extent = window_extent(op, window)?;
-    Ok(if causal { extent } else { -(extent + 1) })
+    let Front::Keys(ahead) = front else {
+        return Ok(extent);
+    };
+    let ahead = match ahead {
+        None => 0,
+        Some(keys) => stated(op, keys)?.saturating_add(1),
+    };
+    if extent > 0xffff || ahead > 0x7fff {
+        return Err(refuse(
+            op,
+            format!("a two-sided window of {extent} keys and {ahead} ahead passes its word"),
+        ));
+    }
+    Ok(-1 - (extent | ahead << 16))
 }
 
 fn pool_heads(op: &'static str, pool: &KvPool, head_dim: u32) -> Result<u32, Error> {
@@ -347,7 +388,7 @@ impl Paged {
         q: Tensor,
         pool: &KvPool,
         window: Option<u32>,
-        causal: bool,
+        front: Front,
         head_dim: u32,
     ) -> Result<Self, Error> {
         if pool.page_size <= 0 {
@@ -368,7 +409,7 @@ impl Paged {
             q_heads,
             kv_heads,
             gqa: q_heads / kv_heads,
-            window: encoded_window(op, window, causal)?,
+            window: encoded_window(op, window, front)?,
             rows: nonzero(op, "rows", q.rows)?,
             at: head_point(op, head_dim, &SDPA_WIDTHS)?,
         })
@@ -415,7 +456,7 @@ fn vector(
     pool: &KvPool,
     plan: &DecodePlan,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -435,7 +476,7 @@ fn vector(
             pool,
             plan,
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -444,7 +485,7 @@ fn vector(
             tuning.sdpa_mpp_rows(),
         );
     }
-    let shape = Paged::of(op, q, pool, window, causal, head_dim)?;
+    let shape = Paged::of(op, q, pool, window, front, head_dim)?;
     // The read kernel is chosen by the POOL's dtype — the first KV-dtype dispatch
     // axis, mirroring how `append_paged` branches its write on `pool.keys.dtype`.
     // A bf16 pool takes the element-indexed decode; a packed KvU4 pool takes the
@@ -529,7 +570,7 @@ pub fn relative_lse(
             "a relative bias reads a bf16 pool; this pool is packed or 8-bit",
         ));
     }
-    let shape = Paged::of(OP, q, pool, window, true, head_dim)?;
+    let shape = Paged::of(OP, q, pool, window, Front::Causal, head_dim)?;
     let table = if lse.is_some() {
         &SDPA_DECODE_REL
     } else {
@@ -631,7 +672,7 @@ fn selected(
     if q8::enabled(pool, head_dim) {
         return Err(refuse(op, "selected attention requires BF16 KV"));
     }
-    let shape = Paged::of(op, q, pool, None, true, head_dim)?;
+    let shape = Paged::of(op, q, pool, None, Front::Causal, head_dim)?;
     let ratio = nonzero(op, "the block width this reader expands", ratio)?;
     let top_k = nonzero(op, "the selection budget", selection.width)?;
     // One run per kv head: each head's budget is its share of the row.
@@ -773,7 +814,7 @@ fn tiled(
     plan: &PrefillPlan,
     mask: Tensor,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -800,7 +841,7 @@ fn tiled(
             pool,
             &decode,
             window,
-            causal,
+            front,
             head_dim,
             sm_scale,
             o,
@@ -809,7 +850,7 @@ fn tiled(
             tuning.sdpa_mpp_rows(),
         );
     }
-    let shape = Paged::of(op, q, pool, window, causal, head_dim)?;
+    let shape = Paged::of(op, q, pool, window, front, head_dim)?;
     // The tiled read kernel is chosen by the POOL's dtype — the same KV-dtype
     // dispatch axis C2c-1 added to `vector()` and C2b added to `append_paged`.
     // A bf16 pool takes the element-indexed tiled read; a packed KvU4 pool takes
@@ -883,7 +924,7 @@ pub fn decode(
         pool,
         plan,
         window,
-        true,
+        Front::Causal,
         head_dim,
         sm_scale,
         o,
@@ -912,7 +953,7 @@ pub fn decode_lse(
         pool,
         plan,
         window,
-        true,
+        Front::Causal,
         head_dim,
         sm_scale,
         o,
@@ -937,7 +978,19 @@ pub fn prefill(
     const OP: &str = "attn.prefill";
     kv_heads_agree(OP, pool, head_dim, kv_heads)?;
     tiled(
-        ctx, OP, q.data, pool, plan, plan.mask, window, true, head_dim, sm_scale, o, None, tuning,
+        ctx,
+        OP,
+        q.data,
+        pool,
+        plan,
+        plan.mask,
+        window,
+        Front::Causal,
+        head_dim,
+        sm_scale,
+        o,
+        None,
+        tuning,
     )
 }
 
@@ -965,7 +1018,7 @@ pub fn prefill_lse(
         plan,
         plan.mask,
         window,
-        true,
+        Front::Causal,
         head_dim,
         sm_scale,
         o,
@@ -984,7 +1037,7 @@ pub fn masked(
     pool: &KvPool,
     window: Option<u32>,
     head_dim: u32,
-    causal: bool,
+    front: Front,
     sm_scale: f32,
     o: Tensor,
 ) -> Result<(), Error> {
@@ -999,7 +1052,7 @@ pub fn masked(
         ));
     }
     tiled(
-        ctx, OP, q.data, pool, plan, mask, window, causal, head_dim, sm_scale, o, None, tuning,
+        ctx, OP, q.data, pool, plan, mask, window, front, head_dim, sm_scale, o, None, tuning,
     )
 }
 
@@ -1246,6 +1299,29 @@ mod tests {
 
     fn u32t(buf: u32, rows: u32) -> Tensor {
         Tensor::new(buf, rows, 1, Dtype::U32)
+    }
+
+    /// The window's word, read back as `prim/kv_page.h` reads it.
+    #[test]
+    fn a_window_word_carries_both_its_bounds() {
+        let word = |window, front| encoded_window("attn.paged", window, front);
+        let read = |word: i32| {
+            let both = -1 - word;
+            if word < 0 {
+                (both & 0xffff, both >> 16)
+            } else {
+                (word, 0)
+            }
+        };
+        assert_eq!(word(Some(128), Front::Causal).unwrap(), 128);
+        assert_eq!(word(None, Front::Keys(None)).unwrap(), -1);
+        assert_eq!(word(Some(128), Front::Keys(None)).unwrap(), -129);
+        for (window, ahead) in [(65, 64), (9, 8), (1, 0), (0xffff, 0x7ffe)] {
+            let word = word(Some(window), Front::Keys(Some(ahead))).unwrap();
+            assert_eq!(read(word), (window as i32, ahead as i32 + 1));
+        }
+        assert!(word(Some(0x1_0000), Front::Keys(None)).is_err());
+        assert!(word(Some(65), Front::Keys(Some(0x7fff))).is_err());
     }
 
     fn gqa_pool() -> KvPool {
@@ -3583,7 +3659,7 @@ pub fn window_sink(
             });
         }
     };
-    let shape = Paged::of(OP, q, pool, Some(window), true, head_dim)?;
+    let shape = Paged::of(OP, q, pool, Some(window), Front::Causal, head_dim)?;
     if sink.rows.saturating_mul(sink.width) != shape.q_heads {
         return Err(refuse(OP, "a window's sinks are one a query head"));
     }

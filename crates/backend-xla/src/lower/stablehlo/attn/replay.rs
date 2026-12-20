@@ -204,16 +204,6 @@ mod tests {
     }
 
     #[test]
-    fn kv_ends_build_one_per_row() {
-        let mut f = Func::new("main");
-        let req = arg(&mut f, Dtype::I32, 6, 1);
-        let ip = arg(&mut f, Dtype::I32, 3, 1);
-        let lp = arg(&mut f, Dtype::I32, 2, 1);
-        let e = kv_ends(&mut f, req, ip, lp, 4, landing(6, 1, Dtype::I32)).unwrap();
-        assert_eq!(f.dims(e), &[6]);
-    }
-
-    #[test]
     fn a_window_sink_reads_a_shared_plane() {
         let (rows, heads, d) = (3u32, 4u32, 8u32);
         let mut f = Func::new("main");

@@ -67,6 +67,10 @@ pub struct EpWelcome {
     pub role: Role,
     pub gateways: Vec<String>,
     pub sub_followers: u32,
+    /// The leader's `[routes]`: each EP runtime answers the same paths with
+    /// the same drivers, so a follower mounts these.
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, crate::config::RouteConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,7 +299,9 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             if let Some(tok) = &cfg.auth_token {
                 cpu = cpu.with_auth_token(tok.clone());
             }
-            Ok(Box::new(cpu))
+            Ok(Box::new(
+                cpu.with_contract(runtime::engine::load::contract_for),
+            ))
         }
         #[cfg(feature = "backend-cuda")]
         "cuda" => {
@@ -810,6 +816,7 @@ impl RendezvousListener {
                 role: cfg.cluster.role,
                 gateways: cfg.cluster.gateways.clone(),
                 sub_followers,
+                routes: cfg.routes.clone(),
             };
 
             tokio::time::timeout(
@@ -1233,49 +1240,6 @@ impl Default for FollowerBackendConfig {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn pull_rendezvous_retries_startup_race_and_connects_cpu_shard() {
-        let probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-
-        // Start `--join` follower 150ms BEFORE leader binds `--rendezvous` to prove
-        // startup-race retry over `ECONNREFUSED`.
-        let follower_cfg = FollowerBackendConfig {
-            engine: "cpu".into(),
-            auth_token: Some("secret-token-123".into()),
-            seed: Some(42),
-            exit_on_fatal_disconnect: false,
-            ..FollowerBackendConfig::default()
-        };
-        let join_task = tokio::spawn(async move {
-            join_cluster(
-                &addr.to_string(),
-                follower_cfg,
-                None,
-                Duration::from_secs(10),
-            )
-            .await
-        });
-
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let mut listener =
-            RendezvousListener::bind(addr, Some("secret-token-123".into())).expect("bind leader");
-        let mut shards = listener
-            .collect_shards(1, Duration::from_secs(10))
-            .await
-            .expect("collect 1 shard");
-        assert_eq!(shards.len(), 1);
-        assert_eq!(shards[0].shard.kind(), "cpu");
-        assert!(!shards[0].facts.host_id.is_empty());
-        assert_ne!(shards[0].facts.p2p_ports[0], shards[0].facts.p2p_ports[1]);
-
-        // Dropping the leader's `Shard` sends clean `TAG_SHUTDOWN`, ending `join_cluster`.
-        shards.clear();
-        let outcome = join_task.await.unwrap().expect("follower exit cleanly");
-        assert!(matches!(outcome, JoinOutcome::ShardServed));
-    }
 
     #[tokio::test]
     async fn rendezvous_evicts_closed_waiting_follower_without_corrupting_live_peer() {

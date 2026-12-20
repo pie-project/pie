@@ -60,6 +60,15 @@ pub enum Fault {
         have: u64,
     },
 
+    /// A module whose threads spill `need` bytes each to local memory,
+    /// which the device reserves for every thread it holds at once, and
+    /// whose reservation could not grow past `have` bytes a thread.
+    Spill {
+        entry: String,
+        need: u64,
+        have: u64,
+    },
+
     /// A fire's carve that asks a value more bytes than the arena map laid
     /// its slot: the value's rows would land in a neighbour's.
     Overcarved {
@@ -272,6 +281,12 @@ impl fmt::Display for Fault {
             Self::Ceiling { what, need, have } => write!(
                 f,
                 "this fire wants {need} {what} and the shell reserved {have}"
+            ),
+            Self::Spill { entry, need, have } => write!(
+                f,
+                "local memory exhausted: `{entry}` spills {need} bytes a thread to it, which \
+                 the device reserves for every thread it holds at once, and its reservation \
+                 could not grow past {have} bytes a thread"
             ),
             Self::Overcarved {
                 value,

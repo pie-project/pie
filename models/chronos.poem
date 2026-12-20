@@ -1,157 +1,27 @@
-# Chronos-Bolt Time-Series Foundation Models (`amazon/chronos-bolt-base`,
-# `chronos-bolt-small`, `chronos-bolt-mini`, `chronos-bolt-tiny`):
-# T5 encoder-decoder with ReLU residual patch input projection, pre-RMSNorm
-# T5 encoder with bidirectional relative bucket bias (`sm_scale = 1.0`),
-# pre-RMSNorm T5 decoder with unidirectional relative bucket bias + cross-
-# attention to encoder memory, and ReLU residual direct multi-quantile head
-# (`9 quantiles * 64 prediction_length = 576`).
+# Chronos-Bolt as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=bolt_tiny`), `chronos(c)` the model of
+# dimensions `c`. A T5 encoder-decoder time-series forecaster: a ReLU residual
+# patch input projection, a pre-RMSNorm encoder with a bidirectional relative
+# bucket bias, a pre-RMSNorm decoder with a unidirectional one and
+# cross-attention to the encoder's memory, and a ReLU residual multi-quantile
+# head, read from Amazon's `ChronosBoltModelForForecasting` safetensors.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The
+# layers' projections are the group `proj`; the residual blocks (`dense`)
+# and the decoder's token table (`table`) are held at the compute dtype
+# whatever the import's target. It is given patches of the series;
+# it states no media.
 
-load("//lib/elemwise.poem", "relu", "residual_add")
-load("//lib/nn.poem", "rmsnorm")
+load("./lib/elemwise.poem", "relu", "residual_add")
+load("./lib/nn.poem", "rmsnorm")
+load("./lib/sizes.poem", "amended", "sized")
 
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["</s>"]])
-
-SPECS = [
-    spec(
-        "chronos-bolt-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "chronos_bolt",
-        layers = 12,
-        enc_layers = 12,
-        dec_layers = 12,
-        vocab = 2,
-        d_model = 768,
-        d_ff = 3072,
-        heads = 12,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 512,
-        max_dec = 64,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "chronos-bolt-small",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "chronos_bolt",
-        layers = 6,
-        enc_layers = 6,
-        dec_layers = 6,
-        vocab = 2,
-        d_model = 512,
-        d_ff = 2048,
-        heads = 8,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 512,
-        max_dec = 64,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "chronos-bolt-mini",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "chronos_bolt",
-        layers = 4,
-        enc_layers = 4,
-        dec_layers = 4,
-        vocab = 2,
-        d_model = 384,
-        d_ff = 1536,
-        heads = 6,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 512,
-        max_dec = 64,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "chronos-bolt-tiny",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "chronos_bolt",
-        layers = 4,
-        enc_layers = 4,
-        dec_layers = 4,
-        vocab = 2,
-        d_model = 256,
-        d_ff = 1024,
-        heads = 4,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 512,
-        max_dec = 64,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "chronos-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "chronos_bolt",
-        layers = 2,
-        enc_layers = 2,
-        dec_layers = 2,
-        vocab = 2,
-        d_model = 256,
-        d_ff = 512,
-        heads = 4,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 256,
-        max_dec = 64,
-        eps = 1e-6,
-    ),
-]
-
-# Submodules: patch residual block, pre-RMSNorm T5 encoder with bidirectional
-# relative bucket bias, and pre-RMSNorm T5 decoder with unidirectional relative
-# bucket bias and cross-attention.
-
-def patch_residual_block(in_dim, hidden_dim, out_dim, dt):
+def patch_residual_block(in_dim, hidden_dim, out_dim):
     """Chronos-Bolt ReLU residual block `output(relu(hidden(x))) + residual(x)`."""
     s = struct(
-        hidden_layer = linear(in_dim, hidden_dim, dt, bias = True),
-        output_layer = linear(hidden_dim, out_dim, dt, bias = True),
-        residual_layer = linear(in_dim, out_dim, dt, bias = True),
+        hidden_layer = linear(in_dim, hidden_dim, bias = True, group = "dense"),
+        output_layer = linear(hidden_dim, out_dim, bias = True, group = "dense"),
+        residual_layer = linear(in_dim, out_dim, bias = True, group = "dense"),
     )
 
     def forward(s, x):
@@ -160,16 +30,16 @@ def patch_residual_block(in_dim, hidden_dim, out_dim, dt):
 
     return module(s, forward)
 
-def t5_encoder_layer(c, proj):
+def t5_encoder_layer(c):
     s = struct(
         attn_norm = rmsnorm(c.d_model, eps = c.eps),
-        q = linear(c.d_model, c.d_model, proj),
-        k = linear(c.d_model, c.d_model, proj),
-        v = linear(c.d_model, c.d_model, proj),
-        o = linear(c.d_model, c.d_model, proj),
+        q = linear(c.d_model, c.d_model, group = "proj"),
+        k = linear(c.d_model, c.d_model, group = "proj"),
+        v = linear(c.d_model, c.d_model, group = "proj"),
+        o = linear(c.d_model, c.d_model, group = "proj"),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi = linear(c.d_model, c.d_ff, proj),
-        wo = linear(c.d_ff, c.d_model, proj),
+        wi = linear(c.d_model, c.d_ff, group = "proj"),
+        wo = linear(c.d_ff, c.d_model, group = "proj"),
     )
 
     def forward(s, y, rows, table):
@@ -189,12 +59,12 @@ def t5_encoder_layer(c, proj):
 
     return module(s, forward)
 
-def chronos_encoder(c, n_layers, proj, dense_dt):
+def chronos_encoder(c, n_layers):
     patch_in = 2 * c.patch_size
     s = struct(
-        input_patch = patch_residual_block(patch_in, c.d_ff, c.d_model, dense_dt),
-        rel_bias = weight([c.rel_buckets, c.heads], dense_dt),
-        layers = [t5_encoder_layer(c, proj) for _ in range(n_layers)],
+        input_patch = patch_residual_block(patch_in, c.d_ff, c.d_model),
+        rel_bias = weight([c.rel_buckets, c.heads]),
+        layers = [t5_encoder_layer(c) for _ in range(n_layers)],
         final_norm = rmsnorm(c.d_model, eps = c.eps),
     )
 
@@ -210,21 +80,21 @@ def chronos_encoder(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-def t5_decoder_layer(c, proj):
+def t5_decoder_layer(c):
     s = struct(
         self_norm = rmsnorm(c.d_model, eps = c.eps),
-        self_q = linear(c.d_model, c.d_model, proj),
-        self_k = linear(c.d_model, c.d_model, proj),
-        self_v = linear(c.d_model, c.d_model, proj),
-        self_o = linear(c.d_model, c.d_model, proj),
+        self_q = linear(c.d_model, c.d_model, group = "proj"),
+        self_k = linear(c.d_model, c.d_model, group = "proj"),
+        self_v = linear(c.d_model, c.d_model, group = "proj"),
+        self_o = linear(c.d_model, c.d_model, group = "proj"),
         cross_norm = rmsnorm(c.d_model, eps = c.eps),
-        cross_q = linear(c.d_model, c.d_model, proj),
-        cross_k = linear(c.d_model, c.d_model, proj),
-        cross_v = linear(c.d_model, c.d_model, proj),
-        cross_o = linear(c.d_model, c.d_model, proj),
+        cross_q = linear(c.d_model, c.d_model, group = "proj"),
+        cross_k = linear(c.d_model, c.d_model, group = "proj"),
+        cross_v = linear(c.d_model, c.d_model, group = "proj"),
+        cross_o = linear(c.d_model, c.d_model, group = "proj"),
         ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi = linear(c.d_model, c.d_ff, proj),
-        wo = linear(c.d_ff, c.d_model, proj),
+        wi = linear(c.d_model, c.d_ff, group = "proj"),
+        wo = linear(c.d_ff, c.d_model, group = "proj"),
     )
 
     def forward(s, y, mem, self_rows, dec_g, mem_g, dec_table):
@@ -257,19 +127,19 @@ def t5_decoder_layer(c, proj):
 
     return module(s, forward)
 
-def chronos_decoder(c, n_layers, proj, dense_dt):
+def chronos_decoder(c, n_layers):
     out_dim = c.num_quantiles * c.pred_len
     s = struct(
-        rel_bias = weight([c.rel_buckets, c.heads], dense_dt),
-        layers = [t5_decoder_layer(c, proj) for _ in range(n_layers)],
+        rel_bias = weight([c.rel_buckets, c.heads]),
+        layers = [t5_decoder_layer(c) for _ in range(n_layers)],
         final_norm = rmsnorm(c.d_model, eps = c.eps),
-        output_patch = patch_residual_block(c.d_model, c.d_ff, out_dim, dense_dt),
+        output_patch = patch_residual_block(c.d_model, c.d_ff, out_dim),
     )
 
     def forward(s, arm, shared):
         is_mem = fact.switch("stream", "memory")
         mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
-        mem = mem_arm.input("memory", dense_dt, "row", c.d_model)
+        mem = mem_arm.input("memory", dtype.bf16, "row", c.d_model)
         dec_perm = dec_arm.row_permutation()
         self_rows = struct(perm = dec_perm, csr = dec_arm.lane_indptr())
         dec_g = struct(perm = dec_perm, csr = dec_arm.group_indptr())
@@ -284,18 +154,13 @@ def chronos_decoder(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-# Root model: Chronos-Bolt T5 encoder-decoder time-series forecaster.
-
-def model(c, deploy):
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    enc_layers = deploy.layers or c.enc_layers
-    dec_layers = deploy.layers or c.dec_layers
-
+def chronos(c, layers = None):
+    """The Chronos-Bolt of dimensions `c`, its encoder and decoder each
+    `layers` deep (their own depths if none)."""
     s = struct(
-        shared = embed(c.vocab, c.d_model, dense_dt),
-        encoder = chronos_encoder(c, enc_layers, proj, dense_dt),
-        decoder = chronos_decoder(c, dec_layers, proj, dense_dt),
+        shared = embed(c.vocab, c.d_model, group = "table"),
+        encoder = chronos_encoder(c, layers or c.enc_layers),
+        decoder = chronos_decoder(c, layers or c.dec_layers),
     )
 
     def forward(s, inputs):
@@ -304,84 +169,102 @@ def model(c, deploy):
         s.encoder(inputs.on(fact.switch("reading", "encode")))
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
-    return module(s, forward)
+    def precisions(target):
+        return {"table": compute(target), "dense": compute(target)}
 
-# Checkpoints: Amazon ChronosBoltModelForForecasting (`shared.weight`,
-# `input_patch_embedding.*`, `output_patch_embedding.*`,
-# `encoder.block.{l}.layer.{0,1}.*`, `decoder.block.{l}.layer.{0,1,2}.*`).
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+    )
 
-def checkpoints(m):
-    c = m.spec
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # chronos-bolt-tiny: the release's dimensions.
+    "bolt_tiny": struct(
+        layers = 4,
+        enc_layers = 4,
+        dec_layers = 4,
+        vocab = 2,
+        d_model = 256,
+        d_ff = 1024,
+        heads = 4,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-mini: the release's dimensions.
+    "bolt_mini": struct(
+        layers = 4,
+        enc_layers = 4,
+        dec_layers = 4,
+        vocab = 2,
+        d_model = 384,
+        d_ff = 1536,
+        heads = 6,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-small: the release's dimensions.
+    "bolt_small": struct(
+        layers = 6,
+        enc_layers = 6,
+        dec_layers = 6,
+        vocab = 2,
+        d_model = 512,
+        d_ff = 2048,
+        heads = 8,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-base: the release's dimensions.
+    "bolt_base": struct(
+        layers = 12,
+        enc_layers = 12,
+        dec_layers = 12,
+        vocab = 2,
+        d_model = 768,
+        d_ff = 3072,
+        heads = 12,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def config(size = "bolt_tiny", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Chronos-Bolt", SIZES, size, layers = layers, overrides = overrides)
 
-    def read_res_b(reads, blk, stem):
-        read_b(reads, blk.hidden_layer, stem + ".hidden_layer")
-        read_b(reads, blk.output_layer, stem + ".output_layer")
-        read_b(reads, blk.residual_layer, stem + ".residual_layer")
-
-    def read(reads, m):
-        reads.read(m.shared, "shared.weight")
-        read_res_b(reads, m.encoder.input_patch, "input_patch_embedding")
-        reads.read(m.encoder.rel_bias, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
-        for l, w in enumerate(m.encoder.layers):
-            p = lambda leaf: "encoder.block.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, p("layer.0.layer_norm.weight"))
-            reads.read(w.q, p("layer.0.SelfAttention.q.weight"))
-            reads.read(w.k, p("layer.0.SelfAttention.k.weight"))
-            reads.read(w.v, p("layer.0.SelfAttention.v.weight"))
-            reads.read(w.o, p("layer.0.SelfAttention.o.weight"))
-            reads.read(w.ffn_norm.w, p("layer.1.layer_norm.weight"))
-            reads.read(w.wi, p("layer.1.DenseReluDense.wi.weight"))
-            reads.read(w.wo, p("layer.1.DenseReluDense.wo.weight"))
-        reads.read(m.encoder.final_norm.w, "encoder.final_layer_norm.weight")
-
-        reads.read(m.decoder.rel_bias, "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
-        for l, w in enumerate(m.decoder.layers):
-            p = lambda leaf: "decoder.block.{}.{}".format(l, leaf)
-            reads.read(w.self_norm.w, p("layer.0.layer_norm.weight"))
-            reads.read(w.self_q, p("layer.0.SelfAttention.q.weight"))
-            reads.read(w.self_k, p("layer.0.SelfAttention.k.weight"))
-            reads.read(w.self_v, p("layer.0.SelfAttention.v.weight"))
-            reads.read(w.self_o, p("layer.0.SelfAttention.o.weight"))
-            reads.read(w.cross_norm.w, p("layer.1.layer_norm.weight"))
-            reads.read(w.cross_q, p("layer.1.EncDecAttention.q.weight"))
-            reads.read(w.cross_k, p("layer.1.EncDecAttention.k.weight"))
-            reads.read(w.cross_v, p("layer.1.EncDecAttention.v.weight"))
-            reads.read(w.cross_o, p("layer.1.EncDecAttention.o.weight"))
-            reads.read(w.ffn_norm.w, p("layer.2.layer_norm.weight"))
-            reads.read(w.wi, p("layer.2.DenseReluDense.wi.weight"))
-            reads.read(w.wo, p("layer.2.DenseReluDense.wo.weight"))
-        reads.read(m.decoder.final_norm.w, "decoder.final_layer_norm.weight")
-        read_res_b(reads, m.decoder.output_patch, "output_patch_embedding")
-
-    states = [
-        config("d_model", c.d_model),
-        config("d_ff", c.d_ff),
-        config("d_kv", c.head_dim),
-        config("num_heads", c.heads),
-        config("num_layers", len(m.encoder.layers)),
-        config("num_decoder_layers", len(m.decoder.layers)),
-        config("vocab_size", c.vocab),
-        config("relative_attention_num_buckets", c.rel_buckets),
-        config("relative_attention_max_distance", c.rel_max_dist),
-        config("layer_norm_epsilon", c.eps),
-        config("chronos_config.input_patch_size", c.patch_size),
-        config("chronos_config.prediction_length", c.pred_len),
-    ]
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: (
-                has("input_patch_embedding.hidden_layer.weight")
-                and has("output_patch_embedding.output_layer.weight")
-                and has("encoder.block.0.layer.0.SelfAttention.q.weight")
-                and has("decoder.block.0.layer.1.EncDecAttention.q.weight")
-            ),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "bolt_tiny", layers = None, **overrides):
+    """Chronos-Bolt of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers)."""
+    return chronos(config(size = size, layers = layers, **overrides), layers = layers)

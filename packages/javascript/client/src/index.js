@@ -50,6 +50,8 @@ class AsyncQueue {
 }
 
 const CHUNK_SIZE = 256 * 1024; // 256 KiB
+/** Writes an ArrayBuffer as msgpack `bin`: a Uint8Array goes out as `bin` only through a Buffer. */
+const BIN = msgpack.createCodec({ binarraybuffer: true });
 
 function hashBytes(bytes) {
     return bytesToHex(blake3(bytes));
@@ -254,7 +256,7 @@ export class Process {
 /**
  * An asynchronous client for interacting with the Pie WebSocket server.
  */
-/** `serverUri` with the gateway's `/v1/ws` path when it names none. */
+/** `serverUri` with the gateway's `/_pie/ws` path when it names none. */
 export function withUpgradePath(serverUri) {
     let url;
     try {
@@ -263,7 +265,7 @@ export function withUpgradePath(serverUri) {
         return serverUri;
     }
     if (url.pathname.replace(/\/+$/, '') === '') {
-        url.pathname = '/v1/ws';
+        url.pathname = '/_pie/ws';
     }
     return url.toString();
 }
@@ -391,7 +393,7 @@ export class Pcm extends Media {
 export class PieClient {
     /**
      * @param {string} serverUri e.g. `ws://127.0.0.1:8080`; a URI with no path
-     *   gets the gateway's `/v1/ws` upgrade path appended, as the Python
+     *   gets the gateway's `/_pie/ws` upgrade path appended, as the Python
      *   client does.
      * @param {{WebSocket?: typeof WebSocket, identity?: string}} [options]
      *   `identity` is the value of the `x-pie-identity` trust-edge header
@@ -408,6 +410,7 @@ export class PieClient {
         this.ws = null;
         this.corrIdCounter = 0;
         this.pendingRequests = new Map();
+        this.pendingServes = new Map();
         this.processEventQueues = new Map();
         this.pendingDownloads = new Map();
         this.orphanEvents = new Map();
@@ -540,6 +543,29 @@ export class PieClient {
             }
         } else if (msgType === 'file') {
             await this._handleFileChunk(message);
+        } else if (msgType.startsWith('serve_')) {
+            this._handleServed(message);
+        }
+    }
+
+    /** @private */
+    _handleServed(message) {
+        const served = this.pendingServes.get(message.corr_id);
+        if (!served) return;
+        if (message.type === 'serve_head') {
+            served.status = message.status;
+            served.headers = message.headers;
+        } else if (message.type === 'serve_chunk') {
+            served.chunks.push(message.data);
+        } else if (message.type === 'serve_end' || message.type === 'serve_abort') {
+            this.pendingServes.delete(message.corr_id);
+            this.pendingRequests.delete(message.corr_id);
+            if (message.type === 'serve_abort') {
+                served.reject(new Error(`serve aborted: ${message.reason}`));
+            } else {
+                const { status, headers } = served;
+                served.resolve({ status, headers, body: concatBytes(served.chunks) });
+            }
         }
     }
 
@@ -837,6 +863,10 @@ export class PieClient {
     /**
      * A matcher at the start of one grammar, or of any JSON given none. The
      * grammar compiles where a process binds it, and an error fails that launch.
+     * It ends at the stop tokens the model's template states; a model served
+     * by a program states none, so its guest must check that the matcher is
+     * terminated before asking for a mask, which traps once nothing more may
+     * come.
      * @param {{jsonSchema?: string, regex?: string, ebnf?: string}} [grammar]
      */
     async matcher({ jsonSchema, regex, ebnf } = {}) {
@@ -852,6 +882,57 @@ export class PieClient {
     // =========================================================================
     // Process Lifecycle
     // =========================================================================
+
+    /**
+     * Sends an HTTP request to the driver its path's route mounts
+     * (`[routes]`), as the gateway relays one, and resolves to the whole
+     * response: `{ status, headers, body }`, `headers` as `[name, value]`
+     * pairs and `body` its bytes. `body` goes inline: bytes, a string, or
+     * an object sent as JSON.
+     * @param {string} path e.g. `/v1/chat/completions?stream=false`
+     * @param {{method?: string, headers?: Object<string, string>, body?: Uint8Array|string|Object}} [request]
+     * @returns {Promise<{status: number, headers: Array<[string, string]>, body: Uint8Array}>}
+     */
+    serve(path, { method = "POST", headers = {}, body = "" } = {}) {
+        const bytes = body instanceof Uint8Array
+            ? body
+            : new TextEncoder().encode(typeof body === "string" ? body : JSON.stringify(body));
+        const at = path.indexOf("?");
+        return new Promise((resolve, reject) => {
+            if (!this.ws || this.ws.readyState !== this.Socket.OPEN) {
+                return reject(new Error("WebSocket is not connected."));
+            }
+            const corr_id = this._getNextCorrId();
+            this.pendingServes.set(corr_id, { status: 0, headers: [], chunks: [], resolve, reject });
+            // A request no route takes is refused with a response.
+            const settle = (error) => {
+                this.pendingServes.delete(corr_id);
+                reject(error);
+            };
+            this.pendingRequests.set(corr_id, {
+                resolve: ({ result }) => settle(new Error(`serve refused: ${result}`)),
+                reject: settle,
+            });
+            try {
+                this.ws.send(msgpack.encode({
+                    type: "serve",
+                    corr_id,
+                    method,
+                    path: at < 0 ? path : path.slice(0, at),
+                    query: at < 0 ? "" : path.slice(at + 1),
+                    headers: Object.entries(headers),
+                    // An ArrayBuffer, which `BIN` writes as `bin` with or
+                    // without a Buffer (a tab has none).
+                    body: { inline: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) },
+                    props: {},
+                    session: null,
+                }, { codec: BIN }));
+            } catch (error) {
+                this.pendingRequests.delete(corr_id);
+                settle(error);
+            }
+        });
+    }
 
     /**
      * Launches a process. Returns a Process object for interaction.

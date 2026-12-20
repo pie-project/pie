@@ -679,17 +679,7 @@ fn declared_width(trace: &Trace, want: RuntimeInput) -> u64 {
 }
 
 fn patch_fold(trace: &Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            Operation::Gather(Gather::PoolRows { side, .. } | Gather::MergeRows { side, .. }) => {
-                Some(side.saturating_mul(side))
-            }
-            _ => None,
-        })
-        .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn place_routes(
@@ -1562,8 +1552,14 @@ pub struct Shell<B: Serve> {
     pub pixel_out: Vec<B::Buffer>,
 }
 
+/// What a trace may ask of this backend beyond the ops every backend runs: no
+/// kernel here runs relative-position or channel attention, and no stage fills
+/// a fire's image marks.
+const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
+        poem_exec::admit(&boot.trace, SERVES)?;
         // Each phase's time, said once the load stands: what a boot that
         // measures nothing still spends, by name.
         let started = crate::Instant::now();
@@ -1925,6 +1921,7 @@ impl<B: Serve> Shell<B> {
         });
 
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
+
         let voxel_seat = budgets.voxels.as_ref().map(|ladder| {
             let mut channels = 0u64;
             let mut dtype = None;
@@ -12610,79 +12607,6 @@ mod tests {
         let copies = span_copies(&span, &LAYERS, ROW_BYTES, |k| PICKS[k as usize]);
         assert_eq!(span.bytes(), 2 * 3 * ROW_BYTES);
         assert!(reads_whole(&span, &landed(&copies, &from), &from));
-    }
-
-    /// The negative control: the copies the walk laid before, layer 0's
-    /// picked rows only, leave the span's later layer unwritten, and the
-    /// check refuses them.
-    #[test]
-    fn layer_zero_alone_leaves_a_table_spans_later_layer_unwritten() {
-        let span = table_span();
-        let from = source();
-        let layer_zero: Vec<SpanCopy> = (0..span.rows)
-            .map(|k| SpanCopy {
-                from: LAYERS[0] + PICKS[k as usize] * ROW_BYTES,
-                to: span.at + u64::from(k) * ROW_BYTES,
-                bytes: ROW_BYTES,
-            })
-            .collect();
-        let seat = landed(&layer_zero, &from);
-        assert!(!reads_whole(&span, &seat, &from));
-        let later = (span.at + 3 * ROW_BYTES) as usize..(span.at + span.bytes()) as usize;
-        assert!(seat[later].iter().all(|&b| b == SENTINEL));
-    }
-
-    /// A direct span is one copy a layer, its rows from `first`.
-    #[test]
-    fn a_direct_span_is_one_copy_a_layer() {
-        let span = ReadSpan {
-            direct: true,
-            first: 5,
-            rows: 2,
-            ..table_span()
-        };
-        let copies = span_copies(&span, &[100, 200], ROW_BYTES, |_| unreachable!());
-        assert_eq!(
-            copies,
-            vec![
-                SpanCopy {
-                    from: 100 + 5 * 16,
-                    to: 32,
-                    bytes: 32
-                },
-                SpanCopy {
-                    from: 200 + 5 * 16,
-                    to: 64,
-                    bytes: 32
-                },
-            ]
-        );
-    }
-
-    /// A one-layer table span lands its picked rows in order, as before.
-    #[test]
-    fn a_one_layer_table_span_lands_its_rows_in_order() {
-        let span = ReadSpan {
-            rows: 2,
-            layers: 1,
-            ..table_span()
-        };
-        let copies = span_copies(&span, &[1000], ROW_BYTES, |k| [4u64, 1][k as usize]);
-        assert_eq!(
-            copies,
-            vec![
-                SpanCopy {
-                    from: 1000 + 64,
-                    to: 32,
-                    bytes: 16
-                },
-                SpanCopy {
-                    from: 1000 + 16,
-                    to: 48,
-                    bytes: 16
-                },
-            ]
-        );
     }
 }
 

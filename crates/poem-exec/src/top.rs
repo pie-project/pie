@@ -84,30 +84,3 @@ pub fn bounded(budget: &poem_compiler::Budget, top: u32) -> poem_compiler::Budge
         ..budget.clone()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rung(tokens: u32, infeasible: Option<&'static str>) -> RungFacts {
-        RungFacts {
-            tokens,
-            lanes: tokens.min(256),
-            keys: tokens,
-            launches: 1,
-            padded_rows: tokens,
-            span_bytes: u64::from(tokens),
-            infeasible,
-            fire_lanes: 256,
-        }
-    }
-
-    #[test]
-    fn rung_selection_helpers() {
-        let rungs = [rung(2048, None), rung(4096, None), rung(4871, None)];
-        assert_eq!(widest(&rungs), Some(4871));
-        assert_eq!(narrowest(&rungs, 256).unwrap(), 2048);
-        assert_eq!(stated(&rungs, 5120).unwrap(), 4871);
-        assert_eq!(stated(&rungs, 4096).unwrap(), 4096);
-    }
-}

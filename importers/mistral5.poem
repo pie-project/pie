@@ -1,0 +1,210 @@
+# How a release of the Mistral 5 family is read onto the program
+# `models/mistral5.poem` makes: Mistral's consolidated safetensors, each
+# sublayer of its pattern under `layers.<i>.` (a mixer's, and the
+# feed-forward after it under its own index, or, a MoE's, under its
+# mixer's), the tower under `vision_encoder.`. The routed experts are read
+# as released, MXFP4 codes beside their e8m0 exponents; a projection stored
+# bf16 beside an f32 `qscale_weight` (its MXFP8 block factors, one a 32 of
+# each row) is read as the MXFP8 values it is trained to: each element
+# rounded to e4m3 at its block's factor. The multi-token-prediction layer
+# (`mtp_*`) is not read. Each weight is read under its canonical name, the
+# path of its field in the model's state.
+
+load("../models/mistral5.poem", "config")
+load("./lib/codec.poem", "flattened", "notes_leaf", "read_expr", "read_tensor", "read_weight", "told")
+
+F32_ = raw(dtype.f32)
+BF16_ = raw(dtype.bf16)
+E4M3_ = raw(dtype.e4m3)
+
+def sublayers(pattern):
+    """Each block's mixer sublayer and its feed-forward's, None where it
+    has none."""
+    out = []
+    for i, ch in enumerate(pattern.elems()):
+        if ch in ["M", "*"]:
+            out.append([i, None])
+        else:
+            out[-1][1] = i
+    return out
+
+def mxfp8_snapped(b, name):
+    """The bf16 `name` rounded to the MXFP8 grid its `qscale_weight` states:
+    `e4m3(w / s) * s` (s a power of two, so exact at bf16)."""
+    scale = name[:-len(".weight")] + ".qscale_weight"
+    b.extend([
+        tensor(name + ".inv", src(scale).unary("recip"), F32_, internal = True),
+        tensor(name + ".codes", src(name).cast(F32_).scale_by(out(name + ".inv")).cast(E4M3_), E4M3_, internal = True),
+        tensor(name + ".f32", out(name + ".codes").cast(F32_), F32_, internal = True),
+    ])
+    return out(name + ".f32").scale_by(src(scale)).cast(BF16_)
+
+def proj(b, w, name, part = None):
+    """A projection stored bf16, beside its MXFP8 factors where it has
+    them."""
+    scale = name[:-len(".weight")] + ".qscale_weight"
+    if has(scale):
+        # Probed, the weight is noted by its bf16 values alone.
+        if not b.reads_weights:
+            read_expr(b, w, name, None, part = part)
+        else:
+            read_expr(b, w, [name, scale], lambda: mxfp8_snapped(b, name), part = part)
+    else:
+        read_weight(b, w, name, part = part)
+
+def f32(b, w, name):
+    """A small vector stored bf16 (or f32), held f32."""
+    read_expr(b, w, name, lambda: src(name).cast(F32_) if stored(name) != F32_ else src(name))
+
+def mxfp4_bank(b, w, stems):
+    """A routed bank from each expert's MXFP4 `*.weight` (`[rows, cols/2]`
+    u8, e2m1 pairs) beside its `[rows, cols/32]` u8 e8m0 `*.weight_scale`,
+    stacked on the leading axis."""
+    names = [stem + ".weight" for stem in stems]
+    if not b.reads_weights:
+        notes_leaf(b, w, names)
+        return
+    if w.dtype not in [dtype.mxfp4, dtype.mxfp4a8, dtype.mxfp4a8g32]:
+        fail("`{}`: the release's routed experts are MXFP4; this deployment reads them as {}".format(w.name, w.dtype))
+    rows, cols = w.shape[1], w.shape[2]
+    codes = []
+    scales = []
+    for stem in stems:
+        if stored(stem + ".weight") != raw(dtype.u8) or not has(stem + ".weight_scale"):
+            fail("`{}`: `{}.weight` is read as MXFP4 codes beside their `{}.weight_scale` exponents".format(w.name, stem, stem))
+        codes.append(src(stem + ".weight").transmute([1, rows, cols], encoding(dtype.mxfp4)))
+        scales.append(src(stem + ".weight_scale").transmute([1, rows, cols // 32], encoding(dtype.e8m0)))
+    b.extend([
+        tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
+        tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = scales_shape(w), scaling = w),
+    ])
+
+def read_port(b, x, n, stem):
+    """A branch's read, write and retention logits under `stem`."""
+    f32(b, x.read, n(stem + ".reader.read_logit"))
+    f32(b, x.write, n(stem + ".writer.write_logit"))
+    f32(b, x.retention, n(stem + ".writer.discount.retention_logit"))
+
+def read_gdp(b, g, n):
+    a = lambda leaf: n("attention." + leaf)
+    for w, leaf in [(g.q, "wq"), (g.k, "wk"), (g.v, "wv"), (g.gate, "wo_gate"), (g.decay, "w_decay"), (g.beta, "w_beta"), (g.o, "wo")]:
+        proj(b, w, a(leaf + ".weight"))
+    convs = [a(leaf + "_conv1d.weight") for leaf in ["q", "k", "v"]]
+    read_weight(b, g.conv.w, convs)
+    f32(b, g.a_log, a("decay.A_log"))
+    f32(b, g.dt_bias, a("decay.dt_bias"))
+    read_weight(b, g.norm, a("o_norm.weight"))
+
+def read_attention(b, x, n):
+    a = lambda leaf: n("attention." + leaf)
+    for w, leaf in [(x.q, "wq"), (x.k, "wk"), (x.v, "wv"), (x.o, "wo")]:
+        proj(b, w, a(leaf + ".weight"))
+    i = x.indexer
+    read_weight(b, i.q_norm.w, a("indexer.q_input_norm.weight"))
+    read_weight(b, i.q_norm.bias, a("indexer.q_input_norm.bias"))
+    proj(b, i.q, a("indexer.wq_b.weight"))
+    proj(b, i.k, a("indexer.wk.weight"))
+    read_weight(b, i.k_norm.w, a("indexer.k_norm.weight"))
+    read_weight(b, i.k_norm.bias, a("indexer.k_norm.bias"))
+    proj(b, i.weights, a("indexer.weights_proj.weight"))
+
+def read_moe(b, x, n):
+    f32(b, x.shortcut.read, n("shortcut_moe_reader.read_logit"))
+    read_weight(b, x.shortcut_norm.w, n("shortcut_moe_pre_norm.weight"))
+    r = x.routed
+    proj(b, r.router, n("gate.weight"))
+    read_tensor(b, r.bias, n("router_biases"))
+    proj(b, r.down_latent, n("routed_expert_down_proj.weight"))
+    read_weight(b, r.latent_norm.w, n("routed_expert_norm.weight"))
+    proj(b, r.up_latent, n("routed_expert_up_proj.weight"))
+    experts = r.up.shape[0]
+    mxfp4_bank(b, r.up, [n("experts.{}.w1".format(e)) for e in range(experts)])
+    mxfp4_bank(b, r.down, [n("experts.{}.w2".format(e)) for e in range(experts)])
+    proj(b, x.shared.up, n("shared_experts.w1.weight"))
+    proj(b, x.shared.down, n("shared_experts.w2.weight"))
+
+def tower_rows(name, heads, head_dim):
+    """`name`'s rows, each head's rotary pairs, stored interleaved, read as
+    halves (the tower turns its heads' halves)."""
+    half = head_dim // 2
+    rows = [h * head_dim + 2 * i + p for h in range(heads) for p in range(2) for i in range(half)]
+    return src(name).gather(0, rows)
+
+def read_tower(b, s, t):
+    """The tower under `vision_encoder.`, its merger and adapter beside it,
+    read as the part `vision`; `s.tower` None where the part is cut."""
+    v = getattr(s, "tower", None)
+    at = lambda path: None if v == None else _at(v, path)
+    tensor = lambda path, name: read_weight(b, at(path), name, part = "vision")
+    patch = "vision_encoder.patch_conv.weight"
+    read_expr(b, at("patch_conv"), patch, lambda: flattened(patch, v.patch_conv.shape), part = "vision")
+    tensor("ln_pre.w", "vision_encoder.ln_pre.weight")
+    tensor("proj_norm.w", "pre_mm_projector_norm.weight")
+    tensor("patch_merger", "patch_merger.merging_layer.weight")
+    tensor("linear_1", "vision_language_adapter.w_in.weight")
+    tensor("linear_2", "vision_language_adapter.w_out.weight")
+    for l in range(t.depth):
+        n = lambda leaf: "vision_encoder.transformer.layers.{}.{}".format(l, leaf)
+        p = lambda leaf: "blocks.{}.{}".format(l, leaf)
+        for leaf in ["wq", "wk"]:
+            name = n("attention.{}.weight".format(leaf))
+            read_expr(b, at(p(leaf[1])), name, lambda: tower_rows(name, t.heads, t.head_dim), part = "vision")
+        for path, name in [
+            ("attn_norm.w", "attention_norm.weight"),
+            ("v", "attention.wv.weight"),
+            ("o", "attention.wo.weight"),
+            ("ffn_norm.w", "ffn_norm.weight"),
+            ("mlp.gate", "feed_forward.w1.weight"),
+            ("mlp.down", "feed_forward.w2.weight"),
+            ("mlp.up", "feed_forward.w3.weight"),
+        ]:
+            tensor(p(path), n(name))
+
+def _at(x, path):
+    for part in path.split("."):
+        x = x[int(part)] if part.isdigit() else getattr(x, part)
+    return x
+
+def read_release(b, s, c):
+    read_weight(b, s.embed, "tok_embeddings.weight")
+    read_weight(b, s.head, "output.weight")
+    read_weight(b, s.final_norm.w, "norm.weight")
+    f32(b, s.readout.read, "wide_residual_readout.read_logit")
+    laid = sublayers(c.pattern)
+    for blk, (m, f) in zip(s.blocks, laid):
+        n = lambda leaf: "layers.{}.{}".format(m, leaf)
+        read_port(b, blk.mixer_port, n, "attention_connection")
+        read_weight(b, blk.mixer_norm.w, n("attention_norm.weight"))
+        if blk.gdp != None:
+            read_gdp(b, blk.gdp, n)
+        else:
+            read_attention(b, blk.attn, n)
+        if blk.ffn_port == None:
+            continue
+        # A MoE's tensors are under its mixer's index, a dense MLP's under
+        # its own.
+        at = m if has(n("ffn_norm.weight")) else f
+        nf = lambda leaf: "layers.{}.{}".format(at, leaf)
+        read_port(b, blk.ffn_port, nf, "ffn_connection")
+        read_weight(b, blk.ffn_norm.w, nf("ffn_norm.weight"))
+        if blk.mlp != None:
+            proj(b, blk.mlp.up, nf("ffn.ffn.w1.weight"))
+            proj(b, blk.mlp.down, nf("ffn.ffn.w2.weight"))
+        else:
+            read_moe(b, blk, nf)
+    t = getattr(c, "vision", None)
+    if t != None:
+        read_tower(b, s, t)
+
+def checkpoints(b, s, m):
+    """The format a Mistral 5 release is read in, onto the model `m`."""
+    b.read_tokenizer(s.tokenizer, ["tekken.json"])
+    c = config(**m.args)
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("tok_embeddings.weight") and has("wide_residual_readout.read_logit"),
+            extra = lambda b, s: read_release(b, s, c),
+        ),
+    ]

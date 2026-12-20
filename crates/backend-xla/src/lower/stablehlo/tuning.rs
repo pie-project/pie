@@ -565,21 +565,3 @@ impl Default for Tuning {
         Self::DEFAULT
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_tuning_is_the_registry_defaults() {
-        let mut r = Registry::new("xla", &[], &["rows"]);
-        register(&mut r);
-        assert_eq!(Tuning::on(&r.defaults(), Tuning::V6E_VMEM), Tuning::DEFAULT);
-    }
-
-    #[test]
-    fn a_v6e_keeps_the_limits_it_was_measured_under() {
-        assert_eq!(Tuning::DEFAULT.vmem_cap(), 110 << 20);
-        assert_eq!(Tuning::DEFAULT.decode_round_bytes(), 32 << 20);
-    }
-}

@@ -599,16 +599,18 @@ class ForwardPass:
         _wit(self.wit.readout, indices._wit(), what="readout")
         self._ports.append((Port.READOUT, indices))
 
-    def media(self, lane: int, spans: Sequence[Image | Audio]) -> None:
-        """Lane `lane`'s media span payloads, in placeholder order."""
+    def media(self, lane: int, spans: Sequence[tuple[int, Image | Audio]]) -> None:
+        """Lane `lane`'s media spans, each with the offset of its run's first
+        token among the lane's tokens: ascending, never overlapping."""
         wrapped = []
-        for s in spans:
+        for at, s in spans:
             if isinstance(s, Audio):
-                wrapped.append(_wit_forward.MediaSpan_Audio(s.handle))
+                span = _wit_forward.MediaSpan_Audio(s.handle)
             elif isinstance(s, Image):
-                wrapped.append(_wit_forward.MediaSpan_Image(s.handle))
+                span = _wit_forward.MediaSpan_Image(s.handle)
             else:
                 raise TypeError(f"media span must be media.Image or media.Audio, got {type(s).__name__}")
+            wrapped.append(_wit_forward.MediaAt(int(at), span))
         _wit(self.wit.media, int(lane), wrapped, what="media")
 
     def state(self, lanes: Sequence[WorkingSet], geom: StateGeometry | None = None) -> None:

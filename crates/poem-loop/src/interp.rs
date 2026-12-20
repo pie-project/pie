@@ -156,6 +156,7 @@ fn unary(op: Unary, x: V) -> V {
                 Unary::Tanh => x.tanh(),
                 Unary::Erf => erff(x),
                 Unary::Floor => x.floor(),
+                Unary::Atan => x.atan(),
                 Unary::Neg => -x,
                 Unary::Abs => x.abs(),
                 Unary::Sign => {
@@ -960,5 +961,22 @@ mod tests {
         for (i, (&got, &x)) in outs[1].iter().zip(&xs).enumerate() {
             assert_eq!(got, x.floor(), "floor({}) = {got}", xs[i]);
         }
+    }
+
+    #[test]
+    fn atan_is_the_host_s_arctangent() {
+        let xs = [-1e6f32, -300.0, -1.0, -0.3, 0.0, 0.3, 1.0, 300.0, 1e6];
+        let region = Region {
+            width: xs.len() as u32,
+            params: vec![Shape::Row],
+            ops: vec![Op::Unary(Unary::Atan, 0)],
+            results: vec![1],
+            rounds: vec![],
+        };
+        let outs = eval(&region, &[Arg::Row(xs.to_vec())]).expect("eval");
+        for (&got, &x) in outs[0].iter().zip(&xs) {
+            assert_eq!(got, x.atan(), "atan({x}) = {got}");
+        }
+        assert!((outs[0][8] - std::f32::consts::FRAC_PI_2).abs() <= 2e-6);
     }
 }

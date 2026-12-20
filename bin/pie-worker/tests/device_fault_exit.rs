@@ -38,7 +38,9 @@ controller = "{ctrl}"
 role = "decode"
 [model]
 name = "default"
-source = '{zt}'
+weights = '{zt}'
+arch = '{arch}'
+args = {{ {args} }}
 [runtime]
 cache_dir = '{cache}'
 [engine]
@@ -49,6 +51,16 @@ measure = false
 "#,
             ctrl = cluster.controller_addr,
             zt = zt.display(),
+            arch = common::arch_of(&zt).file,
+            args = common::arch_of(&zt)
+                .args
+                .iter()
+                .map(|(key, value)| match value {
+                    poem::Arg::Str(text) => format!("{key} = {text:?}"),
+                    other => format!("{key} = {other}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
             cache = home.path().display(),
         ),
     )

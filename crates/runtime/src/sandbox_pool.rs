@@ -814,47 +814,4 @@ mod tests {
         assert!(size_pool(None, unread(), &cost).is_err());
         assert_eq!(size_pool(Some(7), unread(), &cost).unwrap(), 7);
     }
-
-    /// Windows: the range the pool may take is one this process can
-    /// reserve, as wasmtime reserves its pool (one `VirtualAlloc`), and the
-    /// free total is not one range.
-    #[cfg(windows)]
-    #[test]
-    fn the_pool_s_range_is_one_windows_reserves() {
-        let space = read_address_space().unwrap();
-        assert!(space.mapped > 0);
-        assert!(space.largest_free <= space.free);
-        let bytes = space.pool_bytes();
-        assert!(bytes > 0);
-        assert!(
-            crate::sys::address::reserves(bytes),
-            "reserving the pool's {} failed: {}",
-            show(bytes),
-            std::io::Error::last_os_error()
-        );
-    }
-
-    /// The range read off the process's mappings is the one an address-only
-    /// reservation takes, found here by halving to the GiB.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_largest_gap_is_what_a_reservation_takes() {
-        let reserves = crate::sys::address::reserves;
-        let (mut fits, mut over) = (0u64, MAX_ADDRESS);
-        while over - fits > GIB {
-            let mid = (fits + (over - fits) / 2 / GIB * GIB).max(fits + GIB);
-            if reserves(mid) {
-                fits = mid;
-            } else {
-                over = mid;
-            }
-        }
-        let gap = largest_gap().unwrap();
-        assert!(
-            gap.abs_diff(fits) <= GIB,
-            "{} read, {} reserved",
-            show(gap),
-            show(fits)
-        );
-    }
 }

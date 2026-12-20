@@ -6,25 +6,30 @@
 <script type="module">
   import { Server } from "../../packages/javascript/server-web/dist/pie.mjs";
   import { registerLanguage } from "../../packages/javascript/server-web/src/languages.mjs";
+  import { packagesOf } from "./harness.mjs";
 
   const out = document.getElementById("out");
   const log = (s) => { out.textContent += s + "\n"; console.log(s); };
   const finish = (status) => window.__pie_done?.(status);
   const params = new URLSearchParams(location.search);
-  const model = params.get("model") ?? "models/tiny.wgpu.zt";
-  const config = { budget_device: "1GiB", measure: params.get("measure") !== "false" };
+  const model = params.get("model") ?? "models/tiny.zt";
+  const config = { budget_device: "2GiB", measure: params.get("measure") !== "false" };
+  // `arch` and `args` (JSON): the architecture the artifact was imported
+  // for; `packages` (JSON): the poem files it is served over.
+  if (params.get("arch")) config.arch = params.get("arch");
+  if (params.get("args")) config.args = JSON.parse(params.get("args"));
 
   try {
     // What `import "@pie-project/language-python"` does.
     registerLanguage("python", new URL("languages/python.wasm", location.href));
 
     const t0 = performance.now();
-    const server = await Server.start({ model, config, onProgress: (got, total) => { out.dataset.progress = `${got}/${total}`; } });
+    const server = await Server.start({ model, config, packages: await packagesOf(params), onProgress: (got, total) => { out.dataset.progress = `${got}/${total}`; } });
     log(`booted in ${(performance.now() - t0).toFixed(0)} ms: ${JSON.stringify(server.summary)}`);
     if (!server.running || server.url !== "pie://local") throw new Error(`running=${server.running} url=${server.url}`);
 
     // Named by its directory: `text-completion-py.py`.
-    const program = await server.install(new URL("../../inferlets/text-completion-py/main.py", location.href));
+    const program = await server.install(new URL("../../examples/text-completion-py/main.py", location.href));
     log(`installed ${program}`);
 
     const client = await server.connect();

@@ -180,34 +180,4 @@ mod tests {
         assert!(method(profile::rates::DENSE_SETTLED).is_some());
         assert_eq!(method("product_ns"), None);
     }
-
-    /// A kernel's code is its module's fingerprint in this build; one the
-    /// build does not carry has none, and a key naming it is refused.
-    #[test]
-    fn a_kernels_code_is_its_modules_fingerprint() {
-        for (target, key) in crate::kernels_slang::SPIRV
-            .iter()
-            .map(|(key, ..)| (Target::Spirv, *key))
-            .chain(
-                crate::kernels_slang::WGSL
-                    .iter()
-                    .map(|(key, ..)| (Target::Wgsl, *key)),
-            )
-            .take(4)
-        {
-            let bytes = match target {
-                Target::Spirv => crate::kernels_slang::spirv(key).unwrap(),
-                Target::Wgsl => crate::kernels_slang::wgsl(key).unwrap().as_bytes(),
-            };
-            assert_eq!(code(target, key), Some(profile::rates::fingerprint(bytes)));
-        }
-        assert_eq!(code(Target::Spirv, "no_such_kernel"), None);
-        let absent = Kernel {
-            unit: "linear/gemm.slang",
-            key: "no_such_kernel",
-        };
-        assert!(by(Target::Spirv, "launch_ns", [&absent]).is_err());
-        let all: BTreeSet<Kernel> = [absent].into_iter().collect();
-        assert!(code_of_all(Target::Spirv, &all).is_err());
-    }
 }

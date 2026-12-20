@@ -63,6 +63,12 @@ pub struct ProcessCtx {
     /// This context's count among those a shutdown waits to see torn down
     /// ([`super::teardown::all_torn_down`]).
     live: Option<super::teardown::Live>,
+    /// Where a served request's response goes, where this launch serves one.
+    serve_sink: Option<crate::inferlet::host::serve::ServeSink>,
+    /// Whether the served response's body stream is opened.
+    serve_opened: bool,
+    /// Whether the opened body stream was finished whole.
+    serve_finished: bool,
 }
 
 /// How a process's working sets key what they share.
@@ -112,7 +118,8 @@ impl WasiView for ProcessCtx {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PieHttpHooks {
-    network_allowed: bool,
+    /// `network_allowed_hosts`: a request goes only to an address it lets.
+    network: crate::inferlet::sandbox::NetworkPolicy,
     /// The process whose guest sends: it waits on the outside until the
     /// response comes back ([`crate::inferlet::process::away_while`]).
     pid: ProcessId,
@@ -121,12 +128,13 @@ pub struct PieHttpHooks {
 #[cfg(not(target_arch = "wasm32"))]
 impl WasiHttpHooks for PieHttpHooks {
     fn is_supported_scheme(&mut self, scheme: &http::uri::Scheme) -> bool {
-        self.network_allowed
+        self.network.allow
             && (*scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS)
     }
 
-    /// The default send, its response awaited as outside input: the
-    /// process's lanes leave the frame while the guest waits on it.
+    /// Sent to the addresses `network` let ([`super::outbound::send`]), its
+    /// response awaited as outside input: the process's lanes leave the
+    /// frame while the guest waits on it.
     fn send_request(
         &mut self,
         request: http::Request<wasmtime_wasi_http::WasiBody>,
@@ -145,11 +153,17 @@ impl WasiHttpHooks for PieHttpHooks {
     > {
         _ = fut;
         let pid = self.pid;
+        let network = self.network.clone();
         Box::new(async move {
             use http_body_util::BodyExt;
+            let lookup = |host: String, port: u16| async move {
+                tokio::net::lookup_host((host, port))
+                    .await
+                    .map(Iterator::collect)
+            };
             let (response, io) = crate::inferlet::process::away_while(
                 pid,
-                wasmtime_wasi_http::default_send_request(request, options),
+                super::outbound::send(network, lookup, request, options),
             )
             .await?;
             Ok((
@@ -249,7 +263,7 @@ impl ProcessCtx {
             http_ctx: WasiHttpCtx::new(),
             #[cfg(not(target_arch = "wasm32"))]
             http_hooks: PieHttpHooks {
-                network_allowed: policy.network.allow,
+                network: policy.network.clone(),
                 pid: id,
             },
             scratch_dir,
@@ -272,6 +286,9 @@ impl ProcessCtx {
             cached_tokens: 0,
             keying: None,
             live: Some(super::teardown::Live::new()),
+            serve_sink: None,
+            serve_opened: false,
+            serve_finished: false,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),
@@ -354,6 +371,36 @@ impl ProcessCtx {
 
     pub(crate) fn keying(&self) -> Option<&Keying> {
         self.keying.as_ref()
+    }
+
+    /// Gives this launch the request it serves's response sink.
+    pub(crate) fn set_serve_sink(&mut self, sink: crate::inferlet::host::serve::ServeSink) {
+        self.serve_sink = Some(sink);
+    }
+
+    /// The sink of the response this launch serves, where it serves one.
+    pub(crate) fn serve_sink(&self) -> Option<&crate::inferlet::host::serve::ServeSink> {
+        self.serve_sink.as_ref()
+    }
+
+    /// Whether the served response's body stream is opened: its head went out.
+    pub(crate) fn serve_opened(&self) -> bool {
+        self.serve_opened
+    }
+
+    /// Whether the opened body stream was finished whole.
+    pub(crate) fn serve_finished(&self) -> bool {
+        self.serve_finished
+    }
+
+    /// Marks the opened body stream finished whole.
+    pub(crate) fn finish_serve_stream(&mut self) {
+        self.serve_finished = true;
+    }
+
+    /// Marks the served response's body stream opened: false where it was.
+    pub(crate) fn open_serve_stream(&mut self) -> bool {
+        !std::mem::replace(&mut self.serve_opened, true)
     }
 
     pub(crate) fn set_props(&mut self, props: client::Props) {

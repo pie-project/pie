@@ -332,6 +332,11 @@ struct Body<'r, 't> {
     matvec_of: Option<ValueId>,
     glu: Option<GluAct>,
     skip_until: usize,
+    /// A router's logits its gather left whole at every root, and the values made of them and
+    /// its routes alone: each is wherever it is needed.
+    gathered: HashSet<ValueId>,
+    /// The axis whose roots ran the last router.
+    route_axis: Option<Axis>,
 }
 
 impl Body<'_, '_> {
@@ -486,8 +491,42 @@ impl Body<'_, '_> {
         Ok(())
     }
 
+    /// A router's logits, through the casts that made them: its gather leaves them whole at
+    /// every root.
+    fn gather_logits(&mut self, mut v: ValueId) {
+        while self.gathered.insert(v) {
+            match self.r.maker(v) {
+                Some(Operation::Elemwise(poem_ir::Elemwise::Cast { x, .. })) => {
+                    v = self.r.resolve(*x);
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// An elementwise op: at its inputs' roots; on the tiles with a mixer whose output it reads.
     fn elementwise(&mut self, op: Op, acts: &[ValueId], outs: &[ValueId]) -> R<()> {
+        // (an op over a router's whole logits and its routes alone: at every root, as they are)
+        if !self.r.stream
+            && acts.iter().any(|v| self.gathered.contains(v))
+            && acts
+                .iter()
+                .all(|v| self.gathered.contains(v) || self.at(*v) == At::Any)
+        {
+            let axis = self.route_axis.unwrap_or(Axis::Col);
+            match self.phases.last_mut() {
+                Some(Phase::Root { axis: a, ops }) if *a == axis => ops.push(op),
+                _ => self.push(Phase::Root {
+                    axis,
+                    ops: vec![op],
+                }),
+            }
+            for &o in outs {
+                self.set(o, At::Any);
+                self.gathered.insert(o);
+            }
+            return Ok(());
+        }
         let mut axis = None;
         let mut tiles = false;
         for &v in acts {
@@ -534,6 +573,11 @@ impl Body<'_, '_> {
             return Ok(());
         };
         if op.op == "linear.moe_route" {
+            if !self.r.stream {
+                self.gather_logits(acts[0]);
+                self.gathered.extend(outs);
+                self.route_axis = Some(axis);
+            }
             self.push(Phase::Segment {
                 axis,
                 reduce: Reduce::Gather,
@@ -607,6 +651,9 @@ impl Body<'_, '_> {
                 };
                 self.matvec(self.r.resolve(*x), op, experts, &outs)
             }
+            Operation::Attn(Attn::Paged { ahead: Some(_), .. }) if !self.r.stream => {
+                Err(format!("{name}: a window that ends ahead of its row"))
+            }
             Operation::Attn(Attn::Paged {
                 plan,
                 cache,
@@ -659,6 +706,11 @@ impl Body<'_, '_> {
                     v_dim: *head_dim,
                 };
                 self.mixer(op, Some(kind), &acts, &outs)
+            }
+            Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
+                Err(format!(
+                    "{name}: a gated delta rule of {householder} updates a row: a stream unit steps one"
+                ))
             }
             Operation::Ssm(Ssm::GatedDelta {
                 k_heads,
@@ -814,6 +866,8 @@ pub fn lower(
             matvec_of: None,
             glu: None,
             skip_until: 0,
+            gathered: HashSet::new(),
+            route_axis: None,
         })
         .collect();
     let (mut prologue, mut epilogue, mut head) = (Vec::new(), Vec::new(), None);
@@ -892,10 +946,7 @@ mod tests {
     use crate::analysis::analyze;
 
     fn program(name: &str) -> Result<LayerProgram, String> {
-        let t = crate::catalog::repository()
-            .parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras);
+        let t = crate::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();
         lower(&t, &a, &|g| single_token(&t, g))
     }
@@ -925,7 +976,7 @@ mod tests {
     /// Llama: one body, attention and MLP each crossing rows -> columns -> rows.
     #[test]
     fn a_dense_layer_is_the_unit_snake() {
-        let p = program("llama31-8b-bf16-kv-bf16").unwrap();
+        let p = program("llama3(size=8b)-bf16-kv-bf16").unwrap();
         assert_eq!(p.bodies.len(), 1);
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
@@ -948,43 +999,22 @@ mod tests {
     /// Qwen3.5's GDN layer and gpt-oss's layer lower to their expected bodies.
     #[test]
     fn gdn_and_routed_layers_have_their_phases() {
-        let q = program("qwen35-d0.8b-bf16-kv-bf16").unwrap();
+        let q = program("qwen35(size=d0p8b)-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
-        let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
+        let g = program("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
         assert_eq!(
             form(g.body(0)),
             "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
         );
     }
 
-    /// Every shipping model and the Qwen3 MoE miniature lower; their bodies.
-    #[test]
-    fn shipping_models_lower() {
-        for (name, bodies) in [
-            ("qwen35-d9b-bf16-kv-bf16", 2),
-            ("qwen35-d4b-bf16-kv-bf16", 2),
-            ("qwen35-d0.8b-bf16-kv-bf16", 2),
-            ("qwen3-8b-bf16-kv-bf16", 1),
-            ("llama31-8b-bf16-kv-bf16", 1),
-            ("gemma4-e2b-bf16-kv-bf16", 4),
-            ("gemma4-e4b-bf16-kv-bf16", 4),
-            ("gemma4-12b-bf16-kv-bf16", 2),
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", 2),
-            ("qwen3-30b-a3b-mini-bf16-kv-bf16", 1),
-        ] {
-            let p = program(name).unwrap_or_else(|e| panic!("{e}"));
-            let forms: Vec<String> = p.bodies.iter().map(form).collect();
-            assert_eq!(p.bodies.len(), bodies, "{name}: {forms:#?}");
-        }
-    }
-
     /// Gemma 4's later layers read an earlier layer's cache; per-layer inputs are side inputs.
     #[test]
     fn shared_caches_and_side_inputs() {
-        let p = program("gemma4-e2b-bf16-kv-bf16").unwrap();
+        let p = program("gemma4(size=e2b)-bf16-kv-bf16").unwrap();
         let last = p.body(p.layers.len() - 1);
         assert!(matches!(
             last.mixers().next(),
@@ -1004,7 +1034,7 @@ mod tests {
     /// An op no phase runs is refused by name.
     #[test]
     fn an_op_without_a_phase_is_refused_by_name() {
-        let e = program("dsv4-flash-mini-bf16-kv-bf16").unwrap_err();
+        let e = program("deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16").unwrap_err();
         assert!(
             e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"

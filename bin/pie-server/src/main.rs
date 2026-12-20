@@ -29,9 +29,8 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// Model path (`.zt` serving artifact or local checkpoint directory).
-    /// Optional when `--config <path>` is provided.
-    model: Option<String>,
+    #[command(flatten)]
+    model: daemon::ModelArgs,
 
     /// Client HTTP/WebSocket listen address (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -77,7 +76,10 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            model: self.model.clone(),
+            weights: self.model.weights.clone(),
+            arch: self.model.arch.clone(),
+            args: self.model.args.clone(),
+            driver: self.model.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -117,7 +119,7 @@ fn build_config(
         raw_config,
         config_path,
         common,
-        "`pie-server` requires `<model>` or `--config <path>`",
+        "`pie-server` requires `--weights <model.zt>` or `--config <path>`",
     )?;
     cfg.validate()?;
     Ok(cfg)
@@ -182,6 +184,7 @@ async fn run_async(
             listen: client_listen,
             worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             controller: ctrl_addr.clone(),
+            advertise: None,
         },
         control_link,
     )
@@ -278,7 +281,7 @@ mod tests {
     #[test]
     fn build_config_synthesizes_and_applies_overrides() {
         let common = CommonOverrides {
-            model: Some("/tmp/qwen3.zt".into()),
+            weights: Some("/tmp/qwen3.zt".into()),
             listen: Some("127.0.0.1:18080".parse().unwrap()),
             engine: Some("cpu".into()),
             devices: vec!["cpu:0".into()],
@@ -289,33 +292,78 @@ mod tests {
         };
         let cfg = build_config("", None, &common).expect("valid config");
         assert_eq!(cfg.server.listen, "127.0.0.1:18080".parse().unwrap());
-        assert_eq!(cfg.model.source, "/tmp/qwen3.zt");
+        assert_eq!(cfg.model.weights, "/tmp/qwen3.zt");
+        assert_eq!(cfg.model.name, "qwen3");
         assert_eq!(cfg.engine.max_context, Some(2048));
         assert!(!cfg.engine.measure);
     }
 
     #[test]
-    fn build_config_requires_model_or_config_file() {
+    fn build_config_requires_weights_or_config_file() {
         let err = build_config("", None, &CommonOverrides::default()).unwrap_err();
         assert!(
             err.to_string()
-                .contains("requires `<model>` or `--config <path>`")
+                .contains("requires `--weights <model.zt>` or `--config <path>`"),
+            "{err}"
         );
     }
 
     #[test]
-    fn build_config_composes_partial_toml_with_cli_model_and_engine() {
-        let common = CommonOverrides {
-            model: Some("/tmp/qwen3.zt".into()),
-            engine: Some("cpu".into()),
-            ..Default::default()
-        };
-        let partial = "[runtime]\ncache_dir = \"/tmp/isolated-cache\"\n";
-        let cfg = build_config(partial, None, &common).expect("merged partial config");
-        assert_eq!(cfg.model.source, "/tmp/qwen3.zt");
+    fn an_arch_its_args_and_weights_serve_a_program() {
+        let cli = Cli::try_parse_from([
+            "pie-server",
+            "--arch",
+            "qwen35.poem",
+            "-a",
+            "size=d0p8b",
+            "--arg",
+            "layers=2",
+            "-a",
+            "vision=false",
+            "--weights",
+            "/tmp/qwen35-0.8b.zt",
+            "--driver",
+            "chatml.wasm",
+        ])
+        .unwrap();
+        let cfg = build_config("", None, &cli.common_overrides()).expect("valid config");
+        assert_eq!(cfg.model.weights, "/tmp/qwen35-0.8b.zt");
+        assert_eq!(cfg.model.name, "qwen35");
+        let arch = cfg.model.arch().unwrap();
+        assert_eq!(arch.file, "qwen35.poem");
+        assert_eq!(arch.args.to_string(), "layers=2 size=d0p8b vision=false");
+        assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
+        // `-a` and `--driver` win over the file's; its other keys and
+        // routes stand.
+        let cli = Cli::try_parse_from([
+            "pie-server",
+            "--weights",
+            "m.zt",
+            "-a",
+            "size=4b",
+            "--driver",
+            "./mine.wasm",
+        ])
+        .unwrap();
+        let file = "[model]\nname = \"mine\"\nweights = \"x.zt\"\narch = \"qwen35.poem\"\n\
+                    args = { size = \"d0p8b\", kv_dtype = \"e4m3\" }\n\
+                    [routes]\n\"/\" = \"chatml.wasm\"\n\"/v1/embeddings\" = \"embed.wasm\"\n";
+        let cfg = build_config(file, None, &cli.common_overrides()).expect("valid config");
+        assert_eq!(cfg.model.weights, "m.zt");
+        assert_eq!(cfg.model.name, "mine");
         assert_eq!(
-            cfg.runtime.cache_dir.as_deref(),
-            Some(Path::new("/tmp/isolated-cache"))
+            cfg.model.arch().unwrap().args.to_string(),
+            "kv_dtype=e4m3 size=4b"
         );
+        assert_eq!(cfg.routes["/"].driver(), "./mine.wasm");
+        assert_eq!(cfg.routes["/v1/embeddings"].driver(), "embed.wasm");
+        // A malformed or repeated argument is refused.
+        for bad in [["-a", "size"], ["-a", "=4b"]] {
+            let cli =
+                Cli::try_parse_from(["pie-server", "--weights", "m.zt", bad[0], bad[1]]).unwrap();
+            assert!(build_config("", None, &cli.common_overrides()).is_err());
+        }
+        // The positional forms are gone.
+        assert!(Cli::try_parse_from(["pie-server", "qwen35(size=d0p8b)", "/tmp/w"]).is_err());
     }
 }

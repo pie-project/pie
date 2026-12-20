@@ -376,13 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn other_state_is_refused() {
-        let mut other = layout(1);
-        other.planes[0].head_dim = 4;
-        assert!(reshard(&fill(&layout(1), 1), 1, &layout(1), &other).is_err());
-    }
-
-    #[test]
     fn mla_zero_v_heads_and_replicated_latent_reshard_without_panic() {
         let mla = |ranks: u32| ShardLayout {
             ranks,

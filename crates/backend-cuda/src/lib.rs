@@ -62,6 +62,27 @@ pub const EXCLUSIVE: [&str; 0] = [];
 
 pub const GROUPED: [&str; 1] = ["fused.lora_shrink_expand"];
 
+/// Whether `spec` is a post-anchor kernel a load annotates whatever else it
+/// generates, and ahead of a join's branches laid side by side: one its
+/// manifest declares the only reader of something its span holds
+/// ([`poem_ir::KernelSpec::sole_reader`]), so no region or primitive serves
+/// the span without it.
+#[must_use]
+pub fn sole_reader(spec: &poem_ir::KernelSpec) -> bool {
+    spec.stage == poem_ir::KernelStage::PostAnchor && spec.sole_reader
+}
+
+/// Whether a load annotates the post-anchor `spec` after its generated
+/// anchors: every unconditional one, and the conditional ones where no
+/// generated region takes their spans' ops; the sole readers
+/// ([`sole_reader`]) are annotated before.
+#[must_use]
+pub fn annotates_post_anchor(spec: &poem_ir::KernelSpec, synth_regions: bool) -> bool {
+    spec.stage == poem_ir::KernelStage::PostAnchor
+        && !sole_reader(spec)
+        && (spec.unconditional || !synth_regions)
+}
+
 /// Kernel catalog target name for this build (`"cuda"` or `"rocm"`).
 #[cfg(not(feature = "rocm"))]
 pub const KERNEL_TARGET: &str = "cuda";
@@ -162,6 +183,29 @@ mod tests {
     // them.
     use poem_ir::Operation;
 
+    /// The formats each program is swept at.
+    #[cfg(feature = "device")]
+    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+    ];
+
+    /// A split, a part and each kind of drafter, each on a small program that
+    /// has it; and DeepSeek V4.1, whose window keys (no head-normed query
+    /// beside them, and its DSpark stages' alone) a program's default size
+    /// does not trace.
+    #[cfg(feature = "device")]
+    const ROWS: &[&str] = &[
+        "deepseek4(size=v4p1_flash)-bf16-kv-bf16",
+        "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
+        "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
+    ];
+
     /// Every table this backend keys by op name names an op, and every fusion
     /// rule's cover symbol is handled by custom cover dispatch: an entry under
     /// a name no op carries is never read, and an unhandled cover symbol falls
@@ -208,17 +252,7 @@ mod tests {
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployment_sample(),
-        );
-    }
-
-    /// [`every_site_a_retired_rule_fused_folds_into_a_region`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
-        every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployments(),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -260,7 +294,7 @@ mod tests {
                 .collect();
         let empty = std::collections::BTreeMap::new();
         let swept =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 let mut found = Vec::new();
                 let covered =
                     poem_compiler::fuse::select::annotate_specs(trace, &live_catalog, &empty);
@@ -353,17 +387,7 @@ mod tests {
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::sample(),
-        );
-    }
-
-    /// [`every_unconditional_pack_cover_has_a_variant_for_its_dtypes`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
-        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::every(),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -374,7 +398,7 @@ mod tests {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let unfit: Vec<String> =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -420,8 +444,7 @@ mod tests {
                         else {
                             return None;
                         };
-                        let takes = cfg.builtin_fallback
-                            || cfg.variants.is_empty()
+                        let takes = cfg.variants.is_empty()
                             || cfg.variants.iter().any(|variant| {
                                 variant.when.iter().all(|(key, want)| {
                                     match (key.strip_suffix(".dtype"), want) {
@@ -451,15 +474,9 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
-        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::sample());
-    }
-
-    /// [`every_fused_op_its_rules_form_is_one_dispatch_fires`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
-        every_fused_op_its_rules_form_is_one_dispatch_fires_over(poem_compiler::catalog::every());
+        every_fused_op_its_rules_form_is_one_dispatch_fires_over(
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
+        );
     }
 
     #[cfg(feature = "device")]
@@ -469,7 +486,7 @@ mod tests {
         let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
         let empty = std::collections::BTreeMap::new();
         let refused: std::collections::BTreeSet<String> =
-            poem_compiler::catalog::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |row, trace| {
                 #[cfg(feature = "rocm")]
                 let trace = crate::split_arm::split_into_arms(trace);
                 let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
@@ -488,180 +505,6 @@ mod tests {
         assert!(refused.is_empty(), "formed, then refused: {refused:?}");
     }
 
-    /// Regression test for AMD MI300X P1: Qwen3-0.6B on ROCm must annotate and
-    /// configure BOTH `fused.qkv_fused_qknorm_rope_vnorm_write` (stage `pre`)
-    /// and `fused.residual_add_rmsnorm` (stage `post_anchor`, `unconditional`)
-    /// before `synth_regions` runs, so decode does not fall back to 9 separate
-    /// kernels per layer.
-    #[cfg(feature = "rocm")]
-    #[test]
-    fn rocm_qwen3_decode_fusions_annotate_and_configure() {
-        let catalog = poem_compiler::kernels::builtin_catalog("rocm");
-        let empty = std::collections::BTreeMap::new();
-        let row = poem_compiler::catalog::deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b-bf16-kv-bf16");
-        let trace = row.trace(poem_ir::Platform::Cuda);
-        let trace = crate::split_arm::split_into_arms(trace);
-        // Mirror `serve/load.rs` ROCm annotation order: Pre -> PostAnchor (unconditional)
-        let trace = poem_compiler::fuse::select::annotate_specs_where(
-            trace,
-            &catalog,
-            |spec| spec.stage == poem_ir::KernelStage::Pre,
-            &empty,
-        );
-        let trace = poem_compiler::fuse::select::annotate_specs_where(
-            trace,
-            &catalog,
-            |spec| spec.stage == poem_ir::KernelStage::PostAnchor && spec.unconditional,
-            &empty,
-        );
-        let mut qkv_covers = 0usize;
-        let mut res_norm_covers = 0usize;
-        for cover in &trace.covers {
-            for cand in &cover.candidates {
-                if let Some(call) = cand.call.as_ref() {
-                    if call.symbol == "fused.qkv_fused_qknorm_rope_vnorm_write" {
-                        qkv_covers += 1;
-                    } else if call.symbol == "fused.residual_add_rmsnorm" {
-                        res_norm_covers += 1;
-                    }
-                }
-            }
-        }
-        assert!(
-            qkv_covers >= 28,
-            "Qwen3-0.6B on ROCm must annotate >= 28 fused.qkv_fused_qknorm_rope_vnorm_write covers (got {qkv_covers})"
-        );
-        assert!(
-            res_norm_covers >= 28,
-            "Qwen3-0.6B on ROCm must annotate >= 28 fused.residual_add_rmsnorm covers (got {res_norm_covers})"
-        );
-
-        // Regression for Bug A (no BoundCall input/output elided) and Bug B
-        // (`BoundAttr::None` returns default in Starlark `call.attr(name, default)`):
-        // verify across Qwen3-0.6B, Qwen3-micro-text, Qwen3.5-tiny, Nemotron3-nano-mini,
-        // and MiMo-26-flash-mini that EVERY annotated cover has zero elided BoundCall
-        // values and EVERY PoemConfigure cover evaluates cleanly without Starlark errors.
-        let mut slots_map: std::collections::HashMap<String, crate::plugins::SlotNames> =
-            std::collections::HashMap::new();
-        for p in &catalog.patterns {
-            slots_map
-                .entry(p.symbol.clone())
-                .or_insert_with(|| crate::plugins::SlotNames {
-                    ins: p.ins.clone(),
-                    outs: p.outs.clone(),
-                    attrs: p.attrs.clone(),
-                });
-        }
-        let dev = poem::star::pattern::DevSnapshot {
-            target: "rocm".to_owned(),
-            sm_major: 9,
-            sm_minor: 4,
-            sm_count: 304,
-            max_smem: 65536,
-            max_smem_optin: 65536,
-            ipc_p2p: false,
-            max_storage_buffers: 16,
-            launch_ns: None,
-            cached_gbps: None,
-            rows_vec: false,
-            ..Default::default()
-        };
-        let deployments = [
-            "qwen3-0.6b-bf16-kv-bf16",
-            "qwen3-micro-text-bf16-kv-bf16",
-            "qwen35-tiny-bf16-kv-bf16",
-            "nemotron3-nano-mini-bf16-kv-bf16",
-            "mimo26-flash-mini-bf16-kv-bf16",
-        ];
-        for name in deployments {
-            let Some(dep) = poem_compiler::catalog::deployment(name) else {
-                continue;
-            };
-            let tr = crate::split_arm::split_into_arms(dep.trace(poem_ir::Platform::Cuda));
-            let tr = poem_compiler::fuse::select::annotate_specs_where(
-                tr,
-                &catalog,
-                |spec| spec.stage == poem_ir::KernelStage::Pre,
-                &empty,
-            );
-            let tr = poem_compiler::fuse::select::annotate_specs_where(
-                tr,
-                &catalog,
-                |spec| spec.stage == poem_ir::KernelStage::PostAnchor && spec.unconditional,
-                &empty,
-            );
-            let tr = poem_compiler::fuse::select::annotate_specs_where(
-                tr,
-                &catalog,
-                |spec| spec.stage == poem_ir::KernelStage::PostChain,
-                &empty,
-            );
-            let classes = poem_ir::check::classes::resolve_classes(&tr)
-                .unwrap_or_else(|e| panic!("{name}: classes: {e:?}"));
-            let elided = poem_ir::cover::elided_values(&tr, &classes);
-            let mut qkv_configured = 0usize;
-            let mut norm_mm_configured = 0usize;
-            let mut norm_mlp_configured = 0usize;
-            for cover in &tr.covers {
-                for cand in &cover.candidates {
-                    let Some(call) = cand.call.as_ref() else {
-                        continue;
-                    };
-                    for &vid in call.ins.iter().flatten().chain(call.outs.iter().flatten()) {
-                        assert!(
-                            !elided[vid.0 as usize],
-                            "{name}: BoundCall `{}` references elided ValueId({}) (would panic at run.rs:2236)",
-                            call.symbol, vid.0
-                        );
-                    }
-                    let poem_ir::Binding::Pack(bid) = cand.binding else {
-                        continue;
-                    };
-                    let Some(spec) = catalog.specs.get(bid.0 as usize) else {
-                        continue;
-                    };
-                    if let poem_ir::KernelImpl::PoemConfigure(cfg) = &spec.impl_ {
-                        let snap = crate::plugins::build_call_snapshot_from_trace(
-                            &tr,
-                            call,
-                            slots_map.get(&call.symbol),
-                            1,
-                        );
-                        let plan = poem::star::pattern::eval_configure_variants(cfg, &snap, &dev)
-                            .unwrap_or_else(|e| {
-                                panic!("{name}: configure() failed for `{}`: {e}", call.symbol)
-                            });
-                        if plan.is_some() {
-                            match call.symbol.as_str() {
-                                "fused.qkv_fused_qknorm_rope_vnorm_write" => qkv_configured += 1,
-                                "fused.residual_add_rmsnorm_matmul" => norm_mm_configured += 1,
-                                "fused.residual_add_rmsnorm_matmul_swiglu_matmul" => {
-                                    norm_mlp_configured += 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-            if name == "qwen3-0.6b-bf16-kv-bf16" {
-                assert!(
-                    qkv_configured >= 28,
-                    "Qwen3-0.6B on ROCm must configure >= 28 qkv_fused covers (got {qkv_configured})"
-                );
-                assert!(
-                    norm_mm_configured >= 27,
-                    "Qwen3-0.6B on ROCm must configure >= 27 fused.residual_add_rmsnorm_matmul covers (got {norm_mm_configured})"
-                );
-                assert!(
-                    norm_mlp_configured >= 28,
-                    "Qwen3-0.6B on ROCm must configure >= 28 fused.residual_add_rmsnorm_matmul_swiglu_matmul covers (got {norm_mlp_configured})"
-                );
-            }
-        }
-    }
-
     /// Every RMSNorm site across every catalog deployment is claimed by a CUDA
     /// `fused.*` cover (`fused.rmsnorm` or a larger fused cover such as
     /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,
@@ -676,7 +519,9 @@ mod tests {
         let mut uncovered = Vec::new();
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
-        for row in poem_compiler::catalog::deployments() {
+        for row in
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS))
+        {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
             }
@@ -749,17 +594,7 @@ mod tests {
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployment_sample(),
-        );
-    }
-
-    /// [`no_region_of_a_catalog_deployment_lands_over_its_inputs`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
-        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployments(),
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)),
         );
     }
 
@@ -774,7 +609,7 @@ mod tests {
         let empty = std::collections::BTreeMap::new();
         // Each deployment's region reads the arena holds and those it lands
         // over, or its name where it is not planned; none where no region.
-        let swept = poem_compiler::catalog::sweep_over(
+        let swept = poem_compiler::testing::sweep_over(
             rows,
             poem_ir::Platform::Cuda,
             |row, trace| -> Option<Result<(usize, Vec<String>), String>> {

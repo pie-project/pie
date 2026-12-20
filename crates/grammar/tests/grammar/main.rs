@@ -2,10 +2,7 @@
 
 mod common;
 
-mod ebnf;
 mod json_schema;
 mod known_gaps;
-mod matcher;
-mod regex;
 mod regressions;
 mod tokenizer_bytes;

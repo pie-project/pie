@@ -391,13 +391,16 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         });
         if let Some(rows) = readout {
             let rows = geometry::value_as_u32(&rows);
-            for (lane, span) in req.lanes.iter_mut().zip(resolved_qo_indptr.windows(2)) {
-                let local: Vec<u32> = rows
-                    .iter()
-                    .filter(|&&row| row >= span[0] && row < span[1])
-                    .map(|&row| row - span[0])
-                    .collect();
-                lane.readout = ::engine::Readout::Rows(local);
+            let by_lane = match geometry::readout_by_lane(&rows, &resolved_qo_indptr) {
+                Ok(by_lane) => by_lane,
+                Err(why) => {
+                    let reason = format!("pipeline: device-geometry readout: {why}");
+                    record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
+                    return Ok(Err(reason));
+                }
+            };
+            for (lane, rows) in req.lanes.iter_mut().zip(by_lane) {
+                lane.readout = ::engine::Readout::Rows(rows);
             }
         }
     }

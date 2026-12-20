@@ -8,11 +8,13 @@ use half::bf16;
 
 use std::collections::HashSet;
 
+#[cfg(feature = "import")]
 use super::iq_grid;
 use super::{Progress, Residency};
 use crate::codec::cast::{Elements, cast_elements, decode_values, encode_values};
 use crate::codec::e8m0::exp2_e8m0;
 use crate::codec::fp8::f32_to_fp8_e4m3;
+#[cfg(feature = "import")]
 use crate::codec::mlx::mlx_affine_group_params_bits;
 use crate::codec::mxfp4::encode_mxfp4_group;
 use crate::codec::rows::{EncodeOperand, encode_rows, fp8_block_grid};
@@ -695,11 +697,13 @@ fn mxfp4_scale(e: u8) -> f32 {
     }
 }
 
+#[cfg(feature = "import")]
 fn iq_sign_byte(index: u8) -> u8 {
     let index = index & 0x7f;
     index | (((index.count_ones() & 1) as u8) << 7)
 }
 
+#[cfg(feature = "import")]
 fn iq_signed(value: f32, signs: u8, bit: usize) -> f32 {
     if (signs >> bit) & 1 == 1 {
         -value
@@ -708,6 +712,7 @@ fn iq_signed(value: f32, signs: u8, bit: usize) -> f32 {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_xxs_block_into(block: &[u8; 66], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     for group in 0..8 {
@@ -727,6 +732,7 @@ fn decode_gguf_iq2_xxs_block_into(block: &[u8; 66], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_xs_block_into(block: &[u8; 74], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let scales = &block[66..74];
@@ -744,6 +750,7 @@ fn decode_gguf_iq2_xs_block_into(block: &[u8; 74], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq2_s_block_into(block: &[u8; 82], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..34];
@@ -763,6 +770,7 @@ fn decode_gguf_iq2_s_block_into(block: &[u8; 82], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq3_xxs_block_into(block: &[u8; 98], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..66];
@@ -782,6 +790,7 @@ fn decode_gguf_iq3_xxs_block_into(block: &[u8; 98], values: &mut [f32; 256]) {
     }
 }
 
+#[cfg(feature = "import")]
 fn decode_gguf_iq3_s_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
     let qs = &block[2..66];
@@ -880,30 +889,35 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2Xxs => {
             decode_gguf_iq2_xxs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2Xs => {
             decode_gguf_iq2_xs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq2S => {
             decode_gguf_iq2_s_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq3Xxs => {
             decode_gguf_iq3_xxs_block_into(
                 block.try_into().expect(bad),
                 values.try_into().expect(bad),
             );
         }
+        #[cfg(feature = "import")]
         QuantScheme::GgufIq3S => {
             decode_gguf_iq3_s_block_into(
                 block.try_into().expect(bad),
@@ -913,8 +927,93 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
         QuantScheme::Ptq1_0 => {
             values.copy_from_slice(&crate::codec::ptq1_0::decode_block(block));
         }
+        QuantScheme::GgufTq1_0 => crate::codec::tq1_0::decode_block_into(block, values),
+        #[cfg(not(feature = "import"))]
+        scheme @ (QuantScheme::GgufIq2Xxs
+        | QuantScheme::GgufIq2Xs
+        | QuantScheme::GgufIq2S
+        | QuantScheme::GgufIq3Xxs
+        | QuantScheme::GgufIq3S) => {
+            unreachable!("{scheme:?} is a GGUF code `ztensor import` reads; no `.zt` stores it")
+        }
         other => unreachable!("{other:?} reports no GGUF block layout"),
     }
+}
+
+/// `bytes`, whole `in_bytes` blocks, mapped block for block into
+/// `out_bytes` blocks by `run` (given a run of source blocks and the output
+/// they land in), across the host's threads where there are many.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope; off wasm32 threads are the host's"
+)]
+fn par_blocks(
+    bytes: &[u8],
+    in_bytes: usize,
+    out_bytes: usize,
+    run: impl Fn(&[u8], &mut [u8]) + Sync,
+) -> Vec<u8> {
+    let blocks = bytes.len() / in_bytes;
+    let mut out = vec![0u8; blocks * out_bytes];
+    let workers = if blocks < (1 << 15) {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(blocks)
+    };
+    if workers <= 1 {
+        run(bytes, &mut out);
+        return out;
+    }
+    let per_worker = blocks.div_ceil(workers);
+    let run = &run;
+    std::thread::scope(|scope| {
+        let mut rest = &mut out[..];
+        let mut start = 0usize;
+        while start < blocks {
+            let count = per_worker.min(blocks - start);
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(count * out_bytes);
+            rest = tail;
+            let source = &bytes[start * in_bytes..(start + count) * in_bytes];
+            scope.spawn(move || run(source, chunk));
+            start += count;
+        }
+    });
+    out
+}
+
+/// `bytes`, whole blocks of `transform.from`, landed as the blocks of
+/// `transform.to` holding the same weights.
+fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
+    let (Some(from), Some(to)) = (transform.from, transform.to) else {
+        return Err(invalid("host Transcode names no source and target scheme"));
+    };
+    let Some(transcode) = from.transcode_to(to) else {
+        return Err(invalid(format!(
+            "host Transcode lands no {from:?} block as {to:?}"
+        )));
+    };
+    if !bytes.len().is_multiple_of(transcode.in_bytes) {
+        return Err(invalid(format!(
+            "host Transcode read {} bytes, not whole {}-byte {from:?} blocks",
+            bytes.len(),
+            transcode.in_bytes
+        )));
+    }
+    Ok(par_blocks(
+        bytes,
+        transcode.in_bytes,
+        transcode.out_bytes,
+        |source: &[u8], chunk: &mut [u8]| {
+            for (block, out) in source
+                .chunks_exact(transcode.in_bytes)
+                .zip(chunk.chunks_exact_mut(transcode.out_bytes))
+            {
+                (transcode.block)(block, out);
+            }
+        },
+    ))
 }
 
 impl Walk<'_, '_> {
@@ -1312,6 +1411,7 @@ impl Walk<'_, '_> {
                     op.run(&mut out)?;
                     out
                 }
+                TileMapKind::Sum => self.sum_bytes(source, inputs, &input, &transform)?,
                 TileMapKind::Gather => permute(
                     &input,
                     transform
@@ -1322,10 +1422,20 @@ impl Walk<'_, '_> {
                 TileMapKind::Decode => {
                     self.decode_bytes(outputs.first().copied(), &input, &transform)?
                 }
+                TileMapKind::Transcode => transcode_bytes(&input, &transform)?,
                 TileMapKind::Repack => {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?
                 }
+                #[cfg(not(feature = "import"))]
+                TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
+                    return Err(Error::Unsupported(
+                        "quantizing to affine 4-bit codes is `ztensor import`'s; a `.zt` \
+                         stores the codes"
+                            .into(),
+                    ));
+                }
+                #[cfg(feature = "import")]
                 TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
                     let written =
                         self.encode_mlx_affine_u4(&input, source, inputs, outputs, &transform)?;
@@ -1346,11 +1456,6 @@ impl Walk<'_, '_> {
                         max_tile_bytes,
                     );
                 }
-                other => {
-                    return Err(invalid(format!(
-                        "host storage executor does not implement {other:?} transforms"
-                    )));
-                }
             }
         };
         let tile = if max_tile_bytes == 0 {
@@ -1360,7 +1465,12 @@ impl Walk<'_, '_> {
         };
         if let Some(dest) = dest {
             let source_stride = source.map(|source| &source.stride).unwrap_or(&dest.stride);
-            if kind == TileMapKind::Cast {
+            // A cast re-encodes, a sum reduces and a transcode lands other
+            // bytes than it reads: the output is the destination's size.
+            if matches!(
+                kind,
+                TileMapKind::Cast | TileMapKind::Sum | TileMapKind::Transcode
+            ) {
                 let _ = source_stride;
                 require_cast_output_fits(output.len(), &dest.stride)?;
             } else if transform.scale_blocks.is_empty()
@@ -1677,6 +1787,40 @@ impl Walk<'_, '_> {
                 | RepackLayout::AwqU4Zeros
                 | RepackLayout::GptqU4Codes
                 | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
+                RepackLayout::Bicubic { from } => {
+                    let batch = spec.batch as usize;
+                    let width = if from == DType::F32 { 4 } else { 2 };
+                    if bytes.len() != batch * rows * cols * width {
+                        return Err(invalid(format!(
+                            "Bicubic Repack reads {batch} planes of {rows} x {cols} {from:?} \
+                             from a {}-byte operand",
+                            bytes.len()
+                        )));
+                    }
+                    let values: Vec<f32> = match from {
+                        DType::F32 => (bytes.as_chunks::<4>().0.iter())
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect(),
+                        DType::Bf16 => (bytes.as_chunks::<2>().0.iter())
+                            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+                            .collect(),
+                        DType::F16 => (bytes.as_chunks::<2>().0.iter())
+                            .map(|b| half::f16::from_le_bytes(*b).to_f32())
+                            .collect(),
+                        other => {
+                            return Err(invalid(format!(
+                                "Bicubic Repack reads planes of {other:?}, not of a float"
+                            )));
+                        }
+                    };
+                    let out = crate::bicubic::resize(
+                        &values,
+                        batch,
+                        [rows, cols],
+                        [target_rows, target_cols],
+                    );
+                    Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
+                }
                 RepackLayout::Transposed => {
                     let count = rows * cols;
                     if count == 0 || !bytes.len().is_multiple_of(count) {
@@ -1882,6 +2026,7 @@ impl Walk<'_, '_> {
         })
     }
 
+    #[cfg(feature = "import")]
     fn encode_mlx_affine_u4(
         &self,
         bytes: &[u8],
@@ -1985,6 +2130,30 @@ impl Walk<'_, '_> {
         ])
     }
 
+    /// The input summed over the spec's axes, accumulated in f32 in the
+    /// input's row-major order, each summed axis kept at extent 1.
+    fn sum_bytes(
+        &self,
+        source: Option<&SourceExtent>,
+        inputs: &[BufferId],
+        bytes: &[u8],
+        transform: &TransformSpec,
+    ) -> Result<Vec<u8>, Error> {
+        let dtype = if let Some(source) = source {
+            self.source_dtype(source.tensor_id)?
+        } else if let Some(input) = inputs.first() {
+            self.buffer_dtype(*input)?
+        } else {
+            return Err(invalid("host Sum requires a source or input buffer"));
+        };
+        let spec = transform
+            .sum
+            .as_ref()
+            .ok_or_else(|| invalid("a Sum transform names no axes"))?;
+        let values = decode_values(bytes, dtype)?;
+        encode_values(&summed(&values, spec)?, DType::F32)
+    }
+
     fn cast_bytes(
         &self,
         source: Option<&SourceExtent>,
@@ -2076,10 +2245,6 @@ impl Walk<'_, '_> {
         Ok(out)
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "available_parallelism is Err on wasm32, so one worker: the serial branch returns before the scope; off wasm32 (the host build poem-compiler's build script needs) threads are the host's"
-    )]
     fn decode_bytes(
         &self,
         output: Option<BufferId>,
@@ -2108,46 +2273,24 @@ impl Walk<'_, '_> {
                 bytes.len()
             )));
         }
-        let blocks = bytes.len() / block_bytes;
         let out_bytes = elements * 2;
-        let mut out = vec![0u8; blocks * out_bytes];
-        let workers = if blocks < (1 << 15) {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .min(blocks)
-        };
-        let decode_run = |source: &[u8], chunk: &mut [u8]| {
-            let mut values = vec![0.0f32; elements];
-            for (block, out) in source
-                .chunks_exact(block_bytes)
-                .zip(chunk.chunks_exact_mut(out_bytes))
-            {
-                decode_gguf_block_into(scheme, block, &mut values);
-                for (value, le) in values.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
-                    le.copy_from_slice(&bf16::from_f32(*value).to_bits().to_le_bytes());
+        Ok(par_blocks(
+            bytes,
+            block_bytes,
+            out_bytes,
+            |source: &[u8], chunk: &mut [u8]| {
+                let mut values = vec![0.0f32; elements];
+                for (block, out) in source
+                    .chunks_exact(block_bytes)
+                    .zip(chunk.chunks_exact_mut(out_bytes))
+                {
+                    decode_gguf_block_into(scheme, block, &mut values);
+                    for (value, le) in values.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
+                        le.copy_from_slice(&bf16::from_f32(*value).to_bits().to_le_bytes());
+                    }
                 }
-            }
-        };
-        if workers <= 1 {
-            decode_run(bytes, &mut out);
-            return Ok(out);
-        }
-        let per_worker = blocks.div_ceil(workers);
-        std::thread::scope(|scope| {
-            let mut out_rest = &mut out[..];
-            let mut start = 0usize;
-            while start < blocks {
-                let count = per_worker.min(blocks - start);
-                let (chunk, rest) = std::mem::take(&mut out_rest).split_at_mut(count * out_bytes);
-                out_rest = rest;
-                let source = &bytes[start * block_bytes..(start + count) * block_bytes];
-                scope.spawn(move || decode_run(source, chunk));
-                start += count;
-            }
-        });
-        Ok(out)
+            },
+        ))
     }
 
     fn encode_bytes(
@@ -2791,4 +2934,43 @@ fn checked_usize_i64(value: i64) -> Result<usize, Error> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Contract(message.into())
+}
+
+/// `values` (row-major, of `spec.shape`) summed over `spec.axes`, in f32.
+fn summed(values: &[f64], spec: &crate::plan::SumSpec) -> Result<Vec<f64>, Error> {
+    let shape: Vec<usize> = spec
+        .shape
+        .iter()
+        .map(|&d| usize::try_from(d).map_err(|_| invalid("a Sum's shape has a negative extent")))
+        .collect::<Result<_, _>>()?;
+    if shape.iter().product::<usize>() != values.len() {
+        return Err(invalid(format!(
+            "a Sum over {:?} reads {} elements",
+            spec.shape,
+            values.len()
+        )));
+    }
+    let mut out_shape = shape.clone();
+    for &axis in &spec.axes {
+        *out_shape
+            .get_mut(axis as usize)
+            .ok_or_else(|| invalid(format!("a Sum over axis {axis} of {:?}", spec.shape)))? = 1;
+    }
+    let mut sums = vec![0f32; out_shape.iter().product()];
+    let mut index = vec![0usize; shape.len()];
+    for &value in values {
+        let mut at = 0;
+        for (d, &i) in index.iter().enumerate() {
+            at = at * out_shape[d] + if out_shape[d] == 1 { 0 } else { i };
+        }
+        sums[at] += value as f32;
+        for d in (0..shape.len()).rev() {
+            index[d] += 1;
+            if index[d] < shape[d] {
+                break;
+            }
+            index[d] = 0;
+        }
+    }
+    Ok(sums.into_iter().map(f64::from).collect())
 }

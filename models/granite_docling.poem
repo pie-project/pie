@@ -1,114 +1,67 @@
-# Granite-Docling-v2 2B: IBM's scaled GQA document VLM (`ibm-granite/granite-docling-v2-2b`)
-# with embedding/residual/attention/logit multipliers, SigLIP-27L vision tower
-# with 3 DeepStack mergers (`[8, 16, 24]`), and 3-layer MTP speculative drafter.
+# Granite-Docling-v2 (`ibm-granite/granite-docling-v2-2b`) as a family:
+# `def model(size, ...)` is the program its arguments name (`-a size=2b`),
+# `granite_docling(c)` the model of dimensions `c`. IBM's scaled GQA
+# document VLM (embedding, residual, attention and logit multipliers), a
+# SigLIP vision tower (the part `vision`), and an MTP draft head of
+# `c.mtp_layers` layers (the part `mtp`). A still is one 512-pixel tile: its
+# blocks land with a fixed sine-cosine table of their places in it, and the
+# tower's DeepStack taps are added to the still's rows after the first
+# decoder layers, one each. Its weights state no dtype: the deployment's
+# precisions hold them; imported to a target, the table, the tower and the
+# draft head stay at the compute dtype. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by `importers/granite_docling.poem`.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("raw", stop = ["<|end_of_text|>", "<|end_of_role|>"])
-TOKENIZER = tokenizer(
-    markers = [["<|end_of_text|>"]],
-    parts = {"vision": [["<fake_token_around_image>", "<image>"]]},
+# Granite's tokenizer: byte-level BPE (GPT-2's split), its added tokens past
+# the merges' vocabulary; the markers text and stills are framed with
+# pinned where the release spells them.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 133800,
+    specials = {
+        "<|pad|>": 100256,
+        "<|end_of_text|>": 100257,
+        "<|start_of_role|>": 100264,
+        "<|end_of_role|>": 100265,
+        "<fake_token_around_image>": 100328,
+        "<global-img>": 100333,
+        "<image>": 100337,
+        "<end_of_utterance>": 101279,
+    },
 )
 
-SPECS = [
-    spec(
-        "granite-docling-v2-2b",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "granite_docling",
-        layers = 24,
-        vocab = 133800,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"]),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        parts = ["vision"],
-        drafters = ["mtp"],
-        hidden = 2048,
-        inter = 8192,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 128,
-        theta = 10000000.0,
-        eps = 1e-5,
-        embed_scale = 12.0,
-        residual_scale = 0.22,
-        attn_scale = 0.0078125,
-        logits_scaling = 8.0,
-        mtp_layers = 3,
-        vision = struct(
-            hidden = 1152,
-            inter = 4304,
-            heads = 16,
-            depth = 27,
-            patch = 16,
-            grid_side = 32,
-            merge = 2,
-            deepstack = [8, 16, 24],
-            eps = 1e-6,
-        ),
-    ),
-    spec(
-        "granite-docling-v2-2b-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "granite_docling",
-        layers = 4,
-        vocab = 32768,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16, parts = ["vision"], drafter = "mtp"),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        parts = ["vision"],
-        drafters = ["mtp"],
-        hidden = 2048,
-        inter = 4096,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 128,
-        theta = 10000000.0,
-        eps = 1e-5,
-        embed_scale = 12.0,
-        residual_scale = 0.22,
-        attn_scale = 0.0078125,
-        logits_scaling = 8.0,
-        mtp_layers = 1,
-        vision = struct(
-            hidden = 1152,
-            inter = 4304,
-            heads = 16,
-            depth = 4,
-            patch = 16,
-            grid_side = 16,
-            merge = 2,
-            deepstack = [1, 2, 3],
-            eps = 1e-6,
-        ),
-    ),
-]
+PATCH = 16
+MERGE = 2
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
 
-# Submodules: SigLIP vision block, DeepStack merger, pixel-unshuffle connector,
-# scaled GQA attention, SwiGLU MLP, Granite decoder layer, and MTP drafter.
+# How a still is cut: into 16x16 patches in 2x2 merge blocks, normalized
+# by CLIP's mean and deviation.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = False,
+    mean = MEAN,
+    std = STD,
+)
 
-def vision_block(th, ti, heads, eps, dt):
+def vision_block(th, ti, heads, eps):
     head_dim = th // heads
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     s = struct(
-        norm1 = layernorm(th, dt, eps = eps),
-        q_proj = linear(th, th, dt, bias = dt),
-        k_proj = linear(th, th, dt, bias = dt),
-        v_proj = linear(th, th, dt, bias = dt),
-        out_proj = linear(th, th, dt, bias = dt),
-        norm2 = layernorm(th, dt, eps = eps),
-        fc1 = linear(th, ti, dt, bias = dt),
-        fc2 = linear(ti, th, dt, bias = dt),
+        norm1 = layernorm(th, eps = eps),
+        q_proj = linear(th, th, bias = True, group = "tower"),
+        k_proj = linear(th, th, bias = True, group = "tower"),
+        v_proj = linear(th, th, bias = True, group = "tower"),
+        out_proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
     )
 
     def forward(s, y, segments):
@@ -119,68 +72,80 @@ def vision_block(th, ti, heads, eps, dt):
 
     return module(s, forward)
 
-def deepstack_merger(merged, out, eps, dt):
+def deepstack_merger(merged, out):
     s = struct(
-        norm = layernorm(merged, dt, eps = eps),
-        linear_1 = linear(merged, out, dt, bias = dt),
-        linear_2 = linear(out, out, dt, bias = dt),
+        norm = layernorm(merged, eps = 1e-5),
+        linear_1 = linear(merged, out, bias = True, group = "tower"),
+        linear_2 = linear(out, out, bias = True, group = "tower"),
     )
 
     def forward(s, folded):
-        return s.linear_2(ops.elemwise.gelu(s.linear_1(s.norm(folded)), True))
+        return s.linear_2(ops.elemwise.gelu(s.linear_1(s.norm(folded)), False))
 
     return module(s, forward)
 
-def vision_tower(v, out, dt):
+def tile_positions(grid, dim):
+    """The fixed sine-cosine embedding of each block's place in its tile,
+    `[blocks, dim]` f32: the sine and cosine of its column, then of its row,
+    a quarter of `dim` each, at the frequencies `10000^(-k / (dim / 4))`."""
+    # Each block at its first patch's place: merged in bf16, which holds a
+    # tile's places exactly (no f32 row merge is bound).
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    places = ops.gather.merge_rows(ops.gather.concat_cols([ph, pw]).cast(dtype.bf16), MERGE)
+    row, col, _ = ops.gather.split_cols(places.cast(dtype.f32), [1, 1, 2 * MERGE * MERGE - 2])
+    quarter = dim // 4
+    cols = iota_like(row, dim)
+    # ln(10000) over a quarter's width.
+    freq = ((cols % quarter) * (-9.210340371976184 / quarter)).exp()
+    angle = cols.ge(2 * quarter).select(freq * (row * (1.0 / MERGE)), freq * (col * (1.0 / MERGE)))
+    return (cols % (2 * quarter)).ge(quarter).select(angle.cos(), angle.sin())
+
+def vision_tower(v, out):
     th = v.hidden
-    patch_width = 3 * v.patch * v.patch
+    patch_width = 3 * PATCH * PATCH
     positions = v.grid_side * v.grid_side
-    merged = v.merge * v.merge * th
+    merged = MERGE * MERGE * th
     s = struct(
-        patch_embed = linear(patch_width, th, dt, bias = dt),
-        pos_embed = weight([positions, th], dt),
-        blocks = [vision_block(th, v.inter, v.heads, v.eps, dt) for _ in range(v.depth)],
-        deepstack = [deepstack_merger(merged, out, v.eps, dt) for _ in range(len(v.deepstack))],
-        post_norm = layernorm(th, dt, eps = v.eps),
-        ln_in = layernorm(th, dt, eps = v.eps),
-        coarse_proj = linear(merged, out, dt),
-        ln_mid = layernorm(out, dt, eps = v.eps),
-        mlp_fc2 = linear(out, out, dt),
-        ln_out = layernorm(out, dt, eps = v.eps),
+        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        deepstack = [deepstack_merger(merged, out) for _ in range(len(v.deepstack))],
+        post_norm = layernorm(th, eps = v.eps),
+        ln_in = layernorm(th, eps = 1e-5),
+        coarse_proj = linear(merged, out, group = "tower"),
+        ln_mid = layernorm(out, eps = 1e-5),
+        mlp_fc2 = linear(out, out, group = "tower"),
+        ln_out = layernorm(out, eps = 1e-5),
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(patch_width), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
         ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
-        ds_sum = None
+        stacked = []
         for idx, b in enumerate(s.blocks):
             y = b(y, segments)
-            if idx + 1 in v.deepstack:
-                mi = v.deepstack.index(idx + 1)
-                feat = s.deepstack[mi](ops.gather.merge_rows(y, v.merge))
-                ds_sum = feat if ds_sum == None else residual_add(feat, ds_sum)
-        y = s.ln_in(s.post_norm(y))
-        folded = ops.gather.merge_rows(y, v.merge)
-        h = s.ln_mid(s.coarse_proj(folded))
-        out_v = s.ln_out(s.mlp_fc2(ops.elemwise.gelu(h, True)))
-        return residual_add(out_v, ds_sum) if ds_sum != None else out_v
+            if idx in v.deepstack:
+                stacked.append(s.deepstack[v.deepstack.index(idx)](ops.gather.merge_rows(y, MERGE)))
+        h = s.coarse_proj(ops.gather.merge_rows(s.ln_in(s.post_norm(y)), MERGE))
+        h = residual_add(tile_positions(grid, out).cast(h.dtype), h)
+        return (s.ln_out(s.mlp_fc2(ops.elemwise.gelu(s.ln_mid(h), False))), stacked)
 
     return module(s, forward)
 
-def attention(c, proj_dt, kv_dt, adapted = False):
+def attention(c, adapted = False, group = None):
     hd = c.head_dim
     sm_scale = f32(c.attn_scale)
-    o_proj = linear(c.q_heads * hd, c.hidden, proj_dt)
+    o_proj = linear(c.q_heads * hd, c.hidden, group = group)
     s = struct(
-        q_proj = linear(c.hidden, c.q_heads * hd, proj_dt),
-        k_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
-        v_proj = linear(c.hidden, c.kv_heads * hd, proj_dt),
+        q_proj = linear(c.hidden, c.q_heads * hd, group = group),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = group),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = group),
         o_proj = lora(o_proj) if adapted else o_proj,
-        kv = state([tokens, 2, c.kv_heads, hd], kv_dt),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -192,12 +157,12 @@ def attention(c, proj_dt, kv_dt, adapted = False):
 
     return module(s, forward)
 
-def decoder_layer(c, proj_dt, kv_dt):
+def decoder_layer(c):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, proj_dt, kv_dt, adapted = True),
+        attn = attention(c, adapted = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, proj_dt),
+        mlp = swiglu(c.hidden, c.inter),
     )
 
     def forward(s, y, inputs, positions):
@@ -209,15 +174,15 @@ def decoder_layer(c, proj_dt, kv_dt):
 
     return module(s, forward)
 
-def mtp_layer(c, proj_dt, kv_dt):
+def mtp_layer(c):
     s = struct(
         enorm = rmsnorm(c.hidden, eps = c.eps),
         hnorm = rmsnorm(c.hidden, eps = c.eps),
-        eh_proj = linear(2 * c.hidden, c.hidden, proj_dt),
+        eh_proj = linear(2 * c.hidden, c.hidden, group = "mtp"),
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c, proj_dt, kv_dt),
+        attn = attention(c, group = "mtp"),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, proj_dt),
+        mlp = swiglu(c.hidden, c.inter, group = "mtp"),
         post_norm = rmsnorm(c.hidden, eps = c.eps),
     )
 
@@ -231,34 +196,38 @@ def mtp_layer(c, proj_dt, kv_dt):
 
     return module(s, forward)
 
-# Root model: Granite-Docling-v2.
-
-def model(c, deploy):
-    r = roles(deploy, "proj")
-    proj_dt = r.proj
-    dense_dt = dtype.bf16 if proj_dt == dtype.u4g64 else proj_dt
-    n_layers = deploy.layers or c.layers
-    build_tower = ("vision" in deploy.parts) and c.vision != None
-    has_mtp = deploy.drafter == "mtp" and c.mtp_layers > 0
-
+def granite_docling(c, layers = None, drafter = None):
+    """The Granite-Docling model of dimensions `c`, `layers` deep
+    (`c.layers` if none): its vision tower the part `vision`, and its MTP
+    head the part `mtp` where `drafter` names it (`"mtp"`), none where it
+    names none."""
+    if drafter not in [None, "mtp"]:
+        fail("Granite-Docling drafts by its MTP head (`mtp`) alone, not `{}`".format(drafter))
+    layers = layers or c.layers
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense_dt),
-        layers = [decoder_layer(c, proj_dt, deploy.kv) for _ in range(n_layers)],
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [decoder_layer(c) for _ in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tower = vision_tower(c.vision, c.hidden, dense_dt) if build_tower else None,
-        mtp = [mtp_layer(c, dense_dt, deploy.kv) for _ in range(c.mtp_layers)] if has_mtp else None,
+        tower = vision_tower(c.vision, c.hidden),
+        mtp = [mtp_layer(c) for _ in range(c.mtp_layers)] if drafter == "mtp" else None,
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
-        towered = s.tower(inputs) if s.tower != None else None
-        emb = ops.elemwise.scale(c.embed_scale, s.embed(inputs.tokens()))
-        y = emb
+        towered, stacked = s.tower(inputs) if s.tower != None else (None, [])
+        # The multiplier scales the stills' rows too: they land first.
+        y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        emb = ops.elemwise.scale(c.embed_scale, y)
+        y = emb
         positions = inputs.positions()
-        for layer in s.layers:
+        for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions)
+            if l < len(stacked):
+                zero = ops.elemwise.scale(0.0, y).on(fact.media)
+                y = residual_add(ops.gather.scatter_live_rows(stacked[l], inputs.patch_routes(), zero).everywhere(), y)
         normed = s.final_norm(y)
         x = ops.gather.rows(normed, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed)
@@ -270,126 +239,56 @@ def model(c, deploy):
             mx = ops.gather.rows(mh, inputs.readout_rows())
             output("draft_logits", ops.elemwise.scale(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
-    return module(s, forward)
+    # Imported to `target`: the trunk's projections at the target; the table,
+    # the tower and the draft head at the compute dtype.
+    def precisions(target):
+        held = {"table": compute(target), "tower": compute(target)}
+        if drafter == "mtp":
+            held["mtp"] = compute(target)
+        return held
 
-# Domain metadata: vision framing and resize bounds.
+    return program(
+        s,
+        forward,
+        drafting = ["mtp"],
+        parts = {"vision": "tower", "mtp": "mtp"} if drafter == "mtp" else {"vision": "tower"},
+        media = {"vision": IMAGE},
+        precisions = precisions,
+    )
 
-def media(c, deploy):
-    """How a still is spoken: framed to multiples of `patch * merge`, cut into
-    16x16 patches in 2x2 merge blocks, framed with `<fake_token_around_image>`
-    around `<image>` placeholders."""
-    if "vision" not in deploy.parts or c.vision == None:
-        return None
-    patch, merge = c.vision.patch, c.vision.merge
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Granite-Docling-v2 2B (`ibm-granite/granite-docling-v2-2b`), its vision tower and its MTP draft head parts a deployment may serve without.
+    "2b": struct(
+        vocab = 133800,
+        hidden = 2048,
+        layers = 24,
+        q_heads = 16,
+        kv_heads = 4,
+        head_dim = 128,
+        inter = 8192,
+        theta = 10000000.0,
+        eps = 1e-5,
+        embed_scale = 12.0,
+        residual_scale = 0.22,
+        attn_scale = 0.0078125,
+        logits_scaling = 8.0,
+        mtp_layers = 3,
+        vision = struct(hidden = 1152, inter = 4304, heads = 16, depth = 27, grid_side = 32, deepstack = [8, 16, 24], eps = 1e-6),
+    ),
+}
 
-    def smart_resize(h, w, factor, min_pixels, max_pixels):
-        long, short = max(h, w), min(h, w)
-        if short <= 0 or long > 200 * short:
-            fail("a {} x {} image has an aspect ratio past 200".format(h, w))
-        round_f = lambda x: int(x / factor + 0.5) * factor
-        floor_f = lambda x: int(x / factor) * factor
-        ceil_f = lambda x: (int(x / factor) + (1 if x > int(x / factor) * factor else 0)) * factor
-        h_bar, w_bar = round_f(h), round_f(w)
-        if h_bar * w_bar > max_pixels:
-            beta = sqrt(h * w / max_pixels)
-            h_bar, w_bar = max(floor_f(h / beta), factor), max(floor_f(w / beta), factor)
-        elif h_bar * w_bar < min_pixels:
-            beta = sqrt(min_pixels / (h * w))
-            h_bar, w_bar = ceil_f(h * beta), ceil_f(w * beta)
-        return (h_bar, w_bar)
+def config(size = "2b", drafter = None, layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Granite-Docling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return c
 
-    return struct(image = struct(
-        patch = patch,
-        block = merge,
-        mrope = False,
-        prefix = "<fake_token_around_image>",
-        placeholder = "<image>",
-        suffix = "<fake_token_around_image>",
-        frame = lambda h, w, budget: smart_resize(h, w, patch * merge, 65536, 8388608),
-    ))
-
-# How a Granite-Docling-v2 checkpoint is laid out (Hugging Face).
-
-def checkpoints(m):
-    c = m.spec
-    states = {
-        "hidden_size": c.hidden,
-        "num_hidden_layers": len(m.layers),
-        "num_attention_heads": c.q_heads,
-        "num_key_value_heads": c.kv_heads,
-    }
-
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        reads.read(m.embed, "model.text_model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.text_model.norm.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.text_model.layers.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.attn.q_proj, n("self_attn.q_proj.weight"))
-            reads.read(w.attn.k_proj, n("self_attn.k_proj.weight"))
-            reads.read(w.attn.v_proj, n("self_attn.v_proj.weight"))
-            reads.read(w.attn.o_proj, n("self_attn.o_proj.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-        if m.tower != None:
-            t = m.tower
-            p = lambda leaf: "model.vision_model." + leaf
-            reads.read_expr(t.patch_embed.w, src(p("embeddings.patch_embedding.weight")).transmute(t.patch_embed.w.shape, stored(p("embeddings.patch_embedding.weight"))))
-            reads.read(t.patch_embed.bias, p("embeddings.patch_embedding.bias"))
-            reads.read(t.pos_embed, p("embeddings.position_embedding.weight"))
-            for i, b in enumerate(t.blocks):
-                bn = lambda leaf: p("encoder.layers.{}.{}".format(i, leaf))
-                read_ln(reads, b.norm1, bn("layer_norm1"))
-                read_b(reads, b.q_proj, bn("self_attn.q_proj"))
-                read_b(reads, b.k_proj, bn("self_attn.k_proj"))
-                read_b(reads, b.v_proj, bn("self_attn.v_proj"))
-                read_b(reads, b.out_proj, bn("self_attn.out_proj"))
-                read_ln(reads, b.norm2, bn("layer_norm2"))
-                read_b(reads, b.fc1, bn("mlp.fc1"))
-                read_b(reads, b.fc2, bn("mlp.fc2"))
-            for i, dm in enumerate(t.deepstack):
-                dn = lambda leaf: p("connector.coarse.deepstack_mergers.{}.{}".format(i, leaf))
-                read_ln(reads, dm.norm, dn("layer_norm"))
-                read_b(reads, dm.linear_1, dn("linear_1"))
-                read_b(reads, dm.linear_2, dn("linear_2"))
-            read_ln(reads, t.post_norm, p("post_layernorm"))
-            read_ln(reads, t.ln_in, p("connector.ln_in"))
-            reads.read(t.coarse_proj, p("connector.coarse.projection.weight"))
-            read_ln(reads, t.ln_mid, p("connector.ln_mid"))
-            reads.read(t.mlp_fc2, p("connector.mlp_fc2.weight"))
-            read_ln(reads, t.ln_out, p("connector.ln_out"))
-        if m.mtp != None:
-            for i, ml in enumerate(m.mtp):
-                mn = lambda leaf: "mtp.layers.{}.{}".format(i, leaf)
-                reads.read(ml.enorm.w, mn("enorm.weight"))
-                reads.read(ml.hnorm.w, mn("hnorm.weight"))
-                reads.read(ml.eh_proj, mn("eh_proj.weight"))
-                reads.read(ml.attn_norm.w, mn("input_layernorm.weight"))
-                reads.read(ml.attn.q_proj, mn("self_attn.q_proj.weight"))
-                reads.read(ml.attn.k_proj, mn("self_attn.k_proj.weight"))
-                reads.read(ml.attn.v_proj, mn("self_attn.v_proj.weight"))
-                reads.read(ml.attn.o_proj, mn("self_attn.o_proj.weight"))
-                reads.read(ml.mlp_norm.w, mn("post_attention_layernorm.weight"))
-                reads.read(ml.mlp.gate, mn("mlp.gate_proj.weight"))
-                reads.read(ml.mlp.up, mn("mlp.up_proj.weight"))
-                reads.read(ml.mlp.down, mn("mlp.down_proj.weight"))
-                reads.read(ml.post_norm.w, mn("post_norm.weight"))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.text_model.embed_tokens.weight") and has("model.vision_model.connector.coarse.projection.weight"),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "2b", drafter = None, layers = None, kv_dtype = None, **overrides):
+    """Granite-Docling of the size `size` names (`SIZES`), drafting by its
+    MTP head where `drafter` names it (`"mtp"`), by none where it names none,
+    `layers` deep where given (a miniature reading its checkpoint's first
+    ones), its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return granite_docling(config(size = size, drafter = drafter, layers = layers, kv_dtype = kv_dtype, **overrides), drafter = drafter)

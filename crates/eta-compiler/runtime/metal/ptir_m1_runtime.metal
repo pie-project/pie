@@ -1534,6 +1534,7 @@ struct M4Rows {
   const device bfloat* logits;
   const device uint* row_indices;
   uint row_base;
+  const device uint* region_refs;
 };
 
 

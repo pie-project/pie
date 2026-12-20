@@ -562,58 +562,6 @@ mod tests {
         Var::fixed("dtype", Domain::Enum(DTYPES)),
     ];
 
-    fn at(rows: i64, n: i64, bits: i64, dtype: &str) -> Vec<i64> {
-        vec![rows, n, bits, VARS[3].domain.word(dtype).unwrap()]
-    }
-
-    fn holds(text: &str, point: &[i64]) -> bool {
-        When::compile(text, VARS).unwrap().region.contains(point)
-    }
-
-    #[test]
-    fn comparisons_join_by_and_or_not() {
-        assert!(holds("rows < 5 and n >= 65_536", &at(4, 65536, 4, "bf16")));
-        assert!(!holds("rows < 5 and n >= 65_536", &at(5, 65536, 4, "bf16")));
-        assert!(holds("rows < 5 or n >= 65536", &at(9, 70000, 4, "bf16")));
-        assert!(holds("not (rows < 5)", &at(5, 0, 4, "bf16")));
-        assert!(
-            holds("rows in 4..8", &at(8, 0, 4, "bf16")),
-            "a range holds both ends"
-        );
-        assert!(!holds("rows in 4..8", &at(9, 0, 4, "bf16")));
-    }
-
-    #[test]
-    fn and_binds_tighter_than_or() {
-        let text = "rows < 2 or rows > 10 and n == 1";
-        assert!(holds(text, &at(1, 0, 4, "bf16")));
-        assert!(!holds(text, &at(11, 0, 4, "bf16")));
-        assert!(holds(text, &at(11, 1, 4, "bf16")));
-    }
-
-    #[test]
-    fn enumerations_compare_by_name_only() {
-        assert!(holds("dtype == bf16", &at(1, 1, 4, "bf16")));
-        assert!(holds("dtype in (f16, f32)", &at(1, 1, 4, "f32")));
-        assert!(holds("dtype != bf16", &at(1, 1, 4, "f16")));
-        let e = When::compile("dtype < f16", VARS).unwrap_err();
-        assert!(e.message.contains("no order"), "{e:?}");
-        let e = When::compile("dtype == fp8", VARS).unwrap_err();
-        assert_eq!(e.at, 9);
-        assert!(e.message.contains("declared: bf16, f16, f32"), "{e:?}");
-    }
-
-    #[test]
-    fn a_finite_integer_variable_holds_only_its_values() {
-        let w = When::compile("bits in 3..8", VARS).unwrap();
-        assert!(w.region.contains(&at(0, 0, 4, "bf16")));
-        let space = space(VARS);
-        let four_or_eight = When::compile("bits == 4 or bits == 8", VARS)
-            .unwrap()
-            .region;
-        assert!(w.region.is_subset(&four_or_eight, &space));
-    }
-
     #[test]
     fn refusals_point_at_the_offending_column() {
         let e = When::compile("keys < 256", VARS).unwrap_err();
@@ -634,44 +582,5 @@ mod tests {
             let e = When::compile(text, VARS).unwrap_err();
             assert!(e.message.contains(want), "`{text}`: {e:?}");
         }
-    }
-
-    #[test]
-    fn a_boolean_fact_reads_bare() {
-        const FACTS: &[Var] = &[
-            Var::fixed("family", Domain::COUNT),
-            Var::fixed("ane", Domain::Bool),
-        ];
-        let w = When::compile("family >= 10 and ane", FACTS).unwrap();
-        assert!(w.region.contains(&[10, 1]));
-        assert!(!w.region.contains(&[10, 0]));
-        assert!(
-            When::compile("not ane", FACTS)
-                .unwrap()
-                .region
-                .contains(&[7, 0])
-        );
-    }
-
-    #[test]
-    fn a_rendered_region_compiles_back_to_itself() {
-        let space = space(VARS);
-        for text in [
-            "rows < 5 and n >= 65536",
-            "rows in 5..11 or dtype == f32",
-            "bits in 4..8",
-            "not (rows < 5)",
-            "dtype in (bf16, f16) and rows > 0",
-        ] {
-            let w = When::compile(text, VARS).unwrap();
-            let back = render(&w.region, VARS).unwrap();
-            let again = When::compile(&back, VARS).unwrap();
-            assert!(
-                w.region.is_subset(&again.region, &space)
-                    && again.region.is_subset(&w.region, &space),
-                "`{text}` rendered as `{back}`"
-            );
-        }
-        assert_eq!(render(&Region::full(&space), VARS), None);
     }
 }

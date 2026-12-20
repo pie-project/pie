@@ -2,6 +2,7 @@
 //! and Browser (`wasm32`) SDKs (Rev 7 §3.2 — replaces `runtime-sys` and
 //! `worker::embedded`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -47,6 +48,32 @@ pub struct Settings {
     /// Optional derived-cache directory override (essential on sandboxed hosts
     /// such as Android where OS cache detection has no `$HOME`).
     pub cache_dir: Option<PathBuf>,
+    /// See [`crate::config::ModelConfig::arch`]: the architecture serving the
+    /// artifact (`qwen35.poem`).
+    pub arch: Option<String>,
+    /// See [`crate::config::ModelConfig::args`]: its arguments
+    /// (`{"size": "d0p8b"}`).
+    #[serde(deserialize_with = "knobs")]
+    pub args: Option<toml::Table>,
+    /// The app's `share/pie` directory (`policies/default.wasm` in it), which
+    /// its package ships and no search beside the host's executable finds
+    /// ([`crate::set_share_dir`]).
+    pub share_dir: Option<PathBuf>,
+    /// The drivers that answer the HTTP API, each at a path prefix, as
+    /// [`crate::config::Config::routes`] mounts them (`{"/": {"driver":
+    /// "chatml.wasm", "args": {"format": "qwen35"}}}`). None mounts nothing:
+    /// only `/_pie/*` answers.
+    pub routes: BTreeMap<String, Route>,
+}
+
+/// A route's driver, by its file among those the app ships (`chatml.wasm`)
+/// or a path, and the options it is handed with each request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub driver: String,
+    #[serde(default, deserialize_with = "knobs")]
+    pub args: Option<toml::Table>,
 }
 
 impl Default for Settings {
@@ -63,6 +90,10 @@ impl Default for Settings {
             measure: true,
             verbose: false,
             cache_dir: None,
+            arch: None,
+            args: None,
+            share_dir: None,
+            routes: BTreeMap::new(),
         }
     }
 }
@@ -86,12 +117,30 @@ impl Settings {
         let mut model = toml::Table::new();
         model.insert("name".into(), "default".into());
         model.insert(
-            "source".into(),
+            "weights".into(),
             artifact
                 .to_str()
                 .ok_or_else(|| anyhow!("{} is not UTF-8", artifact.display()))?
                 .into(),
         );
+        if let Some(arch) = &self.arch {
+            model.insert("arch".into(), arch.as_str().into());
+        }
+        if let Some(args) = &self.args {
+            model.insert("args".into(), args.clone().into());
+        }
+        if !self.routes.is_empty() {
+            let mut routes = toml::Table::new();
+            for (prefix, Route { driver, args }) in &self.routes {
+                let mut route = toml::Table::new();
+                route.insert("driver".into(), driver.as_str().into());
+                if let Some(args) = args {
+                    route.insert("args".into(), args.clone().into());
+                }
+                routes.insert(prefix.clone(), route.into());
+            }
+            document.insert("routes".into(), routes.into());
+        }
         let mut engine = toml::Table::new();
         engine.insert("type".into(), kind.as_str().into());
         let device = match kind {
@@ -176,6 +225,50 @@ pub async fn recv_frames(session: u32, max_wait_ms: u64, max: usize) -> Result<V
         .collect()
 }
 
+/// `args` and a route's `args` from JSON as from TOML. Read straight into TOML, a JSON
+/// number with a fraction would come out as serde_json's private marker of
+/// one (`arbitrary_precision`), so they are read as JSON and turned here.
+fn knobs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<toml::Table>, D::Error> {
+    use serde::de::Error;
+    match Option::<serde_json::Value>::deserialize(from)? {
+        None => Ok(None),
+        Some(serde_json::Value::Object(knobs)) => knobs
+            .into_iter()
+            .map(|(name, value)| Ok((name.clone(), knob(&format!("args.{name}"), value)?)))
+            .collect::<Result<toml::Table, String>>()
+            .map(Some)
+            .map_err(D::Error::custom),
+        Some(_) => Err(D::Error::custom("args are a table of knobs")),
+    }
+}
+
+fn knob(at: &str, value: serde_json::Value) -> Result<toml::Value, String> {
+    use serde_json::Value as J;
+    Ok(match value {
+        J::Null => return Err(format!("{at}: null is no knob")),
+        J::Bool(b) => toml::Value::Boolean(b),
+        J::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => toml::Value::Integer(i),
+            (None, Some(f)) => toml::Value::Float(f),
+            (None, None) => return Err(format!("{at}: {n} is out of range")),
+        },
+        J::String(text) => toml::Value::String(text),
+        J::Array(items) => toml::Value::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| knob(&format!("{at}[{i}]"), item))
+                .collect::<Result<_, _>>()?,
+        ),
+        J::Object(table) => toml::Value::Table(
+            table
+                .into_iter()
+                .map(|(name, item)| Ok((name.clone(), knob(&format!("{at}.{name}"), item)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +281,40 @@ mod tests {
             .config(Path::new("model.zt"))
             .expect("the default settings validate");
         assert_eq!(config.runtime.frame_size, u32::from(Runahead::STEPS_MAX));
+    }
+
+    /// Each route, with its driver's knobs, is a route of the config.
+    #[test]
+    fn the_routes_and_their_knobs_are_the_config_s() {
+        let settings = Settings::parse(
+            r#"{"arch": "qwen35.poem", "args": {"size": "d0p8b"},
+                "routes": {"/": {"driver": "chatml.wasm", "args": {"thinks": false, "depth": [1, 2.5]}},
+                           "/v1/embeddings": {"driver": "embed.wasm"}}}"#,
+        )
+        .unwrap();
+        let config = settings.config(Path::new("model.zt")).unwrap();
+        let root = &config.routes["/"];
+        assert_eq!(root.driver(), "chatml.wasm");
+        let args = serde_json::json!({"thinks": false, "depth": [1, 2.5]});
+        assert_eq!(root.args_json("args").unwrap(), args);
+        assert_eq!(config.routes["/v1/embeddings"].driver(), "embed.wasm");
+        assert_eq!(config.model.arch.as_deref(), Some("qwen35.poem"));
+        assert_eq!(config.model.args["size"].as_str(), Some("d0p8b"));
+        assert_eq!(config.model.weights, "model.zt");
+        // TOML states the same knobs.
+        let settings = Settings::parse(
+            "[routes]\n\"/\" = { driver = \"chatml.wasm\", args = { thinks = false, depth = [1, 2.5] } }",
+        )
+        .unwrap();
+        let config = settings.config(Path::new("model.zt")).unwrap();
+        assert_eq!(config.routes["/"].args_json("args").unwrap(), args);
+        let why = Settings::parse(
+            r#"{"routes": {"/": {"driver": "chatml.wasm", "args": {"of": [null]}}}}"#,
+        )
+        .unwrap_err();
+        assert!(format!("{why:#}").contains("args.of[0]"), "{why:#}");
+        for gone in [r#"{"driver": "chatml"}"#, r#"{"driver_args": {}}"#] {
+            assert!(Settings::parse(gone).is_err(), "{gone}");
+        }
     }
 }

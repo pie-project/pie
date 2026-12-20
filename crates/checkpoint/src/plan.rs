@@ -31,6 +31,7 @@ pub const TILE_MAP_SCALE: u32 = 1 << 7;
 pub const TILE_MAP_BIAS: u32 = 1 << 8;
 pub const TILE_MAP_UNARY: u32 = 1 << 9;
 pub const TILE_MAP_GATHER: u32 = 1 << 10;
+pub const TILE_MAP_SUM: u32 = 1 << 11;
 
 pub fn compile(
     metadata: &crate::file::Metadata,
@@ -213,6 +214,8 @@ pub enum TileMapKind {
     /// The input's blocks permuted along one axis (`TransformSpec::gather`),
     /// a gather over a computed buffer rather than the checkpoint.
     Gather,
+    /// The input summed over some of its axes (`TransformSpec::sum`), in f32.
+    Sum,
 }
 
 impl TileMapKind {
@@ -228,6 +231,7 @@ impl TileMapKind {
             Self::Bias => TILE_MAP_BIAS,
             Self::Unary => TILE_MAP_UNARY,
             Self::Gather => TILE_MAP_GATHER,
+            Self::Sum => TILE_MAP_SUM,
         }
     }
 }
@@ -260,6 +264,8 @@ pub struct TransformSpec {
     pub kernel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gather: Option<GatherSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<Box<SumSpec>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +315,13 @@ pub enum StorageInstr {
         tensor: BufferId,
         name: String,
     },
+}
+
+/// A sum's operand shape and the axes it sums over (each kept at extent 1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SumSpec {
+    pub shape: Vec<i64>,
+    pub axes: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

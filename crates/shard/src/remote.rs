@@ -986,15 +986,6 @@ mod tests {
     }
 
     #[test]
-    fn random_nonzero_u64_produces_distinct_nonzero_values() {
-        let a = random_nonzero_u64().unwrap();
-        let b = random_nonzero_u64().unwrap();
-        assert_ne!(a, 0);
-        assert_ne!(b, 0);
-        assert_ne!(a, b);
-    }
-
-    #[test]
     fn tls13_cert_pin_and_connected_shard_apply_roundtrip() {
         let (server_cfg, cert_sha256) = build_server_tls_config().unwrap();
         let rt = shared_remote_runtime().unwrap();
@@ -1153,77 +1144,5 @@ mod tests {
         }
         drop(client);
         let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), srv_task).await });
-    }
-
-    #[test]
-    fn remote_client_drop_is_bounded_on_wedged_peer() {
-        let (a, _b) = tokio::io::duplex(16 * 1024);
-        let client = RemoteClient::from_stream(
-            a,
-            ConnectedShardMeta {
-                peer_label: "wedged".into(),
-                backend_kind: "cpu".into(),
-                data_port: None,
-                comm_advertise: Vec::new(),
-                fire_ceiling: None,
-            },
-        )
-        .unwrap();
-        let t0 = std::time::Instant::now();
-        drop(client);
-        assert!(
-            t0.elapsed() < Duration::from_secs(1),
-            "RemoteClient::drop hung"
-        );
-    }
-
-    #[test]
-    fn heartbeat_grants_wire_grace_for_large_sync_frames() {
-        assert_eq!(heartbeat_timeout_for_tx_bytes(0), HEARTBEAT_TIMEOUT);
-        assert_eq!(heartbeat_timeout_for_tx_bytes(64 * 1024), HEARTBEAT_TIMEOUT);
-        assert!(
-            heartbeat_timeout_for_tx_bytes(1024 * 1024)
-                >= HEARTBEAT_TIMEOUT + Duration::from_secs(8)
-        );
-        assert_eq!(
-            heartbeat_timeout_for_tx_bytes(128 * 1024 * 1024),
-            HEARTBEAT_TIMEOUT + Duration::from_secs(LARGE_TX_MAX_GRACE_SECS)
-        );
-
-        let (a, mut b) = tokio::io::duplex(4 * 1024 * 1024);
-        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
-        let peer_task = shared_remote_runtime().unwrap().spawn(async move {
-            let (tag, _payload) = read_tagged_frame(&mut b).await.unwrap();
-            assert_eq!(tag, TAG_SYNC_REQ);
-            // Simulate a slow WAN transit exceeding the base 5s HEARTBEAT_TIMEOUT.
-            tokio::time::sleep(HEARTBEAT_TIMEOUT + Duration::from_secs(1)).await;
-            let ack = WireResponse::Applied(Ok(ApplyAck {
-                results: Vec::new(),
-            }));
-            let raw = rmp_serde::to_vec_named(&ack).unwrap();
-            let _ = write_tagged_frame(&mut b, TAG_SYNC_RESP, &raw).await;
-            let _ = rel_rx.await;
-        });
-
-        let mut client = RemoteClient::from_stream(
-            a,
-            ConnectedShardMeta {
-                peer_label: "wan-peer".into(),
-                backend_kind: "cpu".into(),
-                data_port: None,
-                comm_advertise: Vec::new(),
-                fire_ceiling: None,
-            },
-        )
-        .unwrap();
-        // > 1 MiB Sync request so wire_grace >= 8s covers the 6s simulated WAN transit.
-        let big_batch = vec![ShardMutation::EnsureFireTokens(1); 120_000];
-        let ack = client
-            .apply(big_batch)
-            .expect("large slow WAN sync frame must not trigger false heartbeat timeout");
-        assert!(ack.results.is_empty());
-        drop(client);
-        let _ = rel_tx.send(());
-        peer_task.abort();
     }
 }

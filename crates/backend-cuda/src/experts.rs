@@ -168,7 +168,7 @@ impl Ranking {
 }
 
 /// The order an import lays a deployment's planes in its serving file
-/// (`pie model import`): the dense planes a fire reads, in the order the
+/// (`ztensor import`): the dense planes a fire reads, in the order the
 /// model's schedule reads them first, then each packed routed bank's planes
 /// as a group, then the dense routed banks. Registered planes (adapter
 /// banks, written at load) are not in the file's order.
@@ -494,7 +494,6 @@ fn routed(
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut banks: Vec<BankPlan> = Vec::new();
     let mut groups: Vec<GroupPlan> = Vec::new();
-    let mut arity: Option<u32> = None;
     let selects = trace.nodes.iter().filter_map(|node| match &node.op {
         Operation::Linear(op) => Some(op),
         _ => None,
@@ -550,18 +549,10 @@ fn routed(
                       `[experts, ...]`; a slot stride cannot be divided out of it",
             });
         }
-        match arity {
-            None => arity = Some(experts),
-            Some(first) if first != experts => {
-                return Err(Fault::Param {
-                    name: param.name.clone(),
-                    why: "is a routed expert bank whose expert count differs from an \
-                          earlier bank of the same plan; one residency decision covers \
-                          the plan, and two arities would make it two decisions",
-                });
-            }
-            Some(_) => {}
-        }
+        // Each bank is planned by its own expert count (its `BankPlan`
+        // states it, and its stride is divided out of it): a drafter's banks
+        // may route over another expert count than the trunk's (a drafter
+        // stage of 128 experts beside a trunk of 384).
         if dense {
             let plane = bytes[at];
             if plane == 0 || !plane.is_multiple_of(u64::from(experts)) {
@@ -851,8 +842,7 @@ mod tests {
     use super::*;
 
     fn gpt_oss() -> Trace {
-        poem_compiler::catalog::deployment("gptoss-20b-bf16-mxfp4-kv-bf16")
-            .expect("the catalog ships the deployment")
+        poem_compiler::testing::deployment("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4")
             .trace(Platform::Cuda)
     }
 
@@ -918,9 +908,11 @@ mod tests {
     }
 
     fn a_host_declared_table_leaves_the_device_and_nothing_else_does() {
-        let trace = poem_compiler::catalog::deployment("qwen38-flash-next-mini-bf16-kv-bf16")
-            .expect("the catalog ships the deployment")
-            .trace(Platform::Cuda);
+        let trace = poem_compiler::catalog::deployment(
+            "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16",
+        )
+        .expect("the catalog ships the deployment")
+        .trace(Platform::Cuda);
         let at = |name: &str| {
             trace
                 .params

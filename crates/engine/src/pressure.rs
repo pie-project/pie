@@ -95,9 +95,14 @@ pub enum Source {
     /// unprivileged on every macOS pie supports. The reading is
     /// `1 - level / 100` ([`macos_available`]).
     MacosAvailable,
-    /// macOS: `kern.memorystatus_level` with GPU-wired bytes counted as
-    /// available, capped by this process's allocation. If the device
-    /// cannot report them, count zero bytes as its own.
+    /// macOS, beside this process: `kern.memorystatus_level` with this
+    /// process's own memory counted as available (the GPU memory its engine
+    /// holds, [`Self::sample_beside`], else its physical footprint), so the
+    /// reading is the pressure the rest of the system puts on the machine
+    /// ([`macos_available_beside`]). For a load
+    /// whose engine already holds its pool within the room its own host
+    /// side leaves (`Engine::host_room`): the pool yields to other
+    /// processes, never to its own load.
     MacosBesideOwn,
     /// Windows: `GlobalMemoryStatusEx`'s physical memory, the share of it
     /// available now (`ullAvailPhys` over `ullTotalPhys`), the level Task
@@ -140,7 +145,7 @@ impl Source {
 
     /// This system's source with this process's own memory discounted
     /// ([`Source::MacosBesideOwn`]), where the OS's signal allows it (a
-    /// level of available memory, which used bytes can be added back to);
+    /// level of available memory, which a footprint can be added back to);
     /// the test hook where `PIE_PRESSURE_FILE` is set.
     ///
     /// # Errors
@@ -180,7 +185,8 @@ impl Source {
             Source::Psi => "Linux PSI /proc/pressure/memory, some avg10",
             Source::MacosAvailable => "macOS kern.memorystatus_level, 1 - available / 100",
             Source::MacosBesideOwn => {
-                "macOS kern.memorystatus_level, discounting GPU-wired share of total memory"
+                "macOS kern.memorystatus_level beside this process: 1 - (available + its \
+                 footprint) / 100"
             }
             Source::WindowsAvailable => {
                 "Windows GlobalMemoryStatusEx, 1 - available physical / total physical"
@@ -232,7 +238,12 @@ impl Source {
         self.sample_beside(|| None)
     }
 
-    /// As [`Self::sample`], discounting available device readings for [`Source::MacosBesideOwn`].
+    /// As [`Self::sample`], [`Source::MacosBesideOwn`] counting `own` bytes
+    /// as this process's where it reads them, else its footprint.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
     pub fn sample_beside(&self, own: impl FnOnce() -> Option<u64>) -> Result<Sample, String> {
         match self {
             Source::Psi => {
@@ -258,7 +269,7 @@ impl Source {
             Source::MacosBesideOwn => {
                 let level = macos::sysctl_u32(macos::AVAILABLE)?;
                 let total = macos::physical_memory()?;
-                let own = own().unwrap_or(0);
+                let own = own().map_or_else(macos::footprint, Ok)?;
                 let pressure = macos_available_beside(level, own, total).ok_or_else(|| {
                     format!("kern.memorystatus_level is {level}, not a percentage")
                 })?;
@@ -327,7 +338,7 @@ pub fn macos_available(level: u32) -> Option<f64> {
 }
 
 /// [`macos_available`] with `own` bytes of a `total`-byte machine counted as
-/// available too (this process's GPU-wired memory): `1 - min(100, level + own /
+/// available too (this process's footprint): `1 - min(100, level + own /
 /// total * 100) / 100`; `None` past 100 or with no total.
 #[must_use]
 pub fn macos_available_beside(level: u32, own: u64, total: u64) -> Option<f64> {
@@ -469,6 +480,27 @@ mod macos {
         }
         Ok(value)
     }
+
+    /// This process's physical footprint (`proc_pid_rusage`,
+    /// `ri_phys_footprint`): what the kernel charges it, its GPU memory
+    /// included on unified memory.
+    pub(super) fn footprint() -> Result<u64, String> {
+        // SAFETY: `info` is the `rusage_info_v2` the RUSAGE_INFO_V2 flavor
+        // writes, owned here for the call.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live, writable `rusage_info_v2`, the size the
+        // RUSAGE_INFO_V2 flavor writes, for our own PID.
+        let status = unsafe {
+            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, (&raw mut info).cast())
+        };
+        if status != 0 {
+            return Err(format!(
+                "proc_pid_rusage: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(info.ri_phys_footprint)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -481,6 +513,10 @@ mod macos {
 
     pub(super) fn physical_memory() -> Result<u64, String> {
         Err("hw.memsize is macOS's".to_string())
+    }
+
+    pub(super) fn footprint() -> Result<u64, String> {
+        Err("a process footprint is read on macOS only".to_string())
     }
 }
 

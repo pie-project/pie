@@ -52,11 +52,25 @@ pub(super) struct Streams<'a> {
     pub split: bool,
     /// The meetings the kernel's reductions have emitted so far.
     pub meets: core::cell::Cell<u32>,
+    /// The stage's values read where they lie ([`super::rows::Rows`]): no
+    /// stream stores one, and one not in a register is evaluated where it
+    /// is read.
+    pub rows: super::rows::Rows,
+    /// The values read where they lie the kernel's streams have evaluated
+    /// so far: the lambdas it defines.
+    pub evaluated: core::cell::RefCell<alloc::collections::BTreeSet<u32>>,
 }
 
 /// The narrowest row a split stream's reduction folds: below it a row's
 /// chunks fit one block well and the meeting costs more than it saves.
 pub(super) const SPLIT_ROW_MIN: u64 = 32_768;
+
+/// The chunks of a row a block's tile reads at most: a block holds at most
+/// 1024 threads (CUDA's and HIP's bound), a vector tile four elements a
+/// thread, a chunk [`crate::codegen::launch::REDUCE_CHUNK`] elements. A
+/// reduction keeps a tile's chunks in shared memory until their runs are
+/// whole.
+const TILE_CHUNKS: u64 = 1024 * 4 / crate::codegen::launch::REDUCE_CHUNK;
 
 impl<'a> Streams<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -98,9 +112,31 @@ impl<'a> Streams<'a> {
             order: Vec::new(),
             split: false,
             meets: core::cell::Cell::new(0),
+            rows: super::rows::Rows::none(),
+            evaluated: core::cell::RefCell::default(),
         };
         streams.order = streams.emission_order();
         streams
+    }
+
+    /// Whether `node` is one a stream computes in registers, storing its
+    /// result only where it escapes: a map, a broadcast or a read of the
+    /// model's row.
+    pub(super) fn computes_in_registers(&self, node: usize) -> bool {
+        matches!(
+            self.role(node, &mut None),
+            Some(Role::Map | Role::Broadcast | Role::Intrinsic)
+        )
+    }
+
+    /// Whether `node` is a reduction a stream folds as it reads its operand.
+    pub(super) fn reduces_in_stream(&self, node: usize) -> bool {
+        self.role(node, &mut None) == Some(Role::Reduce)
+    }
+
+    /// The row of a value's plane this block's streams walk.
+    fn row(&self) -> &'static str {
+        if self.split { "ptir_row" } else { "lane_row" }
     }
 
     fn rematerializable(&self, value: u32) -> bool {
@@ -638,6 +674,10 @@ impl<'a> Streams<'a> {
     }
 
     fn escapes(&self, value: u32, members: &[Member]) -> bool {
+        // A value read where it lies is evaluated by each of its readers.
+        if self.rows.read_in_place(value).is_some() {
+            return false;
+        }
         // An output read in place is read through its views; a view a later
         // region or a sink reads holds its bytes, so the output does.
         let in_place = self.ops[self.producers[value as usize] as usize].tag == tags::OUTPUT;
@@ -917,7 +957,7 @@ fn compute(dtype: Dtype) -> Dtype {
     }
 }
 
-fn c_type(dtype: Dtype) -> &'static str {
+pub(super) fn c_type(dtype: Dtype) -> &'static str {
     match compute(dtype) {
         Dtype::F32 => "float",
         Dtype::I32 => "int",
@@ -926,7 +966,7 @@ fn c_type(dtype: Dtype) -> &'static str {
     }
 }
 
-fn letter(dtype: Dtype) -> char {
+pub(super) fn letter(dtype: Dtype) -> char {
     match compute(dtype) {
         Dtype::F32 => 'f',
         Dtype::I32 => 'i',
@@ -935,7 +975,7 @@ fn letter(dtype: Dtype) -> char {
     }
 }
 
-fn code(dtype: Dtype) -> u32 {
+pub(super) fn code(dtype: Dtype) -> u32 {
     match dtype {
         Dtype::F32 => 0,
         Dtype::Bf16 => u32::from(eta_ir::types::WIRE_BF16),
@@ -945,7 +985,7 @@ fn code(dtype: Dtype) -> u32 {
     }
 }
 
-fn convert(expr: &str, from: Dtype, to: Dtype) -> String {
+pub(super) fn convert(expr: &str, from: Dtype, to: Dtype) -> String {
     let (from, to) = (compute(from), compute(to));
     if from == to {
         return expr.into();
@@ -975,6 +1015,9 @@ struct Bodies {
     /// scalar and after a vector iteration.
     fold_s: String,
     fold_v: String,
+    /// Each reduction's fold of the runs of chunks a tile completed, into
+    /// the second level's words.
+    runs: String,
     ptrs: Vec<String>,
     conds: Vec<String>,
 }
@@ -1055,6 +1098,19 @@ struct Pass<'p> {
 
 fn read(streams: &Streams<'_>, value: u32, want: Dtype, pass: &mut Pass<'_>) -> String {
     let want = compute(want);
+    // A value read where it lies, unless this stream holds it or computes
+    // it as it reads it: its element at the block's row.
+    if !pass.registers.iter().any(|(v, _)| *v == value)
+        && let Some(node) = streams.rows.read_in_place(value)
+        && !streams.rematerializable(value)
+    {
+        streams.evaluated.borrow_mut().insert(value);
+        return convert(
+            &format!("ptir_r{node}({}, i)", streams.row()),
+            streams.dtype(value),
+            want,
+        );
+    }
     // A view of an output is the output's row, read in place.
     let value = match streams.output_source(value) {
         Some(source) if streams.rematerializable(source) => source,
@@ -1283,15 +1339,30 @@ fn typed_expr(streams: &Streams<'_>, node: usize, out_dtype: Dtype, pass: &mut P
 }
 
 fn map_expr(streams: &Streams<'_>, node: usize, out_dtype: Dtype, pass: &mut Pass<'_>) -> String {
-    let op = &streams.ops[node];
+    formula(
+        &streams.ops[node],
+        out_dtype,
+        &|value| streams.dtype(value),
+        &mut |value, want| read(streams, value, want, pass),
+    )
+}
+
+/// An elementwise op's or a broadcast's element: `op` over its operands as
+/// `read` gives each at the dtype asked, `dtype` each value's own.
+pub(super) fn formula(
+    op: &OpView,
+    out_dtype: Dtype,
+    dtype: &dyn Fn(u32) -> Dtype,
+    read: &mut dyn FnMut(u32, Dtype) -> String,
+) -> String {
     let tag = op.tag;
     if tag == tags::BROADCAST {
-        read(streams, op.args[0], out_dtype, pass)
+        read(op.args[0], out_dtype)
     } else if matches!(
         tag,
         tags::EXP | tags::LOG | tags::RECIP | tags::SIN | tags::COS | tags::SQRT | tags::RSQRT
     ) {
-        let x = read(streams, op.args[0], Dtype::F32, pass);
+        let x = read(op.args[0], Dtype::F32);
         match tag {
             tags::EXP => format!("expf({x})"),
             tags::LOG => format!("logf({x})"),
@@ -1302,13 +1373,13 @@ fn map_expr(streams: &Streams<'_>, node: usize, out_dtype: Dtype, pass: &mut Pas
             _ => format!("(1.0f / {x})"),
         }
     } else if tag == tags::CAST {
-        read(streams, op.args[0], out_dtype, pass)
+        read(op.args[0], out_dtype)
     } else if tag == tags::NOT {
-        let x = read(streams, op.args[0], Dtype::Bool, pass);
+        let x = read(op.args[0], Dtype::Bool);
         format!("(!{x})")
     } else if matches!(tag, tags::NEG | tags::ABS | tags::SIGN) {
-        let path = compute(streams.dtype(op.args[0]));
-        let x = read(streams, op.args[0], path, pass);
+        let path = compute(dtype(op.args[0]));
+        let x = read(op.args[0], path);
         match (tag, path) {
             (tags::NEG, Dtype::F32) => format!("(-{x})"),
             (tags::ABS, Dtype::F32) => format!("fabsf({x})"),
@@ -1325,31 +1396,31 @@ fn map_expr(streams: &Streams<'_>, node: usize, out_dtype: Dtype, pass: &mut Pas
             (_, _) => format!("({x} != 0u ? 1u : 0u)"),
         }
     } else if tag == tags::SELECT {
-        let c = read(streams, op.args[0], Dtype::Bool, pass);
-        let a = read(streams, op.args[1], out_dtype, pass);
-        let b = read(streams, op.args[2], out_dtype, pass);
+        let c = read(op.args[0], Dtype::Bool);
+        let a = read(op.args[1], out_dtype);
+        let b = read(op.args[2], out_dtype);
         format!("({c} ? {a} : {b})")
     } else if matches!(tag, tags::AND | tags::OR) {
-        let a = read(streams, op.args[0], Dtype::Bool, pass);
-        let b = read(streams, op.args[1], Dtype::Bool, pass);
+        let a = read(op.args[0], Dtype::Bool);
+        let b = read(op.args[1], Dtype::Bool);
         if tag == tags::AND {
             format!("({a} && {b})")
         } else {
             format!("({a} || {b})")
         }
     } else if tag == tags::PIVOT_THRESHOLD {
-        let a = read(streams, op.args[0], Dtype::F32, pass);
-        let b = read(streams, op.pred_payload, Dtype::F32, pass);
+        let a = read(op.args[0], Dtype::F32);
+        let b = read(op.pred_payload, Dtype::F32);
         format!("({a} >= {b})")
     } else {
         // Float operands compute in f32 whichever float dtype each is.
-        let path = if eta_ir::types::is_float(streams.dtype(op.args[1])) {
+        let path = if eta_ir::types::is_float(dtype(op.args[1])) {
             Dtype::F32
         } else {
-            compute(streams.dtype(op.args[0]))
+            compute(dtype(op.args[0]))
         };
-        let a = read(streams, op.args[0], path, pass);
-        let b = read(streams, op.args[1], path, pass);
+        let a = read(op.args[0], path);
+        let b = read(op.args[1], path);
         match (tag, path) {
             (tags::GT, _) => format!("({a} > {b})"),
             (tags::GE, _) => format!("({a} >= {b})"),
@@ -1433,8 +1504,8 @@ pub(super) fn emit_stream(
     // Only a reduction keeps anything in the temporary area.
     let reduces = members.iter().any(|m| m.role == Role::Reduce);
     if streams.split && reduces {
-        // The row's reductions' first levels lie in its work, every block's
-        // partials at their chunks; each block folds them in its own shared
+        // The row's reductions' second levels lie in its work, every block's
+        // words at their runs; each block folds them in its own shared
         // memory, so a block keeps nothing of its own in the temporary area
         // and the row's area is the row's, however many blocks it splits
         // across.
@@ -1530,23 +1601,28 @@ pub(super) fn emit_stream(
                 }
             }
             Role::Reduce => {
-                // The interpreter's `canonical_reduce`: each run of 32
+                // The interpreter's `canonical_reduce`: each chunk of 32
                 // consecutive elements folds by the warp tree into one value
-                // at the reduction's slot, the levels above fold after the
-                // pass. A scalar iteration holds a run in a warp's lanes; a
-                // vector one in eight lanes' quads.
+                // in the block's shared memory; each run of 32 chunks folds
+                // likewise once its tile is read, into a word at the
+                // reduction's slot; the levels above fold after the pass. A
+                // scalar iteration holds a chunk in a warp's lanes; a vector
+                // one in eight lanes' quads.
                 let x = read(streams, op.args[0], Dtype::F32, &mut pass);
                 let identity = format!("m1_reduce_identity({tag}u)");
                 let combine = |a: &str, b: &str| format!("m1_reduce_combine({tag}u, {a}, {b})");
                 let width = u64::from(stream_width.expect("a reducing stream's row is static"));
                 let chunks = reduction_chunks(width);
-                // A split row's partials alternate between the slot's halves
-                // by phase: the next phase folds this phase's half while its
-                // own streams write the other, so no block overwrites a
-                // partial another block has yet to fold. (Its fold's levels
-                // above the first are in shared memory, so the half is free.)
+                // The second level: a word a run of 32 chunks, what the row's
+                // work keeps of the reduction.
+                let runs = reduction_chunks(chunks);
+                // A split row's words alternate between the slot's halves by
+                // phase: the next phase folds this phase's half while its own
+                // streams write the other, so no block overwrites a word
+                // another block has yet to fold. (Its fold's levels above are
+                // in shared memory, so the half is free.)
                 let bank = if streams.split {
-                    u64::from(streams.meets.get() % 2) * chunks
+                    u64::from(streams.meets.get() % 2) * runs
                 } else {
                     0
                 };
@@ -1559,16 +1635,45 @@ pub(super) fn emit_stream(
                 } else {
                     x.clone()
                 };
+                let mask = TILE_CHUNKS - 1;
+                let _ = writeln!(
+                    pass.prologue,
+                    "    __shared__ float stream_chunks{node}[{TILE_CHUNKS}u];"
+                );
                 let _ = writeln!(pass.body.s, "      const float red{node} = {first};");
                 let _ = writeln!(
                     pass.body.fold_s,
-                    "      if (stream_lane == 0u) {};",
+                    "      if (stream_lane == 0u && stream_base < stream_end) stream_chunks{node}[(stream_base >> 5u) & {mask}u] = red{node};"
+                );
+                // A run's word: its chunks folded as the reference folds its
+                // first level, unless the row is one chunk (its chunk is its
+                // reduction).
+                let level = if chunks > 1 {
+                    format!("m1_reduce_chunk({tag}u, stream_part{node})")
+                } else {
+                    format!("stream_part{node}")
+                };
+                let r = &mut pass.body.runs;
+                let _ = writeln!(
+                    r,
+                    "      for (m1_u32 run = stream_run_lo + stream_warp; run < stream_run_hi; run += stream_warps) {{"
+                );
+                let _ = writeln!(r, "        const m1_u32 chunk = run * 32u + stream_lane;");
+                let _ = writeln!(
+                    r,
+                    "        const float stream_part{node} = chunk < stream_chunk_end ? stream_chunks{node}[chunk & {mask}u] : {identity};"
+                );
+                let _ = writeln!(r, "        const float stream_level{node} = {level};");
+                let _ = writeln!(
+                    r,
+                    "        if (stream_lane == 0u) {};",
                     work_put(
                         streams.split,
-                        &format!("{slot}u + (stream_base >> 5u)"),
-                        &format!("red{node}")
+                        &format!("{slot}u + run"),
+                        &format!("stream_level{node}")
                     )
                 );
+                let _ = writeln!(r, "      }}");
                 let _ = writeln!(pass.body.pre, "        float red{node}[4];");
                 let _ = writeln!(pass.body.v, "      red{node}[j] = {x};");
                 let f = &mut pass.body.fold_v;
@@ -1612,8 +1717,7 @@ pub(super) fn emit_stream(
                 let _ = writeln!(f, "          r0 = {};", combine("r0", "r1"));
                 let _ = writeln!(
                     f,
-                    "          if ((stream_lane & 7u) == 0u && stream_live) {};",
-                    work_put(streams.split, &format!("{slot}u + (i4 >> 5u)"), "r0")
+                    "          if ((stream_lane & 7u) == 0u && stream_live) stream_chunks{node}[(i4 >> 5u) & {mask}u] = r0;"
                 );
                 let _ = writeln!(f, "        }}");
                 let ptr = (pass.pointer)(out);
@@ -1624,7 +1728,7 @@ pub(super) fn emit_stream(
                     // holds the one-block answer. The levels above the first:
                     // a value a run of 32 of the level below, folded by
                     // `ptir_canonical_reduce` in place.
-                    let upper = chunks.div_ceil(32);
+                    let upper = runs.div_ceil(32);
                     let _ = writeln!(post, "    {{");
                     let _ = writeln!(
                         post,
@@ -1633,7 +1737,7 @@ pub(super) fn emit_stream(
                     );
                     let _ = writeln!(
                         post,
-                        "      const float total = ptir_canonical_reduce_met({tag}u, stream_work + {slot}u, {chunks}u, stream_fold{node}, stream_fold{node} + {upper}u);"
+                        "      const float total = ptir_canonical_reduce_met({tag}u, stream_work + {slot}u, {runs}u, stream_fold{node}, stream_fold{node} + {upper}u);"
                     );
                     let _ = writeln!(
                         post,
@@ -1645,8 +1749,8 @@ pub(super) fn emit_stream(
                     let _ = writeln!(epilogue, "    {{");
                     let _ = writeln!(
                         epilogue,
-                        "      const float total = ptir_canonical_reduce({tag}u, stream_work + {slot}u, {chunks}u, stream_work + {}u, stream_work + {slot}u);",
-                        slot + chunks
+                        "      const float total = ptir_canonical_reduce({tag}u, stream_work + {slot}u, {runs}u, stream_work + {}u, stream_work + {slot}u);",
+                        slot + runs
                     );
                     let _ = writeln!(
                         epilogue,
@@ -1760,6 +1864,104 @@ pub(super) fn emit_stream(
     } else {
         ("", "stream_width")
     };
+    if reduces {
+        // A reducing stream walks its row a tile of the block at a time,
+        // every warp through every tile: after each, the runs of chunks the
+        // tile completed fold into the second level's words.
+        emit_tiles(&mut s, &body, lo, hi);
+    } else {
+        emit_passes(&mut s, &body, lo, hi);
+    }
+    s.push_str(&epilogue);
+    if streams.split {
+        s.push_str("    }\n");
+        if !post.is_empty() {
+            streams.meets.set(phase + 1);
+            let _ = writeln!(s, "    if (ptir_phase == {}u) {{", phase + 1);
+            s.push_str(&post);
+            s.push_str("    }\n");
+        }
+    }
+    s.push_str(tail);
+    s.push_str("  }\n");
+    source.push_str(&s);
+    Some(members.len())
+}
+
+/// A reducing stream's walk: each warp through each tile of `blockDim.x`
+/// four-element (vector) or one-element (scalar) steps of the row from
+/// `lo` to `hi`, a lane past the row keeping what it computes to itself;
+/// after each tile, the block folds the runs of chunks it completed
+/// (`body.runs`). A split row's stretch starts on a run. The block's width
+/// must be a power of two (the host asserts it): a tile then starts and ends
+/// on a run or within one, and the chunks pending in the ring
+/// ([`TILE_CHUNKS`]) are never overwritten before their run folds.
+fn emit_tiles(s: &mut String, body: &Bodies, lo: &str, hi: &str) {
+    let lo = lo.trim_end_matches(" + ");
+    let lo = if lo.is_empty() { "0u" } else { lo };
+    let _ = writeln!(s, "    const m1_u32 stream_end = {hi};");
+    s.push_str("    const m1_u32 stream_chunk_end = (stream_end + 31u) >> 5u;\n");
+    for (vector, step, lanes) in [
+        (true, "blockDim.x * 4u", "128u"),
+        (false, "blockDim.x", "32u"),
+    ] {
+        s.push_str(if vector {
+            "    if (stream_vec) {\n"
+        } else {
+            "    } else {\n"
+        });
+        let _ = writeln!(
+            s,
+            "      for (m1_u32 stream_tile = {lo}; stream_tile < stream_end; stream_tile += {step}) {{"
+        );
+        let _ = writeln!(
+            s,
+            "        const m1_u32 stream_base = stream_tile + stream_warp * {lanes};"
+        );
+        if vector {
+            s.push_str(
+                "        const bool stream_live = stream_base + stream_lane * 4u < stream_end;\n",
+            );
+            s.push_str(
+                "        const m1_u32 i4 = stream_live ? stream_base + stream_lane * 4u : stream_width - 4u;\n",
+            );
+            s.push_str(&body.pre);
+            s.push_str("#pragma unroll\n");
+            s.push_str("        for (m1_u32 j = 0u; j < 4u; ++j) {\n");
+            s.push_str("      const m1_u32 i = i4 + j;\n");
+            s.push_str(&body.v);
+            s.push_str("        }\n");
+            s.push_str(&body.post);
+            s.push_str(&body.fold_v);
+        } else {
+            s.push_str("      const bool stream_live = stream_base + stream_lane < stream_end;\n");
+            s.push_str(
+                "      const m1_u32 i = stream_live ? stream_base + stream_lane : stream_width - 1u;\n",
+            );
+            s.push_str(&body.s);
+            s.push_str(&body.fold_s);
+        }
+        // The runs whose last chunk this tile read: past the runs whole
+        // before it, up to those whole after it (the last one at the end).
+        s.push_str("      __syncthreads();\n      {\n");
+        let _ = writeln!(
+            s,
+            "      const m1_u32 stream_tile_end = stream_tile + {step} < stream_end ? stream_tile + {step} : stream_end;"
+        );
+        s.push_str("      const m1_u32 stream_run_lo = stream_tile >> 10u;\n");
+        s.push_str(
+            "      const m1_u32 stream_run_hi = stream_tile_end == stream_end ? (stream_chunk_end + 31u) >> 5u : stream_tile_end >> 10u;\n",
+        );
+        s.push_str(&body.runs);
+        s.push_str("      }\n      __syncthreads();\n");
+        s.push_str("      }\n");
+    }
+    s.push_str("    }\n");
+}
+
+/// A stream's walk with no reduction: each warp through its steps of the
+/// row from `lo` to `hi` alone.
+fn emit_passes(s: &mut String, body: &Bodies, lo: &str, hi: &str) {
     s.push_str("    if (stream_vec) {\n");
     let _ = writeln!(
         s,
@@ -1797,20 +1999,6 @@ pub(super) fn emit_stream(
     s.push_str(&body.fold_s);
     s.push_str("    }\n");
     s.push_str("    }\n");
-    s.push_str(&epilogue);
-    if streams.split {
-        s.push_str("    }\n");
-        if !post.is_empty() {
-            streams.meets.set(phase + 1);
-            let _ = writeln!(s, "    if (ptir_phase == {}u) {{", phase + 1);
-            s.push_str(&post);
-            s.push_str("    }\n");
-        }
-    }
-    s.push_str(tail);
-    s.push_str("  }\n");
-    source.push_str(&s);
-    Some(members.len())
 }
 
 /// The order a generated region's ops run in: the streams' when its rows run
@@ -1844,6 +2032,42 @@ pub fn emitted_order(stage: &CompiledStage, region: &Region) -> Vec<u32> {
         &direct_topk,
     );
     streams.order.into_iter().map(|node| node as u32).collect()
+}
+
+/// The reductions `region`'s streams fold as they read their rows: what
+/// keeps only its second level's words in the temporary area.
+#[must_use]
+pub fn folded_reductions(stage: &CompiledStage, region: &Region) -> Vec<u32> {
+    if region.kind != crate::plan::RegionKind::Generated
+        || super::validate::validate_generated_region(stage, region).is_err()
+    {
+        return Vec::new();
+    }
+    let Some(kinds) = super::fused::stream_rows(stage, region) else {
+        return Vec::new();
+    };
+    let ops: Vec<OpView> = OpView::of_all(&stage.normalized.ops);
+    let bases = crate::codegen::op_view::result_bases(&ops);
+    let direct = super::fused::analyze_direct_argmax(stage, region, &bases);
+    let direct_topk = super::fused::analyze_direct_topk(stage);
+    let claimed = direct.claimed();
+    let streams = Streams::new(
+        stage,
+        region,
+        &ops,
+        &bases,
+        &kinds,
+        &claimed,
+        &direct.skipped,
+        &direct_topk,
+    );
+    region
+        .nodes
+        .iter()
+        .map(|node| node.index())
+        .filter(|&node| streams.reduces_in_stream(node))
+        .map(|node| node as u32)
+        .collect()
 }
 
 /// The results of a generated `region`'s nodes whose bytes its kernel
@@ -1915,8 +2139,9 @@ fn unnamed_values(
 /// registers, the results of the nodes it leaves out and the reshapes it
 /// reads as their sources, and what a sampler region's kernel leaves
 /// untouched.
+/// `rows` is the stage's values read where they lie.
 #[must_use]
-pub fn spent_values(stage: &CompiledStage, region: &Region) -> Vec<u32> {
+pub fn spent_values(stage: &CompiledStage, region: &Region, rows: &super::rows::Rows) -> Vec<u32> {
     if region.kind != crate::plan::RegionKind::Generated {
         return super::sampler::untouched_values(stage, region);
     }
@@ -1932,7 +2157,7 @@ pub fn spent_values(stage: &CompiledStage, region: &Region) -> Vec<u32> {
     };
     let direct_topk = super::fused::analyze_direct_topk(stage);
     let claimed = direct.claimed();
-    let streams = Streams::new(
+    let mut streams = Streams::new(
         stage,
         region,
         &ops,
@@ -1942,6 +2167,7 @@ pub fn spent_values(stage: &CompiledStage, region: &Region) -> Vec<u32> {
         &direct.skipped,
         &direct_topk,
     );
+    streams.rows = rows.clone();
     let mut at = 0usize;
     while at < streams.order.len() {
         let node = streams.order[at];

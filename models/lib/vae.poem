@@ -1,0 +1,255 @@
+# Autoencoder building blocks the diffusion families' VAEs share
+# (`load("//lib/vae.poem", ...)`): the spatial GroupNorm, the ResNet block
+# over a 2D grid or a causal 3D one, the ResNet-attention-ResNet mid block,
+# the up and down stages, and the AutoencoderKL that decodes latents to
+# pixels and encodes pixels to latents.
+#
+# A block normalizes with GroupNorm where it is given `groups`, and with a
+# per-channel RMSNorm where it is not. Its convolutions hold bf16 taps beside
+# an f32 bias, its norms f32 gains, its attention bf16 projections; each
+# field is named as the importers read it.
+
+load("//lib/nn.poem", "conv3d", "rmsnorm")
+
+def group_norm(ch, groups, eps):
+    """Spatial GroupNorm (`s.w`, `s.bias`) over a 2D/3D voxel grid with
+    optional fused SiLU."""
+    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
+
+    def forward(s, x, grid, silu = False):
+        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
+
+    return module(s, forward)
+
+def _norm(ch, eps, groups):
+    """A GroupNorm of `groups` groups, or a per-channel RMSNorm where none."""
+    return group_norm(ch, groups, eps) if groups != None else rmsnorm(ch, dtype.f32, eps = eps)
+
+def _normed(norm, x, grid, groups, silu):
+    """`x` through `norm` (`_norm`), then SiLU where `silu`."""
+    if groups != None:
+        return norm(x, grid, silu)
+    h = norm(x)
+    return ops.elemwise.silu(h) if silu else h
+
+def _shapes(causal):
+    """A block's 3x3 and 1x1 convolution shapes and the 3x3's tap count: 2D,
+    or 3x3x3 causal in time padded as `causal` names (`"zero"`,
+    `"replicate"`)."""
+    if causal == None:
+        return conv([3, 3], [1, 1], [1, 1]), conv([1, 1], [1, 1], [0, 0]), 9
+    return conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = causal), conv([1, 1, 1], [1, 1, 1], [0, 0, 0]), 27
+
+def vae_resnet(c_in, c_out, eps, groups = None, causal = None):
+    """Norm-SiLU-Conv residual block (`s.norm1`, `s.conv1`, `s.norm2`,
+    `s.conv2`, `s.shortcut` where `c_in != c_out`), 2D or causal 3D as
+    `causal` says (`_shapes`)."""
+    shape3, shape1, taps = _shapes(causal)
+    s = struct(
+        norm1 = _norm(c_in, eps, groups),
+        conv1 = conv3d(c_in, c_out, taps, dtype.bf16, bias = dtype.f32),
+        norm2 = _norm(c_out, eps, groups),
+        conv2 = conv3d(c_out, c_out, taps, dtype.bf16, bias = dtype.f32),
+        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+    )
+
+    def forward(s, x, grid):
+        h = s.conv1(_normed(s.norm1, x, grid, groups, True), grid, shape3)[0]
+        h = s.conv2(_normed(s.norm2, h, grid, groups, True), grid, shape3)[0]
+        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def _attention_fields(ch, eps, groups):
+    """A single-head voxel attention's fields: `norm`, `q`, `k`, `v`, `out`
+    under GroupNorm; `norm`, a fused `to_qkv` and `proj` under RMSNorm."""
+    if groups != None:
+        return dict(
+            norm = group_norm(ch, groups, eps),
+            q = linear(ch, ch, dtype.bf16, bias = True),
+            k = linear(ch, ch, dtype.bf16, bias = True),
+            v = linear(ch, ch, dtype.bf16, bias = True),
+            out = linear(ch, ch, dtype.bf16, bias = True),
+        )
+    return dict(
+        norm = rmsnorm(ch, dtype.f32, eps = eps),
+        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
+        proj = linear(ch, ch, dtype.bf16, bias = True),
+    )
+
+def _attended(s, x, grid, ch, groups, per_frame):
+    """`x` plus its single-head voxel self-attention (`_attention_fields`
+    `s`), over the whole grid or each frame alone where `per_frame`."""
+    sm_scale = f32(1.0 / f32(sqrt(ch)))
+    if groups == None:
+        q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(x)), ch, ch)
+        return ops.elemwise.add(x, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
+    n = s.norm(x, grid, False)
+    if per_frame:
+        o = ops.attn.voxel_over(s.q(n), s.k(n), s.v(n), grid, segment(frames = 1), sm_scale)
+    else:
+        o = ops.attn.voxel(s.q(n), s.k(n), s.v(n), grid, sm_scale)
+    return ops.elemwise.add(x, s.out(o))
+
+def vae_attention(ch, eps, groups = None, per_frame = False):
+    """Single-head voxel self-attention with its residual
+    (`_attention_fields`)."""
+    s = struct(**_attention_fields(ch, eps, groups))
+
+    def forward(s, x, grid):
+        return _attended(s, x, grid, ch, groups, per_frame)
+
+    return module(s, forward)
+
+def vae_mid(ch, eps, groups = None, causal = None, per_frame = False, nested = False):
+    """Mid block: ResNet (`s.res0`), voxel self-attention, ResNet
+    (`s.res1`). The attention's fields are the block's own, or its `s.attn`'s
+    where `nested`."""
+    fields = dict(res0 = vae_resnet(ch, ch, eps, groups, causal))
+    if nested:
+        fields["attn"] = vae_attention(ch, eps, groups, per_frame)
+    else:
+        fields.update(_attention_fields(ch, eps, groups))
+    fields["res1"] = vae_resnet(ch, ch, eps, groups, causal)
+    s = struct(**fields)
+
+    def forward(s, x, grid):
+        h = s.res0(x, grid)
+        h = s.attn(h, grid) if nested else _attended(s, h, grid, ch, groups, per_frame)
+        return s.res1(h, grid)
+
+    return module(s, forward)
+
+def vae_up_block(c_prev, ch, n_resnets, upsample, eps, groups = None):
+    """2D decoder stage: `n_resnets` ResNets (`s.resnets`), then a 2x
+    nearest upsample and its 3x3 conv (`s.upsample`) where `upsample`."""
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    resnets = []
+    cur = c_prev
+    for _ in range(n_resnets):
+        resnets.append(vae_resnet(cur, ch, eps, groups))
+        cur = ch
+    s = struct(
+        resnets = resnets,
+        upsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if upsample else None,
+    )
+
+    def forward(s, h, grid):
+        for res in s.resnets:
+            h = res(h, grid)
+        if s.upsample != None:
+            up, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
+            h = s.upsample(up, grid, shape3)[0]
+        return h, grid
+
+    return module(s, forward)
+
+def vae_down_block(c_prev, ch, n_resnets, downsample, eps, groups = None):
+    """2D encoder stage: `n_resnets` ResNets (`s.resnets`), then a stride-2
+    3x3 conv (`s.downsample`) where `downsample`."""
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    resnets = []
+    cur = c_prev
+    for _ in range(n_resnets):
+        resnets.append(vae_resnet(cur, ch, eps, groups))
+        cur = ch
+    s = struct(
+        resnets = resnets,
+        downsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if downsample else None,
+    )
+
+    def forward(s, h, grid):
+        for res in s.resnets:
+            h = res(h, grid)
+        if s.downsample != None:
+            h, grid = s.downsample(h, grid, shape_down)
+        return h, grid
+
+    return module(s, forward)
+
+def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, quant = False):
+    """2D AutoencoderKL of `latent_ch` latent channels over the stage widths
+    `blocks`: its decoder (`dec_*`) reads the `latents` `z / scale + shift`
+    and outputs `pixels`; its encoder (`enc_*`) reads `pixels` and outputs
+    its mean's `(mean - shift) · scale` (no shift where `shift` is None).
+    Where `quant`, a 1x1 `post_quant_conv` opens the decoder and a 1x1
+    `quant_conv` takes the encoder's moments to the mean."""
+    top = blocks[-1]
+    shape3 = conv([3, 3], [1, 1], [1, 1])
+    shape1 = conv([1, 1], [1, 1], [0, 0])
+    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    up_res, up_conv = [], []
+    c_prev = top
+    for i, ch in enumerate(reversed(blocks)):
+        stage = []
+        for _ in range(layers_per_block + 1):
+            stage.append(vae_resnet(c_prev, ch, eps, groups))
+            c_prev = ch
+        up_res.append(stage)
+        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(blocks) else None)
+    dn_res, dn_conv = [], []
+    c_prev = blocks[0]
+    for i, ch in enumerate(blocks):
+        stage = []
+        for _ in range(layers_per_block):
+            stage.append(vae_resnet(c_prev, ch, eps, groups))
+            c_prev = ch
+        dn_res.append(stage)
+        dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(blocks) else None)
+    fields = dict()
+    if quant:
+        fields["quant_conv"] = conv3d(2 * latent_ch, latent_ch, 1, dtype.bf16, bias = dtype.f32)
+        fields["post_quant_conv"] = conv3d(latent_ch, latent_ch, 1, dtype.bf16, bias = dtype.f32)
+    fields.update(
+        dec_in = conv3d(latent_ch, top, 9, dtype.bf16, bias = dtype.f32),
+        dec_mid = vae_mid(top, eps, groups),
+        dec_up_res = up_res,
+        dec_up_conv = up_conv,
+        dec_norm = group_norm(blocks[0], groups, eps),
+        dec_out = conv3d(blocks[0], 3, 9, dtype.bf16, bias = dtype.f32),
+        enc_in = conv3d(3, blocks[0], 9, dtype.bf16, bias = dtype.f32),
+        enc_dn_res = dn_res,
+        enc_dn_conv = dn_conv,
+        enc_mid = vae_mid(top, eps, groups),
+        enc_norm = group_norm(top, groups, eps),
+        enc_out = conv3d(top, 2 * latent_ch, 9, dtype.bf16, bias = dtype.f32),
+    )
+    s = struct(**fields)
+
+    def forward(s, decode_arm, encode_arm):
+        dgrid = decode_arm.grid()
+        z = decode_arm.input("latents", dtype.bf16, "voxel", latent_ch)
+        zf = z.cast(dtype.f32) * (1.0 / scale)
+        if shift != None:
+            zf = zf + shift
+        z = zf.cast(z.dtype)
+        if quant:
+            z = s.post_quant_conv(z, dgrid, shape1)[0]
+        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
+        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
+            for res in stage:
+                h = res(h, dgrid)
+            if upc != None:
+                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
+                h = upc(h, dgrid, shape3)[0]
+        output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
+
+        egrid = encode_arm.grid()
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
+            for res in stage:
+                eh = res(eh, egrid)
+            if dnc != None:
+                eh, egrid = dnc(eh, egrid, shape_down)
+        eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
+        if quant:
+            mean = s.quant_conv(eh, egrid, shape1)[0]
+        else:
+            mean, _ = ops.gather.split_cols(eh, latent_ch)
+        mf = mean.cast(dtype.f32)
+        if shift != None:
+            mf = mf - shift
+        output("pixels", (mf * scale).cast(mean.dtype), grid = egrid)
+
+    return module(s, forward)

@@ -347,6 +347,14 @@ impl<B: GpuApi> Run<'_, B> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::kernels_slang::Error> {
         let ctx = self.ctx;
         match op {
+            Ssm::GatedDelta { householder, .. } if *householder > 1 => {
+                Err(crate::kernels_slang::Error::Backend {
+                    op: "ssm.gated_delta",
+                    detail: format!(
+                        "{householder} updates a row (a gated delta product): this backend steps one"
+                    ),
+                })
+            }
             Ssm::Mamba2 { .. }
             | Ssm::DynConv { .. }
             | Ssm::CausalConv1d {

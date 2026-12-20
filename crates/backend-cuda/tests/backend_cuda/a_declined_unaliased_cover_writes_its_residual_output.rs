@@ -104,13 +104,12 @@ fn fire_logits(trace: &Trace, container: &Path, prompt: &[u32]) -> Vec<f32> {
 
 #[test]
 fn a_declined_unaliased_cover_writes_its_residual_output() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -165,7 +164,7 @@ fn a_declined_unaliased_cover_writes_its_residual_output() {
     }
     assert!(
         !residual_pairs.is_empty(),
-        "qwen3-micro-text should contain [ResidualAdd, Rmsnorm] pairs"
+        "qwen3(layers=2,size=0p6b) should contain [ResidualAdd, Rmsnorm] pairs"
     );
 
     // Confirm the compiler really placed `y_out` in a distinct arena slot from `y`.

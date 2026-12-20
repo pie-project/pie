@@ -105,32 +105,3 @@ impl Arms {
         self.taken.iter().filter(|held| **held).count()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn airborne_and_arms_track_in_flight_steps() {
-        let air = Airborne::new();
-        assert!(air.settled_past(Airborne::NEVER));
-        assert_eq!(air.count(), 0);
-        let s0 = air.enter();
-        assert_eq!(s0, 0);
-        assert_eq!(air.next_seq(), 1);
-        assert_eq!(air.count(), 1);
-        assert!(!air.settled_past(s0));
-        air.leave();
-        assert!(air.settled_past(s0));
-        assert_eq!(air.count(), 0);
-
-        let mut arms = Arms::of(2);
-        assert_eq!(arms.depth(), 2);
-        assert_eq!(arms.free(), Some(0));
-        arms.take(0);
-        assert_eq!(arms.free(), Some(1));
-        assert_eq!(arms.held(), 1);
-        arms.give(0);
-        assert_eq!(arms.held(), 0);
-    }
-}

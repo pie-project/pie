@@ -694,6 +694,13 @@ impl Shell {
                     have: shot.token_positions.len() as u64,
                 });
             }
+            if !shot.marks.is_empty() && shot.marks.len() as u64 != u64::from(lane_rows[at]) {
+                return Err(Fault::PatchPayload {
+                    lane: shot.lane,
+                    need: u64::from(lane_rows[at]),
+                    have: shot.marks.len() as u64,
+                });
+            }
             let grids_owed = shot.rows.len() as u64 * MROPE_COORDS as u64;
             if shot.grids.len() as u64 != grids_owed {
                 return Err(Fault::PatchPayload {
@@ -1754,6 +1761,24 @@ impl Shell {
             }
             triples
         };
+        // Each token row's image mark: 0 but where a lane's media marks it.
+        let mut image_marks = if !self.marks_seat {
+            Vec::new()
+        } else {
+            let mut marks = vec![0i32; positions.len()];
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                if shot.marks.is_empty() {
+                    continue;
+                }
+                let at = row.row_offset as usize;
+                let here = shot.marks.len().min(row.rows as usize);
+                marks[at..at + here].copy_from_slice(&shot.marks[..here]);
+            }
+            marks
+        };
         super::btrace::mark("lanes");
         let page_size = u64::from(self.pools.paging().page_size).max(1);
         let kv_less = self.page_tables == 0;
@@ -2104,7 +2129,7 @@ impl Shell {
                 r.saturating_add(row.rows)
             })
             .sum();
-        let rs_scan_until = self.device.ctx().tuning().ssm_gdn_scan_until();
+        let rs_scan_until = super::gdn_scan_until(self.device.ctx().tuning());
         let rs_body = match self.arm_rs {
             armed if arming && armed.buffers() => armed,
             _ if rs_extends
@@ -2681,6 +2706,9 @@ impl Shell {
             if !mrope_positions.is_empty() {
                 mrope_positions.resize(carve_rows as usize * MROPE_COORDS, 0);
             }
+            if !image_marks.is_empty() {
+                image_marks.resize(carve_rows as usize, 0);
+            }
             if any_adapter {
                 pad_adapter_routes(&mut adapter_routes, carve_rows as usize);
             }
@@ -2750,11 +2778,7 @@ impl Shell {
         // serial scan; wider replays lay the widest bucket's run.
         let rs_rows_ext = match rs_body {
             record::RsBody::Folds => 0,
-            record::RsBody::ReplaysShort => self
-                .device
-                .ctx()
-                .tuning()
-                .ssm_gdn_scan_until()
+            record::RsBody::ReplaysShort => super::gdn_scan_until(self.device.ctx().tuning())
                 .min(crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)),
             record::RsBody::Buffers | record::RsBody::Splits | record::RsBody::Replays => {
                 crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)
@@ -2833,6 +2857,7 @@ impl Shell {
             patch_positions,
             patch_grids,
             mrope_positions,
+            image_marks,
             packings,
             group_masks,
             input_feeds,
@@ -3091,9 +3116,7 @@ mod tests {
     #[test]
     fn a_diffusion_denoise_composition_is_stated_eager_and_a_text_models_none() {
         let compiled = |name: &str| {
-            let trace = poem_compiler::catalog::deployment(name)
-                .expect("the catalog ships the deployment")
-                .trace(poem::Platform::Cuda);
+            let trace = poem_compiler::testing::deployment(name).trace(poem::Platform::Cuda);
             let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256))
                 .with_voxels(poem_compiler::VoxelLadder {
                     max_voxels: 1024,
@@ -3108,7 +3131,7 @@ mod tests {
             .unwrap_or_else(|why| panic!("{name} bakes: {why}"));
             crate::exports::grouped_classes(&trace, &compiled)
         };
-        let grouped = compiled("z-image-mini-bf16-kv-bf16");
+        let grouped = compiled("z_image(size=turbo)-bf16-kv-bf16");
         let classes: Vec<u32> = grouped.iter().map(|class| class as u32).collect();
         assert!(
             classes.len() >= 2,
@@ -3120,7 +3143,7 @@ mod tests {
                 assert!(is_stated_eager_group([a, b], &grouped), "c{a}+c{b}");
             }
         }
-        let text = compiled("qwen35-d0.8b-bf16-kv-bf16");
+        let text = compiled("qwen35(size=d0p8b)-bf16-kv-bf16");
         assert!(text.is_empty(), "a text model joins no classes: {text:?}");
         assert!(!is_stated_eager_group([0, 1], &text));
     }

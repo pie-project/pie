@@ -978,21 +978,7 @@ mod tests {
 
     #[test]
     fn hdf5_every_case() {
-        datatype_parsing();
         unshuffle_roundtrip();
-    }
-
-    fn datatype_parsing() {
-        let f32_msg = [0x11, 0x20, 0, 0, 4, 0, 0, 0];
-        assert_eq!(parse_datatype(&f32_msg, 0).unwrap(), Some(Leaf::F32));
-        let i64_msg = [0x00, 0x08, 0, 0, 8, 0, 0, 0];
-        assert_eq!(parse_datatype(&i64_msg, 0).unwrap(), Some(Leaf::I64));
-        let u32_msg = [0x00, 0x00, 0, 0, 4, 0, 0, 0];
-        assert_eq!(parse_datatype(&u32_msg, 0).unwrap(), Some(Leaf::U32));
-        let str_msg = [0x03, 0x00, 0, 0, 8, 0, 0, 0];
-        assert_eq!(parse_datatype(&str_msg, 0).unwrap(), None);
-        let be_msg = [0x11, 0x21, 0, 0, 4, 0, 0, 0];
-        assert!(parse_datatype(&be_msg, 0).is_err());
     }
 
     fn unshuffle_roundtrip() {

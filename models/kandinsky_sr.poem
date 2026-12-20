@@ -1,86 +1,35 @@
-# Kandinsky ImageSR 2.0: 50-layer baked-modulation 1-step image super-resolution
-# DiT (`kandinskylab/Kandinsky-ImageSR-2.0`) with FLUX.1 AutoencoderKL VAE.
+# Kandinsky ImageSR 2.0 as a program: `def model(size)` is the program its
+# arguments name (`-a size=2p0`), `kandinsky_sr(c)` the model of dimensions
+# `c`. A baked-modulation one-step image super-resolution DiT
+# (`kandinskylab/Kandinsky-ImageSR-2.0`) with FLUX.1's AutoencoderKL VAE. Its
+# readings: `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
+# schedule it samples under at its static shift (`c.shift`, none). Its DiT's
+# projections are the group `proj`, held at the deployment's precision; the
+# VAE states its own dtypes.
+# Read from a diffusers pipeline (`dit.` and `vae.`) or a bare transformer.
 
-load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
-load("//lib/nn.poem", "conv3d", "rmsnorm_head")
-load("//lib/norm.poem", "layernorm_no_scale")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
+load("./lib/nn.poem", "rmsnorm_head")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/vae.poem", "vae")
 
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "kandinsky-imagesr-2.0",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "kandinsky_sr",
-        layers = 50,
-        vocab = 0,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        dim = 2560,
-        heads = 20,
-        head_dim = 128,
-        ff_dim = 10240,
-        latent_ch = 16,
-        patch = 2,
-        n_baked = 26,
-        time_dim = 512,
-        rope_dims = [32, 48, 48, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        vae_blocks = [128, 256, 512, 512],
-        vae_layers_per_block = 2,
-        vae_groups = 32,
-        vae_scale = 0.3611,
-        vae_shift = 0.1159,
-    ),
-    spec(
-        "kandinsky-imagesr-2.0-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "kandinsky_sr",
-        layers = 2,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        ff_dim = 1024,
-        latent_ch = 16,
-        patch = 2,
-        n_baked = 26,
-        time_dim = 64,
-        rope_dims = [32, 48, 48, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        vae_scale = 0.3611,
-        vae_shift = 0.1159,
-    ),
-]
-
-# Submodules: baked-modulation visual DiT block, denoiser, and FLUX.1 16-ch VAE.
-
-def sr_block(c, banks):
+def sr_block(c):
     dim = c.dim
     hd = c.head_dim
     thetas = [c.rope_theta] * 4
     s = struct(
         mod_table = weight([c.n_baked, 6 * dim], dtype.bf16),
         xattn_bias = weight([c.n_baked, dim], dtype.f32),
-        q = linear(dim, dim, banks, bias = True),
-        k = linear(dim, dim, banks, bias = True),
-        v = linear(dim, dim, banks, bias = True),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(dim, dim, banks, bias = True),
-        ff_in = linear(dim, c.ff_dim, banks),
-        ff_out = linear(c.ff_dim, dim, banks),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        ff_in = linear(dim, c.ff_dim, group = "proj"),
+        ff_out = linear(c.ff_dim, dim, group = "proj"),
     )
 
     def forward(s, x, step_id, lanes, positions, attention):
@@ -103,7 +52,7 @@ def sr_block(c, banks):
 
     return module(s, forward)
 
-def denoiser(c, banks):
+def denoiser(c):
     dim = c.dim
     hd = c.head_dim
     in_ch = c.latent_ch * c.patch * c.patch
@@ -111,10 +60,10 @@ def denoiser(c, banks):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         time_table = weight([c.n_baked, c.time_dim], dtype.f32),
-        vis_in = linear(in_ch, dim, banks, bias = True),
-        blocks = [sr_block(c, banks) for _ in range(c.layers)],
+        vis_in = linear(in_ch, dim, bias = True, group = "proj"),
+        blocks = [sr_block(c) for _ in range(c.layers)],
         out_mod = linear(c.time_dim, 2 * dim, dtype.f32, bias = True),
-        out_proj = linear(dim, in_ch, banks, bias = True),
+        out_proj = linear(dim, in_ch, bias = True, group = "proj"),
     )
 
     def forward(s, arm):
@@ -151,223 +100,68 @@ def denoiser(c, banks):
 
     return module(s, forward)
 
-def group_norm(ch, groups, eps):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, groups, eps):
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, groups, eps),
-        norm = group_norm(ch, groups, eps),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, groups, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        n = s.norm(h, grid, False)
-        h = ops.elemwise.add(h, s.out(ops.attn.voxel(s.q(n), s.k(n), s.v(n), grid, sm_scale)))
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
-def vae(c):
-    top = c.vae_blocks[-1]
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
-    up_res, up_conv = [], []
-    c_prev = top
-    for i, ch in enumerate(reversed(c.vae_blocks)):
-        stage = []
-        for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
-            c_prev = ch
-        up_res.append(stage)
-        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
-    dn_res, dn_conv = [], []
-    c_prev = c.vae_blocks[0]
-    for i, ch in enumerate(c.vae_blocks):
-        stage = []
-        for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
-            c_prev = ch
-        dn_res.append(stage)
-        dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
-    s = struct(
-        dec_in = conv3d(c.latent_ch, top, 9, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.vae_groups, c.eps),
-        dec_up_res = up_res,
-        dec_up_conv = up_conv,
-        dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
-        dec_out = conv3d(c.vae_blocks[0], 3, 9, dtype.bf16, bias = dtype.f32),
-        enc_in = conv3d(3, c.vae_blocks[0], 9, dtype.bf16, bias = dtype.f32),
-        enc_dn_res = dn_res,
-        enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.vae_groups, c.eps),
-        enc_norm = group_norm(top, c.vae_groups, c.eps),
-        enc_out = conv3d(top, 2 * c.latent_ch, 9, dtype.bf16, bias = dtype.f32),
-    )
-
-    def forward(s, decode_arm, encode_arm):
-        dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype)
-        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
-        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
-            for res in stage:
-                h = res(h, dgrid)
-            if upc != None:
-                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
-                h = upc(h, dgrid, shape3)[0]
-        output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
-
-        egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
-        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
-            for res in stage:
-                eh = res(eh, egrid)
-            if dnc != None:
-                eh, egrid = dnc(eh, egrid, shape_down)
-        eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
-        mean, _ = ops.gather.split_cols(eh, c.latent_ch)
-        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype)
-        output("pixels", ez, grid = egrid)
-
-    return module(s, forward)
-
-# Root model: Kandinsky ImageSR 2.0.
-
-def model(c, deploy):
+def kandinsky_sr(c):
+    """The Kandinsky ImageSR model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
         fail("plain MHA: heads * head_dim must equal dim")
-    banks = roles(deploy, "banks", exact = True).banks
     s = struct(
-        dit = denoiser(c, banks),
-        vae = vae(c),
+        dit = denoiser(c),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift),
     )
 
     def forward(s, inputs):
-        switch("reading", ["denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["denoise", "vae.decode", "vae.encode", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    return module(s, forward)
-
-def generative(m):
-    return generation(
-        latent = latent_space(channels = 16, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
-        schedule = schedule("flow", shift = f32(1.0), train_steps = 1000),
+    return program(
+        s,
+        forward,
+        meta = {
+            "latent": {
+                "channels": 16,
+                "spatial_compression": 8,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
+        },
     )
 
-def checkpoints(m):
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Kandinsky ImageSR 2.0: a 50-layer baked-modulation one-step super-resolution
+    # DiT over FLUX.1's 16-channel VAE.
+    "2p0": struct(
+        layers = 50,
+        dim = 2560,
+        heads = 20,
+        head_dim = 128,
+        ff_dim = 10240,
+        latent_ch = 16,
+        patch = 2,
+        n_baked = 26,
+        time_dim = 512,
+        rope_dims = [32, 48, 48, 0],
+        rope_theta = 10000.0,
+        eps = 1e-6,
+        # The flow schedule's static shift: none.
+        shift = 1.0,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+        vae_scale = 0.3611,
+        vae_shift = 0.1159,
+    ),
+}
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
+def config(size = "2p0", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Kandinsky ImageSR", SIZES, size, overrides = overrides)
 
-    def read_gn(reads, n, stem):
-        reads.read(n.w, stem + ".weight")
-        reads.read(n.bias, stem + ".bias")
-
-    def read_resnet(reads, r, stem):
-        read_gn(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1")
-        read_gn(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut")
-
-    def read_mid(reads, mid, stem):
-        read_resnet(reads, mid.res0, stem + ".resnets.0")
-        n = lambda s: stem + ".attentions.0." + s
-        read_gn(reads, mid.norm, n("group_norm"))
-        read_b(reads, mid.q, n("to_q"))
-        read_b(reads, mid.k, n("to_k"))
-        read_b(reads, mid.v, n("to_v"))
-        read_b(reads, mid.out, n("to_out.0"))
-        read_resnet(reads, mid.res1, stem + ".resnets.1")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        read_conv(reads, v.dec_in, at("decoder.conv_in"))
-        read_mid(reads, v.dec_mid, at("decoder.mid_block"))
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
-            for r, block in enumerate(stage):
-                read_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
-            if upc != None:
-                read_conv(reads, upc, at("decoder.up_blocks.{}.upsamplers.0.conv".format(i)))
-        read_gn(reads, v.dec_norm, at("decoder.conv_norm_out"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv_in"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                read_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if dnc != None:
-                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsamplers.0.conv".format(i)))
-        read_mid(reads, v.enc_mid, at("encoder.mid_block"))
-        read_gn(reads, v.enc_norm, at("encoder.conv_norm_out"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out"))
-
-    def read_dit(reads, d, p):
-        reads.read(d.time_table, p + "time_embed_table")
-        read_b(reads, d.vis_in, p + "visual_embeddings.in_layer")
-        for i, b in enumerate(d.blocks):
-            bp = p + "visual_transformer_blocks.{}.".format(i)
-            reads.read(b.mod_table, bp + "visual_modulation_table")
-            reads.read(b.xattn_bias, bp + "xattn_bias_table")
-            read_b(reads, b.q, bp + "self_attention.to_query")
-            read_b(reads, b.k, bp + "self_attention.to_key")
-            read_b(reads, b.v, bp + "self_attention.to_value")
-            reads.read(b.q_norm.w, bp + "self_attention.query_norm.weight")
-            reads.read(b.k_norm.w, bp + "self_attention.key_norm.weight")
-            read_b(reads, b.out, bp + "self_attention.out_layer")
-            reads.read(b.ff_in, bp + "feed_forward.in_layer.weight")
-            reads.read(b.ff_out, bp + "feed_forward.out_layer.weight")
-        read_b(reads, d.out_mod, p + "out_layer.modulation.out_layer")
-        read_b(reads, d.out_proj, p + "out_layer.out_layer")
-
-    def read(reads, m, p):
-        read_dit(reads, m.dit, p)
-        if has_prefix("vae."):
-            read_vae(reads, m.vae)
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("dit.time_embed_table") or has("time_embed_table"),
-            extra = lambda reads, m: read(reads, m, "dit." if has("dit.time_embed_table") else ""),
-        ),
-    ]
+def model(size = "2p0", **overrides):
+    """Kandinsky ImageSR of the size `size` names (`SIZES`)."""
+    return kandinsky_sr(config(size = size, **overrides))

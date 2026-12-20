@@ -59,18 +59,27 @@ pub struct Weight {
 
 /// A weight stored against turned inputs, `W·S·H`: a product turns its
 /// input by `H·S` first, the blockwise Hadamard `H` of `block` over the sign
-/// diagonal `signs`; a table's gathered rows turn back by `S·H`.
+/// diagonal `signs`; a table's gathered rows turn back by `S·H`. With
+/// `after`, the weight is stored `W·H·S`: the signs follow the Hadamard, a
+/// product turns its input by `S·H` and a table's rows turn back by `H·S`.
 #[derive(Clone)]
 pub struct Turn {
     pub signs: Weight,
     pub block: u32,
     /// Which layout value `signs` is, so its name follows that one's path.
     pub origin: u64,
+    /// The signs multiply the turned input, after the Hadamard.
+    pub after: bool,
 }
 
 impl std::fmt::Debug for Turn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Turn({:?}, block {})", self.signs.name, self.block)
+        let after = if self.after { ", signs after" } else { "" };
+        write!(
+            f,
+            "Turn({:?}, block {}{after})",
+            self.signs.name, self.block
+        )
     }
 }
 
@@ -91,6 +100,10 @@ pub struct Join {
 pub struct Lowering {
     pub joins: Vec<Join>,
     pub tiled: Vec<String>,
+    /// The joined `[gate | up]` weights stored with their halves' rows
+    /// interleaved, by name, with the block of rows each is laid in
+    /// (`poem_ir::ParamLayout::GateUpBlocks`).
+    pub interleaved: Vec<(String, u32)>,
     /// The params the deployment's trace reads, by name, where known: a
     /// layout weight none of them is (or is a plane of) is not stored.
     pub read: Option<Vec<String>>,
@@ -822,8 +835,8 @@ pub struct Precision {
 
 impl Precision {
     /// The stored dtypes that quantize their activations, by deployment-name
-    /// word: NVFP4 against NVFP4 (W4A4), and MXFP4 (W4A8) and DeepSeek's
-    /// 128x128-block FP8 (W8A8) against e4m3 in 1x128 blocks.
+    /// word: NVFP4 against NVFP4 (W4A4), and MXFP4 (W4A8) and 128x128-block
+    /// FP8 (W8A8) against e4m3 in 1x128 blocks.
     pub const ACTED: [Precision; 8] = [
         Precision {
             dtype: Dtype::Nvfp4,
@@ -847,8 +860,8 @@ impl Precision {
             dtype: Dtype::E4m3g128,
             act: Some(ActQuant::E4m3 { gran: 128 }),
         },
-        // DeepSeek-V4.1's release: MXFP8 dense weights (32x32 blocks) and
-        // MXFP4 experts, each against e4m3 in 1x32 blocks.
+        // MXFP8 dense weights (32x32 blocks) and MXFP4 experts, each against
+        // e4m3 in 1x32 blocks.
         Precision {
             dtype: Dtype::Fp8b32,
             act: Some(ActQuant::E4m3 { gran: 32 }),
@@ -857,7 +870,7 @@ impl Precision {
             dtype: Dtype::Mxfp4,
             act: Some(ActQuant::E4m3 { gran: 32 }),
         },
-        // An MXFP8 release (MiniMax-M3's, Hy4's): e4m3 codes under one ue8m0
+        // An MXFP8 release: e4m3 codes under one ue8m0
         // exponent a 1x32 block of each row, projections and experts alike,
         // against e4m3 in 1x32 blocks (W8A8, OCP MXFP8 on both sides).
         Precision {
@@ -865,6 +878,16 @@ impl Precision {
             act: Some(ActQuant::E4m3 { gran: 32 }),
         },
     ];
+
+    /// Whether a product over weights stored at `dtype` may quantize its
+    /// activations as `act` ([`Precision::ACTED`]).
+    #[must_use]
+    pub fn pairs(dtype: Dtype, act: ActQuant) -> bool {
+        Precision::ACTED.contains(&Precision {
+            dtype,
+            act: Some(act),
+        })
+    }
 
     #[must_use]
     pub const fn of(dtype: Dtype) -> Precision {

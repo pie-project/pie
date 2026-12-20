@@ -1151,20 +1151,17 @@ mod tests {
     #[test]
     fn the_decode_programs_pass_the_check() {
         let models = [
-            "qwen35-d0.8b-bf16-kv-bf16",
-            "qwen35-d9b-bf16-kv-bf16",
-            "llama31-8b-bf16-kv-bf16",
-            "gptoss-20b-bf16-mxfp4-kv-bf16",
+            "qwen35(size=d0p8b)-bf16-kv-bf16",
+            "qwen35(size=d9b)-bf16-kv-bf16",
+            "llama3(size=8b)-bf16-kv-bf16",
+            "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             // one unit on the band
-            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
-            "gemma4-e2b-bf16-kv-bf16",
+            "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "gemma4(size=e2b)-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();
         for m in models {
-            let t = poem_compiler::catalog::repository()
-                .parse(m)
-                .unwrap_or_else(|| panic!("{m} parses"))
-                .trace(poem_ir::Platform::Cerebras);
+            let t = poem_compiler::testing::deployment(m).trace(poem_ir::Platform::Cerebras);
             let p = crate::kernels_cerebras::compile::target::plan(
                 &t,
                 &crate::kernels_cerebras::compile::target::Ask::default(),
@@ -1217,13 +1214,9 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let trace = |m: &str| {
-            poem_compiler::catalog::repository()
-                .parse(m)
-                .unwrap_or_else(|| panic!("{m} parses"))
-                .trace(poem_ir::Platform::Cerebras)
-        };
-        let mini = trace("flux2-mini-bf16-kv-bf16");
+        let trace =
+            |m: &str| poem_compiler::testing::deployment(m).trace(poem_ir::Platform::Cerebras);
+        let mini = trace("flux2(size=mini)-bf16-kv-bf16");
         keep();
         // compile on load's text and denoise, the stream regime's denoise, the VAE's grid and
         // tiled programs
@@ -1260,7 +1253,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&out);
         // klein at 1024²: its program in memory (its tapes' files are not the check's)
-        let klein = trace("flux2-klein-4b-bf16-kv-bf16");
+        let klein = trace("flux2(size=klein_4b)-bf16-kv-bf16");
         let rows = [("context".to_string(), 512), ("latents".to_string(), 4096)];
         let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
         let mut ko = o("denoise");
@@ -1277,31 +1270,5 @@ mod tests {
             &rep.errors[..rep.errors.len().min(5)]
         );
         assert!(rep.margin() > 0, "{}", rep.line());
-    }
-
-    #[test]
-    fn a_fabric_dsd_constant_takes_no_low_data_slot() {
-        let est = |extra: &str| {
-            let src = format!(
-                "var a = @zeros([4]f32);\nconst D_a = @get_dsd(mem1d_dsd, .{{ .tensor_access = |i|{{4}} -> a[i] }});\n{extra}"
-            );
-            let files: BTreeMap<String, String> =
-                [("pe.csl".to_string(), src)].into_iter().collect();
-            lo_dsds(&files, "pe.csl", &BTreeMap::new())
-        };
-        let base = est("");
-        // (a fabout constant, as a line send's advancing-switch DSD: none; 1,008 B linked either way)
-        assert_eq!(
-            est(
-                "const D_o = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = q, .advance_switch = true });\n"
-            ),
-            base
-        );
-        assert_eq!(
-            est(
-                "var b = @zeros([4]f32);\nconst D_b = @get_dsd(mem1d_dsd, .{ .tensor_access = |i|{4} -> b[i] });\n"
-            ),
-            base + 1
-        );
     }
 }

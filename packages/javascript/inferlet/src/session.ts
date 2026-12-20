@@ -2,6 +2,7 @@
 // Handles communication with the remote user client.
 
 import * as _session from 'pie:inferlet/session@0.3.0';
+import * as _blob from 'pie:inferlet/blob@0.3.0';
 
 /** Sends a message to the remote user client.
  *
@@ -35,16 +36,16 @@ export function receive(): string | undefined {
 /** Sends a file (binary data) to the remote user client, under a suggested
  *  file `name` if given (a name, not a path: the client keeps its last part). */
 export function sendFile(data: Uint8Array, name?: string): void {
-    _session.sendFile(data, name);
+    _session.sendFile(_blob.Blob.fromBytes(data, 'application/octet-stream'), name);
 }
 
 /** Receives a file from the remote user client (synchronous; see `receive`). */
 export function receiveFile(): Uint8Array | undefined {
-    return _session.receiveFileBlocking();
+    return _session.receiveFileBlocking()?.bytes();
 }
 
 /** The file the client attached to this run under `name`
  *  (`pie run --file name=path`), or `undefined`. */
 export function file(name: string): Uint8Array | undefined {
-    return _session.file(name);
+    return _session.file(name)?.bytes();
 }

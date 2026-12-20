@@ -244,6 +244,19 @@ impl Shell {
         )
     }
 
+    /// The mask bits the lanes stating masks stage a fire, summed
+    /// ([`engine::FireLimits::mask_bits`]; 0: no bound).
+    #[must_use]
+    pub fn mask_bits(&self) -> u64 {
+        self.inputs.mask_stated()
+    }
+
+    /// The pinned host bytes the inputs' staging slots hold.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.inputs.staging_bytes()
+    }
+
     #[must_use]
     pub fn footprint(&self) -> (u64, u64, u64, u64) {
         (

@@ -12,9 +12,7 @@ use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
 use poem_compiler::project::{MeshPlan, project_all_stages};
 use poem_compiler::shard::infer::Experts;
-use poem_ir::{Dtype, Platform, Request, Trace};
-
-const MICRO: &str = "qwen3-a3b-micro";
+use poem_ir::{Dtype, Request, Trace};
 
 fn fnv(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -106,7 +104,7 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn experts_cut_by_their_experts_answer_what_one_rank_answers() {
-    let whole = poem_compiler::catalog::trace_of(MICRO, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let whole = crate::qwen35_micro::trace();
     let one = project_all_stages(&whole, &MeshPlan::new(1, 1, 1))
         .expect("one rank projects")
         .remove(0)

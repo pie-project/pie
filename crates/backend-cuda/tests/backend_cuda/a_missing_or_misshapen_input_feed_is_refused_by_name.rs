@@ -8,8 +8,7 @@ use engine::fire::InputFeed;
 
 #[test]
 fn a_missing_feed_and_a_wrong_cell_are_refused_by_name() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&common_dit::trace(), 13);

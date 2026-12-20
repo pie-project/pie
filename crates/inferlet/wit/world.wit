@@ -1,6 +1,6 @@
 package pie:inferlet@0.3.0;
 
-world inferlet {
+world imports {
     import types;
     import model;
     import tokenizer;
@@ -9,13 +9,12 @@ world inferlet {
     import channel;
     import forward;
     import grammar;
-    import chat;
-    import tools;
-    import reasoning;
     import media;
     import frames;              // pixel / sample output, encoded host-side
     import session;
     import system;
+    import blob;
+    import serve;
 
     // Standard wasi 0.3 surfaces (vendored from the wasmtime 46 p3 tree the
     // host implements). Outbound HTTP is wasi:http/client.send (NOT handler,
@@ -26,5 +25,16 @@ world inferlet {
     import wasi:filesystem/types@0.3.0;
     import wasi:filesystem/preopens@0.3.0;
 
+}
+
+/// A program `pie run` launches: it runs once, on its input.
+world inferlet {
+    include imports;
     export run;
+}
+
+/// A program mounted on a route of the HTTP API: it answers each request.
+world driver {
+    include imports;
+    export handler;
 }

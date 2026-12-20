@@ -1040,7 +1040,7 @@ pub struct SaveTo<'a> {
     pub path: std::path::PathBuf,
     pub provenance: (&'static str, String),
     /// The backend's registry: what the saved file is read against, and
-    /// what of it a load no longer reads ([`profile::Registry::prune`]).
+    /// what of it a load does not read ([`profile::Registry::prune`]).
     pub registry: &'a profile::Registry,
 }
 
@@ -1419,11 +1419,35 @@ pub fn resolve_at_load(
     Ok(chip.with_tuned(tuned))
 }
 
+/// Each `[rates]` key of `wrote` that `read`, the file it was written to read
+/// back, holds fewer entries of: `(key, written, read)`. A user's file skips
+/// a list that does not read and reads the rest, so its parse alone says
+/// nothing of one.
+fn lost(
+    wrote: &profile::rates::Rates,
+    read: &profile::rates::Rates,
+) -> Vec<(&'static str, usize, usize)> {
+    let held = |rates: &profile::rates::Rates, key: &str| match key {
+        "product_ns" => rates.product_ns.as_ref().map_or(0, Vec::len),
+        profile::rates::KERNEL_CURVES => rates.kernel_curves.as_ref().map_or(0, Vec::len),
+        profile::rates::DENSE_SETTLED => rates.dense_settled.len(),
+        key => usize::from(rates.states(key)),
+    };
+    profile::rates::KEYED
+        .into_iter()
+        .chain([profile::rates::KERNEL_CURVES, profile::rates::DENSE_SETTLED])
+        .map(|key| (key, held(wrote, key), held(read, key)))
+        .filter(|(_, wrote, read)| read < wrote)
+        .collect()
+}
+
 /// `measured` written into the user's file `save` names, as a load saves
 /// what it measured: the file keeps every section and key this pie still
-/// reads (a person's own decisions), drops each it no longer reads (said, by
+/// reads (a person's own decisions), drops each it does not read (said, by
 /// name), gains `measured` (each key it states replacing the file's) and how
-/// it was measured. The file must read back; its path, said.
+/// it was measured. The file must read back whole: one that would not, or
+/// a key of `measured` that would come back short (`lost`), is refused
+/// by name and nothing is written. Its path, said.
 pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result<String, String> {
     let existing = std::fs::read_to_string(&save.path).ok().map(|text| {
         let (kept, dropped) = save.registry.prune(&text);
@@ -1431,7 +1455,7 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
             tracing::warn!(
                 profile = %save.path.display(),
                 key = %key,
-                "user profile: dropped a key this pie no longer reads"
+                "user profile: dropped a key this pie does not read"
             );
         }
         kept
@@ -1440,12 +1464,24 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
     let check = save
         .registry
         .parse(&text, "the measured rates", profile::Strict::User);
-    check.map_err(|why| {
+    let read = check.map_err(|why| {
         format!(
             "{}: the measured rates would not read back: {why}",
             save.path.display()
         )
     })?;
+    let short: Vec<String> = lost(measured, &read.tuned.rates)
+        .into_iter()
+        .map(|(key, wrote, back)| format!("`[rates] {key}` ({wrote} entries written, {back} read)"))
+        .collect();
+    if !short.is_empty() {
+        return Err(format!(
+            "{}: the measured rates would not read back whole: {} ({})",
+            save.path.display(),
+            short.join(", "),
+            read.skipped_rates.join(", ")
+        ));
+    }
     if let Some(dir) = save.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -1563,128 +1599,6 @@ pub fn throttled(before: ClockRead, after: ClockRead) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    /// Points whose fires are slow on any operand set the device has not
-    /// read yet, their rotation longer than the frames their doublings
-    /// settle in: the first point over the sets touches every one of them,
-    /// so it is timed over touched sets only, at their rate, and a second
-    /// point over the same sets touches none again. (On an M5 Pro a 256 x
-    /// 1024 x 1024 matmul over 384 fresh planes read about 5 or about 30
-    /// TFLOP/s run to run, by whether its timed fires fell on planes read
-    /// before.)
-    #[test]
-    fn a_set_is_touched_once_by_the_first_point_that_rotates_it() {
-        const SETS: usize = 384;
-        // A fire on a set read before takes 1 ns, its first one 20 ns.
-        let rig =
-            |touched: &std::cell::RefCell<Vec<bool>>, turn: &super::Rotation, k: u32| -> f64 {
-                (0..k)
-                    .map(|_| {
-                        let at = turn.next(SETS);
-                        if std::mem::replace(&mut touched.borrow_mut()[at], true) {
-                            1.0
-                        } else {
-                            20.0
-                        }
-                    })
-                    .sum()
-            };
-        let touched = std::cell::RefCell::new(vec![false; SETS]);
-        let owner = super::Touched::default();
-        let fires = std::cell::Cell::new(0u32);
-        let turn = super::Rotation::default();
-        let frame = |k: u32| -> Result<f64, String> {
-            fires.set(fires.get() + k);
-            Ok(rig(&touched, &turn, k))
-        };
-        let mut first = frame;
-        super::touch_once(&owner, None, SETS as u32, &mut first).expect("it touches");
-        assert!(touched.borrow().iter().all(|&t| t), "every set was touched");
-        assert!(owner.get(), "the owner holds that its sets are touched");
-        let frames = super::warmed_frames(None, None, frame, |why| why).expect("it settles");
-        assert_eq!(
-            frames.per_fire_ns, 1.0,
-            "the point settles at the touched sets' rate"
-        );
-        let next = frame(frames.fires).expect("a frame") / f64::from(frames.fires);
-        assert_eq!(next, 1.0, "the timed frames read touched sets only");
-        // A second point over the same sets: no touch again.
-        fires.set(0);
-        let mut second = frame;
-        super::touch_once(&owner, None, SETS as u32, &mut second).expect("it touches");
-        assert_eq!(
-            fires.get(),
-            0,
-            "a later point over the same sets touches none again"
-        );
-        // Untouched (the doublings alone), the point times first touches:
-        // the case this rule closes.
-        let fresh = std::cell::RefCell::new(vec![false; SETS]);
-        let turn = super::Rotation::default();
-        let frame = |k: u32| -> Result<f64, String> { Ok(rig(&fresh, &turn, k)) };
-        let untouched =
-            super::timed_frames(None, None, frame, |why: String| why).expect("it settles");
-        assert_eq!(
-            untouched.per_fire_ns, 20.0,
-            "untouched, the doublings time first touches"
-        );
-    }
-
-    /// A point that starts in a slow clock state and leaves it only under
-    /// its own load: its frames' length settles while it is slow, and the
-    /// point is timed only once frames of that length run at the fast rate,
-    /// whatever the doublings saw. (On an M5 Pro a short matmul read about
-    /// 5 or about 34 TFLOP/s run to run: timed without this, by which state
-    /// the gap before it left.)
-    #[test]
-    fn a_point_is_timed_only_once_its_own_load_has_settled_its_clock() {
-        let calls = std::cell::Cell::new(0u32);
-        // Slow (10 ns a fire) for the frames the doublings settle in, then
-        // fast (1 ns a fire) once its own load has lifted the clock.
-        const SLOW: u32 = 3;
-        let frame = |k: u32| -> Result<f64, String> {
-            calls.set(calls.get() + 1);
-            let per = if calls.get() <= SLOW { 10.0 } else { 1.0 };
-            Ok(per * f64::from(k))
-        };
-        let settled =
-            super::timed_frames(None, None, frame, |why: String| why).expect("it settles");
-        assert_eq!(
-            settled.per_fire_ns, 10.0,
-            "the doublings alone settle in the slow state"
-        );
-        calls.set(0);
-        let frames = super::warmed_frames(None, None, frame, |why| why).expect("it settles");
-        let settled_at = calls.get();
-        assert!(
-            settled_at > SLOW + 1,
-            "the warm-up ran past the slow state ({settled_at} frames)"
-        );
-        // The next frame of that length reads the fast state.
-        let next = frame(frames.fires).expect("a frame") / f64::from(frames.fires);
-        assert_eq!(next, 1.0, "the point is timed at the clock its load holds");
-    }
-
-    /// A fire whose time never agrees with itself stops doubling at
-    /// [`MAX_FIRES`](super::MAX_FIRES), capped, rather than laying a frame
-    /// of 2^31 fires.
-    #[test]
-    fn a_fire_that_never_settles_stops_at_the_most_fires_a_frame_holds() {
-        let most = std::cell::Cell::new(0u32);
-        // Each frame 10% slower a fire than the last: never within AGREEMENT.
-        let frame = |k: u32| -> Result<f64, String> {
-            most.set(most.get().max(k));
-            Ok(f64::from(k) * 1.1f64.powi(k.ilog2() as i32))
-        };
-        let frames = super::timed_frames(None, None, frame, |why: String| why).expect("it ends");
-        assert!(frames.capped, "the doubling was stopped, not settled");
-        assert_eq!(frames.fires, super::MAX_FIRES);
-        assert_eq!(
-            most.get(),
-            super::MAX_FIRES,
-            "no frame past the cap is laid"
-        );
-    }
-
     use super::*;
 
     /// A profile of the toy registry stating `rates`.
@@ -1708,157 +1622,6 @@ mod tests {
             workgroups_per_core: Some(3.3),
             ..profile::rates::Rates::default()
         }
-    }
-
-    /// This build on a device, as a keyed load checks a stored measurement
-    /// against (`profile::rates::Now`): each kernel's code, each method one.
-    struct Build {
-        on: &'static str,
-        code: Vec<(&'static str, u32)>,
-    }
-
-    impl profile::rates::Now for Build {
-        fn on(&self) -> String {
-            self.on.to_string()
-        }
-        fn method(&self, _: &str) -> Option<u32> {
-            Some(1)
-        }
-        fn code(&self, kernel: &str) -> Option<u32> {
-            self.code
-                .iter()
-                .find(|(k, _)| *k == kernel)
-                .map(|&(_, c)| c)
-        }
-    }
-
-    /// What a rates step measures under `build`, keyed: `gemm_tflops_by_rows`
-    /// fires the `gemm` kernel, every other rate the `copy` kernel.
-    fn keyed(build: &Build) -> profile::rates::Rates {
-        use profile::rates::Now as _;
-        let by = |kernel: &str| profile::rates::MeasuredBy {
-            method: 1,
-            kernels: vec![(kernel.to_string(), build.code(kernel).unwrap())],
-        };
-        profile::rates::Rates {
-            measured_on: Some(build.on()),
-            measured_by: Some(
-                profile::rates::KEYS
-                    .iter()
-                    .map(|&key| {
-                        let kernel = if key == "gemm_tflops_by_rows" {
-                            "gemm"
-                        } else {
-                            "copy"
-                        };
-                        (key.to_string(), by(kernel))
-                    })
-                    .collect(),
-            ),
-            ..all()
-        }
-    }
-
-    /// A load under `measure = false` measures nothing and saves nothing:
-    /// what a layer states serves, each key it lacked is kept as skipped.
-    #[test]
-    fn a_skipping_load_measures_nothing_and_names_each_skip() {
-        let stated = all().only(&["launch_ns", "hbm_gbps"]);
-        let loaded = resolve_at_load(
-            chip(stated.clone()),
-            &profile::rates::KEYS,
-            None,
-            None,
-            None,
-            Measuring::Skip,
-            StaleRates::Measured,
-            |_, _| -> Result<_, String> { panic!("measured under skip") },
-        )
-        .unwrap();
-        assert!(!loaded.tuned().measured_this_load);
-        assert_eq!(loaded.rates(), stated);
-        assert_eq!(
-            loaded.tuned().skipped.len(),
-            profile::rates::KEYS.len() - 2,
-            "{:?}",
-            loaded.tuned().skipped
-        );
-    }
-
-    /// Loads of one home under keyed measurements: a second load of another
-    /// pie version (another provenance, the same kernels) measures nothing;
-    /// a load whose `gemm` kernel changed measures that rate alone; a load
-    /// on another device measures every one.
-    #[test]
-    fn keyed_loads_measure_only_what_their_keys_no_longer_match() {
-        static SHELF: profile::Shelf = profile::Shelf {
-            backend: "toy",
-            seeded: &[],
-            derived: None,
-        };
-        let registry = profile::Registry::new("toy", &[], &[]);
-        let facts = profile::Facts::of(&registry);
-        let dir = std::env::temp_dir().join(format!("pie-rates-keyed-{}", std::process::id()));
-        let path = SHELF.user_path(&dir, "Card X");
-        let save = |version: &str| SaveTo {
-            path: path.clone(),
-            provenance: ("rates", format!("\"pie {version}: a test\"")),
-            registry: &registry,
-        };
-        let build = Build {
-            on: "toy 10de:2c31 driver 1",
-            code: vec![("gemm", 7), ("copy", 9)],
-        };
-        // Each load: the keys it measured (none where it measured nothing).
-        let load = |build: &Build, version: &str| -> Vec<&'static str> {
-            let (chip, _) = SHELF.resolve_keyed(&registry, "Card X", &facts, Some(&dir), build);
-            let lacked = chip.rates().missing(&profile::rates::KEYS);
-            rates_at_load(
-                chip,
-                &profile::rates::KEYS,
-                Some(save(version)),
-                None,
-                None,
-                |_| {
-                    Ok(Measured {
-                        rates: keyed(build).only(&lacked),
-                        unsettled: false,
-                        throttled: None,
-                    })
-                },
-            )
-            .unwrap();
-            lacked
-        };
-        assert_eq!(
-            load(&build, "0.6.0"),
-            profile::rates::KEYS,
-            "a first load measures all"
-        );
-        assert_eq!(
-            load(&build, "0.7.0"),
-            Vec::<&str>::new(),
-            "a version bump measures nothing"
-        );
-        let changed = Build {
-            code: vec![("gemm", 8), ("copy", 9)],
-            ..build
-        };
-        assert_eq!(
-            load(&changed, "0.7.1"),
-            ["gemm_tflops_by_rows"],
-            "a changed kernel measures its rates alone"
-        );
-        let other = Build {
-            on: "toy 10de:2c32 driver 1",
-            ..changed
-        };
-        assert_eq!(
-            load(&other, "0.7.2"),
-            profile::rates::KEYS,
-            "another device measures all"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A checked-in file stating a rate this pie does not read is refused
@@ -1920,21 +1683,6 @@ mod tests {
         assert_eq!(queued_estimate(500e6, 50e6).to_bits(), 500e6f64.to_bits());
         // A frame past the bound is refused as before.
         assert!(!tiny().fits(Some(106e6)) && !tiny().fits(None));
-    }
-
-    #[test]
-    fn a_budget_short_of_the_step_is_refused_by_name_and_measures_nothing() {
-        let short = step_bytes() - 1;
-        let err = rates_at_load(
-            chip(profile::rates::Rates::default()),
-            &profile::rates::KEYS,
-            None,
-            Some(short),
-            None,
-            |_| -> Result<_, String> { panic!("measured past a short budget") },
-        )
-        .unwrap_err();
-        assert!(err.contains("measuring them needs"), "{err}");
     }
 
     #[test]

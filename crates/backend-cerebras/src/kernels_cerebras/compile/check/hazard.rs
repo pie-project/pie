@@ -1309,39 +1309,6 @@ mod tests {
         assert!(seat_bus(4096, 24).is_some());
     }
 
-    /// klein's tiled decode at a 4 x 4 latent, first 19 ops: with the sends blocking, its
-    /// attention's keys are a hub loop and its norms none; as emitted (async sends), none.
-    #[test]
-    fn kleins_attention_keys_are_a_hub_loop_unless_sent_async() {
-        let t = poem_compiler::catalog::repository()
-            .parse("flux2-klein-4b-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
-        let p = crate::kernels_cerebras::compile::stream::tiled::program_upto(
-            &t,
-            "vae.decode",
-            [1, 4, 4],
-            true,
-            Some((1, 1)),
-            None,
-            Some(19),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        let pe = crate::kernels_cerebras::compile::emit::tiled::TPE_OPS;
-        assert_eq!(hub_loops(&p, pe), Vec::<String>::new(), "as emitted");
-        let blocking = pe
-            .replace(", .{ .async = true, .ut_id = ut_e }", "")
-            .replace(", .{ .async = true, .ut_id = ut_s }", "")
-            .replace(", .{ .async = true, .ut_id = ut }", "");
-        assert_ne!(blocking, pe);
-        let open = hub_loops(&p, &blocking);
-        assert_eq!(open.len(), 1, "{open:?}");
-        assert!(
-            open[0].starts_with("op 18: an attention's key, 512 words"),
-            "{open:?}"
-        );
-    }
-
     /// flux2-mini's denoise in the GEMM regime, laid at 32 x 8 PEs, key blocks of 8 (as `m2`),
     /// as emitted, its line windows not checked.
     fn mini_gemm() -> crate::kernels_cerebras::compile::stream::gemm::GemmProgram {
@@ -1353,32 +1320,12 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = poem_compiler::catalog::repository()
-            .parse("flux2-mini-bf16-kv-bf16")
-            .unwrap()
+        let t = poem_compiler::testing::deployment("flux2(size=mini)-bf16-kv-bf16")
             .trace(poem_ir::Platform::Cerebras);
         let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &[])
             .unwrap_or_else(|e| panic!("{e}"));
         crate::kernels_cerebras::compile::stream::gemm::laid(&l, 32, 8, 8)
             .unwrap_or_else(|e| panic!("{}", e.text()))
-    }
-
-    /// The GEMM PE's lines: the column line (iq6, `KF` / `KB`) in its attention; the row line's
-    /// colours each on a queue of its own (no line).
-    #[test]
-    fn the_gemm_pes_lines() {
-        let ls = line_queues(crate::kernels_cerebras::compile::emit::gemm::GPE_OPS);
-        let named: Vec<(u32, &str, Vec<&str>)> = ls
-            .iter()
-            .map(|l| {
-                (
-                    l.queue,
-                    l.func.as_str(),
-                    l.colours.iter().map(String::as_str).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(named, vec![(6, "attend", vec!["C_KB", "C_KF"])]);
     }
 
     /// With the row line rebound on iq2, every GEMM after an attention is a window; with a

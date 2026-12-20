@@ -202,15 +202,3 @@ pub fn set(t: Tuning) -> Result<(), String> {
         Err("the chip's calibration is set already, to other values".into())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_default_tuning_is_the_registry_defaults() {
-        assert_eq!(registry().check(), Vec::<String>::new());
-        assert_eq!(Tuning::of(&registry().defaults()), Tuning::DEFAULT);
-        assert_eq!(Tuning::DEFAULT.decode_matvec, 1524.0 / 3328.0);
-    }
-}

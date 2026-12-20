@@ -187,8 +187,7 @@ fn lane(word: impl Fn(usize) -> u64, slot: u32, tokens: &[u32]) -> Lane<'_> {
 #[test]
 fn an_expert_parallel_pair_answers_what_one_rank_answers() {
     let _alone = crate::alone();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     check(false);

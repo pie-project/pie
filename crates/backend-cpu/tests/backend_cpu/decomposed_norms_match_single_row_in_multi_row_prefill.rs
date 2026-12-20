@@ -4,51 +4,45 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::star::Package;
-use poem_ir::{Dtype, Platform};
+use poem::star::{Knobs, Program, Source};
+use poem_ir::Platform;
 
 const NORM_PROGRAM: &str = r#"
-load("lib/norm.poem", "layernorm", "layernorm_no_scale", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head", "rmsnorm_plus_one", "standardize")
+load("./lib/norm.poem", "layernorm", "layernorm_no_scale", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head", "rmsnorm_plus_one", "standardize")
 
-SPECS = [spec("norm-parity", template = template("gemma"), tokenizer = tokenizer())]
+s = struct(
+    w_row = weight([64]),
+    w_head = weight([16]),
+    w_bias = weight([64]),
+    w_scale = weight([64]),
+)
 
-def model(c, deploy):
-    s = struct(
-        w_row = weight([64]),
-        w_head = weight([16]),
-        w_bias = weight([64]),
-        w_scale = weight([64]),
-    )
+def forward(w, inputs):
+    x = inputs.input("x", dtype.bf16, "row", 64)
+    a = rmsnorm(x, w.w_row, 1e-6)
+    b = rmsnorm_plus_one(a, w.w_row, 1e-6)
+    c = rmsnorm_per_head(b, w.w_head, 16, 1e-6)
+    d = rmsnorm_no_scale(c, 16, 1e-6)
+    e = layernorm(d, w.w_row, w.w_bias, 1e-6)
+    f = layernorm_no_scale(e, 1e-6)
+    g = standardize(f, w.w_bias, w.w_scale)
+    output("y", g)
 
-    def forward(w, inputs):
-        x = inputs.input("x", dtype.bf16, "row", 64)
-        a = rmsnorm(x, w.w_row, 1e-6)
-        b = rmsnorm_plus_one(a, w.w_row, 1e-6)
-        c = rmsnorm_per_head(b, w.w_head, 16, 1e-6)
-        d = rmsnorm_no_scale(c, 16, 1e-6)
-        e = layernorm(d, w.w_row, w.w_bias, 1e-6)
-        f = layernorm_no_scale(e, 1e-6)
-        g = standardize(f, w.w_bias, w.w_scale)
-        output("y", g)
-
-    return module(s, forward)
+def model():
+    return program(s, forward)
 "#;
 
 #[test]
 fn norm_poem_multi_row_prefill_matches_single_row_decode() {
     let norm_lib = include_str!("../../../../models/lib/norm.poem");
-    let pkg = Package::new(
-        "norm-parity",
-        &[
-            ("norm_parity.poem", NORM_PROGRAM),
-            ("lib/norm.poem", norm_lib),
-        ],
-    )
-    .expect("norm parity package loads");
-    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
-    let trace = pkg
-        .trace("norm-parity", &deploy, "norm-parity", Platform::Metal)
-        .expect("norm parity trace evaluates");
+    let source = Source::files([
+        ("norm_parity.poem", NORM_PROGRAM),
+        ("lib/norm.poem", norm_lib),
+    ])
+    .unwrap();
+    let trace = Program::open(&source, "norm_parity.poem")
+        .and_then(|p| p.trace("norm-parity", Platform::Metal, &Knobs::default()))
+        .unwrap_or_else(|e| panic!("{e:#}"));
 
     let plane = |name: &str, len: usize| -> Vec<f32> {
         let seed: u32 = name

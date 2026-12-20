@@ -3,14 +3,14 @@
 //! sets up. Once they are placed, it fires.
 
 use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, fixture, load_served, word};
+use crate::model_logits::{CONTEXT, DENSE, fixture, load_served, word};
 
 /// A served load fired before the engine places its programs is refused by
 /// name, not submitted (fired so, it hung the device); once they are
 /// placed, it fires.
 #[test]
 fn a_served_load_fires_nothing_before_its_programs_are_placed() {
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load_served(&fixture, CONTEXT) else {
         return;
     };

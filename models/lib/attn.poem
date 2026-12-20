@@ -8,6 +8,10 @@ load("//lib/norm.poem", "layernorm", "rmsnorm")
 _LN_2 = 0.6931471805599453
 _LOG2_E = 1.4426950408889634
 
+def two_sided(width):
+    """`(window, ahead)` of a release's two-sided window (`local_attention`): `width // 2` keys either side of a row."""
+    return (width // 2 + 1, width // 2)
+
 def merge_lse(o1, lse1, o2, lse2, heads, head_dim):
     """Merges two `(output, base-2 lse)` attention streams with finite guards."""
     a, b = o1.cast(dtype.f32), o2.cast(dtype.f32)

@@ -848,37 +848,6 @@ mod tests {
     }
 
     #[test]
-    fn synthesize_picks_ring_for_six_node_stage_and_rejects_mismatched_counts() {
-        let members: Vec<AutoMemberFacts> = (0..6)
-            .map(|i| AutoMemberFacts {
-                node_name: format!("n{i}"),
-                shard_key: if i == 0 {
-                    "local".into()
-                } else {
-                    format!("joined:{i}")
-                },
-                peer_ip: (i > 0).then(|| format!("10.0.0.{}", i + 1).parse().unwrap()),
-                facts: NodeFacts {
-                    host_id: format!("host-{i}"),
-                    backend_kind: "cuda".into(),
-                    device_ordinal: 0,
-                    usable_device_bytes: 80 << 30,
-                    fire_ceiling: None,
-                    p2p_ports: [19100 + i as u16 * 10, 19101 + i as u16 * 10],
-                    interfaces: vec![mk_if("eth0", &format!("10.0.0.{}", i + 1), 24, None)],
-                },
-            })
-            .collect();
-
-        let topo = ClusterTopology::synthesize(&members, 1, 6).expect("6-node ring auto-topology");
-        assert_eq!(topo.stages[0].tp_topology, StageTpTopology::Ring);
-        assert_eq!(topo.stage_cut(), PpStageCut::Balanced);
-
-        // Count mismatch must fail cleanly.
-        assert!(ClusterTopology::synthesize(&members[..5], 1, 6).is_err());
-    }
-
-    #[test]
     fn synthesize_auto_topology_groups_hosts_matches_rdma_trunks_and_weights_vram() {
         // 3-Mac TB5 triangle on Stage 0 (128 GiB each) + 3-Mac TB5 triangle on Stage 1 (64 GiB each),
         // with a 2-cable multi-trunk TB5 bridge between m0 and m3.

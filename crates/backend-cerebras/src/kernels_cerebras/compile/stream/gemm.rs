@@ -2033,69 +2033,7 @@ mod tests {
     use super::*;
 
     fn trace(name: &str) -> Trace {
-        poem_compiler::catalog::repository()
-            .parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
-    }
-
-    /// flux2-mini's denoise lowers into ops over the array, every matmul a GEMM, the joint
-    /// attentions one op a block, and places at a head-aligned cut.
-    #[test]
-    fn flux_2_minis_denoise_lowers_and_places() {
-        let o = Options {
-            reading: "denoise".into(),
-            rows: 16,
-            round16: false,
-            upto: None,
-            taps: Vec::new(),
-            anneal: Default::default(),
-        };
-        let t = trace("flux2-mini-bf16-kv-bf16");
-        let l = lower(&t, &o, &[]).unwrap_or_else(|e| panic!("{e}"));
-        let gemms = l
-            .ops
-            .iter()
-            .filter(|o| matches!(o, GOp::Gemm { .. }))
-            .count();
-        let attn = l
-            .ops
-            .iter()
-            .filter(|o| matches!(o, GOp::Attend { .. }))
-            .count();
-        assert_eq!(attn, 4);
-        assert!(gemms > 20, "{gemms} GEMMs");
-        let p = place(&l, 32, 8, 8).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((p.tb, p.band, p.qchunk), (4, 16, 8));
-        // the q / k norms' heads (128) straddle the chunks (8): each head's sums all-reduced
-        // over its band; the printer refuses them where a regime does not ask for it
-        let g =
-            p.l.regs
-                .iter()
-                .find(|g| g.printed.as_ref().is_some_and(|x| x.head_reduces > 0))
-                .expect("a region of straddling heads");
-        let off = region::print(
-            &g.region,
-            &Place {
-                chunk: 8,
-                roots: 32,
-                params: g.params.clone(),
-                round16: false,
-                rope_lv: 4,
-                rope_bits: 3,
-                rope_frac: false,
-                straddle: false,
-                columns: None,
-                dup: 1,
-            },
-        );
-        assert!(off.is_err());
-        // every PE's memory within its 48 KB, the step priced
-        assert!(
-            crate::kernels_cerebras::compile::cost::gemm::memory(&p).total
-                <= crate::kernels_cerebras::compile::cost::gemm::PE_WORDS
-        );
-        assert!(crate::kernels_cerebras::compile::cost::gemm::time(&p).cycles > 0.0);
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     /// A placement past a PE's low data (`data.lo`, 128 DSD descriptors) does not link, so the
@@ -2111,7 +2049,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = trace("flux2-mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let at = |c: u32| candidates(&t, &o, &[], Some((c, 128, 32)), (762, 1172), 4);
         let (wide, _) = at(32).unwrap_or_else(|e| panic!("{e}"));
         let p = &wide.first().expect("32 x 128 places").1;

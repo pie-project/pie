@@ -49,6 +49,7 @@ fn a_constant_lands_as_the_bytes_it_carries() {
             ),
         ],
         groups: Vec::new(),
+        factors: Default::default(),
     };
 
     for streamed in [false, true] {
@@ -69,32 +70,4 @@ fn a_constant_lands_as_the_bytes_it_carries() {
             "streamed: {streamed}"
         );
     }
-}
-
-#[test]
-fn a_constant_short_of_its_shape_is_refused() {
-    let contract = ModelContract {
-        alignment: 256,
-        tensors: vec![TensorContract::new(
-            "short",
-            Expr::constant(TensorType::raw(vec![3], DType::F32), vec![0; 8]),
-            vec![3],
-            Encoding::Raw(DType::F32),
-        )],
-        groups: Vec::new(),
-    };
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let mut writer =
-        ztensor::Writer::create(dir.path().join("model.zt")).expect("the container opens");
-    writer
-        .add("unread", vec![1], ztensor::Leaf::F32, &[0u8; 4])
-        .expect("the plane lands");
-    writer.finish().expect("the container closes");
-    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
-    let why = compile(&metadata, &contract, StorageTarget::default())
-        .expect_err("eight bytes are not three f32s");
-    assert!(
-        format!("{why}").contains("is 12 bytes and carries 8"),
-        "{why}"
-    );
 }

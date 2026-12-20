@@ -250,31 +250,12 @@ impl Arrangement {
 
 #[cfg(test)]
 mod tests {
-    /// A Gemma 4 model plans by the search, on the derived arrangement: the 24-layer E4B mini;
-    /// the one-layer one, whose second unit column would store no per-layer inputs, finds none.
-    #[test]
-    fn a_shape_with_a_derived_arrangement_plans() {
-        let p =
-            crate::kernels_cerebras::compile::target::searched("gemma4-e4b-mini-l24-bf16-kv-bf16")
-                .plan;
-        crate::kernels_cerebras::compile::program::Program::of(p).unwrap();
-        let t = poem_compiler::catalog::repository()
-            .parse("gemma4-e4b-mini-l1-bf16-kv-bf16")
-            .unwrap()
-            .trace(poem_ir::Platform::Cerebras);
-        let e = crate::kernels_cerebras::compile::target::plan(
-            &t,
-            &crate::kernels_cerebras::compile::target::Ask::default(),
-        );
-        assert!(e.is_err_and(|e| e.contains("the search found no partition")));
-    }
 
     /// Units run unit 0's layer kinds: E4B's 42 layers (a global layer in six, 18 sharing their
     /// KV) on six units of seven would mix them (the chip hung on that pick); seven of six plan.
     #[test]
     fn units_of_mixed_layer_kinds_are_refused() {
-        let t = poem_compiler::catalog::repository()
-            .parse("gemma4-e4b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("gemma4(size=e4b)-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let s = crate::kernels_cerebras::compile::target::shape(&t).unwrap();

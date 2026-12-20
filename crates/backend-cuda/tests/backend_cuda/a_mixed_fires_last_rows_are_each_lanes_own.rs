@@ -140,8 +140,7 @@ fn serve(graphs: Graphs) {
 
 #[test]
 fn a_mixed_fires_last_rows_are_each_lanes_own() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     serve(Graphs::Off);

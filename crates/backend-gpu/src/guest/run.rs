@@ -30,6 +30,27 @@ impl<B: GpuApi> Clone for Readout<'_, B> {
 
 impl<B: GpuApi> Copy for Readout<'_, B> {}
 
+/// The seat and bytes of the rows of output root `local`, which a stage
+/// reads where they lie (`codegen::wgsl_rows`): the one run of the seats
+/// [`row_seats`] finds them in, `values` of them.
+pub fn seated_rows<'a, B: GpuApi>(
+    rows: &[(Readout<'a, B>, u32)],
+    local: u32,
+) -> Result<(Readout<'a, B>, u64)> {
+    let [(seat, values)] = rows else {
+        return Err(Fault::Program {
+            at: "guest::run",
+            why: format!(
+                "the output root {local} is read where it lies, and its rows lie in {} runs of \
+                 the seats, not one",
+                rows.len()
+            ),
+        });
+    };
+    let elem = if seat.dtype == Dtype::Bf16 { 2 } else { 4 };
+    Ok((*seat, u64::from(*values) * elem))
+}
+
 /// The seats a pass reads output root `root` from, `values` values of it,
 /// in the order its rows lie: row `r` of an output the pass reads at lane
 /// `root.lane` is the readout row of the instance's lane `root.lane + r`,

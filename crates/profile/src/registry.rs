@@ -121,7 +121,7 @@ pub struct File {
     pub entries: BTreeMap<&'static str, Vec<Rung>>,
     /// `[rates]` ([`crate::fire`]).
     pub tuned: crate::rates::Tuned,
-    /// `[rates]` keys a user file states that this pie no longer reads:
+    /// `[rates]` keys a user file states that this pie does not read:
     /// left unread (the rest of the file is read, a load measures what it
     /// lacks, and a save drops them, [`Registry::prune`]).
     pub ignored_rates: Vec<String>,
@@ -446,7 +446,7 @@ impl Registry {
 }
 
 impl Registry {
-    /// `text` (a user's profile) with every key this pie no longer reads
+    /// `text` (a user's profile) with every key this pie does not read
     /// taken out (a decision it removed, a `[rates]` key of a schema it
     /// outlived, a `provenance.measured` item naming a removed decision),
     /// and those keys by name; everything it still reads is kept as
@@ -678,7 +678,7 @@ pub(crate) struct Walk<'a> {
     /// Of `stale_rates`, those a user file states: left unread, the file
     /// read for the rest.
     pub(crate) ignored_rates: Vec<String>,
-    /// What the file states that this pie no longer reads: each key (or a
+    /// What the file states that this pie does not read: each key (or a
     /// list's item) by name, and where it lies ([`Registry::prune`]).
     pub(crate) unread: Vec<(String, Unread)>,
     /// `[rates]` entries of a user file that did not read, each with why:
@@ -686,7 +686,7 @@ pub(crate) struct Walk<'a> {
     pub(crate) skipped_rates: Vec<String>,
 }
 
-/// Where a key this pie no longer reads lies in a file's text.
+/// Where a key this pie does not read lies in a file's text.
 #[derive(Clone, Debug)]
 pub(crate) enum Unread {
     /// A `key = value` entry: its value's span, the lines it spans removed.

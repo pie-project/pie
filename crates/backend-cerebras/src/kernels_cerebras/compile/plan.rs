@@ -123,6 +123,10 @@ pub struct MoeSpec {
     /// A sigmoid router; else a softmax over the top k.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sigmoid: Option<SigmoidRoute>,
+    /// A softmax router's picked weights their share of the softmax over every expert, not
+    /// renormalized over the top k.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole_softmax: bool,
 }
 
 /// A sigmoid router: the top k by score (plus a pick bias, `mlp.bias`, where given), each

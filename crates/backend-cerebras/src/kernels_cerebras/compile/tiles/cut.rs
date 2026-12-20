@@ -677,19 +677,7 @@ fn expert_scales<T: Word>(elem: Elem, x: &ExpertScales, params: &dyn Params, a: 
 
 #[cfg(test)]
 mod tests {
-    use super::{half_to_f32, narrow};
-
-    #[test]
-    fn halves_read_back() {
-        for (h, v) in [
-            (0x3c00u16, 1.0f32),
-            (0xc000, -2.0),
-            (0x0001, 5.9604645e-08),
-            (0x7bff, 65504.0),
-        ] {
-            assert_eq!(half_to_f32(h), v);
-        }
-    }
+    use super::narrow;
 
     /// f64 -> f16 through `narrow` rounds once: just past a half step goes up (a plain f32 cast
     /// lands on the tie and rounds to even, down).

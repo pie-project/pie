@@ -134,6 +134,7 @@ fn bind_envelope(shell: &mut Shell, vocab: u32, slot: u32) -> engine::InstanceId
             let slots = (next..next + ring.footprint.slots).collect();
             next += ring.footprint.slots;
             engine::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots,
             }
@@ -331,7 +332,7 @@ fn an_airborne_pass_samples_its_own_row() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen3-micro-text", None);
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let serial = argmaxes(&fixture, false);
     let airborne = argmaxes(&fixture, true);
     assert_eq!(

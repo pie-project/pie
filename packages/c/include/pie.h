@@ -54,7 +54,24 @@ const char *pie_version(void);
      {"budget_device": "2GiB", "max_context": 4096, "yield": null,
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
       "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false,
-      "cache_dir": null}
+      "measure": true, "cache_dir": null, "share_dir": null, "arch": null,
+      "args": null, "routes": null}
+
+   `arch` names the architecture that serves the artifact ("qwen35.poem", one
+   of `<share_dir>/models`, or a path to one) and `args`, an object, its
+   arguments ({"size": "d0p8b"}).
+
+   `share_dir` is the `share/pie` directory installed with the library, which
+   holds the policies, drivers and models pie runs by. NULL takes
+   `../share/pie` from the directory the library was loaded from, else from
+   the executable's: an app that links libpie statically, or copies the
+   library without that directory, states it.
+
+   `routes` mounts the drivers that serve the HTTP API, each at a path
+   prefix, as `pie serve`'s `[routes]`:
+   {"/": {"driver": "chatml.wasm", "args": {"format": "qwen35"}}}. A driver
+   is a file of `<share_dir>/drivers` or a path; `args`, an object, is
+   handed to it with each request. With no route, only the `/_pie/` routes answer.
 
    One server at a time per process: the next, of any model, starts once this
    one is shut down. */

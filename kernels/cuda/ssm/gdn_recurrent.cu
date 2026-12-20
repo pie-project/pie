@@ -1367,6 +1367,291 @@ __global__ void __launch_bounds__(256) gdn_fold(
     }
 }
 
+// `x`'s `K_d` channels L2-normed (FLA's `use_qk_l2norm_in_kernel`) and
+// scaled into `dst`, by one warp.
+__device__ __forceinline__ void gdp_norm(
+    const bf16* __restrict__ x, float* __restrict__ dst, int K_d, float scale)
+{
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < K_d; i += 32) {
+        const float v = bf16_to_f32(x[i]);
+        sum += v * v;
+    }
+    const float inv = rsqrtf(warp_sum(sum) + 1e-6f) * scale;
+    for (int i = threadIdx.x; i < K_d; i += 32) dst[i] = bf16_to_f32(x[i]) * inv;
+}
+
+// One row of the gated delta product through a warp's state columns `s`
+// (`BK` keys of one value column a lane): its decay, then its `n` updates in
+// order, each key `sk + j K_d` (normed) and `delta = beta (v - s^T k)` its
+// corrected value `u`, which `u_out` (where given) keeps, `n` a lane.
+template <int BK>
+__device__ __forceinline__ void gdp_step(float (&s)[BK], float decay, const float* __restrict__ sk,
+                                         int K_d, int n, const bf16* __restrict__ v, long long v_step,
+                                         const float* __restrict__ beta, float* __restrict__ u_out)
+{
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) s[k] *= decay;
+    for (int j = 0; j < n; ++j) {
+        const float* kj = sk + j * K_d;
+        float kv = 0.f;
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            if (k < K_d) kv += s[k] * kj[k];
+        }
+        const float delta = beta[j] * (bf16_to_f32(v[j * v_step]) - kv);
+        if (u_out != nullptr) u_out[j] = delta;
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            if (k < K_d) s[k] += kj[k] * delta;
+        }
+    }
+}
+
+// A buffered row of the gated delta product folded into a warp's state
+// columns by what it keeps (`Carry` planes 0, 1 and 2: its gates, its `n`
+// keys a key head, raw, and its `n` corrected values a value head): `S <- g
+// S + sum_j k_j u_j^T`, as its own step folded it. The keys are normed into
+// `sk` by the warp.
+template <int BK>
+__device__ __forceinline__ void gdp_replay(float (&s)[BK], bool live, const float* __restrict__ g,
+                                           const bf16* __restrict__ keys, const float* __restrict__ u,
+                                           float* __restrict__ sk, int h, int h_k, int K_d, int V_d,
+                                           int n, int v_idx)
+{
+    for (int j = 0; j < n; ++j) {
+        gdp_norm(keys + ((long long)h_k * n + j) * K_d, sk + j * K_d, K_d, 1.f);
+    }
+    __syncwarp();
+    if (live) {
+        const float decay = __expf(g[h]);
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) s[k] *= decay;
+        for (int j = 0; j < n; ++j) {
+            const float* kj = sk + j * K_d;
+            const float uj = u[((long long)h * n + j) * V_d + v_idx];
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                if (k < K_d) s[k] += kj[k] * uj;
+            }
+        }
+    }
+    __syncwarp();
+}
+
+template <typename StateT, int BK>
+__device__ __forceinline__ void gdp_store(StateT* __restrict__ at, const float (&s)[BK], int K_d,
+                                          int V_d, int v_idx)
+{
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        if (k < K_d) state_store(at + (long long)k * V_d + v_idx, s[k]);
+    }
+}
+
+// The gated delta product: each row decays a head's state once, then folds
+// its `n` updates in order (`k` and `v` hold `n` heads' worth a head, `beta`
+// `n` a head, each head's run together), and reads the state after the last
+// by its `q`. A warp owns 32 value columns of a (lane, head), the column's
+// state held whole; a bf16 state rounds between rows as a stored one would.
+// `K_d` is at most `BK`.
+//
+// A decode step (no `qo_indptr`, a lane a row) first folds the rows its lane
+// carries (`Carry`: their gates, keys and corrected values from its buffer),
+// then steps its own; a prompt or an extended run (`qo_indptr`: the lane's
+// carried rows replayed ahead of its own, `ext`) steps each lane's rows in
+// order. The state stores after the lane's commit (`commit_len`, the whole
+// run where none), where the lane folds; a snapshot lands the state after
+// its row (prompt rows, before the commit). A decode step's own row, and
+// each own row of a prompt or run past the commit (every one, where the
+// lane folds none), lands in the lane's buffer: its keys (raw, `n` a key
+// head) and corrected values, and a decode step's its gates.
+template <typename StateT, typename OutT, int BK>
+__global__ void __launch_bounds__(32) gdn_product(
+    const bf16* __restrict__ qkv,
+    const float* __restrict__ gates,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    OutT* __restrict__ out,
+    int K_h, int V_h, int K_d, int V_d, int n, int conv_dim,
+    float q_scale,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    const int* __restrict__ commit_len,
+    const int* __restrict__ snap,
+    const int* __restrict__ snap_rows,
+    const int* __restrict__ snap_slots,
+    Carry carry,
+    bool ext,
+    const u32* __restrict__ win)
+{
+    const int r = blockIdx.y;
+    const int h = blockIdx.z;
+    const int v_idx = blockIdx.x * 32 + threadIdx.x;
+    const bool live = v_idx < V_d;
+    const bool decode = qo_indptr == nullptr;
+    int t0 = r;
+    int T = 1;
+    if (decode) {
+        if (win != nullptr && r >= static_cast<int>(win[0])) return;
+    } else {
+        if (win != nullptr && r >= static_cast<int>(win[2])) return;
+        t0 = static_cast<int>(qo_indptr[r]);
+        T = static_cast<int>(qo_indptr[r + 1]) - t0;
+    }
+    if (T <= 0) return;
+    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    const i32* rid = rows.row(rl);
+    if (rid[0] < 0) return;
+    const bool fold = folds(write_state, write_state_mask, rl);
+    const int h_k = h / (V_h / K_h);
+    StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
+    const CarryLane cl = carry.lane(rl);
+    const bool buffers = carry.lanes != nullptr && cl.at != CARRY_NONE;
+    // The rows the lane carries: folded from its buffer ahead of a decode
+    // step's own row, or the head of an extended run.
+    const int carried = carry.lanes != nullptr ? carry.carried(cl) : 0;
+    const int lead = decode ? carried : 0;
+    const int skip = decode || ext ? carried : 0;
+    const int run = lead + T;
+    int commit = run;
+    if (commit_len != nullptr) {
+        commit = commit_len[rl];
+        if (commit > run) commit = run;
+        if (commit < 0) commit = 0;
+    }
+    Snaps sn = decode ? Snaps{0, 0} : snaps_of(snap, rl);
+
+    extern __shared__ float smem[];
+    float* sq = smem;
+    float* sk = smem + K_d;
+
+    float s[BK];
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        s[k] = (live && k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
+    }
+    for (int j = 0; j < lead; ++j) {
+        gdp_replay<BK>(s, live, carry.carried_row<float>(cl, j, 0), carry.carried_row<bf16>(cl, j, 1),
+                       carry.carried_row<float>(cl, j, 2), sk, h, h_k, K_d, V_d, n, v_idx);
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
+        if (live && fold && j + 1 == commit) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
+    }
+    const int k_at = K_h * K_d;
+    const int v_at = k_at + K_h * n * K_d;
+    const int gw = V_h * (1 + n);
+    constexpr int NMAX = 8;
+    for (int t = 0; t < T; ++t) {
+        const int at = lead + t;
+        const long long row = t0 + t + row0;
+        const bf16* x = qkv + row * conv_dim;
+        gdp_norm(x + (long long)h_k * K_d, sq, K_d, q_scale);
+        for (int j = 0; j < n; ++j) {
+            gdp_norm(x + k_at + ((long long)h_k * n + j) * K_d, sk + j * K_d, K_d, 1.f);
+        }
+        __syncwarp();
+        const float* g = gates + row * gw;
+        // Where the row lands in the lane's buffer: a decode step's own row,
+        // or an own row past the commit (every one, where the lane folds
+        // none).
+        const int e = at - skip;
+        const bool lands = buffers && e >= 0 && (decode || !fold || at >= commit);
+        float u[NMAX];
+        if (live) {
+            gdp_step<BK>(s, __expf(g[h]), sk, K_d, n, x + v_at + (long long)h * n * V_d + v_idx, V_d,
+                         g + V_h + h * n, lands ? u : nullptr);
+            float o = 0.f;
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) {
+                if (k < K_d) o += s[k] * sq[k];
+            }
+            out[(row * V_h + h) * V_d + v_idx] = Elem<OutT>::from_f32(o);
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
+        }
+        if (lands) {
+            if (live) {
+                float* du = carry.own_row<float>(cl, e, 2) + (long long)h * n * V_d + v_idx;
+                for (int j = 0; j < n; ++j) du[(long long)j * V_d] = u[j];
+            }
+            // The key head's first value head and tile land its raw keys;
+            // a decode step's value head its gates.
+            if (blockIdx.x == 0) {
+                if (h % (V_h / K_h) == 0) {
+                    bf16* dk = carry.own_row<bf16>(cl, e, 1) + (long long)h_k * n * K_d;
+                    const bf16* sk_raw = x + k_at + (long long)h_k * n * K_d;
+                    for (int i = threadIdx.x; i < n * K_d; i += 32) dk[i] = sk_raw[i];
+                }
+                if (decode) {
+                    float* dg = carry.own_row<float>(cl, e, 0);
+                    if (threadIdx.x == 0) dg[h] = g[h];
+                    for (int j = threadIdx.x; j < n; j += 32) dg[V_h + h * n + j] = g[V_h + h * n + j];
+                }
+            }
+        }
+        if (live && at < commit && sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) {
+            if (fold) {
+                gdp_store<StateT, BK>(rows.atom<StateT>(snap_slots + (long long)sn.e0 * rows.pieces, h,
+                                                        (long long)K_d * V_d),
+                                      s, K_d, V_d, v_idx);
+            }
+        }
+        if (sn.e0 < sn.e1 && snap_rows[sn.e0] == at + 1) ++sn.e0;
+        if (live && fold && at + 1 == commit) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
+        __syncwarp();
+    }
+}
+
+// A beam group's fold of its gated-delta-product state: its fold rows
+// (gates, keys and corrected values: planes 0, 1 and 2, through the
+// representative lane's pages) folded in order as a decode step folds them,
+// the state stored once. A warp a (head, 32 value columns), folding the
+// groups in turn (the folding ones lead the table; the first of no rows
+// ends it).
+template <typename StateT, int BK>
+__global__ void __launch_bounds__(32) gdp_fold(
+    StateRows rows,
+    int K_h, int V_h, int K_d, int V_d, int n,
+    Carry carry,
+    const GroupFold* __restrict__ folds,
+    int groups)
+{
+    const int h = blockIdx.y;
+    const int v_idx = blockIdx.x * 32 + threadIdx.x;
+    const bool live = v_idx < V_d;
+    const int h_k = h / (V_h / K_h);
+    extern __shared__ float smem[];
+    for (int gi = 0; gi < groups; ++gi) {
+        const GroupFold f = folds[gi];
+        const int m = static_cast<int>(f.rows);
+        if (m <= 0) break;
+        const int rl = static_cast<int>(f.lane);
+        const i32* rid = rows.row(rl);
+        if (rid[0] < 0) continue;
+        const CarryLane cl = carry.lane(rl);
+        StateT* state = rows.atom<StateT>(rid, h, (long long)K_d * V_d);
+        float s[BK];
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            s[k] = (live && k < K_d) ? state_load(state + (long long)k * V_d + v_idx) : 0.f;
+        }
+        for (int j = 0; j < m; ++j) {
+            u64 slot;
+            u32 tok;
+            carry.fold_at(cl, f.fold_off, j, slot, tok);
+            gdp_replay<BK>(s, live, carry.plane_at<const float>(slot, tok, 0),
+                           carry.plane_at<const bf16>(slot, tok, 1), carry.plane_at<const float>(slot, tok, 2),
+                           smem, h, h_k, K_d, V_d, n, v_idx);
+            #pragma unroll
+            for (int k = 0; k < BK; ++k) s[k] = state_round<StateT>(s[k]);
+        }
+        if (live) gdp_store<StateT, BK>(state, s, K_d, V_d, v_idx);
+        __syncwarp();
+    }
+}
+
 }
 
 extern "C" __global__ void pie_gdn_step(

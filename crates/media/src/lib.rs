@@ -1,6 +1,8 @@
+pub mod clip;
 pub mod color;
 pub mod front;
 pub mod gif;
+pub mod mel;
 pub mod mp4;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;

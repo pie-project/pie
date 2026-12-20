@@ -1,0 +1,386 @@
+//! The latent driver: OpenAI's `/v1/images/generations` over a model that
+//! states a latent space and its schedule: its `schedule` reading, or the
+//! fact where it has none. Its text encoder reads a prompt as the route's
+//! `args` write it ([`template`]).
+//!
+//! `main` reads the request ([`compat::images`]) and runs one flat
+//! sampler, the text-to-image path of `examples/text-to-media`: one text
+//! pass for every picture's prompt rows, rectified-flow Euler over each
+//! picture's latent (picture `i` seeded `seed + i`), the VAE's decode, and
+//! each picture back as a PNG. With `trace: true` the reply carries what
+//! was handed the host ([`Trace`]), recorded as text-to-media records it.
+
+use std::collections::BTreeMap;
+
+use compat::{ApiError, Incoming, images};
+use inferlet::frames::ImageFormat;
+use inferlet::latent::prelude::*;
+
+use compat::formats::latent as template;
+
+fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
+    model::lane_of(&[("reading", reading), ("stream", stream)])
+}
+
+fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
+    pass.switch(at, "reading", reading)?;
+    pass.switch(at, "stream", stream)?;
+    Ok(())
+}
+
+/// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
+/// their count: one text pass, a lane and group a prompt. The first `drop`
+/// rows of each, its template's own, are left out.
+fn encode(
+    pipe: &Pipeline,
+    context: &model::InputDecl,
+    prompts: &[&str],
+    read: impl Fn(&str) -> Result<Vec<u32>>,
+    drop: u32,
+    trace: &mut Option<Trace>,
+) -> Result<Vec<(Channel, Channel)>> {
+    let text =
+        model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
+    let width = text
+        .outputs
+        .iter()
+        .find(|o| o.name == "hidden")
+        .map_or(0, |o| o.width);
+    if width != context.width {
+        return Err(format!(
+            "`text` reads out {width}-wide rows and `context` takes {}",
+            context.width
+        ));
+    }
+    let pass = ForwardPass::new();
+    let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
+    let mut out = Vec::with_capacity(prompts.len());
+    for (i, prompt) in prompts.iter().enumerate() {
+        let ids = read(prompt)?;
+        if let Some(trace) = trace {
+            trace.prompts.push(ids.clone());
+        }
+        let total = ids.len() as u32;
+        let len = (total.checked_sub(drop).filter(|&len| len > 0)).ok_or_else(|| {
+            format!("the prompt is {total} rows and its template cuts the first {drop}")
+        })?;
+        let rows = match context.rows {
+            None => len,
+            Some(model::RowCount::Exact(n)) if len <= n => n,
+            Some(model::RowCount::Multiple(n)) => len.next_multiple_of(n),
+            Some(rows) => {
+                return Err(format!(
+                    "the prompt is {len} tokens and `context` takes {rows:?} rows"
+                ));
+            }
+        };
+        pass.switch(i as u32, "reading", "text")?;
+        if prompts.len() > 1 {
+            pass.group(i as u32, i as u32)?;
+        }
+        tokens.extend(ids.iter().map(|&id| id as i32));
+        indptr.push(indptr[i] + total);
+        lens.push((total, len, rows));
+        out.push((
+            Channel::new([rows, width], dtype::f32).queued(),
+            Channel::from([len as f32]),
+        ));
+    }
+    let all = indptr[prompts.len()];
+    pass.embed(&Channel::from(tokens), &Channel::from(indptr))?;
+    pass.readout(&Channel::from_iter(0..all))?;
+    if text.state {
+        let sets: Vec<WorkingSet> = prompts.iter().map(|_| WorkingSet::new()).collect();
+        pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+    }
+    let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
+    pass.epilogue(move || {
+        for (i, (&(total, len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
+            let r = iota(rows);
+            let keep = cast(lt(&r, len), dtype::f32);
+            let h = gather(
+                intrinsics::output_rows(i as u32, "hidden", total),
+                min_elem(&r + drop, total - 1),
+            );
+            h_ch.put(&h * &broadcast(reshape(&keep, [rows, 1]), [rows, width]));
+        }
+    });
+    pass.submit(pipe)?;
+    if let Some(trace) = trace {
+        trace.passes.push("text".into());
+    }
+    Ok(out)
+}
+
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let incoming = Incoming::of(&req)?;
+    incoming.asks_for("/v1/images/generations")?;
+    let req = images::parse(&incoming.body)?;
+    let template = template::of_args(&args).map_err(ApiError::openai_server)?;
+    // A model whose schedule is a reading states no fact, and no step count.
+    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
+    let steps = match req.steps {
+        Some(steps) => steps,
+        None if pinned > 0 => pinned,
+        None => return Err(images::steps_required().into()),
+    };
+    let (pngs, trace) = generate(&req, &template, steps)
+        .await
+        .map_err(|failed| match failed {
+            Failed::Refused(error) => error,
+            Failed::Broke(why) => ApiError::openai_server(why),
+        })?;
+    let trace = trace
+        .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
+        .transpose()?;
+    Ok(compat::reply(&images::body(incoming.time, &pngs, trace)))
+}
+
+/// Why a generation stopped: a request the deployment cannot carry, or a
+/// failure of the model's.
+enum Failed {
+    Refused(ApiError),
+    Broke(String),
+}
+
+impl From<ApiError> for Failed {
+    fn from(error: ApiError) -> Failed {
+        Failed::Refused(error)
+    }
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed::Broke(why)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(why: &str) -> Failed {
+        Failed::Broke(why.to_string())
+    }
+}
+
+async fn generate(
+    req: &images::ImageRequest,
+    template: &PromptTemplate,
+    steps: u32,
+) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
+    let images = req.n as usize;
+    let space = model::latent().ok_or("this model states no latent space")?;
+    if space.temporal_compression > 1 {
+        return Err("this model makes video; images/generations makes pictures".into());
+    }
+    let (sc, c) = (space.spatial_compression, space.channels);
+    let width = (req.width / sc).max(1) * sc;
+    let height = (req.height / sc).max(1) * sc;
+    let (lh, lw) = (height / sc, width / sc);
+    let lat = [1, lh, lw, c];
+    let n = lh * lw;
+
+    let sched = FlowMatchEuler::of_model(steps, n).await?;
+    let mut ts = sched.timesteps();
+    ts.push(0.0); // where the last step lands
+
+    let latents = lane("denoise", "latents")?;
+    let context = lane("denoise", "context")?;
+    let context_in = context
+        .inputs
+        .iter()
+        .find(|i| i.name == "context")
+        .ok_or("`denoise` reads no `context`")?;
+    let guidance = req.guidance.unwrap_or(1.0);
+
+    let mut trace = req.trace.then(Trace::default);
+    let pipe = Pipeline::new();
+    let texts: Vec<&str> = vec![req.prompt.as_str(); images];
+    // What each picture's prompt makes of the denoiser's inputs, by name: as
+    // the model states, else its `text` reading's rows as `context`.
+    let stated = model::conditions();
+    let conds: Vec<BTreeMap<String, Channel>> = if stated.is_empty() {
+        let read = |prompt: &str| {
+            let roles = (model::role("bos"), model::role("eos"));
+            template.tokens(prompt, roles, inferlet::pieces::encode_marked)
+        };
+        (encode(&pipe, context_in, &texts, read, template.drop, &mut trace)?.into_iter())
+            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
+            .collect()
+    } else {
+        let inputs: Vec<&model::InputDecl> = context.inputs.iter().chain(&latents.inputs).collect();
+        conditioned(&pipe, &stated, &inputs, template, &texts, &mut trace)?
+    };
+
+    let xs: Vec<Channel> = (0..images)
+        .map(|_| Channel::new(lat, dtype::f32).queued())
+        .collect();
+    let num_steps = sched.steps();
+    if let Some(trace) = &mut trace {
+        trace.latent = lat.to_vec();
+        trace.seeds = (0..req.n).map(|i| req.seed + i).collect();
+        trace.timesteps.clone_from(&ts);
+        trace.sigmas.clone_from(&sched.sigmas);
+        trace.guidance = guidance;
+        trace.cfg = false;
+        trace.denoise_inputs = context
+            .inputs
+            .iter()
+            .chain(&latents.inputs)
+            .map(|i| i.name.clone())
+            .collect();
+    }
+    let k = Channel::new([1], dtype::u32).queued();
+    let t = Channel::new([1], dtype::f32).queued();
+    // The timestep the step lands on, which a flow map reads beside its own.
+    let lands = [&context, &latents]
+        .iter()
+        .any(|lane| lane.inputs.iter().any(|i| i.name == "target_timestep"))
+        .then(|| Channel::new([1], dtype::f32).queued());
+    let ts = Channel::from(ts);
+    let sigmas = Channel::from(sched.sigmas.clone());
+    let guidance_ch = Channel::from([guidance]);
+    // (picture i's noise keyed by `seed + i`)
+    let seeds: Vec<Channel> = (0..req.n)
+        .map(|i| Channel::from([req.seed + i, 0u32]))
+        .collect();
+    let xs_pro = xs.clone();
+    let prologue = move || {
+        let zero = Tensor::constant([0u32]);
+        for (x, sd) in xs_pro.iter().zip(&seeds) {
+            x.put(normal(
+                scatter_set(sd.read(), Tensor::constant([1u32]), &zero),
+                lat,
+            ));
+        }
+        k.put(&zero);
+        t.put(at(&ts.read(), &zero));
+        if let Some(lands) = lands {
+            lands.put(at(&ts.read(), &Tensor::constant([1u32])));
+        }
+    };
+    let denoise = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
+        let pass = ForwardPass::new();
+        // each picture its group: a context lane and a latents lane
+        for (g, (made, x)) in conds.iter().zip(&xs).enumerate() {
+            for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = 2 * g as u32 + s as u32;
+                on(&pass, at, reading, stream)?;
+                pass.group(at, g as u32)?;
+                for decl in &lane.inputs {
+                    let ch = match (decl.name.as_str(), &lands) {
+                        ("latents", _) => x,
+                        ("timestep", _) => &t,
+                        ("target_timestep", Some(lands)) => lands,
+                        ("guidance", _) => &guidance_ch,
+                        (other, _) if made.contains_key(other) => &made[other],
+                        (other, _) => {
+                            return Err(format!(
+                                "`denoise` reads `{other}`, which this sampler does not bind"
+                            )
+                            .into());
+                        }
+                    };
+                    pass.input(at, &decl.name, ch)?;
+                }
+            }
+        }
+        // A size wider than one fire carries is the request's to fix: a 400
+        // naming both figures, before the pass is sent.
+        let rows = pass.rows()?;
+        images::rows_fit(
+            rows.total,
+            rows.widest_lane.unwrap_or(0),
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        )?;
+        if first {
+            pass.prologue(prologue.clone());
+        }
+        let xs_ep = xs.clone();
+        pass.epilogue(move || {
+            let step = k.take();
+            let next = &step + 1u32;
+            let sig = sigmas.read();
+            // (each picture's velocity: its latents lane's)
+            for (i, xi) in xs_ep.iter().enumerate() {
+                let v = intrinsics::output_rows(2 * i as u32 + 1, "velocity", n);
+                let x1 = euler_step(
+                    &reshape(xi.take(), [n, c]),
+                    &v,
+                    &(&at(&sig, &next) - &at(&sig, &step)),
+                );
+                xi.put(reshape(&x1, lat));
+            }
+            t.take();
+            t.put(at(&ts.read(), &next));
+            if let Some(lands) = lands {
+                // (past the last step, the terminal 0 once more)
+                let after = min_elem(&next + 1u32, num_steps);
+                lands.take();
+                lands.put(at(&ts.read(), &after));
+            }
+            k.put(&next);
+        });
+        Ok(pass)
+    };
+    // A pass for each expert's reading (the schedule's `expert` row; one
+    // `denoise` where it states none) and position, built once.
+    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
+    for step in 0..num_steps {
+        let key = (sched.reading(step), step == 0);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                passes.push((key.clone(), denoise(&key.0, key.1)?));
+                passes.len() - 1
+            }
+        };
+        passes[i].1.submit(&pipe)?;
+        if let Some(trace) = &mut trace {
+            trace.passes.push(key.0);
+        }
+    }
+
+    let vae = lane("vae.decode", "latents")?;
+    let mut pngs = Vec::with_capacity(images);
+    for &x in &xs {
+        let ws = WorkingSet::new();
+        let pass = ForwardPass::new();
+        on(&pass, 0, "vae.decode", "latents")?;
+        if vae.state {
+            pass.state(&[&ws], StateGeometry::default())?;
+        }
+        let frame = Channel::new([lh, lw, c], dtype::f32).queued();
+        pass.input(0, "latents", &frame)?;
+        pass.prologue(move || {
+            frame.put(reshape(
+                gather(
+                    reshape(x.read(), [1, lh * lw * c]),
+                    Tensor::constant([0u32]),
+                ),
+                [lh, lw, c],
+            ));
+        });
+        let rows = height * width;
+        let pixels = Channel::new([rows, 3], dtype::f32);
+        pass.epilogue(move || {
+            frame.take();
+            pixels.put(intrinsics::output_rows(0, "pixels", rows));
+        });
+        pass.submit(&pipe)?;
+        if let Some(trace) = &mut trace {
+            trace.passes.push("vae.decode".into());
+        }
+        let picture = pixels.take_frames(width, height, 1, 24.0)?;
+        // The reply carries each PNG as base64 JSON, so it reads the bytes.
+        pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+    }
+    pipe.close();
+    Ok((pngs, trace))
+}

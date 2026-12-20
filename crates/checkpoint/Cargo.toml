@@ -15,9 +15,11 @@ path = "src/lib.rs"
 
 
 [features]
-default = ["testkit"]
-
+# Synthetic checkpoints and reference readers the backends' tests build.
 testkit = []
+# The readers of every format but `.zt` and the codecs converting them:
+# what `ztensor import` reads a release with. A server loads `.zt` alone.
+import = ["dep:ztensor-compat"]
 
 
 [dependencies]
@@ -26,7 +28,7 @@ half = "2"
 ztensor = { workspace = true }
 sha2 = "0.11"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-ztensor-compat = { workspace = true, features = [
+ztensor-compat = { workspace = true, optional = true, features = [
     "safetensors",
     "gguf",
     "npz",
@@ -51,6 +53,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# The tests read releases as `ztensor import` does.
+checkpoint = { path = ".", features = ["import"] }
 tempfile = "3"
 
 [lints]

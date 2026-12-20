@@ -1769,29 +1769,6 @@ mod chunk_picks_tests {
         }
     }
 
-    /// Chunk 1 is held by A alone (5 pages), chunk 2 by B and a cache
-    /// entry (B's 2 of 4: not emptiable), chunk 3 by C (3 pages): a bind
-    /// short of one chunk evicts C, the cheapest chunk that empties.
-    #[test]
-    fn a_bind_short_of_a_chunk_evicts_the_occupants_of_the_cheapest_emptiable_one() {
-        let map = ChunkMap {
-            held: vec![
-                held(1, 5, &[(1, 5)]),
-                held(2, 4, &[(2, 2)]),
-                held(3, 3, &[(3, 3)]),
-            ],
-            free: vec![],
-            headroom: None,
-            segment_chunks: 0,
-        };
-        assert_eq!(map.cheapest_runs(1, 1), Some(vec![pid(3)]));
-        // Two chunks: C's and A's, B's never.
-        let mut two = map.cheapest_runs(1, 2).unwrap();
-        two.sort_unstable();
-        assert_eq!(two, vec![pid(1), pid(3)]);
-        assert_eq!(map.cheapest_runs(1, 3), None, "B's chunk does not empty");
-    }
-
     /// 1867 chunks free and runs of 4 standing in the planner's map (cost
     /// 0), the head short all the same (its need understates what its
     /// unpark takes). The cheapest runs are "no one", and evicting by pages

@@ -954,7 +954,7 @@ def _residual_add_bf16(call, dev):
             args = [
                 IN("x"),
                 IN("y"),
-                IN("g", offset = not has_lanes),
+                IN_WIDE("g") if has_lanes else IN("g"),
                 IN("lane_of_row") if has_lanes else NULL_PTR,
                 OUT("y_out"),
                 WINDOW,
@@ -1660,7 +1660,7 @@ def _modulate_bf16(call, dev):
         block = [_block_for(w), 1, 1],
         args = [
             IN("x"),
-            IN("m", offset = not has_lanes),
+            IN_WIDE("m") if has_lanes else IN("m"),
             IN("lane_of_row") if has_lanes else NULL_PTR,
             OUT("y"),
             WINDOW,
@@ -1705,7 +1705,7 @@ def _elem_bytes(dt):
         return 8
     return 0
 
-# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, last, yarn)
+# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _elemwise_rope(call, dev):
     if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
         return None
@@ -1801,7 +1801,7 @@ def _elemwise_rope(call, dev):
             ],
         )
 
-    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
         if not has_k or call.dtype("k") != dtype.bf16:
             return None
         k_width = call.cols("k")
@@ -1824,7 +1824,11 @@ def _elemwise_rope(call, dev):
             else (
                 "::pie::elemwise::rope_mrope_split<::pie::bf16>"
                 if mode == "mrope_split"
-                else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+                else (
+                    "::pie::elemwise::rope_mrope_sections<::pie::bf16>"
+                    if mode == "mrope_sections"
+                    else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+                )
             )
         )
         return launch(
@@ -2179,10 +2183,11 @@ def _elemwise_unary(call, dev):
     n = rows * width
     blocks = (n + 255) // 256
     op = call.attr("op", "")
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if op == "gelu_tanh":
-        fan = call.attr("fan", 1)
-        if fan <= 0:
-            return None
         return launch(
             source = "cuda/linear/glu.cu",
             entry = "::pie::linear::act<{}, false>".format(t),
@@ -2217,7 +2222,7 @@ def _elemwise_unary(call, dev):
             IN("x", offset = False),
             OUT("y", offset = False),
             u64_val(n),
-            u32_val(width),
+            u32_val(width * fan),
             WINDOW,
         ],
     )
@@ -2273,7 +2278,8 @@ def _elemwise_binary(call, dev):
             IN("y", offset = False),
             OUT("z", offset = False),
             u64_val(n),
-            u32_val(width),
+            # A recorded body's window counts tokens, `call.fan` rows each.
+            u32_val(width * call.fan),
             WINDOW,
         ],
     )
@@ -2375,7 +2381,7 @@ def _l2_clip_bf16(call, dev):
     if scaled and call.dtype("scale") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.cu",
+        source = "composite.cu",
         entry = "pie_l2_clip_bf16",
         grid = [call.bucket_rows, w // hd, 1],
         block = [32, 1, 1],
@@ -2396,7 +2402,7 @@ def _message_mix(call, dev):
     if w <= 0 or call.dtype("forget") != dtype.bf16 or call.dtype("gain") != dtype.bf16:
         return None
     return launch(
-        source = "inkling.cu",
+        source = "composite.cu",
         entry = "pie_message_mix",
         grid = [call.bucket_rows, 1, 1],
         block = [_block_for(w), 1, 1],

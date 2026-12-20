@@ -21,7 +21,8 @@ pub(super) fn repack_stage_bytes(spec: RepackSpec) -> Result<u64> {
         | RepackLayout::AwqU4Zeros
         | RepackLayout::GptqU4Codes
         | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed => Ok(0),
+        | RepackLayout::Transposed
+        | RepackLayout::Bicubic { .. } => Ok(0),
     }
 }
 

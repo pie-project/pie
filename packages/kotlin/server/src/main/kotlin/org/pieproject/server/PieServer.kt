@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import org.pieproject.client.PieClient
 import org.pieproject.client.PieException
 import org.pieproject.client.PieTransport
@@ -53,9 +54,35 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * lets a chain of dependent passes run while the host readies the next.
          */
         @SerialName("frame_dispatch_depth") public var frameDispatchDepth: Int? = null
-        /** Optional derived-cache directory override (such as `File(context.cacheDir, "pie").path` on Android). */
-        @SerialName("cache_dir") public var cacheDir: String? = null
+        /** The derived-cache directory: [start]'s `cacheDir`. */
+        @SerialName("cache_dir") internal var cacheDir: String? = null
+        /**
+         * The architecture serving the artifact (`qwen35.poem`), as it was
+         * imported with `ztensor import --arch`.
+         */
+        @SerialName("arch") public var arch: String? = null
+        /** The architecture's arguments (`{"size": "d0p8b"}`), as `-a` states each. */
+        @SerialName("args") public var args: JsonObject? = null
+        /**
+         * The drivers that answer the HTTP API, each at a path prefix
+         * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie serve`'s
+         * `[routes]`. null mounts none: only the `/_pie/` routes answer.
+         */
+        @SerialName("routes") public var routes: Map<String, Route>? = null
+        /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */
+        @SerialName("share_dir") internal var shareDir: String? = null
     }
+
+    /**
+     * A route's driver: its file among [unpackShare]'s `drivers`
+     * (`chatml.wasm`) or a path, and the options handed to it with each
+     * request.
+     */
+    @Serializable
+    public class Route(
+        @SerialName("driver") public val driver: String,
+        @SerialName("args") public val args: JsonObject? = null,
+    )
 
     /**
      * A language script inferlets (`x.py`, `x.js`) run in: the component that
@@ -76,22 +103,22 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         }
 
         /**
-         * Boots [model] (a `.vulkan.zt` from `ztensor import`) with [languages]
-         * installed; [cacheDir] (such as `File(context.cacheDir, "pie")` on Android)
-         * optionally overrides the OS derived-cache directory. One server per process.
+         * Boots [model] (a `.zt` from `ztensor import`) with [languages]
+         * installed. [cacheDir] (such as `File(context.cacheDir, "pie")` on
+         * Android) holds the derived caches and the runtime's own files,
+         * unpacked there once. One server per process.
          */
         public suspend fun start(
             model: File,
-            cacheDir: File? = null,
+            cacheDir: File,
             languages: List<Language> = emptyList(),
             configure: Configuration.() -> Unit = {},
         ): PieServer = withContext(Dispatchers.IO) {
+            cacheDir.mkdirs()
             val cfg = Configuration().apply {
-                if (cacheDir != null) {
-                    cacheDir.mkdirs()
-                    this.cacheDir = cacheDir.path
-                }
                 configure()
+                this.cacheDir = cacheDir.path
+                shareDir = unpackShare(cacheDir)?.path
             }
             val config = json.encodeToString(Configuration.serializer(), cfg)
             val server = PieServer(NativeCore.start(model.path, config))
@@ -134,6 +161,29 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
     override fun close() {
         NativeCore.shutdown(handle)
     }
+}
+
+/**
+ * Writes the files this package ships (`share/pie`, which `share.index`
+ * lists) under [into], since the runtime reads files and a package holds
+ * resources; a file already there with the same bytes is left as it is.
+ * Returns their `share/pie`; null in a build that `build-native.sh` put none in.
+ */
+internal fun unpackShare(into: File): File? {
+    fun resource(path: String) = PieServer::class.java.getResourceAsStream("/org/pieproject/server/$path")
+    val files = resource("share.index")?.use { it.reader().readLines() } ?: return null
+    for (path in files) {
+        val file = File(into, path)
+        val packaged = (resource(path) ?: throw PieException.Server("$path is in share.index and not in the package"))
+            .use { it.readBytes() }
+        if (file.isFile && file.length() == packaged.size.toLong() && file.readBytes().contentEquals(packaged)) continue
+        val folder = file.parentFile!!
+        folder.mkdirs()
+        val written = File.createTempFile(file.name, null, folder)
+        written.writeBytes(packaged)
+        if (!written.renameTo(file)) throw PieException.Server("cannot write $file")
+    }
+    return File(into, "share/pie")
 }
 
 internal class InProcessTransport(private val handle: Long, private val session: Int) : PieTransport {

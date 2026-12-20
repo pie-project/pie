@@ -1182,6 +1182,7 @@ impl Run<'_> {
                 )
             }
             Linear::BatchedMatmul { .. }
+            | Linear::MixHeads { .. }
             | Linear::Matmul {
                 quant: Some(_),
                 logits: false,

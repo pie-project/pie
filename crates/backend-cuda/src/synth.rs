@@ -495,14 +495,16 @@ fn aliased(ins: &[ValueId], outs: &[ValueId]) -> Option<String> {
 
 /// Whether `decl` is one row every row reads: a 1D `[W]` or `[1, W]` weight
 /// or constant-shape 1D intermediate (e.g. `weight.cast(dtype.f32)` in
-/// `layernorm` / `rmsnorm_gated`).
+/// `layernorm` / `rmsnorm_gated`), or a `[G, D]` one read whole, its rows
+/// one after another (a grouped norm's gain; one a row picks by id is
+/// gathered, not shared).
 pub(crate) fn shared(decl: &ValueDecl) -> bool {
     matches!(
         &decl.ty,
         Ty::Tensor { shape, .. }
             if matches!(
                 shape.as_slice(),
-                [poem_ir::Dim::Const(_)] | [poem_ir::Dim::Const(1), poem_ir::Dim::Const(_)]
+                [poem_ir::Dim::Const(_)] | [poem_ir::Dim::Const(_), poem_ir::Dim::Const(_)]
             )
     )
 }
@@ -600,6 +602,7 @@ mod tests {
             covers: vec![site(0, 0, 2), site(1, 1, 3)],
             cover_hints: vec![],
             banks: vec![],
+            drafting: Default::default(),
             ragged_axes: vec![],
         };
         let regions = BTreeMap::from([(

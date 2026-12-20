@@ -1,11 +1,13 @@
 //! `mlx-community/Qwen3.5-35B-A3B-4bit` quantizes its router and shared-expert
 //! gate at u4g64, as everything else; the Qwen3.6 releases store them at
-//! u8g64. Each is identified as a deployment that reads its gates at the
-//! width they are stored, so neither is quantized again on the way in.
+//! u8g64. Either entry serves either release as it stores it, its gates at
+//! the width they are stored, so neither is quantized again on the way in.
 
 use std::path::{Path, PathBuf};
 
 use poem::Platform;
+use poem::star::{Program, Source};
+use poem_compiler::catalog::Deployment;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
@@ -66,37 +68,34 @@ fn mlx_checkpoint(gate_bits: u64) -> Vec<Named> {
     out
 }
 
-/// The plane `deployment` would quantize again to read `src`, if any.
-fn requantized(deployment: &str, src: &ztensor::Source) -> Option<String> {
-    let listed = poem_compiler::catalog::deployment(deployment)
-        .unwrap_or_else(|| panic!("`{deployment}` is not listed"));
-    assert!(
-        listed.may_read(src, Platform::Metal),
-        "`{deployment}` does not take the release"
-    );
-    let contract = listed
+/// The plane `entry`, serving `src` as stored, would quantize again, if any.
+fn requantized((entry, args): (&str, &[&str]), src: &ztensor::Source) -> Option<String> {
+    let args = poem::Args::parse(args.iter().copied()).expect("the args parse");
+    let program = Program::open_with_args(&Source::dir(crate::programs::models()), entry, &args)
+        .unwrap_or_else(|e| panic!("`{entry}` does not open: {e:#}"));
+    let served = Deployment::of_program(program, entry, src, None, None, 1, 1)
+        .unwrap_or_else(|why| panic!("`{entry}` does not serve the release: {}", why.0));
+    let contract = served
         .contract(src, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{deployment}` does not read the release: {why}"));
+        .unwrap_or_else(|why| panic!("`{entry}` does not read the release: {why}"));
     poem_compiler::catalog::requantizes(&contract)
 }
 
 #[test]
 fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
-    const UNIFORM: &str = "qwen35-a3b-u4g64-u4g64-kv-bf16";
-    const GATES_U8: &str = "qwen36-35b-a3b-u4g64-kv-bf16";
-    for (gate_bits, as_stored, other) in [(4, UNIFORM, GATES_U8), (8, GATES_U8, UNIFORM)] {
+    for gate_bits in [4, 8] {
         let dir = scratch(gate_bits);
         let src = synthetic(&dir, &mlx_checkpoint(gate_bits));
-        assert_eq!(
-            requantized(as_stored, &src),
-            None,
-            "`{as_stored}` lands the {gate_bits}-bit gates as stored"
-        );
-        assert_eq!(
-            requantized(other, &src).as_deref(),
-            Some("layers.0.mlp.router"),
-            "`{other}` reads its gates at another width than {gate_bits} bits"
-        );
+        for (entry, args) in [
+            ("qwen35.poem", &["size=a3b"][..]),
+            ("qwen35.poem", &["size=3p6_35b_a3b"][..]),
+        ] {
+            assert_eq!(
+                requantized((entry, args), &src),
+                None,
+                "`{entry}` lands the {gate_bits}-bit gates as stored"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

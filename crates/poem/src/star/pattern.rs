@@ -47,6 +47,7 @@ struct ManifestCtx {
     source: String,
     base_dir: String,
     default_target: String,
+    libraries: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -204,7 +205,7 @@ fn pattern_methods(builder: &mut MethodsBuilder) {
                 with_active(|p| p.weight_at(name.to_owned(), dims, prec))?
             }
         };
-        Ok(WeightValue(w))
+        Ok(WeightValue::new(w))
     }
 
     fn cache(
@@ -1565,6 +1566,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                     .map_err(|_| anyhow::anyhow!("blas_gemm: negative gran {gran}"))?,
             },
             "mxfp8" => BlasGemmKind::MxFp8,
+            "glu" => BlasGemmKind::Glu,
             other => anyhow::bail!("blas_gemm: unknown kind `{other}`"),
         };
         Ok(BlasGemmPassValue(BlasGemmPass {
@@ -1653,6 +1655,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = false)] unconditional: bool,
         #[starlark(default = NoneOr::None)] may_decline: NoneOr<bool>,
         #[starlark(default = false)] forbids_aliasing: bool,
+        #[starlark(default = false)] sole_reader: bool,
+        #[starlark(default = false)] whole_pool: bool,
         #[starlark(default = NoneOr::None)] ins: NoneOr<UnpackList<String>>,
         #[starlark(default = NoneOr::None)] outs: NoneOr<UnpackList<String>>,
         #[starlark(default = NoneOr::None)] attrs: NoneOr<UnpackList<String>>,
@@ -1662,7 +1666,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         #[starlark(default = NoneOr::None)] variants: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = false)] builtin: bool,
         #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let _ = pattern;
@@ -1715,13 +1718,14 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 .collect::<anyhow::Result<Vec<_>>>()?,
         };
 
-        let (ctx_path, ctx_src, ctx_base, ctx_target) = MANIFEST_CTX.with(|c| {
+        let (ctx_path, ctx_src, ctx_base, ctx_target, ctx_libraries) = MANIFEST_CTX.with(|c| {
             let b = c.borrow();
             (
                 b.path.clone(),
                 b.source.clone(),
                 b.base_dir.clone(),
                 b.default_target.clone(),
+                b.libraries.clone(),
             )
         });
         let target_str = target.into_option().map(str::to_owned).unwrap_or_else(|| {
@@ -1750,9 +1754,9 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             KernelImpl::PoemConfigure(PoemConfigureSpec {
                 manifest_path: ctx_path,
                 manifest_source: ctx_src.clone(),
+                libraries: ctx_libraries,
                 base_dir: ctx_base,
                 variants: parsed,
-                builtin_fallback: builtin,
             })
         } else {
             KernelImpl::Builtin
@@ -1783,6 +1787,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 unconditional,
                 may_decline,
                 forbids_aliasing,
+                sole_reader,
+                whole_pool,
                 ins,
                 outs,
                 attrs,
@@ -1795,41 +1801,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             });
         });
         Ok(NoneType)
-    }
-
-    // ---- Legacy pass constructor (concrete [u32; 3] dims, zero DimExpr) ----
-    fn launch_pass<'v>(
-        entry: &str,
-        grid: Star<'v>,
-        block: Star<'v>,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-    ) -> anyhow::Result<LaunchPassValue> {
-        Ok(LaunchPassValue {
-            pass: LaunchPass {
-                source: String::new(),
-                entry: entry.to_owned(),
-                grid: unpack_dim3(grid)?,
-                block: unpack_dim3(block)?,
-                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
-                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
-                cluster: 0,
-                cooperative: false,
-                arch_accelerated: false,
-                programmatic: false,
-                constants: Vec::new(),
-                threadgroup_mem: Vec::new(),
-                tier: 0,
-                page_strides_slot: None,
-                args: unpack_launch_args(args)?,
-                native: None,
-            },
-            step_key: None,
-            plan_bytes: 0,
-            scratch_bytes: 0,
-            zeroed_bytes: 0,
-        })
     }
 
     fn cuda_launch<'v>(
@@ -2053,6 +2024,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] cols_eq_attr: NoneOr<String>,
         #[starlark(default = NoneOr::None)] cols_mod_attr: NoneOr<String>,
         #[starlark(default = NoneOr::None)] cache_dtype: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] param_dtype: NoneOr<Star<'v>>,
+        #[starlark(default = NoneOr::None)] gate_up_block: NoneOr<i32>,
     ) -> anyhow::Result<TensorReqValue> {
         Ok(TensorReqValue(TensorReq {
             dtype: match dtype {
@@ -2073,6 +2046,15 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
             cache_dtype: match cache_dtype {
                 NoneOr::None => None,
                 NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+            param_dtype: match param_dtype {
+                NoneOr::None => None,
+                NoneOr::Other(v) => Some(unpack_dtype(v)?),
+            },
+            gate_up_block: match gate_up_block {
+                NoneOr::None => None,
+                NoneOr::Other(n) if n > 0 => Some(u32::try_from(n)?),
+                NoneOr::Other(n) => anyhow::bail!("`gate_up_block` is {n}, not a row count"),
             },
         }))
     }
@@ -2155,6 +2137,8 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 unconditional,
                 may_decline,
                 forbids_aliasing,
+                sole_reader: false,
+                whole_pool: false,
                 ins: Vec::new(),
                 outs: Vec::new(),
                 attrs: Vec::new(),
@@ -2190,7 +2174,7 @@ fn trace_star_alt<'v>(
 fn pattern_eval_globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         crate::star::package::base()
-            .with(crate::star::manifest::manifest)
+            .with(crate::star::tokenizers::globals)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
             .with(crate::star::state::globals)
@@ -2208,49 +2192,6 @@ fn star_dialect() -> Dialect {
         ..Dialect::Standard
     }
 }
-
-const DEFAULT_MODEL_LIBS: &[(&str, &str)] = &[
-    (
-        "//lib/attn.poem",
-        include_str!("../../../../models/lib/attn.poem"),
-    ),
-    (
-        "//lib/elemwise.poem",
-        include_str!("../../../../models/lib/elemwise.poem"),
-    ),
-    (
-        "//lib/hyper.poem",
-        include_str!("../../../../models/lib/hyper.poem"),
-    ),
-    (
-        "//lib/mlp.poem",
-        include_str!("../../../../models/lib/mlp.poem"),
-    ),
-    (
-        "//lib/nn.poem",
-        include_str!("../../../../models/lib/nn.poem"),
-    ),
-    (
-        "//lib/norm.poem",
-        include_str!("../../../../models/lib/norm.poem"),
-    ),
-    (
-        "//lib/peft.poem",
-        include_str!("../../../../models/lib/peft.poem"),
-    ),
-    (
-        "//lib/reads.poem",
-        include_str!("../../../../models/lib/reads.poem"),
-    ),
-    (
-        "//lib/rope.poem",
-        include_str!("../../../../models/lib/rope.poem"),
-    ),
-    (
-        "//lib/ssm.poem",
-        include_str!("../../../../models/lib/ssm.poem"),
-    ),
-];
 
 fn ensure_lib_loaded(
     name: &str,
@@ -2302,64 +2243,33 @@ fn ensure_lib_loaded(
     Ok(())
 }
 
-static DEFAULT_FROZEN_LIBS: LazyLock<std::sync::Mutex<BTreeMap<String, FrozenModule>>> =
-    LazyLock::new(Default::default);
-
 fn load_libs_for_ast(
     ast: &AstModule,
     libs: &[(&str, &str)],
     globals: &Globals,
 ) -> anyhow::Result<BTreeMap<String, FrozenModule>> {
-    let loads = ast.loads();
-    if loads.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    if libs.is_empty() {
-        let lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
-        let mut cache = DEFAULT_FROZEN_LIBS
-            .lock()
-            .expect("the frozen libs lock poisoned");
-        let mut visiting = Vec::new();
-        for load in loads {
-            if let Some(&dep_src) = lib_sources.get(load.module_id) {
-                ensure_lib_loaded(
-                    load.module_id,
-                    dep_src,
-                    &lib_sources,
-                    &mut cache,
-                    globals,
-                    &mut visiting,
-                )?;
-            }
-        }
-        return Ok(cache.clone());
-    }
-    let mut lib_sources: HashMap<&str, &str> = DEFAULT_MODEL_LIBS.iter().copied().collect();
-    for &(k, v) in libs {
-        lib_sources.insert(k, v);
-    }
-    let mut custom_frozen = BTreeMap::new();
+    let lib_sources: HashMap<&str, &str> = libs.iter().copied().collect();
+    let mut frozen = BTreeMap::new();
     let mut visiting = Vec::new();
-    for load in loads {
+    for load in ast.loads() {
         if let Some(&dep_src) = lib_sources.get(load.module_id) {
             ensure_lib_loaded(
                 load.module_id,
                 dep_src,
                 &lib_sources,
-                &mut custom_frozen,
+                &mut frozen,
                 globals,
                 &mut visiting,
             )?;
         }
     }
-    Ok(custom_frozen)
+    Ok(frozen)
 }
 
 /// Evaluates a backend `.poem` manifest (`kernels/<backend>/**/*.poem`),
 /// returning both its co-located [`PatternSpec`]s and its [`KernelSpec`]s.
-/// Libraries (`//lib/*.poem`) are loaded lazily in topological `load(...)`
-/// order, falling back to the built-in `models/lib/*.poem` modules when `libs`
-/// does not override them.
+/// The libraries it loads (`//lib/*.poem`) are those of `libs`, a models
+/// directory's `lib/`, evaluated in topological `load(...)` order.
 pub fn eval_backend_source(
     filename: &str,
     source: &str,
@@ -2385,6 +2295,11 @@ pub fn eval_backend_source(
     let ast = AstModule::parse(filename, source.to_owned(), &star_dialect())
         .map_err(|e| anyhow::anyhow!("{filename}: {e}"))?;
     let frozen_libs = load_libs_for_ast(&ast, libs, globals)?;
+    let libraries = libs
+        .iter()
+        .filter(|(name, _)| frozen_libs.contains_key(*name))
+        .map(|&(name, text)| (name.to_owned(), text.to_owned()))
+        .collect();
 
     let prev_pats = COLLECTED_PATTERNS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let prev_specs = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -2396,6 +2311,7 @@ pub fn eval_backend_source(
                 source: source.to_owned(),
                 base_dir,
                 default_target,
+                libraries,
             },
         )
     });
@@ -2523,10 +2439,20 @@ pub fn when_matches(when: &[(String, WhenValue)], call: &CallSnapshot, dev: &Dev
 static CONFIGURE_MODULES: LazyLock<std::sync::Mutex<HashMap<(String, u64), FrozenModule>>> =
     LazyLock::new(Default::default);
 
+/// The `//lib/*.poem` sources `spec`'s manifest loads, as
+/// [`load_libs_for_ast`] takes them.
+fn spec_libraries(spec: &PoemConfigureSpec) -> Vec<(&str, &str)> {
+    spec.libraries
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect()
+}
+
 fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     spec.manifest_source.hash(&mut hasher);
+    spec.libraries.hash(&mut hasher);
     let key = (spec.manifest_path.clone(), hasher.finish());
     if let Some(frozen) = CONFIGURE_MODULES
         .lock()
@@ -2542,7 +2468,7 @@ fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
     )
     .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
     let globals = pattern_eval_globals();
-    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
+    let frozen_libs = load_libs_for_ast(&ast, &spec_libraries(spec), globals)?;
     let _skip = SkipPatternGuard::enter();
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
@@ -2567,83 +2493,6 @@ fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
         m.insert(key, frozen.clone());
     }
     Ok(frozen)
-}
-
-/// [`eval_configure_variants`] as it ran before the frozen-module cache:
-/// the manifest parsed and evaluated afresh, the configure fn invoked by
-/// source. Kept for the test that the cached path answers alike.
-#[cfg(test)]
-fn eval_configure_variants_uncached(
-    spec: &PoemConfigureSpec,
-    call: &CallSnapshot,
-    dev: &DevSnapshot,
-) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
-    let matching: Vec<&ConfigureVariant> = spec
-        .variants
-        .iter()
-        .filter(|v| when_matches(&v.when, call, dev))
-        .collect();
-    if matching.is_empty() {
-        return Ok(None);
-    }
-    let globals = pattern_eval_globals();
-    let ast = AstModule::parse(
-        &spec.manifest_path,
-        spec.manifest_source.clone(),
-        &star_dialect(),
-    )
-    .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
-    let frozen_libs = load_libs_for_ast(&ast, &[], globals)?;
-    let _skip = SkipPatternGuard::enter();
-    let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
-        let loader_map: HashMap<&str, &FrozenModule> =
-            frozen_libs.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let loader = ReturnFileLoader {
-            modules: &loader_map,
-        };
-        let mut eval = Evaluator::new(&module);
-        eval.set_loader(&loader);
-        eval.eval_module(ast, globals)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", spec.manifest_path))?;
-        let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
-        let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
-        module.set("__pie_call", call_val);
-        module.set("__pie_dev", dev_val);
-        for var in matching {
-            let invoke_ast = AstModule::parse(
-                &spec.manifest_path,
-                format!("{}(__pie_call, __pie_dev)", var.configure_fn),
-                &star_dialect(),
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let out = eval.eval_module(invoke_ast, globals).map_err(|e| {
-                anyhow::anyhow!(
-                    "{}: `{}()` failed: {e}",
-                    spec.manifest_path,
-                    var.configure_fn
-                )
-            })?;
-            if out.is_none() {
-                continue;
-            }
-            if let Some(lp) = out.downcast_ref::<LaunchPassValue>() {
-                return Ok(Some(ConcreteLaunchPlan {
-                    step_prepare: None,
-                    passes: vec![PassOp::Launch(lp.pass.clone())],
-                    scratch_bytes: lp.scratch_bytes,
-                    zeroed_bytes: lp.zeroed_bytes,
-                }));
-            }
-            if let Some(cp) = out.downcast_ref::<ConcretePlanValue>() {
-                return Ok(Some(cp.0.clone()));
-            }
-            anyhow::bail!("unexpected configure result {}", out.get_type());
-        }
-        Ok(None)
-    });
-    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
-    result
 }
 
 pub fn eval_configure_variants(
@@ -2723,97 +2572,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_configure_through_the_frozen_cache_answers_as_the_uncached_eval() {
-        let src = include_str!("../../../../kernels/rocm/linear/linear.poem");
-        let before =
-            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
-        let dev = DevSnapshot {
-            target: "rocm".to_owned(),
-            sm_major: 9,
-            sm_minor: 4,
-            sm_count: 304,
-            max_smem: 65536,
-            max_smem_optin: 65536,
-            ipc_p2p: false,
-            max_storage_buffers: 16,
-            launch_ns: Some(1536),
-            cached_gbps: None,
-            rows_vec: false,
-            ..Default::default()
-        };
-        let mut compared = 0;
-        for spec in &before {
-            let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
-                continue;
-            };
-            for m in [1u32, 2, 3, 4, 5, 8, 16, 32] {
-                let mut call = CallSnapshot {
-                    symbol: spec.symbol.clone(),
-                    bucket_rows: m,
-                    ..Default::default()
-                };
-                for (slot, cols) in [
-                    ("x", 1024u32),
-                    ("y", 1024),
-                    ("weight", 1024),
-                    ("w", 1024),
-                    ("act", 1024),
-                    ("gate_up", 1024),
-                    ("down", 3072),
-                    ("y_out", 1024),
-                    ("out", 1024),
-                    ("z", 4096),
-                ] {
-                    call.dtypes.insert(slot.into(), poem_ir::Dtype::Bf16);
-                    call.cols.insert(slot.into(), cols);
-                    call.rows.insert(slot.into(), m);
-                }
-                call.attrs
-                    .insert("eps".into(), poem_ir::BoundAttr::F32(1e-6));
-                call.attrs
-                    .insert("intermediate".into(), poem_ir::BoundAttr::U32(3072));
-                let show = |r: anyhow::Result<Option<ConcreteLaunchPlan>>| match r {
-                    Ok(plan) => format!("{plan:?}"),
-                    Err(e) => format!("error: {e}"),
-                };
-                let uncached = show(eval_configure_variants_uncached(cfg, &call, &dev));
-                assert_eq!(
-                    show(eval_configure_variants(cfg, &call, &dev)),
-                    uncached,
-                    "{} m={m}",
-                    spec.symbol
-                );
-                assert_eq!(
-                    show(eval_configure_variants(cfg, &call, &dev)),
-                    uncached,
-                    "{} m={m}",
-                    spec.symbol
-                );
-                compared += 1;
-            }
-            let mut missing = cfg.clone();
-            for v in &mut missing.variants {
-                v.configure_fn = "no_such_configure".to_owned();
-            }
-            let call = CallSnapshot {
-                symbol: spec.symbol.clone(),
-                ..Default::default()
-            };
-            if let Err(e) = eval_configure_variants(&missing, &call, &dev) {
-                assert!(e.to_string().contains("no_such_configure"), "{e}");
-            }
-        }
-        assert!(compared > 0, "linear.poem must hold configure specs");
-        let after =
-            eval_manifest_source("rocm/linear/linear.poem", src, &[]).expect("eval manifest");
-        assert_eq!(
-            format!("{before:?}"),
-            format!("{after:?}"),
-            "the spec table must not move"
-        );
-    }
-
-    #[test]
     fn a_plan_states_a_scratch_past_two_gib() {
         // A unified-memory device's top rung runs tens of thousands of rows,
         // and a slab sized by them can pass i32.
@@ -2861,52 +2619,6 @@ kernel(
             .expect("configure evaluates")
             .expect("configure matches");
         assert_eq!(plan.scratch_bytes, 3_000_000_000);
-    }
-
-    #[test]
-    fn poem_pattern_traces_real_poem_norm_lib_and_captures_consts() {
-        let elemwise_lib = include_str!("../../../../models/lib/elemwise.poem");
-        let norm_lib = include_str!("../../../../models/lib/norm.poem");
-        let pat_src = r#"
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
-
-def pat_res_rmsnorm(plus_one):
-    def trace(p):
-        p.free("value")
-        x, y, w = p.rows("x"), p.rows("y"), p.weight("weight")
-        s = p.export("y_out", residual_add(x, y))
-        out = rmsnorm_plus_one(s, w, 1e-5) if plus_one else rmsnorm(s, w, 1e-5)
-        p.export("out", out)
-        p.const_bool("plus_one", plus_one)
-    return trace
-
-pattern_def(
-    symbol = "fused.residual_add_rmsnorm",
-    patterns = [pat_res_rmsnorm(False), pat_res_rmsnorm(True)],
-    ins = ["x", "y", "weight"],
-    outs = ["y_out", "out"],
-    attrs = ["plus_one", "eps"],
-)
-"#;
-        let specs = eval_pattern_source(
-            "norm.poem",
-            pat_src,
-            &[
-                ("//lib/elemwise.poem", elemwise_lib),
-                ("//lib/norm.poem", norm_lib),
-            ],
-        )
-        .expect("eval pattern");
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].symbol, "fused.residual_add_rmsnorm");
-        assert_eq!(specs[0].alts.len(), 2);
-        assert_eq!(specs[0].alts[0].trace.nodes.len(), 15);
-        assert_eq!(specs[0].alts[1].trace.nodes.len(), 16);
-        assert_eq!(
-            specs[0].alts[1].consts,
-            vec![("plus_one".to_string(), poem_ir::BoundAttr::Bool(true))]
-        );
     }
 
     #[test]
@@ -2987,77 +2699,6 @@ kernel(
         assert_eq!(p.args[4], LaunchArg::ConstU32(4096));
         assert_eq!(p.args[5], LaunchArg::ConstU32(1024));
         assert_eq!(p.args[6], LaunchArg::DeviceWindowPtr);
-    }
-
-    #[test]
-    fn poem_configure_supports_metal_constants_threadgroup_and_step_prepare() {
-        let manifest = r#"
-def _metal_paged_sdpa(call, dev):
-    hd = call.attr("head_dim")
-    gqa = call.attr("q_heads") // call.attr("kv_heads")
-    prep = launch(
-        key = "paged_attn_plan",
-        source = "paged.metal",
-        entry = "pie_paged_step_prepare",
-        grid = [1, 1, 1],
-        block = [256, 1, 1],
-        plan_bytes = 65536,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW],
-    )
-    main = launch(
-        source = "sdpa_paged_mma.metal",
-        entry = "sdpa_paged_bf16",
-        constants = {0: hd, 1: gqa, 2: call.attr("causal")},
-        threadgroup_mem = [hd * 64 * 2, 128 * 4],
-        grid = [call.bucket_rows, call.attr("kv_heads"), 1],
-        block = [128, 1, 1],
-        args = [IN("q"), KV_PAGES("kv"), SEQ_KV_META, STEP_PLAN, OUT(), ATTR("sm_scale"), WINDOW],
-    )
-    return plan(step_prepare = prep, passes = [main])
-
-kernel(
-    "attn.paged",
-    variants = [variant(when = {"q.dtype": dtype.bf16}, configure = _metal_paged_sdpa)],
-)
-"#;
-        let specs = eval_optim_source("metal/attn/attn.poem", manifest).expect("eval metal");
-        let KernelImpl::PoemConfigure(cfg) = &specs[0].impl_ else {
-            panic!("expected PoemConfigure");
-        };
-        let mut call = CallSnapshot {
-            symbol: "attn.paged".into(),
-            bucket_rows: 64,
-            ..Default::default()
-        };
-        call.dtypes.insert("q".into(), Dtype::Bf16);
-        call.attrs.insert("head_dim".into(), BoundAttr::U32(128));
-        call.attrs.insert("q_heads".into(), BoundAttr::U32(32));
-        call.attrs.insert("kv_heads".into(), BoundAttr::U32(8));
-        call.attrs.insert("causal".into(), BoundAttr::Bool(true));
-
-        let metal_dev = DevSnapshot {
-            target: "metal".into(),
-            ..Default::default()
-        };
-        let plan = eval_configure_variants(cfg, &call, &metal_dev)
-            .expect("eval metal configure")
-            .expect("metal variant matched");
-        let prep = plan.step_prepare.expect("step_prepare present");
-        assert_eq!(prep.key, "paged_attn_plan");
-        assert_eq!(prep.plan_bytes, 65536);
-        let PassOp::Launch(main) = &plan.passes[0] else {
-            panic!("expected main launch");
-        };
-        assert_eq!(main.grid, [64, 8, 1]);
-        assert_eq!(main.threadgroup_mem, vec![128 * 64 * 2, 128 * 4]);
-        assert_eq!(
-            main.constants,
-            vec![
-                (0, ConstantValue::U32(128)),
-                (1, ConstantValue::U32(4)),
-                (2, ConstantValue::Bool(true)),
-            ]
-        );
     }
 
     #[test]

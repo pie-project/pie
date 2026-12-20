@@ -1,0 +1,752 @@
+//! Each family's pictures as its release's processor reads them: the size a
+//! still is read at, how it lies on its canvas, the filter it is resampled
+//! by, and the tokens its run is spelled between and filled with. The host
+//! decodes, resizes and cuts; the arithmetic of what size is a driver's, and
+//! it is here.
+
+use inferlet::media;
+use inferlet::pieces::{Mark, Span};
+
+/// How a family reads a still.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vision {
+    pub frame: Frame,
+    pub filter: media::Filter,
+    /// The tokens a still's run is spelled between (each empty for none)
+    /// and filled with, each a special of the model's tokenizer.
+    pub prefix: &'static str,
+    pub pad: &'static str,
+    pub suffix: &'static str,
+}
+
+/// How a still's size is chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frame {
+    /// Each side rounded to a multiple of `factor` (halfway, to the even
+    /// one), the area then scaled, aspect kept, into
+    /// `min_pixels..=max_pixels` (Qwen's processors' `smart_resize`). With
+    /// `min_side`, a still with a side under it is first taken as one scaled
+    /// up, aspect kept, to that side, its other side rounded to a pixel
+    /// (PaddleOCR-VL's processor).
+    Smart {
+        factor: u32,
+        min_pixels: u64,
+        max_pixels: u64,
+        min_side: Option<u32>,
+    },
+    /// The aspect kept, scaled to fill `max_pixels`, each side then cut down
+    /// to a multiple of `factor`; a side cut to nothing is one `factor`, the
+    /// other its multiple of the aspect, at most `max_pixels / factor²`
+    /// factors long (Gemma 4's processor's budgeted resize).
+    Budget { factor: u32, max_pixels: u64 },
+    /// Stretched to exactly `height` by `width`, aspect not kept.
+    Fixed { height: u32, width: u32 },
+    /// Each side up to a multiple of `factor`. An area then under
+    /// `min_pixels`: the still scaled to it first, aspect kept, each side up
+    /// to a whole pixel and then to a multiple. One over `max_pixels`: the
+    /// tallest still of its aspect whose sides, so raised, are within it,
+    /// one `factor` square where none is.
+    Ceil {
+        factor: u32,
+        min_pixels: u64,
+        max_pixels: u64,
+    },
+    /// The grid of `factor`-pixel blocks nearest the still's aspect within
+    /// `max_blocks` of them: the still's count of blocks each side (scaled
+    /// down, aspect kept, to the budget), each floored or ceiled, the pair
+    /// of the least aspect error taken, a tie to the one first in the order
+    /// Python's set of them iterates (Muse Glimmer's processor).
+    Nearest { factor: u32, max_blocks: u64 },
+    /// Aspect kept: the still scaled to lie within the canvas `canvas`
+    /// frames for it, the rest of the canvas `pad`ded.
+    Pad { canvas: Box<Frame>, pad: Pad },
+}
+
+/// How a still lies on a canvas it does not fill ([`Frame::Pad`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pad {
+    /// A still of fewer pixels than this is scaled up to meet the canvas,
+    /// and any other only ever down; `None`, every still is scaled to it.
+    pub enlarge_below: Option<u64>,
+    pub place: Place,
+    /// Each channel of the canvas past the still, 0 to 255.
+    pub fill: [u8; 3],
+    pub round: Round,
+}
+
+/// Where a still lies on its canvas, along both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// At the top left, the padding after it.
+    Start,
+    Center,
+    /// At the bottom right, the padding before it.
+    End,
+}
+
+/// How a still's scaled sides, and a centered one's offsets, come to whole
+/// pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    /// Down, a side being its length times the lesser of canvas over still.
+    Down,
+    /// Down, a side being its length over the greater of still over canvas:
+    /// in floats not always the same pixel (720 x 1280 on 224 x 224 is 126
+    /// rows so, and 125 by `Down`).
+    DownRatio,
+    /// To the nearest, a half to the even one.
+    Nearest,
+}
+
+/// How a still is laid out before it is cut: resampled to `still`, set at
+/// `at` on a `canvas` of `fill`. Sizes are `(height, width)`, and `at` is
+/// `(top, left)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Laid {
+    pub canvas: (u32, u32),
+    pub still: (u32, u32),
+    pub at: (u32, u32),
+    pub fill: [u8; 3],
+}
+
+impl Laid {
+    /// A still stretched to the whole of `canvas`.
+    #[must_use]
+    pub fn stretched(canvas: (u32, u32)) -> Laid {
+        Laid {
+            canvas,
+            still: canvas,
+            at: (0, 0),
+            fill: [0; 3],
+        }
+    }
+}
+
+const QWEN_MARKERS: (&str, &str, &str) = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>");
+
+impl Vision {
+    fn marked(
+        frame: Frame,
+        (prefix, pad, suffix): (&'static str, &'static str, &'static str),
+    ) -> Vision {
+        Vision {
+            frame,
+            filter: media::Filter::Bicubic,
+            prefix,
+            pad,
+            suffix,
+        }
+    }
+
+    /// Qwen 3-VL's, 3.5's, 3.6's and 4's: 16-pixel patches in 2 x 2 blocks.
+    #[must_use]
+    pub fn qwen() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 32,
+                min_pixels: 65_536,
+                max_pixels: 16_777_216,
+                min_side: None,
+            },
+            QWEN_MARKERS,
+        )
+    }
+
+    /// Qwen 2.5-VL's: 14-pixel patches in 2 x 2 blocks.
+    #[must_use]
+    pub fn qwen25() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 28,
+                min_pixels: 3136,
+                max_pixels: 12_845_056,
+                min_side: None,
+            },
+            QWEN_MARKERS,
+        )
+    }
+
+    /// PaddleOCR-VL's: Qwen 2.5-VL's blocks within its own bounds, a still
+    /// under one block's side first scaled up to it.
+    #[must_use]
+    pub fn paddleocr() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 28,
+                min_pixels: 112_896,
+                max_pixels: 1_003_520,
+                min_side: Some(28),
+            },
+            ("<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"),
+        )
+    }
+
+    /// Gemma 3's: a square of `side` (896 for the release's tower, smaller
+    /// for a miniature's), the still stretched to it.
+    #[must_use]
+    pub fn gemma3(side: u32) -> Vision {
+        Vision::marked(
+            Frame::Fixed {
+                height: side,
+                width: side,
+            },
+            ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
+        )
+    }
+
+    /// Gemma 4's: 280 soft tokens of 3 x 3 pooled 16-pixel patches.
+    #[must_use]
+    pub fn gemma4() -> Vision {
+        Vision::marked(
+            Frame::Budget {
+                factor: 48,
+                max_pixels: 280 * 9 * 256,
+            },
+            ("<|image>", "<|image|>", "<image|>"),
+        )
+    }
+
+    /// Granite-Docling's: one 512-pixel tile of 16-pixel patches in 2 x 2
+    /// blocks, the still stretched to it (the processor's `crop_to_patches`
+    /// off).
+    #[must_use]
+    pub fn granite_docling() -> Vision {
+        Vision::marked(
+            Frame::Fixed {
+                height: 512,
+                width: 512,
+            },
+            ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
+        )
+    }
+
+    /// Unlimited-OCR's 1024-pixel base view: the still scaled to fit,
+    /// centered on a gray square (the processor's `crop_to_patches` off);
+    /// its 16 x 16 tokens, a newline after each row and a separator after
+    /// the last, are each `<image>`.
+    #[must_use]
+    pub fn unlimited_ocr() -> Vision {
+        Vision::marked(
+            Frame::Pad {
+                canvas: Box::new(Frame::Fixed {
+                    height: 1024,
+                    width: 1024,
+                }),
+                pad: Pad {
+                    enlarge_below: None,
+                    place: Place::Center,
+                    fill: [127; 3],
+                    round: Round::Nearest,
+                },
+            },
+            ("", "<image>", ""),
+        )
+    }
+
+    /// GLM-5.3-Flash's: whole 28-pixel blocks, between 16 and 8000 of them,
+    /// the still at the top left of a black canvas.
+    #[must_use]
+    pub fn glm53_flash() -> Vision {
+        let least = 16 * 28 * 28;
+        Vision::marked(
+            Frame::Pad {
+                canvas: Box::new(Frame::Ceil {
+                    factor: 28,
+                    min_pixels: least,
+                    max_pixels: 8000 * 28 * 28,
+                }),
+                pad: Pad {
+                    enlarge_below: Some(least),
+                    place: Place::Start,
+                    fill: [0; 3],
+                    round: Round::Down,
+                },
+            },
+            ("<|begin_of_image|>", "<|image|>", "<|end_of_image|>"),
+        )
+    }
+
+    /// The side of a fixed square `args.image_size` states, where it states
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// An `image_size` that is no side.
+    pub fn side(stated: Option<serde_json::Value>) -> Result<Option<u32>, String> {
+        stated
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| format!("`args.image_size` is a side, not {v}"))
+            })
+            .transpose()
+    }
+
+    /// How an `h` × `w` still is laid out.
+    ///
+    /// # Errors
+    ///
+    /// A still the frame refuses (empty, or of an aspect it reads none of).
+    pub fn laid(&self, h: u32, w: u32) -> Result<Laid, String> {
+        self.frame.laid(h, w)
+    }
+
+    /// The picture of `bytes`: decoded, laid out as the family reads it,
+    /// cut by the host, and spelled.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are no picture, a still the frame refuses, or markers the
+    /// model's tokenizer does not spell.
+    pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
+        let (frames, _) = self.frames(bytes)?;
+        let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
+        let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        Ok((span, image))
+    }
+
+    /// The still of `bytes`, decoded (its first frame) and laid out as the
+    /// family reads it, and its own `(height, width)`.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are no picture, or a still the frame refuses.
+    pub fn frames(&self, bytes: &[u8]) -> Result<(media::Frames, (u32, u32)), String> {
+        let blob = inferlet::frames::Blob::from_bytes(bytes, "");
+        let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
+        if frames.count() > 1 {
+            frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
+        }
+        let size = (frames.height(), frames.width());
+        let frame = self.frame.capped(inferlet::model::max_picture_blocks())?;
+        let laid = frame.laid(size.0, size.1)?;
+        let (sh, sw) = laid.still;
+        if (sh, sw) != (frames.height(), frames.width()) {
+            frames = frames
+                .resize(sw, sh, self.filter)
+                .map_err(|e| format!("image: {e}"))?;
+        }
+        if laid.still != laid.canvas {
+            let (top, left) = laid.at;
+            let [r, g, b] = laid.fill;
+            let side = |v: u32| i32::try_from(v).map_err(|_| format!("image: an offset of {v}"));
+            frames = frames
+                .crop(
+                    -side(left)?,
+                    -side(top)?,
+                    laid.canvas.1,
+                    laid.canvas.0,
+                    (r, g, b),
+                )
+                .map_err(|e| format!("image: {e}"))?;
+        }
+        Ok((frames, size))
+    }
+
+    /// A run of `count` pads between the prefix and the suffix, each as
+    /// `encode` spells the template's text.
+    ///
+    /// # Errors
+    ///
+    /// What `encode` refuses, or a pad that is not one token.
+    pub fn span(
+        &self,
+        count: u32,
+        encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
+    ) -> Result<Span, String> {
+        let spelled = |text: &str| {
+            if text.is_empty() {
+                Ok(Vec::new())
+            } else {
+                encode(&[(Mark::Control, text)])
+            }
+        };
+        let [pad] = spelled(self.pad)?[..] else {
+            return Err(format!(
+                "this model's tokenizer spells `{}` as other than one token: a picture's run is \
+                 one token, repeated",
+                self.pad
+            ));
+        };
+        Ok(Span::new(
+            &spelled(self.prefix)?,
+            pad,
+            count,
+            &spelled(self.suffix)?,
+        ))
+    }
+}
+
+impl Frame {
+    /// How an `h` × `w` still is laid out: stretched to its frame, but by a
+    /// `Pad`.
+    ///
+    /// # Errors
+    ///
+    /// A still the frame refuses.
+    pub fn laid(&self, h: u32, w: u32) -> Result<Laid, String> {
+        let canvas = self.size(h, w)?;
+        Ok(match self {
+            Frame::Pad { pad, .. } => pad.laid(h, w, canvas),
+            _ => Laid::stretched(canvas),
+        })
+    }
+
+    /// This frame within `blocks` of its `factor`-pixel blocks, each one
+    /// token (0: as it is): its most pixels lowered to them. A fixed size
+    /// is as it is, the engine left to refuse what it cannot read.
+    ///
+    /// # Errors
+    ///
+    /// A least size past them: the model reads no picture so small.
+    pub fn capped(&self, blocks: u32) -> Result<Frame, String> {
+        if blocks == 0 {
+            return Ok(self.clone());
+        }
+        let most = |factor: u32, max_pixels: u64| {
+            max_pixels.min(u64::from(blocks) * u64::from(factor).pow(2))
+        };
+        let within = |factor: u32, min_pixels: u64, max_pixels: u64| {
+            let max_pixels = most(factor, max_pixels);
+            if min_pixels > max_pixels {
+                return Err(format!(
+                    "this model cannot read a picture at this memory setting: it reads none \
+                     under {min_pixels} pixels, and the engine reads at most {blocks} blocks of \
+                     {factor} x {factor} pixels of one"
+                ));
+            }
+            Ok(max_pixels)
+        };
+        Ok(match self {
+            Frame::Smart {
+                factor,
+                min_pixels,
+                max_pixels,
+                min_side,
+            } => Frame::Smart {
+                factor: *factor,
+                min_pixels: *min_pixels,
+                max_pixels: within(*factor, *min_pixels, *max_pixels)?,
+                min_side: *min_side,
+            },
+            Frame::Ceil {
+                factor,
+                min_pixels,
+                max_pixels,
+            } => Frame::Ceil {
+                factor: *factor,
+                min_pixels: *min_pixels,
+                max_pixels: within(*factor, *min_pixels, *max_pixels)?,
+            },
+            Frame::Budget { factor, max_pixels } => Frame::Budget {
+                factor: *factor,
+                max_pixels: most(*factor, *max_pixels),
+            },
+            Frame::Nearest { factor, max_blocks } => Frame::Nearest {
+                factor: *factor,
+                max_blocks: (*max_blocks).min(u64::from(blocks)),
+            },
+            Frame::Fixed { .. } => self.clone(),
+            Frame::Pad { canvas, pad } => Frame::Pad {
+                canvas: Box::new(canvas.capped(blocks)?),
+                pad: pad.clone(),
+            },
+        })
+    }
+
+    /// The `(height, width)` of what is cut of an `h` × `w` still.
+    ///
+    /// # Errors
+    ///
+    /// A still the frame refuses.
+    pub fn size(&self, h: u32, w: u32) -> Result<(u32, u32), String> {
+        let refuse_empty = || {
+            if h == 0 || w == 0 {
+                Err(format!("a {h} x {w} image is empty"))
+            } else {
+                Ok(())
+            }
+        };
+        match *self {
+            Frame::Ceil {
+                factor,
+                min_pixels,
+                max_pixels,
+            } => ceil(h, w, factor, min_pixels, max_pixels),
+            Frame::Pad { ref canvas, .. } => {
+                refuse_empty()?;
+                canvas.size(h, w)
+            }
+            Frame::Smart {
+                factor,
+                min_pixels,
+                max_pixels,
+                min_side,
+            } => {
+                let (h, w) = min_side.map_or((h, w), |side| widened(h, w, side));
+                smart(h, w, factor, min_pixels, max_pixels)
+            }
+            Frame::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
+            Frame::Nearest { factor, max_blocks } => nearest(h, w, factor, max_blocks),
+            Frame::Fixed { height, width } => {
+                refuse_empty()?;
+                Ok((height, width))
+            }
+        }
+    }
+}
+
+/// `h` by `w` scaled up to `side` where one is under it, as PaddleOCR-VL's
+/// processor rounds the other. An empty still stays empty.
+fn widened(h: u32, w: u32, side: u32) -> (u32, u32) {
+    if h == 0 || w == 0 {
+        return (h, w);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = |long: u32, short: u32| {
+        (f64::from(long) * f64::from(side) / f64::from(short)).round_ties_even() as u32
+    };
+    let (h, w) = if h < side {
+        (side, scaled(w, h))
+    } else {
+        (h, w)
+    };
+    if w < side {
+        (scaled(h, w), side)
+    } else {
+        (h, w)
+    }
+}
+
+impl Pad {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn laid(&self, h: u32, w: u32, canvas: (u32, u32)) -> Laid {
+        let (ch, cw) = canvas;
+        // As the processors compute it, in floats.
+        let mut scale = (f64::from(ch) / f64::from(h)).min(f64::from(cw) / f64::from(w));
+        let mut ratio = (f64::from(h) / f64::from(ch)).max(f64::from(w) / f64::from(cw));
+        if (self.enlarge_below).is_some_and(|least| u64::from(h) * u64::from(w) >= least) {
+            scale = scale.min(1.0);
+            ratio = ratio.max(1.0);
+        }
+        let whole = |x: f64| match self.round {
+            Round::Down | Round::DownRatio => x.floor(),
+            Round::Nearest => x.round_ties_even(),
+        };
+        let scaled = |x: f64| match self.round {
+            Round::DownRatio => x / ratio,
+            Round::Down | Round::Nearest => x * scale,
+        };
+        let side = |x: u32, most: u32| (whole(scaled(f64::from(x))) as u32).clamp(1, most);
+        let still = (side(h, ch), side(w, cw));
+        let offset = |left: u32| match self.place {
+            Place::Start => 0,
+            Place::Center => whole(f64::from(left) / 2.0) as u32,
+            Place::End => left,
+        };
+        Laid {
+            canvas,
+            still,
+            at: (offset(ch - still.0), offset(cw - still.1)),
+            fill: self.fill,
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn ceil(
+    h: u32,
+    w: u32,
+    factor: u32,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> Result<(u32, u32), String> {
+    if h == 0 || w == 0 {
+        return Err(format!("a {h} x {w} image is empty"));
+    }
+    let (h, w, f) = (u64::from(h), u64::from(w), u64::from(factor));
+    let up = |x: u64| x.div_ceil(f) * f;
+    let (mut th, mut tw) = (up(h), up(w));
+    if th * tw < min_pixels {
+        // As the processor computes it, in floats.
+        let scale = (min_pixels as f64 / (h * w) as f64).sqrt();
+        let scaled = |x: u64| up((x as f64 * scale).ceil().max(1.0) as u64);
+        (th, tw) = (scaled(h), scaled(w));
+    }
+    if th * tw > max_pixels {
+        (th, tw) = (f, f);
+        let (mut low, mut high) = (1, h);
+        while low <= high {
+            let tall = u64::midpoint(low, high);
+            let sides = (up(tall), up((w * tall / h).max(1)));
+            if sides.0 * sides.1 <= max_pixels {
+                (th, tw) = sides;
+                low = tall + 1;
+            } else {
+                high = tall - 1;
+            }
+        }
+    }
+    let side = |x: u64| u32::try_from(x).map_err(|_| format!("a side of {x} pixels"));
+    Ok((side(th)?, side(tw)?))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn smart(
+    h: u32,
+    w: u32,
+    factor: u32,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> Result<(u32, u32), String> {
+    let (long, short) = (h.max(w), h.min(w));
+    if short == 0 || u64::from(long) > 200 * u64::from(short) {
+        return Err(format!("a {h} x {w} image has an aspect ratio past 200"));
+    }
+    let f = f64::from(factor);
+    // As the processors compute it, in floats, each quotient truncated.
+    let whole = |x: f64| (x / f).trunc();
+    let round = |x: f64| (x / f).round_ties_even() * f;
+    let floor = |x: f64| whole(x) * f;
+    let ceil = |x: f64| (whole(x) + if x > whole(x) * f { 1.0 } else { 0.0 }) * f;
+    let (hf, wf) = (f64::from(h), f64::from(w));
+    let (mut hb, mut wb) = (round(hf), round(wf));
+    if hb * wb > max_pixels as f64 {
+        let beta = (hf * wf / max_pixels as f64).sqrt();
+        hb = floor(hf / beta).max(f);
+        wb = floor(wf / beta).max(f);
+    } else if hb * wb < min_pixels as f64 {
+        let beta = (min_pixels as f64 / (hf * wf)).sqrt();
+        hb = ceil(hf * beta);
+        wb = ceil(wf * beta);
+    }
+    Ok((hb as u32, wb as u32))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn budget(h: u32, w: u32, factor: u32, max_pixels: u64) -> Result<(u32, u32), String> {
+    if h == 0 || w == 0 {
+        return Err(format!("a {h} x {w} image is empty"));
+    }
+    let f = u64::from(factor);
+    // As the processor computes it: the scale in floats, each side truncated
+    // to its factors.
+    let scale = (max_pixels as f64 / (f64::from(h) * f64::from(w))).sqrt();
+    let down = |ideal: f64| (ideal / f as f64).trunc() as u64 * f;
+    let (mut th, mut tw) = (down(scale * f64::from(h)), down(scale * f64::from(w)));
+    if th == 0 && tw == 0 {
+        return Err(format!("a {h} x {w} image resizes to 0 x 0"));
+    }
+    let max_side = (max_pixels / (f * f)) * f;
+    let (h, w) = (u64::from(h), u64::from(w));
+    if th == 0 {
+        (th, tw) = (f, (w / h * f).min(max_side));
+    } else if tw == 0 {
+        (th, tw) = ((h / w * f).min(max_side), f);
+    }
+    if th * tw > max_pixels {
+        return Err(format!(
+            "resizing {h} x {w} to {th} x {tw} exceeds {max_pixels} pixels"
+        ));
+    }
+    let side = |x: u64| u32::try_from(x).map_err(|_| format!("a side of {x} pixels"));
+    Ok((side(th)?, side(tw)?))
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn nearest(h: u32, w: u32, factor: u32, max_blocks: u64) -> Result<(u32, u32), String> {
+    if h == 0 || w == 0 {
+        return Err(format!("a {h} x {w} image is empty"));
+    }
+    // As the processor computes it, in floats.
+    let (hf, wf, most) = (f64::from(h), f64::from(w), max_blocks as f64);
+    let (mut tall, mut wide) = (hf / f64::from(factor), wf / f64::from(factor));
+    let ratio = wide / tall;
+    if tall * wide > most {
+        tall = (most / ratio).sqrt();
+        wide = tall * ratio;
+    }
+    let mut grids = Vec::new();
+    for rows in [tall.floor(), tall.ceil()] {
+        for cols in [wide.floor(), wide.ceil()] {
+            grids.push((rows as u64, cols as u64));
+        }
+    }
+    let mut grids: Vec<(u64, u64)> = python_set(&grids)
+        .into_iter()
+        .filter(|&(rows, cols)| rows >= 1 && cols >= 1 && rows * cols <= max_blocks)
+        .collect();
+    if grids.is_empty() {
+        let at_least_one = |x: f64| (x.round_ties_even() as u64).max(1);
+        grids.push((at_least_one(tall), at_least_one(wide)));
+    }
+    let error = |(rows, cols): (u64, u64)| (rows as f64 / cols as f64 - hf / wf).abs();
+    let mut best = grids[0];
+    for &grid in &grids[1..] {
+        if error(grid) < error(best) {
+            best = grid;
+        }
+    }
+    let side = |blocks: u64| {
+        u32::try_from(blocks * u64::from(factor)).map_err(|_| format!("a side of {blocks} blocks"))
+    };
+    Ok((side(best.0)?, side(best.1)?))
+}
+
+/// At most four pairs of small counts, each once, in the order CPython
+/// iterates a set made of them: its table of eight slots, each pair at its
+/// tuple hash's slot or the next its probe finds.
+fn python_set(pairs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    const PRIME_1: u64 = 11_400_714_785_074_694_791;
+    const PRIME_2: u64 = 14_029_467_366_897_019_727;
+    const PRIME_5: u64 = 2_870_177_450_012_600_261;
+    let hash = |(a, b): (u64, u64)| {
+        let mut acc = PRIME_5;
+        for lane in [a, b] {
+            acc = acc.wrapping_add(lane.wrapping_mul(PRIME_2));
+            acc = acc.rotate_left(31);
+            acc = acc.wrapping_mul(PRIME_1);
+        }
+        acc = acc.wrapping_add(2 ^ (PRIME_5 ^ 3_527_539));
+        if acc == u64::MAX { 1_546_275_796 } else { acc }
+    };
+    let mut table = [None; 8];
+    for &pair in pairs {
+        let h = hash(pair);
+        let (mut slot, mut perturb) = (h & 7, h);
+        loop {
+            match table[slot as usize] {
+                None => {
+                    table[slot as usize] = Some(pair);
+                    break;
+                }
+                Some(held) if held == pair => break,
+                Some(_) => {
+                    perturb >>= 5;
+                    slot = (slot * 5 + 1 + perturb) & 7;
+                }
+            }
+        }
+    }
+    table.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests;

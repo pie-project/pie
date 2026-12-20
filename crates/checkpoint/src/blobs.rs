@@ -1,4 +1,4 @@
-//! LRU-bounded on-disk blob cache (`$PIE_HOME/cache/blobs/<xxh3>`).
+//! LRU-bounded on-disk blob cache (`<cache root>/blobs/<xxh3>`).
 //!
 //! Stores layout-transformed weight slices produced by [`crate::recipe::TensorRecipe`]
 //! when a checkpoint's on-disk block layout does not directly satisfy a consumer's
@@ -19,8 +19,12 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::error::Error;
 
-/// Default maximum disk budget for `$PIE_HOME/cache/blobs` (4 GiB).
-pub const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The disk budget of a cache root's blob store: transformed weight slices
+/// are weight-sized, so it holds a large model's repacked planes (64 GiB).
+pub const MAX_BYTES: u64 = 64 << 30;
+
+/// The subdirectory of a cache root its blob store keeps.
+pub const DIR: &str = "blobs";
 
 const MAGIC: &[u8; 8] = b"PIEBLOB1";
 const HEADER_BYTES: usize = 8 + 8 + 16;
@@ -51,7 +55,7 @@ impl std::fmt::Display for BlobKey {
     }
 }
 
-/// LRU-bounded disk cache under `$PIE_HOME/cache/blobs/`.
+/// LRU-bounded disk cache under `<cache root>/blobs/`.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
     dir: PathBuf,
@@ -70,14 +74,20 @@ impl BlobStore {
         Ok(Self { dir, max_bytes })
     }
 
-    /// Opens the default `<os_cache>/pie/blobs` store, bounded to [`DEFAULT_MAX_BYTES`].
+    /// Opens the store of the cache root `root` (its [`DIR`]), bounded to
+    /// [`MAX_BYTES`].
+    pub fn under(root: &Path) -> Result<Self, Error> {
+        Self::open(root.join(DIR), MAX_BYTES)
+    }
+
+    /// Opens the store of the default `<os_cache>/pie` cache root.
     pub fn default_home() -> Result<Self, Error> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let cache_root = dirs::cache_dir()
                 .map(|d| d.join("pie"))
                 .unwrap_or_else(|| std::env::temp_dir().join("pie"));
-            Self::open(cache_root.join("blobs"), DEFAULT_MAX_BYTES)
+            Self::under(&cache_root)
         }
         #[cfg(target_arch = "wasm32")]
         {

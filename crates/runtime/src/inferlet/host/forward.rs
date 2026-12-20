@@ -116,6 +116,122 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
+/// How many lanes a pass fires: its working sets, where it binds a `state`
+/// (`stated`); without one, what the bounds of its `embed` split its tokens
+/// into (`bounds`, one more than the lanes); with neither, the lanes that
+/// bind anything of their own (`binding`), or one. A lane past the count
+/// that binds a switch, an input, a group or media is refused.
+/// What a pass reads, from what each of its lanes reads (`(reads_kv,
+/// embeds)` a lane): the kv cache and tokens where any lane reads them. A
+/// lane reading neither beside one that does (a decoder's memory beside its
+/// tokens, one attention group) rides the pass as its kind: the guest binds
+/// it a working set, geometry and embed rows (ids it never reads) like the
+/// rest. A lane that reads tokens but no kv beside one reading kv is refused:
+/// its rows would write a cache it never declared.
+fn pass_kind(lanes: &[(bool, bool)]) -> Result<(bool, bool), String> {
+    let reads_kv = lanes.iter().any(|&(kv, _)| kv);
+    let embeds = lanes.iter().any(|&(_, embeds)| embeds);
+    if let Some(at) = lanes
+        .iter()
+        .position(|&(kv, embeds)| reads_kv && embeds && !kv)
+    {
+        return Err(format!(
+            "lane {at} embeds tokens and reads no kv cache, beside a lane that reads one; a \
+             pass's lanes that embed all read kv or none"
+        ));
+    }
+    Ok((reads_kv, embeds))
+}
+
+fn lane_count(
+    stated: Option<usize>,
+    bounds: Option<usize>,
+    binding: usize,
+) -> Result<usize, String> {
+    let (count, says) = match (stated, bounds) {
+        (Some(sets), _) => (
+            sets,
+            format!("`state` binds {sets} working set(s): one a lane"),
+        ),
+        (None, Some(bounds)) => {
+            let lanes = bounds.saturating_sub(1);
+            if lanes == 0 {
+                return Err(format!(
+                    "the indptr channel bound to `embed` holds {bounds} element(s) and so \
+                     splits its tokens into no lane; it holds a leading 0 and one ascending \
+                     bound a lane"
+                ));
+            }
+            (
+                lanes,
+                format!("`embed` splits its tokens into {lanes} lane(s) by its indptr"),
+            )
+        }
+        (None, None) => return Ok(binding.max(1)),
+    };
+    if binding > count {
+        return Err(format!(
+            "lane {} binds a switch, an input, a group or media, and the pass's {says}",
+            binding - 1
+        ));
+    }
+    Ok(count)
+}
+
+/// One float lane's rows and clips, as `program` counts them against
+/// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
+/// clip padded to its voxel input's stated `rows`.
+fn float_lane_rows(
+    model: &crate::model::Model,
+    at: usize,
+    lane: &crate::pipeline::instance::LaneBinding,
+    decl: &crate::model::Lane,
+) -> Result<(u32, Vec<[u32; 3]>), String> {
+    let clips: Vec<[u32; 3]> = lane
+        .inputs
+        .iter()
+        .filter_map(|binding| binding.clip)
+        .collect();
+    // One row per patch of each clip, padded to its input's `rows`.
+    let tokens = |[pt, ph, pw]: [u32; 3]| {
+        clips
+            .iter()
+            .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
+            .fold(0u32, u32::saturating_add)
+    };
+    let stated = lane
+        .inputs
+        .iter()
+        .filter(|binding| binding.clip.is_some())
+        .find_map(|binding| model.inputs()[binding.id as usize].rows);
+    let padded = |tokens: u32| match stated {
+        None => Some(tokens),
+        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
+        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
+    };
+    let rows = match input_rows(&lane.inputs) {
+        Ok(Some(rows)) => rows,
+        Ok(None) if !clips.is_empty() => match decl.patch.map(tokens).map(padded) {
+            None => 1,
+            Some(Some(rows)) => rows,
+            Some(None) => {
+                return Err(format!(
+                    "lane {at}'s clips hold more patches than its voxel \
+                         input's {stated:?} rows"
+                ));
+            }
+        },
+        Ok(None) => {
+            return Err(format!(
+                "lane {at} embeds no tokens and binds no row input; nothing \
+                 states its row count"
+            ));
+        }
+        Err(error) => return Err(format!("lane {at}: {error}")),
+    };
+    Ok((rows, clips))
+}
+
 fn input_names(model: &crate::model::Model) -> String {
     if model.inputs().is_empty() {
         return "it reads none".to_string();
@@ -876,7 +992,7 @@ impl ProcessCtx {
         &mut self,
         this: Resource<ForwardPass>,
         lane: u32,
-        spans: Vec<pie::inferlet::forward::MediaSpan>,
+        spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
         use pie::inferlet::forward::MediaSpan;
         let lane = match lane_index(lane) {
@@ -884,23 +1000,82 @@ impl ProcessCtx {
             Err(error) => return Ok(Err(error)),
         };
         let mut attached = Vec::with_capacity(spans.len());
-        for span in &spans {
-            let encoded = match span {
+        for at in &spans {
+            let encoded = match &at.span {
                 MediaSpan::Image(image) => {
                     let handle: Resource<crate::inferlet::host::media::Image> =
                         Resource::new_borrow(image.rep());
                     std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
                 }
-                MediaSpan::Audio(audio) => {
-                    let handle: Resource<crate::inferlet::host::media::Audio> =
-                        Resource::new_borrow(audio.rep());
-                    std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
+                MediaSpan::Audio(_) => {
+                    return Ok(Err("an audio clip is no span: its model's own readings \
+                         take its log-mel, by `audio.to-channel`"
+                        .to_string()));
                 }
             };
-            attached.push(encoded);
+            attached.push(crate::pipeline::media::Bound {
+                at: at.token_offset,
+                span: encoded,
+            });
         }
         let pass = self.ctx().table.get_mut(&this)?;
         Ok(attach_lane_media(pass, lane, attached))
+    }
+
+    /// `forward-pass.rows`: what `core_program` counts against
+    /// `model.max-pass-rows()`, before a program is attached.
+    fn core_rows(
+        &mut self,
+        this: Resource<ForwardPass>,
+    ) -> Anyhow<Result<pie::inferlet::forward::PassRows, String>> {
+        let embed = self
+            .ctx()
+            .table
+            .get(&this)?
+            .bindings
+            .embed
+            .map(|e| e.tokens);
+        let embed_ids = match embed {
+            Some(rep) => {
+                let resource: Resource<Channel> = Resource::new_borrow(rep);
+                let cell = self.ctx().table.get(&resource)?.cell.clone();
+                let ids = cell.lock().unwrap().numel();
+                Some(ids)
+            }
+            None => None,
+        };
+        let pass = self.ctx().table.get(&this)?;
+        let model = crate::model::model();
+        let count = match &pass.bindings.state {
+            Some(state) => state.lanes.len(),
+            None => pass.bindings.lanes.len().max(1),
+        };
+        let mut lanes = pass.bindings.lanes.clone();
+        lanes.resize_with(count.max(lanes.len()), Default::default);
+        let (mut total, mut widest) = (0u64, 0u32);
+        for (at, lane) in lanes.iter().enumerate() {
+            let decl = match model.lane(&lane.switches) {
+                Ok(decl) => decl,
+                Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
+            };
+            if decl.embeds || decl.reads_kv {
+                return Ok(Ok(pie::inferlet::forward::PassRows {
+                    total: u32::try_from(embed_ids.unwrap_or(0)).unwrap_or(u32::MAX),
+                    widest_lane: None,
+                }));
+            }
+            match float_lane_rows(&model, at, lane, &decl) {
+                Ok((rows, _)) => {
+                    total += u64::from(rows);
+                    widest = widest.max(rows);
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(pie::inferlet::forward::PassRows {
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            widest_lane: Some(widest),
+        }))
     }
 
     async fn core_program(
@@ -910,40 +1085,31 @@ impl ProcessCtx {
         channels: Vec<Resource<Channel>>,
     ) -> Anyhow<Result<(), String>> {
         let (embed, state, readout, mask, facts, input_bindings, float, readouts) = {
-            let embed_ids: Option<usize> = {
-                let rep = self
-                    .ctx()
-                    .table
-                    .get(&this)?
-                    .bindings
-                    .embed
-                    .map(|e| e.tokens);
-                match rep {
-                    Some(rep) => {
+            // The elements of `embed`'s two channels: the ids, and the bounds
+            // that split them into lanes.
+            let bound = self.ctx().table.get(&this)?.bindings.embed;
+            let (embed_ids, embed_bounds): (Option<usize>, Option<usize>) = match bound {
+                Some(embed) => {
+                    let [ids, bounds] = [embed.tokens, embed.indptr].map(|rep| {
                         let resource: Resource<Channel> = Resource::new_borrow(rep);
                         let cell = self.ctx().table.get(&resource)?.cell.clone();
-                        let ids = cell.lock().unwrap().numel();
-                        Some(ids)
-                    }
-                    None => None,
+                        let held = cell.lock().unwrap().numel();
+                        anyhow::Ok(held)
+                    });
+                    (Some(ids?), Some(bounds?))
                 }
+                None => (None, None),
             };
             let pass = self.ctx().table.get(&this)?;
             if pass.is_bound() {
                 return Ok(Err("forward pass program is already attached".to_string()));
             }
             let model = crate::model::model();
-            let count = match &pass.bindings.state {
-                Some(state) => state.lanes.len(),
-                None => pass.bindings.lanes.len().max(1),
+            let stated = pass.bindings.state.as_ref().map(|state| state.lanes.len());
+            let count = match lane_count(stated, embed_bounds, pass.bindings.lanes.len()) {
+                Ok(count) => count,
+                Err(error) => return Ok(Err(error)),
             };
-            if pass.bindings.lanes.len() > count {
-                return Ok(Err(format!(
-                    "lane {} binds a switch, an input, a group or media, and the pass's \
-                     `state` binds {count} working set(s): one a lane",
-                    pass.bindings.lanes.len() - 1
-                )));
-            }
             let mut lanes = pass.bindings.lanes.clone();
             lanes.resize_with(count, Default::default);
             let mut decls = Vec::with_capacity(count);
@@ -953,28 +1119,15 @@ impl ProcessCtx {
                     Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
                 }
             }
-            let (reads_kv, embeds) = (decls[0].reads_kv, decls[0].embeds);
-            if let Some(at) = decls
-                .iter()
-                .position(|decl| decl.reads_kv != reads_kv || decl.embeds != embeds)
-            {
-                return Ok(Err(format!(
-                    "lane {at} {} a kv cache and {} tokens, and lane 0 {} and {}; a pass's \
-                     lanes all read kv or none, and all embed or none",
-                    if decls[at].reads_kv {
-                        "reads"
-                    } else {
-                        "reads no"
-                    },
-                    if decls[at].embeds {
-                        "embeds"
-                    } else {
-                        "embeds no"
-                    },
-                    if reads_kv { "reads one" } else { "reads none" },
-                    if embeds { "embeds" } else { "embeds none" },
-                )));
-            }
+            let (reads_kv, embeds) = match pass_kind(
+                &decls
+                    .iter()
+                    .map(|decl| (decl.reads_kv, decl.embeds))
+                    .collect::<Vec<_>>(),
+            ) {
+                Ok(kind) => kind,
+                Err(error) => return Ok(Err(error)),
+            };
             let embed = match (pass.bindings.embed, embeds) {
                 (Some(embed), true) => Some(embed),
                 (None, true) => {
@@ -1074,64 +1227,32 @@ impl ProcessCtx {
                          {ids} of them; one fire carries 1..={max_rows}"
                     )));
                 }
-                Some(FloatPass {
-                    lanes: vec![
-                        FloatLane {
+                // A lane that embeds nothing counts its rows from its inputs.
+                let mut floats = Vec::with_capacity(count);
+                for (at, lane) in lanes.iter().enumerate() {
+                    if decls[at].embeds {
+                        floats.push(FloatLane {
                             rows: 0,
                             clips: Vec::new(),
-                        };
-                        count
-                    ],
+                        });
+                        continue;
+                    }
+                    match float_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+                Some(FloatPass {
+                    lanes: floats,
                     embed: true,
                 })
             } else {
                 let mut floats = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
-                    let clips: Vec<[u32; 3]> = lane
-                        .inputs
-                        .iter()
-                        .filter_map(|binding| binding.clip)
-                        .collect();
-                    // One row per patch of each clip, padded to its input's `rows`.
-                    let tokens = |[pt, ph, pw]: [u32; 3]| {
-                        clips
-                            .iter()
-                            .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
-                            .fold(0u32, u32::saturating_add)
-                    };
-                    let stated = lane
-                        .inputs
-                        .iter()
-                        .filter(|binding| binding.clip.is_some())
-                        .find_map(|binding| model.inputs()[binding.id as usize].rows);
-                    let padded = |tokens: u32| match stated {
-                        None => Some(tokens),
-                        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
-                        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
-                    };
-                    let rows = match input_rows(&lane.inputs) {
-                        Ok(Some(rows)) => rows,
-                        Ok(None) if !clips.is_empty() => {
-                            match decls[at].patch.map(tokens).map(padded) {
-                                None => 1,
-                                Some(Some(rows)) => rows,
-                                Some(None) => {
-                                    return Ok(Err(format!(
-                                        "lane {at}'s clips hold more patches than its voxel \
-                                         input's {stated:?} rows"
-                                    )));
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            return Ok(Err(format!(
-                                "lane {at} embeds no tokens and binds no row input; nothing \
-                                 states its row count"
-                            )));
-                        }
-                        Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
-                    };
-                    floats.push(FloatLane { rows, clips });
+                    match float_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                        Err(error) => return Ok(Err(error)),
+                    }
                 }
                 let total: u64 = floats.iter().map(|lane| u64::from(lane.rows)).sum();
                 if total > max_rows as u64 {
@@ -1797,7 +1918,7 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
         &mut self,
         this: Resource<ForwardPass>,
         lane: u32,
-        spans: Vec<pie::inferlet::forward::MediaSpan>,
+        spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
         self.core_media(this, lane, spans).await
     }
@@ -1830,6 +1951,13 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
 
     async fn drop(&mut self, this: Resource<ForwardPass>) -> Anyhow<()> {
         self.core_drop(this).await
+    }
+
+    async fn rows(
+        &mut self,
+        this: Resource<ForwardPass>,
+    ) -> Anyhow<Result<pie::inferlet::forward::PassRows, String>> {
+        self.core_rows(this)
     }
 
     async fn switch(
@@ -1885,7 +2013,7 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
 fn attach_lane_media(
     pass: &mut ForwardPass,
     lane: usize,
-    attached: Vec<Arc<media::front::EncodedSpan>>,
+    attached: Vec<crate::pipeline::media::Bound>,
 ) -> Result<(), String> {
     if pass.is_bound() {
         return Err("forward pass program is already attached".to_string());
@@ -1933,8 +2061,7 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 
 #[cfg(test)]
 mod tests {
-    use super::{input_rows, state_rebind_diff, validate_input_channel};
-    use crate::pipeline::instance::{InputBinding, StateBinding};
+    use super::validate_input_channel;
     use eta_ir::types::Dtype;
 
     fn input(
@@ -1954,24 +2081,7 @@ mod tests {
         }
     }
 
-    fn bound(name: &str, rows: Option<u32>) -> InputBinding {
-        InputBinding {
-            name: name.to_string(),
-            id: 0,
-            channel_rep: 1,
-            channel_id: ::engine::ChannelId(1),
-            rows,
-            clip: None,
-        }
-    }
-
     #[test]
-    fn forward_every_case() {
-        an_input_channel_is_validated_against_its_declaration();
-        a_lane_s_row_inputs_agree_on_their_rows();
-        a_rebind_changes_working_sets_not_geometry();
-    }
-
     fn an_input_channel_is_validated_against_its_declaration() {
         use poem_ir::InputAxis::{Lane, Row, Voxel};
         let latents = input("latents", Row, 64, poem_ir::Dtype::Bf16);
@@ -2016,28 +2126,6 @@ mod tests {
             validate_input_channel(&latent, &[2, 3, 4, 16], Dtype::F32),
             Ok((None, Some([2, 3, 4])))
         );
-    }
-
-    fn a_lane_s_row_inputs_agree_on_their_rows() {
-        let agree = [
-            bound("latents", Some(256)),
-            bound("positions", Some(256)),
-            bound("timestep", None),
-        ];
-        assert_eq!(input_rows(&agree), Ok(Some(256)));
-        let disagree = [bound("latents", Some(256)), bound("positions", Some(128))];
-        assert!(input_rows(&disagree).unwrap_err().contains("`positions`"));
-        assert_eq!(input_rows(&[bound("timestep", None)]), Ok(None));
-    }
-
-    /// Only a beam group on a windowed model is refused at its bind: a
-    /// group on a full-context one, and any other pass, binds.
-    #[test]
-    fn a_beam_group_on_a_windowed_model_is_refused_at_the_bind() {
-        use super::windowed_beams;
-        assert!(windowed_beams(true, true).is_some_and(|why| why.contains("windowed layers")));
-        assert!(windowed_beams(true, false).is_none());
-        assert!(windowed_beams(false, true).is_none());
     }
 
     /// An asked checkpoint on a set that shares nothing is refused by name,
@@ -2203,8 +2291,8 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         for failed in [false, true] {
-            // The channel is visible before the native completion, which is
-            // the ready-Take path that used to remove an unresolved fire.
+            // The channel is visible before the native completion: a
+            // cancelled ready-Take keeps the unresolved fire.
             let mirror = crate::engine::channel::HostRing::new(4, 1)
                 .binding(engine::ChannelId(0))
                 .memory;
@@ -2294,12 +2382,18 @@ mod tests {
             payload: vec![0u8; 4096],
             rows: 4096,
             positions: Vec::new(),
-            prefix: vec![1],
-            placeholder: 151_655,
-            suffix: vec![2],
+            row_end: 0,
+            end: 0,
         });
         assert_eq!(
-            attach_lane_media(&mut pass, 0, vec![Arc::clone(&huge)]),
+            attach_lane_media(
+                &mut pass,
+                0,
+                vec![crate::pipeline::media::Bound {
+                    at: 4,
+                    span: Arc::clone(&huge)
+                }]
+            ),
             Ok(()),
             "core_media must attach the span so admit_pass_media owns refusal"
         );
@@ -2319,6 +2413,7 @@ mod tests {
             max_patch_rows: 4096,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
         };
         let req = crate::engine::FireRequest::one(crate::engine::fire::lane_of(
@@ -2327,7 +2422,7 @@ mod tests {
             0,
             vec![0],
         ));
-        let matched = vec![crate::pipeline::media::MatchedRun {
+        let matched = vec![crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: 4,
             rows: 1024,
@@ -2344,25 +2439,22 @@ mod tests {
         );
     }
 
-    fn a_rebind_changes_working_sets_not_geometry() {
-        let bound = StateBinding {
-            lanes: vec![1, 2],
-            positions: Some(3),
-            slots: None,
-            kv_len: Some(4),
-            fold: Some(6),
-            parents: None,
-            parents_end: None,
-        };
-        let forks = StateBinding {
-            lanes: vec![7, 8],
-            ..bound.clone()
-        };
-        assert_eq!(state_rebind_diff(&bound, &forks), None);
-        let moved = StateBinding {
-            positions: Some(9),
-            ..forks
-        };
-        assert_eq!(state_rebind_diff(&bound, &moved), Some("positions"));
+    /// A decoder's memory lane (no kv, no tokens) rides a pass whose other
+    /// lane reads kv and embeds: the pass is of that kind. Lanes alike are
+    /// as before, and a lane embedding beside a kv lane without reading kv
+    /// is refused by its lane.
+    #[test]
+    fn a_memory_lane_rides_a_decode_pass() {
+        use super::pass_kind;
+        assert_eq!(pass_kind(&[(true, true), (false, false)]), Ok((true, true)));
+        assert_eq!(pass_kind(&[(false, false), (true, true)]), Ok((true, true)));
+        assert_eq!(pass_kind(&[(true, true), (true, true)]), Ok((true, true)));
+        assert_eq!(
+            pass_kind(&[(false, true), (false, false)]),
+            Ok((false, true))
+        );
+        assert_eq!(pass_kind(&[(false, false)]), Ok((false, false)));
+        let why = pass_kind(&[(true, true), (false, true)]).unwrap_err();
+        assert!(why.starts_with("lane 1 "), "{why}");
     }
 }

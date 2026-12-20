@@ -1,17 +1,13 @@
 // Rewrite tsconfig.json's `paths` from the generated bindings.
 //
-// Why this exists: `paths` maps a WIT import specifier (`pie:inferlet/chat`)
-// onto the `.d.ts` jco emits for it. It used to be maintained by hand, and it
-// drifted exactly the way the inferlet librarys did -- it still listed `pie:core/inference`
-// and `pie:instruct/chat` long after the WIT package was renamed to
-// `pie:inferlet`, so every stale entry silently resolved and every new
-// interface silently did not. `npm run generate-bindings` now runs this, so
-// the map cannot outlive the world it describes.
+// `paths` maps a WIT import specifier (`pie:inferlet/model`) onto the
+// `.d.ts` jco emits for it. `npm run generate-bindings` runs this, so the map
+// cannot outlive the world it describes.
 //
 // Source of truth is the world file jco writes (`src/bindings/inferlet.d.ts`),
 // whose every line carries the exact specifier in a trailing comment:
 //
-//   export type * as PieInferletChat030 from './interfaces/pie-inferlet-chat.js'; // import pie:inferlet/chat@0.3.0
+//   export type * as PieInferletModel030 from './interfaces/pie-inferlet-model.js'; // import pie:inferlet/model@0.3.0
 //
 // Both the versioned and the unversioned specifier are mapped: WIT packages
 // that carry a version can be imported either way, and which one a module

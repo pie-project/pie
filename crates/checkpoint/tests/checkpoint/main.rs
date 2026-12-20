@@ -1,18 +1,17 @@
 //! checkpoint's integration tests, one binary: each module was a test file.
 
-mod a_block_scaled_fp8_plane_lands_as_bf16;
+mod a_broadcast_gather_lands_as_one_gather_write;
 mod a_checkpoint_written_over_held_planes_lands_where_they_lie;
-mod a_component_that_keeps_its_weights_a_folder_down_is_still_read;
 mod a_constant_lands_as_the_bytes_it_carries;
 mod a_diffusers_pipeline_reads_as_one_prefixed_name_space;
 mod a_pre_sharded_fp8_weight_reads_each_chunk_under_its_own_factors;
 mod a_replicated_shard_lands_on_every_rank_of_its_group;
+mod a_sum_keeps_its_axes_and_scales_through_them;
 mod a_widened_bank_holds_one_tensor_at_a_time;
 mod an_fp8_plane_beside_e8m0_exponents_reads_under_them;
-mod an_nvfp4_encode_lands_the_codec_planes;
 mod groups;
 mod memory_mount;
-mod quant_terms;
+mod release;
 mod serving_artifact;
 mod storage_compiler;
 mod ztensor_convert;

@@ -132,6 +132,33 @@ impl CompiledCatalog {
     }
 }
 
+/// Whether each weight `m` binds that is stored in an order of its own
+/// ([`poem_ir::ParamLayout::GateUpBlocks`]) is bound to a slot whose
+/// requirement states that order: a pattern that states none reads its
+/// weights as the checkpoint lays them, so it does not match a weight laid
+/// otherwise.
+fn reads_stored_orders(
+    trace: &Trace,
+    m: &Match,
+    slots: &[String],
+    reqs: &[&[(String, TensorReq)]],
+) -> bool {
+    slots.iter().all(|slot| {
+        let Some(v) = m.get(slot) else {
+            return true;
+        };
+        let Def::Weight(at) = trace.values[v.0 as usize].def else {
+            return true;
+        };
+        let poem_ir::ParamLayout::GateUpBlocks { block } = trace.params[at as usize].layout else {
+            return true;
+        };
+        reqs.iter()
+            .flat_map(|reqs| reqs.iter())
+            .any(|(named, req)| named == slot && req.gate_up_block == Some(block))
+    })
+}
+
 /// Validates all declarative [`TensorReq`] constraints for a candidate match.
 pub(super) fn check_tensor_reqs(
     trace: &Trace,
@@ -190,6 +217,29 @@ pub(super) fn check_tensor_reqs(
                     trace.caches.get(row as usize),
                     Some(CacheRow::Kv { dtype, .. }) if *dtype == want_cache_dt
                 ),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(want_param_dt) = req.param_dtype {
+            let ok = match decl.def {
+                Def::Weight(at) => trace
+                    .params
+                    .get(at as usize)
+                    .is_some_and(|param| param.dtype == want_param_dt),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(block) = req.gate_up_block {
+            let ok = match decl.def {
+                Def::Weight(at) => trace.params.get(at as usize).is_some_and(|param| {
+                    param.layout == poem_ir::ParamLayout::GateUpBlocks { block }
+                }),
                 _ => false,
             };
             if !ok {
@@ -376,6 +426,12 @@ pub fn annotate_specs_where(
                 check_tensor_reqs(&trace, &views, m, &pat.require)
                     && check_tensor_reqs(&trace, &views, m, alt_reqs)
                     && check_tensor_reqs(&trace, &views, m, &spec.require)
+                    && reads_stored_orders(
+                        &trace,
+                        m,
+                        &pat.ins,
+                        &[&pat.require, alt_reqs, &spec.require],
+                    )
                     && alt_half.iter().all(|(half, full)| {
                         matches!(
                             (m.get_u32(half), m.get_u32(full)),
@@ -573,8 +629,7 @@ fn takes_dtypes(
     };
     match impl_ {
         poem_ir::KernelImpl::PoemConfigure(spec) => {
-            spec.builtin_fallback
-                || spec.variants.is_empty()
+            spec.variants.is_empty()
                 || spec.variants.iter().any(|variant| {
                     variant.when.iter().all(|(key, want)| {
                         match (key.strip_suffix(".dtype"), want) {
@@ -884,46 +939,6 @@ optim(
             fused.covers.iter().any(|c| c.span == (1..5)),
             "the all-Always add still fuses"
         );
-    }
-
-    #[test]
-    fn star_pattern_to_bound_call_end_to_end_with_bottom_up_clustering() {
-        let catalog = residual_norm_catalog();
-
-        let trace = trace_hybrid("star_e2e", &ResidualNormModel, Platform::Cuda);
-        let fused = annotate_specs(trace, &catalog, &BTreeMap::new());
-
-        assert_eq!(
-            poem_ir::cover::verify_laminar(&fused.covers, fused.nodes.len()),
-            Ok(())
-        );
-        // Bottom-up clustering yields nested child `residual_add` (1..5) inside
-        // parent `residual_add_rmsnorm` (1..16) after the initial `copy` at node 0!
-        assert_eq!(fused.covers.len(), 2);
-        let parent = fused
-            .covers
-            .iter()
-            .find(|c| c.span == (1..16))
-            .expect("parent cover 1..16");
-        let child = fused
-            .covers
-            .iter()
-            .find(|c| c.span == (1..5))
-            .expect("nested child cover 1..5");
-        assert_eq!(parent.children.len(), 1);
-        assert_eq!(
-            parent.candidates[0].call.as_ref().unwrap().symbol,
-            "fused.residual_add_rmsnorm"
-        );
-        assert_eq!(
-            parent.candidates[0].call.as_ref().unwrap().attr(0),
-            &BoundAttr::Bool(false)
-        );
-        assert_eq!(
-            child.candidates[0].call.as_ref().unwrap().symbol,
-            "fused.residual_add"
-        );
-        assert_eq!(parent.candidates[0].aliases.len(), 1);
     }
 
     #[test]

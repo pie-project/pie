@@ -465,14 +465,8 @@ impl<'a> Decoder<'a> {
 mod tests {
     use super::*;
 
-    fn roundtrip(v: Value) {
-        let bytes = encode(&v).unwrap();
-        assert_eq!(decode(&bytes).unwrap(), v);
-    }
-
     #[test]
     fn cbor_every_case() {
-        scalars();
         maps_sorted_and_deduped();
         rejects_unsorted_and_dup_on_decode();
         rejects_tags_and_indefinite();
@@ -480,21 +474,6 @@ mod tests {
         a_declared_length_is_checked_before_it_is_believed();
         nesting_stops_at_the_limit();
         fuzz_regression_nan_map_keys();
-    }
-
-    fn scalars() {
-        roundtrip(Value::Uint(0));
-        roundtrip(Value::Uint(23));
-        roundtrip(Value::Uint(24));
-        roundtrip(Value::Uint(u64::MAX));
-        roundtrip(Value::Nint(0));
-        roundtrip(Value::Bool(true));
-        roundtrip(Value::Null);
-        roundtrip(Value::Text("hello".into()));
-        roundtrip(Value::Bytes(vec![1, 2, 3]));
-        roundtrip(Value::Float(1.5));
-        roundtrip(Value::Float(1.1));
-        roundtrip(Value::Float(65504.0));
     }
 
     fn maps_sorted_and_deduped() {

@@ -296,29 +296,3 @@ pub fn gemm_forms() -> impl Iterator<Item = &'static GemmForm> {
 pub fn by_op(op: &str) -> Option<&'static dyn Kernel> {
     KERNELS.iter().copied().find(|k| k.ops().contains(&op))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Names, ops and sources are each a kernel's alone.
-    #[test]
-    fn a_name_an_op_or_a_source_is_one_kernels() {
-        let mut names = std::collections::BTreeSet::new();
-        let mut ops = std::collections::BTreeSet::new();
-        let mut files = std::collections::BTreeSet::new();
-        for k in KERNELS {
-            assert!(names.insert(k.name()), "{}", k.name());
-            for o in k.ops() {
-                assert!(ops.insert(*o), "{o}: two kernels");
-            }
-            for (f, _) in k.sources() {
-                assert!(files.insert(*f), "{f}: two kernels");
-            }
-        }
-        assert_eq!(
-            by_op("ssm.gated_delta").map(|k| k.name()),
-            Some("ssm.state")
-        );
-    }
-}

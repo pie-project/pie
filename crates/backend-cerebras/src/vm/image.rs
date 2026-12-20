@@ -262,56 +262,6 @@ mod tests {
     use crate::kernels_cerebras::compile::block::eta_sockets as e;
     use eta_dsl::sampler::Shape;
 
-    /// A prompt's last and the decode, kept laid out together: the seats moving from the one to
-    /// the other change their entries alone, the code as it was.
-    #[test]
-    fn programs_kept_beside_the_seats_leave_the_code_as_it_was() {
-        let arena = Arena {
-            vr: 112,
-            wide_slots: e::WS,
-            narrow: e::NP,
-            scratch: e::NS,
-            code: e::CODE,
-            rtab: e::RTAB,
-            bank: e::NB,
-            wide_bank: e::WB,
-        };
-        let vocab = 128_256;
-        let shape = Shape {
-            temperature: true,
-            top_p: true,
-            top_k: false,
-            min_p: false,
-            repetition: false,
-            frequency: false,
-            presence: false,
-            logprobs: None,
-        };
-        let fill = placed(
-            &crate::vm::suite::fire(vocab, &shape, true),
-            "logits",
-            vocab,
-            &arena,
-        )
-        .unwrap();
-        let dec = placed(
-            &crate::vm::suite::fire(vocab, &shape, false),
-            "logits",
-            vocab,
-            &arena,
-        )
-        .unwrap();
-        let (c0, t0, p0, laid) = pack_keeping(&[], &[Some(&fill), None], &arena).unwrap();
-        assert_eq!(laid.len(), 1);
-        let (c1, t1, p1, laid) = pack_keeping(&laid, &[Some(&dec), Some(&fill)], &arena).unwrap();
-        assert_eq!(laid.len(), 2);
-        assert!(c1.starts_with(&c0) && t1.starts_with(&t0) && p1 != p0);
-        let (c2, t2, p2, laid) = pack_keeping(&laid, &[Some(&dec), Some(&dec)], &arena).unwrap();
-        assert_eq!((c2, t2, laid.len()), (c1, t1, 2));
-        assert_eq!(p2[..6], p1[..6]);
-        assert_eq!(p2[6..], p1[..6]);
-    }
-
     /// Every standard sampler (each knob on or off, logprobs or not, a decode fire or a prompt's
     /// last with its histogram carried on) places in the sockets' arenas
     /// over Llama 3's vocabulary at its head's 112 rows a PE.

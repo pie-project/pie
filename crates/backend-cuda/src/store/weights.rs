@@ -188,11 +188,11 @@ impl Pools {
     pub fn expert_tables(&self) -> Vec<(u32, crate::kernels_cuda::linear::moe::ExpertTable)> {
         let window = (self.chunks.base(), self.chunks.bytes());
         // A size-only walk before the weights are seated reads them as
-        // arming will: located, where the fit claimed them whole (the load
-        // preseats them before it arms). Nothing reads through the table.
-        let walked_held = crate::sizing::active()
-            && self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1)
-                <= u64::from(self.fitted);
+        // a fire will: located, where the fit claimed them whole (held by
+        // the runtime, or preseated before arming), unless the walk is
+        // the one of the fires before that ([`Pools::walk_streamed`]).
+        // Nothing reads through the table.
+        let walked_held = crate::sizing::active() && !self.walk_streamed && self.walk_finds_held();
         self.expert_caches
             .iter()
             .flat_map(|cache| {
@@ -220,6 +220,25 @@ impl Pools {
                     })
             })
             .collect()
+    }
+
+    /// Whether a size-only walk may read the expert tables as located: the
+    /// pool's chunks, as fitted so far, hold the weights whole. Before the
+    /// pool is fitted that is every chunk its range asks, which the fit
+    /// after may cut below the weights.
+    #[must_use]
+    pub fn walk_finds_held(&self) -> bool {
+        !self.expert_caches.is_empty()
+            && self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1)
+                <= u64::from(self.fitted)
+    }
+
+    /// Has a size-only walk read the expert tables as streamed (`true`),
+    /// as a load's fires read them before the runtime holds its weights,
+    /// where the load seats none before it arms; or as
+    /// [`Pools::walk_finds_held`] says (`false`).
+    pub fn walk_streamed(&mut self, streamed: bool) {
+        self.walk_streamed = streamed;
     }
 
     /// Opens the cache of each row-streamed table: `hosts` gives each

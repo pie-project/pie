@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use backend_cuda::Graphs;
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::channel::ChannelRegistration;
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
@@ -90,9 +90,10 @@ impl ForwardHybrid for EncoderLayer {
                 } else {
                     RaggedMask::GroupBlockDiagonal
                 },
-                |table| ops::attn::relative_bias(&table, MAX_LEN),
+                |table| ops::attn::relative_bias(&table, MAX_LEN).unwrap(),
             ),
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let y = ops::linear::matmul(&o, &w("o", WIDTH, HEADS * HEAD_DIM));
         let out = ops::elemwise::residual_add(&x, &y);
@@ -216,7 +217,7 @@ impl Weights {
             .collect();
         emit::write(
             &path,
-            &Stamp::of("cuda", NAME),
+            &Records::canonical(),
             &BTreeMap::new(),
             4096,
             &objects,
@@ -311,10 +312,6 @@ fn attention(
         }
     }
     o
-}
-
-pub fn reference(weights: &Weights, x: &[f32], rows: usize) -> Vec<f32> {
-    reference_with(weights, x, rows, Some("rel_bias"), &|_, _| true)
 }
 
 /// The layer on the host, `bias` naming its relative-bias plane where it
@@ -421,6 +418,7 @@ impl Rig {
                 ordinal: 0,
                 frames_in_flight: 1,
                 steps: Default::default(),
+                contract: None,
             })
             .expect("the layer loads");
         Rig {
@@ -488,6 +486,7 @@ impl Rig {
         let bound = self.guest.bind(
             &mut self.engine,
             InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels: vec![latent, out],
                 seeds: Vec::new(),

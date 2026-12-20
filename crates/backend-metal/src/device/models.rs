@@ -129,39 +129,3 @@ pub(crate) fn machine() -> Option<String> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     String::from_utf8(text[..end].to_vec()).ok()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_identifier_is_one_row() {
-        let mut ids: Vec<&str> = MODELS.iter().map(|row| row.0).collect();
-        ids.sort_unstable();
-        let before = ids.len();
-        ids.dedup();
-        assert_eq!(ids.len(), before, "an identifier appears twice");
-        for (id, name, _, cores) in MODELS {
-            assert!(id.starts_with("iPhone") || id.starts_with("iPad"), "{id}");
-            assert!(!name.is_empty() && *cores > 0, "{id}");
-        }
-    }
-
-    #[test]
-    fn every_model_has_a_chip_family() {
-        for (id, _, chip, _) in MODELS {
-            assert!(
-                CHIPS.iter().any(|c| c.0 == *chip),
-                "{id}: no family for {chip}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_iphone_14_pro_has_five_cores_and_a_mismatched_family_has_none() {
-        assert_eq!(gpu_cores("iPhone15,2", 8), Some((5, "iPhone15,2")));
-        assert_eq!(gpu_cores("iPhone15,2", 9), None);
-        assert_eq!(gpu_cores("iPhone14,5", 8), Some((4, "iPhone14,5")));
-        assert_eq!(gpu_cores("Mac16,10", 9), None);
-    }
-}

@@ -109,22 +109,35 @@ jobs:
                 else error("expected one backend_cerebras unit test binary") end
             ' > "$RUNNER_TEMP/backend-cerebras-test"
       # The unit tests share the planner cache within one process. Run the
-      # binary from the workspace build so it uses the same features.
+      # binary from the workspace build so it uses the same features. The
+      # ones `scripts/ci/cerebras-heavy-tests` names, and the integration
+      # tests, run in `cerebras.yml`.
       - name: test backend-cerebras (unit)
         timeout-minutes: 60
         working-directory: crates/backend-cerebras
-        run: /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+        shell: bash
+        run: |
+          skip=()
+          while read -r name; do skip+=(--skip "$name"); done < <(grep -v '^#' ../../scripts/ci/cerebras-heavy-tests)
+          /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2 "${skip[@]}"
       # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
+      # A build of pie builds no wasm: the tests that boot on a stock policy
+      # or read a driver read these, staged in the checkout.
+      - name: drivers and policies
+        run: |
+          bash scripts/build-drivers.sh
+          bash scripts/build-policies.sh
+      # backend-cerebras's unit tests run in their own step above; its
+      # integration tests plan full models and run in `cerebras.yml`.
       - name: test workspace with nextest
         if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' }}
         run: |
-          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-cerebras) & kind(lib)) &
-                not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
+          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --exclude backend-cerebras --no-fail-fast \
+            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
           cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
@@ -166,6 +179,8 @@ jobs:
       - shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          bash scripts/build-drivers.sh
+          bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features
 
@@ -194,12 +209,14 @@ jobs:
         working-directory: packages/python/server
         run: |
           python -m pip install maturin
+          bash ../../../scripts/build-share.sh python/pie/share/pie
           maturin build --no-default-features --out dist
           python -m pip install -e ../client dist/*.whl
-          python -c "from pie import _engine; from pie.config import Config; print(Config().to_toml())"
+          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35.poem')), 'the wheel ships no share/pie'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
+          python -c "from pie import server; assert any((server._SHARE_DIR / 'importers').glob('*.poem')), 'the wheel ships no importers'"
 
-  # `inferlets` is its own workspace, so `cargo build --workspace` never
+  # `examples/` is its own workspace, so `cargo build --workspace` never
   # touches the inferlet library's only consumers.
   inferlets:
     name: "inferlets: wasm32-wasip3"
@@ -212,14 +229,23 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            inferlets/target
-          key: ${{ runner.os }}-inferlets-${{ hashFiles('inferlets/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-inferlets-
+            examples/target
+          key: ${{ runner.os }}-examples-${{ hashFiles('examples/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-examples-
       # The workspace's cargo config targets wasm32-wasip3.
       - run: cargo check
-        working-directory: inferlets
+        working-directory: examples
         env:
           RUSTFLAGS: -D warnings
+      # The guest SDK and the drivers build for a browser's host too.
+      - name: cargo clippy (inferlet, wasm32-unknown-unknown)
+        run: cargo clippy --no-deps --all-targets --target wasm32-unknown-unknown -p inferlet -- -D warnings
+      - name: cargo clippy (drivers, wasm32-wasip3)
+        run: cargo clippy --no-deps --workspace --target wasm32-wasip3 -- -D warnings
+        working-directory: drivers
+      - name: cargo clippy (drivers, wasm32-unknown-unknown)
+        run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
+        working-directory: drivers
 
   packages:
     name: "packages: python + javascript"
@@ -247,6 +273,7 @@ jobs:
         run: |
           npm ci --include=dev --ignore-scripts
           npm run generate-bindings -w inferlet
+          npm run -s formats -w inferlet
           npx -w inferlet tsc --noEmit
           npm test --workspaces --if-present
 
@@ -342,15 +369,17 @@ jobs:
         run: ./scripts/browser-check.sh test
       - name: build and run native WebGPU doctests
         run: ./scripts/browser-check.sh doctest
-      # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what `ztensor import --platform wgpu` packs.
+      # The tab boots a random-weight miniature on SwiftShader: Qwen 3.5 at
+      # the widths its arguments state over its 0.8B, the artifact what
+      # `ztensor import --arch qwen35.poem` packs under them, served by the
+      # same architecture and arguments (`arch=`, `args=`).
       - name: serve in Chromium
         run: |
           [[ -x ~/.cargo/bin/wasm-bindgen ]] || cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --deployment qwen35-tiny-u4g64-kv-bf16 --out tests/browser/models/tiny.wgpu.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 -a trunk_dtype=u4g64 --out tests/browser/models/tiny.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
@@ -358,15 +387,16 @@ jobs:
           # SwiftShader is too slow to time the roofline rates on (a measuring
           # tab ran past the 900 s timeout): the tabs measure nothing
           # (`measure = false`, each rate served by the estimate), so their
-          # budget holds only the model and its pools, as before.
+          # budget holds only the model and its pools.
           # The pages are independent, and each spends minutes in SwiftShader
           # on one core: they open side by side.
           # Temporary: the load times resident_workgroups even with measure = false
           # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
-            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt" \
-            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&measure=false"
+            "tests/browser/transport.html?n=20&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D" \
+            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&config=budget_device%20%3D%20%222GiB%22%2C%20measure%20%3D%20false" \
+            "tests/browser/server.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

@@ -1,0 +1,13 @@
+[package]
+name = "nemotron"
+version = "0.1.0"
+edition = "2024"
+description = "The Nemotron driver: Nemotron 3 chat, its <think> reasoning and XML calls, over OpenAI, Anthropic and Gemini."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+compat = { path = "../compat" }
+inferlet = { path = "../../crates/inferlet" }
+serde_json = { version = "1.0", features = ["preserve_order"] }

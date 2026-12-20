@@ -7,8 +7,7 @@ use backend_cuda::device::{Buffer, Context, alloc};
 
 #[test]
 fn a_buffer_asked_after_ready_is_refused_by_name() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let _context = Context::bind(0, None).expect("a device context");

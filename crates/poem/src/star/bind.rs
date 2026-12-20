@@ -30,8 +30,8 @@ pub(crate) mod spelled {
     pub(crate) use crate::ops::conv::ConvShape;
     pub(crate) use crate::ops::elemwise::{RopeScaling, Yarn};
     pub(crate) use crate::{
-        Dtype, IndexScore, Input, MropeForm, PixelOrder, RaggedMask, RopeForm, TapKind, Value,
-        ValueId, VoxelSegment, Weight,
+        Dtype, IndexScore, Input, MropeForm, PixelOrder, Pooling, RaggedMask, RopeForm, TapKind,
+        Value, ValueId, VoxelSegment, Weight,
     };
     pub(crate) use poem_ir::{RouteScore, Turn};
 }
@@ -146,7 +146,6 @@ impl<'v> Arg<'v> for Row {
                 name: Some(s.0.name.clone()),
             });
         }
-        refuse_a_named_row(v)?;
         Ok(Row {
             id: ValueId::arg(Some(v))?,
             name: None,
@@ -164,19 +163,7 @@ impl<'v> Arg<'v> for StateName {
         if let Some(s) = v.downcast_ref::<StateValue>() {
             return Ok(StateName(s.0.name.clone()));
         }
-        refuse_a_named_row(v)?;
         wanted("a state", v)
-    }
-}
-
-/// A row is named by its `state(...)` handle, not by text.
-fn refuse_a_named_row(v: Star<'_>) -> anyhow::Result<()> {
-    match v.unpack_str() {
-        Some(name) => anyhow::bail!(
-            "a row is the `state(shape, dtype)` handle the layout holds, not the name \
-             {name:?}: rows are no longer looked up by string"
-        ),
-        None => Ok(()),
     }
 }
 
@@ -404,6 +391,7 @@ impl<'v> Arg<'v> for MropeForm {
                 ("interleaved", Interleaved),
                 ("blocked", Blocked),
                 ("split", Split),
+                ("sections", Sections),
             ],
         )
     }
@@ -416,10 +404,29 @@ impl<'v> Arg<'v> for PixelOrder {
     }
 }
 
+impl<'v> Arg<'v> for Pooling {
+    fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
+        use Pooling::*;
+        spelled(
+            v,
+            "a pooling",
+            &[("first", First), ("last", Last), ("mean", Mean)],
+        )
+    }
+}
+
 impl<'v> Arg<'v> for TapKind {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         use TapKind::*;
-        spelled(v, "a tap kind", &[("bilinear", Bilinear), ("axes", Axes)])
+        spelled(
+            v,
+            "a tap kind",
+            &[
+                ("bilinear", Bilinear),
+                ("axes", Axes),
+                ("centered", Centered),
+            ],
+        )
     }
 }
 
@@ -819,6 +826,25 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         )
     }
 
+    /// The rope scaling a deployment stretches this rope by (`-yarn{f}`): YaRN
+    /// by its factor over the model's `native` context, as config.json states
+    /// `{"rope_type": "yarn", "factor": f, "original_max_position_embeddings":
+    /// native}`; None where it stretches nothing. A rope passed this is one
+    /// the model states may be stretched.
+    fn stretched(
+        #[starlark(require = pos)] native: u32,
+    ) -> anyhow::Result<starlark::values::none::NoneOr<Whole>> {
+        let Some(factor) = crate::star::layout::STRETCH.with(std::cell::Cell::get) else {
+            return Ok(starlark::values::none::NoneOr::None);
+        };
+        crate::star::layout::STRETCHED.with(|s| s.set(true));
+        let scaling = crate::rope::RopeScaling::of(&Stretch { factor, native }, None)?
+            .ok_or_else(|| anyhow::anyhow!("a YaRN stretch states a scaling"))?;
+        Ok(starlark::values::none::NoneOr::Other(Whole(Held::Scaling(
+            scaling,
+        ))))
+    }
+
     /// The voxels an attention reads: the whole clip, or runs of `frames`.
     fn segment(
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
@@ -832,6 +858,34 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
 }
 
 /// A rope scaling's dict, read by key.
+/// A YaRN stretch, read as its config.json dict reads.
+struct Stretch {
+    factor: u32,
+    native: u32,
+}
+
+impl crate::rope::Entries for Stretch {
+    fn number(&self, key: &str) -> anyhow::Result<Option<f64>> {
+        Ok(match key {
+            "factor" => Some(f64::from(self.factor)),
+            "original_max_position_embeddings" => Some(f64::from(self.native)),
+            _ => None,
+        })
+    }
+
+    fn numbers(&self, _key: &str) -> anyhow::Result<Option<Vec<f64>>> {
+        Ok(None)
+    }
+
+    fn text(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok((key == "rope_type").then(|| "yarn".to_string()))
+    }
+
+    fn flag(&self, _key: &str) -> anyhow::Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
 struct Scalings<'a, 'v>(&'a starlark::values::dict::DictRef<'v>);
 
 impl<'v> Scalings<'_, 'v> {

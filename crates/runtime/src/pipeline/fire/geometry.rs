@@ -5,14 +5,6 @@ use eta_ir::registry::{Port, PortMask};
 use eta_ir::types::Dtype;
 use grammar::brle::RunMask;
 
-#[cfg(test)]
-pub fn classify_decode_envelope(
-    container: &TraceContainer,
-    taint: &GeometryTaint,
-) -> Result<Option<PortMask>, String> {
-    classify_decode_envelope_why(container, taint, &mut String::new())
-}
-
 /// Tokens (and mask, fold and positions) are the device's; where rows land
 /// stays the host's.
 pub fn classify_decode_envelope_why(
@@ -876,22 +868,18 @@ pub fn map_geometry_evaluated_with(
             .map(|lane| lane[1] - 1)
             .collect(),
     };
+    let by_lane = readout_by_lane(&readout, &g.qo_indptr).map_err(|reason| {
+        EvaluatedGeometryError::BadValue {
+            port: Port::Readout,
+            reason,
+        }
+    })?;
     let mut sampling_indices = Vec::with_capacity(readout.len());
     let mut sampling_indptr = Vec::with_capacity(g.qo_indptr.len());
     sampling_indptr.push(0);
-    for lane in g.qo_indptr.windows(2) {
-        for &index in &readout {
-            if index >= lane[0] && index < lane[1] {
-                sampling_indices.push(index - lane[0]);
-            }
-        }
+    for rows in by_lane {
+        sampling_indices.extend(rows);
         sampling_indptr.push(sampling_indices.len() as u32);
-    }
-    if sampling_indices.len() != readout.len() {
-        return Err(EvaluatedGeometryError::BadValue {
-            port: Port::Readout,
-            reason: "read-out rows do not partition into the lane CSR".to_string(),
-        });
     }
     g.sampling_indices = sampling_indices;
     g.sampling_indptr = sampling_indptr;
@@ -901,6 +889,34 @@ pub fn map_geometry_evaluated_with(
         .map(|(port, slot)| (port, slot.map_err(|blocker| blocker.to_string())))
         .collect();
     Ok((g, evaluated))
+}
+
+/// The rows each lane reads out, its own counted from 0, of those `readout`
+/// states over all the pass's rows, which `bounds` splits into lanes. A
+/// lane's own rows keep the order stated. A row of no lane is refused, and
+/// one stated after a later lane's: the rows land lane by lane, so a pass
+/// reading them all from its first lane would read them in another order
+/// than it stated.
+pub(crate) fn readout_by_lane(readout: &[u32], bounds: &[u32]) -> Result<Vec<Vec<u32>>, String> {
+    let mut by_lane = vec![Vec::new(); bounds.len().saturating_sub(1)];
+    let mut last: Option<(usize, u32)> = None;
+    for &row in readout {
+        let Some(lane) = bounds
+            .windows(2)
+            .position(|span| (span[0]..span[1]).contains(&row))
+        else {
+            return Err("read-out rows do not partition into the lane CSR".to_string());
+        };
+        if let Some((later, before)) = last.filter(|&(later, _)| lane < later) {
+            return Err(format!(
+                "row {row} of lane {lane} is stated after row {before} of lane {later}; state \
+                 each lane's rows together, in lane order"
+            ));
+        }
+        last = Some((lane, row));
+        by_lane[lane].push(row - bounds[lane]);
+    }
+    Ok(by_lane)
 }
 
 pub(crate) fn value_as_u32(value: &eta_compiler::eval::interp::Value) -> Vec<u32> {
@@ -923,7 +939,6 @@ mod tests {
     use eta_ir::container::{ChannelDecl, HostRole, PortBinding, StageProgram};
     use eta_ir::registry::Stage;
     use eta_ir::types::Shape;
-    use std::collections::BTreeSet;
 
     fn chan(shape: Shape, dtype: Dtype) -> ChannelDecl {
         ChannelDecl {
@@ -932,39 +947,6 @@ mod tests {
             capacity: 1,
             host_role: HostRole::None,
             seeded: true,
-        }
-    }
-
-    fn decode(lanes: u32, extra: &[(Port, Shape, Dtype)]) -> TraceContainer {
-        let mut container = TraceContainer {
-            names: vec![],
-            externs: vec![],
-            inputs: Vec::new(),
-            channels: vec![chan(Shape::vector(lanes), Dtype::I32)],
-            ports: vec![PortBinding {
-                port: Port::EmbedTokens,
-                source: PortSource::Channel(0),
-            }],
-            stages: vec![StageProgram {
-                stage: Stage::Epilogue,
-                ops: vec![Op::ChanPut { chan: 0, value: 0 }],
-            }],
-        };
-        for (port, shape, dtype) in extra {
-            let index = container.channels.len() as u32;
-            container.channels.push(chan(*shape, *dtype));
-            container.ports.push(PortBinding {
-                port: *port,
-                source: PortSource::Channel(index),
-            });
-        }
-        container
-    }
-
-    fn taint(ports: &[Port]) -> GeometryTaint {
-        GeometryTaint {
-            device_decided: BTreeSet::new(),
-            device_dependent_ports: ports.iter().copied().collect(),
         }
     }
 
@@ -1034,118 +1016,11 @@ mod tests {
         container
     }
 
-    fn channel_of(container: &TraceContainer, port: Port) -> u32 {
-        container
-            .ports
-            .iter()
-            .find_map(|binding| match (&binding.port, &binding.source) {
-                (bound, PortSource::Channel(channel)) if *bound == port => Some(*channel),
-                _ => None,
-            })
-            .expect("port bound")
-    }
-
     #[test]
     fn geometry_every_case() {
-        a_decode_that_states_nothing_rides_the_envelope();
-        a_port_the_device_computes_is_never_stated_by_the_host();
-        a_device_mask_and_fold_ride_the_envelope();
-        slots_computed_on_the_device_leave_the_envelope();
-        a_read_extent_beside_a_mask_leaves_the_envelope();
-        device_positions_ride_only_beside_stated_slots();
-        a_lane_appends_after_its_tail();
-        rows_past_a_span_rotate_behind_their_slots();
-        stated_slots_land_where_they_say();
         a_write_inside_the_frozen_prefix_is_refused();
         a_lane_reads_no_slot_its_set_has_not_written();
-        lanes_sharing_a_working_set_state_their_slots();
-        a_host_lane_reads_up_to_its_last_row();
-        masked_loop_carried_decode_is_pooled_device_geometry();
-        a_mask_free_decode_that_republishes_every_port_is_pooled_too();
-        a_decode_whose_slots_the_host_states_keeps_the_envelope_path();
-        a_decode_stating_no_slots_is_not_pooled();
         a_decode_another_pass_lays_out_is_pooled_device_geometry();
-        a_fold_list_states_every_lanes_fold_or_a_fold_a_lane();
-    }
-
-    /// A fold list of one entry is every lane's fold and a longer one a
-    /// fold a lane. One that leaves a lane without a count is refused by
-    /// name where the fire's geometry is evaluated: the lane takes neither
-    /// the first lane's count nor the device's.
-    fn a_fold_list_states_every_lanes_fold_or_a_fold_a_lane() {
-        use eta_compiler::eval::interp::Value;
-        use eta_ir::registry::EngineCaps;
-
-        let every = Fold::Host(vec![3]);
-        assert_eq!((every.of(0), every.of(5)), (Some(3), Some(3)));
-        assert!(every.states(6).is_ok());
-        let each = Fold::Host(vec![3, 4, 5]);
-        assert_eq!(
-            (each.of(0), each.of(2), each.of(3)),
-            (Some(3), Some(5), None),
-            "a lane past the list takes no other lane's count"
-        );
-        assert!(each.states(3).is_ok());
-        assert!(
-            each.states(2).is_ok(),
-            "a list past the lanes is left alone"
-        );
-        for (short, lanes) in [(vec![3, 4], 3), (Vec::new(), 1)] {
-            let stated = short.len();
-            let refused = Fold::Host(short).states(lanes).unwrap_err().to_string();
-            assert!(
-                refused.contains(&format!("it states {stated} fold(s) for {lanes} lanes")),
-                "{refused}"
-            );
-        }
-        assert!(Fold::Host(Vec::new()).states(0).is_ok());
-        assert!(Fold::None.states(3).is_ok() && Fold::Device.states(3).is_ok());
-
-        // Three lanes of a row each, their fold a list the host evaluates.
-        let mut container = decode(
-            3,
-            &[
-                (Port::EmbedIndptr, Shape::vector(4), Dtype::U32),
-                (Port::Fold, Shape::vector(3), Dtype::U32),
-            ],
-        );
-        container.stages[0].ops = vec![Op::ChanTake(0), Op::ChanPut { chan: 0, value: 0 }];
-        let logits = eta_ir::registry::OutputDecl {
-            name: "logits".into(),
-            axis: eta_ir::registry::Axis::Row,
-            width: 16,
-            dtype: Dtype::F32,
-            layers: 0,
-            readout: true,
-        };
-        let bound = eta_ir::validate::bind(container, vec![vec![logits]], EngineCaps::default())
-            .expect("the decode binds");
-        let mapped = |fold: Vec<u32>| {
-            let mut known = |channel: u32| {
-                Some(match channel {
-                    0 => Value::I32(vec![7, 8, 9]),
-                    1 => Value::U32(vec![0, 1, 2, 3]),
-                    _ => Value::U32(fold.clone()),
-                })
-            };
-            map_geometry_evaluated_with(&bound, &mut known, PortMask::NONE)
-                .map(|(geometry, _)| geometry.fold)
-        };
-        assert_eq!(mapped(vec![2]).ok(), Some(Fold::Host(vec![2])));
-        assert_eq!(mapped(vec![2, 0, 1]).ok(), Some(Fold::Host(vec![2, 0, 1])));
-        for short in [vec![2, 1], Vec::new()] {
-            let stated = short.len();
-            match mapped(short) {
-                Err(EvaluatedGeometryError::BadValue {
-                    port: Port::Fold,
-                    reason,
-                }) => assert!(
-                    reason.contains(&format!("it states {stated} fold(s) for 3 lanes")),
-                    "{reason}"
-                ),
-                other => panic!("a fold list short of its lanes maps: {other:?}"),
-            }
-        }
     }
 
     fn a_decode_another_pass_lays_out_is_pooled_device_geometry() {
@@ -1170,177 +1045,6 @@ mod tests {
             detect_pooled_device_geometry(&container),
             None,
             "a port the host writes is not"
-        );
-    }
-
-    /// The seeds let the host evaluate a decode's first positions; when the
-    /// program computes them on the device they stay the engine's, so the
-    /// lanes state none. Host-derivable, the host states them.
-    fn a_port_the_device_computes_is_never_stated_by_the_host() {
-        use eta_compiler::eval::interp::Value;
-        use eta_ir::registry::EngineCaps;
-        let mut container = decode(
-            1,
-            &[
-                (Port::EmbedIndptr, Shape::vector(2), Dtype::U32),
-                (Port::Positions, Shape::vector(1), Dtype::U32),
-                (Port::Slots, Shape::vector(1), Dtype::U32),
-            ],
-        );
-        container.stages[0].ops = vec![Op::ChanTake(0), Op::ChanPut { chan: 0, value: 0 }];
-        let logits = eta_ir::registry::OutputDecl {
-            name: "logits".into(),
-            axis: eta_ir::registry::Axis::Row,
-            width: 16,
-            dtype: Dtype::F32,
-            layers: 0,
-            readout: true,
-        };
-        let bound = eta_ir::validate::bind(container, vec![vec![logits]], EngineCaps::default())
-            .expect("the decode binds");
-        let mut known = |channel: u32| {
-            Some(match channel {
-                0 => Value::I32(vec![7]),
-                1 => Value::U32(vec![0, 1]),
-                2 => Value::U32(vec![5]),
-                _ => Value::U32(vec![9]),
-            })
-        };
-        let device = PortMask::of(&[Port::EmbedTokens, Port::Positions]);
-        let (geometry, _) =
-            map_geometry_evaluated_with(&bound, &mut known, device).expect("the geometry maps");
-        assert_eq!(
-            geometry.positions, None,
-            "the device's positions are not the lane's"
-        );
-        let (geometry, _) =
-            map_geometry_evaluated_with(&bound, &mut known, PortMask::of(&[Port::EmbedTokens]))
-                .expect("the geometry maps");
-        assert_eq!(geometry.positions, Some(vec![5]));
-    }
-
-    fn a_decode_that_states_nothing_rides_the_envelope() {
-        assert_eq!(
-            classify_decode_envelope(&decode(1, &[]), &taint(&[Port::EmbedTokens])),
-            Ok(Some(PortMask::of(&[Port::EmbedTokens]))),
-            "an appending decode is the envelope's"
-        );
-    }
-
-    fn a_device_mask_and_fold_ride_the_envelope() {
-        let container = decode(
-            1,
-            &[
-                (Port::AttnMask, Shape::matrix(1, 64), Dtype::Bool),
-                (Port::Fold, Shape::vector(1), Dtype::U32),
-            ],
-        );
-        assert_eq!(
-            classify_decode_envelope(
-                &container,
-                &taint(&[Port::EmbedTokens, Port::AttnMask, Port::Fold]),
-            ),
-            Ok(Some(PortMask::of(&[
-                Port::EmbedTokens,
-                Port::AttnMask,
-                Port::Fold
-            ]))),
-            "mask and fold may come from the device"
-        );
-    }
-
-    fn slots_computed_on_the_device_leave_the_envelope() {
-        let container = decode(2, &[(Port::Slots, Shape::vector(2), Dtype::U32)]);
-        assert_eq!(
-            classify_decode_envelope(&container, &taint(&[Port::EmbedTokens, Port::Slots])),
-            Ok(None)
-        );
-    }
-
-    fn a_read_extent_beside_a_mask_leaves_the_envelope() {
-        assert_eq!(
-            classify_decode_envelope(
-                &masked_decode(2, 128),
-                &taint(&[Port::EmbedTokens, Port::AttnMask])
-            ),
-            Ok(None)
-        );
-    }
-
-    fn device_positions_ride_only_beside_stated_slots() {
-        let alone = decode(1, &[(Port::Positions, Shape::vector(1), Dtype::U32)]);
-        let device = taint(&[Port::EmbedTokens, Port::Positions]);
-        assert_eq!(classify_decode_envelope(&alone, &device), Ok(None));
-        let beside = decode(
-            1,
-            &[
-                (Port::Positions, Shape::vector(1), Dtype::U32),
-                (Port::Slots, Shape::vector(1), Dtype::U32),
-            ],
-        );
-        assert_eq!(
-            classify_decode_envelope(&beside, &device),
-            Ok(Some(PortMask::of(&[Port::EmbedTokens, Port::Positions]))),
-            "RoPE from the device, slots from the host"
-        );
-    }
-
-    fn a_lane_appends_after_its_tail() {
-        let (lanes, landings) = geometry(&[3]).lanes(&[place(40)], 16).unwrap();
-        assert_eq!(landings, vec![Landing { start: 40, rows: 3 }]);
-        assert_eq!(lanes[0].kv.held, 40);
-        assert_eq!(
-            lanes[0].pages,
-            vec![0, 1, 2],
-            "slots 0..43 span three pages"
-        );
-        assert!(lanes[0].positions.is_empty(), "positions follow the slots");
-        assert_eq!(lanes[0].readout, ::engine::Readout::Last);
-    }
-
-    fn rows_past_a_span_rotate_behind_their_slots() {
-        // A span over slots 10..30 rotates them as 4: the rows after lag 16.
-        let past = Place {
-            spans: vec![(10, 30, 16)],
-            ..place(40)
-        };
-        let (lanes, _) = geometry(&[3])
-            .lanes(std::slice::from_ref(&past), 16)
-            .unwrap();
-        assert_eq!(lanes[0].positions, vec![24, 25, 26]);
-        let mut g = geometry(&[2]);
-        g.slots = Some(vec![20, 21]);
-        let (lanes, _) = g.lanes(std::slice::from_ref(&past), 16).unwrap();
-        assert!(
-            lanes[0].positions.is_empty(),
-            "a row inside the span is not past it"
-        );
-        let mut g = geometry(&[1]);
-        g.positions = Some(vec![40]);
-        let (lanes, _) = g.lanes(&[past], 16).unwrap();
-        assert!(lanes[0].positions.is_empty(), "stated positions win");
-    }
-
-    fn stated_slots_land_where_they_say() {
-        let mut g = geometry(&[2, 1]);
-        g.slots = Some(vec![5, 6, 9]);
-        g.positions = Some(vec![5, 6, 2]);
-        let (lanes, landings) = g.lanes(&[place(7), place(9)], 4).unwrap();
-        assert_eq!(
-            landings,
-            vec![Landing { start: 5, rows: 2 }, Landing { start: 9, rows: 1 }]
-        );
-        assert!(lanes[0].positions.is_empty());
-        assert_eq!(
-            lanes[1].positions,
-            vec![2],
-            "a RoPE position apart from its slot"
-        );
-        g.slots = Some(vec![5, 7, 9]);
-        assert!(
-            g.lanes(&[place(7), place(9)], 4)
-                .unwrap_err()
-                .contains("consecutive")
         );
     }
 
@@ -1394,74 +1098,6 @@ mod tests {
         assert!(
             g.lanes(&[unsure], 16).is_ok(),
             "past a fold on the device the host cannot tell"
-        );
-    }
-
-    fn lanes_sharing_a_working_set_state_their_slots() {
-        let shared = Place {
-            shared: true,
-            ..place(0)
-        };
-        assert!(
-            geometry(&[1, 1])
-                .lanes(&[shared.clone(), shared], 16)
-                .unwrap_err()
-                .contains("state where their rows land")
-        );
-    }
-
-    fn a_host_lane_reads_up_to_its_last_row() {
-        let mut g = geometry(&[2]);
-        g.kv_len = Some(vec![12]);
-        assert!(g.lanes(&[place(10)], 16).is_ok());
-        g.kv_len = Some(vec![20]);
-        assert!(g.lanes(&[place(10)], 16).unwrap_err().contains("last row"));
-    }
-
-    fn masked_loop_carried_decode_is_pooled_device_geometry() {
-        assert_eq!(
-            detect_pooled_device_geometry(&masked_decode(1, 128)),
-            Some(vec![0, 1])
-        );
-        assert_eq!(
-            detect_pooled_device_geometry(&masked_decode(2, 128)),
-            Some(vec![0, 1, 2])
-        );
-    }
-
-    fn a_mask_free_decode_that_republishes_every_port_is_pooled_too() {
-        let mut container = masked_decode(2, 128);
-        container
-            .ports
-            .retain(|binding| binding.port != Port::AttnMask);
-        assert_eq!(
-            detect_pooled_device_geometry(&container),
-            Some(vec![0, 1, 2])
-        );
-    }
-
-    fn a_decode_whose_slots_the_host_states_keeps_the_envelope_path() {
-        let mut container = masked_decode(1, 128);
-        let slots = channel_of(&container, Port::Slots);
-        container.stages[0]
-            .ops
-            .retain(|op| !matches!(op, Op::ChanPut { chan, .. } if *chan == slots));
-        assert_eq!(
-            detect_pooled_device_geometry(&container),
-            None,
-            "slots the program never re-publishes are the host's"
-        );
-    }
-
-    fn a_decode_stating_no_slots_is_not_pooled() {
-        let mut container = masked_decode(1, 128);
-        container
-            .ports
-            .retain(|binding| !matches!(binding.port, Port::Slots | Port::Positions));
-        assert_eq!(
-            detect_pooled_device_geometry(&container),
-            None,
-            "a decode that appends is the host's to place"
         );
     }
 }

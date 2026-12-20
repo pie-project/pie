@@ -98,6 +98,12 @@ pub enum Expr {
         src: Box<Expr>,
         op: UnaryOp,
     },
+    /// The operand summed over `axes`, each kept at extent 1; accumulated
+    /// and held in f32 whatever the operand's dtype.
+    Sum {
+        src: Box<Expr>,
+        axes: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,12 +293,50 @@ impl TensorContract {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// How a backend asks for the contract a trace's params land from a
+/// checkpoint by (the runtime's `contract_for`), over the trace type `T`.
+pub type ContractFor<T> = fn(&T, &std::path::Path) -> Result<ModelContract, String>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelContract {
     pub alignment: u32,
     pub tensors: Vec<TensorContract>,
     #[serde(default)]
     pub groups: Vec<GroupContract>,
+    /// The block factors (or e8m0 exponents) each release's FP8 plane read
+    /// through a cast is scaled by, by the plane's name, as its import states
+    /// them: a release spells them beside its codes, and only its reader
+    /// names them. A `.zt`'s typed planes state their own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub factors: std::collections::BTreeMap<String, String>,
+}
+
+impl ModelContract {
+    /// The stored plane the tensor `name` is, byte for byte, where it is one:
+    /// a tensor the contract reads whole from a plane (`Src`), or one it
+    /// declares nothing of, by its own name. `None` for a tensor the contract
+    /// derives, cuts or re-encodes, which lands through the contract.
+    #[must_use]
+    pub fn stored_plane<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        match self.tensors.iter().find(|tensor| tensor.name == name) {
+            None => Some(name),
+            Some(tensor) => match &tensor.expr {
+                Expr::Src(plane) => Some(plane),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether the tensor `name` reads its plane's bytes as stored, whole or
+    /// a run of them ([`Expr::reads_as_stored`]); one the contract declares
+    /// nothing of does.
+    #[must_use]
+    pub fn reads_as_stored(&self, name: &str) -> bool {
+        self.tensors
+            .iter()
+            .find(|tensor| tensor.name == name)
+            .is_none_or(|tensor| tensor.expr.reads_as_stored())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +450,25 @@ pub fn resolve_extents(requested: &[i64], total: i64) -> Result<Vec<i64>, Error>
 }
 
 impl Expr {
+    /// Whether this reads its source's bytes as they are stored: a plane, or
+    /// a run of one (a slice, a rank's share, an expert's slots), never a
+    /// re-encoding, a repack or a value the contract derives. A load maps
+    /// such a tensor out of the file; every other one lands through the
+    /// contract.
+    #[must_use]
+    pub fn reads_as_stored(&self) -> bool {
+        match self {
+            Expr::Src(_) | Expr::SrcIndexed(_) => true,
+            Expr::Slice { src, .. }
+            | Expr::Stride { src, .. }
+            | Expr::Gather { src, .. }
+            | Expr::Shard { src, .. }
+            | Expr::Experts { src, .. }
+            | Expr::Select { src, .. } => src.reads_as_stored(),
+            _ => false,
+        }
+    }
+
     pub fn node_name(&self) -> &'static str {
         match self {
             Expr::Src(_) => "Src",
@@ -424,6 +487,7 @@ impl Expr {
             Expr::Scale { .. } => "Scale",
             Expr::Bias { .. } => "Bias",
             Expr::Unary { .. } => "Unary",
+            Expr::Sum { .. } => "Sum",
             Expr::SrcIndexed(_) => "SrcIndexed",
             Expr::Select { .. } => "Select",
         }
@@ -445,6 +509,7 @@ impl Expr {
             | Expr::Transmute { src, .. }
             | Expr::Repack { src, .. }
             | Expr::Unary { src, .. }
+            | Expr::Sum { src, .. }
             | Expr::Cast { src, .. } => src.is_sharded(),
             Expr::Bias { src, by } => {
                 src.is_sharded()
@@ -574,6 +639,14 @@ impl Expr {
         }
     }
 
+    /// The values summed over `axes`, each kept at extent 1.
+    pub fn sum(self, axes: Vec<u32>) -> Self {
+        Expr::Sum {
+            src: Box::new(self),
+            axes,
+        }
+    }
+
     pub fn bias(self, by: f32) -> Self {
         Expr::Bias {
             src: Box::new(self),
@@ -639,7 +712,8 @@ impl Expr {
             | Expr::Cast { .. }
             | Expr::Scale { .. }
             | Expr::Bias { .. }
-            | Expr::Unary { .. } => false,
+            | Expr::Unary { .. }
+            | Expr::Sum { .. } => false,
         }
     }
 
@@ -684,6 +758,7 @@ impl Expr {
             | Expr::Experts { src, .. }
             | Expr::Select { src, .. }
             | Expr::Unary { src, .. }
+            | Expr::Sum { src, .. }
             | Expr::Cast { src, .. } => src.visit(seen),
             Expr::Bias { src, by } => {
                 src.visit(seen);
@@ -769,6 +844,10 @@ impl Expr {
                 src: boxed(src)?,
                 op,
             },
+            Expr::Sum { src, axes } => Expr::Sum {
+                src: boxed(src)?,
+                axes,
+            },
             Expr::Cast { src, to, chunks } => Expr::Cast {
                 src: boxed(src)?,
                 to,
@@ -816,4 +895,38 @@ impl Expr {
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+#[cfg(test)]
+mod as_stored_tests {
+    use super::*;
+    use crate::types::DType;
+
+    fn tensor(name: &str, expr: Expr) -> TensorContract {
+        TensorContract::new(name, expr, vec![4, 4], Encoding::Raw(DType::Bf16))
+    }
+
+    /// A load maps a plane out of the file only where the contract reads
+    /// its bytes as stored; a re-encoded or derived one lands through it.
+    #[test]
+    fn only_a_plane_read_as_stored_is_mapped() {
+        let to = TensorType::new(vec![4, 4], Encoding::Raw(DType::Bf16));
+        let contract = ModelContract {
+            tensors: vec![
+                tensor("whole", Expr::src("whole")),
+                tensor("renamed", Expr::src("stored")),
+                tensor("share", Expr::src("share").shard(0)),
+                tensor("cast", Expr::src("cast").transmute(to)),
+            ],
+            ..ModelContract::default()
+        };
+        assert_eq!(contract.stored_plane("whole"), Some("whole"));
+        assert_eq!(contract.stored_plane("renamed"), Some("stored"));
+        assert_eq!(contract.stored_plane("undeclared"), Some("undeclared"));
+        assert_eq!(contract.stored_plane("share"), None);
+        assert_eq!(contract.stored_plane("cast"), None);
+        assert!(contract.reads_as_stored("share"));
+        assert!(contract.reads_as_stored("undeclared"));
+        assert!(!contract.reads_as_stored("cast"));
+    }
 }

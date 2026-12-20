@@ -1,0 +1,13 @@
+[package]
+name = "inferlet-prefill"
+version = "0.1.0"
+edition = "2024"
+description = "The runtime's own inferlet, no driver: prefills token ids and exits, leaving their sealed pages in the worker's cache, which is how a worker runs a pass another worker offloaded to it. The runtime launches it as `prefill`; no route mounts it."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../../inferlet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"

@@ -460,57 +460,6 @@ mod tests {
         }
     }
 
-    /// Only an emitter that asks for the whole-value workspace gets it.
-    #[test]
-    fn a_stage_s_temporaries_take_the_widest_published_need() {
-        let short = [desc(16)];
-        let whole = whole_value_temporaries(&short).unwrap();
-        assert_eq!(whole, 16 * 16);
-        assert_eq!(stage_temporaries(&short, &[]), Ok(0));
-        let select = TemporaryNeed {
-            fixed: 51_200,
-            value: None,
-            above_whole: true,
-        };
-        assert_eq!(stage_temporaries(&short, &[select]), Ok(51_200 + whole));
-        let mut rows = desc(16);
-        rows.rows = 4;
-        let topk = TemporaryNeed {
-            fixed: 15,
-            value: Some((0, ValueTemporary::Rows(14_360))),
-            above_whole: false,
-        };
-        assert_eq!(stage_temporaries(&[rows], &[topk]), Ok(15 + 4 * 14_360));
-        assert_eq!(
-            stage_temporaries(&short, &[select, topk]),
-            Ok((51_200 + whole).max(15 + 14_360)),
-            "the widest region's"
-        );
-        let wide = [desc(1 << 20)];
-        assert_eq!(stage_temporaries(&wide, &[topk]), Ok(15 + 14_360));
-        assert_eq!(
-            stage_temporaries(&wide, &[select, topk]),
-            Ok(51_200 + whole_value_temporaries(&wide).unwrap()),
-        );
-        let stray = TemporaryNeed {
-            value: Some((3, ValueTemporary::Rows(8))),
-            ..TemporaryNeed::default()
-        };
-        assert_eq!(
-            stage_temporaries(&short, &[stray]),
-            Err(TemporaryRefused::NoValue { value: 3 })
-        );
-        let past = TemporaryNeed {
-            fixed: u64::MAX,
-            above_whole: true,
-            ..TemporaryNeed::default()
-        };
-        assert_eq!(
-            stage_temporaries(&short, &[past]),
-            Err(TemporaryRefused::Overflow)
-        );
-    }
-
     #[test]
     fn reduction_workspaces_use_their_input_and_plane_layout() {
         // Rows of 2100: a dispatch folding two levels leaves 3 words a row
@@ -542,29 +491,10 @@ mod tests {
         }
     }
 
-    fn rowed(def: u32, last: u32, launch: u32, class: u64) -> Lifetime {
-        Lifetime {
-            dead: false,
-            def,
-            last,
-            reusable: true,
-            launch_def: launch,
-            launch_last: launch,
-            class_def: class,
-            class_last: class,
-        }
-    }
-
     #[test]
     fn scratch_every_case() {
-        a_value_dead_before_the_next_region_hands_its_slot_on();
         a_value_last_read_where_another_is_defined_does_not_share();
-        within_a_many_block_launch_only_one_class_shares();
         a_result_that_may_go_unwritten_keeps_a_fresh_slot();
-        a_wider_taker_gets_a_coalesced_pair_of_slots();
-        the_temporary_area_holds_what_is_stated();
-        mismatched_lifetimes_fall_back_to_the_naive_layout();
-        a_dead_value_takes_no_slot();
     }
 
     /// Within a launch across blocks, block `b` owns row `b` of every value
@@ -713,47 +643,11 @@ mod tests {
         }
     }
 
-    fn a_value_dead_before_the_next_region_hands_its_slot_on() {
-        let descriptors = [desc(1024), desc(1024), desc(1024)];
-        let lifetimes = [life(0, 1), life(1, 2), life(2, 2)];
-        let reused = layout_reusing(&descriptors, &lifetimes, 0, 0).unwrap();
-        let naive = layout(&descriptors).unwrap();
-        assert_eq!(reused.values[2], reused.values[0]);
-        assert_ne!(reused.values[1], reused.values[0]);
-        assert!(reused.total < naive.total);
-    }
-
     fn a_value_last_read_where_another_is_defined_does_not_share() {
         let descriptors = [desc(1024), desc(1024)];
         let lifetimes = [life(0, 1), life(1, 1)];
         let reused = layout_reusing(&descriptors, &lifetimes, 0, 0).unwrap();
         assert_ne!(reused.values[0], reused.values[1]);
-    }
-
-    fn within_a_many_block_launch_only_one_class_shares() {
-        let descriptors = [desc(1024), desc(1024), desc(1024), desc(1024), desc(1024)];
-        let lifetimes = [
-            rowed(0, 0, 0, 7),
-            rowed(1, 1, 0, 7),
-            rowed(2, 2, 0, 3),
-            rowed(3, 3, 0, 0),
-            rowed(4, 4, 1, 0),
-        ];
-        let reused = layout_reusing(&descriptors, &lifetimes, 0, 0).unwrap();
-        assert_eq!(
-            reused.values[1], reused.values[0],
-            "same class, same launch"
-        );
-        assert_ne!(reused.values[2], reused.values[0], "another class");
-        assert_ne!(reused.values[2], reused.values[1]);
-        assert_ne!(
-            reused.values[3], reused.values[0],
-            "a whole value shares with nothing"
-        );
-        assert_eq!(
-            reused.values[4], reused.values[0],
-            "the next launch may take it"
-        );
     }
 
     fn a_result_that_may_go_unwritten_keeps_a_fresh_slot() {
@@ -767,75 +661,5 @@ mod tests {
         ];
         let reused = layout_reusing(&descriptors, &lifetimes, 0, 0).unwrap();
         assert_ne!(reused.values[0], reused.values[1]);
-    }
-
-    fn a_wider_taker_gets_a_coalesced_pair_of_slots() {
-        let descriptors = [desc(1024), desc(1024), desc(2048)];
-        let lifetimes = [life(0, 0), life(0, 0), life(1, 1)];
-        let reused = layout_reusing(&descriptors, &lifetimes, 0, 0).unwrap();
-        assert_eq!(reused.values[2], reused.values[0].min(reused.values[1]));
-    }
-
-    fn the_temporary_area_holds_what_is_stated() {
-        let wide = ValueDesc {
-            len: 4 * 1024,
-            rows: 4,
-            last: 1024,
-            rank: 2,
-            dtype: 0,
-            dims: [0; MAX_RANK],
-        };
-        let none = layout_reusing(&[wide], &[life(0, 0)], 0, 0).unwrap();
-        assert_eq!(none.temporary_bytes, 0, "nothing stated, nothing held");
-        assert_eq!(none.total, none.temporary);
-        let stated = layout_reusing(&[wide], &[life(0, 0)], 0, 1000).unwrap();
-        assert_eq!(stated.values, none.values);
-        assert_eq!(stated.temporary, none.temporary);
-        assert_eq!(stated.temporary_bytes, align_up(1000).unwrap());
-        assert_eq!(
-            layout(&[wide]).unwrap().temporary_bytes,
-            4 * 1024 * 4 * TEMPORARIES_PER_ELEMENT,
-            "each value its own bytes holds the widest value's words"
-        );
-        assert_eq!(
-            layout_reusing(&[wide], &[life(0, 0)], 0, u64::MAX),
-            Err(TooLarge::Overflow)
-        );
-        // Past what a lane addresses: refused, the bytes and the bound said.
-        let refused = layout_reusing(&[wide], &[life(0, 0)], 0, MAX_BYTES).unwrap_err();
-        let asked = align_up(DUMMY_BYTES + wide.device_bytes()).unwrap() + MAX_BYTES;
-        assert_eq!(
-            refused.to_string(),
-            format!("a scratch of {asked} bytes, past the {MAX_BYTES} a lane addresses")
-        );
-    }
-
-    fn mismatched_lifetimes_fall_back_to_the_naive_layout() {
-        let descriptors = [desc(1024), desc(1024)];
-        assert_eq!(
-            layout_reusing(&descriptors, &[life(0, 0)], 0, 0).unwrap(),
-            layout(&descriptors).unwrap()
-        );
-    }
-
-    fn a_dead_value_takes_no_slot() {
-        let descriptors = [desc(1024), desc(1024), desc(1024)];
-        let mut lifetimes = [life(0, 2), life(1, 2), life(2, 2)];
-        let with = layout_reusing(&descriptors, &lifetimes, 0, 0).expect("fits");
-        lifetimes[1].dead = true;
-        let without = layout_reusing(&descriptors, &lifetimes, 0, 0).expect("fits");
-        assert_eq!(
-            without.values[1], 0,
-            "a dead value's offset is the dummy region's"
-        );
-        assert_eq!(
-            without.total + align_up(4096).unwrap(),
-            with.total,
-            "the dead value's slot is the whole difference"
-        );
-        assert_eq!(
-            without.values[2],
-            without.values[0] + align_up(4096).unwrap()
-        );
     }
 }

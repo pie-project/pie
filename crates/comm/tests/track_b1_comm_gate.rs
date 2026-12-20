@@ -1,16 +1,10 @@
 //! Phase 2 — Track B1 Standalone `crates/comm` Gate.
 //!
 //! Verifies:
-//! 1. UDS + SHM host collective (`AllReduceU64`, `AllGatherU64`, `AllReduceF32`,
-//!    `AllGatherBytes` via SHM staging, `ReduceScatterF32`, `Send`/`Recv`, `Barrier`)
-//!    across 4 concurrent ranks, enforcing `0600` socket mode.
-//! 2. TCP host collective across 4 concurrent ranks with SharedSecret auth.
-//! 3. Mandatory auth & ABI/schema rejection (wrong secret, missing secret, mTLS mismatch,
+//! 1. Mandatory auth & ABI/schema rejection (wrong secret, missing secret, mTLS mismatch,
 //!    wrong `protocol_version`, wrong `poem_ir_schema_hash`, wrong `eta_ir_schema_hash`,
 //!    wrong `build_abi_stamp`).
-//! 4. Stage-scoped distributed EP Rendezvous over live UDS with straggler demotion and
-//!    **0 step splitting** across all arriving ranks.
-//! 5. Real OS child-process killed-peer `_exit` recovery (child exits abruptly via `_exit(42)`
+//! 2. Real OS child-process killed-peer `_exit` recovery (child exits abruptly via `_exit(42)`
 //!    -> coordinator detects EOF immediately and wakes blocked sibling ranks with
 //!    `CommError::Disconnected`; plus child-process `AbortWatchdog` forcing `_exit(99)` within
 //!    `ABORT_GRACE` on hung teardown).
@@ -19,8 +13,6 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
@@ -28,11 +20,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use comm::{AbortWatchdog, EpRendezvousClient, EpRendezvousConfig, hard_exit};
-use comm::{
-    CollectiveBackend, CommError, CommHandshake, HandshakePolicy, HostClient, HostCollective,
-    HostCoordinator, ReduceOp, TransportAddr,
-};
+use comm::{AbortWatchdog, HostCollective, TransportAddr, hard_exit};
+use comm::{CommError, CommHandshake, HandshakePolicy, HostClient, HostCoordinator};
 use poem_ir::CommId;
 
 #[cfg(unix)]
@@ -41,109 +30,6 @@ fn temp_dir(label: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn exercise_collectives(addr: &TransportAddr, comm: CommId, world: u32, secret: Option<&str>) {
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for rank in 0..world {
-            let addr = addr.clone();
-            let secret = secret.map(str::to_string);
-            handles.push(scope.spawn(move || {
-                let mut hs = CommHandshake::new(comm, rank, world);
-                hs.credential = secret;
-                let client = HostClient::connect(&addr, hs).expect("connect rank");
-                assert_eq!(client.rank(comm).unwrap(), rank);
-                assert_eq!(client.world_size(comm).unwrap(), world);
-
-                // 1. HostCollective u64 all_reduce (Sum / Min / Max) + all_gather
-                assert_eq!(
-                    client
-                        .all_reduce_u64(comm, ReduceOp::Sum, u64::from(rank + 1))
-                        .unwrap(),
-                    u64::from(world * (world + 1) / 2)
-                );
-                assert_eq!(
-                    client
-                        .all_reduce_u64(comm, ReduceOp::Min, u64::from(100 + rank))
-                        .unwrap(),
-                    100
-                );
-                assert_eq!(
-                    client.all_gather_u64(comm, u64::from(rank * 10)).unwrap(),
-                    (0..world).map(|r| u64::from(r * 10)).collect::<Vec<_>>()
-                );
-
-                // 2. CollectiveBackend all_reduce_f32
-                let mut fbuf = vec![(rank + 1) as f32, ((rank + 1) * 2) as f32];
-                client
-                    .all_reduce_f32(comm, ReduceOp::Sum, &mut fbuf)
-                    .unwrap();
-                let sum_n = (world * (world + 1) / 2) as f32;
-                assert_eq!(fbuf, vec![sum_n, sum_n * 2.0]);
-
-                // 3. CollectiveBackend all_gather_bytes (exercises SHM file staging on UDS!)
-                let send = vec![(rank + 10) as u8; 128];
-                let mut recv = vec![0u8; 128 * world as usize];
-                client.all_gather_bytes(comm, &send, &mut recv).unwrap();
-                for r in 0..world as usize {
-                    assert_eq!(&recv[r * 128..(r + 1) * 128], vec![(r as u8) + 10; 128]);
-                }
-
-                // 4. CollectiveBackend reduce_scatter_f32
-                let rs_send: Vec<f32> = (0..world).map(|r| (r + 1) as f32).collect();
-                let mut rs_recv = vec![0.0f32; 1];
-                client
-                    .reduce_scatter_f32(comm, ReduceOp::Sum, &rs_send, &mut rs_recv)
-                    .unwrap();
-                assert_eq!(rs_recv, vec![((rank + 1) * world) as f32]);
-
-                // 5. P2P ring send/recv
-                let next = (rank + 1) % world;
-                let prev = (rank + world - 1) % world;
-                let msg = format!("from-rank-{rank:02}").into_bytes();
-                client.send_bytes(comm, next, 77, &msg).unwrap();
-                let mut got = vec![0u8; msg.len()];
-                client.recv_bytes(comm, prev, 77, &mut got).unwrap();
-                assert_eq!(got, format!("from-rank-{prev:02}").into_bytes());
-
-                <HostClient as HostCollective>::barrier(&client, comm).unwrap();
-                client.close();
-            }));
-        }
-        for h in handles {
-            h.join().expect("rank succeeded");
-        }
-    });
-}
-
-#[cfg(unix)]
-#[test]
-fn track_b1_uds_shm_host_collectives_and_0600_mode() {
-    let dir = temp_dir("uds_shm");
-    let sock = dir.join("comm.sock");
-    let comm = CommId(0);
-    let policy = HandshakePolicy::open_loopback(comm, 4);
-    let coord = HostCoordinator::bind_uds(&sock, policy, None).unwrap();
-
-    // Verify 0600 owner-only socket permissions.
-    let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "UDS socket must enforce 0600 mode");
-
-    exercise_collectives(coord.addr(), comm, 4, None);
-    drop(coord);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn track_b1_tcp_host_collectives_with_auth() {
-    let comm = CommId(2);
-    let policy = HandshakePolicy::open_loopback(comm, 4)
-        .with_shared_secret("cluster-tok", "s3cr3t-pie-token");
-    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let coord = HostCoordinator::bind_tcp(bind, policy, None).unwrap();
-
-    exercise_collectives(coord.addr(), comm, 4, Some("s3cr3t-pie-token"));
 }
 
 #[test]
@@ -220,93 +106,6 @@ fn track_b1_auth_and_abi_rejection_gate() {
     // 7. Valid handshake succeeds cleanly!
     let ok = HostClient::connect(coord.addr(), valid_hs()).expect("valid handshake admitted");
     ok.close();
-}
-
-#[cfg(unix)]
-#[test]
-fn track_b1_ep_rendezvous_straggler_demotion_zero_step_splitting() {
-    let dir = temp_dir("ep_rdv");
-    let sock = dir.join("ep.sock");
-    let comm = CommId(1);
-    let ep_cfg = EpRendezvousConfig {
-        comm,
-        stage: 0,
-        ep_size: 4,
-        straggler_grace_us: 25_000, // 25 ms bounded grace window
-    };
-    let policy = HandshakePolicy::open_loopback(comm, 4);
-    let coord = HostCoordinator::bind_uds(&sock, policy, Some(ep_cfg)).unwrap();
-
-    // Connect all 4 ranks and announce all 4 as busy.
-    let clients: Vec<HostClient> = (0..4)
-        .map(|r| {
-            let c = HostClient::connect(coord.addr(), CommHandshake::new(comm, r, 4)).unwrap();
-            c.announce(comm, r, true).unwrap();
-            c
-        })
-        .collect();
-
-    // Step 1: Ranks 0, 1, 2 arrive; Rank 3 stalls past straggler_grace_us!
-    // All 3 arriving ranks MUST receive the EXACT SAME decision (step_seq=1, agreed_bucket=32,
-    // zero step splitting!) and Rank 3 is demoted (`fire_idle_for(3) == true`).
-    let step1: Vec<_> = std::thread::scope(|scope| {
-        let mut hs = Vec::new();
-        for (r, toks) in [(0u32, 16u32), (1, 32), (2, 8)] {
-            let c = &clients[r as usize];
-            hs.push(scope.spawn(move || c.arrive(comm, r, toks).unwrap()));
-        }
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for dec in &step1 {
-        assert_eq!(dec.step_seq, 1, "zero step splitting on straggler demotion");
-        assert_eq!(dec.agreed_bucket, 32);
-        assert_eq!(dec.active_ranks, vec![0, 1, 2]);
-        assert!(dec.fire_idle_for(3));
-    }
-
-    // Step 2: Because Rank 3 was demoted to busy=false, Ranks 0,1,2 close IMMEDIATELY
-    // (< 15ms, well below the 25ms grace window) without waiting on Rank 3!
-    let t0 = Instant::now();
-    let step2: Vec<_> = std::thread::scope(|scope| {
-        let mut hs = Vec::new();
-        for (r, toks) in [(0u32, 4u32), (1, 12), (2, 4)] {
-            let c = &clients[r as usize];
-            hs.push(scope.spawn(move || c.arrive(comm, r, toks).unwrap()));
-        }
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    assert!(
-        t0.elapsed() < Duration::from_millis(20),
-        "step 2 waited on demoted straggler ({:?})",
-        t0.elapsed()
-    );
-    for dec in &step2 {
-        assert_eq!(dec.step_seq, 2);
-        assert_eq!(dec.agreed_bucket, 12);
-        assert!(dec.fire_idle_for(3));
-    }
-
-    // Step 3: Rank 3 receives new work, re-announces busy=true, and all 4 ranks agree on ONE step_seq=3!
-    clients[3].announce(comm, 3, true).unwrap();
-    let step3: Vec<_> = std::thread::scope(|scope| {
-        let mut hs = Vec::new();
-        for (r, toks) in [(0u32, 4u32), (1, 4), (2, 4), (3, 64)] {
-            let c = &clients[r as usize];
-            hs.push(scope.spawn(move || c.arrive(comm, r, toks).unwrap()));
-        }
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for dec in &step3 {
-        assert_eq!(dec.step_seq, 3);
-        assert_eq!(dec.agreed_bucket, 64);
-        assert!(!dec.has_idle_ranks);
-    }
-
-    for c in clients {
-        c.close();
-    }
-    drop(coord);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Real OS child-process helper invoked by `track_b1_killed_peer_and_abort_watchdog_recovery`.

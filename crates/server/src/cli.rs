@@ -140,7 +140,15 @@ pub fn default_engine_name() -> &'static str {
 /// Common CLI engine/model overrides shared by `pie-server` and `pie-worker`.
 #[derive(Debug, Clone, Default)]
 pub struct CommonOverrides {
-    pub model: Option<String>,
+    /// The `.zt` artifact served (`--weights`).
+    pub weights: Option<String>,
+    /// The architecture serving it (`--arch qwen35.poem`).
+    pub arch: Option<String>,
+    /// Its arguments, each `KEY=VAL` (`-a size=4b`).
+    pub args: Vec<String>,
+    /// The driver mounted at `/` (`--driver chatml.wasm`): a file name or a
+    /// path.
+    pub driver: Option<String>,
     pub listen: Option<SocketAddr>,
     pub engine: Option<String>,
     pub devices: Vec<String>,
@@ -152,9 +160,20 @@ pub struct CommonOverrides {
     pub yield_ratio: Option<f32>,
 }
 
+/// The model's name where nothing states one: the architecture's stem, else
+/// the artifact's.
+fn default_name(common: &CommonOverrides, weights: &str) -> String {
+    let stem = |path: &str| {
+        Path::new(path)
+            .file_stem()
+            .map_or_else(|| path.to_string(), |s| s.to_string_lossy().into_owned())
+    };
+    common.arch.as_deref().map_or_else(|| stem(weights), stem)
+}
+
 /// Synthesizes a minimal valid TOML configuration string when `-c / --config`
 /// was not provided on the CLI.
-pub fn synthesize_toml(common: &CommonOverrides, source: &str) -> Result<String> {
+pub fn synthesize_toml(common: &CommonOverrides, weights: &str) -> Result<String> {
     let engine = common.engine.as_deref().unwrap_or(default_engine_name());
     let devices: Vec<toml::Value> = if common.devices.is_empty() {
         vec![toml::Value::String(format!("{engine}:0"))]
@@ -174,8 +193,11 @@ pub fn synthesize_toml(common: &CommonOverrides, source: &str) -> Result<String>
     server.insert("listen".into(), toml::Value::String(listen.to_string()));
 
     let mut model = toml::Table::new();
-    model.insert("name".into(), toml::Value::String(source.to_string()));
-    model.insert("source".into(), toml::Value::String(source.to_string()));
+    model.insert(
+        "name".into(),
+        toml::Value::String(default_name(common, weights)),
+    );
+    model.insert("weights".into(), toml::Value::String(weights.to_string()));
 
     let mut eng = toml::Table::new();
     eng.insert("type".into(), toml::Value::String(engine.to_string()));
@@ -212,11 +234,11 @@ pub fn synthesize_toml(common: &CommonOverrides, source: &str) -> Result<String>
 
 /// Resolves the TOML configuration string for `pie-server` / `pie-worker`:
 /// - When `--config` was omitted (`raw_config` empty), synthesizes a minimal
-///   TOML document from `common` (requiring `<model>`).
+///   TOML document from `common` (requiring `--weights`).
 /// - When `--config` was provided, leaves complete documents untouched (so
 ///   `serde` error line numbers remain exact), and backfills only missing
 ///   required `[server]`, `[model]`, or `[engine]` fields so partial configs
-///   (e.g. `[runtime] cache_dir`, `[engine.memory]`, or `[model] source` with
+///   (e.g. `[runtime] cache_dir`, `[engine.memory]`, or `[model] weights` with
 ///   CLI `--engine`) compose cleanly with CLI flags.
 pub fn prepare_toml(
     raw_config: &str,
@@ -224,11 +246,11 @@ pub fn prepare_toml(
     missing_hint: &str,
 ) -> Result<String> {
     if raw_config.trim().is_empty() {
-        let source = common
-            .model
+        let weights = common
+            .weights
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("{missing_hint}"))?;
-        return synthesize_toml(common, source);
+        return synthesize_toml(common, weights);
     }
 
     let Ok(mut doc) = toml::from_str::<toml::Table>(raw_config) else {
@@ -241,10 +263,9 @@ pub fn prepare_toml(
             .is_some_and(|t| t.contains_key(key))
     };
 
-    let model_source = common.model.clone().or_else(|| {
+    let model_weights = common.weights.clone().or_else(|| {
         let tbl = doc.get("model")?.as_table()?;
-        tbl.get("source")
-            .or_else(|| tbl.get("name"))
+        tbl.get("weights")
             .and_then(toml::Value::as_str)
             .map(str::to_string)
     });
@@ -277,19 +298,30 @@ pub fn prepare_toml(
         }
     }
 
-    if let Some(src) = model_source
-        && (!has_str_key("model", "source", &doc) || !has_str_key("model", "name", &doc))
+    if let Some(weights) = model_weights
+        && (!has_str_key("model", "weights", &doc) || !has_str_key("model", "name", &doc))
         && let Some(tbl) = doc
             .entry("model")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
     {
-        if !tbl.contains_key("source") {
-            tbl.insert("source".into(), toml::Value::String(src.clone()));
+        if !tbl.contains_key("weights") {
+            tbl.insert("weights".into(), toml::Value::String(weights.clone()));
             changed = true;
         }
         if !tbl.contains_key("name") {
-            tbl.insert("name".into(), toml::Value::String(src));
+            let stated = tbl
+                .get("arch")
+                .and_then(toml::Value::as_str)
+                .map(str::to_string);
+            let common = CommonOverrides {
+                arch: common.arch.clone().or(stated),
+                ..CommonOverrides::default()
+            };
+            tbl.insert(
+                "name".into(),
+                toml::Value::String(default_name(&common, &weights)),
+            );
             changed = true;
         }
     }
@@ -346,11 +378,23 @@ pub fn apply_common_overrides(cfg: &mut Config, common: &CommonOverrides) -> Res
     if let Some(listen) = common.listen {
         cfg.server.listen = listen;
     }
-    if let Some(model) = &common.model {
-        cfg.model.source = model.clone();
+    if let Some(weights) = &common.weights {
+        cfg.model.weights = weights.clone();
         if cfg.model.name.is_empty() {
-            cfg.model.name = model.clone();
+            cfg.model.name = default_name(common, weights);
         }
+    }
+    if let Some(arch) = &common.arch {
+        cfg.model.arch = Some(arch.clone());
+    }
+    let args = runtime::arch::parse_args(&common.args).map_err(|why| anyhow::anyhow!(why))?;
+    cfg.model.set_args(&args);
+    // `--driver x.wasm` is the route `/`.
+    if let Some(driver) = &common.driver {
+        cfg.routes.insert(
+            "/".to_string(),
+            crate::config::RouteConfig::Driver(driver.clone()),
+        );
     }
     if let Some(engine) = &common.engine {
         cfg.engine.kind = toml::Value::String(engine.clone())

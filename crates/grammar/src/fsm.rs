@@ -517,6 +517,16 @@ fn find_inlineable_rules(grammar: &Grammar) -> HashSet<RuleId> {
     inlineable
 }
 
+/// A state of its own for what repeats between `start` and `end`. Looping on
+/// `start` itself would let whatever else leaves it (another choice, an outer
+/// loop's) follow a turn of this loop.
+fn add_loop(fsm: &mut NfaGraph, start: StateId, end: StateId) -> StateId {
+    let around = fsm.add_state();
+    fsm.add_epsilon(start, around);
+    fsm.add_epsilon(around, end);
+    around
+}
+
 fn build_expr_nfa_inlining(
     grammar: &Grammar,
     fsm: &mut NfaGraph,
@@ -552,14 +562,14 @@ fn build_expr_nfa_inlining(
         }
 
         Expr::CharacterClassStar { negated, ranges } => {
-            fsm.add_epsilon(start, end);
+            let around = add_loop(fsm, start, end);
             let effective_ranges = if *negated {
                 complement_codepoint_ranges(ranges)
             } else {
                 ranges.to_vec()
             };
             for &(lo, hi) in &effective_ranges {
-                add_codepoint_range_nfa(fsm, lo, hi, start, start);
+                add_codepoint_range_nfa(fsm, lo, hi, around, around);
             }
         }
 
@@ -629,8 +639,8 @@ fn build_expr_nfa_inlining(
                         prev = next;
                     }
                 } else {
-                    fsm.add_epsilon(prev, end);
-                    fsm.add_rule_ref(prev, rule, prev);
+                    let around = add_loop(fsm, prev, end);
+                    fsm.add_rule_ref(around, rule, around);
                 }
             }
         }
@@ -674,8 +684,8 @@ fn build_inlined_repeat(
             prev = next;
         }
     } else {
-        fsm.add_epsilon(prev, end);
-        build_expr_nfa_inlining(grammar, fsm, body, prev, prev, inlineable);
+        let around = add_loop(fsm, prev, end);
+        build_expr_nfa_inlining(grammar, fsm, body, around, around, inlineable);
     }
 }
 

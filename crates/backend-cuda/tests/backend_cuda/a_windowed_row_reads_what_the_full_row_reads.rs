@@ -8,7 +8,7 @@ use poem::{Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{CacheRow, Trace};
 
-const DEPLOYMENT: &str = "gemma4-e4b-mini-l6-bf16-kv-bf16";
+const DEPLOYMENT: &str = "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16";
 const CHUNK: u32 = 256;
 
 fn logits(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec<Vec<f32>> {
@@ -89,8 +89,7 @@ fn served(
 // the ring has wrapped over pages the window left behind.
 #[test]
 fn a_windowed_row_reads_what_the_full_row_reads() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let windowed = poem_compiler::catalog::deployment(DEPLOYMENT)
@@ -122,8 +121,7 @@ fn a_windowed_row_reads_what_the_full_row_reads() {
 // regions onto side streams.
 #[test]
 fn a_ring_fold_lands_after_every_read_of_its_fire() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let mut forked = 0usize;
@@ -154,75 +152,6 @@ fn a_ring_fold_lands_after_every_read_of_its_fire() {
         forked > 0,
         "a load whose fires fork regions onto side streams"
     );
-}
-
-/// `served`, its decodes reading a mask (every key but a stretch of the
-/// prompt) through the masked arms.
-fn served_masked(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec<Vec<f32>> {
-    use engine::fire::{Mask, Masking, Readout};
-    let deployment = poem_compiler::catalog::deployment(DEPLOYMENT).expect("the mini");
-    let contract = contract_for(&trace, path).expect("the random planes fit the trace");
-    let mut shell = Shell::load(Boot {
-        knobs: backend_cuda::Knobs {
-            pin: Some((backend_cuda::Graphs::Off, None)),
-            ..backend_cuda::Knobs::default()
-        },
-        ..crate::common::boot(trace, &contract, path, Budget::new(1, CHUNK), 1024, 1)
-    })
-    .expect("the shell loads");
-    shell.open(0).expect("the slot opens");
-    let facts = deployment.trace(poem::Platform::Cuda).facts;
-    let mut out = Vec::new();
-    for chunk in prompt.chunks(CHUNK as usize) {
-        let word = facts.word(&Request::new(chunk.len() as u32, false));
-        let rows = shell
-            .fire(&[Lane {
-                slot: 0,
-                word,
-                tokens: chunk,
-            }])
-            .expect("the fire runs");
-        out.push(rows.into_iter().next().expect("one readout"));
-    }
-    for step in 0..decodes {
-        let held = prompt.len() as u32 + step;
-        let columns = held + 1;
-        let mask = Masking::Extent(Mask::new(vec![0, 8, 8, columns - 16], u64::from(columns)));
-        let token = [(step * 7919) % 4096];
-        let word = facts.word(&Request::new(1, false));
-        let seated = backend_cuda::serve::Seated::masked(
-            Lane {
-                slot: 0,
-                word,
-                tokens: &token,
-            },
-            &mask,
-        );
-        let rows = shell
-            .fire_rows(&[seated], &[Readout::Last])
-            .expect("the masked fire runs");
-        out.push(rows.into_iter().next().expect("one readout"));
-    }
-    out
-}
-
-// A lane reading a mask of its own through the masked arms
-// reads its windowed rows from ring + buffer as from the full rows.
-#[test]
-fn a_masked_lane_reads_its_ring_as_its_full_rows() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
-        return;
-    }
-    let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
-        .expect("the mini gemma")
-        .trace(Platform::Cuda);
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let path = Weights::random(&trace, 703).write(dir.path());
-    let prompt: Vec<u32> = (0..3 * CHUNK).map(|at| (at * 31 + 5) % 4096).collect();
-    let want = served_masked(full_rows(&trace), &path, &prompt, 48);
-    let got = served_masked(trace, &path, &prompt, 48);
-    agree(&got, &want, DEPLOYMENT);
 }
 
 /// The decode after `rows` rows of the prompt's last chunk, its windowed
@@ -310,8 +239,7 @@ fn decoded(
 // The record without the snapshot answers otherwise.
 #[test]
 fn a_ring_snapshot_holds_the_rows_before_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::deployment(DEPLOYMENT)

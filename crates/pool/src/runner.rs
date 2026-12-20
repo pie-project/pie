@@ -442,6 +442,7 @@ mod tests {
                 addr: "127.0.0.1:9999".into(),
                 prior: None,
                 ep_group: None,
+                routes: Vec::new(),
             })
             .await;
         assert_eq!(w0, WorkerId(0));

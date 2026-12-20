@@ -103,6 +103,8 @@ mod lazy {
     extern "C" {
         #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchRange)]
         fn fetch_range(offset: f64, len: f64, request: u32);
+        #[wasm_bindgen(js_namespace = __pieHost, js_name = fetchDriver)]
+        fn fetch_driver(name: &str, request: u32);
     }
 
     struct Slot {
@@ -123,6 +125,34 @@ mod lazy {
                     .into(),
             );
         }
+        tracing::debug!(offset, len = into.len(), "range requested");
+        let bytes = asked(|request| fetch_range(offset as f64, into.len() as f64, request))?;
+        if bytes.length() as usize != into.len() {
+            return Err(format!(
+                "the page served {} bytes for the range {offset}+{}",
+                bytes.length(),
+                into.len()
+            ));
+        }
+        bytes.copy_to(into);
+        Ok(())
+    }
+
+    /// The driver the bundle ships as `<name>.wasm`, fetched by the page.
+    pub fn driver(name: &str) -> Result<Vec<u8>, String> {
+        if !web_std::thread::in_green_thread() {
+            return Err(
+                "a driver was asked for off a green thread, where the page cannot \
+                 fetch it"
+                    .into(),
+            );
+        }
+        Ok(asked(|request| fetch_driver(name, request))?.to_vec())
+    }
+
+    /// What the page answers the request `ask` sends under the id it is given,
+    /// waited for on this green thread.
+    fn asked(ask: impl FnOnce(u32)) -> Result<js_sys::Uint8Array, String> {
         let request = NEXT.with(|next| {
             let id = next.get();
             next.set(id.wrapping_add(1).max(1));
@@ -137,14 +167,13 @@ mod lazy {
                 },
             )
         });
-        tracing::debug!(request, offset, len = into.len(), "range requested");
-        fetch_range(offset as f64, into.len() as f64, request);
+        ask(request);
         let answer = web_std::block_on_poll(|cx| {
             RANGES.with(|ranges| {
                 let mut ranges = ranges.borrow_mut();
                 let slot = ranges
                     .get_mut(&request)
-                    .expect("a parked range request keeps its slot");
+                    .expect("a parked request keeps its slot");
                 match slot.result.take() {
                     Some(answer) => Poll::Ready(answer),
                     None => {
@@ -155,16 +184,7 @@ mod lazy {
             })
         });
         RANGES.with(|ranges| ranges.borrow_mut().remove(&request));
-        let bytes = answer?;
-        if bytes.length() as usize != into.len() {
-            return Err(format!(
-                "the page served {} bytes for the range {offset}+{}",
-                bytes.length(),
-                into.len()
-            ));
-        }
-        bytes.copy_to(into);
-        Ok(())
+        answer
     }
 
     pub fn answer(request: u32, result: Result<js_sys::Uint8Array, String>) {
@@ -202,11 +222,15 @@ pub fn pie_boot_lazy(
     config_toml: String,
     model_name: String,
     len: f64,
+    models_json: String,
     packages_json: String,
+    drivers_json: String,
 ) -> js_sys::Promise {
     promise(async move {
-        let packages: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&packages_json)?;
+        type Files = std::collections::BTreeMap<String, String>;
+        runtime::catalog::ship(serde_json::from_str::<Files>(&models_json)?)?;
+        server::translate::ship_drivers(serde_json::from_str(&drivers_json)?, lazy::driver);
+        let packages: Files = serde_json::from_str(&packages_json)?;
         if !packages.is_empty() {
             runtime::catalog::overlay(packages)?;
         }
