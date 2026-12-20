@@ -356,6 +356,13 @@ def flux3(c, kv = dtype.bf16):
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
+            # A reference picture is read under a megapixel, Lanczos-shrunk
+            # with its sides floored, its centre cut to the 16 pixels a
+            # token covers: as the release lays out each picture it edits.
+            "reference": {
+                "max_pixels": 1048576,
+                "multiple": 16,
+            },
         }),
     )
 
