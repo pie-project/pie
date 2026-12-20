@@ -381,6 +381,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/ssm/gated_delta.metal")),
     ),
     (
+        "ssm/gdn_chunk.metal",
+        include_str!(concat!(source_root!(), "/ssm/gdn_chunk.metal")),
+    ),
+    (
         "ssm/gdn_prep.metal",
         include_str!(concat!(source_root!(), "/ssm/gdn_prep.metal")),
     ),

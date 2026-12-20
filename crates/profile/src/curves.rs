@@ -59,6 +59,12 @@ impl KernelCurve {
     pub const TILE: u32 = 2;
     /// A tensor-op (Metal 4 MPP) tile, `key` its row tile: Metal's.
     pub const MPP: u32 = 3;
+    /// A gated-delta prompt scan, the recurrence a row at a time: `key` the
+    /// head width, `n` the value heads, `k` the key heads, and the curve the
+    /// GPU ns of one request's scan by its rows (not a rate): Metal's.
+    pub const GDN_SEQUENTIAL: u32 = 4;
+    /// The same of the chunked (WY) gated-delta scan: Metal's.
+    pub const GDN_CHUNKED: u32 = 5;
     pub const BOUND: u32 = 1;
     pub const BUFFER: u32 = 2;
     pub const BEATEN: u32 = 3;

@@ -779,8 +779,23 @@ impl Shell {
                 why: "names the staged tile, which answers right only on an Apple10 GPU",
             });
         }
+        // A profile that picks a prompt's gated-delta scan by measurement
+        // reads each of the model's head shapes' two scans here, as the
+        // dense curves: stored, committed, or timed now, before anything is
+        // placed (their buffers are gone by the time the load's own are
+        // laid), and kept under the profiles.
+        let gdn_costs = crate::tune::gdn::at_load(
+            &device,
+            &chip,
+            boot.profiles.as_deref(),
+            &gdn_shapes(&boot.trace),
+            boot.measure,
+        );
         let tuning = crate::kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
             .with_family(device.family());
+        for (shape, costs) in gdn_costs {
+            tuning.set_gdn_costs(shape, costs);
+        }
         let catalog = if poem_compiler::kernels::reference_floor_enabled() {
             poem_compiler::kernels::empty_catalog()
         } else {
@@ -4647,6 +4662,27 @@ fn pooled<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(not(target_vendor = "apple"))]
 fn pooled<T>(f: impl FnOnce() -> T) -> T {
     f()
+}
+
+/// The head shapes of `trace`'s gated-delta layers, each once.
+fn gdn_shapes(trace: &poem_ir::Trace) -> Vec<crate::kernels_metal::tuning::GdnShape> {
+    let mut shapes = Vec::new();
+    for node in &trace.nodes {
+        if let poem_ir::Operation::Ssm(poem_ir::ops::Ssm::GatedDelta {
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            ..
+        }) = &node.op
+        {
+            let shape = (*k_heads, *v_heads, *k_dim, *v_dim);
+            if !shapes.contains(&shape) {
+                shapes.push(shape);
+            }
+        }
+    }
+    shapes
 }
 
 /// The widest beam group the head step runs on `device`: the largest whose

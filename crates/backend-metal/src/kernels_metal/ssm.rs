@@ -143,6 +143,100 @@ fn gdn_scan_launch_at(
     ))
 }
 
+/// The chunked scan's rows a chunk: a simdgroup's width
+/// (`ssm/gdn_chunk.metal`).
+pub const GDN_CHUNK_ROWS: u32 = 32;
+
+/// The chunked scan's head width, keys and values, its state tiles' span.
+const GDN_CHUNK_WIDTH: u32 = 128;
+
+/// The chunked scan's simdgroups a threadgroup, each 8 value columns.
+const GDN_CHUNK_SIMDGROUPS: [u32; 5] = [1, 2, 4, 8, 16];
+
+/// The chunked scan's launch for `shape` over `requests`: a threadgroup a
+/// request's value head and `8 * simdgroups` of its value columns. A
+/// threadgroup's chain of chunks is as long whatever its simdgroups, and
+/// they all run on its core: the fewest simdgroups that still give every
+/// threadgroup a core of its own put the least work on each core
+/// (`cores`, where the device says; without them, a threadgroup a head).
+/// On the M5 Max's 40 cores this picks 16 for 32 heads and 8 for 16, the
+/// fastest of the five there at 4096 rows.
+fn gdn_chunk_launch_at(
+    shape: &Delta,
+    requests: u32,
+    cores: Option<u32>,
+) -> Option<(&'static str, &'static str, Grid)> {
+    if requests == 0 || !gdn_chunk_runs((shape.k_heads, shape.v_heads, shape.k_dim, shape.v_dim)) {
+        return None;
+    }
+    let heads = shape.v_heads.checked_mul(requests)?;
+    let column_groups = shape.v_dim / 8;
+    let simdgroups = cores
+        .and_then(|cores| {
+            GDN_CHUNK_SIMDGROUPS
+                .into_iter()
+                .find(|&ns| u64::from(heads) * u64::from(column_groups / ns) <= u64::from(cores))
+        })
+        .unwrap_or(column_groups);
+    let (entry, stamp) = match simdgroups {
+        1 => (
+            "gated_delta_chunk_bfloat16_s1",
+            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s1\", 1)",
+        ),
+        2 => (
+            "gated_delta_chunk_bfloat16_s2",
+            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s2\", 2)",
+        ),
+        4 => (
+            "gated_delta_chunk_bfloat16_s4",
+            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s4\", 4)",
+        ),
+        8 => (
+            "gated_delta_chunk_bfloat16_s8",
+            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s8\", 8)",
+        ),
+        _ => (
+            "gated_delta_chunk_bfloat16_s16",
+            "PIE_STAMP_gdn_chunk(\"gated_delta_chunk_bfloat16_s16\", 16)",
+        ),
+    };
+    Some((
+        entry,
+        stamp,
+        Grid::of([32, column_groups, heads], [32, simdgroups, 1]),
+    ))
+}
+
+/// Whether the chunked scan runs a head of `(k_heads, v_heads, k_dim,
+/// v_dim)`: 128 wide both ways, every key head shared by as many value heads.
+#[must_use]
+pub fn gdn_chunk_runs(
+    (k_heads, v_heads, k_dim, v_dim): crate::kernels_metal::tuning::GdnShape,
+) -> bool {
+    k_dim == GDN_CHUNK_WIDTH
+        && v_dim == GDN_CHUNK_WIDTH
+        && k_heads > 0
+        && v_heads.is_multiple_of(k_heads)
+}
+
+/// Whether a prompt fire of `rows` rows over `requests` on `shape` takes the
+/// chunked scan.
+fn gdn_chunk_taken(
+    tuning: &crate::kernels_metal::Tuning,
+    shape: &Delta,
+    rows: u32,
+    requests: u32,
+) -> Option<(&'static str, &'static str, Grid)> {
+    let launch = gdn_chunk_launch_at(shape, requests, tuning.cores())?;
+    tuning
+        .gdn_chunked(
+            (shape.k_heads, shape.v_heads, shape.k_dim, shape.v_dim),
+            rows / requests,
+            GDN_CHUNK_ROWS,
+        )
+        .then_some(launch)
+}
+
 /// Whether the tuned `gdn_scan` / `gdn_staged` fast scan would handle this
 /// shape (so `dispatch::ssm` lets the tuned Rust launcher run instead of the
 /// baseline `gated_delta.metal` manifest).
@@ -165,7 +259,8 @@ pub(crate) fn gated_delta_uses_fast_scan(
         v_dim,
     };
     if chunked {
-        gdn_staged_launch_at(&shape, lanes, rows, tuning.gdn_scan()).is_some()
+        gdn_chunk_taken(tuning, &shape, rows, lanes).is_some()
+            || gdn_staged_launch_at(&shape, lanes, rows, tuning.gdn_scan()).is_some()
             || gdn_scan_launch_at(&shape, lanes, lanes_rows(tuning.gdn_scan()), gdn_scan_point)
                 .is_some()
     } else {
@@ -1028,6 +1123,14 @@ pub fn gated_delta_chunked_landing(
         lane0,
         state.segments.arg(),
     ];
+    if let Some((point, stamp, grid)) = gdn_chunk_taken(tuning, &shape, qkv.data.rows, lanes) {
+        return ctx.fire(
+            Fire::at("ssm/gdn_chunk.metal", point)
+                .stamp(stamp)
+                .apply(grid),
+            &args,
+        );
+    }
     if let Some(grid) = gdn_staged_launch_at(&shape, lanes, qkv.data.rows, tuning.gdn_scan()) {
         return ctx.fire(
             Fire::at("ssm/gdn_staged.metal", "gated_delta_staged_bfloat16_b16")
@@ -1363,6 +1466,83 @@ mod tests {
         assert!(gdn_staged_launch_at(&D27B, 0, 0, STAGED).is_none());
         assert!(gdn_staged_launch_at(&Delta { v_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
         assert!(gdn_staged_launch_at(&Delta { k_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
+        the_chunked_scan_gives_each_threadgroup_a_core();
+        the_measured_costs_pick_the_form_by_its_chunks();
+    }
+
+    /// The fewest simdgroups (8 value columns each) whose threadgroups, a
+    /// request's head each, all fit the cores: the M5 Max's 40 cores take
+    /// the 4B's 32 heads at 16 simdgroups (32 threadgroups) and the 0.8B's
+    /// 16 at 8 (32), the fastest of the five there; past the cores, a
+    /// threadgroup a head.
+    fn the_chunked_scan_gives_each_threadgroup_a_core() {
+        let simdgroups = |v_heads: u32, requests: u32, cores: Option<u32>| {
+            let shape = Delta {
+                k_heads: 16,
+                v_heads,
+                ..D27B
+            };
+            let (entry, _, grid) = gdn_chunk_launch_at(&shape, requests, cores).expect("a launch");
+            assert_eq!(
+                grid,
+                Grid::of([32, 16, v_heads * requests], [32, grid.group[1], 1])
+            );
+            (grid.group[1], entry)
+        };
+        assert_eq!(
+            simdgroups(32, 1, Some(40)),
+            (16, "gated_delta_chunk_bfloat16_s16")
+        );
+        assert_eq!(
+            simdgroups(16, 1, Some(40)),
+            (8, "gated_delta_chunk_bfloat16_s8")
+        );
+        assert_eq!(simdgroups(16, 1, Some(256)).0, 1);
+        assert_eq!(simdgroups(16, 4, Some(40)).0, 16);
+        assert_eq!(simdgroups(16, 1, None).0, 16);
+        assert!(gdn_chunk_launch_at(&Delta { v_dim: 64, ..D27B }, 1, Some(40)).is_none());
+        assert!(gdn_chunk_launch_at(&Delta { k_heads: 5, ..D27B }, 1, Some(40)).is_none());
+        assert!(gdn_chunk_launch_at(&D27B, 0, Some(40)).is_none());
+    }
+
+    /// The measured lines, the M5 Max's at the 0.8B's heads (ms): the
+    /// sequential scan 0.0042 + 0.00047 a row, the chunked 0.0022 + 0.0128
+    /// a chunk. A chunk's cost is paid whole, so the pick turns at each
+    /// chunk, not at one row count: 20 rows sequential, 32 chunked, 40
+    /// sequential again (two chunks), 64 chunked.
+    fn the_measured_costs_pick_the_form_by_its_chunks() {
+        use crate::kernels_metal::tuning::{GdnCosts, GdnPrompt};
+        let costs = GdnCosts {
+            sequential: (0.0042, 0.00047),
+            chunked: (0.0022, 0.0128),
+        };
+        let picks: Vec<bool> = [8, 20, 32, 40, 64, 4096]
+            .into_iter()
+            .map(|rows| costs.chunked_wins(rows, GDN_CHUNK_ROWS))
+            .collect();
+        assert_eq!(picks, [false, false, true, false, true, true]);
+        let shape = (16, 16, 128, 128);
+        let tuning = crate::chip::tuning("[kernel]\ngdn.prompt = \"measured\"", false);
+        assert_eq!(tuning.gdn_prompt(), GdnPrompt::Measured);
+        assert!(
+            !tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS),
+            "unmeasured: sequential"
+        );
+        tuning.set_gdn_costs(shape, costs);
+        assert!(tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS));
+        assert!(!tuning.gdn_chunked(shape, 40, GDN_CHUNK_ROWS));
+        assert!(
+            !tuning
+                .clone()
+                .with_gdn_prompt(GdnPrompt::Sequential)
+                .gdn_chunked(shape, 4096, 32)
+        );
+        assert!(
+            tuning
+                .with_gdn_prompt(GdnPrompt::Chunked)
+                .gdn_chunked(shape, 1, 32)
+        );
+        assert_eq!(GdnCosts::line((1.0, 3.0), (3.0, 7.0)), (1.0, 2.0));
     }
 
     fn the_three_scans_share_one_geometry() {
