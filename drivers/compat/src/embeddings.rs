@@ -1,7 +1,10 @@
 //! OpenAI's `/v1/embeddings`: texts (or token ids) in, one vector each out.
 //!
 //! `input` is a string, an array of strings, an array of token ids, or an
-//! array of such arrays. `encoding_format` is `float` (the default) or
+//! array of such arrays. An item of an array may also be a content part, as
+//! a chat message's: `{"type": "text", "text": ...}`, or `{"type":
+//! "image_url", "image_url": {"url": ...}}`, a picture to embed by its
+//! `data:` URL or an http(s) one ([`crate::image::url`]). `encoding_format` is `float` (the default) or
 //! `base64` (each vector's little-endian f32 bytes). `dimensions`, where a
 //! request names it, is the model's own width or a shorter one it trained its
 //! vectors to be cut to ([`Widths`]): cut there and back at length 1 ([`cut`]).
@@ -14,16 +17,18 @@
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
-use crate::image::to_base64;
+use crate::image::{Picture, to_base64};
 
 /// The most inputs one request embeds, as OpenAI allows.
 pub const MAX_INPUTS: usize = 2048;
 
-/// One input: a text to encode, or the ids a request already encoded.
+/// One input: a text to encode, the ids a request already encoded, or a
+/// picture.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     Text(String),
     Tokens(Vec<u32>),
+    Image(Picture),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +60,7 @@ fn inputs(input: &Value) -> Result<Vec<Input>, ApiError> {
     let bad = || {
         invalid(
             "`input` is a string, an array of strings, an array of token ids, or an array of \
-             token-id arrays",
+             token-id arrays or content parts (`text`, `image_url`)",
             "input",
         )
     };
@@ -65,6 +70,24 @@ fn inputs(input: &Value) -> Result<Vec<Input>, ApiError> {
             Value::String(s) => Ok(Input::Text(s.clone())),
             Value::Array(a) if a.is_empty() => Err(invalid("an `input` is empty", "input")),
             Value::Array(a) => ids(a).map(Input::Tokens).ok_or_else(bad),
+            Value::Object(part) => match part.get("type").and_then(Value::as_str) {
+                Some("text") => match part.get("text").and_then(Value::as_str) {
+                    Some("") => Err(invalid("an `input` is empty", "input")),
+                    Some(text) => Ok(Input::Text(text.into())),
+                    None => Err(invalid("a `text` part carries no `text`", "input")),
+                },
+                Some("image_url") => {
+                    let url = part
+                        .get("image_url")
+                        .and_then(|u| u.get("url").or(Some(u)))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    crate::image::url(url)
+                        .map(Input::Image)
+                        .map_err(|e| invalid(e, "input"))
+                }
+                _ => Err(bad()),
+            },
             _ => Err(bad()),
         }
     };
@@ -74,6 +97,7 @@ fn inputs(input: &Value) -> Result<Vec<Input>, ApiError> {
         // An array of ids is one input; an array of strings or arrays, many.
         Value::Array(a) if a.iter().all(Value::is_number) => vec![one(input)?],
         Value::Array(a) => a.iter().map(one).collect::<Result<_, _>>()?,
+        Value::Object(_) => vec![one(input)?],
         Value::Null => return Err(invalid("`input` is required", "input")),
         _ => return Err(bad()),
     };
@@ -242,6 +266,9 @@ mod tests {
             json!({"input": [[]]}),
             json!({"input": [-1]}),
             json!({"input": [{"a": 1}]}),
+            json!({"input": [{"type": "text", "text": ""}]}),
+            json!({"input": [{"type": "image_url", "image_url": {"url": "ftp://a/b.png"}}]}),
+            json!({"input": [{"type": "input_audio"}]}),
             json!({"input": "x", "encoding_format": "f16"}),
             json!({"input": "x", "dimensions": 0}),
             json!({"input": "x", "prefix": 3}),
@@ -252,6 +279,22 @@ mod tests {
         assert!(parse(&json!({"input": vec!["a"; MAX_INPUTS + 1]})).is_err());
         assert_eq!(input_fits(2, 513, 512).unwrap_err().status, 400);
         assert!(input_fits(0, 513, 0).is_ok());
+    }
+
+    #[test]
+    fn a_picture_is_an_input_beside_texts() {
+        let png = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}});
+        let req = parse(&json!({"input": ["a", png, {"type": "text", "text": "b"}]})).unwrap();
+        assert_eq!(
+            req.inputs,
+            [
+                Input::Text("a".into()),
+                Input::Image(Picture::Bytes(b"hi".to_vec())),
+                Input::Text("b".into()),
+            ]
+        );
+        let one = parse(&json!({"input": png})).unwrap();
+        assert_eq!(one.inputs, [Input::Image(Picture::Bytes(b"hi".to_vec()))]);
     }
 
     #[test]
