@@ -928,6 +928,38 @@ def _rmsnorm_bf16(call, dev):
         ],
     )
 
+def _rmsnorm_f32(call, dev):
+    if call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("x")
+    hd_attr = call.attr("head_dim")
+    head_dim = width if hd_attr == None else hd_attr
+    if head_dim <= 0 or width % head_dim != 0:
+        return None
+    has_weight = 1 if call.has("weight") else 0
+    lanes = (head_dim + 31) // 32
+    block_x = 32 if lanes <= 1 else (64 if lanes <= 2 else (128 if lanes <= 4 else 256))
+    return launch(
+        source = "norm_k1.cu",
+        entry = "pie_rmsnorm_f32",
+        grid = [call.bucket_rows, width // head_dim, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("x"),
+            IN("weight", offset = False) if has_weight else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            width,
+            head_dim,
+            call.cols("weight") if has_weight else head_dim,
+            call.attr("eps", 1e-5),
+            1 if call.attr("plus_one", False) else 0,
+            has_weight,
+            1 if (has_weight and call.dtype("weight") == dtype.f32) else 0,
+        ],
+    )
+
 kernel(
     "fused.rmsnorm",
     target = "cuda",
@@ -935,6 +967,7 @@ kernel(
     unconditional = True,
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rmsnorm_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rmsnorm_f32),
     ],
 )
 
