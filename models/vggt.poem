@@ -4,7 +4,11 @@
 # attention with 2D RoPE and per-head QK LayerNorm (`encode`), an iterative
 # AdaLN camera pose head (`camera`), DPT depth and point heads (`depth`,
 # `point`) and a DPT and CoTracker UpdateFormer point tracker (`track_feat`,
-# `track`), read from Hugging Face's `facebook/VGGT-1B` safetensors.
+# `track`), read from Hugging Face's `facebook/VGGT-1B` safetensors. A
+# frame's `[0, 1]` pixels become its patch rows (`patch`); `encode` taps the
+# heads' four layers (`features`, each the frame's then the scene's
+# attention's), whose last the camera head reads at a frame's camera token
+# and the DPT heads at its patches (`pyramid`).
 #
 # Its weights state no dtype but the convolutions' (bf16, f32 biases): the
 # deployment's precisions hold the rest. The ViT blocks' projections are
@@ -16,7 +20,10 @@ load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu"
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
 
-def layernorm_head(head_dim, eps = 1e-6):
+RESNET_MEAN = [0.485, 0.456, 0.406]
+RESNET_STD = [0.229, 0.224, 0.225]
+
+def layernorm_head(head_dim, eps):
     """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""
     s = struct(
         w = weight([head_dim]),
@@ -34,7 +41,9 @@ def layernorm_head(head_dim, eps = 1e-6):
     return module(s, forward)
 
 def agg_block(dim, heads, qk_norm, use_rope, theta, eps):
-    """Pre-LN ViT block with LayerScale, optional per-head QK LayerNorm, and optional 2D RoPE."""
+    """Pre-LN ViT block with LayerScale, optional per-head QK LayerNorm, and
+    optional 2D RoPE (the head's first half turned by a patch's row, its
+    second by its column, each half rotating its own halves)."""
     hd = dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     rope_dims = [hd // 2, hd // 2, 0, 0]
@@ -42,8 +51,8 @@ def agg_block(dim, heads, qk_norm, use_rope, theta, eps):
     s = struct(
         norm1 = layernorm(dim, eps = eps),
         qkv = linear(dim, 3 * dim, bias = True, group = "proj"),
-        q_norm = layernorm_head(hd, eps = eps) if qk_norm else None,
-        k_norm = layernorm_head(hd, eps = eps) if qk_norm else None,
+        q_norm = layernorm_head(hd, eps) if qk_norm else None,
+        k_norm = layernorm_head(hd, eps) if qk_norm else None,
         proj = linear(dim, dim, bias = True, group = "proj"),
         ls1 = weight([dim]),
         norm2 = layernorm(dim, eps = eps),
@@ -58,8 +67,8 @@ def agg_block(dim, heads, qk_norm, use_rope, theta, eps):
             q = s.q_norm(q)
             k = s.k_norm(k)
         if use_rope:
-            q = ops.elemwise.rope_axes(q, pos2d, rope_dims, thetas, "neox", hd, hd)
-            k = ops.elemwise.rope_axes(k, pos2d, rope_dims, thetas, "neox", hd, hd)
+            q = ops.elemwise.rope_axes(q, pos2d, rope_dims, thetas, "split", hd, hd)
+            k = ops.elemwise.rope_axes(k, pos2d, rope_dims, thetas, "split", hd, hd)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
@@ -77,26 +86,50 @@ def agg_block(dim, heads, qk_norm, use_rope, theta, eps):
 
     return module(s, forward)
 
-def aggregator(c, patch_layers, agg_layers):
-    """DINOv2 patch encoder followed by alternating frame and global self-attention blocks."""
-    dim = c.embed_dim
+def patch_stem(c):
+    """The DINOv2 patch embedding of a frame's `[0, 1]` pixels, normalized
+    by ImageNet's statistics (`patch`): a row a patch."""
     patch = [1, c.patch_size, c.patch_size]
     patch_w = 3 * c.patch_size * c.patch_size
-    n_patches = c.grid_side * c.grid_side
     s = struct(
-        patch_proj = linear(patch_w, dim, bias = True, group = "dense"),
+        patch_proj = linear(patch_w, c.embed_dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid(patch)
+        x = arm.input("pixels", dtype.f32, "voxel", 3)
+        cols = iota_like(x, 3)
+        pick = lambda v: cols.eq(0.0).select(fill_like(x, v[0]), cols.eq(1.0).select(fill_like(x, v[1]), fill_like(x, v[2])))
+        x = ((x - pick(RESNET_MEAN)) * pick(RESNET_STD).recip()).cast(dtype.bf16)
+        output("patches", s.patch_proj(ops.conv.patchify(x, grid, patch, tgrid)))
+
+    return module(s, forward)
+
+def aggregator(c, patch_layers, agg_layers):
+    """DINOv2 patch encoder followed by alternating frame and global
+    self-attention blocks (`encode`). A lane is a frame, its rows its five
+    special tokens (positions 0-4: DINOv2's cls and registers, then the
+    aggregator's camera and registers) and its patches (positions 5 on, the
+    `patch` pass's rows); a group is a scene, its first frame the lane whose
+    `frame_kind` is 0. Frame attention reads a lane's rows, global attention
+    its group's."""
+    dim = c.embed_dim
+    gs = c.grid_side
+    n_patches = gs * gs
+    specials = 1 + c.registers
+    taps = [min(t, agg_layers - 1) for t in c.taps]
+    s = struct(
         cls_token = weight([dim]),
-        mask_token = weight([dim]),
-        patch_reg_tokens = weight([4, dim]),
+        patch_reg_tokens = weight([c.registers, dim]),
         cls_pos_embed = weight([dim]),
         pos_embed = weight([n_patches, dim]),
         patch_blocks = [
-            agg_block(dim, c.heads, False, False, c.rope_theta, c.eps)
+            agg_block(dim, c.heads, False, False, c.rope_theta, c.dino_eps)
             for _ in range(patch_layers)
         ],
-        patch_norm = layernorm(dim, eps = c.eps),
+        patch_norm = layernorm(dim, eps = c.dino_eps),
         camera_token = weight([2, dim]),
-        register_token = weight([8, dim]),
+        register_token = weight([2 * c.registers, dim]),
         frame_blocks = [
             agg_block(dim, c.heads, True, True, c.rope_theta, c.eps)
             for _ in range(agg_layers)
@@ -108,36 +141,51 @@ def aggregator(c, patch_layers, agg_layers):
     )
 
     def forward(s, arm):
-        grid, tgrid = arm.grid(), arm.token_grid(patch)
-        _, pos2d, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), [1, 2, 3])
+        perm = arm.row_permutation()
+        frame_g = struct(perm = perm, csr = arm.lane_indptr())
+        scene_g = struct(perm = perm, csr = arm.group_indptr())
         lanes = arm.request_of_token()
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
 
-        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y = s.patch_proj(ops.conv.patchify(pixels, grid, patch, tgrid))
-        is_masked = arm.input("is_masked", dtype.f32, "row", 1)
-        y = is_masked.select(fill_like(y, 0.0) + s.mask_token.cast(dtype.f32), y.cast(dtype.f32)).cast(dtype.bf16)
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, n_patches)
-        y = residual_add(y, pos)
-        reg_id = arm.input("reg_id", dtype.i32, "lane", 1)
-        frame_kind = arm.input("frame_kind", dtype.i32, "lane", 1)
-        cls_bias = (fill_like(y, 0.0) + s.cls_token.cast(dtype.f32) + s.cls_pos_embed.cast(dtype.f32)).cast(dtype.bf16)
-        y = residual_add(y, ops.gather.rows(ops.gather.embed(reg_id, s.patch_reg_tokens, 4), lanes))
-        y = residual_add(y, cls_bias)
+        y = arm.input("patches", dtype.bf16, "row", dim)
+        posf = arm.positions().cast(dtype.f32)
+        r = float(c.registers)
+        is_cls = ops.gather.reshape(posf.eq(0.0), [1])
+        is_reg = ops.gather.reshape(posf.ge(1.0) * posf.le(r), [1])
+        is_patch = ops.gather.reshape(posf.ge(float(specials)), [1])
+        p_idx = (posf - float(specials)).max(0.0)
+        reg_idx = (posf - 1.0).max(0.0).min(r - 1.0)
 
+        # DINOv2's tokens: cls (its position) and registers (none) before the patches.
+        y = residual_add(y, ops.gather.embed(p_idx.cast(dtype.i32), s.pos_embed, n_patches))
+        cls_row = fill_like(y.cast(dtype.f32), 0.0) + s.cls_token.cast(dtype.f32) + s.cls_pos_embed.cast(dtype.f32)
+        reg_row = ops.gather.embed(reg_idx.cast(dtype.i32), s.patch_reg_tokens, c.registers).cast(dtype.f32)
+        y = is_cls.select(cls_row, is_reg.select(reg_row, y.cast(dtype.f32))).cast(dtype.bf16)
         for blk in s.patch_blocks:
-            y = blk(y, g)
+            y = blk(y, frame_g)
         y = s.patch_norm(y)
 
-        cam_tok = ops.gather.rows(ops.gather.embed(frame_kind, s.camera_token, 2), lanes)
-        reg_tok = ops.gather.rows(ops.gather.embed(reg_id, s.register_token, 8), lanes)
-        y = residual_add(y, residual_add(cam_tok, reg_tok))
+        # The aggregator's: the camera token and registers of a scene's first
+        # frame, or of its others, in place of DINOv2's.
+        kind = ops.gather.rows(arm.input("frame_kind", dtype.i32, "lane", 1).cast(dtype.f32), lanes)
+        cam_row = ops.gather.embed(kind.cast(dtype.i32), s.camera_token, 2).cast(dtype.f32)
+        agg_reg_idx = ops.gather.reshape(reg_idx, [1]) + kind * r
+        agg_reg_row = ops.gather.embed(agg_reg_idx.cast(dtype.i32), s.register_token, 2 * c.registers).cast(dtype.f32)
+        y = is_cls.select(cam_row, is_reg.select(agg_reg_row, y.cast(dtype.f32))).cast(dtype.bf16)
 
-        frame_out = y
-        for f_blk, g_blk in zip(s.frame_blocks, s.global_blocks):
-            frame_out = f_blk(y, g, pos2d)
-            y = g_blk(frame_out, g, pos2d)
-        output("features", ops.gather.concat_cols([frame_out, y]))
+        # A patch's (row, column), one on; (0, 0) for the special tokens.
+        p_col = ops.gather.reshape(p_idx, [1])
+        row_c = ((p_col * (1.0 / gs)).floor() + 1.0) * is_patch
+        col_c = ((p_col % float(gs)) + 1.0) * is_patch
+        pos2d = ops.gather.concat_cols([row_c, col_c])
+
+        tapped = []
+        for i in range(agg_layers):
+            frame_out = s.frame_blocks[i](y, frame_g, pos2d)
+            y = s.global_blocks[i](frame_out, scene_g, pos2d)
+            if i in taps:
+                tapped.append(frame_out)
+                tapped.append(y)
+        output("features", ops.gather.concat_cols(tapped))
 
     return module(s, forward)
 
@@ -337,8 +385,8 @@ def point_tracker(c, track_layers):
     td = c.track_dim
     tf = c.track_feat
     s = struct(
-        fmap_norm = layernorm(tf, eps = c.eps),
-        ffeat_norm = layernorm(tf, eps = c.eps),
+        fmap_norm = layernorm(tf, eps = c.dino_eps),
+        ffeat_norm = layernorm(tf, eps = c.dino_eps),
         ffeat_updater = linear(tf, tf, bias = True, group = "dense"),
         corr_fc1 = linear(c.track_corr_in, td, bias = True, group = "dense"),
         corr_fc2 = linear(td, tf, bias = True, group = "dense"),
@@ -346,13 +394,13 @@ def point_tracker(c, track_layers):
         vis_pred = linear(tf, 1, bias = True, group = "dense"),
         query_ref_token = weight([2, c.track_in]),
         virtual_tracks = weight([c.track_virtual, td]),
-        input_norm = layernorm(c.track_in, eps = c.eps),
+        input_norm = layernorm(c.track_in, eps = c.dino_eps),
         input_transform = linear(c.track_in, td, bias = True, group = "dense"),
-        time_blocks = [tracker_self_block(td, c.track_heads, c.eps) for _ in range(track_layers)],
-        p2v_blocks = [tracker_cross_block(td, c.track_heads, c.eps) for _ in range(track_layers)],
-        sv_blocks = [tracker_self_block(td, c.track_heads, c.eps) for _ in range(track_layers)],
-        v2p_blocks = [tracker_cross_block(td, c.track_heads, c.eps) for _ in range(track_layers)],
-        output_norm = layernorm(td, eps = c.eps),
+        time_blocks = [tracker_self_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
+        p2v_blocks = [tracker_cross_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
+        sv_blocks = [tracker_self_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
+        v2p_blocks = [tracker_cross_block(td, c.track_heads, c.dino_eps) for _ in range(track_layers)],
+        output_norm = layernorm(td, eps = c.dino_eps),
         flow_head = linear(td, c.track_flow_out, bias = True, group = "dense"),
     )
 
@@ -388,6 +436,7 @@ def vggt(c, layers = None):
     depth = lambda n: min(layers, n) if layers else n
     dpt_in = 2 * c.embed_dim
     s = struct(
+        stem = patch_stem(c),
         aggregator = aggregator(c, depth(c.patch_layers), layers or c.agg_layers),
         camera = camera_head(c, depth(c.cam_layers)),
         depth = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 2, True, c.eps, "depth"),
@@ -397,10 +446,11 @@ def vggt(c, layers = None):
     )
 
     def forward(s, inputs):
-        switch("reading", ["encode", "camera", "depth", "point", "track_feat", "track"])
+        switch("reading", ["patch", "encode", "camera", "depth", "point", "track_feat", "track"])
         switch("stream", ["points", "virtual"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # State voxel arms contiguously before token arms (one capture unit per axis).
+        s.stem(reading("patch"))
         s.depth(reading("depth"))
         s.point(reading("point"))
         s.track_feat(reading("track_feat"))
@@ -425,6 +475,8 @@ SIZES = {
         embed_dim = 1024,
         heads = 16,
         head_dim = 64,
+        registers = 4,
+        taps = [4, 11, 17, 23],
         patch_layers = 24,
         agg_layers = 24,
         cam_layers = 4,
@@ -446,7 +498,8 @@ SIZES = {
         track_flow_out = 130,
         track_virtual = 64,
         rope_theta = 100.0,
-        eps = 1e-6,
+        eps = 1e-5,
+        dino_eps = 1e-6,
     ),
 }
 
