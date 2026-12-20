@@ -233,8 +233,10 @@ impl Shell {
         let classes = &self.compiled.classes;
         let runs = |at: usize| crate::voxels::runs_over(&self.trace, classes, at, class);
         let patch = self.token_patch(class);
-        lay_clips(voxel_block(&self.trace, &runs), patch, patches, clips).or_else(|| {
-            crate::voxels::maps_clip(&self.trace, &runs, patch)
+        let makers = &self.grid_makers;
+        let block = (self.voxel_blocks).of(class, || voxel_block(&self.trace, makers, &runs));
+        lay_clips(block, patch, patches, clips).or_else(|| {
+            crate::voxels::maps_clip(&self.trace, makers, &runs, patch)
                 .then(|| lay_clips([1, 1, 1], patch, patches, clips))
                 .flatten()
         })
@@ -386,7 +388,11 @@ impl Shell {
 /// grid, so the block lands whole windows wherever the trace carves them.
 /// Only the nodes `runs` keeps (by index: those that run over a class's
 /// rows) count: a class never takes another reading's strides.
-pub(super) fn voxel_block(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) -> [u32; 3] {
+pub(super) fn voxel_block(
+    trace: &poem_ir::Trace,
+    makers: &crate::voxels::GridMakers,
+    runs: &dyn Fn(usize) -> bool,
+) -> [u32; 3] {
     use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
 
     let factor = |rule: GridRule| -> [u32; 2] {
@@ -409,12 +415,7 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) 
             GridRule::Upsample { .. } | GridRule::Shuffle { .. } => [1, 1],
         }
     };
-    let made_by = |value: poem_ir::ValueId| {
-        trace.nodes.iter().find_map(|node| match &node.op {
-            Operation::Conv(Conv::Grid { grid, rule, y }) if *y == value => Some((*grid, *rule)),
-            _ => None,
-        })
-    };
+    let made_by = |value: poem_ir::ValueId| makers.get(&value).copied();
     let mut block = [1u32, 1, 1];
     for (_, node) in trace.nodes.iter().enumerate().filter(|(at, _)| runs(*at)) {
         let (mut chain, mut at, tiled) = match &node.op {
@@ -448,7 +449,9 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) 
     // does not divide (128 bands to 65, 33, 17), so strides and factors do
     // not multiply up to what a later unshuffle divides: the first longer
     // extent of one axis that every rule maps.
-    let maps = |block: &[u32; 3]| crate::voxels::maps_clip(trace, runs, *block);
+    // The rules found once, each probe asks arithmetic alone.
+    let rules = crate::voxels::ClipRules::of(trace, makers, runs);
+    let maps = |block: &[u32; 3]| rules.maps(*block);
     if maps(&block) {
         return block;
     }
@@ -523,9 +526,18 @@ mod tests {
                 .unwrap()
                 .trace(entry, poem::Platform::Cuda, &Knobs::default())
                 .unwrap();
-            assert_eq!(super::voxel_block(&trace, &|_| true), block, "{entry}");
+            assert_eq!(
+                super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true),
+                block,
+                "{entry}"
+            );
             assert!(
-                crate::voxels::maps_clip(&trace, &|_| true, block),
+                crate::voxels::maps_clip(
+                    &trace,
+                    &crate::voxels::grid_makers(&trace),
+                    &|_| true,
+                    block
+                ),
                 "{entry}"
             );
         }
@@ -551,11 +563,11 @@ mod tests {
             .iter()
             .position(|node| matches!(node.op, Operation::Conv(Conv::Patchify { .. })))
             .unwrap();
-        let whole = super::voxel_block(&trace, &|_| true);
+        let whole = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true);
         assert!(whole[1] >= 8 && whole[2] >= 8, "{whole:?}");
         for class in classes.node_mask[patchify].iter() {
             let runs = |at: usize| crate::voxels::runs_over(&trace, &classes, at, class);
-            let block = super::voxel_block(&trace, &runs);
+            let block = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &runs);
             assert_eq!(
                 super::lay_clips(block, [1, 2, 2], 16, 4),
                 Some((vec![[4, 2, 2]; 4], 64)),
@@ -563,5 +575,57 @@ mod tests {
             );
         }
         assert_eq!(super::lay_clips([1, 8, 8], [1, 2, 2], 15, 4), None);
+    }
+
+    /// A load finds each class's block once: a second ask of the class is
+    /// the first's answer, another class finds its own, and a trace swapped
+    /// in (a reload's, which takes the blocks) finds them anew.
+    #[test]
+    fn a_class_finds_its_block_once_a_trace() {
+        let found = &std::cell::Cell::new(0);
+        let find = move |block: [u32; 3]| {
+            move || {
+                found.set(found.get() + 1);
+                block
+            }
+        };
+        let mut blocks = crate::voxels::Blocks::default();
+        assert_eq!(blocks.of(3, find([1, 8, 8])), [1, 8, 8]);
+        assert_eq!(blocks.of(3, find([1, 2, 2])), [1, 8, 8]);
+        assert_eq!(found.get(), 1);
+        assert_eq!(blocks.of(5, find([1, 2, 2])), [1, 2, 2]);
+        assert_eq!(found.get(), 2);
+        let _old = std::mem::take(&mut blocks);
+        assert_eq!(blocks.of(3, find([1, 4, 4])), [1, 4, 4]);
+        assert_eq!(found.get(), 3);
+    }
+
+    /// Wan 2.1's VAE: its rules found once, the search over every extent
+    /// its axes may take asks arithmetic alone (not a walk of the trace a
+    /// probe), and answers as each probe asked of the trace would.
+    #[test]
+    fn a_block_search_walks_the_trace_once() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let args = poem::Args::parse(["size=t2v_1p3b"]).unwrap();
+        let trace = Program::open_with_args(&Source::dir(&models), "wan2.poem", &args)
+            .unwrap()
+            .trace("wan2.poem", poem::Platform::Cuda, &Knobs::default())
+            .unwrap();
+        let block = super::voxel_block(&trace, &crate::voxels::grid_makers(&trace), &|_| true);
+        assert_eq!(block, [1, 8, 8]);
+        let rules =
+            crate::voxels::ClipRules::of(&trace, &crate::voxels::grid_makers(&trace), &|_| true);
+        for extent in [[1, 8, 8], [1, 16, 8], [2, 64, 64], [1, 120, 2], block] {
+            assert_eq!(
+                rules.maps(extent),
+                crate::voxels::maps_clip(
+                    &trace,
+                    &crate::voxels::grid_makers(&trace),
+                    &|_| true,
+                    extent
+                ),
+                "{extent:?}"
+            );
+        }
     }
 }
