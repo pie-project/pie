@@ -67,6 +67,7 @@ mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_padded_row_writes_nothing;
 #[cfg(feature = "cuda")]
 mod a_peft_cover_and_many_adapters_match_cpu;
+mod a_pixel_shuffle_past_two_to_the_31_elements_still_binds;
 mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_that_does_not_commit_folds_no_state;
