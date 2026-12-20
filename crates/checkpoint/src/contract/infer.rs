@@ -1139,6 +1139,20 @@ fn infer_unary(ty: TensorType, op: UnaryOp) -> Result<TensorType, Error> {
             )));
         }
     };
+    let integer = matches!(
+        dtype,
+        DType::I64
+            | DType::I32
+            | DType::I16
+            | DType::I8
+            | DType::U64
+            | DType::U32
+            | DType::U16
+            | DType::U8
+    );
+    if matches!(op, UnaryOp::Rem(_)) && integer {
+        return Ok(ty);
+    }
     if !matches!(dtype, DType::F32 | DType::F16 | DType::Bf16) {
         return Err(Error::Contract(format!(
             "{op:?} requires F32, F16 or BF16 elements, got {dtype:?}"
