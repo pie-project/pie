@@ -416,6 +416,12 @@ async fn generate(
     }
 
     let vae = lane("vae.decode", "latents")?;
+    // The decoder's pixels are RGB, then any channel it reads out past them
+    // (an alpha), which a picture here leaves out.
+    let colours = (vae.outputs.iter().find(|o| o.name == "pixels")).map_or(0, |o| o.width);
+    if colours < 3 {
+        return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
+    }
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         let ws = WorkingSet::new();
@@ -439,7 +445,12 @@ async fn generate(
         let pixels = Channel::new([rows, 3], dtype::f32);
         pass.epilogue(move || {
             frame.take();
-            pixels.put(intrinsics::output_rows(0, "pixels", rows));
+            let read = intrinsics::output_rows(0, "pixels", rows);
+            pixels.put(if colours == 3 {
+                read
+            } else {
+                transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+            });
         });
         pass.submit(&pipe)?;
         if let Some(trace) = &mut trace {
