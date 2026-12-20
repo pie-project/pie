@@ -229,6 +229,10 @@ def vae(c):
         denorm_bias = weight([c.in_ch], dtype.f32, values = [f32(-mu / sd) for mu, sd in zip(c.latents_mean, c.latents_std)]),
         denorm_scale = weight([c.in_ch], dtype.f32, values = [f32(sd) for sd in c.latents_std]),
         post_quant_conv = conv3d(c.in_ch, c.in_ch, 1, dtype.bf16, bias = dtype.f32),
+        # The latent the encoder's mean makes, `(mean - mean_c) / std_c`.
+        z_mean = weight([c.in_ch], dtype.f32, values = [f32(mu) for mu in c.latents_mean]),
+        z_rstd = weight([c.in_ch], dtype.f32, values = [f32(1.0 / sd) for sd in c.latents_std]),
+        quant_conv = conv3d(2 * c.in_ch, 2 * c.in_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.in_ch, dec_top, 9, dtype.bf16, bias = dtype.f32),
         dec_mid = vae_mid(dec_top, c.eps),
         dec_up_res = up_res,
@@ -261,14 +265,24 @@ def vae(c):
 
         egrid = encode_arm.grid()
         eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
-        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
+        c_in = c.vae_enc_blocks[0]
+        for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
+            skip, sgrid = eh, egrid
             for res in stage:
                 eh = res(eh, egrid)
             if dnc != None:
+                # Each down stage adds its `AvgDown3D` shortcut: its input's
+                # 2x2 blocks (of `frames` frames, the first ahead of one
+                # frame zeros) folded into channels, their groups averaged.
                 eh, egrid = dnc(eh, egrid, shape_down)
+                eh = ops.elemwise.add(eh, ops.conv.avg_down(skip, sgrid, [frames, 2, 2], c_in * frames * 4 // ch)[0])
+            else:
+                eh = ops.elemwise.add(eh, skip)
+            c_in = ch
         eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
+        eh = s.quant_conv(eh, egrid, shape1)[0]
         mean, _ = ops.gather.split_cols(eh, c.in_ch)
-        output("pixels", mean, grid = egrid)
+        output("pixels", standardize(mean, s.z_mean, s.z_rstd), grid = egrid)
 
     return module(s, forward)
 
@@ -342,6 +356,9 @@ SIZES = {
         # shortcut's; the release's reversed `temperal_downsample`).
         vae_dec_frames = [2, 2, 2, 1, 1],
         vae_enc_resnets = 2,
+        # Each encoder stage's frames per latent frame (its `AvgDown3D`
+        # shortcut's; the release's `temperal_downsample`).
+        vae_enc_frames = [1, 2, 2, 2, 1],
         vae_img_ch = 4,
         latents_mean = [
             0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177,

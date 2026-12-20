@@ -55,6 +55,7 @@ def checkpoints_of(c):
         read_mid(reads, v.enc_mid, at("encoder.mid_block"))
         read_gamma(reads, v.enc_norm.w, at("encoder.norm_out.gamma"))
         read_conv(reads, v.enc_out, at("encoder.conv_out"))
+        read_conv(reads, v.quant_conv, at("quant_conv"))
 
     def read_te(reads, te):
         prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
