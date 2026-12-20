@@ -736,10 +736,7 @@ pub fn compile_axes_of(
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
     };
     if b.buckets.is_empty() {
-        b.buckets = std::iter::successors(Some(1u32), |r| r.checked_mul(2))
-            .take_while(|&r| r < max_tokens)
-            .chain(std::iter::once(max_tokens))
-            .collect();
+        b.buckets = rungs_to(max_tokens);
     }
     let axes = poem_compiler::Budgets::of(b);
     let Some(ladder) =
@@ -818,18 +815,89 @@ impl HostRoom {
     }
 }
 
-/// `budgets` with the voxel ceiling the cpu engine seats `trace` at stated
-/// ([`compile_axes_of`]), so every shard of a group compiles at the one the
-/// group fitted.
+/// The doubling rungs to `top`, `top` the last.
+fn rungs_to(top: u32) -> Vec<u32> {
+    std::iter::successors(Some(1u32), |r| r.checked_mul(2))
+        .take_while(|&r| r < top)
+        .chain(std::iter::once(top.max(1)))
+        .collect()
+}
+
+/// `budgets` with the cpu engine's fire limits for `trace` fitted to the
+/// room `host` leaves, as a device's are fitted to its own: the token top
+/// is the widest rung (doubling, to the context) whose fire, held as this
+/// engine's forward holds it ([`forward::held_bytes`]), fits beside one
+/// sequence at the full context; the lanes the most (doubling, to the top)
+/// whose sequences fit beside that fire, and a seat each; then the voxel
+/// ceiling, where the trace reads voxels and none is stated
+/// ([`compile_axes_of`]). A group fits once and states them, so every
+/// shard compiles at them.
 ///
 /// # Errors
 ///
-/// As [`compile_axes_of`].
-pub fn seat_voxels(
+/// Where the host's room cannot be read, or holds no fire of one row
+/// beside one sequence.
+pub fn fit_budgets(
     trace: &Trace,
     budgets: &mut engine::load::Budgets,
     host: HostRoom,
 ) -> std::result::Result<(), String> {
+    let room = host.of(trace).map_err(|why| {
+        format!(
+            "the cpu engine fits `{}`'s fires to the host's room, which it cannot read ({why})",
+            trace.name
+        )
+    })?;
+    let context = budgets.max_context.max(1);
+    let sequence = crate::forward::sequence_bytes(trace, context);
+    let profile = poem_compiler::DeviceProfile::default();
+    // A fire of `tokens` rows and `lanes` lanes beside the lanes' sequences,
+    // its voxels (where it reads them) at their stated ceiling or their floor.
+    let price = |tokens: u32, lanes: u32| -> u64 {
+        let mut at = budgets.clone();
+        at.max_tokens = tokens;
+        at.max_lanes = lanes;
+        at.buckets = rungs_to(tokens);
+        at.max_voxels = Some(
+            budgets
+                .max_voxels
+                .unwrap_or(budgets.max_clips.unwrap_or(lanes).max(1)),
+        );
+        let held = compile_axes_of(trace, &at, host).ok().and_then(|axes| {
+            poem_compiler::compile_axes(trace, &axes, &profile)
+                .ok()
+                .map(|compiled| crate::forward::held_bytes(trace, &compiled, &axes))
+        });
+        held.map_or(u64::MAX, |held| {
+            held.saturating_add(sequence.saturating_mul(u64::from(lanes)))
+        })
+    };
+    let tokens = rungs_to(context)
+        .into_iter()
+        .rev()
+        .find(|&tokens| price(tokens, 1) <= room)
+        .ok_or_else(|| {
+            format!(
+                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row beside \
+                 one sequence of {context} rows",
+                room >> 20,
+                trace.name
+            )
+        })?;
+    let lanes = rungs_to(tokens)
+        .into_iter()
+        .rev()
+        .find(|&lanes| price(tokens, lanes) <= room)
+        .unwrap_or(1);
+    budgets.max_tokens = tokens;
+    budgets.max_lanes = lanes;
+    budgets.buckets = rungs_to(tokens);
+    budgets.slots = lanes;
+    tracing::info!(
+        "the cpu engine's fires fit {} MiB of the host: {tokens} tokens, {lanes} lanes, a \
+         sequence of {context} rows a lane",
+        room >> 20
+    );
     if let Some(ladder) = compile_axes_of(trace, budgets, host)?.voxels {
         budgets.max_voxels = Some(ladder.max_voxels);
         budgets.max_clips = Some(ladder.max_clips);
@@ -973,6 +1041,10 @@ impl Backend for CpuBackend {
         self.page_size = page_size;
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
+        // the pages of the sequences its lanes were fitted beside, each at the full context
+        self.target_capacity_pages =
+            u32::try_from(u64::from(max_context.div_ceil(page_size)) * u64::from(max_lanes.max(1)))
+                .unwrap_or(u32::MAX);
 
         // Build shared template Forward once at Open time so every slot forks Arc weights in O(1).
         let template = self

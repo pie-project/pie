@@ -1654,10 +1654,9 @@ pub(crate) fn create_cpu_shard_group(
     }
 
     let page_size = engine::Budgets::default().page_size;
+    // The fire limits are fitted to the host below (`backend_cpu::fit_budgets`).
     let budgets = engine::Budgets {
-        max_lanes: 16,
-        max_tokens: 512,
-        buckets: vec![1, 16, 64, 256, 512],
+        buckets: Vec::new(),
         max_adapters: 0,
         page_size,
         max_context: ctx
@@ -1666,11 +1665,11 @@ pub(crate) fn create_cpu_shard_group(
             .unwrap_or(2048)
             .max(page_size),
         context_from: Default::default(),
-        slots: 16,
         max_patches: None,
         max_images: None,
         max_voxels: None,
         max_clips: None,
+        ..engine::Budgets::default()
     };
 
     let mut base_request = if pp == 1 && max_tp == 1 {
@@ -1696,12 +1695,12 @@ pub(crate) fn create_cpu_shard_group(
             ctx.overrides,
         )?
     };
-    // The group fits its voxel ceiling once, so every shard compiles at it.
+    // The group fits its fire limits once, so every shard compiles at them.
     let host = backend_cpu::HostRoom {
         device: base_request.residency.device,
         weights_held: false,
     };
-    backend_cpu::seat_voxels(&base_request.trace, &mut base_request.budgets, host)
+    backend_cpu::fit_budgets(&base_request.trace, &mut base_request.budgets, host)
         .map_err(|why| anyhow!(why))?;
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
