@@ -9,11 +9,12 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Def, InputAxis, Platform, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 8] = [
+const BOUND: [&str; 9] = [
     "latents",
     "timestep",
     "target_timestep",
     "guidance",
+    "image_size",
     "context",
     "length",
     "seconds_start",
@@ -32,7 +33,7 @@ const ELSEWHERE: [&str; 6] = [
 ];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 10] = [
+const SERVED: [&str; 12] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
@@ -42,6 +43,8 @@ const SERVED: [&str; 10] = [
     "krea2(size=12b)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
+    "sd15(size=base)",
+    "sdxl(size=base_1p0)",
     "z_image(size=turbo)",
 ];
 
@@ -54,14 +57,12 @@ const FILMED: [&str; 1] = ["wan2(size=t2v_1p3b)"];
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 9] = [
+const APART: [&str; 7] = [
     "hunyuan_video(size=13b)",
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
     "ltx2(size=2p5)",
-    "sd15(size=base)",
     "sd35(size=large)",
-    "sdxl(size=base_1p0)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
 ];
@@ -169,6 +170,10 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
             reads("text");
         }
         stated_as_it_has(entry, &program);
+        assert!(
+            meta(&program)["format"].as_str().is_some(),
+            "{entry}: its meta states the `format` its prompts are written in"
+        );
         for reading in ["denoise", "vae.decode", "schedule"] {
             reads(reading);
         }
@@ -226,7 +231,10 @@ fn each_program_stating_conditions_names_what_it_has() {
         }
     }
     stating.sort();
-    assert_eq!(stating, ["flux.poem", "sd35.poem"]);
+    assert_eq!(
+        stating,
+        ["flux.poem", "sd15.poem", "sd35.poem", "sdxl.poem"]
+    );
 }
 
 #[test]

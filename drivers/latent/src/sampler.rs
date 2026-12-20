@@ -300,10 +300,12 @@ struct Seeded {
     grid: usize,
 }
 
-/// A grid the samples step on: its sigmas, timesteps, tables and, for a
-/// stream's own, the timestep its lanes read.
+/// A grid the samples step on: its sigmas (the first, which an Euler
+/// sample's noise starts at), timesteps, tables and, for a stream's own,
+/// the timestep its lanes read.
 #[derive(Clone, Copy)]
 struct Grid {
+    first: f32,
     sigmas: Channel,
     ts: Channel,
     tables: Tables,
@@ -380,6 +382,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     // The model's grid, then each sample's stream's own where the schedule
     // reads one out for it.
     let mut grids = vec![Grid {
+        first: d.sched.sigmas.first().copied().unwrap_or(1.0),
         sigmas: Channel::from(d.sched.sigmas.clone()),
         ts: Channel::from(ts),
         tables: Tables::of(solver, &d.sched.sigmas)?,
@@ -397,6 +400,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             own_ts.push(0.0);
             grid_of[s] = grids.len();
             grids.push(Grid {
+                first: read.sigmas.first().copied().unwrap_or(1.0),
                 sigmas: Channel::from(read.sigmas.clone()),
                 ts: Channel::from(own_ts),
                 tables: Tables::of(solver, &read.sigmas)?,
@@ -463,8 +467,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 Tensor::constant([sample.j]),
             );
             let noise = sample.shape.noise(key);
-            match grids_pro[sample.grid].tables {
-                Tables::Euler => sample.x.put(noise),
+            let grid = &grids_pro[sample.grid];
+            match grid.tables {
+                // (the noise at the grid's first sigma: 1 for a flow from
+                // pure noise, below it for an epsilon model's flow)
+                Tables::Euler if grid.first == 1.0 => sample.x.put(noise),
+                Tables::Euler => sample.x.put(&noise * grid.first),
                 Tables::Dpm(tables, init) => {
                     let x0 = &noise * init;
                     let x_in = sample.x_in.expect("a DPM sample's input");

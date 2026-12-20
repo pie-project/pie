@@ -14,17 +14,9 @@ load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
 load("./lib/sizes.poem", "sized", "published")
-load("./lib/text_encoders.poem", "clip_encoder", "t5_encoder")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
-
-def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
-    """A prompt as the text reading `reading` writes it, for a guest to
-    make a denoiser input of (`meta["conditions"]`): tokenized by the
-    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
-    ids, its `output` read out: every row, or the row of its last token
-    (`rows = "end"`), where a CLIP pools."""
-    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled CLIP vector, or guidance."""
