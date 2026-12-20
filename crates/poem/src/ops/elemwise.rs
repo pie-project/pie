@@ -526,6 +526,35 @@ pub fn fill(like: &Value, value: f32) -> Value {
     fill_width(like, 1, value)
 }
 
+/// A number beside `like` in an arithmetic op: [`fill`]'s `[rows(like), 1]`
+/// column, except beside a one-dim constant row (a channel's weight, `[C]`),
+/// where it keeps that row's shape. Beside `[C]` a `[C, 1]` column would
+/// make `w + 1e-9` a column of `C` rows, read by a `[rows, C]` plane row
+/// for row, past its `C` values, not channel for channel.
+pub(crate) fn scalar_beside(like: &Value, value: f32) -> Value {
+    let Ty::Tensor { shape, .. } = like.ty() else {
+        panic!("a number goes beside a tensor");
+    };
+    let [Dim::Const(_)] = shape.as_slice() else {
+        return fill(like, value);
+    };
+    let r = like.rec();
+    let y = r.fresh(Ty::Tensor {
+        shape: shape.clone(),
+        dtype: Dtype::F32,
+    });
+    r.push(
+        Elemwise::Fill {
+            like: like.id(),
+            width: 1,
+            value,
+            y: y.id(),
+        },
+        &[like],
+    );
+    y
+}
+
 /// Constant scalar `value` as `[rows(like), width]` f32.
 pub fn fill_width(like: &Value, width: u32, value: f32) -> Value {
     let r = like.rec();
