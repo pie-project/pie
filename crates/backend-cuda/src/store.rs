@@ -2621,7 +2621,9 @@ fn elem_size(dtype: Dtype) -> u32 {
 
 /// The widest window a windowed kv row is declared with. Every read of such
 /// a row must look through a window no wider, since the pages behind it
-/// read the null page.
+/// read the null page. A load windowed in every kv row has none: its
+/// working sets page their tokens by the kv list, so its rows are held
+/// whole there, each still read through its window.
 pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
     for node in &trace.nodes {
         let Some(read) = kv::reads(&node.op) else {
@@ -2647,14 +2649,18 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
             });
         }
     }
-    Ok(trace
+    let windows: Vec<Option<u32>> = trace
         .caches
         .iter()
         .filter_map(|row| match row {
-            CacheRow::Kv { window, .. } => *window,
+            CacheRow::Kv { window, .. } => Some(*window),
             CacheRow::State { .. } => None,
         })
-        .max())
+        .collect();
+    if windows.iter().all(Option::is_some) {
+        return Ok(None);
+    }
+    Ok(windows.into_iter().flatten().max())
 }
 
 fn narrow(n: u64) -> i32 {
@@ -2668,6 +2674,16 @@ fn wide(n: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_windowed_in_every_kv_row_holds_its_rows_whole() {
+        let trace =
+            |name: &str| poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
+        let all = trace("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
+        assert_eq!(window_of(&all).unwrap(), None);
+        let mixed = trace("gemma3(layers=6,size=1b)-bf16-kv-bf16");
+        assert!(window_of(&mixed).unwrap().is_some());
+    }
 
     #[test]
     fn the_bodies_are_held_ahead_of_the_kv_fill_and_refused_by_name_past_the_floor() {
