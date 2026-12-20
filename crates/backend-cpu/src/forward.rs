@@ -918,7 +918,27 @@ impl Forward {
                 Def::Input(RuntimeInput::Mask | RuntimeInput::Geometry { .. }) | Def::Cache(_) => {
                     Held::Opaque
                 }
-                Def::Input(other) => return Err(format!("no input {other:?} here")),
+                // another reading's input (a tower's pixels beside a text
+                // reading) is left unbound: no node the word runs reads it
+                Def::Input(other) => {
+                    let me = poem_ir::ValueId(id as u32);
+                    let mut ins = Vec::new();
+                    let read = self.trace.nodes.iter().any(|node| {
+                        ins.clear();
+                        poem_ir::Operands::inputs(&node.op, &mut ins);
+                        node.guard.holds(word) && ins.contains(&me)
+                    }) || self.trace.values.iter().any(|decl| match &decl.def {
+                        // (a merge's arm the word takes reads it too)
+                        Def::Merge(arms) => arms
+                            .iter()
+                            .any(|(arm, guard)| *arm == me && guard.holds(word)),
+                        _ => false,
+                    });
+                    if read {
+                        return Err(format!("no input {other:?} here"));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             vals[id] = Some(held);
