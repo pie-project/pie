@@ -1973,10 +1973,13 @@ impl TensorSink for Landing<'_> {
 }
 
 /// The banks a low-precision product reads, and the K a scale of each covers:
-/// their scales are read only by that product, which takes them in atoms.
+/// their scales are read only by that product, which takes them in atoms. An
+/// MXFP8 bank whose select quantizes no activation (W8A16) is one: its
+/// select reads its exponents in atoms too.
 #[cfg(feature = "cuda")]
 fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
     use poem_ir::{Def, Linear, Operation};
+    // The weight, and whether its product quantizes its activations.
     let lowp = |op: &Linear| match op {
         Linear::Matmul {
             w,
@@ -1990,7 +1993,14 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
             quantized: true,
             quant: Some(_),
             ..
-        } => Some(*w),
+        } => Some((*w, true)),
+        Linear::IndexedMatmul {
+            bank: w,
+            bias: None,
+            quantized: true,
+            quant: None,
+            ..
+        } => Some((*w, false)),
         _ => None,
     };
     let mut banks = BTreeMap::new();
@@ -1999,12 +2009,14 @@ fn act_quant_banks(trace: &Trace) -> BTreeMap<usize, u32> {
             Operation::Linear(op) => lowp(op).into_iter().collect(),
             _ => continue,
         };
-        for w in ws {
+        for (w, acted) in ws {
             let Some(Def::Weight(at)) = trace.values.get(w.0 as usize).map(|v| &v.def) else {
                 continue;
             };
             let at = *at as usize;
             let gran = match trace.params[at].dtype {
+                Dtype::E4m3 if !acted && fp8_bank_gran(trace, at) == 32 => 32,
+                _ if !acted => continue,
                 Dtype::Nvfp4 => 16,
                 Dtype::Mxfp4 => 32,
                 Dtype::E4m3 | Dtype::E4m3tile128 => fp8_bank_gran(trace, at),
