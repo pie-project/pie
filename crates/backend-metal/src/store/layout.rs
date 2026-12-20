@@ -433,13 +433,12 @@ impl Layout {
         self.shapes().map(Slots::seat_chunks).sum()
     }
 
-    /// The chunks one working set at `pages` kv pages takes beside the null
-    /// chunk: its pages, its record and one a fire writes copy-on-write.
     /// The state room, in bytes, a pool of this layout states for
     /// `seats` seat-addressed lanes of `pages` kv pages each and a fire's
     /// `rows_pages` pages landing past them, fired directly with no runtime
     /// (`pie tune --check-estimate`'s shells): their pages in list chunks and
-    /// their records' pieces in fixed chunks, at least one working set
+    /// their records' pieces in fixed chunks, a recurrent model's state rows
+    /// in its rs chunks, each window list's slots, at least one working set
     /// ([`Layout::least_chunks`]). The null chunk, the tables run and that
     /// state are rounded up to whole segments, and one more segment absorbs
     /// what a buffer's mapped tail takes back: they all lie in bottom
@@ -451,16 +450,37 @@ impl Layout {
             shape.map_or(0, |shape| slots.div_ceil(u64::from(shape.per_chunk.max(1))))
         };
         let seats = u64::from(seats);
+        let context = u32::try_from(pages * u64::from(self.page_size)).unwrap_or(u32::MAX);
+        let ring = self.ring.is_some();
+        let windows: Vec<(Slots, u32)> = self
+            .window_lists()
+            .map(|w| {
+                (
+                    w.slots,
+                    Self::window_seat_pages(context, w.rows, w.tokens, ring),
+                )
+            })
+            .collect();
         let held = chunks(seats * pages + rows_pages, self.list)
-            + chunks(seats * u64::from(self.pieces), self.fixed);
+            + chunks(seats * u64::from(self.pieces), self.fixed)
+            + chunks(seats * pages, self.rs)
+            + windows
+                .iter()
+                .map(|&(slots, per_seat)| chunks(seats * u64::from(per_seat), Some(slots)))
+                .sum::<u64>();
+        let slot_bytes = |shape: Option<Slots>| shape.map_or(0, |shape| shape.slot_bytes);
         let least = u64::from(Self::least_chunks(
             self.chunk_bytes,
             [
-                self.list.map_or(0, |list| list.slot_bytes),
-                self.fixed.map_or(0, |fixed| fixed.slot_bytes),
+                slot_bytes(self.list),
+                slot_bytes(self.fixed),
+                slot_bytes(self.rs),
             ],
             self.pieces,
             u32::try_from(pages).unwrap_or(u32::MAX),
+            windows
+                .iter()
+                .map(|&(slots, per_seat)| (slots.slot_bytes, per_seat)),
         ));
         let segment = u64::from(self.segment_chunks.max(1));
         let below = 1 + u64::from(self.tables);
@@ -468,8 +488,32 @@ impl Layout {
         state * self.chunk_bytes
     }
 
+    /// The slots a seat of a window list retaining `rows` rows, `tokens` a
+    /// slot, takes at `context` tokens: its context, or the ring's rows
+    /// where a ring folds the window and they are more.
     #[must_use]
-    pub fn least_chunks(chunk_bytes: u64, [list, fixed]: [u64; 2], pieces: u32, pages: u32) -> u32 {
+    pub fn window_seat_pages(context: u32, rows: u32, tokens: u32, ring: bool) -> u32 {
+        let tokens = tokens.max(1);
+        let ring = if ring {
+            crate::chunks::MetalRing::rows(rows, tokens) / tokens
+        } else {
+            0
+        };
+        context.div_ceil(tokens).max(1).max(ring)
+    }
+
+    /// The chunks one working set at `pages` kv pages takes beside the null
+    /// chunk: its pages, its record and one a fire writes copy-on-write, a
+    /// recurrent model's state rows (a row a page) and each window list's
+    /// `(slot bytes, slots)`.
+    #[must_use]
+    pub fn least_chunks(
+        chunk_bytes: u64,
+        [list, fixed, rs]: [u64; 3],
+        pieces: u32,
+        pages: u32,
+        windows: impl IntoIterator<Item = (u64, u32)>,
+    ) -> u32 {
         let chunks = |slots: u32, bytes: u64| -> u32 {
             if bytes == 0 {
                 return 0;
@@ -477,7 +521,14 @@ impl Layout {
             let per = u32::try_from((chunk_bytes / bytes).max(1)).unwrap_or(u32::MAX);
             slots.div_ceil(per)
         };
-        1 + chunks(pages, list) + chunks(Self::least_record_slots(pieces), fixed)
+        let windows: u32 = windows
+            .into_iter()
+            .map(|(bytes, slots)| chunks(slots, bytes))
+            .sum();
+        1 + chunks(pages, list)
+            + chunks(Self::least_record_slots(pieces), fixed)
+            + chunks(pages, rs)
+            + windows
     }
 
     /// Slots for the active record and one checkpoint or copy-on-write record.
@@ -646,5 +697,48 @@ impl Layout {
             record_bytes: 0,
             windowed: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// A kv list of 64 KiB slots, records of one 4 KiB piece, in 1 MiB
+    /// chunks of 8-chunk segments: two seats of 64 pages.
+    fn kv() -> Layout {
+        Layout::new(MIB, 1 << 12, 8, 16, [64 << 10, 4 << 10], 1, 2, 64).expect("lays")
+    }
+
+    /// The check's shells seat a recurrent model's state rows and a
+    /// windowed model's window lists as the serve does: a shell's room
+    /// holds them beside its kv pages and records, at least one working set
+    /// of each.
+    #[test]
+    fn a_shells_room_holds_its_state_rows_and_window_lists() {
+        let (seats, pages) = (2u32, 64u64);
+        let bare = kv().shell_room(seats, pages, 0);
+        // State rows of 256 KiB, a row a page: 2 x 64 rows, 4 a chunk.
+        let recurrent = kv().with_rs(256 << 10, 16, 64).expect("lays rs");
+        let room = recurrent.shell_room(seats, pages, 0);
+        assert!(
+            room >= bare + 32 * MIB,
+            "{} MiB holds no more than {} MiB without the state rows",
+            room / MIB,
+            bare / MIB
+        );
+        // A window list of 128 KiB slots of 16 tokens: 2 x 64 slots, 8 a chunk.
+        let windowed = kv()
+            .with_window(128 << 10, 512, 16, 64)
+            .expect("lays window");
+        let room = windowed.shell_room(seats, pages, 0);
+        assert!(
+            room >= bare + 16 * MIB,
+            "{} MiB holds no more than {} MiB without the window list",
+            room / MIB,
+            bare / MIB
+        );
     }
 }
