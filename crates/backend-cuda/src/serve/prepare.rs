@@ -2036,12 +2036,7 @@ impl Shell {
         let holds = engine::RungReplay {
             carried_max: Some(self.budget.max_tokens),
             own_max: None,
-            scratch: engine::ScratchBytes {
-                slot_bytes: Vec::new(),
-                lane_bytes: 0,
-                room_bytes: 0,
-                pad: 1,
-            },
+            scratch: engine::ScratchBytes::default(),
         };
         let count = engine::ReplayRows {
             carried: replayed,

@@ -1442,7 +1442,28 @@ impl PreparedLoad<'_> {
         // wired for the life of the load, in what the device's measured
         // capacity leaves once the model's bytes and one fire's are placed.
         // A stated `kv_budget` is its bytes; none takes all of the room.
-        let rs_layout = crate::rs::Layout::read(&boot.trace)?.map(std::sync::Arc::new);
+        // Its work area holds the lanes that fill the device in the kernels
+        // reading it: the device's full-rate workgroups, its cores times the
+        // workgroups a core holds at once as its profile measures them
+        // (`engine::roofline::Constants::full_rate_workgroups`).
+        let full_rate = chip
+            .rates()
+            .workgroups_per_core
+            .zip(device.cores())
+            .map(|(per, cores)| per * f64::from(cores.max(1)));
+        let rs_layout = crate::rs::Layout::read(&boot.trace)?
+            .map(|layout| layout.with_work_lanes(full_rate))
+            .map(std::sync::Arc::new);
+        if let Some(layout) = rs_layout.as_deref()
+            && let Some(lanes) = layout.work_lanes
+        {
+            tracing::info!(
+                lanes,
+                full_rate,
+                groups_a_lane = layout.work_lane_groups,
+                "metal: the recurrent work area holds a lane group"
+            );
+        }
         let rows = crate::store::Rows::plan(&boot.trace, &recipe, &facts, rs_layout.as_deref())?;
         let page_size = rows.page_size(boot.page_size);
         let paging_at = |pages: u64, slots: u32| Paging::of(page_size, boot.context, slots, pages);
@@ -2842,6 +2863,7 @@ impl Shell {
             scratch: engine::ScratchBytes {
                 slot_bytes: layout.slots.clone(),
                 lane_bytes: layout.work_elems.saturating_mul(4),
+                lane_cap: layout.work_lanes,
                 room_bytes: self
                     .arena
                     .rs_rooms()
