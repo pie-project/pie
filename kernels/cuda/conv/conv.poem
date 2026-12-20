@@ -101,10 +101,11 @@ def _pixel_shuffle(call, dev):
         return None
     if call.dtype("y") != call.dtype("x"):
         return None
-    if o_rows > 2147483647 // c_out:
-        return None
+    # An element is indexed at 64 bits; a voxel row and the grid at 32.
     total = o_rows * c_out
     blocks = (total + 255) // 256
+    if o_rows > 2147483647 or blocks > 2147483647:
+        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::pixel_shuffle<{}>".format(t),
@@ -174,10 +175,11 @@ def _pixel_unshuffle(call, dev):
         return None
     if call.dtype("y") != call.dtype("x"):
         return None
-    if o_rows > 2147483647 // c_out:
-        return None
+    # An element is indexed at 64 bits; a voxel row and the grid at 32.
     total = o_rows * c_out
     blocks = (total + 255) // 256
+    if o_rows * vol > 2147483647 or blocks > 2147483647:
+        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::pixel_unshuffle<{}>".format(t),
