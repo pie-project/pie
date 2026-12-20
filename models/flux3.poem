@@ -153,11 +153,14 @@ def denoiser(c):
             ss, g = ops.gather.split_cols(m, 2 * dim)
             return struct(scale_shift = ss, gate = g)
 
+        # The image at the step's timestep, the text and references at 0; a
+        # flow map adds the timestep the step lands on to every mode's.
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = merge([t.on(image), fill_like(t.on(~image), 0.0)])
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         if s.t_target_embed != None:
-            dt = arm.input("target_timestep", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.t_target_embed(sinusoid(dt, 256, 10000.0, True, 1.0)))
+            lands = arm.input("target_timestep", dtype.f32, "lane", 1)
+            temb = ops.elemwise.add(temb, s.t_target_embed(sinusoid(lands, 256, 10000.0, True, 1.0)))
         stemb = ops.elemwise.silu(temb)
 
         em_txt = split_mod(s.early_mod_txt(stemb).on(text))
@@ -341,9 +344,8 @@ def flux3(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    # The release's denoiser (diffusers' `Flux3Transformer2DModel`) embeds its text
-    # and references at timestep 0 and reads its prompt's padding; this one does
-    # neither yet.
+    # The release's denoiser (diffusers' `Flux3Transformer2DModel`) reads its
+    # prompt's padding (to a multiple of 80 rows); this one does not yet.
     return program(
         s,
         forward,
