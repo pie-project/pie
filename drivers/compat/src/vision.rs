@@ -208,7 +208,7 @@ impl Vision {
 
     /// Granite-Docling's: one 512-pixel tile of 16-pixel patches in 2 x 2
     /// blocks, the still stretched to it (the processor's `crop_to_patches`
-    /// off).
+    /// off), framed as the processor frames its global view.
     #[must_use]
     pub fn granite_docling() -> Vision {
         Vision::marked(
@@ -216,7 +216,11 @@ impl Vision {
                 height: 512,
                 width: 512,
             },
-            ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
+            (
+                "<fake_token_around_image><global-img>",
+                "<image>",
+                "<fake_token_around_image>",
+            ),
         )
     }
 

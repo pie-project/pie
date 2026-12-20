@@ -1586,7 +1586,7 @@ impl Shell {
         }
         // The rs scratch the recurrent seat binds (its own rows, the rows
         // its lanes carry in, each lane's work): checked against the rung's
-        // region, touched, and bound at this size.
+        // region and bound at this size.
         let rs_bytes = if rs_active {
             let layout = self
                 .rs_layout
@@ -1907,9 +1907,9 @@ impl Shell {
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
         // What the fire touches on the device: its rows of the carve, its
-        // rung's planes, the rs scratch its recurrent seat binds, and the
-        // own-row chunks its windowed lanes took.
-        let mut touched = self.arena.touched(fire, rs_bytes);
+        // rung's planes, and the own-row chunks its windowed lanes took. The
+        // rs scratch its kernels are handed is mapped once it is encoded.
+        let mut touched = self.arena.touched(fire);
         // Of the rung's kernel scratch plane, what the plane laid for the
         // fire's own rows takes of each room.
         let tokens = self.arena.current_tokens();
@@ -2921,14 +2921,18 @@ impl Shell {
             let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
             let run = run.with_tp_rank(self.tp_rank);
             let mut run = run.with_regions(self.compiled.template());
-            walk(
-                &self.trace,
-                &self.compiled,
-                &p.descriptor,
-                &mut run,
-                &mut Cursor::new(&place),
-                Filter::default(),
-            )?;
+            // Every configure the walk misses (each shape a fire meets
+            // first) shares one evaluator, made at the first.
+            poem::star::pattern::configure_scope(|| {
+                walk(
+                    &self.trace,
+                    &self.compiled,
+                    &p.descriptor,
+                    &mut run,
+                    &mut Cursor::new(&place),
+                    Filter::default(),
+                )
+            })?;
             // The fills the GPU still awaits land before the frame commits.
             run.drain_fills(true)?;
             let ran = host_ran.get();

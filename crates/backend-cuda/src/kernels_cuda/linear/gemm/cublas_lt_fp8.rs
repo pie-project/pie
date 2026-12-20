@@ -539,17 +539,23 @@ fn run(
     }
     if d != y.ptr {
         // The padded product's first `m` rows are the output's.
-        // SAFETY: `d` is the `mpad * n` bf16 scratch slab the matmul wrote
-        // and `m <= mpad`; `y` is the caller's `m x n` bf16 output. Both are
-        // on `ctx`'s stream, live by `Ctx::on`'s contract.
-        let copied = unsafe {
-            cudaMemcpyAsync(
-                y.ptr as usize as *mut c_void,
-                d as usize as *const c_void,
-                m as usize * n as usize * 2,
-                cudaMemcpyKind::cudaMemcpyDeviceToDevice,
-                ctx.stream().cast(),
-            )
+        let copied = if crate::kernels_cuda::sizing::active() {
+            // A size-only walk (`crate::kernels_cuda::sizing`) moves nothing:
+            // its pointers stand in for slabs not yet laid.
+            cudarc::runtime::sys::cudaError::cudaSuccess
+        } else {
+            // SAFETY: `d` is the `mpad * n` bf16 scratch slab the matmul wrote
+            // and `m <= mpad`; `y` is the caller's `m x n` bf16 output. Both
+            // are on `ctx`'s stream, live by `Ctx::on`'s contract.
+            unsafe {
+                cudaMemcpyAsync(
+                    y.ptr as usize as *mut c_void,
+                    d as usize as *const c_void,
+                    m as usize * n as usize * 2,
+                    cudaMemcpyKind::cudaMemcpyDeviceToDevice,
+                    ctx.stream().cast(),
+                )
+            }
         };
         if copied != cudarc::runtime::sys::cudaError::cudaSuccess {
             return Err(refuse(

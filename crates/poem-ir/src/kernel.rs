@@ -540,6 +540,49 @@ pub struct PoemConfigureSpec {
     pub base_dir: String,
     /// Ordered `(when, configure)` variants tried at `load()` time.
     pub variants: Vec<ConfigureVariant>,
+    /// The manifest as its first `configure` evaluated it, shared by every
+    /// clone of the spec.
+    #[serde(skip)]
+    pub module: ConfigureModule,
+}
+
+/// A spec's evaluated manifest, held by whoever evaluates it (the Starlark
+/// host's frozen module) and found by every clone of the spec without
+/// hashing its source again. No part of the spec's identity.
+#[derive(Clone, Default)]
+pub struct ConfigureModule(std::sync::Arc<std::sync::OnceLock<ConfigureModuleValue>>);
+
+type ConfigureModuleValue = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+impl ConfigureModule {
+    /// The module, made by `make` where no `T` is held yet.
+    ///
+    /// # Errors
+    ///
+    /// `make`'s.
+    pub fn get_or_make<T: Clone + Send + Sync + 'static, E>(
+        &self,
+        make: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        if let Some(held) = self.0.get().and_then(|held| held.downcast_ref::<T>()) {
+            return Ok(held.clone());
+        }
+        let made = make()?;
+        let _ = self.0.set(std::sync::Arc::new(made.clone()));
+        Ok(made)
+    }
+}
+
+impl std::fmt::Debug for ConfigureModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfigureModule")
+    }
+}
+
+impl PartialEq for ConfigureModule {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The backend directories directly under `kernels/`.
@@ -910,6 +953,7 @@ mod source_key_tests {
             libraries: Vec::new(),
             base_dir: base_dir.into(),
             variants: Vec::new(),
+            module: super::ConfigureModule::default(),
         }
     }
 

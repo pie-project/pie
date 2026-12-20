@@ -352,8 +352,8 @@ pub fn split_rows(
         Bf16 => "split_rows_bfloat16",
         F32 => "split_rows_float32",
     });
-    nonzero(OP, "the left half of this cut", left.width)?;
-    nonzero(OP, "the right half of this cut", right.width)?;
+    // Either half may be empty, the row it cuts not.
+    nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(
         left.width, width,
         "the left half is the width this cut states"

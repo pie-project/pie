@@ -1584,7 +1584,7 @@ def _linear_moe_route(call, dev):
     pdl = call.tuning("pdl", False)
 
     if sk == "softmax" or sk == "softmax_scaled":
-        t = _bf16_f16(logits_dt)
+        t = _f32_bf16_f16(logits_dt)
         if t == None or experts <= 0 or experts > 512 or call.cols("logits") != experts:
             return None
         if call.cols("routes") != top_k or call.cols("weights") != top_k:

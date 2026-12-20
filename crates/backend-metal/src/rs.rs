@@ -79,6 +79,14 @@ pub struct Layout {
     pub out_of: HashMap<u32, usize>,
     pub token_bytes: u64,
     pub work_elems: u64,
+    /// The fewest threadgroups a lane launches in any kernel that reads the
+    /// work area (`kernels_metal::ssm::gdn_work_lane_groups`); `None` where
+    /// none reads it.
+    pub work_lane_groups: Option<u64>,
+    /// The lanes the work area holds: a kernel that reads it runs a fire's
+    /// lanes in groups of so many ([`Layout::with_work_lanes`]); `None`, a
+    /// fire's every lane.
+    pub work_lanes: Option<u32>,
     /// Whether every op that reads a state slot runs the paged forms (the
     /// verify conv and the gated-delta verify and carried scans): then a
     /// decode lane reads its carried rows from its buffer pages wherever it
@@ -395,6 +403,11 @@ impl Layout {
                     layout.work_elems = layout
                         .work_elems
                         .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
+                    layout.read_work(if *householder > 1 {
+                        crate::kernels_metal::ssm::recurrence_work_lane_groups(*v_heads)
+                    } else {
+                        crate::kernels_metal::ssm::gdn_work_lane_groups(*v_heads, *k_dim, *v_dim)
+                    });
                 }
                 Operation::Ssm(Ssm::Kda {
                     f,
@@ -412,6 +425,9 @@ impl Layout {
                     layout.work_elems = layout
                         .work_elems
                         .max(u64::from(*heads) * u64::from(*head_dim) * u64::from(*head_dim));
+                    layout.read_work(crate::kernels_metal::ssm::recurrence_work_lane_groups(
+                        *heads,
+                    ));
                 }
                 Operation::Gather(Gather::NgramIds {
                     ids,
@@ -549,6 +565,42 @@ impl Layout {
         layout.share(trace);
         layout.compact = compact(trace);
         Ok(Some(layout))
+    }
+
+    /// Counts a kernel that reads the work area, launching `groups`
+    /// threadgroups a lane.
+    fn read_work(&mut self, groups: u64) {
+        self.work_lane_groups = Some(self.work_lane_groups.map_or(groups, |had| had.min(groups)));
+    }
+
+    /// The layout whose work area holds the lanes that fill the device in
+    /// the narrowest kernel reading it: the device's full-rate workgroups
+    /// (`full_rate`, its cores times the workgroups a core holds at once, as
+    /// its profile measures them) over that kernel's threadgroups a lane.
+    /// More lanes at once run in later waves of the same launch, so a kernel
+    /// running a fire's lanes in groups of so many keeps the device as full,
+    /// and the area holds so many lanes, not a fire's every one. Unchanged
+    /// where the profile states no rate or no kernel reads the area.
+    #[must_use]
+    pub fn with_work_lanes(mut self, full_rate: Option<f64>) -> Layout {
+        self.work_lanes = match (full_rate, self.work_lane_groups) {
+            (Some(workgroups), Some(groups)) if workgroups.is_finite() && workgroups > 0.0 => {
+                let lanes = (workgroups / groups.max(1) as f64).ceil();
+                Some(if lanes >= f64::from(u32::MAX) {
+                    u32::MAX
+                } else {
+                    (lanes as u32).max(1)
+                })
+            }
+            _ => None,
+        };
+        self
+    }
+
+    /// The lanes of a fire of `lanes` the work area holds at once.
+    #[must_use]
+    pub fn work_lanes(&self, lanes: u32) -> u32 {
+        self.work_lanes.map_or(lanes, |held| lanes.min(held))
     }
 
     /// Lays the planes and regions in scratch slots: one of a role (a
@@ -816,9 +868,15 @@ pub struct Seat {
     pub page_bytes: u64,
     pub per_chunk: u32,
     pub ids: crate::store::pool::PageIds,
-    pub ext_in: Vec<Tensor>,
-    pub ext_out: Vec<Tensor>,
-    pub work: Tensor,
+    /// Each plane's extended rows, each region's and the work area, with
+    /// the bytes each takes of the span: bound by [`Seat::plane`],
+    /// [`Seat::region`] and [`Seat::work`] alone, which mark what the fire
+    /// maps ([`Seat::touched`]).
+    ext_in: Vec<(Tensor, (u64, u64))>,
+    ext_out: Vec<(Tensor, (u64, u64))>,
+    work: (Tensor, (u64, u64)),
+    /// What the fire's kernels were handed of the rs scratch.
+    taken: RefCell<Vec<(u64, u64)>>,
     pub rows_ext: u32,
     /// Each lane's [`page_table`] row, when every lane's rows fit one: a
     /// verify arm then reads the replayed rows from the buffer and lands the
@@ -855,7 +913,7 @@ impl Seat {
         for &slot in &layout.slots {
             at += (rows * slot).max(4).next_multiple_of(256);
         }
-        at += (u64::from(lanes.max(1)) * layout.work_elems * 4)
+        at += (u64::from(layout.work_lanes(lanes).max(1)) * layout.work_elems * 4)
             .max(4)
             .next_multiple_of(256);
         at.max(256)
@@ -898,13 +956,21 @@ impl Seat {
                 here
             })
             .collect();
-        let take = |slot: usize, row_bytes: u64, width: u32, dtype: Dtype| -> Result<Tensor> {
-            let bytes = rows * row_bytes;
-            Ok(Tensor::new(
-                handles.bind(scratch, base + slot_at[slot], bytes.max(4))?,
-                rows_ext.max(1),
-                width,
-                dtype,
+        let take = |slot: usize,
+                    row_bytes: u64,
+                    width: u32,
+                    dtype: Dtype|
+         -> Result<(Tensor, (u64, u64))> {
+            let bytes = (rows * row_bytes).max(4);
+            let at = base + slot_at[slot];
+            Ok((
+                Tensor::new(
+                    handles.bind(scratch, at, bytes)?,
+                    rows_ext.max(1),
+                    width,
+                    dtype,
+                ),
+                (at, bytes),
             ))
         };
         let mut ext_in = Vec::with_capacity(layout.planes.len());
@@ -915,12 +981,16 @@ impl Seat {
         for (region, &slot) in layout.regions.iter().zip(&layout.region_slot) {
             ext_out.push(take(slot, region.row_bytes, region.width, region.dtype)?);
         }
-        let work_bytes = u64::from(lane_count.max(1)) * layout.work_elems * 4;
-        let work = Tensor::new(
-            handles.bind(scratch, base + at, work_bytes.max(4))?,
-            lane_count.max(1),
-            u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
-            Dtype::F32,
+        let work_lanes = layout.work_lanes(lane_count).max(1);
+        let work_bytes = (u64::from(work_lanes) * layout.work_elems * 4).max(4);
+        let work = (
+            Tensor::new(
+                handles.bind(scratch, base + at, work_bytes)?,
+                work_lanes,
+                u32::try_from(layout.work_elems).unwrap_or(u32::MAX),
+                Dtype::F32,
+            ),
+            (base + at, work_bytes),
         );
         Ok(Seat {
             lanes,
@@ -940,6 +1010,7 @@ impl Seat {
             ext_in,
             ext_out,
             work,
+            taken: RefCell::new(Vec::new()),
             rows_ext,
             pages,
             page_ints,
@@ -948,6 +1019,44 @@ impl Seat {
             ext: RefCell::new(HashMap::new()),
             prepped: RefCell::new(HashMap::new()),
         })
+    }
+
+    /// Plane `plane`'s extended rows, as a kernel binds them: what the fire
+    /// maps of them is what this hands out ([`Seat::touched`]).
+    #[must_use]
+    pub fn plane(&self, plane: usize) -> Tensor {
+        self.take(self.ext_in[plane])
+    }
+
+    /// Region `region`'s extended rows ([`Seat::plane`]'s, of a region).
+    #[must_use]
+    pub fn region(&self, region: usize) -> Tensor {
+        self.take(self.ext_out[region])
+    }
+
+    /// The work area, for a kernel that reads it ([`Seat::plane`]'s, of the
+    /// area).
+    #[must_use]
+    pub fn work(&self) -> Tensor {
+        self.take(self.work)
+    }
+
+    /// The lanes the work area holds ([`Layout::work_lanes`]).
+    #[must_use]
+    pub fn work_rows(&self) -> u32 {
+        self.work.0.rows
+    }
+
+    fn take(&self, (tensor, range): (Tensor, (u64, u64))) -> Tensor {
+        self.taken.borrow_mut().push(range);
+        tensor
+    }
+
+    /// What the fire's kernels were handed of the rs scratch, in the span's
+    /// view, merged and ascending: what the fire maps before it runs.
+    #[must_use]
+    pub fn touched(&self) -> Vec<(u64, u64)> {
+        crate::arena::merged(self.taken.borrow().clone())
     }
 
     /// The buffer of the plane `value` is read into, as a verify arm reads
@@ -995,5 +1104,46 @@ impl Seat {
             at + self.plane_at[plane] + u64::from(in_page) * row_bytes,
             self.page_tokens - in_page,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A work area holds the lanes that fill the device in the narrowest
+    /// kernel reading it, and the engine's reserve formula states the
+    /// seat's bytes at every lane count.
+    #[test]
+    fn a_work_area_holds_the_lanes_that_fill_the_device() {
+        let mut layout = Layout {
+            slots: vec![512, 64],
+            work_elems: 16 * 64 * 64,
+            ..Layout::default()
+        };
+        layout.read_work(48);
+        layout.read_work(32);
+        let layout = layout.with_work_lanes(Some(128.0));
+        assert_eq!(layout.work_lanes, Some(4), "128 workgroups over 32 a lane");
+        assert_eq!(
+            Seat::scratch_bytes(&layout, 17, 512),
+            Seat::scratch_bytes(&layout, 17, 4)
+        );
+        let engine = engine::ScratchBytes {
+            slot_bytes: layout.slots.clone(),
+            lane_bytes: layout.work_elems * 4,
+            lane_cap: layout.work_lanes,
+            room_bytes: 0,
+            pad: 256,
+        };
+        for lanes in [1, 3, 4, 5, 512] {
+            for rows in [1, 17, 4096] {
+                assert_eq!(
+                    engine.bytes(rows, lanes),
+                    Seat::scratch_bytes(&layout, rows, lanes),
+                    "{rows} rows, {lanes} lanes"
+                );
+            }
+        }
     }
 }

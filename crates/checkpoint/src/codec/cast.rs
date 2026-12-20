@@ -3,6 +3,7 @@ use half::{bf16, f16};
 use crate::error::Error;
 use crate::types::DType;
 
+use super::fp8::{f32_to_fp8_e4m3, fp8_e4m3_f64, fp8_e4m3_to_f32};
 use super::invalid;
 
 pub fn decode_values(bytes: &[u8], dtype: DType) -> Result<Vec<f64>, Error> {
@@ -34,8 +35,9 @@ pub fn decode_values(bytes: &[u8], dtype: DType) -> Result<Vec<f64>, Error> {
                 DType::U16 => u16::from_le_bytes(chunk.try_into().unwrap()) as f64,
                 DType::U8 | DType::Bool => chunk[0] as f64,
                 DType::E8m0 => (chunk[0] as f64 - 127.0).exp2(),
-                DType::E4m3 | DType::E5m2 => {
-                    return Err(invalid("host Cast does not implement FP8"));
+                DType::E4m3 => fp8_e4m3_f64(chunk[0]),
+                DType::E5m2 => {
+                    return Err(invalid("host Cast does not implement E5M2"));
                 }
                 DType::I64 | DType::U64 => {
                     return Err(invalid("host Cast does not implement 64-bit integers"));
@@ -97,8 +99,9 @@ pub fn encode_values(values: &[f64], dtype: DType) -> Result<Vec<u8>, Error> {
             DType::E8m0 => {
                 return Err(invalid("host Cast does not encode to E8M0"));
             }
-            DType::E4m3 | DType::E5m2 => {
-                return Err(invalid("host Cast does not implement FP8"));
+            DType::E4m3 => out.push(f32_to_fp8_e4m3(value as f32)),
+            DType::E5m2 => {
+                return Err(invalid("host Cast does not implement E5M2"));
             }
             DType::E2m1
             | DType::Mxfp4
@@ -270,6 +273,7 @@ pub fn element_decoder(dtype: DType) -> Result<(usize, Decode), Error> {
         DType::U16 => |b| f32::from(u16::from_le_bytes(le(b))),
         DType::U8 | DType::Bool => |b| f32::from(b[0]),
         DType::E8m0 => |b| (f64::from(b[0]) - 127.0).exp2() as f32,
+        DType::E4m3 => |b| fp8_e4m3_to_f32(b[0]),
         other => {
             // what `decode_values` refuses, refused as it refuses it
             return Err(
@@ -296,6 +300,7 @@ pub fn element_encoder(dtype: DType) -> Result<(usize, Encode), Error> {
         DType::U16 => |v, out| out.copy_from_slice(&(v as u16).to_le_bytes()),
         DType::U8 => |v, out| out[0] = v as u8,
         DType::Bool => |v, out| out[0] = u8::from(v != 0.0),
+        DType::E4m3 => |v, out| out[0] = f32_to_fp8_e4m3(v),
         other => {
             return Err(encode_values(&[0.0], other)
                 .err()
@@ -465,6 +470,18 @@ mod tests {
             values(Elements::Codes { bytes, bits: 6 }),
             [1.0, 2.0, 62.0, 63.0]
         );
+    }
+
+    #[test]
+    fn e4m3_codes_cast_through_f32_and_back() {
+        // every finite code, both signs
+        let codes: Vec<u8> = (0..=0x7Eu8).chain(0x80..=0xFE).collect();
+        let wide = cast_elements(&codes, DType::E4m3, DType::F32).unwrap();
+        let back = cast_elements(&wide, DType::F32, DType::E4m3).unwrap();
+        assert_eq!(back, codes);
+        // past the largest finite value, saturated
+        let over = cast_elements(&1000.0f32.to_le_bytes(), DType::F32, DType::E4m3).unwrap();
+        assert_eq!(over, [0x7E]);
     }
 
     #[test]

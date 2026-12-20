@@ -19,7 +19,115 @@ fn extended_origin(indptr: &[i32], ext_replay: &[u32], lane0: u32, r: usize) -> 
     (begin, replay)
 }
 
+/// A launch's share of a window's lanes, as a kernel reading the seat's
+/// work area takes them ([`Run::work_groups`]): the window's CSR from its
+/// first lane, that lane among the window's, and the extended rows the
+/// window's lanes before it lay (an extended plane is bound past them).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkGroup {
+    pub indptr: Tensor,
+    pub first: u32,
+    pub ext_rows: u32,
+}
+
+impl WorkGroup {
+    /// The window's committed tables, from the group's first lane.
+    pub(crate) fn committed(&self, committed: Committed) -> Committed {
+        Committed {
+            lane0: committed.lane0 + self.first,
+            ..committed
+        }
+    }
+
+    /// The window's snapshot rows, from the group's first lane.
+    pub(crate) fn snapshots(&self, snapshots: Option<ssm::Snapshots>) -> Option<ssm::Snapshots> {
+        snapshots.map(|snapshots| ssm::Snapshots {
+            lane0: snapshots.lane0 + self.first,
+            ..snapshots
+        })
+    }
+}
+
 impl Run<'_> {
+    /// The window's lanes in the launches a kernel reading the seat's work
+    /// area (`reads`) runs them in: groups of the lanes the area holds
+    /// (`rs::Layout::with_work_lanes`), each indexing the area from its own
+    /// first lane. One launch of every lane where the kernel does not read
+    /// the area or the area holds them all.
+    pub(crate) fn work_groups(&self, seat: &Seat, reads: bool) -> Result<Vec<WorkGroup>, Error> {
+        const OP: &str = "rs.work_groups";
+        let indptr = self.qo_indptr()?;
+        let lanes = indptr.rows.saturating_sub(1);
+        let held = seat.work_rows().max(1);
+        if !reads || lanes <= held {
+            return Ok(vec![WorkGroup {
+                indptr,
+                first: 0,
+                ext_rows: 0,
+            }]);
+        }
+        let lane0 = self.window()?.span.lane_offset as usize;
+        let mut groups = Vec::with_capacity(lanes.div_ceil(held) as usize);
+        let mut ext_rows = 0u32;
+        let mut first = 0u32;
+        while first < lanes {
+            let count = held.min(lanes - first);
+            let view = self
+                .handles()
+                .cut(indptr.buf, u64::from(first) * 4, u64::from(count + 1) * 4)
+                .map_err(|fault| Self::kernel(fault, OP))?;
+            groups.push(WorkGroup {
+                indptr: Tensor::new(view, count + 1, 1, poem_ir::Dtype::I32),
+                first,
+                ext_rows,
+            });
+            let replays = seat
+                .ext_replay
+                .get(lane0 + first as usize..lane0 + (first + count) as usize)
+                .ok_or_else(|| Error::Backend {
+                    op: OP,
+                    detail: format!(
+                        "lanes {first}..{} of the window past lane {lane0} carry no extended \
+                         rows in the seat's {} lanes",
+                        first + count,
+                        seat.ext_replay.len()
+                    ),
+                })?;
+            ext_rows += replays.iter().sum::<u32>();
+            first += count;
+        }
+        Ok(groups)
+    }
+
+    /// `ext`, an extended plane, bound from its row `rows`.
+    pub(crate) fn rows_on(&self, ext: Tensor, rows: u32) -> Result<Tensor, Error> {
+        const OP: &str = "rs.rows_on";
+        if rows == 0 {
+            return Ok(ext);
+        }
+        let row_bytes = u64::from(ext.width)
+            * poem_compiler::arena::elem_bytes(ext.dtype).ok_or_else(|| Error::Backend {
+                op: OP,
+                detail: format!("{:?} has no element size", ext.dtype),
+            })?;
+        let left = ext.rows.checked_sub(rows).ok_or_else(|| Error::Backend {
+            op: OP,
+            detail: format!(
+                "an extended plane of {} rows has none past row {rows}",
+                ext.rows
+            ),
+        })?;
+        let view = self
+            .handles()
+            .cut(
+                ext.buf,
+                u64::from(rows) * row_bytes,
+                u64::from(left) * row_bytes,
+            )
+            .map_err(|fault| Self::kernel(fault, OP))?;
+        Ok(Tensor::new(view, left, ext.width, ext.dtype))
+    }
+
     fn kernel(fault: crate::error::Fault, op: &'static str) -> Error {
         Error::Backend {
             op,
@@ -139,7 +247,7 @@ impl Run<'_> {
                 seat.layout.planes.len()
             ),
         })?;
-        let ext = seat.ext_in[plane];
+        let ext = seat.plane(plane);
         let own = self.tensor(value)?;
         let row_bytes = seat.layout.planes[plane].row_bytes;
         let indptr = self.qo_indptr_host()?;
@@ -241,7 +349,7 @@ impl Run<'_> {
                     value.0
                 ),
             })?;
-        let ext = seat.ext_out[region];
+        let ext = seat.region(region);
         seat.ext.borrow_mut().insert(value.0, ext);
         Ok(ext)
     }

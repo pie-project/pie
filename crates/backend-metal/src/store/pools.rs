@@ -233,36 +233,27 @@ impl Rows {
         let window = self.ring.as_ref().map_or(0, |ring| {
             Layout::least_record_slots(ring.pieces).saturating_add(1)
         });
-        self.least_chunks(paging.pages_per_slot)
+        self.least_chunks(paging.pages_per_slot, &[])
             .saturating_add(window)
     }
 
-    pub(crate) fn window_chunks(&self, pages: impl Iterator<Item = u32>) -> u32 {
-        self.windows
-            .iter()
-            .zip(pages)
-            .map(|(w, pages)| self.chunks_for(w.bytes, pages))
-            .sum()
-    }
-
-    pub(crate) fn least_chunks(&self, pages: u32) -> u32 {
-        let rs = self
-            .rs
-            .as_ref()
-            .map_or(0, |rs| self.chunks_for(rs.bytes, pages));
+    /// [`Layout::least_chunks`] for this load's rows, its window lists'
+    /// seats `window_pages` slots each.
+    pub(crate) fn least_chunks(&self, pages: u32, window_pages: &[u32]) -> u32 {
         Layout::least_chunks(
             self.chunk_bytes,
-            [self.list_bytes, self.fixed_bytes],
+            [
+                self.list_bytes,
+                self.fixed_bytes,
+                self.rs.as_ref().map_or(0, |rs| rs.bytes),
+            ],
             self.pieces,
             pages,
+            self.windows
+                .iter()
+                .zip(window_pages)
+                .map(|(w, &pages)| (w.bytes, pages)),
         )
-        .saturating_add(rs)
-    }
-
-    fn chunks_for(&self, bytes: u64, slots: u32) -> u32 {
-        self.chunk_bytes.checked_div(bytes).map_or(0, |per| {
-            slots.div_ceil(u32::try_from(per).unwrap_or(u32::MAX).max(1))
-        })
     }
 
     /// Test-only estimate of one token across every KV row and unaligned state.

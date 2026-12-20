@@ -24,6 +24,8 @@ mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_channel_attention_answers_the_host_reference;
 mod a_closed_contexts_kept_memory_serves_the_next;
 mod a_conv_decoder_fires_over_a_voxel_input;
+#[cfg(feature = "cuda")]
+mod a_cut_leaving_an_empty_half_answers_the_host;
 mod a_declined_mega_moe_answers_what_its_legs_answer;
 mod a_declined_unaliased_cover_writes_its_residual_output;
 mod a_decode_envelope_packs_its_device_mask_into_each_lane;
@@ -77,6 +79,8 @@ mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_segment_pool_answers_the_host_reference;
 mod a_shifted_body_admits_the_split_that_moved;
 mod a_small_ring_table_copies_what_a_large_one_does;
+#[cfg(feature = "cuda")]
+mod a_softmax_route_over_f32_scores_answers_the_host;
 mod a_star_piepack_loads_without_rebuilding_rust;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
