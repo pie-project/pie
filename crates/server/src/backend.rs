@@ -508,6 +508,12 @@ fn open_local_engine(
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
+            if let Some(max) = max_context.filter(|&max| max > 0 && max < opts.min_context) {
+                anyhow::bail!(
+                    "`[engine] max_context` of {max} tokens is below `[engine] min_context` of {} tokens",
+                    opts.min_context
+                );
+            }
             let boot_doc = metal_boot_doc(
                 opts.diagnostics.as_deref(),
                 opts.min_context,
