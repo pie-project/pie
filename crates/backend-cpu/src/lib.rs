@@ -697,17 +697,20 @@ fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
     }
 }
 
-/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+/// The axes the cpu engine compiles `trace` at under `budgets`: its token
+/// budget and, where a reading reads a voxel axis, its voxel ladder, the
+/// ceiling stated (`max_voxels`) or fitted to the room `host` leaves its
+/// fires ([`poem_compiler::fit_voxels`], as every engine that carves no
+/// device store of its own fits it).
 ///
 /// # Errors
 ///
-/// The compiler's refusal of the model under this engine's budgets (one
-/// whose lanes read voxels, which no budget here states), by name: a model
-/// served with no lanes would answer every reading as empty.
-pub fn compile_trace_metadata(
+/// Where the ladder is left to the load and the host's room cannot be read.
+pub fn compile_axes_of(
     trace: &Trace,
     budgets: &engine::load::Budgets,
-) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
+    host: HostRoom,
+) -> std::result::Result<poem_compiler::Budgets, String> {
     let max_lanes = budgets.max_lanes.max(1);
     let max_tokens = budgets.max_tokens.max(1);
     let mut b = poem_compiler::Budget {
@@ -724,8 +727,114 @@ pub fn compile_trace_metadata(
             .collect();
     }
     let axes = poem_compiler::Budgets::of(b);
+    let Some(ladder) =
+        poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, max_lanes)
+    else {
+        return Ok(axes);
+    };
+    let axes = axes.with_voxels(ladder);
+    if axes.max_voxels() > 0 {
+        return Ok(axes);
+    }
+    let room = host.of(trace).map_err(|why| {
+        format!(
+            "the cpu engine fits `{}`'s voxel rows to the host's room, which it cannot read \
+             ({why}); state `max_voxels`",
+            trace.name
+        )
+    })?;
+    let axes =
+        poem_compiler::fit_voxels(trace, axes, &poem_compiler::DeviceProfile::default(), room);
+    tracing::info!(
+        "the voxel rung derived: {} rows of the widest voxel value, {} clips a fire, fit {} \
+         MiB of the host beside {max_tokens} tokens",
+        axes.max_voxels(),
+        axes.max_clips(),
+        room >> 20
+    );
+    Ok(axes)
+}
+
+/// Where the cpu engine's fires find their room. The host is this engine's
+/// device: a load may hold what the process has available (less the safety
+/// floor), no more than `[engine.memory] budget_device` where stated, and
+/// its fires the room that leaves past the weights, each element an `f32`
+/// as this engine holds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostRoom {
+    /// `[engine.memory] budget_device`, the load's whole allowance.
+    pub device: engine::load::Allowance,
+    /// The weights are resident already, so what the host reports
+    /// available no longer counts them.
+    pub weights_held: bool,
+}
+
+impl HostRoom {
+    /// The bytes `trace`'s fires may take.
+    ///
+    /// # Errors
+    ///
+    /// Where the host's available memory cannot be read.
+    pub fn of(self, trace: &Trace) -> std::result::Result<u64, String> {
+        let available = engine::host_memory::available()?
+            .bytes()
+            .saturating_sub(engine::SAFETY_FLOOR_BYTES);
+        let weights: u64 = trace
+            .params
+            .iter()
+            .map(|param| param.shape.iter().product::<u64>().saturating_mul(4))
+            .sum();
+        let resident = if self.weights_held { weights } else { 0 };
+        Ok(self
+            .device
+            .ceiling(available.saturating_add(resident))
+            .saturating_sub(weights))
+    }
+}
+
+/// `budgets` with the voxel ceiling the cpu engine seats `trace` at stated
+/// ([`compile_axes_of`]), so every shard of a group compiles at the one the
+/// group fitted.
+///
+/// # Errors
+///
+/// As [`compile_axes_of`].
+pub fn seat_voxels(
+    trace: &Trace,
+    budgets: &mut engine::load::Budgets,
+    host: HostRoom,
+) -> std::result::Result<(), String> {
+    if let Some(ladder) = compile_axes_of(trace, budgets, host)?.voxels {
+        budgets.max_voxels = Some(ladder.max_voxels);
+        budgets.max_clips = Some(ladder.max_clips);
+    }
+    Ok(())
+}
+
+/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+///
+/// # Errors
+///
+/// The compiler's refusal of the model under this engine's budgets, by
+/// name: a model served with no lanes would answer every reading as empty.
+pub fn compile_trace_metadata(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
+    metadata_at(
+        trace,
+        budgets,
+        &compile_axes_of(trace, budgets, HostRoom::default())?,
+    )
+}
+
+fn metadata_at(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+    axes: &poem_compiler::Budgets,
+) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
     let compiled =
-        poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
+        poem_compiler::compile_axes(trace, axes, &poem_compiler::DeviceProfile::default())
             .map_err(|why| format!("the cpu engine does not compile `{}`: {why}", trace.name))?;
     let exports = poem_exec::feeds::class_outputs(
         trace,
@@ -845,8 +954,17 @@ impl Backend for CpuBackend {
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
 
-        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets)
-            .map_err(Error::Load)?;
+        let axes = compile_axes_of(
+            &plan.request.trace,
+            &plan.request.budgets,
+            HostRoom {
+                device: plan.request.residency.device,
+                weights_held: true,
+            },
+        )
+        .map_err(Error::Load)?;
+        let (classes, inputs) =
+            metadata_at(&plan.request.trace, &plan.request.budgets, &axes).map_err(Error::Load)?;
         let facts = plan.request.trace.facts.clone();
         let owns_eta = plan.coord.owns_eta();
 
@@ -926,8 +1044,8 @@ impl Backend for CpuBackend {
                 dispatch_depth: frames_in_flight,
                 max_images: 0,
                 max_patch_rows: 0,
-                max_clips: 0,
-                max_voxel_rows: 0,
+                max_clips: axes.max_clips(),
+                max_voxel_rows: axes.max_voxels(),
                 mask_bits: 0,
             },
             ports: PortMask::DECODE_ENVELOPE,

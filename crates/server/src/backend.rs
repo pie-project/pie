@@ -1673,7 +1673,7 @@ pub(crate) fn create_cpu_shard_group(
         max_clips: None,
     };
 
-    let base_request = if pp == 1 && max_tp == 1 {
+    let mut base_request = if pp == 1 && max_tp == 1 {
         load_request(
             ctx.snapshot_dir,
             cache_dir,
@@ -1696,6 +1696,13 @@ pub(crate) fn create_cpu_shard_group(
             ctx.overrides,
         )?
     };
+    // The group fits its voxel ceiling once, so every shard compiles at it.
+    let host = backend_cpu::HostRoom {
+        device: base_request.residency.device,
+        weights_held: false,
+    };
+    backend_cpu::seat_voxels(&base_request.trace, &mut base_request.budgets, host)
+        .map_err(|why| anyhow!(why))?;
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
     let (whole_classes, whole_inputs) =
