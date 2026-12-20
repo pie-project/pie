@@ -7,9 +7,21 @@
 
 load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight", "told")
 
+def widened(b, w, name, part = None):
+    """`w` at the compute dtype, a quantized leg widened as it is read."""
+    if not b.reads_weights:
+        if w != None:
+            b.reads_leaf(w, name, yields = dtype.bf16)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    read_weight(b, w, name, quantized = "widen", part = part)
+
 def read_tower(b, t):
-    """The tower `t` (None where the part is cut or the model has none)."""
-    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+    """The tower `t` (None where the part is cut or the model has none), at
+    the compute dtype: a release's quantized projections (modelopt's MXFP8
+    and NVFP4) widened as they are read."""
+    weight = lambda w, name: widened(b, w, name, part = "vision")
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     pick = lambda m, f: getattr(m, f) if m != None else None
 
@@ -54,7 +66,13 @@ def read_tower(b, t):
 def read_glimmer(b, s, trunk, lm_head):
     t = lambda leaf: trunk + leaf
     rd = lambda w, name: read_weight(b, w, name, quantized = "read")
-    rd(s.embed, t("embed_tokens.weight"))
+    # A table's rows are gathered as bf16 or affine codes: modelopt's
+    # NVFP4 one is widened.
+    table = told(s.embed, t("embed_tokens.weight"))
+    if table != None and table.dtype == dtype.nvfp4:
+        widened(b, s.embed, t("embed_tokens.weight"))
+    else:
+        rd(s.embed, t("embed_tokens.weight"))
     rd(s.final_norm.w, t("norm.weight"))
     rd(s.lm_head, lm_head)
     for l, w in enumerate(s.layers):

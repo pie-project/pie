@@ -3292,7 +3292,12 @@ fn nv_planes(
         codes
             .push(Expr::src(part.clone()).transmute(TensorType::new(unpacked.clone(), grouped(w))));
         scales.push(Expr::src(scale));
-        let one = Expr::src(tensor).transmute(TensorType::new(vec![1], f32_raw.clone()));
+        // One f32, stored as a scalar or as `[1]` (a weight-only export's).
+        let one = if src.get(&tensor).is_some_and(|t| t.shape() == [1]) {
+            Expr::src(tensor)
+        } else {
+            Expr::src(tensor).transmute(TensorType::new(vec![1], f32_raw.clone()))
+        };
         tensors.push(if rows > 1 {
             one.gather(0, vec![0; rows])
         } else {
@@ -3301,13 +3306,23 @@ fn nv_planes(
         legs.push(unpacked);
     }
     holds_the_declared_rectangle(w, axis, &legs)?;
-    // One product quantizes its activations under one static scale.
-    let inputs: Vec<String> = parts
-        .iter()
-        .map(|part| beside(w, part, Plane::Input))
-        .collect::<Result<_, _>>()?;
-    one_f32(src, &inputs[0], &w.name)?;
-    let input_expr = input_scale(src, &inputs, &w.name)?;
+    // One product quantizes its activations under one static scale. A
+    // weight-only (W4A16) export calibrates none: a product that leaves its
+    // activations unquantized reads a unit scale it never applies.
+    let input_expr = if w.act.is_none()
+        && parts
+            .iter()
+            .all(|part| layout::of(part).is_some_and(|l| !l.planes.contains_key(&Plane::Input)))
+    {
+        constant(&w.name, &[1.0], Vec::new(), checkpoint::types::DType::F32)?
+    } else {
+        let inputs: Vec<String> = parts
+            .iter()
+            .map(|part| beside(w, part, Plane::Input))
+            .collect::<Result<_, _>>()?;
+        one_f32(src, &inputs[0], &w.name)?;
+        input_scale(src, &inputs, &w.name)?
+    };
     let counted = divided(
         &extents(w),
         pairing.channel_axis,
