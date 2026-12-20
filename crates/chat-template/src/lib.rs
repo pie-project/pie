@@ -10,6 +10,7 @@ pub mod dots;
 pub mod ergo;
 pub mod gemma;
 pub mod gigachat;
+pub mod glimmer;
 pub mod glm;
 pub mod harmony;
 pub mod hy;

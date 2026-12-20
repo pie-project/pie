@@ -7,7 +7,7 @@ load("//lib/peft.poem", "lora")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale")
 
-TEMPLATE = template("atem")
+TEMPLATE = template("glimmer")
 TOKENIZER = tokenizer(markers = [["<|eot|>", "<|end_of_text|>"], ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eom|>"]])
 
 SPECS = [
