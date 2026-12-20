@@ -7,7 +7,7 @@ use crate::plan::{CompiledStage, Region};
 use alloc::string::String;
 
 /// The HIP emitter shares the CUDA one's text and moves with it.
-pub const HIP_GENERATED_EMITTER_VERSION: u16 = 51;
+pub const HIP_GENERATED_EMITTER_VERSION: u16 = 52;
 
 /// How a lane's blocks meet on CDNA: the exchange words at device scope
 /// (each XCD's L2 written through and read past, never written back or
@@ -35,5 +35,11 @@ pub fn emit_region(
     stage: &CompiledStage,
     region: &Region,
 ) -> Result<String, EmitError> {
-    simt::emit_region(DIALECT, entry_name, stage, region)
+    simt::emit_region(
+        DIALECT,
+        entry_name,
+        stage,
+        region,
+        &simt::rows::Rows::of(stage),
+    )
 }

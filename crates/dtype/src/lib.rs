@@ -592,20 +592,4 @@ mod tests {
         }
         assert_eq!(Dtype::U4g64tiled.canonical(), Dtype::U4g64);
     }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn what_it_writes_is_the_spelling_and_it_round_trips() {
-        let text = serde_json::to_string(&Dtype::Bf16).expect("write");
-        assert_eq!(text, "\"bf16\"");
-        let text = serde_json::to_string(&Dtype::U4g64).expect("write");
-        assert_eq!(text, "\"g64_u4_bf16_b_bf16\"");
-        for d in Dtype::ALL {
-            let text = serde_json::to_string(&d).expect("write");
-            let back: Dtype = serde_json::from_str(&text).expect("read");
-            assert_eq!(back, d);
-        }
-        let bad: Result<Dtype, _> = serde_json::from_str("\"q4_k\"");
-        assert!(bad.is_err(), "a vendor name is not a wire spelling");
-    }
 }

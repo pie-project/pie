@@ -14,8 +14,9 @@ use poem_ir::{Attn, Operation};
 
 #[test]
 fn every_attention_reads_its_plan_at_one_reading_minimax() {
-    let row = poem_compiler::catalog::deployment("minimax-m3-mini-bf16-kv-bf16")
-        .expect("the catalog lists MiniMax M3 mini");
+    let row =
+        poem_compiler::catalog::deployment("minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16")
+            .expect("the catalog lists MiniMax M3 mini");
     let trace = row.trace(Platform::Metal);
 
     let mut heads: BTreeMap<usize, u32> = BTreeMap::new();

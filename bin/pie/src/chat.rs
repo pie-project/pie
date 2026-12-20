@@ -1,10 +1,9 @@
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Args;
-use client::client::{Client, Launch, ProcessEvent};
+use client::client::{Client, Served};
 use client::message::Props;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -125,106 +124,115 @@ async fn run_chat_turn(
         );
     }
 
-    let mut process = client
-        .launch(
-            "compat-openai".to_string(),
-            body.to_string(),
-            Launch {
-                capture_outputs: true,
-                props,
-                ..Default::default()
-            },
+    let mut answer = client
+        .serve(
+            "POST",
+            "/v1/chat/completions",
+            vec![("content-type".into(), "application/json".into())],
+            serde_json::to_vec(&body)?,
+            props,
         )
         .await
-        .context("launching built-in `compat-openai` chat handler")?;
+        .context("sending the chat request")?;
 
-    let pid = process.id().to_string();
+    let mut status = 0u16;
+    // The SSE stream's unread tail, or a failed answer's body, as bytes: a
+    // chunk may end inside a character.
+    let mut held: Vec<u8> = Vec::new();
     let mut reply = String::new();
     let mut printed_any = false;
+    let mut say = |text: &str, reply: Option<&mut String>| {
+        if let Some(reply) = reply {
+            reply.push_str(text);
+        }
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        printed_any = true;
+    };
 
     loop {
-        tokio::select! {
+        let part = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 println!();
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    client.terminate_process(&pid),
-                )
-                .await;
+                // Dropping the answer leaves it: its driver runs to its end.
                 return Ok((reply, ExitCode::from(130)));
             }
-            ev = process.recv() => {
-                match ev.context("reading chat stream")? {
-                    ProcessEvent::Message(frame) => {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&frame)
-                            && let Some(choices) = parsed
-                                .get("data")
-                                .and_then(|d| d.get("choices"))
-                                .and_then(serde_json::Value::as_array)
-                        {
-                            for choice in choices {
-                                if let Some(delta) = choice.get("delta") {
-                                    if let Some(text) = delta
-                                        .get("reasoning_content")
-                                        .and_then(serde_json::Value::as_str)
-                                        && !text.is_empty()
-                                    {
-                                        print!("{text}");
-                                        let _ = std::io::stdout().flush();
-                                        printed_any = true;
-                                    }
-                                    if let Some(text) =
-                                        delta.get("content").and_then(serde_json::Value::as_str)
-                                        && !text.is_empty()
-                                    {
-                                        reply.push_str(text);
-                                        print!("{text}");
-                                        let _ = std::io::stdout().flush();
-                                        printed_any = true;
-                                    }
-                                }
-                            }
+            part = answer.recv() => part,
+        };
+        match part {
+            Some(Served::Head { status: head, .. }) => status = head,
+            Some(Served::Chunk(bytes)) => {
+                held.extend_from_slice(&bytes);
+                if status >= 400 {
+                    continue;
+                }
+                // Each complete SSE event: `data: <json>` lines, ended by a
+                // blank line.
+                while let Some(end) = held.windows(2).position(|pair| pair == b"\n\n") {
+                    let event: Vec<u8> = held.drain(..end + 2).collect();
+                    let event = String::from_utf8_lossy(&event);
+                    for data in event.lines().filter_map(|line| line.strip_prefix("data:")) {
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            continue;
                         }
-                    }
-                    ProcessEvent::Stdout(text) => {
-                        reply.push_str(&text);
-                        print!("{text}");
-                        let _ = std::io::stdout().flush();
-                        printed_any = true;
-                    }
-                    ProcessEvent::Stderr(text) => {
-                        eprint!("{text}");
-                        let _ = std::io::stderr().flush();
-                    }
-                    ProcessEvent::File(_) => {}
-                    ProcessEvent::Return(ret) => {
-                        if !printed_any && !ret.trim().is_empty() {
-                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&ret)
-                                && let Some(err) = parsed
-                                    .get("body")
-                                    .or(Some(&parsed))
-                                    .and_then(|b| b.get("error"))
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(serde_json::Value::as_str)
+                        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else {
+                            continue;
+                        };
+                        let choices = parsed.get("choices").and_then(serde_json::Value::as_array);
+                        for delta in choices.into_iter().flatten().filter_map(|c| c.get("delta")) {
+                            if let Some(text) = delta
+                                .get("reasoning_content")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|text| !text.is_empty())
                             {
-                                eprintln!("chat error: {err}");
-                                return Ok((reply, ExitCode::FAILURE));
+                                say(text, None);
                             }
-                            println!("{ret}");
-                        } else if printed_any {
-                            println!();
+                            if let Some(text) = delta
+                                .get("content")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            {
+                                say(text, Some(&mut reply));
+                            }
                         }
-                        return Ok((reply, ExitCode::SUCCESS));
-                    }
-                    ProcessEvent::Error(err) => {
-                        if printed_any {
-                            println!();
-                        }
-                        eprintln!("{err}");
-                        return Ok((reply, ExitCode::FAILURE));
                     }
                 }
             }
+            Some(Served::End) if status < 400 => {
+                if printed_any {
+                    println!();
+                }
+                return Ok((reply, ExitCode::SUCCESS));
+            }
+            Some(Served::End) => {
+                let held = String::from_utf8_lossy(&held).into_owned();
+                let said = serde_json::from_str::<serde_json::Value>(&held)
+                    .ok()
+                    .and_then(|body| {
+                        let error = body.get("error")?;
+                        error
+                            .get("message")
+                            .or(Some(error))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(held);
+                eprintln!("chat error ({status}): {said}");
+                return Ok((reply, ExitCode::FAILURE));
+            }
+            Some(Served::Abort(why)) => {
+                if printed_any {
+                    println!();
+                }
+                eprintln!("the answer was cut short: {why}");
+                return Ok((reply, ExitCode::FAILURE));
+            }
+            Some(Served::Refused(why)) => {
+                eprintln!("chat error: {why}");
+                return Ok((reply, ExitCode::FAILURE));
+            }
+            None => anyhow::bail!("the connection closed before the answer ended"),
         }
     }
 }

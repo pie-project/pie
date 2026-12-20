@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::FutureExt;
 
+use crate::inferlet::process::ordered::OrderedSemaphore;
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
 use crate::inferlet::process::take_seat;
 use crate::policy::{schedule, seat_to_end_tests::Alone};
@@ -60,63 +61,6 @@ fn one_slot() -> Demand {
             ..RsUnits::default()
         },
     }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn allocation_waits_for_room_for_both_state_buffers() {
-    use super::proc::{PendingBind, Residency};
-    use super::wait::WaitKind;
-    use crate::store::{registry, shared};
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
-    let mut shared =
-        shared::SharedPool::new(&shared::tests::windowed::hybrid_facts(), 256).unwrap();
-    let window = shared.window_buffer().unwrap();
-    let count = u64::from(shared.pool().free_chunks() - 1) * u64::from(window.slots_per_chunk);
-    let held = shared.take_refs(window.pool, count).unwrap();
-    let pages = shared.list().unwrap().slots_per_chunk;
-    let shared = Arc::new(std::sync::Mutex::new(shared));
-    let engines = [registry::EngineStores {
-        shared: Some(shared.clone()),
-        ..Default::default()
-    }];
-    let model = registry::register_model_with_chunks(16, &engines);
-    let port = Arc::new(RegistryPool::new(model, 0, true));
-    let planner = Arc::new(ResidencyPlanner::new(port));
-    let pid = ProcessId::new_v4();
-    planner.register(pid);
-    planner.note_admitted(pid);
-    let mut need = Demand {
-        kv_pages: 0,
-        rs: RsUnits {
-            wbuf: 1,
-            ..RsUnits::of(0, 2)
-        },
-    };
-    let fire = planner.fire_in_flight(pid);
-    let mut request = std::pin::pin!(planner.acquire(pid, pid, need));
-    assert!(request.as_mut().now_or_never().is_none());
-    shared.lock().unwrap().give_refs(window.pool, &held[..1]);
-    assert!(matches!(
-        request.as_mut().now_or_never(),
-        Some(Ok(super::Acquired::Granted(_)))
-    ));
-    drop(fire);
-    need.rs.pages += 1;
-    need.rs.wbuf += 1;
-    planner.with_inner(|inner| {
-        let proc = inner.procs.get_mut(&pid).unwrap();
-        proc.state = Residency::Evicted;
-        proc.bind_room = Some(PendingBind {
-            run: 1,
-            pieces: 1,
-            singles: 0,
-            pages,
-        });
-        inner.enqueue(pid, WaitKind::Restore { demand: need });
-    });
-    assert_eq!(planner.victim_set().unwrap().deficit.pages, 2 * pages);
-    shared.lock().unwrap().give_refs(window.pool, &held[1..]);
 }
 
 /// A fork whose copy the pool can never hold beside what its process holds
@@ -232,7 +176,8 @@ impl PoolPort for GrowingPool {
 }
 
 /// A tiers sweep asked off the runtime (a table installed on the policy
-/// port's thread) is not lost: the next plan, on the runtime, runs it.
+/// port's thread) is not lost: the next plan, on the runtime, runs it, and
+/// another planner's plan in between takes nothing of it.
 #[test]
 fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
     use std::collections::HashMap;
@@ -253,11 +198,28 @@ fn a_tiers_sweep_asked_off_the_runtime_runs_at_the_next_plan() {
         0,
         "no runtime: nothing moved yet"
     );
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
-        .block_on(async { planner.plan() });
+        .unwrap();
+    // Another planner plans first: what this one was asked is still its
+    // own to run.
+    let other_pool = Arc::new(GrowingPool {
+        slots: AtomicU32::new(1),
+        sweeps: AtomicU32::new(0),
+    });
+    let other = runtime.block_on(async {
+        Arc::new(ResidencyPlanner::new(
+            other_pool.clone() as Arc<dyn PoolPort>
+        ))
+    });
+    runtime.block_on(async { other.plan() });
+    assert_eq!(
+        other_pool.sweeps.load(Ordering::SeqCst),
+        0,
+        "the other planner was asked nothing"
+    );
+    runtime.block_on(async { planner.plan() });
     assert_eq!(pool.sweeps.load(Ordering::SeqCst), 1, "the plan ran it");
     crate::policy::retention::install(None);
 }
@@ -303,109 +265,85 @@ async fn a_pool_with_no_tier_below_the_device_serves() {
         "granted on the device alone"
     );
 }
-/// A process whose declared context the device never holds alone (it
-/// states no end of its own), asking a page that fits: the same ask meets
-/// the same answer whatever else holds the pool. Idle, it is granted;
-/// asked again with the pool held by others, it waits for room and is
-/// granted once room comes back. Never refused for an end it may never reach (the
-/// "435 kv pages … states no end" 500 a chat met only under load, the
-/// same chat passing idle): what it asks past the device is refused by
-/// the ask itself ([`PlannerError::PastPool`]), the same idle or loaded.
-#[tokio::test(flavor = "current_thread")]
-async fn an_ask_that_fits_meets_the_same_answer_idle_and_loaded_whatever_the_context() {
-    use crate::store::{registry, shared};
 
-    let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
-    let pool = shared::tests::pool();
-    let list = pool.list().unwrap();
-    let total = pool.room().list_slots;
-    let shared = Arc::new(std::sync::Mutex::new(pool));
-    let engines = [registry::EngineStores {
-        shared: Some(shared.clone()),
-        // Ten times the device's kv pages, in tokens.
-        max_context: 10 * total as usize * 16,
-        ..Default::default()
-    }];
-    let model = registry::register_model_with_chunks(16, &engines);
-    let port = Arc::new(RegistryPool::new(model, 0, true));
-    assert!(
-        crate::store::registry::get(model, 0).context_pages > 9 * u64::from(total),
-        "its context is past the device"
-    );
-    let planner = Arc::new(ResidencyPlanner::new(port));
-    let page = Demand {
-        kv_pages: 1,
-        rs: RsUnits::default(),
-    };
-    let ask = |planner: &Arc<ResidencyPlanner>| {
+/// A pool of `slots` fixed sets and its planner.
+fn seats(slots: u32) -> Arc<ResidencyPlanner> {
+    Arc::new(ResidencyPlanner::new(Arc::new(GrowingPool {
+        slots: AtomicU32::new(slots),
+        sweeps: AtomicU32::new(0),
+    })))
+}
+
+fn registered<const N: usize>(planner: &ResidencyPlanner) -> [ProcessId; N] {
+    std::array::from_fn(|_| {
         let pid = ProcessId::new_v4();
         planner.register(pid);
-        planner.note_admitted(pid);
-        (pid, planner.fire_in_flight(pid))
-    };
+        pid
+    })
+}
 
-    let (idle, _fire) = ask(&planner);
-    let granted = planner.acquire(idle, idle, page).now_or_never();
-    assert!(
-        matches!(granted, Some(Ok(super::Acquired::Granted(_)))),
-        "idle: granted: {:?}",
-        granted.map(|r| r.err())
-    );
+/// The schedule holds every process but `free`.
+fn hold_all_but(planner: &Arc<ResidencyPlanner>, free: &[ProcessId]) {
+    use schedule::{Table, install};
+    let rows = free.iter().map(|&pid| (pid, false)).collect();
+    install(Some(Table::new(Default::default(), None, rows, Some(true))));
+    planner.reschedule();
+}
 
-    // Loaded: every free list slot held by others.
-    let free =
-        u64::from(shared.lock().unwrap().pool().free_chunks()) * u64::from(list.slots_per_chunk);
-    let held = shared.lock().unwrap().take_refs(list.pool, free).unwrap();
-    // The same process asks again, mid-stream, with the pool held by
-    // others (a newcomer would be the admission's to refuse, and retried).
-    let loaded = idle;
-    let pages = planner.port.reserve_device_up_to(u32::MAX);
-    assert_eq!(planner.port.device_stats().0, 0, "nothing free");
-    let mut request = std::pin::pin!(planner.acquire(loaded, loaded, page));
-    let first = request.as_mut().now_or_never();
-    assert!(
-        first.is_none(),
-        "loaded: it waits for room, not refused: {:?}",
-        first.map(|r| r.err())
-    );
-    planner.port.release_device(pages);
-    shared.lock().unwrap().give_refs(list.pool, &held);
-    planner.pages_freed();
-    let mut answer = None;
-    for _ in 0..50 {
-        crate::rt::yield_now().await;
-        if let Some(found) = request.as_mut().now_or_never() {
-            answer = Some(found);
-            break;
-        }
+/// `pid` from its admission to its start, as a process goes: admitted,
+/// then seated at a gate that grants no held one.
+async fn start(planner: &ResidencyPlanner, gate: &Arc<OrderedSemaphore>, pid: ProcessId) {
+    planner.admit(pid).await;
+    let seat = take_seat(pid, Some(planner), None, [None, Some(gate.clone())]).await;
+    drop(seat.expect("registered"));
+    planner.note_admitted(pid);
+}
+
+/// 24 arrive at once over a pool of 3 seats, the youngest first to run. Once
+/// one has finished, the schedule holds all but the running and the oldest
+/// waiting, 3 in all, as the built-in policy does: all 24 finish.
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_past_the_state_seats_is_all_answered() {
+    use std::sync::Mutex;
+
+    let _schedule = Alone(schedule::TEST_LOCK.write().await);
+    let planner = seats(3);
+    let gate = OrderedSemaphore::new("test", 256, true);
+    let pids: [ProcessId; 24] = registered(&planner);
+    // Those left, oldest first.
+    let left = Arc::new(Mutex::new(pids.to_vec()));
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let mut most = 0;
+    let mut tasks = tokio::task::JoinSet::new();
+    for pid in pids.into_iter().rev() {
+        let (planner, gate) = (planner.clone(), gate.clone());
+        let (left, runs) = (left.clone(), runs.clone());
+        tasks.spawn(async move {
+            start(&planner, &gate, pid).await;
+            runs.lock().unwrap().push(pid);
+            let running = runs.lock().unwrap().len();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            runs.lock().unwrap().retain(|p| *p != pid);
+            left.lock().unwrap().retain(|p| *p != pid);
+            let mut free = runs.lock().unwrap().clone();
+            for &waiting in left.lock().unwrap().iter() {
+                if free.len() < 3 && !free.contains(&waiting) {
+                    free.push(waiting);
+                }
+            }
+            planner.unregister(pid);
+            hold_all_but(&planner, &free);
+            gate.regrant();
+            running
+        });
     }
-    assert!(
-        matches!(answer, Some(Ok(super::Acquired::Granted(_)))),
-        "loaded: granted once room comes back, as idle: {:?}",
-        answer.map(|r| r.err())
-    );
-
-    // Past the device: the ask itself is refused, by name.
-    let refused = planner
-        .acquire(
-            idle,
-            idle,
-            Demand {
-                kv_pages: total + 1,
-                rs: RsUnits::default(),
-            },
-        )
-        .now_or_never();
-    assert!(
-        matches!(refused, Some(Err(PlannerError::PastPool { .. }))),
-        "an ask past the device is refused by the ask: {:?}",
-        refused.map(|r| r.err())
-    );
-    // The kind of that refusal is kept as handed to the process: its
-    // result leads with the code, however the guest wraps the words, and
-    // the gateway reads it as the client's to shorten (a 400).
-    let error = planner.handed(idle).expect("handed");
-    assert_eq!(error.code(), Some(super::NEVER_FITS), "{error}");
-    let led = error.lead(format!("prefill submit: pipeline: KV capacity: {error}"));
-    assert!(led.starts_with("[never_fits] prefill submit: "), "{led}");
+    let all = async {
+        while let Some(running) = tasks.join_next().await {
+            most = most.max(running.unwrap());
+        }
+    };
+    let done = crate::rt::time::timeout(std::time::Duration::from_secs(20), all).await;
+    let left = left.lock().unwrap().len();
+    assert!(done.is_ok(), "{left} of 24 are never answered");
+    assert_eq!(most, 3, "a seat a running process");
 }

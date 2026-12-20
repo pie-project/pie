@@ -97,8 +97,8 @@ pub fn takes(
     pooled: &Pooled<'_>,
 ) -> bool {
     // DeepSeek's quantized rows (both planes), staged to bf16 pages first.
-    let fp8 = crate::kernels_cuda::attn::compressed::decode::ds_rows(window_pool)
-        && crate::kernels_cuda::attn::compressed::decode::ds_rows(pooled.entries);
+    let fp8 = crate::kernels_cuda::attn::compressed::decode::quantized_rows(window_pool)
+        && crate::kernels_cuda::attn::compressed::decode::quantized_rows(pooled.entries);
     supported()
         && heads == HEADS
         && head_dim == HEAD_DIM

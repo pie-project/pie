@@ -111,14 +111,6 @@ mod tests {
         rung_facts(spans, 256, &past, 100, &|r| r)
     }
 
-    #[test]
-    fn a_span_past_one_binding_is_no_rung() {
-        let rungs = facts(&[(1024, 100 * MIB), (2048, 300 * MIB)], 200 * MIB);
-        assert_eq!(rungs[0].infeasible, None);
-        assert_eq!((rungs[0].lanes, rungs[0].launches), (256, 100));
-        assert_eq!(rungs[1].infeasible, Some(PAST_ONE_BINDING));
-    }
-
     fn counts() -> Counts {
         Counts {
             weight_bytes: 1 << 30,

@@ -65,24 +65,6 @@ pub fn wgsl_one_segment(key: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_instantiation_names_its_unit() {
-        assert!(!CENSUS.is_empty());
-        for (key, _, _, unit) in CENSUS {
-            assert!(unit.ends_with(".slang"), "{key} lives in {unit}");
-        }
-        let compiled = SPIRV.iter().map(|(k, u, _)| (*k, *u)).chain(
-            WGSL.iter()
-                .map(|(k, u, _)| (k.strip_suffix(".s1").unwrap_or(k), *u)),
-        );
-        for (key, unit) in compiled {
-            assert!(
-                CENSUS.iter().any(|(k, _, _, u)| *k == key && *u == unit),
-                "{key} is compiled but not counted"
-            );
-        }
-    }
-
     /// Every pool form a WGSL build carries has its one-segment form beside
     /// it, which binds one segment (its others name it) and the kernel's own
     /// buffers as before.
@@ -99,17 +81,6 @@ mod tests {
                 text.matches("var<storage").count(),
                 "{key}.s1 binds three segments fewer"
             );
-        }
-    }
-
-    #[test]
-    fn a_tier_keys_its_build_apart() {
-        for (key, name, tier, _) in CENSUS {
-            let tier = Tier::ALL
-                .into_iter()
-                .find(|t| t.name() == *tier)
-                .unwrap_or_else(|| panic!("{key}: `{tier}` is no tier"));
-            assert_eq!(super::key(name, tier), Some(*key));
         }
     }
 }

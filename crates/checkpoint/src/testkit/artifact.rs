@@ -1,5 +1,5 @@
 //! A serving artifact made from a source container, for tests of any
-//! backend: what `pie model import` writes, without the model package's
+//! backend: what `ztensor import` writes, without the model package's
 //! own import or the hub.
 //!
 //! A deployment loads from a serving artifact, whose planes are stored as
@@ -18,23 +18,21 @@ use crate::executor::Execution;
 use crate::executor::sink::MemorySink;
 use crate::file::write::Writer;
 use crate::file::zt;
+use crate::layout::Records;
 use crate::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile_streaming};
-use crate::serving::Stamp;
 
 /// Writes at `out` the serving artifact `contract` reads `source` into,
-/// stamped `stamp`.
+/// stating `records`.
 ///
 /// `source` is a container whose tensors the contract's expressions name (a
 /// test's seeded planes: a packed weight stored as the floats it is
 /// quantized from, at its unpacked shape). `contract` is the deployment's,
 /// for its backend, so the planes land in that backend's served form.
-/// `tiled` names the packed weights whose codes the backend lays in tiles.
 /// The whole model passes through memory.
 pub fn import(
     source: &Path,
     contract: &ModelContract,
-    stamp: &Stamp,
-    tiled: &[&str],
+    records: &Records,
     out: &Path,
 ) -> Result<(), Error> {
     let metadata = zt::parse(source)?;
@@ -61,15 +59,14 @@ pub fn import(
                 ))
             })
     };
-    let mut writer = Writer::create_serving(out, &BTreeMap::new(), stamp.clone())?;
+    let mut writer = Writer::create_serving(out, &BTreeMap::new(), records.clone())?;
     for attachment in &plan.attachments {
         let object = name_of(attachment.tensor)?;
         let mut planes = vec![object.clone(), name_of(attachment.scale_tensor)?];
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        let is_tiled = tiled.contains(&object.as_str());
-        writer.group(object, planes, is_tiled)?;
+        writer.group(object, planes)?;
     }
     // A grouped object's planes are written together, codes first.
     let mut public: Vec<_> = plan

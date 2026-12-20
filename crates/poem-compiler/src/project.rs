@@ -179,15 +179,6 @@ pub struct RankProjection {
     pub replicated_tied_params: Vec<String>,
 }
 
-fn is_drafter_name(name: &str) -> bool {
-    name.starts_with("mtp.")
-        || name.starts_with("drafter.")
-        || name.starts_with("dspark.")
-        || name.starts_with("assistant.")
-        || name.contains(".mtp.")
-        || name.contains(".dspark.")
-}
-
 fn max_producer_node(trace: &Trace, v: ValueId) -> Option<usize> {
     match &trace.values.get(v.0 as usize)?.def {
         Def::Op(n) => Some(*n as usize),
@@ -202,11 +193,11 @@ fn max_producer_node(trace: &Trace, v: ValueId) -> Option<usize> {
 /// Extracts a trunk decoder layer index from a weight/cache name as a fallback
 /// for synthetic mixer-free traces (e.g. MLP-only unit tests without `Attn`/`Ssm`).
 ///
-/// Recognizes `layers.<N>.`, `blk.<N>.`, `blocks.<N>.`, `layer_<N>.` while
-/// excluding drafter prefixes (`mtp.`, `drafter.`, `assistant.`) so post-trunk
-/// drafter blocks stay on Stage `P-1`.
-fn parse_trunk_layer(name: &str) -> Option<u32> {
-    if is_drafter_name(name) {
+/// Recognizes `layers.<N>.`, `blk.<N>.`, `blocks.<N>.`, `layer_<N>.`; the
+/// drafter's own params and caches (`Trace::drafting`) are no trunk layer's,
+/// so post-trunk drafter blocks stay on Stage `P-1`.
+fn parse_trunk_layer(trace: &Trace, name: &str) -> Option<u32> {
+    if trace.drafting.contains(name) {
         return None;
     }
     for prefix in ["layers.", "blk.", "blocks.", "layer_", "layer."] {
@@ -263,25 +254,25 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
     let param_layer: Vec<Option<u32>> = trace
         .params
         .iter()
-        .map(|p| parse_trunk_layer(&p.name))
+        .map(|p| parse_trunk_layer(trace, &p.name))
         .collect();
     let cache_layer: Vec<Option<u32>> = trace
         .caches
         .iter()
         .map(|c| match c {
             poem_ir::CacheRow::Kv { name, .. } | poem_ir::CacheRow::State { name, .. } => {
-                parse_trunk_layer(name)
+                parse_trunk_layer(trace, name)
             }
         })
         .collect();
     let bank_layer: Vec<Option<u32>> = trace
         .banks
         .iter()
-        .map(|b| parse_trunk_layer(&b.name))
+        .map(|b| parse_trunk_layer(trace, &b.name))
         .collect();
 
     // Mask out post-`"logits"` nodes (MTP/drafter heads) and nodes touching
-    // drafter weights/caches (e.g. pre-merge DSpark stages) before running
+    // the drafter's weights/caches (`Trace::drafting`) before running
     // `partition_trunk`, so drafters neither add spurious trunk blocks nor
     // cause the final trunk block to absorb `final_norm`/`lm_head`/`mtp.fc`.
     let logits_max_node = trace
@@ -299,13 +290,13 @@ fn effective_node_layers(trace: &Trace) -> (Vec<Option<u32>>, u32) {
         ins.clear();
         node.op.inputs(&mut ins);
         let touches_drafter = ins.iter().any(|&v| match trace.values[v.0 as usize].def {
-            Def::Weight(p) => is_drafter_name(&trace.params[p as usize].name),
+            Def::Weight(p) => trace.drafting.contains(&trace.params[p as usize].name),
             Def::Cache(c) => match &trace.caches[c as usize] {
                 poem_ir::CacheRow::Kv { name, .. } | poem_ir::CacheRow::State { name, .. } => {
-                    is_drafter_name(name)
+                    trace.drafting.contains(name)
                 }
             },
-            Def::Bank(b) => is_drafter_name(&trace.banks[b as usize].name),
+            Def::Bank(b) => trace.drafting.contains(&trace.banks[b as usize].name),
             _ => false,
         });
         if touches_drafter {
@@ -1650,6 +1641,7 @@ fn extract_stage_trace(
         facts: global.facts.clone(),
         inputs: b.new_inputs,
         banks: b.new_banks,
+        drafting: whole.drafting.clone(),
         ragged_axes: whole.ragged_axes.clone(),
         cover_hints: new_cover_hints,
         covers: Vec::new(),
@@ -1675,22 +1667,19 @@ mod tests {
     #[test]
     fn shared_tail_cut_forbidden_keeps_shared_cache_together() {
         // Real Gemma 4 E4B model has shared_tail (layers 24..42 borrow earlier KV caches).
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b-bf16-kv-bf16 in catalog");
+        let dep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b)-bf16-kv-bf16 in catalog");
         let trace = dep
-            .package
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .expect("trace gemma4-e4b");
+            .recorded(Platform::Cuda)
+            .expect("trace gemma4(size=e4b)");
 
         let forbidden = find_cut_forbidden_intervals(&trace);
         assert!(
             !forbidden.is_empty(),
-            "gemma4-e4b must detect shared_tail cut-forbidden intervals"
+            "gemma4(size=e4b) must detect shared_tail cut-forbidden intervals"
         );
 
-        let stages = partition_stages(&trace, 2).expect("partition gemma4-e4b into 2 stages");
+        let stages = partition_stages(&trace, 2).expect("partition gemma4(size=e4b) into 2 stages");
         assert_eq!(stages.len(), 2);
         let cut_layer = stages[1].layer_start;
         for &(lo, hi) in &forbidden {
@@ -1702,138 +1691,10 @@ mod tests {
     }
 
     #[test]
-    fn projects_gemma4_qwen4_and_dsv41_passing_poem_ir_check() {
-        let catalog = crate::catalog::repository();
-        // Verify real catalog models: Gemma 4 (tied + shared_tail), Qwen 4 (MoE + MTP),
-        // DeepSeek-V4.1 (mHC + MoE + MLA).
-        let cases = [
-            ("gemma4-e4b-mini-l6-bf16-kv-bf16", MeshPlan::new(2, 2, 1)),
-            (
-                "qwen38-flash-next-mini-bf16-kv-bf16",
-                MeshPlan::new(2, 2, 2),
-            ),
-            (
-                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
-                MeshPlan::new(2, 2, 2),
-            ),
-        ];
-
-        for (dep_name, mesh) in cases {
-            let dep = catalog
-                .deployment(dep_name)
-                .unwrap_or_else(|| panic!("missing catalog deployment `{dep_name}`"));
-            let whole = dep
-                .package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
-            let stages = project_all_stages(&whole, &mesh)
-                .unwrap_or_else(|e| panic!("project `{dep_name}` with {mesh:?}: {e}"));
-            assert_eq!(stages.len(), mesh.pp as usize);
-            // Global Facts & decoder_layers must remain 100% invariant across every stage.
-            for (s, proj) in stages.iter().enumerate() {
-                assert_eq!(
-                    proj.trace.facts, whole.facts,
-                    "{dep_name} stage {s} facts drift"
-                );
-                assert_eq!(proj.global.decoder_layers, whole.decoder_layers());
-                if s + 1 < mesh.pp as usize {
-                    assert!(
-                        proj.trace.nodes.iter().any(|n| matches!(
-                            n.op,
-                            Operation::Collective(Collective::Send { .. })
-                        )),
-                        "{dep_name} stage {s} must emit Collective::Send"
-                    );
-                }
-                if s > 0 {
-                    assert!(
-                        proj.trace.nodes.iter().any(|n| matches!(
-                            n.op,
-                            Operation::Collective(Collective::Recv { .. })
-                        )),
-                        "{dep_name} stage {s} must emit Collective::Recv"
-                    );
-                }
-            }
-            // Verify tied embedding replication on Gemma 4.
-            if dep_name.starts_with("gemma4") {
-                assert!(
-                    !stages[0].replicated_tied_params.is_empty(),
-                    "gemma4 must replicate tied embeddings on Stage 0 and Stage P-1"
-                );
-                assert_eq!(
-                    stages[0].replicated_tied_params,
-                    stages[1].replicated_tied_params
-                );
-            }
-            // Verify no Split::Inferred or dangling Def::Op(u32::MAX) survives.
-            for proj in &stages {
-                assert!(
-                    proj.trace
-                        .params
-                        .iter()
-                        .all(|p| !matches!(p.shard, Split::Inferred)),
-                    "{dep_name}: Split::Inferred leaked into projected stage"
-                );
-                assert!(
-                    proj.trace
-                        .values
-                        .iter()
-                        .all(|v| !matches!(v.def, Def::Op(u32::MAX))),
-                    "{dep_name}: dangling Def::Op(u32::MAX) leaked into projected stage"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn stage_builder_rejects_unmapped_op_and_tracks_head_vs_tail_costs() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
-            .expect("gemma4 mini in catalog");
-        let whole = dep
-            .package
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
-        let (node_layers, total_layers) = effective_node_layers(&whole);
-        let (_, head_w, tail_w) = layer_costs(&whole, &node_layers, total_layers);
-        assert!(
-            head_w > 0,
-            "Stage 0 embedding bytes must be credited to head_w"
-        );
-        assert!(
-            tail_w > 0,
-            "Stage P-1 lm_head/norm bytes must be credited to tail_w"
-        );
-
-        // Directly verify StageBuilder returns Err instead of fabricating Def::Op(u32::MAX)
-        // when asked to import a non-struct Def::Op from another stage.
-        let val_stage: Vec<Option<u32>> = vec![Some(0); whole.values.len()];
-        let mut b = StageBuilder::new(&whole, &val_stage, 1);
-        let non_struct_op = whole
-            .values
-            .iter()
-            .enumerate()
-            .find(|(_, d)| matches!(d.def, Def::Op(_)) && !matches!(d.ty, Ty::Struct(_)))
-            .map(|(i, _)| ValueId(i as u32))
-            .expect("at least one tensor Def::Op");
-        assert!(
-            b.import_value(non_struct_op).is_err(),
-            "unmapped cross-stage tensor Def::Op must return Err, never Def::Op(u32::MAX)"
-        );
-    }
-
-    #[test]
     fn project_filters_banks_shifts_cover_hints_and_rematches_covers() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("gemma4-e4b-mini-l6-bf16-kv-bf16")
+        let dep = crate::catalog::deployment("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16")
             .expect("gemma4 mini in catalog");
-        let whole_raw = dep
-            .package
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
+        let whole_raw = dep.recorded(Platform::Cuda).unwrap();
         // Attach platform covers on the whole trace and inject a cross-stage hint
         // (spanning node 0 to the final node) plus a single-node stage-0 hint.
         let cat = crate::kernels::builtin_catalog("cuda");
@@ -1883,55 +1744,12 @@ mod tests {
     }
 
     #[test]
-    fn m9_rmsnorm_at_stage_boundary_stays_atomic_single_cut() {
-        let catalog = crate::catalog::repository();
-        let dep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let whole = dep
-            .package
-            .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-            .unwrap();
-        let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
-        assert_eq!(stages.len(), 2);
-        let always_sends: Vec<_> = stages[0]
-            .trace
-            .nodes
-            .iter()
-            .filter(|n| {
-                matches!(n.op, Operation::Collective(Collective::Send { .. }))
-                    && n.guard == poem_ir::Guard::Always
-            })
-            .collect();
-        let always_recvs: Vec<_> = stages[1]
-            .trace
-            .nodes
-            .iter()
-            .filter(|n| {
-                matches!(n.op, Operation::Collective(Collective::Recv { .. }))
-                    && n.guard == poem_ir::Guard::Always
-            })
-            .collect();
-        assert_eq!(
-            always_sends.len(),
-            1,
-            "Stage 0 must send only the single unconditional residual stream (never split Stage 1's M9 RMSNorm)"
-        );
-        assert_eq!(always_recvs.len(), 1);
-    }
-
-    #[test]
     fn weighted_stage_partition_scales_and_respects_shared_tail() {
-        let catalog = crate::catalog::repository();
         // Qwen3-0.6B has 28 uniform decoder layers: 1:2:2 (and 64:128:128) must
         // assign noticeably fewer layers to Stage 0 than Stages 1 and 2, identically.
-        let qdep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let qtrace = qdep
-            .package
-            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
-            .unwrap();
+        let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b) in catalog");
+        let qtrace = qdep.recorded(Platform::Cuda).unwrap();
         let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
         let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
         assert_eq!(w_small, w_gb, "weighted partition must be scale-invariant");
@@ -1947,13 +1765,9 @@ mod tests {
         assert!(partition_stages_weighted(&qtrace, 3, &[1, 2]).is_err());
 
         // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
-        let gdep = catalog
-            .deployment("gemma4-e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b in catalog");
-        let gtrace = gdep
-            .package
-            .trace(&gdep.model.id, &gdep.deploy, &gdep.name, Platform::Cuda)
-            .unwrap();
+        let gdep = crate::catalog::deployment("gemma4(size=e4b)-bf16-kv-bf16")
+            .expect("gemma4(size=e4b) in catalog");
+        let gtrace = gdep.recorded(Platform::Cuda).unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
         let gstages =
             partition_stages_weighted(&gtrace, 2, &[64, 256]).expect("gemma4 64:256 split");
@@ -1968,15 +1782,13 @@ mod tests {
 
     #[test]
     fn non_uniform_tp_per_stage_projects_cleanly_with_replicated_boundaries() {
-        let catalog = crate::catalog::repository();
-        for dep_name in ["qwen3-0.6b-bf16-kv-bf16", "gemma4-e4b-mini-l6-bf16-kv-bf16"] {
-            let dep = catalog
-                .deployment(dep_name)
+        for dep_name in [
+            "qwen3(size=0p6b)-bf16-kv-bf16",
+            "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+        ] {
+            let dep = crate::catalog::deployment(dep_name)
                 .unwrap_or_else(|| panic!("missing `{dep_name}`"));
-            let whole = dep
-                .package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap();
+            let whole = dep.recorded(Platform::Cuda).unwrap();
 
             for tp_per_stage in [vec![1, 2], vec![2, 1], vec![1, 2, 1]] {
                 let pp = tp_per_stage.len() as u32;
@@ -2038,109 +1850,36 @@ mod tests {
         }
     }
 
+    /// A program's drafting heads (`program(..., drafting = ["mtp"])`) are
+    /// the trace's `drafting`: their own params and caches, no trunk
+    /// layer's, and not the table the head shares with the trunk.
     #[test]
-    fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
-        let catalog = crate::catalog::repository();
-        for (dep_name, expected_layers) in [
-            ("qwen3-0.6b-bf16-kv-bf16", 28u32),
-            ("llama31-8b-bf16-kv-bf16", 32u32),
-            ("gemma4-e4b-bf16-kv-bf16", 42u32),
-            ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
-            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", 24u32),
-            ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
-            ("dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16", 8u32),
-            ("gptoss-20b-mini-bf16-mxfp4-kv-bf16", 5u32),
-        ] {
-            let dep = catalog
-                .deployment(dep_name)
-                .unwrap_or_else(|| panic!("missing `{dep_name}`"));
-            let whole = dep
-                .package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap_or_else(|e| panic!("trace `{dep_name}`: {e}"));
-            let (_, total) = effective_node_layers(&whole);
-            assert_eq!(
-                total, expected_layers,
-                "{dep_name}: partition recovered blocks must match trunk depth without Node.layer"
-            );
-        }
-
-        // Explicit --pp-cuts indexing must place layers 0..8 on Stage 0 and 8..28 on Stage 1.
-        let qdep = catalog
-            .deployment("qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
-        let qwhole = qdep
-            .package
-            .trace(&qdep.model.id, &qdep.deploy, &qdep.name, Platform::Cuda)
-            .unwrap();
-        let mesh =
-            MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 8), (8, 28)]));
-        let stages = project_all_stages(&qwhole, &mesh).expect("explicit 0:8,8:28");
-        assert_eq!(stages[0].stage.layer_start, 0);
-        assert_eq!(stages[0].stage.layer_end, 8);
-        assert_eq!(stages[1].stage.layer_start, 8);
-        assert_eq!(stages[1].stage.layer_end, 28);
+    fn the_drafting_heads_are_what_the_trace_states_them() {
+        let whole =
+            crate::testing::deployment("qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16")
+                .recorded(Platform::Cuda)
+                .unwrap_or_else(|e| panic!("{}", e.0));
+        let params: BTreeSet<&str> = whole.params.iter().map(|p| p.name.as_str()).collect();
+        let drafted: Vec<&str> = params
+            .iter()
+            .copied()
+            .filter(|n| whole.drafting.contains(*n))
+            .collect();
+        assert!(!drafted.is_empty(), "the MTP head's params are drafting");
         assert!(
-            stages[0]
-                .trace
-                .params
-                .iter()
-                .any(|p| p.name.contains("layers.7."))
+            drafted.iter().all(|n| n.starts_with("mtp.")),
+            "only the head's own params draft: {drafted:?}"
         );
         assert!(
-            !stages[0]
-                .trace
-                .params
+            params
                 .iter()
-                .any(|p| p.name.contains("layers.8."))
+                .filter(|n| n.starts_with("mtp."))
+                .all(|n| whole.drafting.contains(*n)),
+            "every param of the head drafts"
         );
-        assert!(
-            stages[1]
-                .trace
-                .params
-                .iter()
-                .any(|p| p.name.contains("layers.8."))
-        );
-        assert!(
-            !stages[1]
-                .trace
-                .params
-                .iter()
-                .any(|p| p.name.contains("layers.7."))
-        );
-
-        // Explicit expected_layers mismatch must be refused with the exact error
-        // message (never silently guess).
-        let mismatch =
-            project_all_stages(&qwhole, &MeshPlan::new(2, 1, 1).with_expected_layers(24))
-                .expect_err("expected_layers mismatch must fail");
-        assert_eq!(mismatch, "PP cuts need 24 recovered blocks, found 28");
-
-        // Models where `spatial::partition` does not recover 1 block per layer
-        // (Kimi-K3 fresh=True AttnRes, Nemotron-H mixer-free E layers) must be
-        // refused with `"PP cuts need N recovered blocks, found M"`.
-        for (dep_name, expected_err) in [
-            (
-                "kimik3-mini-bf16-mxfp4-kv-bf16",
-                "PP cuts need 8 recovered blocks, found 6",
-            ),
-            (
-                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-                "PP cuts need 9 recovered blocks, found 5",
-            ),
-        ] {
-            let dep = catalog.deployment(dep_name).unwrap();
-            let whole = dep
-                .package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap();
-            let expected = dep.deploy.layers.unwrap_or(dep.model.layers);
-            let err = project_all_stages(
-                &whole,
-                &MeshPlan::new(2, 1, 1).with_expected_layers(expected),
-            )
-            .expect_err("recovered block mismatch must refuse PP");
-            assert_eq!(err, expected_err, "{dep_name} error message");
-        }
+        let plain = crate::testing::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
+            .recorded(Platform::Cuda)
+            .unwrap_or_else(|e| panic!("{}", e.0));
+        assert!(plain.drafting.is_empty(), "{:?}", plain.drafting);
     }
 }

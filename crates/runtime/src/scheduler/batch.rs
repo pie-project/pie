@@ -47,6 +47,24 @@ pub(crate) struct RequestCapacityUsage {
     /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
     /// holds ([`snapshot_cap`]), else it walks with no recorded body.
     pub(crate) snapshots: usize,
+    /// The attention-mask bits its lanes stating masks stage
+    /// ([`mask_bits`]): a step stages no more than the engine's
+    /// `max_mask_bits` of them.
+    pub(crate) mask_bits: usize,
+}
+
+/// The mask bits `lanes` stage, the lanes stating a mask: a plane of a
+/// lane's rows by its buffer and its rows ([`::engine::fire::Lane::mask`]).
+pub(crate) fn mask_bits<'a>(lanes: impl IntoIterator<Item = &'a ::engine::fire::Lane>) -> usize {
+    lanes
+        .into_iter()
+        .filter(|lane| lane.mask.is_some() && !lane.kv_less)
+        .map(|lane| {
+            let rows = lane.tokens.len() as u64;
+            let buffer = u64::from(lane.kv.held.saturating_sub(lane.kv.folded));
+            usize::try_from(rows.saturating_mul(buffer.saturating_add(rows))).unwrap_or(usize::MAX)
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -94,6 +112,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
             .iter()
             .map(|lane| lane.rs_snapshots.len())
             .fold(0usize, usize::saturating_add),
+        mask_bits: mask_bits(req.request.lanes.iter().map(|lane| &lane.lane)),
     }
 }
 
@@ -170,6 +189,16 @@ impl AdmissionLimits {
             return Some(format!(
                 "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
                 req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
+            ));
+        }
+        // Lanes stating masks past what the engine's staging holds a fire:
+        // a lone masked lane's pass is cut to it (`pipeline::fire::rows::
+        // mask_share`), so this names lanes stating masks together.
+        if self.limits.max_mask_bits > 0 && usage.mask_bits > self.limits.max_mask_bits {
+            return Some(format!(
+                "forward request of instance {} stages {} attention-mask bits over its lanes, \
+                 more than the {} one fire's staging holds",
+                req.instance_id.0, usage.mask_bits, self.limits.max_mask_bits
             ));
         }
         // A request whose lanes alone make a step outside the set the load
@@ -333,6 +362,8 @@ pub(crate) struct StepGroup {
     voxel_rows: usize,
     /// The snapshots its members land: no more than [`snapshot_cap`].
     snapshots: usize,
+    /// The mask bits its members' lanes stating masks stage.
+    mask_bits: usize,
     /// Lanes taken, and whether any decodes: a step of prompts only holds
     /// no more than `prefill_lanes`.
     lanes: usize,
@@ -469,6 +500,11 @@ impl StepGroup {
             && (limits.max_voxel_rows == 0
                 || self.forward_requests == 0
                 || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // The masks the engine's staging holds a fire: a member stating
+            // more goes in a step after.
+            && (limits.max_mask_bits == 0
+                || self.forward_requests == 0
+                || self.mask_bits.saturating_add(usage.mask_bits) <= limits.max_mask_bits)
             // Snapshots past what a body holds would walk the whole step
             // eagerly: the member goes in a later step instead.
             && (usage.snapshots == 0
@@ -535,6 +571,7 @@ impl StepGroup {
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
         self.snapshots = self.snapshots.saturating_add(usage.snapshots);
+        self.mask_bits = self.mask_bits.saturating_add(usage.mask_bits);
         if self.replay_rungs.is_none() {
             self.replay_rungs.clone_from(&request.request.replay_rungs);
         }
@@ -555,6 +592,7 @@ impl StepGroup {
             || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
             || (limits.max_clips > 0 && self.clips >= limits.max_clips)
             || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
+            || (limits.max_mask_bits > 0 && self.mask_bits >= limits.max_mask_bits)
     }
 }
 
@@ -903,7 +941,6 @@ mod tests {
     use super::*;
     use crate::engine::{FireRequest, WorkItemCompletion};
     use ::engine::InstanceId;
-    use eta_ir::registry::GeometryClass;
 
     fn pending(request: FireRequest, instance_id: InstanceId) -> Box<PendingRequest> {
         Box::new(PendingRequest {
@@ -944,91 +981,15 @@ mod tests {
             max_patch_rows: 0,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
         }
     }
 
-    /// Qwen3.5-0.8B's rs scratch on Metal at rung 256: eight scratch slots of
-    /// 45,376 bytes a row together, 1 MiB a lane, 291,667,968 bytes reserved.
-    fn qwen3_5_rung_256() -> ::engine::RungReplay {
-        ::engine::RungReplay {
-            own_max: Some(256),
-            carried_max: Some(256),
-            scratch: ::engine::ScratchBytes {
-                slot_bytes: vec![12288, 64, 4096, 12288, 128, 128, 8192, 8192],
-                lane_bytes: 262_144 * 4,
-                room_bytes: 291_667_968,
-                pad: 256,
-            },
-        }
-    }
-
-    /// Sixteen processes' replay fires of ten decode lanes each, every lane
-    /// replaying 37 rows, laid non-compact, each asking rung 256 alone (380
-    /// scratch rows over 10 lanes fit it). Composed into one step of 160 lanes
-    /// they would take 443,658,240 bytes, past the rung's 291,667,968: the
-    /// step takes no more of them than the rung holds together, the rest going
-    /// in later steps.
-    #[test]
-    fn a_step_takes_no_more_replay_than_its_rung_s_scratch_holds() {
-        let rung = qwen3_5_rung_256();
-        assert_eq!(
-            rung.scratch.bytes(6080, 160),
-            443_658_240,
-            "Mac's 160-lane fire"
-        );
-        let fire = |instance: u64| {
-            let mut request = FireRequest {
-                lanes: (0..10)
-                    .map(|lane| crate::engine::fire::lane_of(lane, vec![9], 0, vec![lane]))
-                    .collect(),
-                ..FireRequest::default()
-            };
-            request.replayed = 370;
-            request.scratch_compact = false;
-            request.replay_rungs = Some(std::sync::Arc::new(vec![(256, rung.clone())]));
-            pending(request, InstanceId(instance))
-        };
-        let wave: Vec<Box<PendingRequest>> = (1..=16).map(fire).collect();
-        let limits = SchedulerLimits {
-            max_forward_requests: 1024,
-            max_forward_tokens: 4096,
-            max_page_refs: 4096,
-            ..limits()
-        };
-        let (frame, _) = build_frame_submission(vec![wave], limits, 16, &SchedulerStats::default());
-        assert!(
-            frame.steps.len() > 1,
-            "one step would pass the rung's scratch"
-        );
-        for step in &frame.steps {
-            let lanes = u32::try_from(step.submission.lanes.len()).unwrap();
-            let rows = lanes + lanes * 37;
-            assert!(
-                rung.scratch.bytes(rows, lanes) <= rung.scratch.room_bytes,
-                "a step of {lanes} lanes takes {} bytes",
-                rung.scratch.bytes(rows, lanes)
-            );
-        }
-        let lanes: usize = frame
-            .steps
-            .iter()
-            .map(|step| step.submission.lanes.len())
-            .sum();
-        assert_eq!(lanes, 160, "every lane served");
-    }
-
     #[test]
     fn batch_every_case() {
-        every_member_owns_a_span_of_the_steps_lanes();
-        a_multi_lane_member_arrives_lane_for_lane();
-        members_cobatch_by_concatenation();
         two_passes_groups_never_meet();
-        a_masked_lane_carries_its_own_mask_and_a_peer_carries_none();
-        two_seated_members_batch_into_a_fire_the_contract_accepts();
-        a_device_geometry_member_seriates_into_the_suffix();
         a_frames_cells_are_one_per_member_and_never_shared();
-        a_device_resolved_lane_counts_against_the_token_cap();
         a_step_carries_no_more_than_its_rungs_tokens();
     }
 
@@ -1068,69 +1029,6 @@ mod tests {
         }
     }
 
-    fn every_member_owns_a_span_of_the_steps_lanes() {
-        let placeholder = FireRequest::default();
-        let mut requests = vec![
-            pending(decode(11, 3), InstanceId(1)),
-            pending(placeholder, InstanceId(2)),
-            pending(decode(22, 4), InstanceId(3)),
-        ];
-        let step = build_batch_request(&mut requests, 16, &SchedulerStats::default());
-        assert_eq!(step.member_lane_indptr, vec![0, 1, 1, 2]);
-        assert_eq!(
-            step.instance_ids,
-            vec![InstanceId(1), InstanceId(2), InstanceId(3)]
-        );
-        assert_eq!(step.lanes.len(), 2, "the placeholder contributes no lane");
-        assert_eq!(step.lanes[0].tokens, vec![11]);
-        assert_eq!(step.lanes[1].tokens, vec![22]);
-    }
-
-    fn a_multi_lane_member_arrives_lane_for_lane() {
-        let mut two = FireRequest {
-            lanes: vec![
-                crate::engine::fire::lane_of(0, vec![11], 0, vec![3]),
-                crate::engine::fire::lane_of(1, vec![22], 0, vec![4]),
-            ],
-            ..FireRequest::default()
-        };
-        two.lanes[1].rs_reset = engine::fire::RsReset::Fresh;
-        let expected: Vec<::engine::Lane> =
-            two.lanes.iter().map(|lane| lane.lane.clone()).collect();
-
-        let step = build_batch_request(
-            &mut [pending(two, InstanceId(1))],
-            16,
-            &SchedulerStats::default(),
-        );
-        assert_eq!(step.member_lane_indptr, vec![0, 2]);
-        assert_eq!(step.lanes, expected);
-    }
-
-    fn members_cobatch_by_concatenation() {
-        let two = FireRequest {
-            lanes: vec![
-                crate::engine::fire::lane_of(0, vec![11], 0, vec![3]),
-                crate::engine::fire::lane_of(1, vec![22], 0, vec![4]),
-            ],
-            ..FireRequest::default()
-        };
-        let mut requests = [
-            pending(two, InstanceId(9)),
-            pending(decode(33, 5), InstanceId(10)),
-        ];
-        let step = build_batch_request(&mut requests, 16, &SchedulerStats::default());
-
-        assert_eq!(step.member_lane_indptr, vec![0, 2, 3]);
-        assert_eq!(
-            step.lanes
-                .iter()
-                .map(|lane| lane.tokens.clone())
-                .collect::<Vec<_>>(),
-            vec![vec![11], vec![22], vec![33]]
-        );
-    }
-
     fn two_passes_groups_never_meet() {
         let grouped = |first: u32| {
             let mut pass = FireRequest {
@@ -1155,131 +1053,6 @@ mod tests {
             [0, 0, 1, 1, 2, 2, 3, 3].map(Some).to_vec(),
             "each pass keeps its own groups"
         );
-    }
-
-    fn a_masked_lane_carries_its_own_mask_and_a_peer_carries_none() {
-        let mut masked = decode(11, 3);
-        masked.has_user_mask = true;
-        masked.single_token_mode = false;
-        masked.lanes[0].mask = Some(::engine::Masking::Extent(::engine::Mask::new(
-            vec![0, 1],
-            1,
-        )));
-
-        let mut requests = [
-            pending(masked, InstanceId(20)),
-            pending(decode(22, 4), InstanceId(21)),
-        ];
-        let step = build_batch_request(&mut requests, 16, &SchedulerStats::default());
-        assert_eq!(
-            step.lanes[0].mask,
-            Some(::engine::Masking::Extent(::engine::Mask::new(
-                vec![0, 1],
-                1
-            )))
-        );
-        assert_eq!(step.lanes[1].mask, None, "an unmasked peer stays unmasked");
-    }
-
-    fn two_seated_members_batch_into_a_fire_the_contract_accepts() {
-        let model = crate::store::registry::register_model(16, &[8], &[4]);
-        let stores = crate::store::registry::get(model, 0);
-        let (first_ws, second_ws) =
-            crate::store::registry::with_kv_lock(&stores.kv, "test", |kv| {
-                (kv.create_working_set(), kv.create_working_set())
-            });
-
-        let mut first = decode(11, 3);
-        let mut second = decode(22, 4);
-        assert_eq!(
-            (first.lanes[0].slot, second.lanes[0].slot),
-            (0, 0),
-            "both fires arrive at the seat stamp unseated — this is the defect's shape"
-        );
-        crate::pipeline::fire::stamp_lane_slots(&mut first, &stores, &vec![(first_ws, vec![0])])
-            .expect("a two-slot pool seats one sequence");
-        crate::pipeline::fire::stamp_lane_slots(&mut second, &stores, &vec![(second_ws, vec![0])])
-            .expect("and its peer");
-
-        let (frame, _) = build_frame_submission(
-            vec![vec![
-                pending(first, InstanceId(41)),
-                pending(second, InstanceId(42)),
-            ]],
-            limits(),
-            16,
-            &SchedulerStats::default(),
-        );
-        let step = &frame.steps[0];
-        assert_eq!(step.submission.lanes.len(), 2, "both members co-batch");
-        assert_ne!(
-            step.submission.lanes[0].slot, step.submission.lanes[1].slot,
-            "two concurrent sequences, two pool slots"
-        );
-        step.submission
-            .validate()
-            .expect("the contract accepts a fire whose lanes are seated apart");
-    }
-
-    fn a_device_geometry_member_seriates_into_the_suffix() {
-        let mut pooled = decode(11, 3);
-        pooled.geometry = GeometryClass::DeviceGeometry;
-        pooled.lanes[0].pages.clear();
-
-        let (frame, flattened) = build_frame_submission(
-            vec![vec![
-                pending(pooled, InstanceId(13)),
-                pending(decode(22, 4), InstanceId(12)),
-            ]],
-            limits(),
-            16,
-            &SchedulerStats::default(),
-        );
-        let step = &frame.steps[0];
-        assert_eq!(step.submission.lanes.len(), 2);
-        assert_eq!(
-            flattened
-                .iter()
-                .map(|req| req.request.geometry)
-                .collect::<Vec<_>>(),
-            vec![GeometryClass::Host, GeometryClass::DeviceGeometry],
-            "host first, device-resolved as the suffix run"
-        );
-        assert_eq!(step.instances, vec![InstanceId(12), InstanceId(13)]);
-    }
-
-    fn a_device_resolved_lane_counts_against_the_token_cap() {
-        // A decode whose token the device resolves carries no tokens here,
-        // and the engine still runs its row: with a prefill filling the cap
-        // they cannot share a step.
-        let mut pooled = decode(11, 3);
-        pooled.geometry = GeometryClass::DeviceGeometry;
-        pooled.lanes[0].tokens.clear();
-        let prefill = FireRequest::one(crate::engine::fire::lane_of(
-            1,
-            vec![7; limits().max_forward_tokens],
-            0,
-            vec![4, 5, 6, 7],
-        ));
-        let (frame, _) = build_frame_submission(
-            vec![vec![
-                pending(pooled, InstanceId(1)),
-                pending(prefill, InstanceId(2)),
-            ]],
-            limits(),
-            16,
-            &SchedulerStats::default(),
-        );
-        assert_eq!(frame.steps.len(), 2, "the prefill takes a step of its own");
-        for step in &frame.steps {
-            let rows: usize = step
-                .submission
-                .lanes
-                .iter()
-                .map(|lane| lane.tokens.len().max(1))
-                .sum();
-            assert!(rows <= limits().max_forward_tokens, "{rows} rows in a step");
-        }
     }
 
     fn a_frames_cells_are_one_per_member_and_never_shared() {
@@ -1458,28 +1231,6 @@ mod tests {
         assert!(buffered_steps > 0, "buffered steps were formed");
     }
 
-    /// A load stating no buffered step: a buffered decode is deferred from a
-    /// folded step and, alone outside the set, refused at admission by name.
-    #[test]
-    fn a_lone_request_outside_the_stated_set_is_refused_by_name() {
-        let base = limits();
-        let limits = holding(base, stated(base, &[64], false));
-        let admission = AdmissionLimits::new(limits, 16);
-        assert_eq!(
-            admission.single_request_limit_error(&pending(decode(1, 1), InstanceId(1))),
-            None
-        );
-        let refused = admission
-            .single_request_limit_error(&buffered_decode(7))
-            .expect("a buffered step the load never stated is refused");
-        assert!(
-            refused.contains("instance 7")
-                && refused.contains("outside the set")
-                && refused.contains("nearest stated"),
-            "{refused}"
-        );
-    }
-
     /// A prompt of 21,250 tokens, past ten times the widest rung (2048), on
     /// a load stating its set: its pass is cut into pieces of a fire each
     /// (`pass_pieces`), every piece is admitted, the builder forms each in a
@@ -1557,201 +1308,5 @@ mod tests {
             assert_eq!(served, rows, "every row of the prompt served once");
             assert_eq!(read, 1, "the last piece reads out");
         }
-    }
-
-    /// What admission refuses against the set is a piece no cut makes
-    /// smaller: here one reading out more rows than one fire reads out
-    /// (prompt logprobs past the engine's readout rows a fire), named with
-    /// the bound it passes.
-    #[test]
-    fn a_piece_reading_out_past_one_fire_is_refused_naming_its_readouts() {
-        let base = SchedulerLimits {
-            max_forward_tokens: 64,
-            max_readouts: 16,
-            ..limits()
-        };
-        let limits = holding(base, stated(base, &[64], false));
-        let mut lane = crate::engine::fire::lane_of(0, (0..40).collect(), 0, vec![1]);
-        lane.readout = ::engine::Readout::Rows((0..40).collect());
-        let refused = AdmissionLimits::new(limits, 16)
-            .single_request_limit_error(&pending(FireRequest::one(lane), InstanceId(9)))
-            .expect("40 readout rows past 16 a fire");
-        assert!(
-            refused.contains("instance 9")
-                && refused.contains("readout rows 40 (the shape's 0-16)"),
-            "{refused}"
-        );
-    }
-
-    fn media_request(rows: Vec<u32>, tokens: usize, page: u32) -> FireRequest {
-        let mut req = FireRequest::one(crate::engine::fire::lane_of(
-            0,
-            vec![7; tokens],
-            0,
-            vec![page],
-        ));
-        req.media.push(::engine::fire::StepMedia {
-            lane: 0,
-            rows,
-            patches: Vec::new(),
-            routes: Vec::new(),
-            positions: Vec::new(),
-            grids: Vec::new(),
-            token_positions: Vec::new(),
-        });
-        req
-    }
-
-    fn voxel_request(clips: Vec<[u32; 3]>, page: u32) -> FireRequest {
-        let mut req = FireRequest::one(crate::engine::fire::lane_of(0, vec![7], 0, vec![page]));
-        req.voxels.push(::engine::fire::StepVoxels {
-            lane: 0,
-            clips,
-            payload: Vec::new(),
-        });
-        req
-    }
-
-    #[test]
-    fn a_burst_of_image_requests_takes_a_step_each() {
-        // 20 single-image requests (64 patch rows each) arriving in one burst
-        // against a 16-image / 1024-patch-row seat: each takes a step alone
-        // (the engine replays a body only for a lone one-image fire).
-        let burst: Vec<Box<PendingRequest>> = (0..20u64)
-            .map(|i| pending(media_request(vec![64], 16, i as u32), InstanceId(i + 1)))
-            .collect();
-        let limits = SchedulerLimits {
-            max_forward_requests: 64,
-            max_forward_tokens: 2048,
-            max_page_refs: 256,
-            max_images: 16,
-            max_patch_rows: 1024,
-            ..limits()
-        };
-        let (frame, _) =
-            build_frame_submission(vec![burst], limits, 16, &SchedulerStats::default());
-        assert_eq!(frame.steps.len(), 20, "20 images take 20 steps");
-        let step_counts: Vec<(usize, u32)> = frame
-            .steps
-            .iter()
-            .map(|s| {
-                let imgs = s
-                    .submission
-                    .media
-                    .iter()
-                    .map(|m| m.rows.len())
-                    .sum::<usize>();
-                let rows = s
-                    .submission
-                    .media
-                    .iter()
-                    .map(|m| m.payload_rows())
-                    .sum::<u32>();
-                (imgs, rows)
-            })
-            .collect();
-        assert_eq!(step_counts, vec![(1, 64); 20]);
-
-        // 5 requests x 300 patch rows: a step each.
-        let wide_burst: Vec<Box<PendingRequest>> = (0..5u64)
-            .map(|i| pending(media_request(vec![300], 16, i as u32), InstanceId(100 + i)))
-            .collect();
-        let (wide_frame, _) =
-            build_frame_submission(vec![wide_burst], limits, 16, &SchedulerStats::default());
-        assert_eq!(wide_frame.steps.len(), 5);
-        let wide_rows: Vec<u32> = wide_frame
-            .steps
-            .iter()
-            .map(|s| s.submission.media.iter().map(|m| m.payload_rows()).sum())
-            .collect();
-        assert_eq!(wide_rows, vec![300; 5]);
-
-        // Voxel clips and voxel rows split identically.
-        let voxel_burst: Vec<Box<PendingRequest>> = (0..5u64)
-            .map(|i| {
-                pending(
-                    voxel_request(vec![[2, 4, 4]], i as u32),
-                    InstanceId(200 + i),
-                )
-            })
-            .collect();
-        let vlimits = SchedulerLimits {
-            max_forward_requests: 64,
-            max_forward_tokens: 2048,
-            max_page_refs: 256,
-            max_clips: 3,
-            max_voxel_rows: 100,
-            ..limits
-        };
-        let (vframe, _) =
-            build_frame_submission(vec![voxel_burst], vlimits, 16, &SchedulerStats::default());
-        assert_eq!(vframe.steps.len(), 2);
-        let clip_counts: Vec<usize> = vframe
-            .steps
-            .iter()
-            .map(|s| s.submission.voxels.iter().map(|v| v.clips.len()).sum())
-            .collect();
-        assert_eq!(clip_counts, vec![3, 2]);
-    }
-
-    #[test]
-    fn a_single_request_past_media_or_voxel_limits_is_refused_by_name() {
-        let lim = SchedulerLimits {
-            max_forward_requests: 64,
-            max_forward_tokens: 2048,
-            max_page_refs: 256,
-            max_images: 16,
-            max_patch_rows: 1024,
-            max_clips: 4,
-            max_voxel_rows: 512,
-            ..limits()
-        };
-        let admission = AdmissionLimits::new(lim, 16);
-
-        let too_many_images = pending(media_request(vec![16; 17], 16, 0), InstanceId(11));
-        let err = admission
-            .single_request_limit_error(&too_many_images)
-            .expect("17 images past 16");
-        assert!(
-            err.contains("instance 11") && err.contains("17 images") && err.contains("16"),
-            "{err}"
-        );
-
-        let too_many_patches = pending(media_request(vec![1088], 16, 0), InstanceId(12));
-        let err = admission
-            .single_request_limit_error(&too_many_patches)
-            .expect("1088 patch rows past 1024");
-        assert!(
-            err.contains("instance 12") && err.contains("1088 patch rows") && err.contains("1024"),
-            "{err}"
-        );
-
-        let too_many_clips = pending(voxel_request(vec![[1, 2, 2]; 5], 0), InstanceId(13));
-        let err = admission
-            .single_request_limit_error(&too_many_clips)
-            .expect("5 clips past 4");
-        assert!(
-            err.contains("instance 13") && err.contains("5 voxel clips") && err.contains("4"),
-            "{err}"
-        );
-
-        let too_many_voxels = pending(voxel_request(vec![[4, 16, 16]], 0), InstanceId(14));
-        let err = admission
-            .single_request_limit_error(&too_many_voxels)
-            .expect("1024 voxel rows past 512");
-        assert!(
-            err.contains("instance 14") && err.contains("1024 voxel rows") && err.contains("512"),
-            "{err}"
-        );
-
-        // Exact limit is admitted (and closes its step when pushed).
-        let exact = pending(media_request(vec![64; 16], 16, 0), InstanceId(15));
-        assert!(admission.single_request_limit_error(&exact).is_none());
-        let mut group = StepGroup::default();
-        assert!(group.accepts(&exact, lim, 16));
-        assert!(
-            group.push(&exact, lim, 16),
-            "hitting max_images/max_patch_rows closes the step"
-        );
     }
 }

@@ -33,6 +33,22 @@ pub struct TensorReq {
     pub cols_mod_attr: Option<String>,
     /// Required backing dtype when the slot binds a `Def::Cache` row.
     pub cache_dtype: Option<Dtype>,
+    /// Required stored dtype ([`crate::Param::dtype`]) when the slot binds a
+    /// `Def::Weight` param: a pattern that holds for plain planes only (a
+    /// bf16 weight read as it lies) states it, since a quantized param's
+    /// value is typed by the dtype it computes at, not the one it is stored
+    /// in. A slot that binds anything but a weight fails it. Unstated, any
+    /// stored dtype matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_dtype: Option<Dtype>,
+    /// Required stored order of a `Def::Weight` param: a joined `[gate | up]`
+    /// weight laid in blocks of this many rows
+    /// ([`crate::ParamLayout::GateUpBlocks`]), the rows one tile of the
+    /// kernel reads of each. The compiler lays the weights such a pattern
+    /// covers in it (`poem_compiler::interleave`); a slot that binds anything
+    /// else fails it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_up_block: Option<u32>,
 }
 
 /// One traced algebraic pattern alternative inside a [`PatternSpec`].
@@ -410,6 +426,15 @@ pub enum BlasGemmKind {
     Fp8Block { gran: u32 },
     /// Microscaled FP8 (MXFP8) GEMM.
     MxFp8,
+    /// A packed `[gate | up]` product whose gated unit lands in place of it:
+    /// `b` is the `[2n, k]` gate-up weight (the gate's `n` rows, then the
+    /// up's), `out` the `[m, n]` unit, and the unit's activation is the bound
+    /// call's `act` and its parameters (`param`, `up_cap`, `limit`), as
+    /// `fused.glu` binds them. The `[m, 2n]` product itself is never laid:
+    /// an engine that takes this kind computes each gate and up column and
+    /// writes only the unit; one that does not declines the pass, and the
+    /// cover that states it must then not be unconditional on that engine.
+    Glu,
 }
 
 /// Engine-native vendor BLAS GEMM pass (`blas_gemm(...)`) composable inside
@@ -507,13 +532,14 @@ pub struct PoemConfigureSpec {
     pub manifest_path: String,
     /// Full `.poem` manifest source text (embedded by `build.rs` or loaded from `$PIE_HOME/kernels/`).
     pub manifest_source: String,
+    /// The `//lib/*.poem` sources the manifest loads, each by the name it
+    /// loads it by: those it was evaluated against, so `configure` runs
+    /// against the same.
+    pub libraries: Vec<(String, String)>,
     /// Relative directory inside `kernels/` (e.g. `"cuda/elemwise"`) for resolving `source = "norm.cu"`.
     pub base_dir: String,
     /// Ordered `(when, configure)` variants tried at `load()` time.
     pub variants: Vec<ConfigureVariant>,
-    /// Transitional flag allowing fallback to engine built-in during Phases K1–K2 (removed in K3).
-    #[serde(default)]
-    pub builtin_fallback: bool,
 }
 
 /// The backend directories directly under `kernels/`.
@@ -597,7 +623,8 @@ pub struct BucketArm {
 /// Backend realization payload attached to a [`KernelSpec`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum KernelImpl {
-    /// Engine built-in kernel dispatched by symbol (transitional; removed in Phase K3).
+    /// Engine built-in kernel the backend dispatches by its symbol (XLA's lowering, a
+    /// Tier-2 `.so` pack's registry).
     #[default]
     Builtin,
     /// Tier-1 `.poem` `load()`-time functional launch specification (`configure(call, dev)`).
@@ -715,6 +742,13 @@ pub struct KernelSpec {
     #[serde(default)]
     pub may_decline: bool,
     pub forbids_aliasing: bool,
+    /// Whether this kernel is the only reader of something its span holds,
+    /// so a load annotates it ahead of generated regions and of a join's
+    /// branches: no region or primitive serves the span without it.
+    pub sole_reader: bool,
+    /// Whether this kernel reads every page of a paged cache's pool rather
+    /// than the window a step lays out.
+    pub whole_pool: bool,
     /// Canonical input slot names for primitive (non-`fused.*`) manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ins: Vec<String>,
@@ -763,6 +797,8 @@ impl KernelSpec {
             unconditional: false,
             may_decline: true,
             forbids_aliasing: false,
+            sole_reader: false,
+            whole_pool: false,
             ins: Vec::new(),
             outs: Vec::new(),
             attrs: Vec::new(),
@@ -871,9 +907,9 @@ mod source_key_tests {
         PoemConfigureSpec {
             manifest_path: String::new(),
             manifest_source: String::new(),
+            libraries: Vec::new(),
             base_dir: base_dir.into(),
             variants: Vec::new(),
-            builtin_fallback: false,
         }
     }
 

@@ -368,7 +368,6 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "shard",
  "state",
  "tempfile",
  "toml",
@@ -433,11 +432,9 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
- "serde_json",
  "toml",
  "tracing",
  "ztensor",
- "ztensor-compat",
 ]
 
 [[package]]
@@ -482,6 +479,7 @@ dependencies = [
  "eta-compiler",
  "eta-exec",
  "naga",
+ "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
@@ -512,7 +510,6 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "pie-dtype",
- "pie-eta-dsl",
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
@@ -697,14 +694,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
-name = "builtins"
-version = "0.6.0"
-dependencies = [
- "policy",
- "wit-component 0.251.0",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -829,19 +818,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "chat-template"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokenizer",
- "web-std",
-]
-
-[[package]]
 name = "checkpoint"
 version = "0.6.0"
 dependencies = [
+ "checkpoint",
  "dirs",
  "half",
  "libc",
@@ -995,7 +975,6 @@ dependencies = [
  "pie-poem-ir",
  "rmp-serde",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1059,12 +1038,13 @@ name = "controller"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
+ "daemon",
  "fabric",
  "futures",
  "ids",
  "pie-client",
  "policy",
+ "policy-testing",
  "rustix",
  "serde",
  "serde_json",
@@ -2017,6 +1997,7 @@ checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
 name = "engine"
 version = "0.6.0"
 dependencies = [
+ "checkpoint",
  "comm",
  "libc",
  "pie-eta-ir",
@@ -2024,7 +2005,6 @@ dependencies = [
  "pie-profile",
  "rustix",
  "serde",
- "serde_json",
  "state",
  "thiserror 2.0.21",
  "tracing",
@@ -2402,13 +2382,13 @@ dependencies = [
  "async-trait",
  "axum",
  "blake3",
- "builtins",
  "bytes",
  "controller",
  "fabric",
  "futures",
  "ids",
  "pie-client",
+ "policy-testing",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -2534,6 +2514,7 @@ dependencies = [
  "anyhow",
  "lru",
  "rustc-hash 2.1.3",
+ "rustix",
  "serde_json",
  "tokenizer",
 ]
@@ -3020,10 +3001,12 @@ name = "inferlet"
 version = "0.6.0"
 dependencies = [
  "eta-compiler",
+ "grammar",
  "inferlet-macros",
  "pie-eta-dsl",
  "serde",
  "serde_json",
+ "tokenizer",
  "wit-bindgen 0.63.0",
 ]
 
@@ -4173,6 +4156,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-artifact"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "checkpoint",
+ "daemon",
+ "pie-poem",
+ "pie-poem-compiler",
+ "serde_json",
+ "tempfile",
+ "tokenizer",
+ "toml",
+ "tracing",
+ "ztensor",
+]
+
+[[package]]
 name = "pie-browser"
 version = "0.6.0"
 dependencies = [
@@ -4203,9 +4203,11 @@ name = "pie-c"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde_json",
  "server",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4252,7 +4254,6 @@ name = "pie-doctor"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
  "checkpoint",
  "clap",
  "daemon",
@@ -4274,7 +4275,6 @@ name = "pie-dtype"
 version = "0.6.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4332,12 +4332,14 @@ dependencies = [
  "anyhow",
  "blake3",
  "checkpoint",
+ "pie-poem",
  "pie-poem-ir",
  "serde",
  "serde_json",
  "starlark",
  "starlark_derive",
  "tempfile",
+ "tokenizer",
  "ztensor",
 ]
 
@@ -4346,9 +4348,10 @@ name = "pie-poem-compiler"
 version = "0.6.0"
 dependencies = [
  "blake3",
- "chat-template",
  "checkpoint",
+ "daemon",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
@@ -4356,7 +4359,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokenizer",
  "ztensor",
  "ztensor-compat",
 ]
@@ -4524,7 +4526,6 @@ dependencies = [
  "pie-client",
  "pie-poem",
  "pie-poem-compiler",
- "pie-poem-ir",
  "pool",
  "reqwest",
  "runtime",
@@ -4537,7 +4538,6 @@ dependencies = [
  "tempfile",
  "tokenizer",
  "tokio",
- "tokio-rustls",
  "toml",
  "tracing",
  "transport",
@@ -4632,11 +4632,18 @@ name = "policy"
 version = "0.2.0"
 dependencies = [
  "imbl",
+ "policy",
+ "policy-testing",
  "serde",
  "serde_json",
  "wasmtime",
  "wit-bindgen 0.58.0",
+ "wit-component 0.251.0",
 ]
+
+[[package]]
+name = "policy-testing"
+version = "0.2.0"
 
 [[package]]
 name = "pool"
@@ -5306,11 +5313,10 @@ dependencies = [
  "async-trait",
  "blake3",
  "boxcar",
- "builtins",
  "bytes",
- "chat-template",
  "checkpoint",
  "crossbeam",
+ "daemon",
  "dashmap",
  "engine",
  "eta-compiler",
@@ -5321,7 +5327,9 @@ dependencies = [
  "getrandom 0.4.3",
  "grammar",
  "http",
+ "http-body",
  "http-body-util",
+ "hyper",
  "ipnet",
  "libc",
  "lru",
@@ -5330,6 +5338,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
+ "pie-artifact",
  "pie-client",
  "pie-eta-dsl",
  "pie-eta-ir",
@@ -5338,8 +5347,10 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "policy",
+ "policy-testing",
  "rand 0.10.3",
  "rustc-hash 2.1.3",
+ "rustls",
  "serde",
  "serde_json",
  "shard",
@@ -5349,6 +5360,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokenizer",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-appender",
@@ -5362,6 +5374,7 @@ dependencies = [
  "wasmtime-wasi-http",
  "wasmtime-web",
  "web-std",
+ "webpki-roots",
  "winapi-util",
  "ztensor",
 ]
@@ -5784,9 +5797,10 @@ dependencies = [
  "backend-wgpu",
  "backend-xla",
  "blake3",
- "builtins",
+ "bytes",
  "checkpoint",
  "comm",
+ "daemon",
  "dirs",
  "engine",
  "fabric",
@@ -5800,6 +5814,7 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
+ "policy-testing",
  "pool",
  "reqwest",
  "rmp-serde",
@@ -6191,7 +6206,6 @@ version = "0.6.0"
 dependencies = [
  "blake3",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -6502,9 +6516,10 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "tempfile",
+ "spm_precompiled",
  "tokenizers",
  "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]

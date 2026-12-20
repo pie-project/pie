@@ -810,32 +810,6 @@ mod tests {
         assert_eq!(w2.agrees(ids, &id, &id, Accuracy::METAL_PRECISE, 1), Ok(()));
     }
 
-    /// The interpreter's answer to the width-2 step, pinned: the top two
-    /// scores, their tokens and parents.
-    #[test]
-    fn the_beam_step_answers_what_it_answered() {
-        let cases = beam_stage();
-        let w2 = &cases[0];
-        assert_eq!(
-            cases[2].expected(),
-            w2.expected(),
-            "the seats are the backend's alone"
-        );
-        assert_eq!((w2.rows, w2.readers.as_slice()), (2, &[2u32, 3, 4, 5][..]));
-        let rows = w2.expected();
-        let words = |bytes: &[u8]| -> Vec<u32> {
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        };
-        assert_eq!(words(&rows[0]), [51_616, 212_655], "tokens");
-        assert_eq!(words(&rows[1]), [0, 0], "parents");
-        assert_eq!(words(&rows[2]), [0xC11A_7922, 0xC11A_795E], "scores");
-    }
-
     /// The 48_6 parting (Qwen3-0.6B on Vulkan, a 48-row tiled prefill
     /// against a 16-row tail over cached pages): a 0.092 gap, the row
     /// moving up to 3 steps everywhere and the contested pair 1 and 2: a

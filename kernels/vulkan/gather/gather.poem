@@ -455,9 +455,9 @@ def _vk_grid_taps(call, dev):
         return None
     if call.dtype("ids") != dtype.i32 or call.dtype("weights") != dtype.f32:
         return None
-    bilinear = call.attr("bilinear", True)
+    kind = call.attr("kind", 0)
     side = call.attr("side", 0)
-    taps = 4 if bilinear else 2
+    taps = 2 if kind == 1 else 4
     rows = call.rows("positions")
     images = call.rows("segments") - 1
     if rows <= 0 or images <= 0 or side <= 0:
@@ -475,7 +475,7 @@ def _vk_grid_taps(call, dev):
             IN("segments"),
             OUT("ids"),
             OUT("weights"),
-            i32_val(0 if bilinear else 1),
+            i32_val(kind),
             i32_val(side),
             i32_val(images),
             i32_val(rows),
@@ -488,7 +488,7 @@ kernel(
     stage = "pre",
     ins = ["positions", "grids", "segments"],
     outs = ["ids", "weights"],
-    attrs = ["bilinear", "side"],
+    attrs = ["kind", "side"],
     variants = [variant(when = {"positions.dtype": dtype.i32}, configure = _vk_grid_taps)],
 )
 

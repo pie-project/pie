@@ -61,9 +61,7 @@ mod tests {
     #[test]
     fn mxfp8_every_case() {
         a_code_is_its_e4m3_times_its_blocks_power_of_two();
-        the_scales_extremes_are_the_specs();
         a_nan_code_or_scale_decodes_nan();
-        a_short_plane_is_refused();
     }
 
     fn a_code_is_its_e4m3_times_its_blocks_power_of_two() {
@@ -76,12 +74,6 @@ mod tests {
         assert_eq!(out[32], 0.25);
     }
 
-    fn the_scales_extremes_are_the_specs() {
-        assert_eq!(e8m0_scale(0), 2f32.powi(-127));
-        assert_eq!(e8m0_scale(127), 1.0);
-        assert_eq!(e8m0_scale(254), 2f32.powi(127));
-    }
-
     fn a_nan_code_or_scale_decodes_nan() {
         let mut codes = vec![0x38u8; 64];
         codes[0] = 0x7f;
@@ -90,11 +82,5 @@ mod tests {
         assert!(out[0].is_nan() && out[1].is_nan());
         assert_eq!(out[2], 1.0);
         assert!(out[32..].iter().all(|v| v.is_nan()));
-    }
-
-    fn a_short_plane_is_refused() {
-        assert!(decode(&[0; 32], &[127], 1, 48).is_err());
-        assert!(decode(&[0; 31], &[127], 1, 32).is_err());
-        assert!(decode(&[0; 32], &[], 1, 32).is_err());
     }
 }

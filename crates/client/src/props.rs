@@ -31,25 +31,6 @@ pub const MAX_SESSION_BYTES: usize = 128;
 /// inferlet tokenizes.
 pub const PROMPT: &str = "prompt";
 
-/// A completion's prompt text exactly as the client sent it (the compat
-/// gateway sets it for `/v1/completions`): the runtime tokenizes it at
-/// arrival, as the compat inferlet will, to look its prefix up in the cache
-/// before the process is admitted.
-pub const RAW_PROMPT: &str = "raw-prompt";
-
-/// The tokens a raw prompt runs as: the model's prefix (a chat render's
-/// BOS), then the text's own, unless the text already spells the prefix (as
-/// vLLM and SGLang read it). One rule, for the compat inferlet that runs the
-/// prompt and the runtime that looks it up while it waits.
-#[must_use]
-pub fn raw_prompt_tokens(prefix: Vec<u32>, body: Vec<u32>) -> Vec<u32> {
-    if body.starts_with(&prefix) {
-        body
-    } else {
-        [prefix, body].concat()
-    }
-}
-
 /// The prompt's token ids (an array of integers), as a program that has them
 /// states them at launch: the runtime looks their prefix up in the cache
 /// before the process is admitted.
@@ -109,7 +90,7 @@ pub fn from_client(props: &mut Props) -> Result<(), String> {
                 "prop name '{name}' must be 1 to {MAX_NAME_BYTES} bytes"
             ));
         }
-        if let (PROMPT | RAW_PROMPT, Some(text)) = (name.as_str(), value.as_str()) {
+        if let (PROMPT, Some(text)) = (name.as_str(), value.as_str()) {
             if text.len() > MAX_PROMPT_BYTES {
                 return Err(format!(
                     "prop '{name}' is {} bytes, limit {MAX_PROMPT_BYTES}",
@@ -388,45 +369,6 @@ mod tests {
         assert_eq!(index.held_tokens(&other), 48, "the newest stays");
     }
 
-    #[test]
-    fn a_merge_names_what_it_changed() {
-        let current = props(json!({"priority": 1, "tier": "gold", "keep": true}));
-        let changes = props(json!({
-            "priority": 5,
-            "tier": null,
-            "keep": true,
-            "new": [1],
-            "cluster/priority": 9,
-        }));
-        let (merged, mut changed) = merge(&current, changes).unwrap();
-        assert_eq!(
-            merged,
-            props(json!({"priority": 5, "keep": true, "new": [1]}))
-        );
-        changed.sort();
-        assert_eq!(changed, ["new", "priority", "tier"]);
-
-        // What the cluster policy set survives a client's merge untouched.
-        let current = props(json!({"cluster/priority": 9, "tier": "gold"}));
-        let changes = props(json!({"system-tokens": 12, "cluster/priority": 1}));
-        let (merged, changed) = merge(&current, changes).unwrap();
-        assert_eq!(
-            merged,
-            props(json!({"cluster/priority": 9, "tier": "gold", "system-tokens": 12}))
-        );
-        assert_eq!(changed, ["system-tokens"]);
-
-        let many: Props = (0..MAX_PROPS)
-            .map(|i| (format!("p{i}"), json!(i)))
-            .collect();
-        let (full, _) = merge(&Props::new(), many).unwrap();
-        let one_more: Props = [("x".to_string(), json!(1))].into_iter().collect();
-        assert!(
-            merge(&full, one_more).is_err(),
-            "the limits hold for the merge"
-        );
-    }
-
     /// The dev-dependency turns serde_json's `arbitrary_precision` on here,
     /// as pie's build does, so this is the number form that broke.
     #[test]
@@ -474,12 +416,5 @@ mod tests {
             assert!(props.is_empty());
             assert_eq!(session.as_deref(), Some("conv-1"));
         }
-    }
-
-    #[test]
-    fn a_raw_prompt_gets_the_prefix_once() {
-        assert_eq!(raw_prompt_tokens(vec![1], vec![5, 6]), vec![1, 5, 6]);
-        assert_eq!(raw_prompt_tokens(vec![1], vec![1, 5, 6]), vec![1, 5, 6]);
-        assert_eq!(raw_prompt_tokens(Vec::new(), vec![5]), vec![5]);
     }
 }

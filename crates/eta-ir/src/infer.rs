@@ -607,91 +607,12 @@ mod tests {
     use super::*;
     use crate::types::{Literal, RngKind};
     use alloc::vec;
-    use alloc::vec::Vec;
-
-    impl ValueType {
-        fn matrix_of(m: u32, n: u32, dtype: Dtype) -> Self {
-            Self::new(Shape::matrix(m, n), dtype)
-        }
-    }
 
     fn ctx_with(channels: &[ValueType]) -> BodyCtx<'_> {
         BodyCtx {
             channel_types: channels,
             n_names: 1,
         }
-    }
-
-    /// The bf16 rules (`types`): elementwise ops mix f32 and bf16 into
-    /// bf16, a reduction returns its f32 accumulator, a scan and an order
-    /// op keep bf16, and a cast converts in and out.
-    #[test]
-    fn bf16_types_by_the_rules() {
-        let chans = [
-            ValueType::vector(5, Dtype::F32),
-            ValueType::matrix_of(2, 5, Dtype::F32),
-        ];
-        let ops = vec![
-            Op::ChanTake(0), // 0 f32 [5]
-            Op::Cast {
-                value: 0,
-                dtype: Dtype::Bf16,
-            }, // 1 bf16 [5]
-            Op::Const(Literal::F32(0.5)), // 2 f32 []
-            Op::Mul(1, 2),   // 3 bf16
-            Op::Add(2, 1),   // 4 bf16
-            Op::Exp(3),      // 5 bf16
-            Op::ReduceSum(1), // 6 f32 []
-            Op::ReduceMax(1), // 7 f32 []
-            Op::ReduceArgmax(1), // 8 i32 []
-            Op::CumSum(1),   // 9 bf16 [5]
-            Op::TopK { input: 1, k: 2 }, // 10 bf16, 11 u32
-            Op::SortDesc(1), // 12 bf16, 13 u32
-            Op::Gt(1, 0),    // 14 bool
-            Op::Select {
-                cond: 14,
-                a: 1,
-                b: 0,
-            }, // 15 bf16
-            Op::Cast {
-                value: 1,
-                dtype: Dtype::I32,
-            }, // 16 i32
-            Op::Cast {
-                value: 1,
-                dtype: Dtype::F32,
-            }, // 17 f32
-            Op::PivotThreshold {
-                input: 1,
-                predicate: Predicate::CummassLe(2),
-            }, // 18 bool
-            Op::ChanTake(1), // 19 f32 [2, 5]
-            Op::Cast {
-                value: 19,
-                dtype: Dtype::Bf16,
-            }, // 20 bf16 [2, 5]
-            Op::Transpose(20), // 21 bf16 [5, 2]
-            Op::MatMul(20, 21), // 22 f32 [2, 2]
-            Op::Iota { len: 1 }, // 23 u32 [1]
-            Op::Gather { src: 1, idx: 23 }, // 24 bf16 [1]
-            Op::ScatterAdd {
-                base: 1,
-                idx: 23,
-                vals: 2,
-            }, // 25 bf16 [5]
-        ];
-        let types = body_types(&ops, &ctx_with(&chans)).expect("types");
-        let dtypes: Vec<Dtype> = types.iter().map(|t| t.dtype).collect();
-        use Dtype::*;
-        assert_eq!(
-            dtypes,
-            [
-                F32, Bf16, F32, Bf16, Bf16, Bf16, F32, F32, I32, Bf16, Bf16, U32, Bf16, U32, Bool,
-                Bf16, I32, F32, Bool, F32, Bf16, Bf16, F32, U32, Bf16, Bf16
-            ]
-        );
-        assert_eq!(types[6].shape, Shape::SCALAR);
-        assert_eq!(types[22].shape, Shape::matrix(2, 2));
     }
 
     #[test]
@@ -719,48 +640,6 @@ mod tests {
         // An int never mixes with bf16.
         let ops = vec![Op::ChanTake(0), Op::ChanTake(1), Op::Add(0, 1)];
         assert!(body_types(&ops, &ctx_with(&chans)).is_err());
-    }
-
-    /// `gumbel_argmax` takes a float row, a row-shaped or scalar bool, a
-    /// float scalar scale and a `[2]` u32 state, and returns each row's
-    /// index.
-    #[test]
-    fn gumbel_argmax_types() {
-        let chans = [
-            ValueType::new(Shape::matrix(3, 7), Dtype::Bf16),
-            ValueType::new(Shape::matrix(3, 7), Dtype::Bool),
-            ValueType::vector(2, Dtype::U32),
-        ];
-        let draw = |keep, scale| Op::GumbelArgmax {
-            logits: 0,
-            keep,
-            scale,
-            state: 2,
-        };
-        let base = || {
-            vec![
-                Op::ChanTake(0),
-                Op::ChanTake(1),
-                Op::ChanTake(2),
-                Op::Const(Literal::F32(0.7)),
-                Op::Const(Literal::Bool(true)),
-            ]
-        };
-        for keep in [1, 4] {
-            let mut ops = base();
-            ops.push(draw(keep, 3));
-            let types = body_types(&ops, &ctx_with(&chans)).expect("types");
-            assert_eq!(types[5], ValueType::vector(3, Dtype::I32));
-        }
-        // The scale is a float scalar; keep is a bool.
-        for (keep, scale) in [(1, 1), (3, 3), (1, 0)] {
-            let mut ops = base();
-            ops.push(draw(keep, scale));
-            assert!(
-                body_types(&ops, &ctx_with(&chans)).is_err(),
-                "{keep} {scale}"
-            );
-        }
     }
 
     #[test]

@@ -314,19 +314,26 @@ fn rng(byte: u8) -> RngKind {
 }
 
 fn lower_partition(stage: &CompiledStage, partition: &RegionPartition) -> Vec<LaunchRegion> {
+    let rows = crate::codegen::cuda::rows::Rows::of(stage);
     partition
         .regions
         .iter()
-        .map(|region| lower_region(stage, region))
+        .map(|region| lower_region(stage, region, &rows))
         .collect()
 }
 
-fn lower_region(stage: &CompiledStage, region: &Region) -> LaunchRegion {
+fn lower_region(
+    stage: &CompiledStage,
+    region: &Region,
+    rows: &crate::codegen::cuda::rows::Rows,
+) -> LaunchRegion {
     LaunchRegion {
-        spent: crate::codegen::cuda::spent_values(stage, region),
+        spent: crate::codegen::cuda::spent_values(stage, region, rows),
         order: crate::codegen::cuda::emitted_order(stage, region),
         splits_rows: crate::codegen::cuda::fused::splits_rows(stage, region),
         phases: crate::codegen::cuda::fused::split_phases(stage, region),
+        holds: rows.holds(stage, region),
+        folds: crate::codegen::cuda::folded_reductions(stage, region),
         kind: region.kind,
         schedule: region.schedule as u8,
         nodes: region.nodes.iter().copied().map(NodeIndex::get).collect(),

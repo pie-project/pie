@@ -12,13 +12,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use checkpoint::executor::Progress;
-use checkpoint::file::meta::{SOURCE_KEY, VERSION_KEY};
-use checkpoint::file::read::{parse_metadata, read_meta};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::file::serve::{SOURCE_KEY, VERSION_KEY};
 use clap::{Args, Parser, Subcommand};
 use ui::{Align, Answer, Bar, JsonProgress, Mark, Palette, Row, Table};
 
 use check::{Checked, Families, Verdict};
-use import::{ImportOptions, Observer, Outcome, PlatformChoice};
+use import::{ImportOptions, Observer, Outcome};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -46,15 +46,24 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Convert a local Safetensors/GGUF checkpoint into a stamped `.zt` serving artifact.
+    /// Convert a local Safetensors/GGUF checkpoint into a `.zt` serving artifact of a model entry.
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact's stamp, provenance, tensors, and generative metadata.
+    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
         path: PathBuf,
+
+        /// The architecture serving it (`qwen35.poem`), for what its model
+        /// publishes.
+        #[arg(long, value_name = "FILE|PATH")]
+        arch: Option<String>,
+
+        /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+        #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+        args: Vec<String>,
     },
 
     /// Check whether a local checkpoint or adapter directory is supported by the catalog.
@@ -73,17 +82,29 @@ pub struct ImportArgs {
     #[arg(long, short = 'o', value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// Target backend platform (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`, `xla`, `cerebras`).
-    #[arg(long, short = 'p', value_name = "PLATFORM")]
-    pub platform: Option<String>,
-
     /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
-    /// Explicit deployment name (`--deployment '?'` lists all deployments).
-    #[arg(long, short = 'd', value_name = "NAME")]
-    pub deployment: Option<String>,
+    /// The architecture the checkpoint is imported for: a model file
+    /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
+    /// named, the entry that reads the checkpoint as it is stored.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the arguments the architecture's `def model(...)` takes
+    /// (`-a size=4b`): a TOML scalar, else the text as written. Repeatable.
+    /// An import writes the canonical artifact, each weight as the program
+    /// declares it: it takes no deployment's precision, parts or kv.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+    pub args: Vec<String>,
+
+    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.poem`,
+    /// loading its family's `../models/<family>.poem` for its `config`);
+    /// unnamed, the one beside the installed models of the entry's stem, or
+    /// the entry's own reads.
+    #[arg(long, value_name = "PATH", requires = "arch")]
+    pub importer: Option<PathBuf>,
 
     /// Plan and report peak disk without writing an artifact.
     #[arg(long)]
@@ -123,6 +144,14 @@ pub struct CheckArgs {
     /// Read directory paths from stdin (one per line) and emit JSONL results.
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
+
+    /// The architecture serving a `.zt` (`qwen35.poem`), as `[model] arch`.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+    pub args: Vec<String>,
 }
 
 struct CliObserver {
@@ -218,12 +247,10 @@ struct ArtifactInfo {
     shards: usize,
     bytes: u64,
     tensors: usize,
-    deployment: Option<String>,
-    backend: Option<String>,
-    package: Option<String>,
+    entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
-    generative: Option<facts::GenerativeFacts>,
+    served: Option<facts::ServedFacts>,
 }
 
 impl ui::Report for ArtifactInfo {
@@ -231,16 +258,8 @@ impl ui::Report for ArtifactInfo {
         println!("{}", palette.bold(ui::short_path(&self.path)));
         let mut table = Table::new([Align::Left, Align::Left], 1);
         let mut row = |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-        if let Some(deployment) = &self.deployment {
-            row("deployment", deployment.clone());
-        }
-        if let Some(backend) = &self.backend {
-            row("backend", backend.clone());
-        }
-        if let Some(pkg) = &self.package
-            && !pkg.is_empty()
-        {
-            row("package", pkg.clone());
+        if let Some(entry) = &self.entry {
+            row("entry", entry.clone());
         }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
@@ -259,23 +278,20 @@ impl ui::Report for ArtifactInfo {
         }
         table.print(palette);
 
-        if let Some(generative) = &self.generative {
-            println!("\n{}", palette.bold("Generative"));
+        if let Some(served) = &self.served {
+            println!("\n{}", palette.bold("Model"));
             let mut table = Table::new([Align::Left, Align::Left], 1);
             let mut row =
                 |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-            if let Some(latent) = &generative.latent {
-                row("latent", latent.line());
+            let meta = served.meta_lines();
+            if !meta.is_empty() {
+                row("meta", meta.join("; "));
             }
-            if let Some(schedule) = &generative.schedule {
-                row("schedule", schedule.line());
-                row("train steps", schedule.train_steps.to_string());
+            if !served.inputs.is_empty() {
+                row("inputs", served.inputs.join(", "));
             }
-            if !generative.inputs.is_empty() {
-                row("inputs", generative.inputs.join(", "));
-            }
-            if !generative.switches.is_empty() {
-                row("switches", generative.switches.join("; "));
+            if !served.switches.is_empty() {
+                row("switches", served.switches.join("; "));
             }
             table.print(palette);
         }
@@ -303,7 +319,17 @@ fn apply_catalog_overlay(models_dir: Option<&Path>, config_path: Option<&Path>) 
     Ok(())
 }
 
-fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
+/// The architecture `--arch` and its `-a` arguments state, if any.
+fn arch_of(file: Option<&str>, args: &[String]) -> Result<Option<runtime::arch::Arch>> {
+    file.map(|file| {
+        runtime::arch::parse_args(args)
+            .map(|args| runtime::arch::Arch::new(file, args))
+            .map_err(|why| anyhow!(why))
+    })
+    .transpose()
+}
+
+fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<ArtifactInfo> {
     let root = if path.is_dir() {
         let mut found = checkpoint::file::read::discover_zt_files(path);
         if found.is_empty() {
@@ -329,17 +355,12 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let stamp = checkpoint::file::serve::stamp_of(&root)?;
-    let deployment = stamp.as_ref().map(|s| s.deployment.clone());
-    let backend = stamp.as_ref().map(|s| s.backend.clone());
-    let package = stamp.as_ref().map(|s| s.package.clone());
-    let written_by = read_meta(&metadata, VERSION_KEY)?.and_then(|b| String::from_utf8(b).ok());
-    let source = read_meta(&metadata, SOURCE_KEY)?.and_then(|b| String::from_utf8(b).ok());
-    let trace_platform = backend
-        .as_deref()
-        .and_then(|b| import::parse_platform(b).ok())
-        .unwrap_or_else(import::default_host_platform);
-    let generative = facts::of_artifact(&root, deployment.as_deref(), trace_platform);
+    let attributes = checkpoint::file::zt::read_attributes(&root)?;
+    let written_by = attributes.get(VERSION_KEY).cloned();
+    let source = attributes.get(SOURCE_KEY).cloned();
+    let trace_platform = import::default_host_platform();
+    let served = facts::of_artifact(&root, arch, trace_platform);
+    let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
 
     Ok(ArtifactInfo {
         path: root,
@@ -347,12 +368,10 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         files,
         bytes,
         tensors,
-        deployment,
-        backend,
-        package,
+        entry,
         written_by,
         source,
-        generative,
+        served,
     })
 }
 
@@ -379,19 +398,24 @@ fn main() -> ExitCode {
     }
 }
 
-fn resolve_platform_choice(
-    explicit: Option<&str>,
-    config: Option<&Path>,
-) -> Result<PlatformChoice> {
-    match explicit {
-        Some(word) => Ok(PlatformChoice::Explicit(import::parse_platform(word)?)),
-        None => match config {
-            Some(path) => Ok(PlatformChoice::ConfigFile {
-                path: path.to_path_buf(),
-            }),
-            None => Ok(PlatformChoice::Auto),
-        },
-    }
+/// The program `--arch` and `-a` name, whose canonical artifact the import
+/// writes: `-a` carries the arguments of its family's `def model(...)`
+/// alone, as an import takes no deployment's.
+fn spec_target(
+    arch: Option<&str>,
+    args: &[String],
+    importer: Option<PathBuf>,
+) -> Result<Option<import::SpecTarget>> {
+    let Some(file) = arch else {
+        return Ok(None);
+    };
+    Ok(Some(import::SpecTarget {
+        arch: runtime::arch::Arch::new(
+            file,
+            runtime::arch::parse_args(args).map_err(|why| anyhow!(why))?,
+        ),
+        importer,
+    }))
 }
 
 fn exit_when_stdin_closes(who: &'static str) {
@@ -410,19 +434,16 @@ fn execute(cli: Cli) -> Result<ExitCode> {
 
     let answer = match cli.command {
         Command::Import(args) => {
-            let platform =
-                resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
-                deployment: args.deployment,
+                spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 out: args.out,
                 dry_run: args.dry_run,
                 force: args.force,
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
-                platform,
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {
@@ -430,14 +451,17 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 Outcome::Noop(msg) => Answer::noop(msg),
             }
         }
-        Command::Info { path } => Answer::report(inspect_artifact(&path)?),
+        Command::Info { path, arch, args } => {
+            let arch = arch_of(arch.as_deref(), &args)?;
+            Answer::report(inspect_artifact(&path, arch.as_ref())?)
+        }
         Command::Families => Answer::report(FamiliesReport(check::families())),
         Command::Check(args) => {
-            let choice = resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
-            let platform = import::resolve_platform(&choice)?;
+            let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
+            let arch = arch_of(args.arch.as_deref(), &args.args)?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
-                let checked = check::check(source, platform)?;
+                let checked = check::check(source, platform, arch.as_ref())?;
                 Answer::report(CheckedReport(checked))
             } else {
                 let lines: Vec<String> = std::io::stdin()
@@ -445,7 +469,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                     .lines()
                     .collect::<std::io::Result<_>>()
                     .context("reading the sources on standard input")?;
-                check::check_many(&lines, platform, |source, res| {
+                check::check_many(&lines, platform, arch.as_ref(), |source, res| {
                     let line = match res {
                         Ok(checked) => serde_json::to_string(&checked),
                         Err(why) => serde_json::to_string(&CheckFailed {
@@ -473,27 +497,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_parses_import_and_pack_alias_with_platform_and_out() {
+    fn cli_parses_import_and_pack_alias_with_out() {
         let parsed = Cli::parse_from([
             "ztensor",
             "pack",
             "/models/qwen",
             "-o",
-            "/tmp/qwen.wgpu.zt",
-            "--platform",
-            "wgpu",
-            "--deployment",
-            "gemma4-e4b-vision-bf16-kv-bf16",
+            "/tmp/qwen.zt",
+            "--arch",
+            "gemma4.poem",
+            "-a",
+            "size=e4b",
+            "--arg",
+            "vision=false",
         ]);
         match parsed.command {
             Command::Import(args) => {
                 assert_eq!(args.source, "/models/qwen");
-                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.wgpu.zt")));
-                assert_eq!(args.platform.as_deref(), Some("wgpu"));
-                assert_eq!(
-                    args.deployment.as_deref(),
-                    Some("gemma4-e4b-vision-bf16-kv-bf16")
-                );
+                assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.zt")));
+                assert_eq!(args.arch.as_deref(), Some("gemma4.poem"));
+                let target = spec_target(args.arch.as_deref(), &args.args, args.importer)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(target.arch.args.to_string(), "size=e4b vision=false");
             }
             other => panic!("unexpected command: {other:?}"),
         }

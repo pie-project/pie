@@ -167,6 +167,14 @@ impl Layout {
 
         for node in &trace.nodes {
             match &node.op {
+                Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "ssm.gated_delta of {householder} updates a row, whose buffered rows \
+                             this backend lays no planes for"
+                        ),
+                    });
+                }
                 Operation::Ssm(Ssm::CausalConv1d {
                     x,
                     state,

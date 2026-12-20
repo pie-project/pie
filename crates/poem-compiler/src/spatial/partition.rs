@@ -467,7 +467,7 @@ pub fn partition(trace: &Trace, running: &[bool]) -> Vec<Option<BlockId>> {
         }
     } else if nb == 1 {
         // Single-block model: absorb an immediate scalar-weight multiply on the
-        // residual output (e.g., `gemma4-e4b-mini-l1` `layer_scalar`) if present.
+        // residual output (e.g., `gemma4(layers=1,size=e4b,vision=false)` `layer_scalar`) if present.
         let last_add = blocks[0].last_add;
         let mut add_outs = Vec::new();
         trace.nodes[last_add].op.outputs(&mut add_outs);
@@ -668,15 +668,12 @@ mod tests {
     #[test]
     fn graph_partition_recovers_blocks_across_architectures() {
         for (name, stream, expected_blocks, expected_stacks) in [
-            ("llama31-8b-bf16-kv-bf16", false, 32u32, 1u32),
-            ("qwen35-d0.8b-bf16-kv-bf16", false, 24u32, 1u32),
-            ("gemma4-e2b-bf16-kv-bf16", false, 35u32, 1u32),
-            ("flux2-mini-bf16-kv-bf16", true, 4u32, 2u32),
+            ("llama3(size=8b)-bf16-kv-bf16", false, 32u32, 1u32),
+            ("qwen35(size=d0p8b)-bf16-kv-bf16", false, 24u32, 1u32),
+            ("gemma4(size=e2b)-bf16-kv-bf16", false, 35u32, 1u32),
+            ("flux2(size=mini)-bf16-kv-bf16", true, 4u32, 2u32),
         ] {
-            let t = crate::catalog::repository()
-                .parse(name)
-                .unwrap()
-                .trace(poem_ir::Platform::Cerebras);
+            let t = crate::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
             let running: Vec<bool> = if stream {
                 let cs = crate::spatial::layer::stream::classes(&t, "denoise", 64);
                 (0..t.nodes.len())

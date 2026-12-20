@@ -1,0 +1,177 @@
+//! A transcript as OpenAI answers it, in each `response_format`, and the
+//! events of a streamed one.
+//!
+//! A model that states no timestamps is heard as one segment spanning the
+//! clip, so `srt`, `vtt` and `verbose_json` carry one cue: what is known,
+//! never an invented split.
+
+use crate::request::{Format, Task};
+use serde_json::json;
+
+/// What the model heard.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Transcript {
+    pub text: String,
+    /// The spoken language's English name, where the model states it.
+    pub language: Option<String>,
+    /// The clip's length, in seconds.
+    pub duration: f64,
+    /// The tokens of the text.
+    pub tokens: Vec<u32>,
+    /// The temperature it was sampled at.
+    pub temperature: f32,
+}
+
+/// `seconds` as `HH:MM:SS<sep>mmm`.
+fn timestamp(seconds: f64, sep: char) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let (h, m, s, ms) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    format!("{h:02}:{m:02}:{s:02}{sep}{ms:03}")
+}
+
+/// The usage OpenAI states for audio billed by length.
+fn usage(t: &Transcript) -> serde_json::Value {
+    json!({"type": "duration", "seconds": t.duration.ceil() as u64})
+}
+
+/// The response body of `t` in `format`, and its content type.
+pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8>) {
+    let text = t.text.trim();
+    match format {
+        Format::Json => (
+            "application/json",
+            json!({"text": text, "usage": usage(t)})
+                .to_string()
+                .into_bytes(),
+        ),
+        Format::Text => (
+            "text/plain; charset=utf-8",
+            format!("{text}\n").into_bytes(),
+        ),
+        Format::Srt => (
+            "application/x-subrip",
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                format!(
+                    "1\n{} --> {}\n{text}\n\n",
+                    timestamp(0.0, ','),
+                    timestamp(t.duration, ',')
+                )
+                .into_bytes()
+            },
+        ),
+        Format::Vtt => {
+            let mut out = String::from("WEBVTT\n\n");
+            if !text.is_empty() {
+                out.push_str(&format!(
+                    "{} --> {}\n{text}\n\n",
+                    timestamp(0.0, '.'),
+                    timestamp(t.duration, '.')
+                ));
+            }
+            ("text/vtt; charset=utf-8", out.into_bytes())
+        }
+        Format::VerboseJson => {
+            let language = match task {
+                Task::Translate => Some("english".to_string()),
+                Task::Transcribe => t.language.as_ref().map(|l| l.to_lowercase()),
+            };
+            let segments = if text.is_empty() {
+                vec![]
+            } else {
+                vec![json!({
+                    "id": 0,
+                    "seek": 0,
+                    "start": 0.0,
+                    "end": t.duration,
+                    "text": text,
+                    "tokens": t.tokens,
+                    "temperature": t.temperature,
+                })]
+            };
+            (
+                "application/json",
+                json!({
+                    "task": task.name(),
+                    "language": language,
+                    "duration": t.duration,
+                    "text": text,
+                    "segments": segments,
+                    "usage": usage(t),
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        }
+    }
+}
+
+/// A streamed transcript's next piece, a `transcript.text.delta` event.
+pub fn delta(text: &str) -> serde_json::Value {
+    json!({"type": "transcript.text.delta", "delta": text})
+}
+
+/// A streamed transcript's end, a `transcript.text.done` event.
+pub fn done(t: &Transcript) -> serde_json::Value {
+    json!({"type": "transcript.text.done", "text": t.text.trim(), "usage": usage(t)})
+}
+
+/// The text a stream has yet to send: what `text` holds past `sent`, held
+/// back while it ends inside a character (`U+FFFD` from a token cut mid
+/// byte sequence) or past what was sent (a decode that changed its mind).
+pub fn unsent<'t>(text: &'t str, sent: &str) -> Option<&'t str> {
+    let rest = text.strip_prefix(sent)?;
+    if rest.is_empty() || rest.ends_with('\u{fffd}') {
+        return None;
+    }
+    Some(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard() -> Transcript {
+        Transcript {
+            text: " Hello there.".into(),
+            language: Some("English".into()),
+            duration: 3725.5,
+            tokens: vec![9707, 1052],
+            temperature: 0.0,
+        }
+    }
+
+    fn text(format: Format) -> String {
+        String::from_utf8(body(Task::Transcribe, format, &heard()).1).unwrap()
+    }
+
+    #[test]
+    fn subtitles_carry_one_cue_spanning_the_clip() {
+        assert_eq!(
+            text(Format::Srt),
+            "1\n00:00:00,000 --> 01:02:05,500\nHello there.\n\n"
+        );
+        assert_eq!(
+            text(Format::Vtt),
+            "WEBVTT\n\n00:00:00.000 --> 01:02:05.500\nHello there.\n\n"
+        );
+        let silent = Transcript::default();
+        assert_eq!(body(Task::Transcribe, Format::Srt, &silent).1, b"");
+        assert_eq!(
+            body(Task::Transcribe, Format::Vtt, &silent).1,
+            b"WEBVTT\n\n"
+        );
+    }
+
+    #[test]
+    fn a_stream_sends_only_whole_characters_once() {
+        assert_eq!(unsent("Hel", ""), Some("Hel"));
+        assert_eq!(unsent("Hello", "Hel"), Some("lo"));
+        assert_eq!(unsent("Hello", "Hello"), None);
+        assert_eq!(unsent("caf\u{fffd}", "ca"), None);
+        assert_eq!(unsent("Help", "Hello"), None);
+        assert_eq!(delta("lo")["type"], "transcript.text.delta");
+        assert_eq!(done(&heard())["text"], "Hello there.");
+    }
+}

@@ -255,6 +255,7 @@ impl Engine for CerebrasEngine {
             ordinal: _,
             frames_in_flight: _,
             steps,
+            contract,
         } = request;
         // The program's cache is replayed from host tokens: there is no device pool to back with a
         // slot file or map out to another worker.
@@ -302,7 +303,10 @@ impl Engine for CerebrasEngine {
             ));
         }
         let width = readout.map(|(_, width)| width);
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
         // a stream reading's program (its host.json), or a directory of them, one a reading
         if let Some(programs) = self
             .debug
@@ -535,6 +539,7 @@ impl Engine for CerebrasEngine {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             has_lora: false,
             // (a ring's seats each hold a lane's every row in their own window)
@@ -542,9 +547,6 @@ impl Engine for CerebrasEngine {
             // (a lane missing a ring's launch waits it out)
             hold_for_arrivals: self.ring.is_some(),
             has_attn_page_mask: false,
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 1,
             // One sequence a cache runs causal attention only: no mask port.
             ports: PortMask::DEVICE_GEOMETRY,
             geometry: GeometryClass::DeviceGeometry,
@@ -553,6 +555,7 @@ impl Engine for CerebrasEngine {
             rs_verbs: false,
             windowed_state: !self.windows.is_empty(),
             rs_snapshots: 0,
+            picture_row_cuts: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: facts.trace().facts.clone(),

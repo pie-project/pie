@@ -561,7 +561,7 @@ impl<B: GpuApi> Run<'_, B> {
                     vec![Some(*positions), Some(*grids), Some(*segments)],
                     vec![Some(*ids), Some(*weights)],
                     vec![
-                        poem_ir::BoundAttr::Bool(*kind == poem_ir::TapKind::Bilinear),
+                        poem_ir::BoundAttr::U32(kind.code()),
                         poem_ir::BoundAttr::U32(*side),
                     ],
                 )? {
@@ -572,7 +572,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*positions),
                     self.tensor(*grids),
                     self.tensor(*segments),
-                    *kind == poem_ir::TapKind::Bilinear,
+                    kind.code(),
                     *side,
                     self.tensor(*ids),
                     self.tensor(*weights),
@@ -642,6 +642,11 @@ impl<B: GpuApi> Run<'_, B> {
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            // No Slang kernel pools a lane's rows yet: refused by name, not
+            // read as some other row.
+            Gather::SegmentPool { .. } => {
+                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            }
 
             Gather::PackRows { x, perm, y } => {
                 if self.try_gather_primitive(

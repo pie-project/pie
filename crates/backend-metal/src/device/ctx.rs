@@ -286,17 +286,18 @@ impl Context {
         self.working_set
     }
 
-    /// The Metal limit, startup charge, and whether the charge is system-wide.
-    pub(crate) fn load_memory(&self) -> ((u64, u64), bool) {
+    /// What a load may take of the GPU, read once as it begins.
+    pub(crate) fn load_memory(&self) -> LoadMemory {
         #[cfg(target_vendor = "apple")]
-        let (held, system_reading) = {
-            let in_use = super::iokit::gpu_system_in_use();
-            (in_use.unwrap_or_else(|| self.allocated()), in_use.is_some())
-        };
+        let in_use = super::iokit::gpu_system_in_use();
         #[cfg(not(target_vendor = "apple"))]
-        let (held, system_reading) = (self.allocated(), false);
-        let limit = wired_limit().unwrap_or(self.working_set);
-        ((limit, held), system_reading)
+        let in_use: Option<u64> = None;
+        let mine = self.allocated();
+        LoadMemory {
+            working_set: self.working_set(),
+            used: in_use.map_or(mine, |all| all.max(mine)),
+            system_wide: in_use.is_some(),
+        }
     }
 
     /// The bytes this device holds for the process now
@@ -315,15 +316,19 @@ impl Context {
         }
     }
 
-    /// Space for the live pool after current GPU use and the driver floor.
+    /// What the host can still give this process's GPU memory now (the
+    /// governor's `host_room`, read on its tick): [`Context::working_set`]'s
+    /// rule over a fresh read of the device, less the GPU memory every
+    /// process has in use and the driver's floor. Negative where they
+    /// already hold more: the pool gives the difference back.
     pub fn host_room() -> std::result::Result<i64, String> {
         #[cfg(target_vendor = "apple")]
         {
             let device = MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| "no Metal device to read the room of".to_string())?;
             let mine = device.currentAllocatedSize() as u64;
-            let all = super::iokit::gpu_system_in_use().unwrap_or(0).max(mine);
-            let usable = wired_limit().unwrap_or_else(|| device.recommendedMaxWorkingSetSize());
+            let all = super::iokit::gpu_system_in_use().unwrap_or(mine).max(mine);
+            let usable = derived_working_set(device.recommendedMaxWorkingSetSize(), mine);
             let held = all.saturating_add(crate::store::accounting::DRIVER_FLOOR);
             Ok(i64::try_from(usable).unwrap_or(i64::MAX) - i64::try_from(held).unwrap_or(i64::MAX))
         }
@@ -1988,6 +1993,17 @@ fn declare(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, slabs: &[supe
             objc2_metal::MTLResourceUsage::Read | objc2_metal::MTLResourceUsage::Write,
         );
     }
+}
+
+/// What a load may take of the GPU ([`Context::load_memory`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoadMemory {
+    /// [`Context::working_set`].
+    pub working_set: u64,
+    /// The GPU memory in use before the load: every process's where the
+    /// registry says ([`Self::system_wide`]), else this process's.
+    pub used: u64,
+    pub system_wide: bool,
 }
 
 /// [`Context::working_set`]'s rule: the operator's GPU wired limit where

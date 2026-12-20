@@ -163,7 +163,7 @@ inline void sdpa_paged_decode_body(
   const int mask_word  = (FAST_FULL || attention_mask_enabled == nullptr)
       ? 0 : int((attention_mask_enabled[row] & 3u));
   const bool wide      = window < 0 || mask_word == 2;
-  const int  extent    = window < 0 ? (-window - 1) : window;
+  const int  extent    = pie_window_extent(window);
   const int kv_start   =
       FAST_FULL ? 0 : ((extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0);
   const int page_base  = int(kv_page_indptr[r]);
@@ -245,7 +245,7 @@ inline void sdpa_paged_decode_body(
   const int stride = PAGE_SIZE == 0 ? page_size : PAGE_SIZE;
 
   const int last_kp = wide
-      ? int(kv_page_indptr[r + 1] - uint(page_base)) * stride - 1
+      ? pie_window_last(window, q_pos, int(kv_page_indptr[r + 1] - uint(page_base)) * stride - 1)
       : q_pos;
   const int first_page = kv_start / stride;
   const int last_page = last_kp / stride;
@@ -782,7 +782,7 @@ inline void sdpa_paged_tiled_body(
 
   const int mask_word = live ? int((attention_mask_enabled[row] & 3u)) : 0;
   const bool wide     = window < 0 || mask_word == 2;
-  const int  extent   = window < 0 ? (-window - 1) : window;
+  const int  extent   = pie_window_extent(window);
   const int my_start  = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
   const bool masked   = mask_word != 0;
 
@@ -796,7 +796,7 @@ inline void sdpa_paged_tiled_body(
     while (sub_hi < QT && row_lo + sub_hi < n_rows && req_of_token[row_lo + sub_hi] == r) sub_hi++;
 
     bool wide_here = window < 0;
-    const int extent_here = window < 0 ? (-window - 1) : window;
+    const int extent_here = pie_window_extent(window);
     int kp_hi = 0;
     int kp_lo = 0x7fffffff;
     for (int i = sub; i < sub_hi; i++) {
@@ -807,7 +807,8 @@ inline void sdpa_paged_tiled_body(
     }
     const int page_base = int(kv_page_indptr[r]);
     if (wide_here) {
-      kp_hi = int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1;
+      // (the group's last position bounds every row's keys)
+      kp_hi = pie_window_last(window, kp_hi, int(kv_page_indptr[r + 1] - uint(page_base)) * page_size - 1);
     }
     const bool mine = live && int(simd_gid) >= sub && int(simd_gid) < sub_hi;
 
@@ -871,6 +872,7 @@ inline void sdpa_paged_tiled_body(
 
       const auto keeps = [&](int kp) {
         if ((!wide && kp > q_pos) || kp < my_start) return false;
+        if (kp > pie_window_last(window, q_pos, kp)) return false;
         return !masked ||
             pie_mask_admits(attention_mask, attention_mask_stride,
                             attention_mask_enabled[row] >> 2, uint(row), uint(kp));

@@ -1,227 +1,82 @@
-# DeepSeek-V3, DeepSeek-R1, and DeepSeek-V3.2 (`deepseek-ai/DeepSeek-V3`,
-# `deepseek-ai/DeepSeek-R1`, `deepseek-ai/DeepSeek-V3.2`): 61-layer multi-head
-# latent attention (MLA) with YaRN rotary scaling, three leading dense SwiGLU
-# layers followed by 256-expert sigmoid-routed SwiGLU MoE with correction bias
-# and one shared expert, plus DeepSeek-V3.2's lightning indexer (DSA) per layer;
-# as released in 128-square block FP8, BF16, and u4g64, with miniature slices.
+# DeepSeek-V3, DeepSeek-R1 and DeepSeek-V3.2 as a program: `deepseek3(c)` is
+# the model of dimensions `c`, each size's in `SIZES`. Multi-head latent
+# attention (MLA) with YaRN rotary scaling, dense SwiGLU first layers, then
+# sigmoid-routed SwiGLU experts with a correction bias beside one shared
+# expert; DeepSeek-V3.2's lightning indexer (DSA) on every layer where
+# `c.index_heads` states one. Its projections, dense MLPs, shared expert
+# and indexer projections are the group `proj`, its routed banks `experts`:
+# the deployment's precisions hold them. The table, the head, the router,
+# the norms and the latent's up-projection are bf16 whatever it deploys.
+# Its latent rows are kept at the deployment's kv dtype; on an e4m3 kv as
+# one fp8 row a token, the indexers' keys bf16.
+#
+# `def model(size, ...)` is the program its arguments name (`-a size=r1`); a
+# release is read onto it by importers/deepseek3.poem.
 
-load("//lib/attn.poem", "attend_mla", "index_rope")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "residual_lora")
-load("//lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
-load("//pie/codec.poem", "bank", "dequantized", "kept", "land", read_weight = "weight")
+load("./lib/attn.poem", "attend_mla", "index_rope")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 
-TEMPLATE = template("deepseek")
-TOKENIZER = tokenizer(markers = [["<｜end▁of▁sentence｜>", "<|EOT|>"]])
+# DeepSeek's specials: its sentence and pad markers at 0-2, then 800 ids
+# after its 128000 merges' vocabulary, the first `placeholders` of them held
+# for later and the rest each release's own markers.
+def deepseek_tokenizer(placeholders, markers):
+    """A DeepSeek tokenizer: `placeholders` held ids from 128000, `markers`
+    its named ids; the split its file states."""
+    specials = {
+        "<｜begin▁of▁sentence｜>": 0,
+        "<｜end▁of▁sentence｜>": 1,
+        "<｜▁pad▁｜>": 2,
+    }
+    for i in range(placeholders):
+        specials["<｜place▁holder▁no▁{}｜>".format(i)] = 128000 + i
+    specials.update(markers)
+    return tokenizer.byte_bpe(vocab = 128815, specials = specials)
 
-SPECS = [
-    spec(
-        "deepseek-v3",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "deepseek_v3",
-        layers = 61,
-        vocab = 129280,
-        hidden = 7168,
-        dense_layers = 3,
-        heads = 128,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        rope_factor = 40.0,
-        rope_original_max_position = 4096,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        attn_mscale = 1.3688879454113936,
-        index_heads = None,
-        index_head_dim = None,
-        index_top_k = None,
-        dense_inter = 18432,
-        experts = 256,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        scaling = 2.5,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "deepseek-r1",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "deepseek_v3",
-        layers = 61,
-        vocab = 129280,
-        hidden = 7168,
-        dense_layers = 3,
-        heads = 128,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        rope_factor = 40.0,
-        rope_original_max_position = 4096,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        attn_mscale = 1.3688879454113936,
-        index_heads = None,
-        index_head_dim = None,
-        index_top_k = None,
-        dense_inter = 18432,
-        experts = 256,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        scaling = 2.5,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "deepseek-v3.2",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "deepseek_v32",
-        layers = 61,
-        vocab = 129280,
-        hidden = 7168,
-        dense_layers = 3,
-        heads = 128,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        rope_factor = 40.0,
-        rope_original_max_position = 4096,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        attn_mscale = 1.3688879454113936,
-        index_heads = 64,
-        index_head_dim = 128,
-        index_top_k = 2048,
-        dense_inter = 18432,
-        experts = 256,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        scaling = 2.5,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.e4m3),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "deepseek-v3-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "deepseek_v3",
-        layers = 4,
-        vocab = 32768,
-        hidden = 2048,
-        dense_layers = 1,
-        heads = 16,
-        q_lora_rank = 512,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        rope_factor = 40.0,
-        rope_original_max_position = 4096,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        attn_mscale = 1.3688879454113936,
-        index_heads = None,
-        index_head_dim = None,
-        index_top_k = None,
-        dense_inter = 4096,
-        experts = 8,
-        top_k = 4,
-        moe_inter = 1024,
-        shared_inter = 1024,
-        scaling = 2.5,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "deepseek-v3.2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "deepseek_v32",
-        layers = 4,
-        vocab = 32768,
-        hidden = 2048,
-        dense_layers = 1,
-        heads = 16,
-        q_lora_rank = 512,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        rope_factor = 40.0,
-        rope_original_max_position = 4096,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        attn_mscale = 1.3688879454113936,
-        index_heads = 16,
-        index_head_dim = 128,
-        index_top_k = 256,
-        dense_inter = 4096,
-        experts = 8,
-        top_k = 4,
-        moe_inter = 1024,
-        shared_inter = 1024,
-        scaling = 2.5,
-        norm_eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-            schema(weights = [dtype.bf16, dtype.u4g64], kv = dtype.bf16),
-            schema(weights = dtype.e4m3tile128a8, kv = dtype.bf16),
-        ],
-    ),
-]
+TOOL_MARKERS = {
+    "<｜fim▁hole｜>": 128800,
+    "<｜fim▁begin｜>": 128801,
+    "<｜fim▁end｜>": 128802,
+    "<｜User｜>": 128803,
+    "<｜Assistant｜>": 128804,
+    "<|EOT|>": 128805,
+    "<｜tool▁calls▁begin｜>": 128806,
+    "<｜tool▁calls▁end｜>": 128807,
+    "<｜tool▁call▁begin｜>": 128808,
+    "<｜tool▁call▁end｜>": 128809,
+    "<｜tool▁outputs▁begin｜>": 128810,
+    "<｜tool▁outputs▁end｜>": 128811,
+    "<｜tool▁output▁begin｜>": 128812,
+    "<｜tool▁output▁end｜>": 128813,
+    "<｜tool▁sep｜>": 128814,
+}
 
-# Submodules: optional DSA lightning indexer, multi-head latent attention
-# (MLA), sigmoid-routed SwiGLU MoE with shared expert, and decoder layer.
+THINK_MARKERS = dict(TOOL_MARKERS, **{"<think>": 128798, "</think>": 128799})
 
-def indexer(c, proj, keys):
+# DeepSeek-V3's.
+TOKENIZER = deepseek_tokenizer(800, TOOL_MARKERS)
+
+# DeepSeek-R1's: two placeholders spent on its thinking markers.
+R1_TOKENIZER = deepseek_tokenizer(798, THINK_MARKERS)
+
+# DeepSeek-V3.2's: five more on its DSML and search markers.
+V32_TOKENIZER = deepseek_tokenizer(793, dict(THINK_MARKERS, **{
+    "｜DSML｜": 128793,
+    "<dsml:": 128794,
+    "</dsml:": 128795,
+    "<｜search▁begin｜>": 128796,
+    "<｜search▁end｜>": 128797,
+}))
+
+def indexer(c, keys):
     """DeepSeek-V3.2 lightning indexer ranking keys per query."""
     index_width = c.index_heads * c.index_head_dim
     rope_dim = c.qk_rope_head_dim
     s = struct(
-        q_proj = linear(c.q_lora_rank, index_width, proj),
-        k_proj = linear(c.hidden, c.index_head_dim, proj),
+        q_proj = linear(c.q_lora_rank, index_width, group = "proj"),
+        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
         weights_proj = linear(c.hidden, c.index_heads, dtype.bf16),
         k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.norm_eps),
         keys = keys,
@@ -239,7 +94,7 @@ def indexer(c, proj, keys):
 
     return module(s, forward)
 
-def attention(c, proj, kv, ix = None):
+def attention(c, kv, ix = None):
     """Multi-head latent attention (MLA) with interleaved YaRN RoPE and
     optional DeepSeek-V3.2 sparse indexer."""
     qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
@@ -247,13 +102,13 @@ def attention(c, proj, kv, ix = None):
     rope_dim = c.qk_rope_head_dim
     sm_scale = f32((1.0 / f32(sqrt(qk_head_dim))) * c.attn_mscale * c.attn_mscale)
     s = struct(
-        q_a_proj = linear(c.hidden, c.q_lora_rank, proj),
+        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
         q_a_norm = rmsnorm(c.q_lora_rank, dtype.bf16, eps = c.norm_eps),
-        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, proj),
-        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, proj),
+        q_b_proj = linear(c.q_lora_rank, c.heads * qk_head_dim, group = "proj"),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, group = "proj"),
         kv_a_norm = rmsnorm(c.kv_lora_rank, dtype.bf16, eps = c.norm_eps),
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
-        o_proj = linear(v_width, c.hidden, proj),
+        o_proj = linear(v_width, c.hidden, group = "proj"),
         kv = kv,
         indexer = ix,
     )
@@ -287,23 +142,32 @@ def attention(c, proj, kv, ix = None):
 
     return module(s, forward)
 
-def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
+def decoder_layer(l, c, experts):
     """Pre-norm MLA decoder layer with LoRA and dense or routed SwiGLU MLP."""
-    ix = indexer(c, proj, keys) if keys != None else None
+    # The latent rows: on an e4m3 kv one fp8 row a token, the indexer's
+    # keys bf16 beside them.
+    latent = state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
+    keys = state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None) if index(c) else None
+    ix = indexer(c, keys) if keys != None else None
     mlp = (
-        swiglu(c.hidden, c.dense_inter, proj)
+        swiglu(c.hidden, c.dense_inter, group = "proj")
         if l < c.dense_layers
         else moe(
-            c.hidden, c.moe_inter, experts, top_k, experts_dt,
+            c.hidden,
+            c.moe_inter,
+            experts,
+            min(c.top_k, experts),
+            None,
             router_dt = dtype.bf16,
             score = routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = True,
-            shared = swiglu(c.hidden, c.shared_inter, proj),
+            shared = swiglu(c.hidden, c.shared_inter, group = "proj"),
+            group = "experts",
         )
     )
     s = struct(
         attn_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
-        attn = attention(c, proj, kv, ix = ix),
+        attn = attention(c, latent, ix = ix),
         mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
         mlp = mlp,
         lora = residual_lora(c.hidden),
@@ -317,29 +181,31 @@ def decoder_layer(l, c, experts, top_k, proj, experts_dt, kv, keys):
 
     return module(s, forward)
 
-# Root model: DeepSeek-V3 / R1 / V3.2 language model.
+def index(c):
+    """Whether `c` ranks its keys by a lightning indexer (DeepSeek-V3.2)."""
+    return getattr(c, "index_heads", None) != None
 
-def model(c, deploy):
-    r = roles(deploy, "proj", "experts")
-    proj, experts_dt = r.proj, r.experts
-    layers = deploy.layers or c.layers
-    experts = deploy.experts or c.experts
-    top_k = min(c.top_k, experts)
+def kept_at(c, kv_dtype):
+    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
+    it names none: the deployment's."""
+    fields = {k: getattr(c, k) for k in dir(c)}
+    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
+    return struct(**fields)
 
-    fp8_kv = deploy.kv == dtype.e4m3
-    latent = lambda: (state([tokens, c.kv_lora_rank + c.qk_rope_head_dim], kv_rows.fp8) if fp8_kv
-                      else state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], deploy.kv))
-    index_keys = lambda: (state([tokens, c.index_head_dim], dtype.bf16 if fp8_kv else deploy.kv)
-                          if c.index_heads != None else None)
-
+def deepseek3(c, layers = None, experts = None, kv_dtype = None):
+    """The DeepSeek-V3 model of dimensions `c`, `layers` deep and `experts`
+    routed experts wide (`c`'s if none); V3's tokenizer unless `c.tokenizer`
+    states another."""
+    c = kept_at(c, kv_dtype)
+    tokenizer = getattr(c, "tokenizer", TOKENIZER)
+    layers = layers or c.layers
+    experts = experts or c.experts
     s = struct(
         embed = embed(c.vocab, c.hidden, dtype.bf16),
         head = linear(c.hidden, c.vocab, dtype.bf16),
-        layers = [
-            decoder_layer(l, c, experts, top_k, proj, experts_dt, latent(), index_keys())
-            for l in range(layers)
-        ],
+        layers = [decoder_layer(l, c, experts) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
+        tokenizer = tokenizer,
     )
 
     def forward(s, inputs):
@@ -356,91 +222,72 @@ def model(c, deploy):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
+    )
 
-# How a DeepSeek-V3 / R1 / V3.2 checkpoint is laid out: Hugging Face
-# safetensors under `model.`, 128-square block FP8 beside `*_scale_inv` or
-# plain BF16, each expert stored as its own projection tensors.
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # DeepSeek-V3 (deepseek-ai/DeepSeek-V3): 61 MLA layers, three dense, then
+    # 256 routed experts beside a shared one.
+    "v3": struct(
+        layers = 61,
+        vocab = 129280,
+        hidden = 7168,
+        dense_layers = 3,
+        heads = 128,
+        q_lora_rank = 1536,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 10000.0,
+        rope_factor = 40.0,
+        rope_original_max_position = 4096,
+        rope_beta_fast = 32.0,
+        rope_beta_slow = 1.0,
+        attn_mscale = 1.3688879454113936,
+        dense_inter = 18432,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        scaling = 2.5,
+        norm_eps = 1e-6,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    bf16 = raw(dtype.bf16)
+# DeepSeek-R1 (deepseek-ai/DeepSeek-R1): DeepSeek-V3's dimensions, its own
+# tokenizer. Not DeepSeek-R1-0528, which keeps both but ends its generation
+# prompt otherwise.
+SIZES["r1"] = amended(
+    SIZES["v3"],
+    tokenizer = R1_TOKENIZER,
+)
 
-    def read_attn(reads, a, at):
-        pairs = [
-            (a.q_a_proj, at("self_attn.q_a_proj.weight")),
-            (a.q_a_norm.w, at("self_attn.q_a_layernorm.weight")),
-            (a.q_b_proj, at("self_attn.q_b_proj.weight")),
-            (a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight")),
-            (a.kv_a_norm.w, at("self_attn.kv_a_layernorm.weight")),
-            (a.kv_b_proj, at("self_attn.kv_b_proj.weight")),
-            (a.o_proj, at("self_attn.o_proj.weight")),
-        ]
-        if a.indexer != None:
-            ix = a.indexer
-            pairs.extend([
-                (ix.q_proj, at("self_attn.indexer.wq_b.weight")),
-                (ix.k_proj, at("self_attn.indexer.wk.weight")),
-                (ix.weights_proj, at("self_attn.indexer.weights_proj.weight")),
-                (ix.k_norm.w, at("self_attn.indexer.k_norm.weight")),
-                (ix.k_norm.bias, at("self_attn.indexer.k_norm.bias")),
-            ])
-        for w, name in pairs:
-            read_weight(reads, w, name, quantized = "widen")
+# DeepSeek-V3.2 (deepseek-ai/DeepSeek-V3.2): DeepSeek-V3's dimensions and a
+# lightning indexer on every layer. Not DeepSeek-V3.2-Exp, whose tokenizer
+# holds placeholders where this one's DSML markers are.
+SIZES["v3p2"] = amended(
+    SIZES["v3"],
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    tokenizer = V32_TOKENIZER,
+)
 
-    def read_moe(reads, f, at):
-        reads.read(f.router, at("mlp.gate.weight"))
-        reads.read(f.bias, at("mlp.gate.e_score_correction_bias"))
-        for w, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            names = [at("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(w.shape[0])]
-            if kept(w):
-                bank(reads, w, [[name] for name in names])
-            else:
-                land(reads, w, concat(0, [dequantized(reads, name).transmute([1] + w.shape[1:], bf16) for name in names]))
-        read_weight(reads, f.shared.gate, at("mlp.shared_experts.gate_proj.weight"), quantized = "widen")
-        read_weight(reads, f.shared.up, at("mlp.shared_experts.up_proj.weight"), quantized = "widen")
-        read_weight(reads, f.shared.down, at("mlp.shared_experts.down_proj.weight"), quantized = "widen")
+def config(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides)
 
-    def read(reads, m):
-        reads.read(m.embed, "model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.norm.weight")
-        reads.read(m.head, "lm_head.weight")
-        for l, layer in enumerate(m.layers):
-            at = lambda tail: "model.layers.{}.{}".format(l, tail)
-            reads.read(layer.attn_norm.w, at("input_layernorm.weight"))
-            reads.read(layer.mlp_norm.w, at("post_attention_layernorm.weight"))
-            read_attn(reads, layer.attn, at)
-            f = layer.mlp
-            if hasattr(f, "router"):
-                read_moe(reads, f, at)
-            else:
-                read_weight(reads, f.gate, at("mlp.gate_proj.weight"), quantized = "widen")
-                read_weight(reads, f.up, at("mlp.up_proj.weight"), quantized = "widen")
-                read_weight(reads, f.down, at("mlp.down_proj.weight"), quantized = "widen")
-
-    states = {
-        "hidden_size": c.hidden,
-        "vocab_size": c.vocab,
-        "num_attention_heads": c.heads,
-        "num_hidden_layers": len(m.layers),
-        "kv_lora_rank": c.kv_lora_rank,
-        "q_lora_rank": c.q_lora_rank,
-        "qk_nope_head_dim": c.qk_nope_head_dim,
-        "qk_rope_head_dim": c.qk_rope_head_dim,
-        "v_head_dim": c.v_head_dim,
-        "rms_norm_eps": c.norm_eps,
-        "rope_theta": c.theta,
-    }
-    if c.index_heads != None:
-        states["index_n_heads"] = c.index_heads
-        states["index_head_dim"] = c.index_head_dim
-        states["index_topk"] = c.index_top_k
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
+    """DeepSeek-V3 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given; its latent rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return deepseek3(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype)

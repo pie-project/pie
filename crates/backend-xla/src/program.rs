@@ -875,6 +875,7 @@ impl Plane {
                 )));
             }
             rings.push(engine::program::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots: slots.clone(),
             });

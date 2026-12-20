@@ -1,0 +1,390 @@
+//! The relay: every path outside `/_pie/*`, of any method, goes as it came to
+//! the driver mounted at that path's longest route prefix on a worker serving
+//! the model the request names, and the driver's response comes back as it
+//! sent it.
+//!
+//! The gateway reads no API here: it picks the request's model
+//! ([`crate::route::model`]) and relays the rest untouched. The request
+//! crosses as a
+//! [`ClientMessage::Serve`]: method, path, query, headers (less the
+//! connection's own and credentials, [`UNFORWARDED`]) and the body: inline up
+//! to [`ServeBody::INLINE_MAX`], past it by reference to the copy the gateway
+//! holds at `/_pie/blobs/{hash}` until the response's head comes back.
+//! The answer is a [`ServerMessage::ServeHead`] (the status and headers),
+//! the body's [`ServerMessage::ServeChunk`]s, then
+//! [`ServerMessage::ServeEnd`]; a [`ServerMessage::ServeAbort`] cuts the
+//! connection, so a body cut short is never taken for a whole one. A request
+//! no route takes is a 404, and one of a method no driver serves a 405.
+//!
+//! A request whose worker is lost before its head is sent runs again; once
+//! the client has the head it is not.
+//!
+//! These paths carry no authentication of their own: a request runs as the
+//! tenant of the identity its edge verified (`x-pie-identity`), else as
+//! tenant `default`. Hints (props,
+//! to the runtime) come from `x-plex-hint-<name>` headers (JSON if it
+//! parses); `x-plex-session` names the session; `x-pie-model` names the
+//! model.
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{State, rejection::BytesRejection},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use client::{ClientMessage, Props, ServeBody, ServerMessage};
+use fabric::gateway::{Priority, Tokens};
+use ids::TenantId;
+use serde_json::Value;
+
+use crate::GatewayState;
+use crate::blob::Staged;
+use crate::ingress::identity::REQUEST_ID_HEADER;
+use crate::route::model::{self, Asked, Unrouted};
+use crate::session::{Identity, SessionError, SessionHandle, TokenRx, TurnInput};
+
+const PROP_HEADER_PREFIX: &str = "x-plex-hint-";
+const SESSION_HEADER: &str = "x-plex-session";
+
+/// The correlation id of a relayed request: one per turn.
+const CORR: u32 = 1;
+
+/// Headers no driver is handed: the connection's own, the body's length
+/// (the body crosses whole), credentials (these paths carry no
+/// authentication, and a driver has no use for a client's keys), and the
+/// gateway's own `x-plex-*`, which it reads itself.
+const UNFORWARDED: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+];
+
+/// The most bytes of headers a driver is handed: past it, the rest are left.
+const FORWARDED_BYTES: usize = 16 * 1024;
+
+/// Response headers the gateway sets itself: the connection's own.
+const UNRETURNED: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+];
+
+/// The tenant a request runs as: its verified identity's, else `default`.
+pub fn tenant(headers: &HeaderMap) -> String {
+    identity(headers).tenant.0
+}
+
+/// Who a request is: the identity its edge verified, else user `http` of
+/// tenant `default`.
+fn identity(headers: &HeaderMap) -> Identity {
+    crate::ingress::identity::extract(headers).unwrap_or_else(|_| Identity {
+        tenant: TenantId("default".to_string()),
+        user: "http".to_string(),
+        client_ip: None,
+        request_id: headers
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+/// The hints the request's `x-plex-hint-*` headers state.
+fn props(headers: &HeaderMap) -> Props {
+    let mut props = Props::new();
+    for (name, value) in headers {
+        let (Some(name), Ok(value)) = (
+            name.as_str().strip_prefix(PROP_HEADER_PREFIX),
+            value.to_str(),
+        ) else {
+            continue;
+        };
+        let value =
+            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
+        props.insert(name.to_string(), value);
+    }
+    props
+}
+
+/// The request's headers as a driver reads them: lowercased names, values
+/// that are text; none of [`UNFORWARDED`] or `x-plex-*`, and at most
+/// [`FORWARDED_BYTES`] of them.
+fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    for (name, value) in headers {
+        let name = name.as_str();
+        if UNFORWARDED.contains(&name) || name.starts_with("x-plex-") {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        bytes += name.len() + value.len();
+        if bytes > FORWARDED_BYTES {
+            break;
+        }
+        out.push((name.to_string(), value.to_string()));
+    }
+    out
+}
+
+/// A response of the gateway's own: `status`, with `message` as text.
+fn said(status: StatusCode, message: impl Into<String>) -> Response {
+    let mut message = message.into();
+    message.push('\n');
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        message,
+    )
+        .into_response()
+}
+
+/// The handler of every path outside `/_pie/*`, of any method.
+pub async fn relay(
+    State(state): State<GatewayState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if client::route::is_reserved(uri.path()) {
+        return unknown(uri).await;
+    }
+    if !client::route::METHODS.contains(&method.as_str()) {
+        return said(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("a driver serves no `{method}` request"),
+        );
+    }
+    let body = match body {
+        Ok(body) => body,
+        Err(why) => return why.into_response(),
+    };
+    let asked = Asked {
+        path: uri.path(),
+        header: headers
+            .get(model::MODEL_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        content_type: headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        body: &body,
+    };
+    let want_model = match state.routing.pick_model(asked) {
+        Ok(want_model) => want_model,
+        Err(why @ Unrouted::NoPool { .. }) => return said(StatusCode::NOT_FOUND, why.to_string()),
+        Err(why) => return said(StatusCode::BAD_REQUEST, why.to_string()),
+    };
+    // A body past the inline limit crosses by reference, held here for as
+    // long as the exchange lasts.
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let (body, blobs, lease) = match state.blobs.stage(content_type, body) {
+        Staged::Inline(bytes) => (ServeBody::inline(bytes.to_vec()), Vec::new(), None),
+        Staged::Held(lease) => {
+            let reference = lease.reference().clone();
+            let body = ServeBody::Blob {
+                hash: reference.hash.clone(),
+                size: reference.size,
+            };
+            (body, vec![reference], Some(lease))
+        }
+    };
+    let turn = TurnInput {
+        message: ClientMessage::Serve {
+            corr_id: CORR,
+            method: method.as_str().to_string(),
+            path: uri.path().to_string(),
+            query: uri.query().unwrap_or_default().to_string(),
+            headers: forwarded(&headers),
+            body,
+            props: props(&headers),
+            session: headers
+                .get(SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            cluster_props: Props::default(),
+            executors: Vec::new(),
+        },
+        blobs,
+        priority: Priority::Normal,
+        resume: None,
+        want_model,
+    };
+    // A turn whose worker is lost before it sent its head runs again,
+    // elsewhere, in the session; one lost after is cut short.
+    let (handle, mut rx) = match state.sessions.create(identity(&headers), turn).await {
+        Ok(pair) => pair,
+        Err(e @ SessionError::Launch(_)) => return said(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e @ SessionError::Refused(_)) => {
+            return said(StatusCode::TOO_MANY_REQUESTS, e.to_string());
+        }
+        Err(e) => return said(StatusCode::SERVICE_UNAVAILABLE, format!("admission: {e}")),
+    };
+    // The head decides the response.
+    loop {
+        match rx.recv().await {
+            Some(Tokens::Chunk(ServerMessage::ServeHead {
+                status, headers, ..
+            })) => {
+                // The worker read the body as it admitted the request, and a
+                // request with its head out never runs again: the held copy
+                // has no reader left.
+                drop(lease);
+                return streamed(status, &headers, handle, rx);
+            }
+            Some(Tokens::Chunk(ServerMessage::Response {
+                ok: false, result, ..
+            })) => return said(StatusCode::BAD_GATEWAY, result),
+            Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {
+                let status = if rx.lost() {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return said(status, reason);
+            }
+            Some(Tokens::Chunk(_)) => {}
+            Some(Tokens::Eos) => {
+                return said(
+                    StatusCode::BAD_GATEWAY,
+                    "the driver ended without answering",
+                );
+            }
+            None => {
+                return said(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::session::LOST_AFTER_OUTPUT,
+                );
+            }
+        }
+    }
+}
+
+/// The response whose head is `status` and `headers`, its body the chunks
+/// `rx` brings. The turn lives as long as the body does: a client that goes
+/// away drops it, which cancels the turn.
+fn streamed(
+    status: u16,
+    headers: &[(String, String)],
+    held: SessionHandle,
+    rx: TokenRx,
+) -> Response {
+    let body = futures::stream::unfold(Some((rx, held)), |state| async move {
+        let (mut rx, held) = state?;
+        loop {
+            match rx.recv().await {
+                Some(Tokens::Chunk(ServerMessage::ServeChunk { data, .. })) => {
+                    return Some((Ok::<_, std::io::Error>(Bytes::from(data)), Some((rx, held))));
+                }
+                Some(Tokens::Chunk(ServerMessage::ServeEnd { .. })) => return None,
+                Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {
+                    return Some((Err(std::io::Error::other(reason)), None));
+                }
+                Some(Tokens::Chunk(_)) => {}
+                Some(Tokens::Eos) | None => {
+                    let why = "the response was cut short: its worker ended the turn";
+                    return Some((Err(std::io::Error::other(why)), None));
+                }
+            }
+        }
+    });
+    let mut response = Response::new(Body::from_stream(body));
+    *response.status_mut() =
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let out = response.headers_mut();
+    for (name, value) in headers {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name.as_str()),
+            HeaderValue::try_from(value.as_str()),
+        ) else {
+            continue;
+        };
+        if !UNRETURNED.contains(&name.as_str()) {
+            out.append(name, value);
+        }
+    }
+    response
+}
+
+/// A `/_pie/*` path the gateway serves nothing at.
+pub async fn unknown(uri: Uri) -> Response {
+    said(
+        StatusCode::NOT_FOUND,
+        format!("the gateway serves nothing at `{}`", uri.path()),
+    )
+}
+
+/// `/_pie/health`: ready once a request can reach a worker. 503 until a
+/// healthy worker is linked to this gateway, 200 after; the body names the
+/// pools a request can reach and the path prefixes each mounts, as
+/// `{"status": "ok", "pools": {"<model>": ["/", ...]}}` (`"waiting"` and no
+/// pools before).
+pub async fn health(State(state): State<GatewayState>) -> Response {
+    let pools = state.routing.routable_pools();
+    let (status, word) = if pools.is_empty() {
+        (StatusCode::SERVICE_UNAVAILABLE, "waiting")
+    } else {
+        (StatusCode::OK, "ok")
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({ "status": word, "pools": pools })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::try_from(*name).unwrap(),
+                HeaderValue::try_from(*value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn a_driver_is_handed_no_credentials_and_no_gateway_header() {
+        let given = headers(&[
+            ("authorization", "Bearer sk"),
+            ("x-api-key", "k"),
+            ("content-type", "application/json"),
+            ("content-length", "12"),
+            ("x-plex-tenant", "acme"),
+            ("x-api-version", "2023-06-01"),
+        ]);
+        assert_eq!(
+            forwarded(&given),
+            [
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-api-version".to_string(), "2023-06-01".to_string()),
+            ]
+        );
+    }
+}

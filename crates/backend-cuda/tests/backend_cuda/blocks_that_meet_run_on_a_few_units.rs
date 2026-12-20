@@ -2,9 +2,9 @@
 //! from them. A region whose rows split across blocks never waits on another
 //! block (a launch a phase); a sampler lane's blocks wait at its barrier, so
 //! the launcher lays them over no more units than this process's queues run
-//! on. The epilogue's agreement cases (a split row's among them) and the lane
-//! sampler's run again in a process whose queues `HSA_CU_MASK` keeps to four
-//! units: a block that waited on one not yet dispatched would hang there.
+//! on. A split row's agreement case and the suite's sampler steps run again
+//! in a process whose queues `HSA_CU_MASK` keeps to four units: a block that
+//! waited on one not yet dispatched would hang there.
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,8 +14,7 @@ const PATIENCE: Duration = Duration::from_secs(600);
 
 /// The cases, by their full test names, run in a child kept to four units.
 fn on_four_units(cases: &[&str]) {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let mut child = Command::new(std::env::current_exe().expect("the test binary"))
@@ -48,14 +47,13 @@ fn on_four_units(cases: &[&str]) {
 #[test]
 fn a_split_row_runs_on_a_few_units() {
     on_four_units(&[
-        "an_epilogue_agrees_with_the_host_interpreter::an_epilogue_agrees_with_the_host_interpreter_every_case",
+        "a_beam_step_answers_what_the_interpreter_answers::a_split_row_answers_what_the_interpreter_answers",
     ]);
 }
 
 #[test]
 fn a_lane_sampler_runs_on_a_few_units() {
     on_four_units(&[
-        "a_lane_sampler_draws_what_the_interpreter_draws::a_lane_sampler_draws_what_the_interpreter_draws",
-        "a_lane_sampler_draws_what_the_interpreter_draws::a_wide_fire_s_lanes_draw_what_the_interpreter_draws",
+        "every_suite_step_agrees_with_the_host_interpreter::every_suite_step_agrees_with_the_host_interpreter",
     ]);
 }

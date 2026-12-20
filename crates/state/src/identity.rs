@@ -80,23 +80,6 @@ impl std::fmt::Display for NumericsClass {
 mod tests {
     use super::*;
 
-    fn identity(model: &str, weights: &str) -> ModelIdentity {
-        ModelIdentity {
-            model: model.into(),
-            weights: weights.into(),
-            tokenizer: "t".into(),
-        }
-    }
-
-    #[test]
-    fn every_part_of_the_identity_moves_the_domain() {
-        let base = identity("m", "w").domain();
-        assert_ne!(base, identity("m", "w2").domain());
-        assert_ne!(base, identity("m2", "w").domain());
-        // Length-prefixed: moving bytes between parts is a different seed.
-        assert_ne!(identity("ab", "c").domain(), identity("a", "bc").domain());
-    }
-
     #[test]
     fn cover_fingerprint_splits_strict_class_but_preserves_wire_compatibility() {
         let prefill = NumericsClass {

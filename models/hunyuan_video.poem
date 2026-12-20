@@ -1,126 +1,29 @@
-# HunyuanVideo (`hunyuanvideo-community/HunyuanVideo`): Tencent's 13B
-# rectified-flow 3D video DiT with 2-layer bidirectional token refiner,
-# 20 double-stream and 40 single-stream MMDiT blocks with 3-axis RoPE
-# (`[16, 56, 56]`, `theta = 256.0`), Llama-3 8B + CLIP-L text encoders, and
-# 16-channel causal 3D AutoencoderKLHunyuanVideo VAE (temporal 4x, spatial 8x).
+# HunyuanVideo as a program: `def model(size, kv_dtype)` is the program its
+# arguments name (`-a size=13b`), `hunyuan_video(c)` the model of dimensions
+# `c`. Tencent's 13B rectified-flow 3D video DiT: a bidirectional token
+# refiner, double-stream then single-stream MMDiT blocks with 3-axis RoPE,
+# Llama-3 8B and CLIP-L text encoders, and the 16-channel causal 3D VAE. Its
+# readings: `text` (Llama), `clip`, `denoise`, `vae.decode`, `vae.encode` and
+# `schedule`, the flow schedule it samples under (its `c.steps` sigmas at its
+# shift, resampled to the steps asked). Its DiT's and encoders' projections
+# are the group `proj` (the Llama attention's projections in none), held at
+# the deployment's precision; the VAE states its own dtypes. Read from a
+# diffusers pipeline.
 
-load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("//lib/norm.poem", "layernorm_no_scale")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_encoders.poem", "clip_encoder")
+load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
+load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 
-TEMPLATE = template("raw", stop = ["<|eot_id|>", "<|end_of_text|>"])
-TOKENIZER = tokenizer(markers = [["<|begin_of_text|>", "<|end_of_text|>"]])
-
-SPECS = [
-    spec(
-        "hunyuan-video",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "hunyuan_video",
-        layers = 32,
-        vocab = 128320,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        dim = 3072,
-        heads = 24,
-        head_dim = 128,
-        inter = 12288,
-        latent_ch = 16,
-        patch_t = 1,
-        patch = 2,
-        text_dim = 4096,
-        pooled_in = 768,
-        refiner_layers = 2,
-        double_blocks = 20,
-        single_blocks = 40,
-        guidance_embeds = True,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 256.0,
-        eps = 1e-6,
-        shift = 7.0,
-        steps = 50,
-        te_vocab = 128320,
-        te_hidden = 4096,
-        te_q_heads = 32,
-        te_kv_heads = 8,
-        te_head_dim = 128,
-        te_inter = 14336,
-        te_layers = 32,
-        te_theta = 500000.0,
-        te_eps = 1e-5,
-        clip_vocab = 49408,
-        clip_hidden = 768,
-        clip_heads = 12,
-        clip_head_dim = 64,
-        clip_inter = 3072,
-        clip_layers = 12,
-        clip_max_pos = 77,
-        clip_eps = 1e-5,
-        vae_blocks = [128, 256, 512, 512],
-        vae_layers_per_block = 2,
-        vae_groups = 32,
-        vae_scale = 0.476986,
-    ),
-    spec(
-        "hunyuan-video-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "hunyuan_video",
-        layers = 2,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 1024,
-        latent_ch = 16,
-        patch_t = 1,
-        patch = 2,
-        text_dim = 128,
-        pooled_in = 128,
-        refiner_layers = 1,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 256.0,
-        eps = 1e-6,
-        shift = 7.0,
-        steps = 4,
-        te_vocab = 1024,
-        te_hidden = 128,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 64,
-        te_inter = 256,
-        te_layers = 2,
-        te_theta = 500000.0,
-        te_eps = 1e-5,
-        clip_vocab = 1024,
-        clip_hidden = 128,
-        clip_heads = 2,
-        clip_head_dim = 64,
-        clip_inter = 256,
-        clip_layers = 2,
-        clip_max_pos = 77,
-        clip_eps = 1e-5,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        vae_scale = 0.476986,
-    ),
-]
-
-# Submodules: HunyuanVideo token refiner, MMDiT double-stream and single-stream
-# video blocks, denoiser, Llama-3 8B + CLIP-L text encoders, and causal 3D VAE.
-
-def embedder(in_dim, dim, banks):
+def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled vector, or guidance."""
     s = struct(
-        linear_1 = linear(in_dim, dim, banks, bias = True),
-        linear_2 = linear(dim, dim, banks, bias = True),
+        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
+        linear_2 = linear(dim, dim, group = "proj", bias = True),
     )
 
     def forward(s, x):
@@ -128,21 +31,21 @@ def embedder(in_dim, dim, banks):
 
     return module(s, forward)
 
-def refiner_block(c, banks):
+def refiner_block(c):
     """HunyuanVideo text token refiner block with AdaLN gates and SiLU FFN."""
     dim = c.dim
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         norm1 = layernorm(dim, eps = c.eps),
-        q = linear(dim, dim, banks, bias = True),
-        k = linear(dim, dim, banks, bias = True),
-        v = linear(dim, dim, banks, bias = True),
-        out = linear(dim, dim, banks, bias = True),
+        q = linear(dim, dim, group = "proj", bias = True),
+        k = linear(dim, dim, group = "proj", bias = True),
+        v = linear(dim, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "proj", bias = True),
         norm2 = layernorm(dim, eps = c.eps),
-        ff_in = linear(dim, c.inter, banks, bias = True),
-        ff_out = linear(c.inter, dim, banks, bias = True),
-        norm_out = linear(dim, 2 * dim, banks, bias = True),
+        ff_in = linear(dim, c.inter, group = "proj", bias = True),
+        ff_out = linear(c.inter, dim, group = "proj", bias = True),
+        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
     )
 
     def forward(s, x, ref_c, lanes_txt, txt_g):
@@ -164,19 +67,19 @@ def refiner_block(c, banks):
 
     return module(s, forward)
 
-def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps, banks):
+def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (video or text) of a HunyuanVideo double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, banks, bias = True),
-        q = linear(dim, dim, banks, bias = True),
-        k = linear(dim, dim, banks, bias = True),
-        v = linear(dim, dim, banks, bias = True),
+        mod = linear(dim, 6 * dim, group = "proj", bias = True),
+        q = linear(dim, dim, group = "proj", bias = True),
+        k = linear(dim, dim, group = "proj", bias = True),
+        v = linear(dim, dim, group = "proj", bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, banks, bias = True),
-        ff_in = linear(dim, inter, banks, bias = True),
-        ff_out = linear(inter, dim, banks, bias = True),
+        out = linear(dim, dim, group = "proj", bias = True),
+        ff_in = linear(dim, inter, group = "proj", bias = True),
+        ff_out = linear(inter, dim, group = "proj", bias = True),
     )
 
     def forward(s, x, stemb, lanes, positions, apply_rope):
@@ -193,12 +96,12 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps, banks):
 
     return module(s, forward)
 
-def double_block(c, banks):
+def double_block(c):
     """HunyuanVideo double-stream MMDiT block with joint video+text attention."""
     eps = c.eps
     s = struct(
-        vid = stream_side(c.dim, c.head_dim, c.inter, c.rope_dims, c.rope_theta, eps, banks),
-        txt = stream_side(c.dim, c.head_dim, c.inter, c.rope_dims, c.rope_theta, eps, banks),
+        vid = stream_side(c.dim, c.head_dim, c.inter, c.rope_dims, c.rope_theta, eps),
+        txt = stream_side(c.dim, c.head_dim, c.inter, c.rope_dims, c.rope_theta, eps),
     )
 
     def forward(s, carried, stemb_txt, stemb_vid, lanes_txt, lanes_vid, pos_vid, text, attention):
@@ -219,22 +122,22 @@ def double_block(c, banks):
 
     return module(s, forward)
 
-def single_block(c, banks):
+def single_block(c):
     """HunyuanVideo single-stream parallel attention + GELU-tanh MLP block."""
     dim = c.dim
     hd = c.head_dim
     eps = c.eps
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod = linear(dim, 3 * dim, banks, bias = True),
-        q = linear(dim, dim, banks, bias = True),
-        k = linear(dim, dim, banks, bias = True),
-        v = linear(dim, dim, banks, bias = True),
+        mod = linear(dim, 3 * dim, group = "proj", bias = True),
+        q = linear(dim, dim, group = "proj", bias = True),
+        k = linear(dim, dim, group = "proj", bias = True),
+        v = linear(dim, dim, group = "proj", bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, banks, bias = True),
-        out_attn = linear(dim, dim, banks, bias = True),
-        out_mlp = linear(c.inter, dim, banks),
+        mlp_in = linear(dim, c.inter, group = "proj", bias = True),
+        out_attn = linear(dim, dim, group = "proj", bias = True),
+        out_mlp = linear(c.inter, dim, group = "proj"),
     )
 
     def forward(s, x, stemb, lanes, positions, attention):
@@ -249,7 +152,7 @@ def single_block(c, banks):
 
     return module(s, forward)
 
-def denoiser(c, banks):
+def denoiser(c):
     """HunyuanVideo 3D rectified-flow MMDiT denoiser with token refiner."""
     dim = c.dim
     hd = c.head_dim
@@ -257,18 +160,18 @@ def denoiser(c, banks):
     patch = [c.patch_t, c.patch, c.patch]
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        x_embed = linear(in_ch, dim, banks, bias = True),
-        context_proj = linear(c.text_dim, dim, banks, bias = True),
-        ref_t_embed = embedder(256, dim, banks),
-        ref_vec_embed = embedder(c.text_dim, dim, banks),
-        refiner = [refiner_block(c, banks) for _ in range(c.refiner_layers)],
-        t_embed = embedder(256, dim, banks),
-        vec_embed = embedder(c.pooled_in, dim, banks),
-        g_embed = embedder(256, dim, banks) if c.guidance_embeds else None,
-        double = [double_block(c, banks) for _ in range(c.double_blocks)],
-        single = [single_block(c, banks) for _ in range(c.single_blocks)],
-        norm_out = linear(dim, 2 * dim, banks, bias = True),
-        proj_out = linear(dim, in_ch, banks, bias = True),
+        x_embed = linear(in_ch, dim, group = "proj", bias = True),
+        context_proj = linear(c.text_dim, dim, group = "proj", bias = True),
+        ref_t_embed = embedder(256, dim),
+        ref_vec_embed = embedder(c.text_dim, dim),
+        refiner = [refiner_block(c) for _ in range(c.refiner_layers)],
+        t_embed = embedder(256, dim),
+        vec_embed = embedder(c.pooled_in, dim),
+        g_embed = embedder(256, dim) if c.guidance_embeds else None,
+        double = [double_block(c) for _ in range(c.double_blocks)],
+        single = [single_block(c) for _ in range(c.single_blocks)],
+        norm_out = linear(dim, 2 * dim, group = "proj", bias = True),
+        proj_out = linear(dim, in_ch, group = "proj", bias = True),
     )
 
     def forward(s, arm):
@@ -334,15 +237,15 @@ def denoiser(c, banks):
 
     return module(s, forward)
 
-def llama_layer(c, banks, kv):
+def llama_layer(c, kv):
     """Llama-3 GQA decoder layer for HunyuanVideo's primary text encoder."""
     hidden = c.te_hidden
     kv_state = state([tokens, 2, c.te_kv_heads, c.te_head_dim], kv)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, banks, kv_state, c.te_theta, eps = c.te_eps, scores = False),
+        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
-        mlp = swiglu(hidden, c.te_inter, banks),
+        mlp = swiglu(hidden, c.te_inter, group = "proj"),
     )
 
     def forward(s, y, arm, positions):
@@ -351,11 +254,11 @@ def llama_layer(c, banks, kv):
 
     return module(s, forward)
 
-def llama_encoder(c, banks, kv):
+def llama_encoder(c, kv):
     """Llama-3 8B text encoder emitting hidden states."""
     s = struct(
         embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
-        layers = [llama_layer(c, banks, kv) for _ in range(c.te_layers)],
+        layers = [llama_layer(c, kv) for _ in range(c.te_layers)],
         final_norm = rmsnorm(c.te_hidden, eps = c.te_eps),
     )
 
@@ -367,106 +270,6 @@ def llama_encoder(c, banks, kv):
         out = s.final_norm(y)
         output("hidden", out)
         return out
-
-    return module(s, forward)
-
-def clip_layer(hidden, heads, head_dim, inter, eps, banks, kv):
-    """CLIP-L causal text encoder layer with QuickGELU MLP."""
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
-    s = struct(
-        norm1 = layernorm(hidden, eps = eps),
-        q = linear(hidden, hidden, banks, bias = True),
-        k = linear(hidden, hidden, banks, bias = True),
-        v = linear(hidden, hidden, banks, bias = True),
-        o = linear(hidden, hidden, banks, bias = True),
-        norm2 = layernorm(hidden, eps = eps),
-        fc1 = linear(hidden, inter, banks, bias = True),
-        fc2 = linear(inter, hidden, banks, bias = True),
-        kv = state([tokens, 2, heads, head_dim], kv),
-    )
-
-    def forward(s, y, arm, plan):
-        x = s.norm1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
-        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, head_dim, heads, sm_scale)
-        y = residual_add(s.o(o), y)
-        h = s.fc1(s.norm2(y)).cast(dtype.f32)
-        h = (h * (h * 1.702).sigmoid()).cast(y.dtype)
-        return residual_add(s.fc2(h), y)
-
-    return module(s, forward)
-
-def clip_encoder(c, banks, kv):
-    """CLIP-L pooled text encoder."""
-    s = struct(
-        embed = embed(c.clip_vocab, c.clip_hidden, dtype.bf16),
-        pos_embed = weight([c.clip_max_pos, c.clip_hidden], dtype.bf16),
-        layers = [
-            clip_layer(c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_eps, banks, kv)
-            for _ in range(c.clip_layers)
-        ],
-        final_norm = layernorm(c.clip_hidden, eps = c.clip_eps),
-    )
-
-    def forward(s, arm):
-        plan = ops.attn.plan(arm, c.clip_heads, c.clip_heads, c.clip_head_dim, None)
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, c.clip_max_pos)
-        y = residual_add(pos, s.embed(arm.tokens()))
-        for layer in s.layers:
-            y = layer(y, arm, plan)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
-
-def group_norm(ch, groups, eps):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups, eps):
-    """Causal 3D ResNet block with GroupNorm and replicate-padded 3x3x3 convolutions."""
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate")
-    shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 27, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 27, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, groups, eps):
-    """Causal 3D VAE mid block with per-frame spatial self-attention."""
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, groups, eps),
-        norm = group_norm(ch, groups, eps),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, groups, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        n = s.norm(h, grid, False)
-        o = ops.attn.voxel_over(s.q(n), s.k(n), s.v(n), grid, segment(frames = 1), sm_scale)
-        h = ops.elemwise.add(h, s.out(o))
-        return s.res1(h, grid)
 
     return module(s, forward)
 
@@ -486,7 +289,7 @@ def vae(c):
     for i, ch in enumerate(reversed(c.vae_blocks)):
         stage = []
         for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
             c_prev = ch
         up_res.append(stage)
         up_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -496,7 +299,7 @@ def vae(c):
     for i, ch in enumerate(c.vae_blocks):
         stage = []
         for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -505,7 +308,7 @@ def vae(c):
         quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.latent_ch, top, 27, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.vae_groups, c.eps),
+        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
         dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
@@ -513,7 +316,7 @@ def vae(c):
         enc_in = conv3d(3, c.vae_blocks[0], 27, dtype.bf16, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.vae_groups, c.eps),
+        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
         enc_norm = group_norm(top, c.vae_groups, c.eps),
         enc_out = conv3d(top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
     )
@@ -548,270 +351,119 @@ def vae(c):
 
     return module(s, forward)
 
-# Root model: HunyuanVideo 3D denoiser, Llama-3 8B + CLIP-L text encoders, and causal 3D VAE.
-
-def model(c, deploy):
-    if c.heads * c.head_dim != c.dim:
-        fail("plain MHA: heads * head_dim must equal dim")
-    banks = roles(deploy, "banks", exact = True).banks
-    s = struct(
-        dit = denoiser(c, banks),
-        te = llama_encoder(c, banks, dtype.bf16),
-        clip = clip_encoder(c, banks, dtype.bf16),
-        vae = vae(c),
-    )
-
-    def forward(s, inputs):
-        switch("reading", ["text", "clip", "denoise", "vae.decode", "vae.encode"])
-        switch("stream", ["context", "latents"])
-        switch("positions", ["computed", "given"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.te(reading("text"))
-        s.clip(reading("clip"))
-        s.dit(reading("denoise"))
-        s.vae(reading("vae.decode"), reading("vae.encode"))
-
-    return module(s, forward)
-
-# Domain metadata: 16-ch video latent space (4x temporal, 8x spatial) and shifted flow schedule.
-
-def generative(m):
-    c = m.spec
+def flow_pinned(c):
+    """The `c.steps` sigmas of the flow at shift `c.shift`."""
     n = max(c.steps, 1)
     pinned = []
     for i in range(n):
         sigma = 1.0 - float(i) / float(n)
         pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
-    return generation(
-        latent = latent_space(
-            channels = c.latent_ch,
-            spatial_compression = 8,
-            temporal_compression = 4,
-            first_frames = 1,
+    return pinned
+
+def hunyuan_video(c, kv = dtype.bf16):
+    """The HunyuanVideo model of dimensions `c`."""
+    if c.heads * c.head_dim != c.dim:
+        fail("plain MHA: heads * head_dim must equal dim")
+    s = struct(
+        dit = denoiser(c),
+        te = llama_encoder(c, kv),
+        clip = clip_encoder(
+            c.clip_vocab,
+            c.clip_hidden,
+            c.clip_heads,
+            c.clip_head_dim,
+            c.clip_inter,
+            c.clip_layers,
+            c.clip_max_pos,
+            c.clip_eps,
+            kv,
+            embed_dtype = dtype.bf16,
         ),
-        schedule = schedule(
-            "flow",
-            shift = f32(c.shift),
-            train_steps = 1000,
-            pinned_sigmas = pinned,
-        ),
+        vae = vae(c),
+        tokenizer = LLAMA3_TOKENIZER,
+        tokenizer_2 = CLIP_L_TOKENIZER,
     )
 
-# Checkpoints: Diffusers `HunyuanVideoPipeline` (`dit.`/`transformer.`/`""` +
-# `te.`/`text_encoder.` Llama-3 8B + `te2.`/`text_encoder_2.`/`clip.` CLIP-L +
-# `vae.` AutoencoderKLHunyuanVideo with `.conv.conv.{weight,bias}` causal 3D convs).
+    def forward(s, inputs):
+        switch("reading", ["text", "clip", "denoise", "vae.decode", "vae.encode", "schedule"])
+        switch("stream", ["context", "latents"])
+        switch("positions", ["computed", "given"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
+        s.te(reading("text"))
+        s.clip(reading("clip"))
+        s.dit(reading("denoise"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
 
-def checkpoints(m):
-    c = m.spec
+    return program(
+        s,
+        forward,
+        meta = {
+            "latent": {
+                "channels": c.latent_ch,
+                "spatial_compression": 8,
+                "temporal_compression": 4,
+                "first_frames": 1,
+            },
+        },
+    )
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # HunyuanVideo: a 13B 3D video MMDiT, 20 double- and 40 single-stream blocks,
+    # over Llama-3 8B and CLIP-L, with its causal 3D VAE.
+    "13b": struct(
+        layers = 32,
+        vocab = 128320,
+        dim = 3072,
+        heads = 24,
+        head_dim = 128,
+        inter = 12288,
+        latent_ch = 16,
+        patch_t = 1,
+        patch = 2,
+        text_dim = 4096,
+        pooled_in = 768,
+        refiner_layers = 2,
+        double_blocks = 20,
+        single_blocks = 40,
+        guidance_embeds = True,
+        rope_dims = [16, 56, 56, 0],
+        rope_theta = 256.0,
+        eps = 1e-6,
+        shift = 7.0,
+        steps = 50,
+        te_vocab = 128320,
+        te_hidden = 4096,
+        te_q_heads = 32,
+        te_kv_heads = 8,
+        te_head_dim = 128,
+        te_inter = 14336,
+        te_layers = 32,
+        te_theta = 500000.0,
+        te_eps = 1e-5,
+        clip_vocab = 49408,
+        clip_hidden = 768,
+        clip_heads = 12,
+        clip_head_dim = 64,
+        clip_inter = 3072,
+        clip_layers = 12,
+        clip_max_pos = 77,
+        clip_eps = 1e-5,
+        vae_blocks = [128, 256, 512, 512],
+        vae_layers_per_block = 2,
+        vae_groups = 32,
+        vae_scale = 0.476986,
+    ),
+}
 
-    def reordered(e, order, width, axis = 0):
-        return concat(axis, [e.slice(axis, i * width, width) for i in order])
+def config(size = "13b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides)
 
-    def read_mod(reads, proj, stem, order, width):
-        rows = lambda e: reordered(e, order, width)
-        reads.read_over(proj.w, stem + ".weight", rows)
-        reads.read_over(proj.bias, stem + ".bias", rows)
-
-    def slice_col(reads, w, name, start, length):
-        reads.read_over(w, name, lambda e: e.slice(1, start, length))
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
-
-    def conv_head(reads, cv, stem, rows_stored):
-        kernel = stem + ".weight"
-        natural = list(cv.w.shape)
-        natural[0] = rows_stored
-        rows = cv.w.shape[0]
-        reads.read_expr(cv.w, src(kernel).transmute(natural, stored(kernel)).slice(0, 0, rows))
-        bias = stem + ".bias"
-        held = stored(bias)
-        want = encoding(cv.bias.dtype)
-        head = cv.bias.name + ".head"
-        reads.push(tensor(head, src(bias).slice(0, 0, rows), held, shape = cv.bias.shape, internal = True))
-        reads.push(tensor(cv.bias.name, out(head) if want == held else out(head).cast(want), want, shape = cv.bias.shape))
-
-    def read_gn(reads, n, stem):
-        reads.read(n.w, stem + ".weight")
-        reads.read(n.bias, stem + ".bias")
-
-    def read_vae_resnet(reads, r, stem):
-        read_gn(reads, r.norm1, stem + ".norm1")
-        read_conv(reads, r.conv1, stem + ".conv1.conv")
-        read_gn(reads, r.norm2, stem + ".norm2")
-        read_conv(reads, r.conv2, stem + ".conv2.conv")
-        if r.shortcut != None:
-            read_conv(reads, r.shortcut, stem + ".conv_shortcut.conv")
-
-    def read_vae_mid(reads, mid, stem):
-        read_vae_resnet(reads, mid.res0, stem + ".resnets.0")
-        n = lambda s: stem + ".attentions.0." + s
-        read_gn(reads, mid.norm, n("group_norm"))
-        read_b(reads, mid.q, n("to_q"))
-        read_b(reads, mid.k, n("to_k"))
-        read_b(reads, mid.v, n("to_v"))
-        read_b(reads, mid.out, n("to_out.0"))
-        read_vae_resnet(reads, mid.res1, stem + ".resnets.1")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
-        conv_head(reads, v.quant_conv, at("quant_conv"), 2 * c.latent_ch)
-
-        read_conv(reads, v.dec_in, at("decoder.conv_in.conv"))
-        read_vae_mid(reads, v.dec_mid, at("decoder.mid_block"))
-        for i, (stage, upc) in enumerate(zip(v.dec_up_res, v.dec_up_conv)):
-            for r, block in enumerate(stage):
-                read_vae_resnet(reads, block, at("decoder.up_blocks.{}.resnets.{}".format(i, r)))
-            if upc != None:
-                read_conv(reads, upc, at("decoder.up_blocks.{}.upsamplers.0.conv.conv".format(i)))
-        read_gn(reads, v.dec_norm, at("decoder.conv_norm_out"))
-        read_conv(reads, v.dec_out, at("decoder.conv_out.conv"))
-
-        read_conv(reads, v.enc_in, at("encoder.conv_in.conv"))
-        for i, (stage, dnc) in enumerate(zip(v.enc_dn_res, v.enc_dn_conv)):
-            for r, block in enumerate(stage):
-                read_vae_resnet(reads, block, at("encoder.down_blocks.{}.resnets.{}".format(i, r)))
-            if dnc != None:
-                read_conv(reads, dnc, at("encoder.down_blocks.{}.downsamplers.0.conv.conv".format(i)))
-        read_vae_mid(reads, v.enc_mid, at("encoder.mid_block"))
-        read_gn(reads, v.enc_norm, at("encoder.conv_norm_out"))
-        read_conv(reads, v.enc_out, at("encoder.conv_out.conv"))
-
-    def read_llama(reads, te, p):
-        mp = p + ("model." if has(p + "model.embed_tokens.weight") else "")
-        reads.read(te.embed, mp + "embed_tokens.weight")
-        for l, w in enumerate(te.layers):
-            lp = "{}layers.{}.".format(mp, l)
-            reads.read(w.attn_norm.w, lp + "input_layernorm.weight")
-            reads.read(w.attn.q, lp + "self_attn.q_proj.weight")
-            reads.read(w.attn.k, lp + "self_attn.k_proj.weight")
-            reads.read(w.attn.v, lp + "self_attn.v_proj.weight")
-            reads.read(w.attn.o, lp + "self_attn.o_proj.weight")
-            reads.read(w.mlp_norm.w, lp + "post_attention_layernorm.weight")
-            reads.read(w.mlp.gate, lp + "mlp.gate_proj.weight")
-            reads.read(w.mlp.up, lp + "mlp.up_proj.weight")
-            reads.read(w.mlp.down, lp + "mlp.down_proj.weight")
-        reads.read(te.final_norm.w, mp + "norm.weight")
-
-    def read_clip(reads, clip, p):
-        reads.read(clip.embed, p + "text_model.embeddings.token_embedding.weight")
-        reads.read(clip.pos_embed, p + "text_model.embeddings.position_embedding.weight")
-        for l, w in enumerate(clip.layers):
-            bp = "{}text_model.encoder.layers.{}.".format(p, l)
-            read_gn(reads, w.norm1, bp + "layer_norm1")
-            read_b(reads, w.q, bp + "self_attn.q_proj")
-            read_b(reads, w.k, bp + "self_attn.k_proj")
-            read_b(reads, w.v, bp + "self_attn.v_proj")
-            read_b(reads, w.o, bp + "self_attn.out_proj")
-            read_gn(reads, w.norm2, bp + "layer_norm2")
-            read_b(reads, w.fc1, bp + "mlp.fc1")
-            read_b(reads, w.fc2, bp + "mlp.fc2")
-        read_gn(reads, clip.final_norm, p + "text_model.final_layer_norm")
-
-    def read_dit(reads, d, p):
-        dim = c.dim
-        x_w = p + "x_embedder.proj.weight"
-        reads.read_expr(d.x_embed.w, src(x_w).transmute(d.x_embed.w.shape, stored(x_w)))
-        reads.read(d.x_embed.bias, p + "x_embedder.proj.bias")
-
-        ce = p + "context_embedder."
-        read_b(reads, d.context_proj, ce + "proj_in")
-        read_b(reads, d.ref_t_embed.linear_1, ce + "time_text_embed.timestep_embedder.linear_1")
-        read_b(reads, d.ref_t_embed.linear_2, ce + "time_text_embed.timestep_embedder.linear_2")
-        read_b(reads, d.ref_vec_embed.linear_1, ce + "time_text_embed.text_embedder.linear_1")
-        read_b(reads, d.ref_vec_embed.linear_2, ce + "time_text_embed.text_embedder.linear_2")
-        for i, rb in enumerate(d.refiner):
-            rp = "{}token_refiner.refiner_blocks.{}.".format(ce, i)
-            read_gn(reads, rb.norm1, rp + "norm1")
-            read_b(reads, rb.q, rp + "attn.to_q")
-            read_b(reads, rb.k, rp + "attn.to_k")
-            read_b(reads, rb.v, rp + "attn.to_v")
-            read_b(reads, rb.out, rp + "attn.to_out.0")
-            read_gn(reads, rb.norm2, rp + "norm2")
-            read_b(reads, rb.ff_in, rp + "ff.net.0.proj")
-            read_b(reads, rb.ff_out, rp + "ff.net.2")
-            read_b(reads, rb.norm_out, rp + "norm_out.linear")
-
-        read_b(reads, d.t_embed.linear_1, p + "time_text_embed.timestep_embedder.linear_1")
-        read_b(reads, d.t_embed.linear_2, p + "time_text_embed.timestep_embedder.linear_2")
-        read_b(reads, d.vec_embed.linear_1, p + "time_text_embed.text_embedder.linear_1")
-        read_b(reads, d.vec_embed.linear_2, p + "time_text_embed.text_embedder.linear_2")
-        if d.g_embed != None:
-            read_b(reads, d.g_embed.linear_1, p + "time_text_embed.guidance_embedder.linear_1")
-            read_b(reads, d.g_embed.linear_2, p + "time_text_embed.guidance_embedder.linear_2")
-
-        for i, b in enumerate(d.double):
-            bp = "{}transformer_blocks.{}.".format(p, i)
-            read_mod(reads, b.vid.mod, bp + "norm1.linear", [1, 0, 2, 4, 3, 5], dim)
-            read_b(reads, b.vid.q, bp + "attn.to_q")
-            read_b(reads, b.vid.k, bp + "attn.to_k")
-            read_b(reads, b.vid.v, bp + "attn.to_v")
-            reads.read(b.vid.q_norm.w, bp + "attn.norm_q.weight")
-            reads.read(b.vid.k_norm.w, bp + "attn.norm_k.weight")
-            read_b(reads, b.vid.out, bp + "attn.to_out.0")
-            read_b(reads, b.vid.ff_in, bp + "ff.net.0.proj")
-            read_b(reads, b.vid.ff_out, bp + "ff.net.2")
-
-            read_mod(reads, b.txt.mod, bp + "norm1_context.linear", [1, 0, 2, 4, 3, 5], dim)
-            read_b(reads, b.txt.q, bp + "attn.add_q_proj")
-            read_b(reads, b.txt.k, bp + "attn.add_k_proj")
-            read_b(reads, b.txt.v, bp + "attn.add_v_proj")
-            reads.read(b.txt.q_norm.w, bp + "attn.norm_added_q.weight")
-            reads.read(b.txt.k_norm.w, bp + "attn.norm_added_k.weight")
-            read_b(reads, b.txt.out, bp + "attn.to_add_out")
-            read_b(reads, b.txt.ff_in, bp + "ff_context.net.0.proj")
-            read_b(reads, b.txt.ff_out, bp + "ff_context.net.2")
-
-        for i, b in enumerate(d.single):
-            bp = "{}single_transformer_blocks.{}.".format(p, i)
-            read_mod(reads, b.mod, bp + "norm.linear", [1, 0, 2], dim)
-            read_b(reads, b.q, bp + "attn.to_q")
-            read_b(reads, b.k, bp + "attn.to_k")
-            read_b(reads, b.v, bp + "attn.to_v")
-            reads.read(b.q_norm.w, bp + "attn.norm_q.weight")
-            reads.read(b.k_norm.w, bp + "attn.norm_k.weight")
-            read_b(reads, b.mlp_in, bp + "proj_mlp")
-            slice_col(reads, b.out_attn.w, bp + "proj_out.weight", 0, dim)
-            reads.read(b.out_attn.bias, bp + "proj_out.bias")
-            slice_col(reads, b.out_mlp, bp + "proj_out.weight", dim, c.inter)
-
-        read_b(reads, d.norm_out, p + "norm_out.linear")
-        read_b(reads, d.proj_out, p + "proj_out")
-
-    def read(reads, m):
-        if has("dit.context_embedder.proj_in.weight"):
-            p = "dit."
-        elif has("transformer.context_embedder.proj_in.weight"):
-            p = "transformer."
-        else:
-            p = ""
-        read_dit(reads, m.dit, p)
-        for tp in ["te.", "text_encoder."]:
-            if has(tp + "embed_tokens.weight") or has(tp + "model.embed_tokens.weight"):
-                read_llama(reads, m.te, tp)
-                break
-        for cp in ["te2.", "text_encoder_2.", "clip."]:
-            if has(cp + "text_model.embeddings.token_embedding.weight"):
-                read_clip(reads, m.clip, cp)
-                break
-        if has_prefix("vae."):
-            read_vae(reads, m.vae)
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: (
-                has("dit.context_embedder.proj_in.weight")
-                or has("transformer.context_embedder.proj_in.weight")
-                or has("context_embedder.proj_in.weight")
-            ),
-            extra = read,
-        ),
-    ]
+def model(size = "13b", kv_dtype = None, **overrides):
+    """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
+    return hunyuan_video(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

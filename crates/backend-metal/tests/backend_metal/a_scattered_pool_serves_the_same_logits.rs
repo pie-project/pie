@@ -42,26 +42,6 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     writer.finish().expect("the fixture finishes");
 }
 
-/// The same planes as a serving artifact stamped for `trace`'s Metal
-/// deployment: the file a deployed model loads warm, out of its mapping.
-pub(super) fn write_serving(path: &Path, trace: &Trace) {
-    use checkpoint::file::emit::{self, Object};
-    let planes = seeded(trace);
-    let objects: Vec<Object<'_>> = planes
-        .iter()
-        .map(|(name, shape, leaf, bytes)| Object::leaf(name, shape.clone(), *leaf, bytes))
-        .collect();
-    emit::write(
-        path,
-        &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
-        &std::collections::BTreeMap::new(),
-        16384,
-        &objects,
-        |object, plane, _| panic!("{object}/{plane} is not streamed here"),
-    )
-    .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
-}
-
 /// `trace`'s checkpoint planes seeded by name, by name.
 pub(super) fn seeded(trace: &Trace) -> Vec<(String, Vec<u64>, ztensor::Leaf, Vec<u8>)> {
     let mut out = Vec::new();
@@ -179,64 +159,6 @@ fn packed(dtype: Dtype) -> bool {
     )
 }
 
-/// The fixture of catalog deployment `name` (listed, or spelled): a
-/// deployment with packed planes loads from a serving artifact alone, which
-/// the test kit's import writes from the seeded floats (a load converts
-/// nothing).
-pub(super) fn deployed_fixture(name: &str) -> Fixture {
-    let trace = poem_compiler::catalog::deployment(name)
-        .cloned()
-        .or_else(|| poem_compiler::catalog::repository().parse(name))
-        .unwrap_or_else(|| panic!("no package spells `{name}`"))
-        .trace(Platform::Metal);
-    deployed_fixture_of(trace, name)
-}
-
-/// [`deployed_fixture`] of `trace`, its files written under `name`.
-pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
-    let encoded = trace.params.iter().any(|param| packed(param.dtype));
-    if !encoded {
-        return fixture_from(trace, name);
-    }
-    let (dir, owned) = fixture_dir();
-    let floats = dir.join(format!("{name}.floats.zt"));
-    if !floats.exists() {
-        write_checkpoint(&floats, &trace);
-    }
-    let source = ztensor::Source::open(&floats).expect("the seeded floats open");
-    let imported = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
-        .expect("the seeded floats are read by the plan's own names");
-    drop(source);
-    let container = dir.join(format!("{name}.serving.zt"));
-    if !container.exists() {
-        let tiled: Vec<&str> = trace
-            .params
-            .iter()
-            .filter(|param| param.dtype == Dtype::U4g64tiled)
-            .map(|param| param.name.as_str())
-            .collect();
-        checkpoint::testkit::artifact::import(
-            &floats,
-            &imported,
-            &checkpoint::serving::Stamp::of(trace.platform.backend(), &trace.name),
-            &tiled,
-            &container,
-        )
-        .unwrap_or_else(|why| panic!("{name} imports: {why}"));
-    }
-    // The load reads the artifact's planes as stored.
-    let source = ztensor::Source::open(&container).expect("the artifact opens");
-    let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
-        .expect("the artifact is read by the plan's own names");
-    drop(source);
-    Fixture {
-        trace,
-        contract,
-        container,
-        _owned: owned,
-    }
-}
-
 /// Where a fixture's files go: a directory of its own under the temp dir,
 /// removed when its [`Owned`] is dropped, passing or failing -- or by the
 /// panic that cuts the fixture short before there is one (a checkpoint the
@@ -278,14 +200,12 @@ fn fixture(model: &str) -> Fixture {
 
 /// The model's fixture, cut to `layers` where stated.
 pub(super) fn fixture_of(model: &str, layers: Option<u32>) -> Fixture {
-    let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
     let deploy = poem::star::Deploy {
         layers,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    let trace = package
-        .trace(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
+    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{model}` traces: {}", why.0));
     fixture_from(trace, &format!("{model}-{}", layers.unwrap_or(0)))
 }
 
@@ -305,19 +225,6 @@ pub(super) fn fixture_from(trace: Trace, name: &str) -> Fixture {
         contract,
         container,
         _owned: owned,
-    }
-}
-
-impl Fixture {
-    /// A fixture serving `trace` off a checkpoint someone else made, read
-    /// through `contract`.
-    pub(super) fn over(trace: Trace, contract: ModelContract, container: PathBuf) -> Fixture {
-        Fixture {
-            trace,
-            contract,
-            container,
-            _owned: Owned(None),
-        }
     }
 }
 
@@ -417,7 +324,6 @@ pub(super) struct Load {
     pub(super) context: u32,
     pub(super) slots: u32,
     pub(super) kv_budget: Option<u64>,
-    pub(super) allowance: engine::Allowance,
     pub(super) runahead: engine::runahead::Runahead,
     pub(super) residency: backend_metal::ResidencyPlan,
     pub(super) profiles: Option<PathBuf>,
@@ -432,7 +338,6 @@ impl Default for Load {
             context: CONTEXT,
             slots: SEATS,
             kv_budget: None,
-            allowance: engine::Allowance::WHOLE,
             runahead: engine::runahead::Runahead::F1,
             residency: backend_metal::ResidencyPlan::default(),
             profiles: None,
@@ -444,18 +349,10 @@ impl Default for Load {
 impl Load {
     /// `fixture` loaded under these settings.
     pub(super) fn boot(self, fixture: &Fixture) -> backend_metal::Result<Shell> {
-        self.boot_from(fixture, &fixture.container)
-    }
-
-    pub(super) fn boot_from(
-        self,
-        fixture: &Fixture,
-        checkpoint: &Path,
-    ) -> backend_metal::Result<Shell> {
         Shell::load(Boot {
             trace: fixture.trace.clone(),
             contract: &fixture.contract,
-            checkpoint,
+            checkpoint: &fixture.container,
             budget: self.budget,
             patches: None,
             voxels: None,
@@ -465,7 +362,7 @@ impl Load {
             context_fits: false,
             slots: self.slots,
             kv_budget: self.kv_budget,
-            allowance: self.allowance,
+            allowance: engine::Allowance::WHOLE,
             runahead: self.runahead,
             residency: self.residency,
             profiles: self.profiles,
@@ -473,26 +370,6 @@ impl Load {
             measure: self.measure,
         })
     }
-}
-
-pub(super) fn comparison_pool_budget() -> u64 {
-    u64::try_from(backend_metal::Context::host_room().expect("the device's available room"))
-        .expect("the device has free memory")
-        / 2
-}
-
-pub(super) fn match_pool(load: impl Fn(u64) -> Shell, budget: u64, target: u32) -> Shell {
-    let mut shell = load(budget);
-    let layout = shell.pool_layout();
-    if target != layout.total_chunks {
-        let delta = i64::from(target) - i64::from(layout.total_chunks);
-        let bytes = layout.chunk_bytes as i64;
-        drop(shell);
-        shell = load(budget.checked_add_signed(delta * bytes).unwrap());
-    }
-    let actual = shell.pool_layout().total_chunks;
-    assert_eq!(actual, target, "matched pool size");
-    shell
 }
 
 pub(super) fn word(trace: &Trace, rows: u32) -> u64 {
@@ -837,10 +714,8 @@ fn check_placed(
 ) -> Vec<Vec<f32>> {
     let fixture = fixture(model);
     const STEPS: usize = 12;
-    let budget = spread
-        .as_ref()
-        .map_or_else(comparison_pool_budget, |spread| spread.kv_budget);
-    let load = |budget| {
+    let kv_budget = spread.as_ref().map(|spread| spread.kv_budget);
+    let load = |fixture: &Fixture| {
         let residency = backend_metal::ResidencyPlan::default();
         Load {
             residency: match chunk {
@@ -848,10 +723,10 @@ fn check_placed(
                 None => residency,
             },
             profiles: Some(profiles.path()),
-            kv_budget: Some(budget),
+            kv_budget,
             ..Load::default()
         }
-        .boot(&fixture)
+        .boot(fixture)
         .and_then(|mut shell| shell.raise_whole().map(|()| shell))
         .unwrap_or_else(|why| panic!("the shell loads: {why}"))
     };
@@ -859,12 +734,12 @@ fn check_placed(
     // the pool's in one: the second starts at segment `above`.
     let (_over, above) = match &spread {
         Some(spread) => {
-            let facts = load(budget).pool_chunk_facts();
+            let facts = load(&fixture).pool_chunk_facts();
             let per = facts.segments.max.div_ceil(spread.buffers);
             let over = OverBuffers::segments(
                 u64::from(per) * u64::from(facts.segment_chunks) * facts.chunk_bytes,
             );
-            let facts = load(budget).pool_chunk_facts();
+            let facts = load(&fixture).pool_chunk_facts();
             let buffers = facts.total_chunks.div_ceil(per * facts.segment_chunks);
             assert!(
                 (2..=spread.buffers).contains(&buffers),
@@ -875,7 +750,7 @@ fn check_placed(
         None => (None, 0),
     };
 
-    let mut shell = load(budget);
+    let mut shell = load(&fixture);
     let facts = shell.pool_chunk_facts();
     facts.validate().expect("the facts hang together");
     assert!(facts.shapes.iter().all(|s| s.pinned.is_none()));
@@ -892,7 +767,7 @@ fn check_placed(
 
     // Scattered over a segment of their own above the seats' runs, then
     // evacuated below it and that segment given back, mid-decode.
-    let mut shell = match_pool(load, budget, facts.total_chunks);
+    let mut shell = load(&fixture);
     let facts = shell.pool_chunk_facts();
     let layout = shell.pool_layout();
     let segment = facts.segment_chunks;
@@ -973,7 +848,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen3-micro-text", "qwen35-tiny"] {
+    for model in ["qwen3(layers=2,size=0p6b)", "qwen35(layers=4,size=d0p8b)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -1040,19 +915,19 @@ fn a_refused_evacuation_moves_nothing() {
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen3-micro-text", false);
+    check("qwen3(layers=2,size=0p6b)", false);
 }
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l1", false);
+    check("gemma4(layers=1,size=e4b,vision=false)", false);
 }
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35-tiny", true);
+    check("qwen35(layers=4,size=d0p8b)", true);
 }
 
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
@@ -1088,8 +963,8 @@ fn a_pool_over_buffers_serves_the_same_logits() {
         return;
     }
     let _over = OverBuffers::cap();
-    check("qwen3-micro-text", false);
-    check("qwen35-tiny", true);
+    check("qwen3(layers=2,size=0p6b)", false);
+    check("qwen35(layers=4,size=d0p8b)", true);
 }
 
 /// The range over four buffers or fewer, every buffer past the first reached
@@ -1105,10 +980,10 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         return;
     }
     for (model, hybrid) in [
-        ("qwen3-micro-text", false),
-        ("qwen35-tiny", true),
-        ("lfm25-24b-a2b-mini", true),
-        ("nemotron3-nano-mini", true),
+        ("qwen3(layers=2,size=0p6b)", false),
+        ("qwen35(layers=4,size=d0p8b)", true),
+        ("lfm2_moe(layers=5,size=24b_a2b)", true),
+        ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
         for buffers in [2, 4] {
             check_placed(
@@ -1137,7 +1012,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "qwen35-tiny";
+    let model = "qwen35(layers=4,size=d0p8b)";
     const CHUNK: u64 = 256 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()
@@ -1170,7 +1045,7 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let name = "qwen38-flash-next-mini-bf16-kv-bf16";
+    let name = "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16";
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);

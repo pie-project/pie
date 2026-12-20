@@ -266,6 +266,11 @@ impl Run<'_> {
                     poem_ir::UnaryOp::Tanh => f.tanh(xf),
                     poem_ir::UnaryOp::Erf => f.erf(xf)?,
                     poem_ir::UnaryOp::Floor => f.floor(xf),
+                    // No StableHLO lowering computes an arctangent yet:
+                    // refused by name.
+                    poem_ir::UnaryOp::Atan => {
+                        return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
+                    }
                     poem_ir::UnaryOp::Neg => f.neg(xf),
                     poem_ir::UnaryOp::Abs => f.abs(xf),
                     poem_ir::UnaryOp::Sign => f.sign(xf),
@@ -595,102 +600,24 @@ impl Run<'_> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
-                        form: MropeForm::Interleaved,
+                        form,
                         rotary_dim,
                         ..
                     },
                 ..
             } => crate::lower::lower(self.ctx(), |l| {
+                let turn = match form {
+                    MropeForm::Interleaved => elemwise::rope_mrope::interleaved,
+                    MropeForm::Blocked => elemwise::rope_mrope::blocked,
+                    MropeForm::Split => elemwise::rope_mrope::split,
+                    MropeForm::Sections => elemwise::rope_mrope::sections,
+                };
                 let q_v = l.read(self.tensor(*q))?;
                 let k_v = l.read(self.tensor(*k))?;
                 let positions_v = l.read(self.tensor(*positions))?;
                 let o_q = self.tensor(*q);
                 let o_k = self.tensor(*k);
-                let vs = elemwise::rope_mrope::interleaved(
-                    l.f(),
-                    q_v,
-                    k_v,
-                    positions_v,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )?;
-                if let Some(v) = vs[0] {
-                    l.land(o_q, v)?;
-                }
-                if let Some(v) = vs[1] {
-                    l.land(o_k, v)?;
-                }
-                Ok(())
-            }),
-
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Split,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let q_v = l.read(self.tensor(*q))?;
-                let k_v = l.read(self.tensor(*k))?;
-                let positions_v = l.read(self.tensor(*positions))?;
-                let o_q = self.tensor(*q);
-                let o_k = self.tensor(*k);
-                let vs = elemwise::rope_mrope::split(
-                    l.f(),
-                    q_v,
-                    k_v,
-                    positions_v,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )?;
-                if let Some(v) = vs[0] {
-                    l.land(o_q, v)?;
-                }
-                if let Some(v) = vs[1] {
-                    l.land(o_k, v)?;
-                }
-                Ok(())
-            }),
-
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Blocked,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => crate::lower::lower(self.ctx(), |l| {
-                let q_v = l.read(self.tensor(*q))?;
-                let k_v = l.read(self.tensor(*k))?;
-                let positions_v = l.read(self.tensor(*positions))?;
-                let o_q = self.tensor(*q);
-                let o_k = self.tensor(*k);
-                let vs = elemwise::rope_mrope::blocked(
+                let vs = turn(
                     l.f(),
                     q_v,
                     k_v,

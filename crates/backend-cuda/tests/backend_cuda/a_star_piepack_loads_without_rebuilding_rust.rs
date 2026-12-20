@@ -4,10 +4,10 @@
 //! 1. Evaluates a drop-in user `patterns/*.star` + `cuda/optim.star` folder via
 //!    [`poem_compiler::kernels::overlay_user_dir`] (the exact loader `$PIE_HOME/kernels/`
 //!    runs at native startup, with zero `.piepack` binary format and zero Rust rebuilds).
-//! 2. Verifies Pattern-by-Tracing binds canonical `BoundCall` covers on `qwen3-micro-text`,
+//! 2. Verifies Pattern-by-Tracing binds canonical `BoundCall` covers on `qwen3(layers=2,size=0p6b)`,
 //!    infers `ExecCapability::CaptureSafe` vs `ExecCapability::EagerOnly` from `abi`,
 //!    and updates `plan_consensus_digest`.
-//! 3. Runs live-GPU inference on `qwen3-micro-text` comparing primitive (`fuse_chains = false`,
+//! 3. Runs live-GPU inference on `qwen3(layers=2,size=0p6b)` comparing primitive (`fuse_chains = false`,
 //!    `synth_regions = false`) baseline vs `.star`-catalog `fused.residual_add_rmsnorm` with
 //!    CUDA Graphs armed, verifying exact logit parity within bf16 tolerance.
 
@@ -120,8 +120,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_star_piepack_loads_without_rebuilding_rust() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -158,7 +157,7 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
     assert_eq!(eager_spec.abi.infer_capability(), ExecCapability::EagerOnly);
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -191,7 +190,7 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         .count();
     assert!(
         custom_covers > 0,
-        "Pattern-by-Tracing overlay must match custom.star_residual_rmsnorm on qwen3-micro-text"
+        "Pattern-by-Tracing overlay must match custom.star_residual_rmsnorm on qwen3(layers=2,size=0p6b)"
     );
     let overlaid_digest = plan_consensus_digest(&overlaid_fused, &overlaid_cat.specs);
     assert_ne!(
@@ -199,7 +198,7 @@ fn a_star_piepack_loads_without_rebuilding_rust() {
         "plan consensus digest must change when user .star overlay supersedes built-in covers"
     );
 
-    // 2. Live-GPU verification on `qwen3-micro-text`: primitive baseline vs static `.star`
+    // 2. Live-GPU verification on `qwen3(layers=2,size=0p6b)`: primitive baseline vs static `.star`
     //    catalog (`fused.residual_add_rmsnorm` active, CUDA Graphs armed).
     let container = dir.join("model.zt");
     write_checkpoint(&container, &base_trace);

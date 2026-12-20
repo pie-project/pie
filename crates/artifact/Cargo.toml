@@ -1,0 +1,35 @@
+[package]
+name = "pie-artifact"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+authors = ["In Gim <in.gim@yale.edu>"]
+description = "What serves a checkpoint: the model entries shipped and overlaid, the entry a checkpoint is read by, and the tokenizers its program states."
+license = "Apache-2.0"
+repository = "https://github.com/pie-project/pie"
+
+[lib]
+name = "artifact"
+
+[dependencies]
+anyhow = "1.0"
+checkpoint = { path = "../checkpoint", default-features = false }
+poem = { package = "pie-poem", path = "../poem" }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+tokenizer = { path = "../tokenizer" }
+toml = "1.1"
+tracing = "0.1.44"
+ztensor = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Finds what `share/pie` holds (`paths::share_dirs`).
+daemon = { path = "../daemon", default-features = false }
+
+[dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
+serde_json = "1.0"
+tempfile = "3"
+
+[lints]
+workspace = true

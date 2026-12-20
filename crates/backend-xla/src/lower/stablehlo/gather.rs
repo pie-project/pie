@@ -1079,7 +1079,8 @@ pub fn pixels(
 }
 
 /// Position-table taps for each patch: bilinear over its image's grid
-/// stretched onto a `side x side` table (4 taps), or axes (2 unit taps).
+/// stretched onto a `side x side` table or sampled at its patches' centres
+/// (4 taps), or axes (2 unit taps).
 #[allow(clippy::too_many_arguments)]
 ///
 /// `grids` and `segments` are the planes' shapes; their values are read only
@@ -1151,8 +1152,8 @@ pub fn grid_taps(
         let gh = f.reshape(gh, &[n])?;
         let gw = f.slice_axis(g, 1, 2, 3)?;
         let gw = f.reshape(gw, &[n])?;
-        let (ht, hw) = axis_taps(f, row, gh, side)?;
-        let (wt, ww) = axis_taps(f, col, gw, side)?;
+        let (ht, hw) = axis_taps(f, row, gh, side, planes.centered)?;
+        let (wt, ww) = axis_taps(f, col, gw, side, planes.centered)?;
         let stride = f.const_i(Elem::I32, side, &[n]);
         let (mut id_cols, mut w_cols) = (Vec::new(), Vec::new());
         for a in 0..2 {
@@ -1185,30 +1186,45 @@ pub fn grid_taps(
 }
 
 /// The planes a bilinear [`grid_taps`] reads: each image's grid and the
-/// images' segment bounds.
+/// images' segment bounds; `centered`, the table sampled at the patches'
+/// centres, a tap off it weighing nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Bilinear {
     pub grids: Operand,
     pub segments: Operand,
+    pub centered: bool,
 }
 
 /// The two bilinear taps of `index` on a `size`-long axis stretched onto
-/// `side`: `(taps, weights)`, `[n]` each.
+/// `side`, or where `centered` sampled at its centre (`(index + 0.5) · side
+/// / size - 0.5`, a tap off the table weighing nothing): `(taps, weights)`,
+/// `[n]` each.
 fn axis_taps(
     f: &mut Func,
     index: Val,
     size: Val,
     side: i64,
+    centered: bool,
 ) -> Result<([Val; 2], [Val; 2]), Error> {
     let n = f.dims(index)[0];
     let one_i = f.const_i(Elem::I32, 1, &[n]);
-    let span = f.sub(size, one_i)?;
-    let span = f.max(span, one_i)?;
-    let span = f.convert(span, Elem::F32);
     let i = f.convert(index, Elem::F32);
-    let reach = f.const_f(Elem::F32, (side - 1) as f64, &[n]);
-    let src = f.mul(i, reach)?;
-    let src = f.div(src, span)?;
+    let src = if centered {
+        let size = f.convert(size, Elem::F32);
+        let half = f.const_f(Elem::F32, 0.5, &[n]);
+        let width = f.const_f(Elem::F32, side as f64, &[n]);
+        let src = f.add(i, half)?;
+        let src = f.mul(src, width)?;
+        let src = f.div(src, size)?;
+        f.sub(src, half)?
+    } else {
+        let span = f.sub(size, one_i)?;
+        let span = f.max(span, one_i)?;
+        let span = f.convert(span, Elem::F32);
+        let reach = f.const_f(Elem::F32, (side - 1) as f64, &[n]);
+        let src = f.mul(i, reach)?;
+        f.div(src, span)?
+    };
     let fl = f.floor(src);
     let base = f.convert(fl, Elem::I32);
     let frac = f.sub(src, fl)?;
@@ -1226,7 +1242,17 @@ fn axis_taps(
         let d = f.sub(frac, kf)?;
         let d = f.abs(d);
         let w = f.sub(one, d)?;
-        weights[t as usize] = f.max(w, zero)?;
+        let w = f.max(w, zero)?;
+        weights[t as usize] = if centered {
+            let first = f.const_i(Elem::I32, 0, &[n]);
+            let last = f.const_i(Elem::I32, side - 1, &[n]);
+            let above = f.compare(Cmp::Ge, tap, first)?;
+            let below = f.compare(Cmp::Le, tap, last)?;
+            let on = f.and(above, below)?;
+            f.select(on, w, zero)?
+        } else {
+            w
+        };
     }
     Ok((taps, weights))
 }

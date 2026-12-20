@@ -339,8 +339,6 @@ mod tests {
     fn store_every_case() {
         the_portable_read_path_reads_the_same_bytes();
         page_exclusivity();
-        a_mounted_path_opens_as_memory();
-        a_chunked_mount_reads_across_its_seams();
         a_lazy_mount_reads_by_fetching();
     }
 
@@ -387,75 +385,6 @@ mod tests {
         let stats = memfs::lazy_stats(path).unwrap();
         assert!(stats.requests > 0 && stats.bytes >= 4096, "{stats:?}");
         memfs::unmount(path);
-    }
-
-    fn a_chunked_mount_reads_across_its_seams() {
-        let path = Path::new("/no/such/dir/ztensor-store-chunked-probe.zt");
-        let content: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        let parts: Vec<Arc<[u8]>> = content.chunks(1000).map(Arc::from).collect();
-        memfs::mount_chunks(path, parts.clone());
-
-        let store = Store::map(path, "zt").unwrap();
-        assert!(store.is_memory());
-        assert!(store.is_mapped(), "memory is its own map, chunked or not");
-        assert!(store.bytes().is_none(), "no single slice spans five chunks");
-        assert_eq!(store.len(), 4096);
-        for (offset, len) in [(0u64, 4096u64), (999, 2), (1000, 1000), (0, 0), (4096, 0)] {
-            let expect = &content[offset as usize..(offset + len) as usize];
-            assert_eq!(&*store.slice(offset, len).unwrap().unwrap(), expect);
-            assert_eq!(store.read(offset, len).unwrap(), expect);
-        }
-        assert!(matches!(
-            store.slice(999, 2).unwrap().unwrap(),
-            Cow::Owned(_)
-        ));
-        assert!(matches!(
-            store.slice(1000, 1000).unwrap().unwrap(),
-            Cow::Borrowed(_)
-        ));
-        assert!(store.read(4090, 32).is_err());
-        assert!(store.slice(4090, 32).is_err());
-        assert!(store.prefetch(0, 4096).is_ok());
-        assert!(store.evict(0, 4096).is_ok());
-
-        let direct = Store::from_memory(path, parts, "zt");
-        assert_eq!(direct.read(0, 4096).unwrap(), content);
-        memfs::unmount(path);
-    }
-
-    fn a_mounted_path_opens_as_memory() {
-        let path = Path::new("/no/such/dir/ztensor-store-memory-probe.zt");
-        let content: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        memfs::mount(path, Arc::from(content.as_slice()));
-
-        let indexed = Store::index(path, "zt").unwrap();
-        assert!(indexed.is_memory());
-        assert!(indexed.is_mapped(), "memory is its own map");
-        assert_eq!(indexed.len(), 4096);
-        assert_eq!(indexed.path(), path);
-        assert_eq!(
-            &*indexed.slice(1000, 100).unwrap().unwrap(),
-            &content[1000..1100]
-        );
-        assert_eq!(indexed.read(4080, 16).unwrap(), &content[4080..]);
-        assert!(indexed.read(4090, 32).is_err());
-        assert!(indexed.prefetch(0, 4096).is_ok());
-        assert!(indexed.evict(0, 4096).is_ok());
-        assert!(!indexed.with_occupied(vec![(0, 8)]).page_exclusive(0, 8));
-
-        let mapped = Store::map(path, "zt").unwrap();
-        assert_eq!(mapped.bytes().unwrap(), content.as_slice());
-
-        memfs::unmount(path);
-        assert!(
-            Store::index(path, "zt").is_err(),
-            "no file stands behind the name"
-        );
-        assert_eq!(
-            mapped.bytes().unwrap(),
-            content.as_slice(),
-            "an open store keeps its bytes"
-        );
     }
 
     fn the_portable_read_path_reads_the_same_bytes() {

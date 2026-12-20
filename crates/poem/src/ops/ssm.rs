@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compat::ssm::gdn_gates;
 use super::*;
 
@@ -115,6 +116,7 @@ pub fn dyn_conv(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn gated_delta(
     qkv: &Value,
     z: &Value,
@@ -124,6 +126,22 @@ pub fn gated_delta(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+) -> Value {
+    gated_delta_product(qkv, z, gates, state, k_heads, v_heads, k_dim, v_dim, 1)
+}
+
+/// [`gated_delta`] of `householder` updates a row (Gated DeltaProduct).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_product(
+    qkv: &Value,
+    z: &Value,
+    gates: &Value,
+    state: ValueId,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    householder: u32,
 ) -> Value {
     let r = qkv.rec();
     let width = u64::from(v_heads) * u64::from(v_dim);
@@ -138,6 +156,7 @@ pub fn gated_delta(
             v_heads,
             k_dim,
             v_dim,
+            householder,
             y: y.id(),
         },
         &[qkv, z, gates],
@@ -145,6 +164,7 @@ pub fn gated_delta(
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn kda(
     mixed: &Value,
     f: &Value,

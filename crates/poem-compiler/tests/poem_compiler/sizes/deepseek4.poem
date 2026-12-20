@@ -1,0 +1,19 @@
+# DeepSeek-V4.1-Flash's miniature, the tests' own: source layers
+# 0,1,2,3,20,21,24,25 of the release, so every layer kind is present once
+# (its decoder and its DSpark stages among them), with 16 of the 384 experts
+# and an Engram table hashed at base 20 000 instead of 16 000 000.
+SIZES["v4p1_flash_mini"] = sized(
+    "DeepSeek-V4",
+    SIZES,
+    "v4p1_flash",
+    layers = 8,
+    experts = 16,
+    ratios = [0, 0, 2, 2, 1, 1, 1, 1],
+    kv_sources = [2, 4],
+    index_sources = [2, 4, 6],
+    engram_layers = [1],
+    engram_base_vocab = 20000,
+    decoder = 4,
+    dspark_targets = [5, 6, 7],
+    dspark_experts = 16,
+)

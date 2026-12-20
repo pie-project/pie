@@ -1,7 +1,8 @@
 use super::*;
+use crate::floor::Staged;
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -59,7 +60,7 @@ pub fn add_bias(ctx: &Ctx, bias: Tensor, out: &mut Tensor) -> Result<(), Error> 
 const ACTIVATION_UNIT: &str = "elemwise/pointwise.hip";
 
 /// Fills every element of `y` with `value` (cast from `f32` to `y.dtype`).
-pub fn fill(ctx: &Ctx, value: f32, y: &mut Tensor) -> Result<(), Error> {
+pub fn fill(ctx: &Ctx, value: f32, y: &mut Tensor, staged: Staged) -> Result<(), Error> {
     const OP: &str = "elemwise.fill";
     let t = dtype_dispatch!(OP, y.dtype, {
         F32 => "float",
@@ -82,13 +83,14 @@ pub fn fill(ctx: &Ctx, value: f32, y: &mut Tensor) -> Result<(), Error> {
             value.arg(),
             sweep.count(),
             stated(OP, y.width)?.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.fan.arg(),
         ],
     )
 }
 
 /// Writes the column index `0..y.width` into every row of `y`.
-pub fn iota(ctx: &Ctx, y: &mut Tensor) -> Result<(), Error> {
+pub fn iota(ctx: &Ctx, y: &mut Tensor, staged: Staged) -> Result<(), Error> {
     const OP: &str = "elemwise.iota";
     let t = dtype_dispatch!(OP, y.dtype, {
         F32 => "float",
@@ -110,7 +112,8 @@ pub fn iota(ctx: &Ctx, y: &mut Tensor) -> Result<(), Error> {
             y.arg(),
             sweep.count(),
             stated(OP, y.width)?.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.fan.arg(),
         ],
     )
 }
@@ -332,6 +335,7 @@ pub fn floor_binary(
     y_is_weight: bool,
     z: &mut Tensor,
     op_code: u32,
+    staged: Staged,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.binary";
     let (Some(x_dt), Some(y_dt), Some(z_dt)) = (
@@ -364,12 +368,14 @@ pub fn floor_binary(
             z.rows.arg(),
             z.width.arg(),
             op_code.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }
 
-pub fn floor_cast(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
+pub fn floor_cast(ctx: &Ctx, x: Tensor, y: &mut Tensor, staged: Staged) -> Result<(), Error> {
     const OP: &str = "elemwise.cast";
     let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
         return Err(Error::Unsupported { op: OP });
@@ -388,12 +394,20 @@ pub fn floor_cast(ctx: &Ctx, x: Tensor, y: &mut Tensor) -> Result<(), Error> {
             y_dt.arg(),
             y.rows.arg(),
             y.width.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }
 
-pub fn floor_unary(ctx: &Ctx, x: Tensor, y: &mut Tensor, op_code: u32) -> Result<(), Error> {
+pub fn floor_unary(
+    ctx: &Ctx,
+    x: Tensor,
+    y: &mut Tensor,
+    op_code: u32,
+    staged: Staged,
+) -> Result<(), Error> {
     const OP: &str = "elemwise.unary";
     let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
         return Err(Error::Unsupported { op: OP });
@@ -413,7 +427,9 @@ pub fn floor_unary(ctx: &Ctx, x: Tensor, y: &mut Tensor, op_code: u32) -> Result
             y.rows.arg(),
             y.width.arg(),
             op_code.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }
@@ -428,6 +444,7 @@ pub fn floor_select(
     b: Tensor,
     b_is_weight: bool,
     y: &mut Tensor,
+    staged: Staged,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.select";
     let (Some(c_dt), Some(a_dt), Some(b_dt), Some(y_dt)) = (
@@ -465,12 +482,20 @@ pub fn floor_select(
             u32::from(b_is_weight).arg(),
             y.rows.arg(),
             y.width.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }
 
-pub fn floor_peer(ctx: &Ctx, x: Tensor, at: Tensor, y: &mut Tensor) -> Result<(), Error> {
+pub fn floor_peer(
+    ctx: &Ctx,
+    x: Tensor,
+    at: Tensor,
+    y: &mut Tensor,
+    staged: Staged,
+) -> Result<(), Error> {
     const OP: &str = "elemwise.peer";
     let (Some(x_dt), Some(at_dt), Some(y_dt)) = (
         floor_dtype_tag(x.dtype),
@@ -496,7 +521,9 @@ pub fn floor_peer(ctx: &Ctx, x: Tensor, at: Tensor, y: &mut Tensor) -> Result<()
             y.rows.arg(),
             x.width.arg(),
             y.width.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }
@@ -508,6 +535,7 @@ pub fn floor_reduce(
     axis_kind: u32,
     axis_param: u32,
     op_code: u32,
+    staged: Staged,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.reduce";
     let (Some(x_dt), Some(y_dt)) = (floor_dtype_tag(x.dtype), floor_dtype_tag(y.dtype)) else {
@@ -531,7 +559,9 @@ pub fn floor_reduce(
             axis_kind.arg(),
             axis_param.arg(),
             op_code.arg(),
-            ctx.stage(),
+            ArgValue::Ptr(staged.win),
+            staged.follows.arg(),
+            staged.fan.arg(),
         ],
     )
 }

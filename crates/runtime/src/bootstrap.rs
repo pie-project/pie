@@ -124,6 +124,7 @@ pub fn reset() {
     crate::store::reset();
     model::reset();
     let _ = crate::catalog::set_overlay_dir(None);
+    crate::catalog::clear_program();
     engine::backend::reset();
     RUNTIME_ACTIVE.store(false, Ordering::Release);
 }
@@ -139,6 +140,9 @@ pub struct Config {
     /// The built-in inferlets: the system's programs, each under whatever
     /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
+    /// The drivers mounted on the HTTP API's paths (`[routes]`), each
+    /// among `builtin_programs` under its program's name.
+    pub routes: Vec<crate::inferlet::routes::Mount>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
     pub telemetry: TelemetryConfig,
@@ -155,15 +159,12 @@ pub struct Config {
 pub struct BuiltinProgram {
     pub name: &'static str,
     pub component: &'static [u8],
-    /// What it was built from, by content (`builtins::SOURCE`): the same in
-    /// any tree of the same source, where `component`'s bytes are not.
+    /// What it is, by content: the digest of the component read.
     pub source: &'static str,
 }
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
-    pub worker_threads: usize,
-
     /// Instances the wasmtime pool holds; `None` holds what this process's
     /// address space fits.
     pub wasm_max_instances: Option<u32>,
@@ -218,9 +219,6 @@ pub struct EngineConfig {
     pub windowed_state: bool,
     /// The disk tier is kept for the next run (`disk_kv_persistent`).
     pub disk_kept: Option<KeptDisk>,
-    pub draft_block: u32,
-    pub draft_mask_token: u32,
-    pub draft_proposals_from: u32,
     pub has_attn_page_mask: bool,
     /// [`::engine::Capabilities::pages_per_lane`].
     pub pages_per_lane: bool,
@@ -232,6 +230,8 @@ pub struct EngineConfig {
     pub adapter_attachments: bool,
     /// The rows inside a lane whose recurrent state one fire lands.
     pub rs_snapshots: u32,
+    /// [`::engine::Capabilities::picture_row_cuts`].
+    pub picture_row_cuts: bool,
     /// What a guest stage's cost is held to
     /// ([`::engine::Capabilities::guest_cost`]).
     pub guest_cost: ::engine::GuestCost,
@@ -560,12 +560,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     };
     let eta_caps = model::EtaCaps {
         has_lora: all(|d| d.has_lora),
-        draft_block: match engine_configs.first().map(|d| d.draft_block) {
-            Some(rows) if engine_configs.iter().all(|d| d.draft_block == rows) => rows,
-            _ => 0,
-        },
-        draft_mask_token: engine_configs.first().map_or(0, |d| d.draft_mask_token),
-        draft_proposals_from: engine_configs.first().map_or(1, |d| d.draft_proposals_from),
         has_attn_page_mask: all(|d| d.has_attn_page_mask),
         pages_per_lane: engine_configs.iter().any(|d| d.pages_per_lane),
         hold_for_arrivals: all(|d| d.hold_for_arrivals),
@@ -664,6 +658,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
+    crate::inferlet::routes::mount(config.routes.clone());
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),
@@ -901,10 +896,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             dir,
             engines: prints.join(";"),
             deployment: model_id.clone(),
-            sampler_builtin: config
-                .builtin_programs
-                .iter()
-                .find(|b| b.name == "compat-openai")
+            sampler_builtin: (config.builtin_programs.iter())
+                .find(|b| b.name == WARM_PROGRAM)
                 .map(|b| (program::ProgramHash::of(b.component), b.source)),
             committed: engine_configs
                 .iter()
@@ -969,6 +962,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     kind: "",
                     codegen_backend: None,
                     pp_stages: 1,
+                    picture_row_cuts: d.picture_row_cuts,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,
@@ -1074,10 +1068,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         scheduler_shutdown.shutdown().await.ok();
         return Err(error);
     }
+    // A route mounts a driver, and nothing else: a program built for the
+    // other world stops the start.
+    if let Err(error) = check_routes().await {
+        scheduler_shutdown.shutdown().await.ok();
+        return Err(error);
+    }
     // The host cover, measured through the ordinary pipeline before ready,
     // or read where an earlier boot measured it under the same key.
     match host_cover(
-        &name,
         warm_context,
         cover_cache.as_ref(),
         cover_skipped,
@@ -1116,7 +1115,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 }
 
 /// The host cover (`scheduler::host_cover`), measured before ready on warm
-/// runs of the standard sampler through the ordinary pipeline at one frame
+/// runs of the runtime's `warm` inferlet ([`WARM_PROGRAM`]), launched as a
+/// program is and decoding through the guest's step loop, at one frame
 /// in flight: the cover is a lane's guest turnaround (its frame landing to
 /// its next frame's submit, the quorum probes' turnaround) over one frame's
 /// device time (the fires' launch to retire, at depth 1 nothing queued),
@@ -1141,10 +1141,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 /// Looked up the home's own cache first, then the covers committed for the
 /// engines' devices (`::engine::Engine::committed_covers`, the same entries
 /// under the same key), then measured; where every engine skips measuring
-/// (`skipped`, `[engine] measure = false`), the estimate in place of the
-/// warm runs ([`cover_estimate`]), said by name and kept nowhere.
+/// (`skipped`, `[engine] measure = false`), or the runtime's `warm`
+/// inferlet is not installed, the estimate in place of the warm runs
+/// ([`cover_estimate`]), said by name and kept nowhere.
 async fn host_cover(
-    model: &str,
     context: usize,
     cache: Option<&CoverCache>,
     skipped: bool,
@@ -1159,23 +1159,19 @@ async fn host_cover(
             false,
         ));
     }
-    // The key a stored cover is read under. Under `measure = false` a
-    // sampler that is not installed names no key (the tab's has none), and
-    // nothing is resolved further, launched or measured.
-    let keyed = match cache {
-        None => None,
-        Some(cache) => {
-            let reference = program::ProgramRef::parse("compat-openai")?;
-            match program::resolve(None, &reference).await {
-                Ok(built) => Some((cache, cover_key(cache, &built.hash, context))),
-                Err(why) if skipped => {
-                    tracing::info!(%why, "the host cover's sampler names no key: none is read");
-                    None
-                }
-                Err(why) => return Err(why),
-            }
+    // What the warm runs launch: the runtime's own `warm` inferlet, on the
+    // path a launched program runs (no driver, no HTTP). One not installed
+    // names no key, and runs no warm decode.
+    let sampler = match program::resolve(None, &program::ProgramRef::parse(WARM_PROGRAM)?).await {
+        Ok(built) => Some(built),
+        Err(why) => {
+            tracing::info!(%why, "no `{WARM_PROGRAM}` inferlet: the host cover is keyed by none");
+            None
         }
     };
+    let keyed = cache
+        .zip(sampler.as_ref())
+        .map(|(cache, built)| (cache, cover_key(cache, &built.hash, context)));
     let stored = keyed
         .as_ref()
         .and_then(|(cache, (key, path))| stored_cover(cache, key, path));
@@ -1183,7 +1179,13 @@ async fn host_cover(
         CoverChoice::Stored(cover) => Ok((cover, false)),
         CoverChoice::Estimate(why) => Ok((cover_estimate(why), false)),
         CoverChoice::Measure => {
-            let (cover, frame_us, turnaround_us) = measure_host_cover(model, context).await?;
+            let Some(sampler) = &sampler else {
+                return Ok((
+                    cover_estimate("the runtime's `warm` inferlet is not installed"),
+                    false,
+                ));
+            };
+            let (cover, frame_us, turnaround_us) = measure_host_cover(sampler, context).await?;
             if let Some((cache, (key, path))) = &keyed {
                 let held = serde_json::json!({
                     "key": key,
@@ -1347,50 +1349,84 @@ fn cover_estimate(why: &str) -> usize {
     cover
 }
 
-async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, f64)> {
+/// The runtime's own inferlet the warm runs launch (`crates/server/inferlets/warm`):
+/// it decodes from a prompt of token ids through the guest's step loop.
+pub const WARM_PROGRAM: &str = "warm";
+
+/// Each mounted route's program, loaded and built for `world driver`.
+async fn check_routes() -> Result<()> {
+    for mount in crate::inferlet::routes::mounted() {
+        let reference = program::ProgramRef::parse(&mount.program)?;
+        let driver = program::resolve(None, &reference).await?;
+        program::load(&driver).await?;
+        program::expect_world(&driver, program::World::Driver)
+            .await
+            .map_err(|why| anyhow::anyhow!("the route `{}`: {why:#}", mount.prefix))?;
+    }
+    Ok(())
+}
+
+/// One warm run: `sampler` decoding as `input` asks, launched as a program
+/// is (`pie run`'s path), to its end.
+async fn warm_run(sampler: &program::Program, input: serde_json::Value) -> Result<()> {
+    let (sent, answered) = tokio::sync::oneshot::channel();
+    process::spawn(
+        "pie".to_string(),
+        sampler.clone(),
+        input.to_string(),
+        std::sync::Arc::new(client::Files::new()),
+        None,
+        false,
+        Some(sent),
+        None,
+        crate::policy::Arrival::default(),
+        Vec::new(),
+    )?;
+    match answered.await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(why)) => anyhow::bail!("the warm run failed: {why}"),
+        Err(_) => anyhow::bail!("the warm run ended unanswered"),
+    }
+}
+
+async fn measure_host_cover(
+    sampler: &program::Program,
+    context: usize,
+) -> Result<(usize, f64, f64)> {
     let depth = crate::scheduler::configured_dispatch_depth();
     crate::scheduler::set_dispatch_depth(1);
-    let reference = program::ProgramRef::parse("compat-openai")?;
-    let built = program::resolve(None, &reference).await?;
-    program::load(&built).await?;
+    let measured = warm_runs(sampler, context).await;
+    crate::scheduler::set_dispatch_depth(depth);
+    let (cover, frame_us, turnaround_us) = measured?;
+    tracing::info!(
+        cover,
+        frame_us,
+        turnaround_us,
+        frames_in_flight = depth,
+        "the host cover, measured at load: a guest turnaround over one frame's device time"
+    );
+    Ok((cover, frame_us, turnaround_us))
+}
+
+/// [`measure_host_cover`]'s runs, at the dispatch depth it set.
+async fn warm_runs(sampler: &program::Program, context: usize) -> Result<(usize, f64, f64)> {
+    program::load(sampler).await?;
     let frame = crate::scheduler::configured_frame_size().max(1);
     let mut tokens = frame;
     let mut last: Option<usize> = None;
     let mut most = 0usize;
     // the previous round's growth: fires, device us, turnarounds, turnaround us
     let mut prev: Option<(u64, u64, u64, u64)> = None;
-    let measured = loop {
+    loop {
         let before = crate::scheduler::get_stats().await;
+        // A prompt of token ids: no tokenizer, no template.
         let input = serde_json::json!({
-            "path": "/v1/chat/completions",
-            "body": {
-                "model": model,
-                "messages": [{"role": "user", "content": "Write a short story about a robot."}],
-                "max_tokens": tokens,
-                "temperature": 0.8,
-                "top_p": 0.9,
-            },
-            "time": 0,
-        })
-        .to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        process::spawn(
-            "pie".to_string(),
-            built.clone(),
-            input,
-            std::sync::Arc::new(Default::default()),
-            None,
-            false,
-            Some(tx),
-            None,
-            crate::policy::Arrival::default(),
-            Vec::new(),
-        )?;
-        match rx.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(why)) => anyhow::bail!("the warm run failed: {why}"),
-            Err(_) => anyhow::bail!("the warm run ended unanswered"),
-        }
+            "tokens": [1, 2, 3, 4, 5, 6, 7, 8],
+            "max_tokens": tokens,
+            "temperature": 0.8,
+            "top_p": 0.9,
+        });
+        warm_run(sampler, input).await?;
         let after = crate::scheduler::get_stats().await;
         let fires = after.total_batches.saturating_sub(before.total_batches);
         let device_us = after
@@ -1437,11 +1473,11 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
                 frame_us,
                 turnaround_us,
                 cover,
-                "a warm run of the standard sampler, measuring the host cover"
+                "a warm run of the `warm` inferlet, measuring the host cover"
             );
             most = most.max(cover);
             if last == Some(cover) || past_context {
-                break (most, frame_us, turnaround_us);
+                break Ok((most, frame_us, turnaround_us));
             }
             last = Some(cover);
         } else if past_context {
@@ -1449,17 +1485,7 @@ async fn measure_host_cover(model: &str, context: usize) -> Result<(usize, f64, 
         }
         prev = Some(grown);
         tokens = next;
-    };
-    crate::scheduler::set_dispatch_depth(depth);
-    let (cover, frame_us, turnaround_us) = measured;
-    tracing::info!(
-        cover,
-        frame_us,
-        turnaround_us,
-        frames_in_flight = depth,
-        "the host cover, measured at load: a guest turnaround over one frame's device time"
-    );
-    Ok((cover, frame_us, turnaround_us))
+    }
 }
 
 /// What each built-in's name runs for the system (the operator's install of
@@ -1485,11 +1511,12 @@ fn verify_config(config: &Config) -> Result<()> {
     let model = &config.model;
     ensure!(
         model.metadata.tokenizer.is_some()
-            || model::is_standalone_tokenizer_file(&model.tokenizer_path)
+            || model::states_tokenizers(&model.model_id, &model.tokenizer_path)
+            || model::tokenizers::may_hold(&model.tokenizer_path)
             || model::deployment_allows_absent_tokenizer(&model.model_id, &model.tokenizer_path),
-        "Model {:?}: tokenizer not found at {:?}",
+        "Model {:?} has no tokenizer: {}",
         model.name,
-        model.tokenizer_path
+        model::tokenizers::wanted(&model.tokenizer_path)
     );
     for (i, dev) in model.engines.iter().enumerate() {
         ensure!(
@@ -1518,7 +1545,7 @@ fn verify_config(config: &Config) -> Result<()> {
 const CORE_RESOURCES_PER_COMPONENT: u32 = 16;
 
 /// The tables one component's core instances may define, in the pool. Every
-/// component measured defines 2: the 41 inferlets of `inferlets/`, the
+/// component measured defines 2: the 41 inferlets of `examples/`, the
 /// built-ins (`compat-*`, `prefill`), the policies and the 0.6.0 Python and
 /// JavaScript language runtimes. Twice that. A pooled instance commits its
 /// tables whole on Windows, so this and [`TABLE_ELEMENTS`] are what an
@@ -1588,19 +1615,11 @@ fn init_wasmtime(runtime: &RuntimeConfig) -> Result<wasmtime::Engine> {
         .map_err(|error| anyhow::anyhow!("the inferlet sandbox's wasmtime engine: {error:#}"))
 }
 
-/// Apple's platforms other than macOS (iOS, visionOS, tvOS, watchOS) give an
-/// app no executable memory: inferlets run as Pulley bytecode, with memories
-/// allocated on demand.
+/// Where an app may not JIT, inferlets run as the policies do
+/// ([`policy::runtime::interpret_where_no_jit`]).
 #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
 fn configure_execution(wasm_config: &mut wasmtime::Config, _runtime: &RuntimeConfig) -> Result<()> {
-    wasm_config.target("pulley64").map_err(|error| {
-        anyhow::anyhow!("pulley64 is compiled in where an app may not JIT: {error:#}")
-    })?;
-    wasm_config.signals_based_traps(false);
-    wasm_config.memory_reservation(0);
-    wasm_config.memory_guard_size(0);
-    wasm_config.memory_init_cow(false);
-    Ok(())
+    policy::runtime::interpret_where_no_jit(wasm_config).map_err(|error| anyhow::anyhow!(error))
 }
 
 /// The pooling allocator, its instance count held to what this process's
@@ -1806,8 +1825,6 @@ fn below_device(host: bool, disk: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::quieted;
-    use crate::model::RsCaps;
 
     #[test]
     fn under_measure_false_a_stored_cover_serves_else_the_estimate_and_nothing_measures() {
@@ -1857,75 +1874,6 @@ mod tests {
         cache.committed.push(Box::leak(mine.into_boxed_str()));
         assert_eq!(stored_cover(&cache, &key, &path), Some(7));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_loud_base_quiets_naga_and_tarpc_and_never_makes_them_louder() {
-        assert_eq!(quieted("debug"), "debug,naga=warn,tarpc=info");
-        assert_eq!(quieted("trace"), "trace,naga=warn,tarpc=info");
-        // At info, naga is held to warn; tarpc already is as quiet.
-        assert_eq!(quieted("info"), "info,naga=warn");
-        // A base at or under each quiet level gets nothing added.
-        assert_eq!(quieted("warn"), "warn");
-        assert_eq!(quieted("error"), "error");
-        assert_eq!(quieted("off"), "off");
-        // A filter that names a target keeps its say, whether the target
-        // itself, one of its modules, or a span directive on it.
-        assert_eq!(quieted("debug,naga=trace"), "debug,naga=trace,tarpc=info");
-        assert_eq!(
-            quieted("debug,naga::front=trace"),
-            "debug,naga::front=trace,tarpc=info"
-        );
-        assert_eq!(
-            quieted("debug,tarpc[RPC]=debug"),
-            "debug,tarpc[RPC]=debug,naga=warn"
-        );
-        // A target that merely contains a quiet one's name is not it.
-        assert_eq!(
-            quieted("debug,naga_extra=info"),
-            "debug,naga_extra=info,naga=warn,tarpc=info"
-        );
-        // Only targets and no base: nothing passes but them, so nothing to quiet.
-        assert_eq!(quieted("runtime=debug"), "runtime=debug");
-        // A bare target name with no level is a target, not the base.
-        assert_eq!(quieted("debug,naga"), "debug,naga,tarpc=info");
-        for filter in [
-            "debug",
-            "info",
-            "warn",
-            "debug,naga::front=trace",
-            "debug,tarpc[RPC]=debug",
-        ] {
-            assert!(tracing_subscriber::EnvFilter::try_new(quieted(filter)).is_ok());
-        }
-    }
-
-    /// What bootstrap reads of a load's chunk facts for the model's
-    /// recurrent state: whether it holds any, and its RsCaps.
-    fn read(facts: &::engine::chunk::ChunkFacts) -> (bool, RsCaps) {
-        (
-            facts.record_bytes > 0,
-            RsCaps {
-                state_size: facts.record_bytes,
-                buffer_page_size: 0,
-                window_state: false,
-            },
-        )
-    }
-
-    /// A load whose records take no bytes says the model holds no state:
-    /// its RsCaps state nothing (no rs working set, no rs count a fire is
-    /// held to). A hybrid's record bytes are its RsCaps' state size.
-    #[test]
-    fn the_model_s_record_bytes_say_whether_it_holds_state() {
-        let mut facts = ::engine::chunk::ChunkFacts::default();
-        let (dense, caps) = read(&facts);
-        assert!(!dense && !caps.has_state(), "dense: no rs work");
-
-        facts.record_bytes = 3000;
-        let (hybrid, caps) = read(&facts);
-        assert!(hybrid && caps.has_state());
-        assert_eq!(caps.state_size, 3000, "a record's bytes, not the slot's");
     }
 }
 

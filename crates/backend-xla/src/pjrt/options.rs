@@ -34,8 +34,8 @@ pub struct CompileOptionsProto {
 
 /// The TPU compiler's flags every program builds under (part of a cached
 /// program's key). A conditional's arms share their caller's instruction
-/// overlay, so entering one does not wait for its code to load (v6e
-/// qwen3-0.6b, 2048-token prefill: a ~5 us overlay wait at each layer's kv
+/// overlay, so entering one does not wait for its code to load (v6e,
+/// a 0.6B dense decoder's 2048-token prefill: a ~5 us overlay wait at each layer's kv
 /// append and attention case, 250 us a prompt).
 pub const TPU_FLAGS: [(&str, bool); 1] = [("xla_tpu_prefer_conditional_same_overlay", true)];
 
@@ -70,27 +70,4 @@ pub fn multi_device(tpu: bool, num_replicas: i64, num_partitions: i64, use_spmd:
 #[must_use]
 pub fn single_device(tpu: bool) -> Vec<u8> {
     multi_device(tpu, 1, 1, false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn multi_device_compile_options_roundtrip_proto() {
-        let bytes = multi_device(true, 4, 2, true);
-        let decoded = CompileOptionsProto::decode(bytes.as_slice()).expect("decode proto");
-        let build = decoded.executable_build_options.expect("build options");
-        assert_eq!(build.device_ordinal, -1);
-        assert_eq!(build.num_replicas, 4);
-        assert_eq!(build.num_partitions, 2);
-        assert!(build.use_spmd_partitioning);
-        assert_eq!(
-            decoded
-                .env_option_overrides
-                .get("xla_tpu_prefer_conditional_same_overlay")
-                .map(|v| v.bool_field),
-            Some(true)
-        );
-    }
 }

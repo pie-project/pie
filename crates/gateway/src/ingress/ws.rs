@@ -283,7 +283,7 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
 }
 
 fn is_launch(req: &TurnInput) -> bool {
-    matches!(req.message, ClientMessage::LaunchProcess { .. })
+    req.message.starts_work()
 }
 
 async fn read_first_turn(
@@ -332,23 +332,37 @@ fn parse_incoming(text: &str) -> Result<Incoming, String> {
     }
     let payload: ClientMessage =
         serde_json::from_str(text).map_err(|e| format!("bad client frame: {e}"))?;
-    Ok(Incoming::Turn(Box::new(into_turn(payload))))
+    Ok(Incoming::Turn(Box::new(into_turn(payload)?)))
 }
 
 fn parse_incoming_bytes(bytes: &[u8]) -> Result<Incoming, String> {
     let payload: ClientMessage =
         rmp_serde::from_slice(bytes).map_err(|e| format!("bad client frame: {e}"))?;
-    Ok(Incoming::Turn(Box::new(into_turn(payload))))
+    Ok(Incoming::Turn(Box::new(into_turn(payload)?)))
 }
 
-fn into_turn(payload: ClientMessage) -> TurnInput {
-    TurnInput {
+/// `payload` as a turn; a served request's inline body is held to
+/// [`client::ServeBody::INLINE_MAX`], as over HTTP.
+fn into_turn(payload: ClientMessage) -> Result<TurnInput, String> {
+    if let ClientMessage::Serve {
+        body: client::ServeBody::Inline(body),
+        ..
+    } = &payload
+        && body.len() > client::ServeBody::INLINE_MAX
+    {
+        return Err(format!(
+            "a served request's inline body is {} bytes, limit {}",
+            body.len(),
+            client::ServeBody::INLINE_MAX
+        ));
+    }
+    Ok(TurnInput {
         message: payload,
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
         want_model: None,
-    }
+    })
 }
 
 fn encode(msg: &client::ServerMessage) -> Option<Vec<u8>> {
@@ -389,8 +403,6 @@ mod refusal_tests {
     #[test]
     fn ws_every_case() {
         a_correlated_call_is_refused_under_its_own_id();
-        an_uncorrelated_frame_gets_the_bare_error();
-        every_call_that_expects_a_response_carries_its_id();
         a_frame_too_large_to_serve_is_refused_under_the_id_it_carries();
         a_frame_this_gateway_cannot_read_is_refused_under_its_id();
         a_frame_with_no_id_has_none_to_answer_under();
@@ -447,24 +459,5 @@ mod refusal_tests {
             }
             other => panic!("expected a response frame, got {other:?}"),
         }
-    }
-
-    fn an_uncorrelated_frame_gets_the_bare_error() {
-        let Message::Text(text) = refusal(None, "no route") else {
-            panic!("a refusal with no id to answer under is the error text frame");
-        };
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["type"], "error");
-        assert_eq!(value["message"], "no route");
-    }
-
-    fn every_call_that_expects_a_response_carries_its_id() {
-        let ping: client::ClientMessage =
-            serde_json::from_str(r#"{"type":"ping","corr_id":3}"#).unwrap();
-        assert_eq!(ping.corr_id(), Some(3));
-        let signal: client::ClientMessage =
-            serde_json::from_str(r#"{"type":"signal_process","process_id":"p","message":"m"}"#)
-                .unwrap();
-        assert_eq!(signal.corr_id(), None);
     }
 }

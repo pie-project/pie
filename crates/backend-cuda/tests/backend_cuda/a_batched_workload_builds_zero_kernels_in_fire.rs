@@ -68,8 +68,7 @@ impl ForwardHybrid for BatchGateModel {
 
 #[test]
 fn a_batched_workload_builds_zero_kernels_in_fire() {
-    if !backend_cuda::device::present() {
-        eprintln!("no GPU device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("batch-zero-build-gate", &BatchGateModel, Platform::Cuda);

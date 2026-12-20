@@ -102,21 +102,6 @@ impl Guest {
         Guest::of(facts, segments * facts.segment_chunks)
     }
 
-    /// Fresh `Channel` slots for a ring of `registration`, where the runtime
-    /// would copy it back to on a restore.
-    pub fn ring(
-        &mut self,
-        engine: &mut dyn Engine,
-        registration: &ChannelRegistration,
-    ) -> Vec<u32> {
-        engine
-            .channels()
-            .expect("the engine holds channels")
-            .ring_facts(registration)
-            .expect("the channel's ring facts")
-            .map_or_else(Vec::new, |facts| self.channel.take(&facts.footprint))
-    }
-
     /// Fresh `Channel` slots for an item of `footprint`: a ring a test
     /// opens itself, as the runtime registers one.
     pub fn channel(&mut self, footprint: &Footprint) -> Vec<u32> {
@@ -151,6 +136,7 @@ impl Guest {
             .iter()
             .filter(|ring| !registered(ring.channel))
             .map(|ring| RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots: self.channel.take(&ring.footprint),
             })
@@ -244,6 +230,7 @@ pub fn alone_slots(
 ) -> backend_cuda::program::Slots {
     let held = plane.held(program).expect("the program's items");
     backend_cuda::program::Slots {
+        instance_chunks: None,
         instance: Vec::new(),
         rings: held
             .ring_bytes
@@ -251,6 +238,7 @@ pub fn alone_slots(
             .enumerate()
             .filter(|(_, bytes)| bytes.is_some())
             .map(|(channel, _)| RingSlots {
+                chunks: None,
                 channel: channel as u32,
                 slots: Vec::new(),
             })
@@ -273,12 +261,6 @@ pub fn alone_span(_: backend_cuda::program::Item<'_>, bytes: u64) -> backend_cud
 /// ([`alone_span`], `ProgramPlane::pair_room`), the test process's until it
 /// ends.
 pub fn alone_plane() -> backend_cuda::ProgramPlane {
-    alone_plane_fenced().0
-}
-
-/// [`alone_plane`], and the fence past its lane arenas: a zeroed run as long
-/// as they are, right after them, that no launch of the plane's writes.
-pub fn alone_plane_fenced() -> (backend_cuda::ProgramPlane, Fence) {
     let mut plane =
         backend_cuda::ProgramPlane::new(backend_cuda::program::compile::Disk::disabled());
     // The flight and the lane arenas a load lays: the widest flight a
@@ -290,34 +272,11 @@ pub fn alone_plane_fenced() -> (backend_cuda::ProgramPlane, Fence) {
     // sampler's test flies.
     plane.set_fire_lanes(units);
     let bytes = Arenas::bytes_for(plane.flight(), units);
-    let arenas = backend_cuda::device::Buffer::zeroed(2 * bytes as usize).expect("the lane arenas");
+    let arenas = backend_cuda::device::Buffer::zeroed(bytes as usize).expect("the lane arenas");
     let arenas: &'static backend_cuda::device::Buffer = Box::leak(Box::new(arenas));
     plane.set_arenas(Arenas {
         at: arenas.ptr(),
         bytes,
     });
-    (
-        plane,
-        Fence {
-            buffer: arenas,
-            at: bytes,
-        },
-    )
-}
-
-/// The run past a plane's lane arenas ([`alone_plane_fenced`]).
-pub struct Fence {
-    buffer: &'static backend_cuda::device::Buffer,
-    at: u64,
-}
-
-impl Fence {
-    /// Whether every byte of the run is still zero.
-    pub fn intact(&self) -> bool {
-        let mut run = vec![0u8; self.at as usize];
-        self.buffer
-            .read(self.at, &mut run)
-            .expect("the fence reads");
-        run.iter().all(|&byte| byte == 0)
-    }
+    plane
 }

@@ -3,3 +3,4 @@ build/
 .kotlin/
 local.properties
 server/src/main/jniLibs/
+server/src/main/resources/

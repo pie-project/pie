@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
-use poem::star::{Deploy, Package};
+use poem::star::{Deploy, Knobs, Program, Source};
 use poem_ir::{Collective, Dtype, Operation, Platform, Request, Trace};
 
 const MODEL: &str = "peft-tp-micro";
@@ -16,89 +16,76 @@ const HIDDEN: usize = 32;
 const INTER: usize = 64;
 const RANK: usize = 4;
 
-fn package(with_peft: bool) -> Package {
+fn package(with_peft: bool) -> Program {
     let body = if with_peft {
         r#"
-load("//lib/peft.poem", "lora", "dora", "ia3")
+load("./lib/peft.poem", "lora", "dora", "ia3")
 
-def make_layer(c):
+def make_layer(hidden, inter):
     return struct(
-        q = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 8),
-        o = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = 4, alpha = 6),
-        up = ia3(linear(c.hidden, c.inter, dtype.bf16)),
-        down = dora(linear(c.inter, c.hidden, dtype.bf16), rank = 4),
+        q = dora(linear(hidden, hidden, dtype.bf16), rank = 4, alpha = 8),
+        o = lora(linear(hidden, hidden, dtype.bf16), rank = 4, alpha = 6),
+        up = ia3(linear(hidden, inter, dtype.bf16)),
+        down = dora(linear(inter, hidden, dtype.bf16), rank = 4),
     )
 "#
     } else {
         r#"
-def make_layer(c):
+def make_layer(hidden, inter):
     return struct(
-        q = linear(c.hidden, c.hidden, dtype.bf16),
-        o = linear(c.hidden, c.hidden, dtype.bf16),
-        up = linear(c.hidden, c.inter, dtype.bf16),
-        down = linear(c.inter, c.hidden, dtype.bf16),
+        q = linear(hidden, hidden, dtype.bf16),
+        o = linear(hidden, hidden, dtype.bf16),
+        up = linear(hidden, inter, dtype.bf16),
+        down = linear(inter, hidden, dtype.bf16),
     )
 "#
     };
     let src = format!(
         r#"{body}
-SPECS = [spec(
-    "{MODEL}",
-    template = template("raw", stop = ["<eos>"]),
-    tokenizer = tokenizer(markers = [["<eos>"]]),
-    vocab = 64,
-    layers = 1,
-    hidden = {HIDDEN},
-    inter = {INTER},
-    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-)]
+s = struct(
+    embed = embed(64, {HIDDEN}, dtype.bf16),
+    layers = [make_layer({HIDDEN}, {INTER})],
+    head = linear({HIDDEN}, 64, dtype.bf16),
+)
 
-def model(c, deploy):
-    s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        layers = [make_layer(c)],
-        head = linear(c.hidden, c.vocab, dtype.bf16),
-    )
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        # Column-parallel q -> elementwise silu -> Row-parallel o -> residual
+        h = ops.elemwise.silu(l.q(x))
+        x = ops.elemwise.add(x, l.o(h))
+        # Column-parallel up -> elementwise silu -> Row-parallel down -> residual
+        m = ops.elemwise.silu(l.up(x))
+        x = ops.elemwise.add(x, l.down(m))
+    output("logits", s.head(x))
 
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            # Column-parallel q -> elementwise silu -> Row-parallel o -> residual
-            h = ops.elemwise.silu(l.q(x))
-            x = ops.elemwise.add(x, l.o(h))
-            # Column-parallel up -> elementwise silu -> Row-parallel down -> residual
-            m = ops.elemwise.silu(l.up(x))
-            x = ops.elemwise.add(x, l.down(m))
-        output("logits", s.head(x))
-
-    return module(s, forward)
-
-def checkpoints(m):
-    return []
+def model():
+    return program(s, forward)
 "#
     );
     let files = [
         (
-            "//lib/elemwise.poem",
+            "lib/elemwise.poem",
             include_str!("../../../../models/lib/elemwise.poem"),
         ),
         (
-            "//lib/peft.poem",
+            "lib/peft.poem",
             include_str!("../../../../models/lib/peft.poem"),
         ),
         ("peft_tp.poem", src.as_str()),
     ];
-    Package::new("peft_tp_micro", &files).expect("peft tp package loads")
+    let source = Source::files(files).unwrap();
+    Program::open(&source, "peft_tp.poem").unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-fn lowered(pkg: &Package, tp: u32) -> Trace {
+fn lowered(pkg: &Program, tp: u32) -> Trace {
     let deploy = Deploy {
         tp,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
     let trace = pkg
-        .trace(MODEL, &deploy, MODEL, Platform::Cuda)
-        .expect("peft micro traces");
+        .trace(MODEL, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{e:#}"));
     let mut trace = poem_compiler::catalog::lowered(trace, &deploy).expect("peft micro lowers");
     for decl in &mut trace.values {
         if let poem_ir::Ty::Tensor { dtype, .. } = &mut decl.ty

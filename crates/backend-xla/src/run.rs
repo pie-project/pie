@@ -98,7 +98,7 @@ pub struct DitBindings {
 }
 
 /// A fire's adapters' planes ([`FireBindings::adapter_planes`]): the pool,
-/// and each registered bank's param, plane elements and first pool rows.
+/// and each registered bank's index, plane elements and first pool rows.
 pub type AdapterPlanes = (Tensor, Vec<(usize, u32, Tensor)>);
 
 #[derive(Clone, Debug)]
@@ -354,11 +354,10 @@ impl<'c> Run<'c> {
     /// A registered/dynamic adapter bank's planes this fire reads: the pool, its
     /// plane's elements and the first pool row of each fire-local adapter's plane.
     pub(crate) fn adapter_plane(&self, bank: ValueId) -> Option<(Tensor, u32, Tensor)> {
-        let idx = match &self.values.get(bank.0 as usize)?.def {
-            Def::Bank(b) => *b as usize,
-            Def::Weight(w) => *w as usize,
-            _ => return None,
+        let Def::Bank(b) = &self.values.get(bank.0 as usize)?.def else {
+            return None;
         };
+        let idx = *b as usize;
         let (view, banks) = self.fire.adapter_planes.as_ref()?;
         banks
             .iter()
@@ -367,7 +366,7 @@ impl<'c> Run<'c> {
     }
 
     /// Gathers a fire's distinct adapters' planes `[k, plane]` out of the pool
-    /// for an adapter bank (`Def::Bank` or legacy registered `Def::Weight`).
+    /// for an adapter bank (`Def::Bank`).
     pub(crate) fn gather_adapter_plane(
         &self,
         bank: ValueId,
@@ -906,6 +905,10 @@ impl<'c> Run<'c> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
+                "value {at} reads this fire's image marks, which this backend does not stage: \
+                 its load admits no trace reading them (`poem_exec::admit`)"
+            ),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments

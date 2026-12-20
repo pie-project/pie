@@ -1,67 +1,29 @@
-# F5-TTS v1 Base (`SWivid/F5-TTS`, `F5TTS_v1_Base/model_1250000.safetensors`):
-# 4-layer ConvNeXt V2 character text embedder (`text_embed.*`) + 16-group
-# Conv1d k=31 convolutional positional embedder (`input_embed.*`) + 22-layer
-# AdaLN-Zero DiT flow-matching transformer (`transformer_blocks.*`) with 1D RoPE
-# and bidirectional self-attention predicting 100-bin mel velocity.
+# F5-TTS as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A ConvNeXt V2 character text embedder (`text_embed.*`), a grouped
+# Conv1d positional embedder (`input_embed.*`), and an AdaLN-Zero DiT
+# flow-matching transformer (`transformer_blocks.*`) with 1D RoPE and
+# bidirectional self-attention predicting mel velocity, each its own reading.
+# The DiT's projections state no dtype: the deployment's precisions hold them
+# (the weights it imports to, where its `weights` knob names a target). The
+# rest computes in bf16.
 
-load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("//lib/nn.poem", "conv3d", "layernorm")
-load("//lib/norm.poem", "layernorm_no_scale")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/audio_schedules.poem", "epss_sway_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "f5-tts",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "f5_tts",
-        layers = 22,
-        vocab = 2546,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        mel_dim = 100,
-        text_dim = 512,
-        text_ffn = 1024,
-        text_layers = 4,
-        text_kernel = 7,
-        dim = 1024,
-        heads = 16,
-        head_dim = 64,
-        ffn = 2048,
-        conv_pos_kernel = 31,
-        conv_pos_groups = 16,
-        time_in = 256,
-        theta = 10000.0,
-        eps = 1e-6,
-    ),
-    spec(
-        "f5-tts-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "f5_tts",
-        layers = 2,
-        vocab = 2546,
-        mel_dim = 100,
-        text_dim = 128,
-        text_ffn = 256,
-        text_layers = 2,
-        text_kernel = 7,
-        dim = 256,
-        heads = 4,
-        head_dim = 64,
-        ffn = 512,
-        conv_pos_kernel = 7,
-        conv_pos_groups = 4,
-        time_in = 128,
-        theta = 10000.0,
-        eps = 1e-6,
-    ),
-]
+# F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
+# each character of the text the line it is on, a space the first line, a
+# character the list does not hold the space's id. The text embedder adds 1
+# to every id, 0 its filler, so the model's ids are the list's shifted by 1.
+TOKENIZER = tokenizer.char_bpe(
+    vocab = 2546,
+    unk_id = 0,
+    offset = 1,
+    specials = {"<filler>": 0},
+)
 
 # Submodules: ConvNeXt V2 text encoder (Voxel), grouped ConvPosEmbed stem
 # (Voxel), and 22-layer AdaLN-Zero DiT flow-matching transformer (Token).
@@ -139,18 +101,18 @@ def input_embedder(c):
 
     return module(s, forward)
 
-def dit_block(c, dt):
+def dit_block(c):
     dim = c.dim
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         ada = linear(dim, 6 * dim, dtype.bf16, bias = True),
-        q = linear(dim, c.heads * hd, dt, bias = True),
-        k = linear(dim, c.heads * hd, dt, bias = True),
-        v = linear(dim, c.heads * hd, dt, bias = True),
-        out = linear(c.heads * hd, dim, dt, bias = True),
-        ff1 = linear(dim, c.ffn, dt, bias = True),
-        ff2 = linear(c.ffn, dim, dt, bias = True),
+        q = linear(dim, c.heads * hd, bias = True),
+        k = linear(dim, c.heads * hd, bias = True),
+        v = linear(dim, c.heads * hd, bias = True),
+        out = linear(c.heads * hd, dim, bias = True),
+        ff1 = linear(dim, c.ffn, bias = True),
+        ff2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, x, temb, lanes, positions, g):
@@ -181,12 +143,12 @@ def dit_block(c, dt):
 
     return module(s, forward)
 
-def dit_backbone(c, dt):
+def dit_backbone(c):
     dim = c.dim
     s = struct(
         time_fc1 = linear(c.time_in, dim, dtype.bf16, bias = True),
         time_fc2 = linear(dim, dim, dtype.bf16, bias = True),
-        blocks = [dit_block(c, dt) for _ in range(c.layers)],
+        blocks = [dit_block(c) for _ in range(c.layers)],
         norm_out = linear(dim, 2 * dim, dtype.bf16, bias = True),
         proj_out = linear(dim, c.mel_dim, dtype.bf16, bias = True),
     )
@@ -207,83 +169,56 @@ def dit_backbone(c, dt):
 
     return module(s, forward)
 
-# Root model: F5-TTS.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def f5_tts(c):
+    """The F5-TTS model of dimensions `c`."""
     s = struct(
+        tokenizer = TOKENIZER,
         text = text_embedder(c),
         in_emb = input_embedder(c),
-        dit = dit_backbone(c, dt),
+        dit = dit_backbone(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text_embed", "conv_pos", "dit"])
+        switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The sampling times, F5-TTS's EPSS and sway, `SCHEDULE_WIDTH` wide.
+        epss_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))
 
-    return module(s, forward)
+    return program(s, forward)
 
-def checkpoints(m):
-    c = m.spec
-    pfx = "ema_model.transformer."
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # F5-TTS v1 Base (`SWivid/F5-TTS`, `F5TTS_v1_Base/model_1250000.safetensors`):
+    # a 22-layer DiT over 100-bin mel frames, its text read by character.
+    "base": struct(
+        layers = 22,
+        vocab = 2546,
+        mel_dim = 100,
+        text_dim = 512,
+        text_ffn = 1024,
+        text_layers = 4,
+        text_kernel = 7,
+        dim = 1024,
+        heads = 16,
+        head_dim = 64,
+        ffn = 2048,
+        conv_pos_kernel = 31,
+        conv_pos_groups = 16,
+        time_in = 256,
+        theta = 10000.0,
+        eps = 1e-6,
+    ),
+}
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+def config(size = "base", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("F5-TTS", SIZES, size, overrides = overrides)
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
-
-    def read_grouped_conv(reads, gc, stem):
-        w_name = stem + ".weight"
-        b_name = stem + ".bias"
-        g_ch = c.dim // c.conv_pos_groups
-        for i, cv in enumerate(gc.convs):
-            reads.read_expr(cv.w, src(w_name).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(w_name)))
-            reads.read_expr(cv.bias, src(b_name).slice(0, i * g_ch, g_ch))
-
-    def read(reads, m):
-        reads.read(m.text.embed, pfx + "text_embed.text_embed.weight")
-        for i, blk in enumerate(m.text.blocks):
-            bp = "{}text_embed.text_blocks.{}.".format(pfx, i)
-            read_conv(reads, blk.dwconv, bp + "dwconv")
-            read_ln(reads, blk.norm, bp + "norm")
-            read_b(reads, blk.pwconv1, bp + "pwconv1")
-            reads.read_expr(blk.grn_gamma, src(bp + "grn.gamma").transmute([c.text_ffn], stored(bp + "grn.gamma")))
-            reads.read_expr(blk.grn_beta, src(bp + "grn.beta").transmute([c.text_ffn], stored(bp + "grn.beta")))
-            read_b(reads, blk.pwconv2, bp + "pwconv2")
-
-        read_b(reads, m.in_emb.proj, pfx + "input_embed.proj")
-        read_grouped_conv(reads, m.in_emb.pos_conv0, pfx + "input_embed.conv_pos_embed.conv1d.0")
-        read_grouped_conv(reads, m.in_emb.pos_conv1, pfx + "input_embed.conv_pos_embed.conv1d.2")
-
-        read_b(reads, m.dit.time_fc1, pfx + "time_embed.time_mlp.0")
-        read_b(reads, m.dit.time_fc2, pfx + "time_embed.time_mlp.2")
-        for i, blk in enumerate(m.dit.blocks):
-            bp = "{}transformer_blocks.{}.".format(pfx, i)
-            read_b(reads, blk.ada, bp + "attn_norm.linear")
-            read_b(reads, blk.q, bp + "attn.to_q")
-            read_b(reads, blk.k, bp + "attn.to_k")
-            read_b(reads, blk.v, bp + "attn.to_v")
-            read_b(reads, blk.out, bp + "attn.to_out.0")
-            read_b(reads, blk.ff1, bp + "ff.ff.0.0")
-            read_b(reads, blk.ff2, bp + "ff.ff.2")
-        read_b(reads, m.dit.norm_out, pfx + "norm_out.linear")
-        read_b(reads, m.dit.proj_out, pfx + "proj_out")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has(pfx + "proj_out.weight") and has(pfx + "text_embed.text_embed.weight"),
-            extra = read,
-        ),
-    ]
+def model(size = "base", **overrides):
+    """F5-TTS of the size `size` names (`SIZES`)."""
+    return f5_tts(config(size = size, **overrides))

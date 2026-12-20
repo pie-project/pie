@@ -413,7 +413,7 @@ mod tests {
 
     use super::*;
 
-    const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+    const DEPLOYMENT: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
 
     fn compiled() -> (poem_ir::Trace, poem_compiler::CompiledModel) {
         let trace = poem_compiler::catalog::deployment(DEPLOYMENT)

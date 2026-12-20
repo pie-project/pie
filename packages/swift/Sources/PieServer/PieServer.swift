@@ -31,6 +31,18 @@ public final class PieServer: Sendable {
         public var maxConcurrentProcesses: Int? = 4
         /// Optional derived-cache directory override; nil uses the OS cache directory.
         public var cacheDirectory: URL? = nil
+        /// The architecture serving the artifact (`qwen35.poem`), as it was
+        /// imported with `ztensor import --arch`.
+        public var arch: String? = nil
+        /// The architecture's arguments (`["size": "d0p8b"]`), as `-a`
+        /// states them.
+        public var args: [String: Arg]? = nil
+        /// The drivers that answer the HTTP API, each at a path prefix
+        /// (`["/": Route(driver: "chatml.wasm", args: ["format": "qwen35"])]`),
+        /// as `pie serve`'s `[routes]`. nil mounts none: only `/_pie/*` answers.
+        public var routes: [String: Route]? = nil
+        /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
+        var shareDirectory: URL? = nil
 
         public init() {}
 
@@ -40,6 +52,10 @@ public final class PieServer: Sendable {
             case sandboxMemoryMB = "sandbox_memory_mb"
             case maxConcurrentProcesses = "max_concurrent_processes"
             case cacheDirectory = "cache_dir"
+            case arch
+            case args
+            case shareDirectory = "share_dir"
+            case routes
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -49,6 +65,48 @@ public final class PieServer: Sendable {
             try c.encode(sandboxMemoryMB, forKey: .sandboxMemoryMB)
             try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
+            try c.encodeIfPresent(arch, forKey: .arch)
+            try c.encodeIfPresent(args, forKey: .args)
+            try c.encodeIfPresent(shareDirectory?.path(percentEncoded: false), forKey: .shareDirectory)
+            try c.encodeIfPresent(routes, forKey: .routes)
+        }
+    }
+
+    /// A route's driver: its file among the package's `drivers`
+    /// (`chatml.wasm`) or a path, and the options handed to it with each
+    /// request.
+    public struct Route: Encodable, Sendable, Hashable {
+        public var driver: String
+        public var args: [String: Arg]?
+
+        public init(driver: String, args: [String: Arg]? = nil) {
+            self.driver = driver
+            self.args = args
+        }
+    }
+
+    /// One of a route's options.
+    public enum Arg: Encodable, Sendable, Hashable, ExpressibleByStringLiteral, ExpressibleByBooleanLiteral,
+        ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral
+    {
+        case string(String)
+        case bool(Bool)
+        case int(Int)
+        case double(Double)
+
+        public init(stringLiteral value: String) { self = .string(value) }
+        public init(booleanLiteral value: Bool) { self = .bool(value) }
+        public init(integerLiteral value: Int) { self = .int(value) }
+        public init(floatLiteral value: Double) { self = .double(value) }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.singleValueContainer()
+            switch self {
+            case .string(let value): try c.encode(value)
+            case .bool(let value): try c.encode(value)
+            case .int(let value): try c.encode(value)
+            case .double(let value): try c.encode(value)
+            }
         }
     }
 
@@ -88,16 +146,18 @@ public final class PieServer: Sendable {
         Thread.detachNewThread { pie_server_free(handle.pointer) }
     }
 
-    /// Boots `model` (a `.metal.zt` from `ztensor import`) with `languages`
+    /// Boots `model` (a `.zt` from `ztensor import`) with `languages`
     /// installed. One server at a time per process.
     public static func start(
         model: URL,
         configuration: Configuration = Configuration(),
         languages: [Language] = []
     ) async throws -> PieServer {
+        var configuration = configuration
         if let dir = configuration.cacheDirectory {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        configuration.shareDirectory = Bundle.module.url(forResource: "pie", withExtension: nil, subdirectory: "Resources/share")
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {
             var pointer: OpaquePointer?

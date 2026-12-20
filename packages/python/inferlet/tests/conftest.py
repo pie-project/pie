@@ -19,8 +19,7 @@ REAL world is proven by actually building a component --
         -p . -p packages/python/inferlet/src -p packages/python/inferlet/src/inferlet/bindings app
 
 -- which is the check `release-pypi.yml` notes it cannot run. A stub can be
-made to agree with a world that no longer exists; that is how the previous
-version of this file kept passing against `pie:core/inference`.
+made to agree with a world that does not exist.
 """
 
 from __future__ import annotations
@@ -43,12 +42,6 @@ class InputAxis(Enum):
     VOXEL = 2
 
 
-class ScheduleKind(Enum):
-    FLOW = 0
-    EPSILON = 1
-    V = 2
-
-
 def _make_model() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.model")
     m.InputAxis = InputAxis
@@ -58,29 +51,20 @@ def _make_model() -> types.ModuleType:
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
     m.RowCount = RowCountExactStub | RowCountMultipleStub
-    m.ScheduleKind = ScheduleKind
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
-    m.architecture = lambda: "qwen3_5"
+    m.meta = lambda: "{}"
     m.output_vocab_size = lambda: 151936
     m.kv_page_size = lambda: 16
     m.frame_size = lambda: 1
     m.channel_capacity = lambda: 8
     m.rs_state_size = lambda: 4096
     m.run_ahead_window = lambda: 4
-    m.BlockDrafter = BlockDrafterStub
-    m.draft_block = lambda: None
-    m.draft_depth = lambda: 0
     m.switches = lambda: [SwitchDeclStub("mode", ["encode", "denoise"])]
     m.lane = _lane
     return m
 
 
-@dataclass
-class BlockDrafterStub:
-    rows: int
-    mask_token: int
-    proposals_from: int
 
 
 @dataclass
@@ -146,6 +130,53 @@ class _Token:
     bytes: bytes
 
 
+class _Mark(enum.Enum):
+    CONTROL = 0
+    DATA = 1
+
+
+@dataclass
+class _Piece:
+    mark: _Mark
+    text: str
+
+
+class _Handle:
+    """A byte-identity codec with one added token, ``<eos>``."""
+
+    def encode(self, text):
+        return self.encode_marked([_Piece(_Mark.CONTROL, text)])
+
+    def encode_marked(self, run):
+        ids = []
+        for piece in run:
+            parts = piece.text.split("<eos>") if piece.mark is _Mark.CONTROL else [piece.text]
+            for i, part in enumerate(parts):
+                ids += ([256] if i else []) + [ord(c) for c in part]
+        return ids
+
+    def decode(self, tokens):
+        return "".join("<eos>" if t == 256 else chr(t) for t in tokens)
+
+    def token_id(self, literal):
+        return 256 if literal == "<eos>" else None
+
+    def token_bytes(self, tokens):
+        return [self.decode([t]).encode() for t in tokens]
+
+    def tokens_with_prefix(self, prefix):
+        return list(prefix)
+
+    def special_tokens(self):
+        return [_Token(256, b"<eos>")]
+
+    def vocab_size(self):
+        return 257
+
+    def role(self, name):
+        return 256 if name == "eos" else None
+
+
 def _make_tokenizer() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.tokenizer")
     # Byte-identity codec: keeps assertions readable while still exercising
@@ -153,6 +184,10 @@ def _make_tokenizer() -> types.ModuleType:
     m.encode = lambda text: [ord(c) for c in text]
     m.decode = lambda tokens: "".join(chr(t) for t in tokens)
     m.Token = _Token
+    m.Mark = _Mark
+    m.Piece = _Piece
+    m.list = lambda: ["tokenizer", "tokenizer_2"]
+    m.get = lambda name: _Handle() if name in m.list() else None
     m.vocabs = lambda: [_Token(0, b"a"), _Token(1, b"b")]
     m.split_regex = lambda: r"\w+"
     m.special_tokens = lambda: [_Token(2, b"<eos>")]
@@ -199,11 +234,11 @@ def _make_session(spy: SessionSpy) -> types.ModuleType:
     async def receive() -> str | None:
         return spy.to_receive.pop(0) if spy.to_receive else None
 
-    def send_file(data: bytes, name: str | None) -> None:
-        spy.sent_files.append((data, name))
+    def send_file(data, name: str | None) -> None:
+        spy.sent_files.append((data.bytes(), name))
 
-    async def receive_file() -> bytes | None:
-        return spy.files_to_receive.pop(0) if spy.files_to_receive else None
+    async def receive_file():
+        return BlobStub(spy.files_to_receive.pop(0)) if spy.files_to_receive else None
 
     m.HandleKind = enum.Enum("HandleKind", ["WORKING_SET", "MATCHER", "FRAMES", "PCM"])
     for case in ("WorkingSet", "Matcher", "Frames", "Pcm"):
@@ -226,127 +261,6 @@ def _make_session(spy: SessionSpy) -> types.ModuleType:
     m.take = take
     m.give = give
     return m
-
-
-# ---------------------------------------------------------------------------
-# pie:inferlet/chat and pie:inferlet/reasoning
-#
-# Both are a `variant event` plus a `decoder` resource. componentize-py lowers
-# a variant to one dataclass per case, named `Event_<Case>`, and the wrappers
-# dispatch with `isinstance` -- so the stub has to keep that shape exactly.
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class ChatDelta:
-    value: str
-
-
-@dataclass
-class ChatInterrupt:
-    value: int
-
-
-@dataclass
-class ChatDone:
-    value: str
-
-
-class _ScriptedDecoder:
-    """Replays a class-level script, one event per `feed` call.
-
-    Tests set `script` before constructing the inferlet library's wrapper, because the
-    wrapper builds its inner decoder in `__init__`.
-    """
-
-    script: list[object] = []
-
-    def __init__(self) -> None:
-        self.fed: list[list[int]] = []
-        self.resets = 0
-        self._queue = list(type(self).script)
-
-    def feed(self, tokens: list[int]) -> object:
-        self.fed.append(list(tokens))
-        # WIT declares `feed: func(...) -> result<event, error>`, so there is
-        # no empty return: a run off the end of the script is a test bug, not
-        # an idle event.
-        if not self._queue:
-            raise AssertionError("decoder stub: script exhausted")
-        return self._queue.pop(0)
-
-    def reset(self) -> None:
-        self.resets += 1
-        self._queue = list(type(self).script)
-
-
-class ChatDecoderStub(_ScriptedDecoder):
-    script: list[object] = []
-
-
-def _make_chat() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.chat")
-    m.Event_Delta = ChatDelta
-    m.Event_Interrupt = ChatInterrupt
-    m.Event_Done = ChatDone
-    m.Decoder = ChatDecoderStub
-    m.prefix = lambda: [0]
-    m.system = lambda message: [1, *(ord(c) for c in message)]
-    m.first_user = lambda message: [2, *(ord(c) for c in message)]
-    m.user = lambda message: [3, *(ord(c) for c in message)]
-    m.assistant = lambda message: [5, *(ord(c) for c in message)]
-    m.cue = lambda: [6]
-    m.cue_without_thinking = lambda: [6, 7]
-    m.ReasoningEffort = enum.Enum("ReasoningEffort", ["XHIGH", "MEDIUM", "LOW"])
-    m.open = lambda system, tools, effort: [
-        1,
-        *(ord(c) for c in system or ""),
-        len(tools),
-        effort.value if effort else 0,
-    ]
-    m.seal = lambda: [7]
-    m.stop_tokens = lambda: [8, 9]
-    return m
-
-
-@dataclass
-class ReasoningStart:
-    pass
-
-
-@dataclass
-class ReasoningDelta:
-    value: str
-
-
-@dataclass
-class ReasoningComplete:
-    value: str
-
-
-class ReasoningDecoderStub(_ScriptedDecoder):
-    script: list[object] = []
-    inside = False
-
-    @classmethod
-    def for_cue(cls, cue: list[int]) -> ReasoningDecoderStub:
-        decoder = cls()
-        decoder.inside = bool(cue) and cue[-1] == 6
-        return decoder
-
-    def starts_inside(self) -> bool:
-        return self.inside
-
-
-def _make_reasoning() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.reasoning")
-    m.Event_Start = ReasoningStart
-    m.Event_Delta = ReasoningDelta
-    m.Event_Complete = ReasoningComplete
-    m.Decoder = ReasoningDecoderStub
-    return m
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +430,7 @@ def _make_forward() -> types.ModuleType:
     m.StateGeometry = StateGeometry
     m.MediaSpan_Image = lambda v: ("image", v)
     m.MediaSpan_Audio = lambda v: ("audio", v)
+    m.MediaAt = lambda at, span: (at, span)
 
     def submit(on, slots) -> None:
         ForwardPassStub.submitted.append((on, list(slots)))
@@ -526,7 +441,7 @@ def _make_forward() -> types.ModuleType:
 
 
 # ---------------------------------------------------------------------------
-# pie:inferlet/grammar, tools, media — enough for the wrappers to import and
+# pie:inferlet/grammar, media — enough for the wrappers to import and
 # marshal; a grammar "matches" everything and terminates after 3 tokens.
 # ---------------------------------------------------------------------------
 
@@ -558,8 +473,9 @@ class GrammarStub:
 
 
 class MatcherStub:
-    def __init__(self, grammar) -> None:
+    def __init__(self, grammar, stop_tokens) -> None:
         self.grammar = grammar
+        self.stop_tokens = stop_tokens
         self.accepted: list[int] = []
 
     def accept_tokens(self, ids) -> None:
@@ -577,7 +493,7 @@ class MatcherStub:
         self.accepted.clear()
 
     def fork(self):
-        m = MatcherStub(self.grammar)
+        m = MatcherStub(self.grammar, self.stop_tokens)
         m.accepted = list(self.accepted)
         return m
 
@@ -596,48 +512,6 @@ def _make_grammar() -> types.ModuleType:
 
 
 @dataclass
-class ToolCallStub:
-    name: str
-    arguments_json: str
-
-
-@dataclass
-class ToolsEventStart:
-    pass
-
-
-@dataclass
-class ToolsEventCall:
-    value: ToolCallStub
-
-
-class ToolsDecoderStub:
-    def __init__(self) -> None:
-        self.n = 0
-
-    def feed(self, tokens):
-        self.n += 1
-        if self.n == 1:
-            return ToolsEventStart()
-        return ToolsEventCall(ToolCallStub("lookup", '{"q": 1}'))
-
-    def reset(self) -> None:
-        self.n = 0
-
-
-def _make_tools() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.tools")
-    m.Event_Start = ToolsEventStart
-    m.Event_Call = ToolsEventCall
-    m.ToolCall = ToolCallStub
-    m.Decoder = ToolsDecoderStub
-    m.answers = lambda results: [11, *(len(name) + len(value) for name, value in results)]
-    m.assistant_calls = lambda message, calls, current: [12, len(calls), int(current)]
-    m.format = lambda tools: GrammarStub("tools") if tools else None
-    return m
-
-
-@dataclass
 class MergedGridStub:
     t: int
     h: int
@@ -646,13 +520,16 @@ class MergedGridStub:
 
 class ImageStub:
     @classmethod
-    def from_bytes(cls, data: bytes):
-        if not data:
-            raise WitErr("empty image")
+    def decode(cls, b):
+        if not b.data:
+            raise WitErr("empty audio")
         return cls()
 
-    def tokens(self):
-        return [5, 6, 7]
+    @classmethod
+    def from_frames(cls, frames):
+        if frames is None:
+            raise WitErr("no frames")
+        return cls()
 
     def digest(self):
         return b"\x01\x02"
@@ -666,19 +543,32 @@ class ImageStub:
     def grid(self):
         return MergedGridStub(1, 2, 3)
 
-    def prefix_tokens(self):
-        return [5]
 
-    def suffix_tokens(self):
-        return [7]
+class AudioStub:
+    @classmethod
+    def decode(cls, b):
+        if not b.data:
+            raise WitErr("empty audio")
+        return cls()
+
+    def digest(self):
+        return b"\x01\x02"
+
+    def mels(self):
+        return 128
+
+    def frames(self):
+        return 3
+
+    def seconds(self):
+        return 0.03
 
 
 def _make_media() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.media")
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
-    m.Audio = ImageStub
-    m.Video = ImageStub
+    m.Audio = AudioStub
     return m
 
 
@@ -686,9 +576,28 @@ def _make_frames() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.frames")
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
+    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
     m.Frames = type("Frames", (), {})
     m.Pcm = type("Pcm", (), {})
     return m
+
+
+def _make_blob() -> types.ModuleType:
+    m = types.ModuleType("wit_world.imports.blob")
+    m.Blob = BlobStub
+    return m
+
+
+class BlobStub:
+    def __init__(self, data: bytes = b"") -> None:
+        self.data = data
+
+    @classmethod
+    def from_bytes(cls, data: bytes, content_type: str):
+        return cls(bytes(data))
+
+    def bytes(self) -> bytes:
+        return self.data
 
 
 # ---------------------------------------------------------------------------
@@ -714,17 +623,15 @@ def install() -> None:
         "model": _make_model(),
         "tokenizer": _make_tokenizer(),
         "session": _make_session(SESSION_SPY),
-        "chat": _make_chat(),
-        "reasoning": _make_reasoning(),
         "pie_inferlet_types": _make_types(),
         "channel": _make_channel(),
         "pipeline": _make_pipeline(),
         "working_set": _make_working_set(),
         "forward": _make_forward(),
         "grammar": _make_grammar(),
-        "tools": _make_tools(),
         "media": _make_media(),
         "frames": _make_frames(),
+        "blob": _make_blob(),
     }
     sys.modules.setdefault("componentize_py_types", _make_componentize_py_types())
 

@@ -8,34 +8,35 @@
  */
 export function name(): string;
 /**
- * Returns the model architecture identifier (e.g. "gemma4", "qwen3_6")
+ * What the model publishes of itself to its guests, as one JSON object:
+ * its program's `model(..., meta = {...})` (a draft head's depth, a
+ * block drafter's shape, a diffusion model's latent space and what a
+ * prompt makes of its inputs, ...), `{}` where it states none. The host
+ * passes it on unread. Static.
  */
-export function architecture(): string;
-export function draftBlock(): BlockDrafter | undefined;
-/**
- * How many tokens the model's own draft head proposes in one pass, each
- * fed the one before it: the leading entries of the `mtp.drafts` output
- * that are a chain, whatever width that output has. A guest drafting from
- * the head drafts at most this many a round. 0 for a model whose text
- * states no draft head. Static.
- */
-export function draftDepth(): number;
+export function meta(): string;
 /**
  * Every switch the bound model declares; empty for a one-path model.
  */
 export function switches(): Array<SwitchDecl>;
 /**
  * The lane of these `(name, value)` switches; unset ones take defaults.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function lane(switches: Array<[string, string]>): LaneDecl;
-export function latent(): LatentSpace | undefined;
-export function schedule(): ScheduleFact | undefined;
 /**
  * The most rows one pass may bind, across all its lanes. Static.
  */
 export function maxPassRows(): number;
 /**
- * Logits/output dimension (= hf_config.vocab_size). May EXCEED the
+ * The most blocks (one token each) one picture's run may carry: the
+ * engine's patch limit over a block's patches and, where no fire may
+ * hold part of a picture, its widest fire. 0 when nothing bounds it.
+ */
+export function maxPictureBlocks(): number;
+/**
+ * Logits/output dimension (the model's output vocab). May EXCEED the
  * tokenizer's vocabs() token count due to padding. Use THIS for
  * sampler-program lowering and any logits-shaped op; use vocabs() only for
  * token-space work. Sourced from the model (not hardcoded) so the
@@ -103,24 +104,6 @@ export function rsStateSize(): bigint;
 export type Dtype = import('./pie-inferlet-types.js').Dtype;
 export type Error = import('./pie-inferlet-types.js').Error;
 /**
- * What a guest needs to seed a BLOCK drafter's draft pass: the rows one
- * pass carries (the anchor and `rows - 1` mask slots) and the id every
- * row but the first carries in. Facts the head was trained
- * at, not policy: which rows to verify, and whether to draft at all, stay
- * the guest's. `none` for a model with no block drafter (a chained head
- * reads its drafts out as an output). Static.
- */
-export interface BlockDrafter {
-  rows: number,
-  maskToken: number,
-  /**
-   * The first row whose readout is a proposal: 1 when the anchor row
-   * proposes nothing, 0 when every row does (the anchor's row then
-   * predicts the token after it).
-   */
-  proposalsFrom: number,
-}
-/**
  * A switch the model declares and the values `forward-pass.switch` may
  * set it to, the first its default.
  */
@@ -155,7 +138,7 @@ export interface RowCountMultiple {
 /**
  * One input the model reads from its guest: `width` values of `dtype`
  * per `axis` entry; `rows` is set when the family fixes the row count
- * (Wan 2.2 attends its reference's 512 zero-padded context rows).
+ * (a model that attends a fixed number of zero-padded context rows).
  */
 export interface InputDecl {
   name: string,
@@ -193,65 +176,4 @@ export interface LaneDecl {
   state: boolean,
   embeds: boolean,
   outputs: Array<OutputDecl>,
-}
-/**
- * ── Generative facts ────────────────────────────────────────────────
- * A text model answers `none` to each.
- * The VAE's `[t, h, w, channels]` latent; latent frame 0 covers
- * `first-frames` pixel frames, each later one `temporal-compression`.
- */
-export interface LatentSpace {
-  channels: number,
-  spatialCompression: number,
-  temporalCompression: number,
-  firstFrames: number,
-}
-/**
- * The prediction target a schedule's velocity is.
- * # Variants
- * 
- * ## `"flow"`
- * 
- * Rectified flow: `x <- x + (sigma' - sigma) · v`.
- * ## `"epsilon"`
- * 
- * Epsilon prediction.
- * ## `"v"`
- * 
- * v-prediction.
- */
-export type ScheduleKind = "flow" | "epsilon" | "v";
-/**
- * The noise schedule the denoiser was trained under: `shift` is the
- * trained timestep shift (1.0 = none; a flow model's base `mu` when it
- * shifts by token count), `train-steps` scales the timestep axis,
- * `boundary` is the sigma a two-backbone family hands over at (`none`
- * for one backbone), `pinned-sigmas` a distilled model's fixed sigma
- * list, descending, without the final 0 (empty when the guest builds
- * its own), and `stream-shifts` names the per-modality shifts of a
- * family that runs several schedules at once. The library's
- * `latent::FlowMatchEuler` is built from this.
- * `none` when the model does not denoise.
- */
-export interface StreamShift {
-  /**
-   * A `stream` switch value (`stream` is a WIT keyword).
-   */
-  lane: string,
-  shift: number,
-}
-export interface ScheduleFact {
-  kind: ScheduleKind,
-  shift: number,
-  trainSteps: number,
-  boundary?: number,
-  pinnedSigmas: Float32Array,
-  /**
-   * The shift each STREAM's own sigma grid is built at, for a family
-   * whose modalities advance on different schedules inside ONE
-   * evaluation (MiniMax H3 runs video at 12 and audio at 3). Empty
-   * when `shift` serves every lane, which is every other family; a
-   * stream absent from the list takes `shift`.
-   */
-  streamShifts: Array<StreamShift>,
 }

@@ -136,15 +136,16 @@ pub(crate) fn load_model_engines(
 
     let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
     apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
+    // Checked whatever the build: a kv dtype this build does not know is
+    // refused here, before anything loads.
     let base_overrides = m.overrides()?;
-    let resolved_model = weights::resolve(
-        &m.source,
-        weights::Want {
-            backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
-            overrides: Some(&base_overrides),
-        },
-    )
-    .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    #[cfg(not(feature = "net"))]
+    drop(base_overrides);
+    let backend = if is_cpu { "cuda" } else { flavor.as_str() };
+    let arch = m.arch()?;
+    let resolved_model = weights::resolve(&m.weights, Some(&arch))
+        .with_context(|| format!("resolving the model for {:?}", m.name))?;
+    served_program(m, &arch, resolved_model.path(), platform_of(backend))?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -379,15 +380,18 @@ fn load(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
+    // A route's driver that is not there is refused before any weight is read.
+    let routes = translate::configured_routes(user_cfg)?;
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
     // load).
     runtime::bootstrap::note_maps_before_engines();
     runtime::catalog::set_overlay_dir(user_cfg.runtime.models_dir.as_deref())
         .map_err(|e| anyhow!("{}", e.0))?;
+    tracing::info!("{}", runtime::catalog::programs_source());
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, builtins),
+        Engine::None => return load_without_engine(user_cfg, builtins, routes),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -416,7 +420,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, builtins, engines, metadata)
+    let config = translate::build(user_cfg, builtins, engines, metadata, routes)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -428,28 +432,39 @@ fn load(
     })
 }
 
-/// The runtime with no engine: the deployment is the artifact's serving stamp's.
+/// The runtime with no engine: the deployment is the one `[model] arch`
+/// serves the artifact as.
 fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
+    routes: Vec<runtime::inferlet::routes::Routed>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
-    let want = weights::Want {
-        backend: None,
-        overrides: Some(&m.overrides()?),
-    };
-    let resolved = weights::resolve(&m.source, want)
+    let arch = m.arch()?;
+    let resolved = weights::resolve(&m.weights, Some(&arch))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = checkpoint::file::serve::stamp_of(&artifact)?
-        .map(|stamp| stamp.deployment)
-        .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?;
-    let config =
-        translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
-            .context("translating to bootstrap::Config")?;
+    // Laid out for the platform `[engine] type` names, as a boot with that
+    // engine lays it out, though no forward pass reads its planes.
+    let kind = user_cfg.engine.kind;
+    let backend = if kind == config::EngineKind::Cpu {
+        "cuda"
+    } else {
+        kind.as_str()
+    };
+    let deployment = served_program(m, &arch, &artifact, platform_of(backend))?;
+    let config = translate::build_without_engine(
+        user_cfg,
+        builtins,
+        &artifact,
+        &deployment,
+        metadata,
+        routes,
+    )
+    .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model: m.name.clone(),
         kv_handle: None,
@@ -467,6 +482,45 @@ fn load_without_engine(
         },
         config,
     })
+}
+
+/// Serves the architecture `arch` names under its arguments over the
+/// artifact at `checkpoint` (its planes lowered for `platform`, the boot's
+/// backend): its deployment's name.
+fn served_program(
+    m: &config::ModelConfig,
+    arch: &runtime::arch::Arch,
+    checkpoint: &Path,
+    platform: Option<poem_ir::Platform>,
+) -> Result<String> {
+    runtime::catalog::clear_program();
+    let served = runtime::catalog::serve_program(arch, checkpoint, platform)
+        .map_err(|why| anyhow!("model {:?}: {why}", m.name))?;
+    tracing::info!(
+        model = m.name,
+        arch = arch.file,
+        entry = served.origin_name(),
+        deployment = served.name,
+        parts = ?served.deploy.parts,
+        drafter = ?served.deploy.drafter,
+        weights = ?served.deploy.weights,
+        "the architecture serves the artifact as stored"
+    );
+    Ok(served.name)
+}
+
+/// The platform whose planes the backend `backend` reads.
+fn platform_of(backend: &str) -> Option<poem_ir::Platform> {
+    [
+        poem_ir::Platform::Cuda,
+        poem_ir::Platform::Metal,
+        poem_ir::Platform::Wgpu,
+        poem_ir::Platform::Vulkan,
+        poem_ir::Platform::Xla,
+        poem_ir::Platform::Cerebras,
+    ]
+    .into_iter()
+    .find(|p| p.backend() == backend)
 }
 
 fn artifact_name(path: &Path) -> String {

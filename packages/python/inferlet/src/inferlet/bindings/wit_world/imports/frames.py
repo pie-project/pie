@@ -14,17 +14,14 @@ preprocessed span: the payload stays host-side (host memory today, a device
 pointer once the VAE writes one), and the guest holds a handle plus the
 facts it needs to size a job — width, height, count, fps.
 
-Two doors lead out of a handle, and they are not the same door:
+Two doors lead out of a handle, and neither copies into linear memory:
 
-  * `encode(format)` returns the encoded bytes AS A GUEST VALUE. That is a
-    copy into linear memory, taken deliberately, for a guest that wants to
-    hash the file, splice it into a multipart body, or hand it to
-    `wasi:filesystem`. A 4K clip through this door is a 4K clip in the
-    guest's heap.
-  * `session.send-frames` encodes and streams to the client WITHOUT the
-    bytes ever being materialized in linear memory. This is the door the
-    happy path uses, and the reason the resource exists rather than a
-    `list<u8>`-returning function.
+  * `encode(format)` returns the encoded file as a `blob`, which stays on
+    the host. A guest that wants the bytes themselves (to hash the file,
+    or splice it into a body it writes) reads them through the blob,
+    deliberately; one that hands the file on (a `serve` response, a
+    `body-stream` chunk) never touches them.
+  * `session.send-frames` encodes and streams to the client in one step.
 
 `from-rgb8` is the host-side constructor: a guest (or a test) that has raw
 interleaved RGB8 can build a handle before any VAE exists.
@@ -58,6 +55,7 @@ from abc import abstractmethod
 import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
+from ..imports import blob
 from ..imports import channel
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
@@ -89,6 +87,22 @@ class ImageFormat(Enum):
     RAW_RGB8 = 3
     Y4M = 4
     MP4_H264 = 5
+
+class Filter(Enum):
+    """
+    How `resize` resamples. Every filter but `bilinear-no-antialias` is
+    Pillow's to the byte: its weights over every source pixel a target one
+    covers (so a shrunk picture is antialiased), held to 22 bits, a pass
+    across and then one down, each rounded to bytes.
+    `bilinear-no-antialias` reads the four source pixels about a target
+    one's center however many it covers (torch's bilinear `interpolate`).
+    """
+    BOX = 0
+    BILINEAR = 1
+    HAMMING = 2
+    BICUBIC = 3
+    LANCZOS = 4
+    BILINEAR_NO_ANTIALIAS = 5
 
 class AudioFormat(Enum):
     """
@@ -149,19 +163,21 @@ class Frames:
         """
         raise NotImplementedError
     @classmethod
-    def decode(cls, bytes: bytes) -> Self:
+    def decode(cls, b: blob.Blob) -> Self:
         """
-        **THE WAY IN**: decode an encoded still (PNG / JPEG / GIF / WebP) or a
-        y4m clip (4:2:0; an mp4 is refused with the ffmpeg line to convert it)
-        into a handle. The format is SNIFFED from the bytes — a caller
+        **THE WAY IN**: decode an encoded still (PNG / JPEG / WebP), an
+        animated GIF (every frame; `fps` the rate its first delay states,
+        0 for none) or a y4m clip (4:2:0; an mp4 is refused with the ffmpeg
+        line to convert it) held in `b` into a handle, host-side: the encoded
+        bytes never enter linear memory. The format is SNIFFED from the bytes — a caller
         holding a file holds its magic too, and a stated format that
         disagreed with the bytes would be one more thing to get wrong.
         
         This is `encode`'s pair, and it is what lets a guest hand a
         PICTURE to a VAE encode pass: img2img, inpainting, a
-        reference lane. `media.image` is the other door and the wrong one
-        here — it patchifies for a vision tower and answers TOKENS, and a
-        diffusion model has no vision front-end for it to ask.
+        reference lane. It is the vision tower's way in too: a driver
+        decodes here, sizes the picture by `resize` and `crop` as its model
+        reads it, and cuts it by `media.image.from-frames`.
         
         Errors, by name and with the byte count, when the bytes decode to
         nothing. A picture that did not decode is not a black picture.
@@ -200,6 +216,37 @@ class Frames:
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
+    def resize(self, width: int, height: int, filter: Filter) -> Self:
+        """
+        Every frame resampled by `filter` to `width` x `height`. A frame
+        already that size is copied as it is. A zero side is refused.
+        
+        The host sizes nothing: what size a model reads a picture at is
+        its driver's arithmetic, and this is the pixels' half of it.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def crop(self, left: int, top: int, width: int, height: int, fill: Tuple[int, int, int]) -> Self:
+        """
+        Every frame cut to the `width` x `height` window whose top left is
+        the pixel (`left`, `top`) of it. A window reaching past the frame
+        (a negative `left` or `top`, or a side past its edge) reads `fill`
+        there, as RGB, so a crop pads as well: a picture set on a larger
+        canvas is the canvas-sized window around it. A zero side is
+        refused.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def frame(self, index: int) -> Self:
+        """
+        The `index`-th frame, alone: a still out of a clip. Errors past the
+        last frame.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
     def width(self) -> int:
         """
         Frame width in pixels.
@@ -221,11 +268,10 @@ class Frames:
         stated no rate.
         """
         raise NotImplementedError
-    def encode(self, format: ImageFormat) -> bytes:
+    def encode(self, format: ImageFormat) -> blob.Blob:
         """
-        Encode into `format` and return the bytes AS A GUEST VALUE — a copy
-        into linear memory. Prefer `session.send-frames` when the bytes are
-        headed for the client and nothing in the guest reads them.
+        Encode into `format`, as a host-resident blob whose content type is
+        the format's.
         
         Errors: a still format against a multi-frame handle, `mp4-h264`
         without an NVIDIA encoder, or an encoder failure — each by name.
@@ -271,9 +317,9 @@ class Pcm:
         Channel count (interleaved).
         """
         raise NotImplementedError
-    def encode(self, format: AudioFormat) -> bytes:
+    def encode(self, format: AudioFormat) -> blob.Blob:
         """
-        Encode into `format` and return the bytes as a guest value. Total,
+        Encode into `format`, as a host-resident blob. Total,
         because both formats are a header plus a transcode of samples the
         handle already holds: there is nothing here that can fail.
         """

@@ -152,34 +152,3 @@ impl Block for Seats {
         Some(source(&text, self.m))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// One seat writes every source as it was before the seats.
-    #[test]
-    fn one_seat_writes_the_sources_as_they_were() {
-        for (name, text) in crate::kernels_cerebras::sources::KERNELS
-            .iter()
-            .chain(crate::kernels_cerebras::sources::OPS)
-        {
-            let one = source(text, 1);
-            assert!(!one.contains("//+seats"), "{name}: a seat line at one seat");
-            let plain: Vec<&str> = text
-                .lines()
-                .filter(|l| !l.ends_with(RING) && !l.ends_with(ONE))
-                .collect();
-            let ring = source(text, 3);
-            assert!(
-                !ring.contains("//-seats") && !ring.contains("//+seats"),
-                "{name}"
-            );
-            for l in plain {
-                assert!(one.contains(l) && ring.contains(l), "{name}: {l}");
-            }
-        }
-        assert_eq!(source("a\nb //-seats\nc //+seats\nd", 1), "a\nb\nd");
-        assert_eq!(source("a\nb //-seats\nc //+seats\nd", 2), "a\nc\nd");
-    }
-}

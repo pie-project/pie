@@ -16,7 +16,7 @@
 //! install. Nothing is ever overwritten: other bytes are another blob, and
 //! installing a build again only makes it the latest.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -74,6 +74,9 @@ pub struct Repository {
     /// The binary's own programs, by name: the system's, under whatever it
     /// installs of the same name.
     builtins: BTreeMap<String, (ProgramHash, &'static [u8])>,
+    /// The built-ins the configuration binds (the driver, under the API
+    /// routes' names): what runs under the name, whatever is installed.
+    bound: BTreeSet<String>,
 }
 
 impl Repository {
@@ -82,6 +85,7 @@ impl Repository {
         Self {
             storage: Storage::Memory(Memory::default()),
             builtins: BTreeMap::new(),
+            bound: BTreeSet::new(),
         }
     }
 
@@ -97,6 +101,7 @@ impl Repository {
         Self {
             storage,
             builtins: BTreeMap::new(),
+            bound: BTreeSet::new(),
         }
     }
 
@@ -120,6 +125,13 @@ impl Repository {
     pub fn add_builtin(&mut self, name: &str, component: &'static [u8]) {
         self.builtins
             .insert(name.to_string(), (ProgramHash::of(component), component));
+    }
+
+    /// [`Repository::add_builtin`], and what runs under `name` whatever is
+    /// installed of it.
+    pub fn bind(&mut self, name: &str, component: &'static [u8]) {
+        self.add_builtin(name, component);
+        self.bound.insert(name.to_string());
     }
 
     pub fn is_builtin_name(&self, name: &str) -> bool {
@@ -202,6 +214,14 @@ impl Repository {
     /// The builds `tenant` sees under `name`, a namespace at a time in the
     /// order it looks, each oldest first.
     fn visible(&self, tenant: Option<&str>, name: &str) -> Vec<Vec<ProgramHash>> {
+        if self.bound.contains(name) {
+            return self
+                .builtins
+                .get(name)
+                .map(|(hash, _)| vec![hash.clone()])
+                .into_iter()
+                .collect();
+        }
         let tenant = tenant.map(|t| Namespace::Tenant(t.to_string()));
         let mut tiers: Vec<Vec<ProgramHash>> = tenant
             .iter()
@@ -274,7 +294,7 @@ impl Repository {
                 language: None,
                 bytes: bytes.len() as u64,
                 builtin: true,
-                current: !system_names.contains(name),
+                current: self.bound.contains(name) || !system_names.contains(name),
             });
         }
         out
@@ -794,6 +814,7 @@ mod tests {
         tenants_see_their_own_and_the_systems_but_not_each_others().await;
         the_same_bytes_are_one_blob_whoever_installs_them().await;
         a_builtin_is_the_systems_under_what_the_operator_installs().await;
+        a_bound_builtin_runs_under_its_name_whatever_is_installed().await;
         a_running_host_sees_what_another_process_did().await;
         removing_and_pruning_reclaim_the_blobs_nothing_names().await;
         an_in_memory_repository_serves_builtins_and_uploads_without_disk().await;
@@ -943,6 +964,17 @@ mod tests {
             repo.resolve(Some("t"), &reference("compat")).unwrap(),
             builtin
         );
+    }
+
+    async fn a_bound_builtin_runs_under_its_name_whatever_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repository::new(dir.path().to_path_buf());
+        repo.bind("compat", b"\0asm-driver");
+        install(&mut repo, Namespace::System, "compat.wasm", b"\0asm-op").await;
+        let ran = repo.resolve(Some("t"), &reference("compat")).unwrap();
+        assert_eq!(ran.hash, ProgramHash::of(b"\0asm-driver"));
+        let current: Vec<bool> = repo.list().iter().map(|l| l.current).collect();
+        assert_eq!(current, [true, true]);
     }
 
     async fn a_running_host_sees_what_another_process_did() {

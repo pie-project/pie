@@ -8,7 +8,9 @@ fn test_slots() -> backend_cuda::window::Slots {
     backend_cuda::window::Slots::new(8, 512, 8, 1, 4096, 2, 512, false)
 }
 
-const DEPLOYMENT: &str = "qwen35-d0.8b-bf16-kv-bf16";
+/// Served with its MTP head: its drafted rows are a class of their own,
+/// which is what leaves a window owing fallback rows.
+const DEPLOYMENT: &str = "qwen35(drafter=mtp,size=d0p8b)-mtp-bf16-kv-bf16";
 
 fn budget() -> Budget {
     Budget {
@@ -81,6 +83,11 @@ fn a_window_p4_promised_whole_is_still_a_bake_integrity_refusal() {
         test_slots(),
     )
     .expect_err("a promise P4 made and this table broke");
+    // Refused as a broken promise, the bound P4 counted named: not as a
+    // window it wrote no fallback row for.
     let said = refusal.to_string();
-    assert!(said.contains("no fallback row"), "{said}");
+    assert!(
+        said.contains("where P4 counted 1 on the order it shipped"),
+        "{said}"
+    );
 }

@@ -137,6 +137,7 @@ fn load_request(trace: Trace, checkpoint: std::path::PathBuf) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: 1,
         steps: engine::StepRules::default(),
+        contract: None,
     }
 }
 

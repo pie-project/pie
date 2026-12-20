@@ -557,6 +557,3 @@ impl Landings {
         self.held.len()
     }
 }
-
-#[cfg(test)]
-mod digest_tests {}

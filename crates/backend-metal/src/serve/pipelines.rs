@@ -693,16 +693,15 @@ impl Shell {
             self.rehost(self.arena.current());
         }
         // Build the plain kernels the image fires' shapes route to at every row count.
-        for &(columns, contraction, f32_out, most) in &pictured {
+        for &(columns, contraction, out, most) in &pictured {
             for rows in 1..=most {
-                let entry = crate::kernels_metal::linear::gemm::route(
+                if let Some(fire) = crate::kernels_metal::linear::gemm::route_of(
                     &self.tuning,
                     rows,
                     columns,
                     contraction,
-                    f32_out,
-                );
-                if let Some(fire) = crate::kernels_metal::linear::gemm::kernel(&entry) {
+                    out,
+                ) {
                     self.pipelines.warm(&self.device, fire)?;
                 }
             }
@@ -710,7 +709,7 @@ impl Shell {
         shapes.extend(pictured);
         // Every dense matmul kernel a fire's rows can reach is built: each
         // shape the walk dispatched, at every row count up to the most it
-        // dispatched it at, routes (gemm::route under this load's tuning)
+        // dispatched it at, routes (gemm::route_of under this load's tuning)
         // to a kernel the walk built, or the load is refused by name here,
         // never a fire while serving.
         let built: std::collections::HashSet<String> = self
@@ -721,17 +720,23 @@ impl Shell {
             .collect();
         let tuning = &self.tuning;
         let mut unbuilt: Vec<String> = Vec::new();
-        for &(columns, contraction, f32_out, most) in &shapes {
+        for &(columns, contraction, out, most) in &shapes {
             for rows in 1..=most {
-                let entry = crate::kernels_metal::linear::gemm::route(
+                match crate::kernels_metal::linear::gemm::route_of(
                     tuning,
                     rows,
                     columns,
                     contraction,
-                    f32_out,
-                );
-                if !built.contains(&entry) {
-                    unbuilt.push(format!("{entry} at {rows} x {columns} x {contraction}"));
+                    out,
+                ) {
+                    Some(fire) if built.contains(fire.entrypoint) => {}
+                    Some(fire) => unbuilt.push(format!(
+                        "{} at {rows} x {columns} x {contraction}",
+                        fire.entrypoint
+                    )),
+                    None => unbuilt.push(format!(
+                        "no kernel lands {out:?} at {rows} x {columns} x {contraction}"
+                    )),
                 }
             }
         }

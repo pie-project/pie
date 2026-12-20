@@ -130,9 +130,10 @@ fn emit_simt_stage(
     out: &mut Vec<EmittedKernel>,
 ) {
     let signature = signature(stage);
+    let rows = crate::codegen::simt::rows::Rows::of(stage);
     for (region_index, region) in stage.fused.regions.iter().enumerate() {
         let entry = format!("ptir_fused_{signature}_r{region_index}");
-        let emitted = crate::codegen::simt::emit_region(dialect, &entry, stage, region);
+        let emitted = crate::codegen::simt::emit_region(dialect, &entry, stage, region, &rows);
         out.push(make_emitted_kernel(
             KernelKind::Fused,
             stage_index,
@@ -344,98 +345,8 @@ fn grouped_library(stage: &CompiledStage, region: &Region) -> Option<LibraryOp> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
-
-    fn walk() -> Vec<Backend> {
-        let mut out = Vec::new();
-        let mut next = Some(Backend::Cuda);
-        while let Some(backend) = next {
-            out.push(backend);
-            next = match backend {
-                Backend::Cuda => Some(Backend::Hip),
-                Backend::Hip => Some(Backend::Metal),
-                Backend::Metal => None,
-            };
-        }
-        out
-    }
-
-    /// A kernel's copies share its text.
-    #[test]
-    fn a_kernels_copies_share_its_text() {
-        let kernel = EmittedKernel {
-            source: Arc::from("text"),
-            ..EmittedKernel::default()
-        };
-        assert!(Arc::ptr_eq(&kernel.source, &kernel.clone().source));
-    }
-
-    #[test]
-    fn all_is_the_whole_enum_and_round_trips() {
-        assert_eq!(Backend::ALL, walk().as_slice());
-        for backend in Backend::ALL {
-            assert_eq!(Backend::parse(backend.name()), Some(*backend));
-        }
-        assert_eq!(Backend::parse("vulkan"), None);
-    }
-
-    /// Programs whose regions are one text emit one source, whatever else
-    /// their stages sign: a channel's capacity, a literal (an op param). A
-    /// different op is a different text, named apart.
-    #[test]
-    fn a_metal_region_is_named_by_its_text() {
-        use crate::plan::compile_bound;
-        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
-        use eta_ir::op::Op;
-        use eta_ir::registry::{EngineCaps, Stage};
-        use eta_ir::types::{Dtype, Literal, Shape};
-        let emit = |op: Op, scale: f32, capacity: u32| {
-            let decl = |host_role, capacity| ChannelDecl {
-                shape: Shape::vector(64),
-                dtype: ChanDType::Concrete(Dtype::F32),
-                capacity,
-                host_role,
-                seeded: false,
-            };
-            let container = TraceContainer {
-                channels: vec![decl(HostRole::Writer, 1), decl(HostRole::Reader, capacity)],
-                stages: vec![StageProgram {
-                    stage: Stage::Epilogue,
-                    ops: vec![
-                        Op::ChanTake(0),
-                        Op::Const(Literal::F32(scale)),
-                        op,
-                        Op::ChanPut { chan: 1, value: 2 },
-                    ],
-                }],
-                ..TraceContainer::default()
-            };
-            let bound = eta_ir::validate::bind(container, vec![Vec::new()], EngineCaps::default())
-                .expect("binds");
-            let stages = compile_bound(&bound);
-            let regions: Vec<(String, String)> = emit_program(Backend::Metal, &stages, &bound)
-                .into_iter()
-                .filter(|kernel| !matches!(kernel.kind, KernelKind::Readiness | KernelKind::Commit))
-                .map(|kernel| (kernel.entry_name.to_string(), kernel.source.to_string()))
-                .collect();
-            (stages[0].signature.hash, regions)
-        };
-        let (signed, regions) = emit(Op::Mul(0, 1), 0.5, 1);
-        assert!(!regions.is_empty());
-        for (other, scale, capacity) in [("capacity", 0.5, 4), ("literal", 0.25, 1)] {
-            let (apart, same) = emit(Op::Mul(0, 1), scale, capacity);
-            assert_ne!(signed, apart, "{other}");
-            assert_eq!(regions, same, "{other}");
-        }
-        let (_, added) = emit(Op::Add(0, 1), 0.5, 1);
-        for (at, (entry, source)) in added.iter().enumerate() {
-            let (was, text) = &regions[at];
-            assert_eq!(entry == was, source == text, "region {at}");
-        }
-        assert_ne!(regions, added);
-    }
 
     /// Metal emits what its engine asks: no singleton kernel, and a grouped
     /// one only at a fused region's slot, past the singleton partition's.

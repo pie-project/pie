@@ -38,6 +38,8 @@ export function take(name: string, kind: HandleKind): Handle | undefined;
  * once its last fire has settled; frames and pcm never cross linear
  * memory. Refused if the launch expects no such return, or has one
  * already; `h` is dropped either way it fails.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function give(name: string, h: Handle): void;
 /**
@@ -53,11 +55,15 @@ export function give(name: string, h: Handle): void;
  * `name` is a suggested file name, carried beside the bytes to the
  * client (`pie run -o DIR` writes it there under this name). It is a
  * suggestion, not a path: the client sanitises it.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function sendFrames(f: Frames, format: ImageFormat, name: string): void;
 /**
  * `send-frames` for audio. Same statute: the samples are encoded
  * host-side and streamed out, never materialized in linear memory.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function sendPcm(p: Pcm, format: AudioFormat, name: string): void;
 /**
@@ -74,6 +80,8 @@ export function receiveFileBlocking(): Blob | undefined;
  * Merges `props`, a JSON object, into this process's PLEX props; a `null`
  * removes a name. `cluster/` names are the cluster policy's, left as they
  * are; props over the limits are refused.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function setProps(props: string): void;
 /**
@@ -82,8 +90,8 @@ export function setProps(props: string): void;
  * cached.
  */
 export function cachedTokens(): number;
-export type Blob = import('./pie-inferlet-types.js').Blob;
 export type Error = import('./pie-inferlet-types.js').Error;
+export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Frames = import('./pie-inferlet-frames.js').Frames;
 export type Pcm = import('./pie-inferlet-frames.js').Pcm;
 export type ImageFormat = import('./pie-inferlet-frames.js').ImageFormat;

@@ -32,6 +32,12 @@ pub struct CudaEngineOptions {
     pub expert_load_window: Option<u32>,
     pub expert_rebalance_moves: Option<u32>,
     pub expert_rebalance_gain: Option<f64>,
+    /// The bytes of local memory a kernel thread may spill, reserved at
+    /// load for every thread the device holds at once, before the load
+    /// reads the card's room. Omitted, each kernel reserves what it reports
+    /// as it loads, the reservation grown to the most any of them spills
+    /// where the device has room and refused by name where it has none.
+    pub spill_per_thread: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

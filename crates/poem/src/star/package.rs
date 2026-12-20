@@ -13,23 +13,25 @@ use std::sync::LazyLock;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{Evaluator, ReturnFileLoader};
 use starlark::syntax::{AstModule, Dialect};
-use starlark::values::{FrozenHeapName, OwnedFrozenValue};
+use starlark::values::FrozenHeapName;
 
-use crate::star::manifest::Manifest;
+use crate::star::module::{Stage, StageGuard};
+use crate::star::source::Source;
 
 /// The globals every file of a package is evaluated with: Starlark's own
 /// library, and every stage's builtins.
 pub(crate) fn globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         base()
-            .with(crate::star::manifest::manifest)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
             .with(crate::star::state::globals)
-            .with(crate::star::generative::generative)
             .with(crate::star::forward::forward)
             .with(crate::star::forward::ops)
             .with(crate::star::formats::formats)
+            .with(crate::star::program::globals)
+            .with(crate::star::media::globals)
+            .with(crate::star::tokenizers::globals)
             .build()
     });
     &ALL
@@ -48,211 +50,228 @@ pub(crate) fn base() -> GlobalsBuilder {
     .with(crate::star::layout::dtypes)
 }
 
-/// A model package, its files frozen.
-pub struct Package {
-    name: String,
-    sources: BTreeMap<String, String>,
-    modules: BTreeMap<String, FrozenModule>,
+/// Files evaluated and frozen, each once, by its path under the root.
+#[derive(Default)]
+pub(crate) struct Evaluated {
+    pub(crate) modules: BTreeMap<String, FrozenModule>,
     /// What each file binds by `load`, which is another file's, not its own.
-    loaded: BTreeMap<String, BTreeSet<String>>,
-    manifest: Manifest,
+    pub(crate) loaded: BTreeMap<String, BTreeSet<String>>,
+    /// Each file as it was evaluated, in order: once each.
+    pub(crate) order: Vec<String>,
+    /// The files each file loads, by their paths, in order.
+    pub(crate) loads: BTreeMap<String, Vec<String>>,
 }
 
-impl Package {
-    /// The package `name` of `files` (file name, source).
-    pub fn new(name: &str, files: &[(&str, &str)]) -> anyhow::Result<Package> {
-        let mut sources: BTreeMap<&str, &str> = files.iter().copied().collect();
-        sources.entry(CODEC.0).or_insert(CODEC.1);
-        let mut modules = BTreeMap::new();
-        let mut loaded = BTreeMap::new();
-        // The package's own files, and the importer's codecs it is always
-        // read with; a library file is frozen only as one of these loads it,
-        // so a catalog does not evaluate every `//lib/` file once a package.
-        let roots = sources
-            .keys()
-            .filter(|file| !file.starts_with(LIBRARY) || **file == CODEC.0);
-        for file in roots {
-            freeze(
-                name,
-                file,
-                &sources,
-                &mut modules,
-                &mut loaded,
-                &mut Vec::new(),
-            )?;
+impl Evaluated {
+    /// The files `file` was evaluated with, itself last, in the order they
+    /// are evaluated in when it is the first: what each loads before it.
+    pub(crate) fn order_of(&self, file: &str) -> Vec<String> {
+        fn visit(of: &Evaluated, file: &str, order: &mut Vec<String>) {
+            if order.iter().any(|f| f == file) {
+                return;
+            }
+            for load in &of.loads[file] {
+                visit(of, load, order);
+            }
+            order.push(file.to_string());
         }
-        let manifest = match defining(name, &modules, &loaded, "SPECS")? {
-            Some(file) => Manifest::of(name, &modules[file])?,
-            None => Manifest::default(),
-        };
-        Ok(Package {
-            name: name.to_string(),
-            sources: sources
-                .iter()
-                .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
-                .collect(),
-            modules,
-            loaded,
-            manifest,
-        })
+        let mut order = Vec::new();
+        visit(self, file, &mut order);
+        order
     }
 
-    /// The package's own files: not the importer's (`//pie/…`), which every
-    /// package is built with and its digest still follows.
-    pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.sources
+    /// Evaluate the file at `file` (a key of `source`) and what it loads, in
+    /// `stage`, each file once; `loading` is the chain of loads that led here.
+    pub(crate) fn freeze(
+        &mut self,
+        label: &str,
+        file: &str,
+        source: &Source,
+        stage: Stage,
+        loading: &mut Vec<String>,
+    ) -> anyhow::Result<()> {
+        let strict = stage == Stage::Declare;
+        if self.modules.contains_key(file) {
+            return Ok(());
+        }
+        if loading.iter().any(|f| f == file) {
+            anyhow::bail!(
+                "`{label}/{file}` loads itself: {} → {file}",
+                loading.join(" → ")
+            );
+        }
+        let text = source.read(file)?;
+        let ast = AstModule::parse(&format!("{label}/{file}"), text, &Dialect::Extended)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        loading.push(file.to_string());
+        let mut keys: Vec<(String, String)> = Vec::new();
+        for load in ast.loads() {
+            self.loaded
+                .entry(file.to_string())
+                .or_default()
+                .extend(load.symbols.keys().map(|local| (*local).to_string()));
+            let relative = load.module_id.starts_with("./") || load.module_id.starts_with("../");
+            // The shared helpers under `lib/` load each other as `//lib/…`:
+            // the kernel manifests evaluate them under that prefix. A
+            // program's own files load relatively.
+            let shared = is_library(file) && load.module_id.starts_with("//lib/");
+            if strict && !relative && !shared {
+                anyhow::bail!(
+                    "`{label}/{file}` loads `{}`: a program's file loads by a path relative \
+                     to itself, starting `./` or `../` (`//lib/…` is for the shared helpers \
+                     under `lib/`)",
+                    load.module_id
+                );
+            }
+            let key = source
+                .resolve(Some(file), load.module_id)
+                .map_err(|why| anyhow::anyhow!("`{label}/{file}`: {why}"))?;
+            self.freeze(label, &key, source, stage, loading)?;
+            keys.push((load.module_id.to_string(), key));
+        }
+        loading.pop();
+        self.loads.insert(
+            file.to_string(),
+            keys.iter().map(|(_, key)| key.clone()).collect(),
+        );
+        let loads_map = keys
             .iter()
-            .filter(|(f, _)| *f != CODEC.0)
-            .map(|(f, s)| (f.as_str(), s.as_str()))
-    }
-
-    /// A digest of the name and files: what an artifact records of its package.
-    #[must_use]
-    pub fn digest(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(self.name.as_bytes());
-        for (file, source) in &self.sources {
-            hasher.update(&[0]);
-            hasher.update(file.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(source.as_bytes());
-        }
-        hasher.finalize().to_hex().to_string()
-    }
-
-    /// What the package states of itself in its `MODELS` (and `PUBLISHED`).
-    #[must_use]
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
-    /// The package's name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The entry `name` (`layout`, `forward`, …): what the one file that
-    /// defines it defines, or none if no file does.
-    pub(crate) fn entry(&self, name: &str) -> anyhow::Result<Option<OwnedFrozenValue>> {
-        Ok(
-            match defining(&self.name, &self.modules, &self.loaded, name)? {
-                Some(file) => Some(self.modules[file].get(name)?),
-                None => None,
-            },
-        )
-    }
-
-    /// The entry `name`, which the package must define.
-    pub(crate) fn required(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
-        self.entry(name)?
-            .ok_or_else(|| anyhow::anyhow!("the package `{}` defines no `{name}`", self.name))
-    }
-
-    /// A symbol exported by the built-in `//pie/codec.poem` module (e.g., `mapped`).
-    pub(crate) fn codec_symbol(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
-        self.modules
-            .get(CODEC.0)
-            .ok_or_else(|| anyhow::anyhow!("codec module `{}` missing", CODEC.0))?
-            .get(name)
-            .map_err(|e| anyhow::anyhow!("codec symbol `{name}` missing: {e}"))
+            .map(|(id, key)| (id.as_str(), &self.modules[key]))
+            .collect();
+        let loader = ReturnFileLoader {
+            modules: &loads_map,
+        };
+        let globals = globals();
+        let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
+            {
+                let _stage = StageGuard::enter(stage);
+                let mut eval = Evaluator::new(&module);
+                eval.set_loader(&loader);
+                eval.eval_module(ast, globals)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            module
+                .freeze_named(FrozenHeapName::User(Box::new(format!("{label}/{file}"))))
+                .map_err(|e| anyhow::anyhow!("{e:?}"))
+        })?;
+        self.modules.insert(file.to_string(), frozen);
+        self.order.push(file.to_string());
+        Ok(())
     }
 }
 
-fn freeze(
-    package: &str,
-    file: &str,
-    sources: &BTreeMap<&str, &str>,
-    modules: &mut BTreeMap<String, FrozenModule>,
-    loaded: &mut BTreeMap<String, BTreeSet<String>>,
-    loading: &mut Vec<String>,
-) -> anyhow::Result<()> {
-    if modules.contains_key(file) {
-        return Ok(());
-    }
-    if loading.iter().any(|f| f == file) {
-        anyhow::bail!(
-            "`{package}/{file}` loads itself through {}",
-            loading.join(" → ")
-        );
-    }
-    let source = sources
-        .get(file)
-        .ok_or_else(|| anyhow::anyhow!("the package `{package}` has no `{file}` to load"))?;
-    let ast = AstModule::parse(
-        &format!("{package}/{file}"),
-        (*source).to_string(),
-        &Dialect::Extended,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
-    loading.push(file.to_string());
-    for load in ast.loads() {
-        loaded
-            .entry(file.to_string())
-            .or_default()
-            .extend(load.symbols.keys().map(|local| (*local).to_string()));
-        freeze(package, load.module_id, sources, modules, loaded, loading)?;
-    }
-    loading.pop();
-    let loads: Vec<(String, &FrozenModule)> = ast
-        .loads()
-        .into_iter()
-        .map(|load| (load.module_id.to_string(), &modules[load.module_id]))
-        .collect();
-    let loads_map = loads.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let loader = ReturnFileLoader {
-        modules: &loads_map,
+/// Whether the file at `key` is a library's: a helper under a `lib/`
+/// directory (the root's, or a tree's under it: `models/lib/`), whose names
+/// are never a package's entries.
+pub(crate) fn is_library(key: &str) -> bool {
+    key.starts_with("lib/") || key.contains("/lib/")
+}
+
+/// Whether `text` is a program's entry: a file that defines `model` taking
+/// the program's arguments ([`entry_parameters`]).
+#[must_use]
+pub fn is_entry(text: &str) -> bool {
+    AstModule::parse("entry", text.to_string(), &Dialect::Extended)
+        .is_ok_and(|ast| entry_parameters(&ast).is_some())
+}
+
+/// The files of the models directory `models` an entry may load: every file
+/// under its `lib/`, keyed `lib/<name>`, and every file at its top, keyed by
+/// its name: a family's code, wherever it lives, a family's `def model(...)`
+/// entry among them, since another entry may load it. For a test that opens an entry,
+/// its text edited, beside them.
+///
+/// # Errors
+///
+/// A directory or file that cannot be read.
+pub fn shared_files(models: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
+    let poems = |dir: &std::path::Path| -> anyhow::Result<Vec<(String, String)>> {
+        let mut files = Vec::new();
+        for file in std::fs::read_dir(dir).map_err(|why| anyhow::anyhow!("{dir:?}: {why}"))? {
+            let path = file?.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "poem") {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|why| anyhow::anyhow!("{path:?}: {why}"))?;
+                files.push((name, text));
+            }
+        }
+        Ok(files)
     };
-    let globals = globals();
-    let frozen = Module::with_temp_heap(|module| -> anyhow::Result<FrozenModule> {
-        {
-            let _stage =
-                crate::star::module::StageGuard::enter(crate::star::module::Stage::TopLevel);
-            let mut eval = Evaluator::new(&module);
-            eval.set_loader(&loader);
-            eval.eval_module(ast, globals)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-        }
-        module
-            .freeze_named(FrozenHeapName::User(Box::new(format!("{package}/{file}"))))
-            .map_err(|e| anyhow::anyhow!("{e:?}"))
-    })?;
-    modules.insert(file.to_string(), frozen);
-    Ok(())
+    let mut files: Vec<(String, String)> = poems(&models.join("lib"))?
+        .into_iter()
+        .map(|(name, text)| (format!("lib/{name}"), text))
+        .collect();
+    files.extend(poems(models)?);
+    files.sort();
+    Ok(files)
 }
 
-/// The prefix of the libraries every package may load: helpers, whose names
-/// are never a package's entries. The catalog's are `//lib/…`; the
-/// importer's own, which every package may load, `//pie/…`.
-const LIBRARY: &str = "//";
-
-/// The importer's codecs: how a release stores its quantized weights.
-const CODEC: (&str, &str) = ("//pie/codec.poem", include_str!("codec.poem"));
-
-/// The one file of the package's own (`modules` but its libraries) that
-/// defines `name`, or none; two that do are refused, for an entry is the
-/// package's, not a file's.
-fn defining<'m>(
-    package: &str,
-    modules: &'m BTreeMap<String, FrozenModule>,
-    loaded: &BTreeMap<String, BTreeSet<String>>,
-    name: &str,
-) -> anyhow::Result<Option<&'m str>> {
-    let mut found = modules
-        .iter()
-        .filter(|(file, module)| {
-            !file.starts_with(LIBRARY)
-                && module.names().any(|n| n.as_str() == name)
-                && !loaded.get(*file).is_some_and(|names| names.contains(name))
-        })
-        .map(|(file, _)| file.as_str());
-    let first = found.next();
-    if let Some(second) = found.next() {
-        anyhow::bail!(
-            "the package `{package}` defines `{name}` in both `{}` and `{second}`; an entry is \
-             defined once",
-            first.expect("a first before a second")
-        );
+/// The literal defaults of the `def model(...)` at the top of `ast` (a
+/// string, number or bool; `None` and computed ones are left out).
+pub(crate) fn entry_defaults(ast: &AstModule) -> crate::Args {
+    use starlark::syntax::ast::{AstLiteral, ExprP, ParameterP, StmtP};
+    fn find(
+        stmt: &starlark::syntax::ast::AstStmt,
+    ) -> Option<&starlark::syntax::ast::DefP<starlark::syntax::ast::AstNoPayload>> {
+        match &stmt.node {
+            StmtP::Statements(stmts) => stmts.iter().find_map(find),
+            StmtP::Def(def) if def.name.node.ident == "model" => Some(def),
+            _ => None,
+        }
     }
-    Ok(first)
+    let mut args = crate::Args::new();
+    let Some(def) = find(ast.statement()) else {
+        return args;
+    };
+    for param in &def.params {
+        let ParameterP::Normal(name, _, Some(default)) = &param.node else {
+            continue;
+        };
+        let arg = match &default.node {
+            ExprP::Literal(AstLiteral::String(s)) => crate::Arg::Str(s.node.clone()),
+            ExprP::Literal(AstLiteral::Int(i)) => match i.node.to_string().parse() {
+                Ok(i) => crate::Arg::Int(i),
+                Err(_) => continue,
+            },
+            ExprP::Literal(AstLiteral::Float(f)) => crate::Arg::Float(f.node),
+            ExprP::Identifier(id) if id.node.ident == "True" => crate::Arg::Bool(true),
+            ExprP::Identifier(id) if id.node.ident == "False" => crate::Arg::Bool(false),
+            _ => continue,
+        };
+        args.set(&name.node.ident, arg);
+    }
+    args
+}
+
+/// The parameters of the `def model(...)` at the top of `ast`, where it
+/// defines one an entry's arguments call: each parameter has a default (or
+/// is `*args` or `**kwargs`), the call passing keywords alone.
+pub(crate) fn entry_parameters(ast: &AstModule) -> Option<Vec<String>> {
+    use starlark::syntax::ast::{ParameterP, StmtP};
+    fn find(
+        stmt: &starlark::syntax::ast::AstStmt,
+    ) -> Option<&starlark::syntax::ast::DefP<starlark::syntax::ast::AstNoPayload>> {
+        match &stmt.node {
+            StmtP::Statements(stmts) => stmts.iter().find_map(find),
+            StmtP::Def(def) if def.name.node.ident == "model" => Some(def),
+            _ => None,
+        }
+    }
+    let def = find(ast.statement())?;
+    let mut names = Vec::new();
+    for param in &def.params {
+        match &param.node {
+            ParameterP::Normal(_, _, None) => return None,
+            ParameterP::Normal(name, _, Some(_))
+            | ParameterP::Args(name, _)
+            | ParameterP::KwArgs(name, _) => names.push(name.node.ident.clone()),
+            ParameterP::Slash | ParameterP::NoArgs => {}
+        }
+    }
+    Some(names)
 }

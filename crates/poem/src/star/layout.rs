@@ -21,6 +21,41 @@ thread_local! {
     /// The dtype the deployment whose layout runs computes in: its first
     /// stated dtype's (`compute`), a weight's where it states none.
     pub(crate) static COMPUTE: Cell<Option<Dtype>> = const { Cell::new(None) };
+    /// The precision each leaf weight that states none is held at, by its
+    /// name: a program's, as its deployment states it.
+    pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The precision each group of weights quantizes its activations to,
+    /// by the group's name: a program's, as its deployment states it.
+    pub(crate) static ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The quantization of the activations each group of weights reads, by
+    /// the group's name, as the model computes over what its checkpoint
+    /// stores (`program(..., acts = ...)`), where no `act` knob is given.
+    pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The weights whose activations' quantization is `FACT_ACT`'s, by
+    /// name: a product reading one at its own dtype (a head) reads it so.
+    pub(crate) static FACT_ACTED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// The dtype a deployment imports its weights to, where it states one: a
+    /// leaf weight stating no dtype, none named by `PRECISIONS`, its group's
+    /// by `POLICY`, is held at it.
+    pub(crate) static TARGET: Cell<Option<Dtype>> = const { Cell::new(None) };
+    /// The precision each group of weights is held at under `TARGET`, as the
+    /// model's `precisions(target)` states it.
+    pub(crate) static POLICY: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    /// The factor the deployment stretches its model's rope by (YaRN), and
+    /// whether a rope the model states took it (`stretched(native)`).
+    pub(crate) static STRETCH: Cell<Option<u32>> = const { Cell::new(None) };
+    pub(crate) static STRETCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the weight `name`'s activations' quantization is the one its
+/// model states of what it stores, not a knob's.
+pub(crate) fn of_fact(name: &str) -> bool {
+    FACT_ACTED.with(|a| a.borrow().contains(name))
 }
 
 #[starlark_module]
@@ -59,7 +94,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
             }
             w.values = Some(values.items.iter().map(|v| v.0 as f32).collect());
         }
-        Ok(WeightValue(w))
+        Ok(WeightValue::new(w))
     }
 
     /// Declare a single-request adapter weight bank (`Def::Bank`,

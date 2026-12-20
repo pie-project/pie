@@ -50,6 +50,12 @@ pub fn stated(budget: Option<u64>) {
     STATED.store(budget.is_some(), Ordering::Relaxed);
 }
 
+/// Whether the load's allowance states a device budget ([`stated`]).
+#[must_use]
+pub fn budgeted() -> bool {
+    STATED.load(Ordering::Relaxed)
+}
+
 /// What bounds the load's room on the bound device, as a refusal names it:
 /// the operator's budget where one is stated, else an integrated device's
 /// carve-out within Windows' commit, else the whole device.

@@ -68,8 +68,7 @@ impl Noise {
 
 #[test]
 fn a_verify_lands_what_the_point_rule_reads() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let mut noise = Noise(0x0bad_cafe_1234_5678);

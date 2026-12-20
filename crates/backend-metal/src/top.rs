@@ -184,8 +184,8 @@ mod tests {
     fn every_routed_bank_counts_as_routed_streamed_or_not() {
         use poem_ir::residency::{Residency, residency};
         for name in [
-            "inkling2-mini-u4g64-nvfp4-mxfp8-kv-bf16",
-            "inkling2-mini-u4g64-kv-bf16",
+            "inkling2(packed=true,size=mini)-u4g64-kv-bf16",
+            "inkling2(size=mini)-u4g64-kv-bf16",
         ] {
             let trace = poem_compiler::catalog::deployment(name)
                 .unwrap_or_else(|| panic!("`{name}` is listed"))

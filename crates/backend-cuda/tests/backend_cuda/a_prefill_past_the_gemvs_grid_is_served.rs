@@ -32,12 +32,12 @@ fn traced(id: &str) -> Trace {
 }
 
 const MICRO: Text = Text {
-    name: "qwen3-a3b-micro",
+    name: "qwen35(experts=32,layers=4,size=a3b)",
     ceiling: WIDE,
 };
 
 const UNCACHED: Text = Text {
-    name: "qwen3-a3b-uncached-bank",
+    name: "qwen35(experts=32,layers=1,size=a3b)",
     ceiling: BOTH,
 };
 
@@ -68,28 +68,36 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
     for param in planes {
         let count: usize = param.shape.iter().product::<u64>() as usize;
         let norm = crate::common::is_norm_plane(&param.name);
-        assert_eq!(
-            param.dtype,
-            Dtype::Bf16,
-            "`{}` is {:?}; this fixture writes a bf16 text",
-            param.name,
-            param.dtype
-        );
-        let mut bytes = Vec::with_capacity(count * 2);
+        // A plane the program states at f32 (a gated delta's `a_log`) is
+        // written so, its values the same bf16 ones widened.
+        let wide = match param.dtype {
+            Dtype::Bf16 => false,
+            Dtype::F32 => true,
+            other => panic!(
+                "`{}` is {other:?}; this fixture writes a bf16 text",
+                param.name
+            ),
+        };
+        let mut bytes = Vec::with_capacity(count * if wide { 4 } else { 2 });
         let mut seed = fnv(&param.name);
         for _ in 0..count {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
             let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
-            bytes.extend_from_slice(&bf16_bits(value).to_le_bytes());
+            let bits = bf16_bits(value);
+            if wide {
+                bytes.extend_from_slice(&(u32::from(bits) << 16).to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&bits.to_le_bytes());
+            }
         }
+        let leaf = if wide {
+            ztensor::Leaf::F32
+        } else {
+            ztensor::Leaf::BF16
+        };
         writer
-            .add(
-                param.name.as_str(),
-                param.shape.clone(),
-                ztensor::Leaf::BF16,
-                &bytes,
-            )
+            .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
             .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
     }
     writer
@@ -224,8 +232,7 @@ fn a_prefill_past_the_gemvs_grid_is_served_every_case() {
 
 fn a_prefill_past_the_gemvs_grid_is_served() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(MICRO);
@@ -257,8 +264,7 @@ fn a_prefill_past_the_gemvs_grid_is_served() {
 
 fn the_two_legs_answer_the_same_model() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(MICRO);
@@ -327,8 +333,7 @@ fn agree(leg: Leg, grouped: &[Vec<f32>], grouped_ms: f64, gemv: &[Vec<f32>], gem
 
 fn a_bank_past_the_cache_is_where_grouping_pays() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture(UNCACHED);

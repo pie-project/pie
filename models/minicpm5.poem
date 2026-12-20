@@ -1,28 +1,164 @@
-# MiniCPM-5 MoE (`openbmb/MiniCPM5-15B-A2.5B`): gated GQA (doubled q_proj split
-# into query + sigmoid output gate), a leading dense SwiGLU MLP, and 160-expert
-# sigmoid-routed SwiGLU MoE (top-16) beside a shared SwiGLU expert.
+# MiniCPM-5 MoE as a program: `model(size)` is MiniCPM-5 MoE of a size
+# (`SIZES`), `minicpm5(c)` the model of dimensions `c`. Gated GQA (a doubled
+# q_proj split into query and sigmoid output gate), leading dense SwiGLU
+# MLPs, then sigmoid-routed SwiGLU experts beside a shared SwiGLU expert,
+# read from Hugging Face or mlx_lm safetensors by `importers/minicpm5.poem`.
+# Its weights state no dtype: the deployment's precisions hold them; its kv
+# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
+# dtype. A deployment imports its
+# weights to the dtype its `weights` knob states, the router (the group
+# `router`) kept at the compute dtype under 4-bit codes. A miniature
+# (`layers`) reads the first layers of the whole model's checkpoint.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/nn.poem", "moe", "rmsnorm", "swiglu")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
+load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("minicpm", thinking = True, tools = True, stop = ["<|im_end|>", "</s>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "</s>"], ["<|im_start|>"]])
+# MiniCPM-5's tokenizer: byte-level BPE, its 130072 merges' vocabulary then
+# its added tokens, the first 22 of them spelling pieces of that vocabulary,
+# each pinned where the release spells it. It pre-tokenizes in two splits:
+# digits by threes, then words.
+SPLIT = [
+    "\\p{N}{1,3}",
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+]
 
-SPECS = [
-    spec(
-        "minicpm5-15b-a2.5b",
-        template = TEMPLATE,
+SPECIALS = dict(
+    {
+        "<s>": 0,
+        "</s>": 1,
+        "<tool_call>": 2,
+        "</tool_call>": 3,
+        "<|im_sep|>": 4,
+        "<|fim_prefix|>": 5,
+        "<|fim_middle|>": 6,
+        "<|fim_suffix|>": 7,
+        "<think>": 8,
+        "</think>": 9,
+        "<tool_response>": 10,
+        "</tool_response>": 11,
+        "<tools>": 12,
+        "</tools>": 13,
+        "<arguments>": 14,
+        "</arguments>": 15,
+        "<parameters>": 16,
+        "</parameters>": 17,
+        "<function": 18,
+        "</function>": 19,
+        "<param": 20,
+        "</param>": 21,
+        "<|im_start|>": 130072,
+        "<|im_end|>": 130073,
+        "<unk>": 130074,
+        "<|thought_begin|>": 130075,
+        "<|thought_end|>": 130076,
+        "<|tool_call|>": 130077,
+        "<|execute_start|>": 130078,
+        "<|execute_end|>": 130079,
+        "/think": 130080,
+        "/no_think": 130081,
+    },
+    **{"<unused_token_{}>".format(i): 130082 + i for i in range(478)}
+)
+
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 130560,
+    split = SPLIT,
+    specials = SPECIALS,
+    # What the release opens every encoding with.
+    roles = {"bos": "<s>"},
+)
+
+def gated_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
+        o_proj = lora(linear(c.q_heads * hd, c.hidden, group = "proj")),
+        kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None)),
+    )
+
+    def forward(s, x, inputs, positions):
+        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
+        k, v = s.k_proj(x), s.v_proj(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        return s.o_proj(gate_sigmoid_mul(o, gate))
+
+    return module(s, forward)
+
+def decoder_layer(l, c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = gated_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter, group = "proj")
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.moe_inter,
+                c.experts,
+                min(c.top_k, c.experts),
+                None,
+                router_f32 = True,
+                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = True,
+                shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+                group = "experts",
+                router_group = "router",
+            )
+        ),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def minicpm5(c):
+    """The MiniCPM-5 MoE model of dimensions `c`."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = TOKENIZER,
-        arch = "minicpm5_moe",
-        layers = 28,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`: under 4-bit codes the router at the compute dtype.
+    def precisions(target):
+        return {"router": compute(target) if target == dtype.u4g64 else target}
+
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+    )
+
+# The sizes: MiniCPM-5 15B-A2.5B (`openbmb/MiniCPM5-15B-A2.5B`), one dense
+# layer, then 160 routed experts, sixteen a token, beside a shared one.
+SIZES = {
+    "15b_a2p5b": struct(
         vocab = 130560,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
         hidden = 2048,
+        layers = 28,
         q_heads = 32,
         kv_heads = 2,
         head_dim = 128,
@@ -36,169 +172,16 @@ SPECS = [
         theta = 5000000.0,
         eps = 1e-6,
     ),
-    spec(
-        "minicpm5-15b-a2.5b-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "minicpm5_moe",
-        layers = 4,
-        vocab = 130560,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        hidden = 2048,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 8192,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 3.66,
-        theta = 5000000.0,
-        eps = 1e-6,
-    ),
-]
+}
 
-# Submodules: gated GQA attention, sigmoid-routed SwiGLU MoE with shared expert,
-# and pre-norm decoder layer.
+def config(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
 
-def gated_attention(c, proj, kv):
-    hd = c.head_dim
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj),
-        k_proj = linear(c.hidden, c.kv_heads * hd, proj),
-        v_proj = linear(c.hidden, c.kv_heads * hd, proj),
-        o_proj = lora(linear(c.q_heads * hd, c.hidden, proj)),
-        kv = kv,
-    )
-
-    def forward(s, x, inputs, positions):
-        q, gate = ops.gather.split_q_gate(s.qg_proj(x), hd)
-        k, v = s.k_proj(x), s.v_proj(x)
-        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
-        return s.o_proj(gate_sigmoid_mul(o, gate))
-
-    return module(s, forward)
-
-def decoder_layer(l, c, n_experts, top_k, router_dt, proj_dt, experts_dt, kv_dt):
-    s = struct(
-        attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = gated_attention(c, proj_dt, state([tokens, 2, c.kv_heads, c.head_dim], kv_dt)),
-        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = (
-            swiglu(c.hidden, c.dense_inter, proj_dt)
-            if l < c.dense_layers
-            else moe(
-                c.hidden, c.moe_inter, n_experts, top_k, experts_dt,
-                router_dt = router_dt,
-                router_f32 = True,
-                score = routing.sigmoid(renormalize = True, scaling = c.scaling),
-                bias = True,
-                shared = swiglu(c.hidden, c.shared_inter, proj_dt),
-            )
-        ),
-    )
-
-    def forward(s, y, inputs, positions):
-        x = s.attn_norm(y)
-        o = s.attn(x, inputs, positions)
-        y = residual_add(o, y)
-        return residual_add(s.mlp(s.mlp_norm(y)), y)
-
-    return module(s, forward)
-
-# Root model: MiniCPM-5 MoE.
-
-def model(c, deploy):
-    r = roles(deploy, "proj", "experts")
-    proj, experts_dt = r.proj, r.experts
-    router_dt = dtype.bf16 if proj == dtype.u4g64 else proj
-    n_layers = deploy.layers or c.layers
-    n_experts = deploy.experts or c.experts
-    top_k = min(c.top_k, n_experts)
-
-    s = struct(
-        embed = embed(c.vocab, c.hidden, proj),
-        head = linear(c.hidden, c.vocab, proj),
-        layers = [decoder_layer(l, c, n_experts, top_k, router_dt, proj, experts_dt, deploy.kv) for l in range(n_layers)],
-        final_norm = rmsnorm(c.hidden, eps = c.eps),
-    )
-
-    def forward(s, inputs):
-        y = s.embed(inputs.tokens())
-        positions = inputs.positions()
-        for layer in s.layers:
-            y = layer(y, inputs, positions)
-        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.head))
-
-    return module(s, forward)
-
-# How a MiniCPM-5 MoE checkpoint is laid out (Hugging Face `model.layers.`).
-
-def checkpoints(m):
-    c = m.spec
-    moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
-    n_experts = len(moe_layers[0].bias) if moe_layers else c.experts
-
-    states = {
-        "hidden_size": c.hidden,
-        "num_hidden_layers": len(m.layers),
-        "n_routed_experts": n_experts,
-    }
-
-    def read_bank(reads, w, names):
-        dims = list(w.shape)
-        if w.cut_axis != None:
-            dims[w.cut_axis] = -1
-        reads.read_expr(w, concat(0, [src(n) for n in names]).transmute(dims, stored(names[0])))
-
-    def read(reads, m):
-        reads.read(m.embed, "model.embed_tokens.weight")
-        reads.read(m.final_norm.w, "model.norm.weight")
-        reads.read(m.head, "lm_head.weight")
-        for l, w in enumerate(m.layers):
-            n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            a = w.attn
-            reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
-            reads.read(a.k_proj, n("self_attn.k_proj.weight"))
-            reads.read(a.v_proj, n("self_attn.v_proj.weight"))
-            reads.read(a.o_proj, n("self_attn.o_proj.weight"))
-            f = w.mlp
-            if not hasattr(f, "router"):
-                reads.read(f.gate, n("mlp.gate_proj.weight"))
-                reads.read(f.up, n("mlp.up_proj.weight"))
-                reads.read(f.down, n("mlp.down_proj.weight"))
-            else:
-                reads.read(f.router, n("mlp.gate.weight"))
-                reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
-                if has(n("mlp.switch_mlp.gate_proj.weight")):
-                    reads.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
-                    reads.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
-                    reads.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
-                else:
-                    read_bank(reads, f.gate, [n("mlp.experts.{}.gate_proj.weight".format(e)) for e in range(n_experts)])
-                    read_bank(reads, f.up, [n("mlp.experts.{}.up_proj.weight".format(e)) for e in range(n_experts)])
-                    read_bank(reads, f.down, [n("mlp.experts.{}.down_proj.weight".format(e)) for e in range(n_experts)])
-                reads.read(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
-                reads.read(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
-                reads.read(f.shared.down, n("mlp.shared_experts.down_proj.weight"))
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.embed_tokens.weight") and has("model.layers.1.mlp.gate.e_score_correction_bias") and has("model.layers.0.self_attn.q_proj.weight"),
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
+    """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return minicpm5(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

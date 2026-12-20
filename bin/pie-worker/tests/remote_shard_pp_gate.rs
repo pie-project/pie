@@ -1,39 +1,23 @@
-//! Gate (A): Authenticated TLS 1.3 Pull-Rendezvous (`--rendezvous` / `--join`),
-//! multi-process `PP=2` shard serving, `ABORT_GRACE` fatal exit on coordinator
-//! loss, and multi-process `--ep 2` coupled expert-parallel runtime serving.
+//! Pull-rendezvous (`--rendezvous` / `--join`) multi-process `PP=2` serving,
+//! `ABORT_GRACE` fatal exit on coordinator loss, and multi-process `--ep 2`
+//! coupled expert-parallel runtime serving.
 
 mod common;
 
-use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use backend_cpu::{CpuBackend, deterministic_weights};
-use comm::{CommConfig, CommGroupKind, CommTransportKind};
 use common::{
-    ProcessGuard, TestCluster, argmax, bind_tcp_coord, comm_channel, free_loopback_addr,
-    pack_snapshot_to_zt, pie_bin, query_chat_concurrent, spawn_join_follower, spawn_joined_shard,
-    spawn_serve, write_cache_config,
+    ProcessGuard, TestCluster, free_loopback_addr, pack_snapshot_to_zt, pie_bin,
+    query_chat_concurrent, spawn_join_follower, spawn_serve, write_cache_config,
 };
 use engine::StepRules;
-use engine::fire::{FrameSubmission, KvDelta, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
-use engine::wire::{
-    CommId, MeshDims, ShardCoord, ShardGroupPlan, ShardHandshake, ShardLoadPlan, StageAssignment,
-};
+use engine::wire::{ShardCoord, ShardHandshake, ShardLoadPlan};
 use poem::{Dtype, ForwardHybrid, Input, Platform, Split, StateRows, Trace, Weight, ops};
-use poem_compiler::project::{MeshPlan, project_all_stages};
-use runtime::scheduler::ProcessId;
-use runtime::scheduler::cohort::{CohortScheduler, StepKind};
-use server::rendezvous::{
-    FollowerBackendConfig, JoinHello, JoinWelcome, RendezvousListener, join_cluster,
-    probe_node_facts,
-};
-use shard::Shard;
-use shard::group::{DRAIN_GRACE, ShardGroup};
-use shard::remote::{build_client_tls_config, read_msg, write_msg};
+use server::rendezvous::RendezvousListener;
 
 fn four_layer_trace() -> Trace {
     struct FourLayer;
@@ -100,303 +84,8 @@ fn load_req(trace: Trace, pp: u32) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: u8::try_from(pp.max(1)).unwrap_or(1),
         steps: StepRules::default(),
+        contract: None,
     }
-}
-
-fn make_submission(slot: u32, tokens: &[u32], held: u32) -> FrameSubmission {
-    let n = tokens.len() as u32;
-    FrameSubmission::of(Step {
-        lanes: vec![Lane {
-            slot,
-            tokens: tokens.to_vec(),
-            positions: (held..held + n).collect(),
-            kv: KvDelta {
-                held,
-                folded: held,
-                write_end: held + n,
-                readable: held,
-                set: 0,
-            },
-            readout: Readout::Last,
-            ..Lane::default()
-        }],
-        ..Step::default()
-    })
-}
-
-#[test]
-fn remote_shard_tls13_auth_abi_pp2_64tok_3concurrent_and_drain_grace_gate() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let token_file = tmp.path().join("shard.token");
-    let token = "pie-remote-shard-secret-token-2026";
-    std::fs::write(&token_file, format!("{token}\n")).unwrap();
-
-    // 1. Wrong auth token & mismatched ABI/schema hashes rejected over TLS 1.3 pull-rendezvous.
-    {
-        let rdv = RendezvousListener::bind(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            Some(token.to_string()),
-        )
-        .expect("bind rendezvous");
-        let rdv_addr = rdv.local_addr();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let auth_err = rt
-            .block_on(join_cluster(
-                &rdv_addr.to_string(),
-                FollowerBackendConfig {
-                    engine: "cpu".into(),
-                    auth_token: Some("wrong-secret".into()),
-                    exit_on_fatal_disconnect: false,
-                    ..FollowerBackendConfig::default()
-                },
-                None,
-                Duration::from_secs(5),
-            ))
-            .err()
-            .expect("wrong auth token must fail")
-            .to_string();
-        assert!(auth_err.contains("AuthFailed"), "got: {auth_err}");
-
-        let facts = probe_node_facts("cpu", None, None).unwrap();
-        for bad_hs in [
-            {
-                let mut h = ShardHandshake::default();
-                h.poem_ir_schema_hash ^= 0x1234_5678;
-                h
-            },
-            {
-                let mut h = ShardHandshake::default();
-                h.eta_ir_schema_hash ^= 0xabcd_ef01;
-                h
-            },
-            ShardHandshake {
-                build_abi_stamp: "0.0.0-incompatible".into(),
-                ..ShardHandshake::default()
-            },
-        ] {
-            let welcome = rt.block_on(async {
-                let tcp = tokio::net::TcpStream::connect(rdv_addr).await.unwrap();
-                let tls_cfg = build_client_tls_config(None).unwrap();
-                let sn = "pie-shard.local".try_into().unwrap();
-                let mut tls = tokio_rustls::TlsConnector::from(tls_cfg)
-                    .connect(sn, tcp)
-                    .await
-                    .unwrap();
-                write_msg(
-                    &mut tls,
-                    &JoinHello {
-                        handshake: bad_hs,
-                        auth_token: token.to_string(),
-                        facts: facts.clone(),
-                    },
-                )
-                .await
-                .unwrap();
-                read_msg::<_, JoinWelcome>(&mut tls).await.unwrap()
-            });
-            assert!(
-                matches!(
-                    welcome,
-                    JoinWelcome::Rejected {
-                        code: shard::remote::RejectCode::AbiMismatch,
-                        ..
-                    }
-                ),
-                "expected AbiMismatch, got {welcome:?}"
-            );
-        }
-    }
-
-    // 2. 1-rank PP=1 oracle vs 2-process pull-rendezvous PP=2 over authenticated TCP HostCoordinator.
-    let (mut shard_guard, joined_shard) = spawn_joined_shard(
-        &tmp.path().join("home"),
-        &token_file,
-        "cpu",
-        None,
-        None,
-        Some(4242),
-        "cpu pie serve --join",
-    );
-
-    let whole = four_layer_trace();
-    let oracle_plan = ShardGroupPlan {
-        replica_id: 0,
-        mesh: MeshDims::single(),
-        stages: vec![StageAssignment {
-            pp_stage: 0,
-            tp_size: 1,
-            layer_start: 0,
-            layer_end: 4,
-            shard_ids: vec![0],
-            backend_kind: "cpu".into(),
-        }],
-        wave_depth: 1,
-        comm: Default::default(),
-    };
-    let mut oracle = ShardGroup::open(
-        &oracle_plan,
-        BTreeMap::from([(
-            0,
-            ShardLoadPlan {
-                handshake: ShardHandshake::default(),
-                coord: ShardCoord::default(),
-                request: load_req(whole.clone(), 1),
-                comm: Default::default(),
-                global_analysis: None,
-            },
-        )]),
-        BTreeMap::from([(
-            0,
-            Shard::loopback(Box::new(CpuBackend::with_weights(deterministic_weights(
-                4242,
-            )))),
-        )]),
-    )
-    .expect("open oracle");
-
-    let (edge_coord, edge_addr_str) = bind_tcp_coord(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        CommId(100),
-        2,
-        Some(token),
-    );
-    let projections = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
-    let pp_shards = BTreeMap::from([
-        (0u32, joined_shard),
-        (
-            1u32,
-            Shard::loopback(Box::new(
-                CpuBackend::with_weights(deterministic_weights(4242)).with_auth_token(token),
-            )),
-        ),
-    ]);
-    let pp_plans = (0u32..2)
-        .map(|s| {
-            (
-                s,
-                ShardLoadPlan {
-                    handshake: ShardHandshake::default(),
-                    coord: ShardCoord {
-                        dp_rank: 0,
-                        ep_rank: 0,
-                        ep_size: 1,
-                        pp_stage: s,
-                        pp_size: 2,
-                        tp_rank: 0,
-                        tp_size: 1,
-                    },
-                    request: load_req(projections[s as usize].trace.clone(), 2),
-                    comm: CommConfig {
-                        channels: vec![comm_channel(
-                            CommId(100),
-                            CommGroupKind::PpEdge {
-                                src_stage: 0,
-                                dst_stage: 1,
-                            },
-                            CommTransportKind::Tcp,
-                            2,
-                            s,
-                            1 - s,
-                            &edge_addr_str,
-                            true,
-                        )],
-                        overlay_root: None,
-                    },
-                    global_analysis: None,
-                },
-            )
-        })
-        .collect();
-    let pp_group_plan = ShardGroupPlan {
-        replica_id: 0,
-        mesh: MeshDims {
-            dp: 1,
-            ep: 1,
-            pp: 2,
-            tp: 1,
-        },
-        stages: (0u32..2)
-            .map(|s| StageAssignment {
-                pp_stage: s,
-                tp_size: 1,
-                layer_start: projections[s as usize].stage.layer_start,
-                layer_end: projections[s as usize].stage.layer_end,
-                shard_ids: vec![s],
-                backend_kind: "cpu".into(),
-            })
-            .collect(),
-        wave_depth: 2,
-        comm: Default::default(),
-    };
-    let mut remote_pp2 =
-        ShardGroup::open(&pp_group_plan, pp_plans, pp_shards).expect("open remote PP=2");
-    remote_pp2.attach_comm_coordinators(vec![edge_coord]);
-
-    let prompts: [&[u32]; 3] = [&[1, 4, 7, 10, 13], &[2, 5, 8, 11, 14, 17], &[3, 6, 9, 12]];
-    let decode_steps = 64usize;
-    let run_3 = |group: &mut ShardGroup| -> Vec<Vec<u32>> {
-        let mut sched = CohortScheduler::new(group.pp_stages(), 1, 8, 128);
-        let lanes: Vec<ProcessId> = (0..prompts.len())
-            .map(|i| ProcessId::from_u128(900 + i as u128))
-            .collect();
-        for &l in &lanes {
-            sched.admit_lane(l);
-        }
-        let mut generated = vec![Vec::with_capacity(decode_steps); prompts.len()];
-        let mut pos: Vec<u32> = prompts.iter().map(|p| p.len() as u32).collect();
-        for (slot, (&prompt, &lane)) in prompts.iter().zip(&lanes).enumerate() {
-            let (_, wave) = sched.start_step(lane, StepKind::PrefillChunk).unwrap();
-            let ack = group
-                .submit_wave(wave.0, &make_submission(slot as u32, prompt, 0))
-                .unwrap();
-            generated[slot].push(argmax(&ack.steps[0].readouts[0].values));
-            sched.on_wave_settled(wave, &[(lane, StepKind::PrefillChunk)]);
-        }
-        for _ in 1..decode_steps {
-            for (slot, &lane) in lanes.iter().enumerate() {
-                let (_, wave) = sched.start_step(lane, StepKind::Decode).unwrap();
-                let prev = *generated[slot].last().unwrap();
-                let ack = group
-                    .submit_wave(wave.0, &make_submission(slot as u32, &[prev], pos[slot]))
-                    .unwrap();
-                generated[slot].push(argmax(&ack.steps[0].readouts[0].values));
-                pos[slot] += 1;
-                sched.on_wave_settled(wave, &[(lane, StepKind::Decode)]);
-            }
-        }
-        generated
-    };
-
-    let (oracle_out, remote_out) = (run_3(&mut oracle), run_3(&mut remote_pp2));
-    for i in 0..prompts.len() {
-        assert_eq!(remote_out[i].len(), decode_steps);
-        assert_eq!(
-            remote_out[i], oracle_out[i],
-            "remote PP=2 mismatch on prompt {i}"
-        );
-    }
-
-    // 3. Peer kill (`SIGKILL`): immediate disconnect detection, zero deadlock, DRAIN_GRACE drain.
-    let kill_start = Instant::now();
-    shard_guard.kill_now();
-    assert!(
-        remote_pp2
-            .submit_wave(0, &make_submission(0, &[1], 70))
-            .is_err()
-    );
-    assert!(kill_start.elapsed() < DRAIN_GRACE);
-    let report = remote_pp2.drain_on_fatal_fault(0, "remote shard SIGKILL", 1);
-    assert_eq!((report.failed_cohorts, report.poisoned_shards), (1, 2));
-    assert!(
-        remote_pp2
-            .drain_faults()
-            .iter()
-            .any(|f| f.shard_id == 0 && f.pp_stage == 0)
-    );
 }
 
 #[test]
@@ -490,18 +179,113 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     );
 }
 
-fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> std::path::PathBuf {
+/// Qwen 3 at the simulator's widths (two layers 256 wide, a 512-row table)
+/// and the gate's own 512-token tokenizer ([`write_qwen3_sim_snapshot`]'s):
+/// an entry of its own beside a copy of the shipped families, served by its
+/// path.
+const GATE_ENTRY: &str = r#"
+load("./qwen3.poem", "qwen3")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+GATE = struct(
+    layers = 2,
+    vocab = 512,
+    hidden = 256,
+    q_heads = 2,
+    kv_heads = 1,
+    head_dim = 128,
+    inter = 256,
+    tied = True,
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+    tokenizer = tokenizer.byte_bpe(
+        vocab = 512,
+        split = QWEN2_SPLIT_REGEX,
+        nfc = True,
+        specials = {
+            "<|endoftext|>": 0,
+            "<|im_start|>": 1,
+            "<|im_end|>": 2,
+            "<think>": 259,
+            "</think>": 260,
+            "<tool_call>": 261,
+            "</tool_call>": 262,
+            "<tool_response>": 263,
+            "</tool_response>": 264,
+        },
+    ),
+)
+
+def model():
+    return qwen3(GATE)
+"#;
+
+/// The gate's entry, written under `tmp` beside a copy of the shipped
+/// `models` and `importers`, read as Qwen 3's importer reads: its path.
+fn gate_entry(tmp: &Path) -> std::path::PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                copy(&path, &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(&path, to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    let models = tmp.join("models");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"),
+        &models,
+    );
+    let importers = tmp.join("importers");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers"),
+        &importers,
+    );
+    std::fs::write(
+        importers.join("qwen3_gate.poem"),
+        "load(\"./qwen3.poem\", qwen3 = \"checkpoints\")\n\n\
+         # The gate's widths, as Qwen 3's arguments state them over its 0.6B.\n\
+         GATE = {\"size\": \"0p6b\", \"layers\": 2, \"vocab\": 512, \"hidden\": 256, \
+         \"q_heads\": 2, \"kv_heads\": 1, \"inter\": 256}\n\n\
+         def checkpoints(b, s, m):\n    return qwen3(b, s, struct(args = GATE))\n",
+    )
+    .unwrap();
+    let entry = models.join("qwen3_gate.poem");
+    std::fs::write(&entry, GATE_ENTRY).unwrap();
+    entry
+}
+
+/// The arguments serving the gate's artifact: `--arch` its entry's path,
+/// `--weights` the artifact.
+fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let snap_dir = tmp.join("qwen3-sim-snap");
     let zt_path = tmp.join("qwen3-sim.zt");
     std::fs::create_dir_all(home).unwrap();
     write_qwen3_sim_snapshot(&snap_dir);
-    pack_snapshot_to_zt(
-        &snap_dir,
-        Some("qwen3-sim-bf16-kv-bf16"),
-        Platform::Cuda,
-        &zt_path,
-    );
-    zt_path
+    let entry = gate_entry(tmp);
+    let entry = entry.to_str().unwrap();
+    pack_snapshot_to_zt(&snap_dir, entry, &zt_path);
+    vec![
+        "--arch".to_string(),
+        entry.to_string(),
+        "--weights".to_string(),
+        zt_path.display().to_string(),
+    ]
+}
+
+/// A worker's config under `home` mounting the chat driver at `/` with the
+/// format the gate's tokenizer spells.
+fn chat_config(home: &Path) -> String {
+    write_cache_config(
+        home,
+        "[routes.\"/\"]\ndriver = \"chatml.wasm\"\nargs = { format = \"qwen3\" }\n",
+    )
+    .display()
+    .to_string()
 }
 
 fn write_qwen3_sim_snapshot(dir: &Path) {
@@ -640,24 +424,22 @@ fn write_qwen3_sim_snapshot(dir: &Path) {
 fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_rank() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
-    let zt_path = import_qwen3_sim_zt(tmp.path(), &home);
+    let served = import_qwen3_sim_zt(tmp.path(), &home);
+    let config = chat_config(&home);
+    let served: Vec<&str> = served.iter().map(String::as_str).collect();
 
     let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
-    let zt_str = zt_path.display().to_string();
 
     let base_cluster = TestCluster::start();
     let base_ctrl = base_cluster.controller_addr.to_string();
+    let base_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain(["--engine", "cpu", "--pp", "1", "--controller", &base_ctrl])
+        .collect();
     let mut base_proc = spawn_serve(
         &home,
-        &[
-            &zt_str,
-            "--engine",
-            "cpu",
-            "--pp",
-            "1",
-            "--controller",
-            &base_ctrl,
-        ],
+        &base_args,
         "Cluster runtime ready",
         "baseline CPU pie serve",
         Duration::from_secs(90),
@@ -691,10 +473,10 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         None,
         "remote CPU pie serve --join",
     );
-    let mut pp_proc = spawn_serve(
-        &home,
-        &[
-            &zt_str,
+    let pp_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain([
             "--engine",
             "cpu",
             "--pp",
@@ -705,7 +487,11 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
             &tok_str,
             "--controller",
             &pp_ctrl,
-        ],
+        ])
+        .collect();
+    let mut pp_proc = spawn_serve(
+        &home,
+        &pp_args,
         "Cluster runtime ready",
         "CPU pie serve --pp 2 --rendezvous",
         Duration::from_secs(90),
@@ -733,8 +519,9 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
 fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let leader_home = tmp.path().join("ep-leader-home");
-    let zt_path = import_qwen3_sim_zt(tmp.path(), &leader_home);
-    let zt_str = zt_path.display().to_string();
+    let served = import_qwen3_sim_zt(tmp.path(), &leader_home);
+    let config = chat_config(&leader_home);
+    let served: Vec<&str> = served.iter().map(String::as_str).collect();
 
     let cluster = TestCluster::start();
     let ctrl_str = cluster.controller_addr.to_string();
@@ -746,13 +533,17 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
 
     // Follower runs bare `pie-worker --engine cpu --join <rdv_addr> --auth-token-file <tok>`:
     // zero model, zero controller, zero --ep-group/--ep-rank/--ep-size flags!
-    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "");
+    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "")
+        .display()
+        .to_string();
     let mut follower_cmd = Command::new(pie_bin());
     follower_cmd.args([
         "-c",
-        &follower_cfg.display().to_string(),
+        &follower_cfg,
         "--engine",
         "cpu",
+        // No `--driver`: the follower mounts the leader's routes, so each EP
+        // runtime answers the chat route, either taking a turn.
         "--join",
         &rdv_str,
         "--auth-token-file",
@@ -760,10 +551,10 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
     ]);
     let mut ep_follower = ProcessGuard::spawn_piped(&mut follower_cmd, "EP rank 1 follower");
 
-    let mut ep_leader = spawn_serve(
-        &leader_home,
-        &[
-            &zt_str,
+    let leader_args: Vec<&str> = [&["-c", config.as_str()], served.as_slice()]
+        .concat()
+        .into_iter()
+        .chain([
             "--engine",
             "cpu",
             "--ep",
@@ -774,7 +565,11 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
             &tok_str,
             "--controller",
             &ctrl_str,
-        ],
+        ])
+        .collect();
+    let mut ep_leader = spawn_serve(
+        &leader_home,
+        &leader_args,
         "Cluster runtime ready",
         "EP rank 0 leader",
         Duration::from_secs(90),
@@ -819,10 +614,4 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
         !status.success(),
         "EP leader must exit non-zero when coupled EP peer dies, got {status:?}"
     );
-}
-
-#[test]
-fn common_strip_ansi_handles_csi_non_m_sequences_and_utf8() {
-    let raw = "\x1b[2K\x1b[1G\x1b[32m✓ Server ready\x1b[0m \x1b]0;pie-title\x07ok";
-    assert_eq!(common::strip_ansi(raw), "✓ Server ready ok");
 }

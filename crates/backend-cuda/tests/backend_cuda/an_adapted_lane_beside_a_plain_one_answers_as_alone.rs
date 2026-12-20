@@ -1,7 +1,8 @@
 #![cfg(feature = "device")]
 //! A plain lane runs its class's plain body whether or not the load seats
-//! adapters; a fire with an adapted lane, alone or beside a plain one, walks
-//! eager, as the load states, and each lane answers what it answers alone.
+//! adapters; a decode fire with an adapted lane, alone or beside a plain one,
+//! replays the captured body of its class (pure-adapted classes live in the
+//! plain tier since #1755), and each lane answers what it answers alone.
 
 use std::path::Path;
 
@@ -177,8 +178,7 @@ fn worst(a: &[f32], b: &[f32]) -> (f32, f32) {
 
 #[test]
 fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = trace_hybrid("adapter-data-micro", &Micro, Platform::Cuda);
@@ -237,8 +237,6 @@ fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
     shell.open(4).expect("a slot opens");
     let bare = fire(&mut shell, &[(4, &prompt(1), 0, None)]).swap_remove(0);
 
-    // Every fire with the adapter walks eager, counted as stated.
-    let mut adapted_fires = 2u64;
     for step in 0..STEPS {
         let held = PROMPT + step;
         let next: Vec<[u32; 1]> = (0..2).map(|lane| [tokens[lane][0]]).collect();
@@ -250,11 +248,9 @@ fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
                 (1, &next[1][..], held, adapter_of(1)),
             ],
         );
-        adapted_fires += 1;
-        assert_eq!(
-            shell.body_stats().tally.hits,
-            hits,
-            "step {step}: the mixed fire replayed a body"
+        assert!(
+            shell.body_stats().tally.hits > hits,
+            "step {step}: the mixed fire replays its class's body"
         );
         for lane in 0..2u32 {
             let token = [tokens[lane as usize][1]];
@@ -262,12 +258,7 @@ fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
             let alone =
                 fire(&mut shell, &[(2 + lane, &token, held, adapter_of(lane))]).swap_remove(0);
             let replayed = shell.body_stats().tally.hits > hits;
-            assert_eq!(
-                replayed,
-                lane == 0,
-                "step {step}: the plain lane alone replays its body"
-            );
-            adapted_fires += u64::from(lane == 1);
+            assert!(replayed, "step {step}: lane {lane} alone replays its body");
             let (worst, span) = worst(&batched[lane as usize], &alone);
             eprintln!("step {step} lane {lane}: worst {worst} of a span {span}");
             assert!(
@@ -290,7 +281,6 @@ fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
         ],
     );
     let alone = fire(&mut shell, &[(7, &prompt(1), 0, Some(adapter))]).swap_remove(0);
-    adapted_fires += 2;
     for (at, lane) in both.iter().enumerate() {
         let (worst, span) = worst(lane, &alone);
         eprintln!("all adapted, lane {at}: worst {worst} of a span {span}");
@@ -308,11 +298,6 @@ fn an_adapted_lane_beside_a_plain_one_answers_as_alone() {
     );
 
     eprintln!("census: {:?}", shell.body_stats().tally);
-    assert_eq!(
-        shell.tallied(Tally::Eager),
-        adapted_fires,
-        "every adapted fire is stated eager"
-    );
     assert_eq!(
         shell.tallied(Tally::Unrecorded),
         0,

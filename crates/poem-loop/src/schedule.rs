@@ -607,6 +607,7 @@ fn dear_values<'r>(
                         | Unary::Log
                         | Unary::Sin
                         | Unary::Cos
+                        | Unary::Atan
                         | Unary::Sqrt
                         | Unary::Rsqrt
                         | Unary::Tanh

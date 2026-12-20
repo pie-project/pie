@@ -1,129 +1,56 @@
-# Whisper (`openai/whisper-{large-v3-turbo,large-v3,small,base}`):
-# 2-layer Conv1d log-mel stem (stride 1 + stride 2, GELU) + learned/sinusoidal
-# positional embeddings + bidirectional pre-LN Transformer encoder + causal
-# pre-LN Transformer decoder with cross-attention and tied LM head.
+# The Whisper family (`openai/whisper-{large-v3-turbo,large-v3,small,base}`):
+# `def model(size, ...)` is the program its arguments name
+# (`-a size=small`), `whisper(c)` the model of dimensions `c`, read onto by
+# `importers/whisper.poem`. A 2-layer Conv1d log-mel
+# stem (stride 1 + stride 2, GELU), learned positions, a bidirectional pre-LN
+# Transformer encoder, and a causal pre-LN Transformer decoder with
+# cross-attention and its head tied to the token table. Three readings: the
+# stem over a clip's log-mel (`audio.conv`), the encoder over its rows
+# (`audio.encode`) and the decoder (`decode`), its memory the encoder's rows
+# (the stream `memory`). The log-mel arrives computed.
+#
+# Its projections are the group `proj`, its token table `table`, which an
+# import to a quantized target keeps at the compute dtype. Norms, the stem
+# and the position tables always compute.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
+load("./lib/attn.poem", "attend")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
-TEMPLATE = template("raw", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>", "<|startoftranscript|>"]])
-
-SPECS = [
-    spec(
-        "whisper-large-v3-turbo",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "whisper",
-        layers = 32,
-        vocab = 51866,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        d_model = 1280,
-        heads = 20,
-        ffn = 5120,
-        enc_layers = 32,
-        dec_layers = 4,
-        mel_bins = 128,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
-    spec(
-        "whisper-large-v3",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "whisper",
-        layers = 32,
-        vocab = 51866,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        d_model = 1280,
-        heads = 20,
-        ffn = 5120,
-        enc_layers = 32,
-        dec_layers = 32,
-        mel_bins = 128,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
-    spec(
-        "whisper-small",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "whisper",
-        layers = 12,
-        vocab = 51865,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        d_model = 768,
-        heads = 12,
-        ffn = 3072,
-        enc_layers = 12,
-        dec_layers = 12,
-        mel_bins = 80,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
-    spec(
-        "whisper-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "whisper",
-        layers = 6,
-        vocab = 51865,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        d_model = 512,
-        heads = 8,
-        ffn = 2048,
-        enc_layers = 6,
-        dec_layers = 6,
-        mel_bins = 80,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
-    spec(
-        "whisper-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "whisper",
-        layers = 2,
-        vocab = 4096,
-        d_model = 256,
-        heads = 4,
-        ffn = 512,
-        enc_layers = 2,
-        dec_layers = 2,
-        mel_bins = 80,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
-]
-
-# Submodules: 2-layer Conv1d mel stem, bidirectional pre-LN Transformer encoder,
-# and causal pre-LN Transformer decoder with cross-attention.
+def spelled_tokenizer(ids):
+    """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
+    tokens a transcript is framed with pinned. The languages follow
+    `<|startoftranscript|>`, as many as the release names, so the tasks and
+    the 1501 timestamps that end the vocabulary are placed from its end. The
+    release wraps a text as `bos`, `notimestamps`, the text, `eos`."""
+    last = ids - 1
+    return tokenizer.byte_bpe(
+        vocab = ids,
+        specials = {
+            "<|endoftext|>": 50257,
+            "<|startoftranscript|>": 50258,
+            "<|en|>": 50259,
+            "<|translate|>": last - 1506,
+            "<|transcribe|>": last - 1505,
+            "<|startofprev|>": last - 1503,
+            "<|notimestamps|>": last - 1501,
+            "<|0.00|>": last - 1500,
+            "<|30.00|>": last,
+        },
+        roles = {
+            "bos": "<|startoftranscript|>",
+            "notimestamps": "<|notimestamps|>",
+            "eos": "<|endoftext|>",
+        },
+    )
 
 def mel_stem(c):
     s_conv1 = conv([1, 3], [1, 1], [0, 1])
     s_conv2 = conv([1, 3], [1, 2], [0, 1])
     s = struct(
-        conv1 = conv3d(c.mel_bins, c.d_model, 3, dtype.bf16, bias = dtype.f32),
-        conv2 = conv3d(c.d_model, c.d_model, 3, dtype.bf16, bias = dtype.f32),
+        conv1 = conv3d(c.mel_bins, c.d_model, 3, bias = dtype.f32),
+        conv2 = conv3d(c.d_model, c.d_model, 3, bias = dtype.f32),
     )
 
     def forward(s, arm):
@@ -138,20 +65,19 @@ def mel_stem(c):
 
     return module(s, forward)
 
-def encoder_layer(c, dt):
+def encoder_layer(c):
     dim = c.d_model
-    n_heads = c.heads
-    hd = dim // n_heads
+    hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
-        q = linear(dim, dim, dt, bias = True),
-        k = linear(dim, dim, dt),
-        v = linear(dim, dim, dt, bias = True),
-        out = linear(dim, dim, dt, bias = True),
-        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
-        fc1 = linear(dim, c.ffn, dt, bias = True),
-        fc2 = linear(c.ffn, dim, dt, bias = True),
+        ln1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        ln2 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
+        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
     )
 
     def forward(s, y, g):
@@ -171,11 +97,11 @@ def encoder_layer(c, dt):
 
     return module(s, forward)
 
-def whisper_encoder(c, dt):
+def whisper_encoder(c):
     s = struct(
-        pos_embed = weight([c.max_src, c.d_model], dtype.bf16),
-        layers = [encoder_layer(c, dt) for _ in range(c.enc_layers)],
-        final_norm = layernorm(c.d_model, dtype.bf16, eps = c.eps),
+        pos_embed = weight([c.max_src, c.d_model]),
+        layers = [encoder_layer(c) for _ in range(c.enc_layers)],
+        final_norm = layernorm(c.d_model, eps = c.eps),
     )
 
     def forward(s, arm):
@@ -190,25 +116,25 @@ def whisper_encoder(c, dt):
 
     return module(s, forward)
 
-def decoder_layer(c, dt, kv_dt):
+def decoder_layer(c):
     dim = c.d_model
     hd = dim // c.heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ln1 = layernorm(dim, dtype.bf16, eps = c.eps),
-        self_q = linear(dim, dim, dt, bias = True),
-        self_k = linear(dim, dim, dt),
-        self_v = linear(dim, dim, dt, bias = True),
-        self_o = linear(dim, dim, dt, bias = True),
-        kv = state([tokens, 2, c.heads, hd], kv_dt),
-        ln2 = layernorm(dim, dtype.bf16, eps = c.eps),
-        cross_q = linear(dim, dim, dt, bias = True),
-        cross_k = linear(dim, dim, dt),
-        cross_v = linear(dim, dim, dt, bias = True),
-        cross_o = linear(dim, dim, dt, bias = True),
-        ln3 = layernorm(dim, dtype.bf16, eps = c.eps),
-        fc1 = linear(dim, c.ffn, dt, bias = True),
-        fc2 = linear(c.ffn, dim, dt, bias = True),
+        ln1 = layernorm(dim, eps = c.eps),
+        self_q = linear(dim, dim, bias = True, group = "proj"),
+        self_k = linear(dim, dim, group = "proj"),
+        self_v = linear(dim, dim, bias = True, group = "proj"),
+        self_o = linear(dim, dim, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
+        ln2 = layernorm(dim, eps = c.eps),
+        cross_q = linear(dim, dim, bias = True, group = "proj"),
+        cross_k = linear(dim, dim, group = "proj"),
+        cross_v = linear(dim, dim, bias = True, group = "proj"),
+        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        ln3 = layernorm(dim, eps = c.eps),
+        fc1 = linear(dim, c.ffn, bias = True, group = "proj"),
+        fc2 = linear(c.ffn, dim, bias = True, group = "proj"),
     )
 
     def forward(s, y, dec_arm, mem, dec_g, mem_g):
@@ -237,13 +163,13 @@ def decoder_layer(c, dt, kv_dt):
 
     return module(s, forward)
 
-def whisper_decoder(c, dt, kv_dt):
+def whisper_decoder(c):
     dim = c.d_model
     s = struct(
-        tok_embed = embed(c.vocab, dim, dtype.bf16),
-        pos_embed = weight([c.max_tgt, dim], dtype.bf16),
-        layers = [decoder_layer(c, dt, kv_dt) for _ in range(c.dec_layers)],
-        final_norm = layernorm(dim, dtype.bf16, eps = c.eps),
+        tok_embed = embed(c.vocab, dim, group = "table"),
+        pos_embed = weight([c.max_tgt, dim]),
+        layers = [decoder_layer(c) for _ in range(c.dec_layers)],
+        final_norm = layernorm(dim, eps = c.eps),
     )
 
     def forward(s, arm):
@@ -263,14 +189,14 @@ def whisper_decoder(c, dt, kv_dt):
 
     return module(s, forward)
 
-# Root model: Whisper.
-
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
+def whisper(c):
+    """The Whisper model of dimensions `c`, its tokenizer of the id count
+    `c.tokenizer_vocab` states."""
     s = struct(
         conv = mel_stem(c),
-        encoder = whisper_encoder(c, dt),
-        decoder = whisper_decoder(c, dt, deploy.kv),
+        encoder = whisper_encoder(c),
+        decoder = whisper_decoder(c),
+        tokenizer = spelled_tokenizer(c.tokenizer_vocab),
     )
 
     def forward(s, inputs):
@@ -281,69 +207,79 @@ def model(c, deploy):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    return module(s, forward)
+    # Imported to `target`: the token table (the head with it) computes.
+    def precisions(target):
+        return {"table": compute(target)}
 
-def checkpoints(m):
-    c = m.spec
+    return program(s, forward, precisions = precisions)
 
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Whisper base (`openai/whisper-base`).
+    "base": struct(
+        vocab = 51865,
+        d_model = 512,
+        heads = 8,
+        ffn = 2048,
+        enc_layers = 6,
+        dec_layers = 6,
+        mel_bins = 80,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+        tokenizer_vocab = 51865,
+    ),
+    # Whisper small (`openai/whisper-small`).
+    "small": struct(
+        vocab = 51865,
+        d_model = 768,
+        heads = 12,
+        ffn = 3072,
+        enc_layers = 12,
+        dec_layers = 12,
+        mel_bins = 80,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+        tokenizer_vocab = 51865,
+    ),
+    # Whisper large-v3 (`openai/whisper-large-v3`).
+    "large_v3": struct(
+        vocab = 51866,
+        d_model = 1280,
+        heads = 20,
+        ffn = 5120,
+        enc_layers = 32,
+        dec_layers = 32,
+        mel_bins = 128,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+        tokenizer_vocab = 51866,
+    ),
+    # Whisper large-v3-turbo (`openai/whisper-large-v3-turbo`): large-v3's encoder, four decoder layers.
+    "large_v3_turbo": struct(
+        vocab = 51866,
+        d_model = 1280,
+        heads = 20,
+        ffn = 5120,
+        enc_layers = 32,
+        dec_layers = 4,
+        mel_bins = 128,
+        max_src = 1500,
+        max_tgt = 448,
+        eps = 1e-5,
+        tokenizer_vocab = 51866,
+    ),
+}
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+def config(size = "base", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Whisper", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 
-    def read_conv(reads, cv, stem):
-        name = stem + ".weight"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
-        reads.read(cv.bias, stem + ".bias")
-
-    def read(reads, m):
-        read_conv(reads, m.conv.conv1, "model.encoder.conv1")
-        read_conv(reads, m.conv.conv2, "model.encoder.conv2")
-        reads.read(m.encoder.pos_embed, "model.encoder.embed_positions.weight")
-        for l, layer in enumerate(m.encoder.layers):
-            p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)
-            read_ln(reads, layer.ln1, p("self_attn_layer_norm"))
-            read_b(reads, layer.q, p("self_attn.q_proj"))
-            reads.read(layer.k, p("self_attn.k_proj.weight"))
-            read_b(reads, layer.v, p("self_attn.v_proj"))
-            read_b(reads, layer.out, p("self_attn.out_proj"))
-            read_ln(reads, layer.ln2, p("final_layer_norm"))
-            read_b(reads, layer.fc1, p("fc1"))
-            read_b(reads, layer.fc2, p("fc2"))
-        read_ln(reads, m.encoder.final_norm, "model.encoder.layer_norm")
-
-        reads.read(m.decoder.tok_embed, "model.decoder.embed_tokens.weight")
-        reads.read(m.decoder.pos_embed, "model.decoder.embed_positions.weight")
-        for l, layer in enumerate(m.decoder.layers):
-            p = lambda leaf: "model.decoder.layers.{}.{}".format(l, leaf)
-            read_ln(reads, layer.ln1, p("self_attn_layer_norm"))
-            read_b(reads, layer.self_q, p("self_attn.q_proj"))
-            reads.read(layer.self_k, p("self_attn.k_proj.weight"))
-            read_b(reads, layer.self_v, p("self_attn.v_proj"))
-            read_b(reads, layer.self_o, p("self_attn.out_proj"))
-            read_ln(reads, layer.ln2, p("encoder_attn_layer_norm"))
-            read_b(reads, layer.cross_q, p("encoder_attn.q_proj"))
-            reads.read(layer.cross_k, p("encoder_attn.k_proj.weight"))
-            read_b(reads, layer.cross_v, p("encoder_attn.v_proj"))
-            read_b(reads, layer.cross_o, p("encoder_attn.out_proj"))
-            read_ln(reads, layer.ln3, p("final_layer_norm"))
-            read_b(reads, layer.fc1, p("fc1"))
-            read_b(reads, layer.fc2, p("fc2"))
-        read_ln(reads, m.decoder.final_norm, "model.decoder.layer_norm")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("model.encoder.conv1.weight") and has("model.decoder.embed_positions.weight"),
-            states = {
-                "d_model": c.d_model,
-                "encoder_layers": c.enc_layers,
-                "decoder_layers": c.dec_layers,
-                "num_mel_bins": c.mel_bins,
-            },
-            extra = read,
-        ),
-    ]
+def model(size = "base", kv_dtype = None, **overrides):
+    """Whisper of the size `size` names (`SIZES`); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return whisper(config(size = size, kv_dtype = kv_dtype, **overrides))

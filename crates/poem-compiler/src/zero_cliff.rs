@@ -473,6 +473,7 @@ mod tests {
                 layout: ParamLayout::default(),
                 placement: poem_ir::ParamPlacement::default(),
                 experts: None,
+                format: None,
             }],
             caches: Vec::new(),
             values,
@@ -487,6 +488,7 @@ mod tests {
                 nodes: 0..2,
             }],
             banks: Vec::new(),
+            drafting: Default::default(),
             ragged_axes: Vec::new(),
         }
     }

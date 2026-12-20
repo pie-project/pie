@@ -10,8 +10,7 @@ pub mod metal;
 pub mod op_view;
 pub mod program;
 pub mod rng;
-#[cfg(test)]
-mod runtime_scan;
+pub mod rows;
 pub mod simt;
 pub mod slots;
 pub mod steps;
@@ -19,3 +18,4 @@ pub mod temporary;
 pub mod wellformed;
 pub mod wgsl;
 pub mod wgsl_analysis;
+pub mod wgsl_rows;

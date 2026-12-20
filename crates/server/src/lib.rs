@@ -104,12 +104,16 @@ pub use serve::{WorkerHandle, run, run_mesh};
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn reload_policy(config: &Config) -> anyhow::Result<()> {
     let name = config.runtime.worker_policy.clone();
-    let component = builtins::policy_component(&name)?.into_owned();
+    let component = daemon::paths::policy_component(&name)?;
     tokio::task::spawn_blocking(move || runtime::policy::reload(&name, &component))
         .await?
         .map_err(|why| anyhow::anyhow!("reload the worker policy: {why}"))
 }
 
+/// Where an embedding package ships `share/pie`, stated before its first boot,
+/// and where it is looked for.
+#[cfg(not(target_arch = "wasm32"))]
+pub use daemon::paths::{set_share_dir, share_dirs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use embed::Server;
 pub use embed::{

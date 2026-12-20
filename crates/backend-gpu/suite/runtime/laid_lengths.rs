@@ -5,7 +5,7 @@
 //! serving, and every logit is the eager walk's.
 
 use crate::backend::{Lane, Seated, Shell};
-use crate::model_logits::{CONTEXT, argmax, fixture, load, same, word};
+use crate::model_logits::{CONTEXT, DENSE, argmax, fixture, load, same, word};
 
 /// The lengths: past the vector GEMM's widest row tile, short of the
 /// powers of two the walk lays.
@@ -49,7 +49,7 @@ pub fn serve(shell: &mut Shell, trace: &poem_ir::Trace) -> Vec<Vec<f32>> {
 #[test]
 fn an_unwalked_length_replays_its_family_with_a_laid_fill() {
     assert!(LENGTHS.iter().all(|&length| length < CONTEXT));
-    let fixture = fixture("qwen3-micro-text", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };

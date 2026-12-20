@@ -42,11 +42,19 @@ impl Server {
 
     /// Boots `artifact` for an app: `settings` laid onto a stateless worker config.
     pub fn embed(artifact: &Path, settings: &Settings) -> Result<Server> {
+        anyhow::ensure!(
+            artifact.is_file(),
+            "no artifact at {}: a `.zt` from `ztensor import` boots",
+            artifact.display()
+        );
         let engine = if settings.engine {
             Engine::Configured
         } else {
             Engine::None
         };
+        if let Some(share) = &settings.share_dir {
+            crate::set_share_dir(share);
+        }
         Server::start(settings.config(artifact)?, engine)
     }
 

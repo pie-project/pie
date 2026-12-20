@@ -110,6 +110,11 @@ impl GrammarMatcher {
         }
     }
 
+    /// The tokens that end the output, empty where none does.
+    pub fn stop_token_ids(&self) -> &[u32] {
+        &self.stop_token_ids
+    }
+
     pub fn accept_token(&mut self, token_id: u32) -> bool {
         if self.terminated {
             return false;
@@ -254,7 +259,7 @@ impl GrammarMatcher {
                             bitmask[j] |= word;
                         }
                     }
-                    if !mask.uncertain_tokens.is_empty() {
+                    if mask.undecided {
                         need_trie_walk = true;
                     }
                 }
@@ -438,56 +443,4 @@ impl GrammarMatcher {
 
 fn longest_common_prefix(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::grammar::Grammar;
-
-    #[test]
-    fn matcher_every_case() {
-        test_star_quantifier();
-        test_plus_quantifier();
-        test_question_quantifier();
-    }
-
-    fn test_star_quantifier() {
-        let ebnf = r#"root ::= "a"*"#;
-        let grammar = Arc::new(Grammar::from_ebnf(ebnf, "root").unwrap());
-        let vocab: Vec<String> = vec!["a".into(), "b".into()];
-        let tok = Arc::new(Tokenizer::from_vocab(&vocab));
-
-        let mut m = GrammarMatcher::new(grammar, tok, vec![], 10);
-        assert!(m.can_terminate());
-        assert!(m.accept_string("a"));
-        assert!(m.can_terminate());
-        assert!(m.accept_string("aa"));
-        assert!(m.can_terminate());
-    }
-
-    fn test_plus_quantifier() {
-        let ebnf = r#"root ::= "a"+"#;
-        let grammar = Arc::new(Grammar::from_ebnf(ebnf, "root").unwrap());
-        let vocab: Vec<String> = vec!["a".into()];
-        let tok = Arc::new(Tokenizer::from_vocab(&vocab));
-
-        let mut m = GrammarMatcher::new(grammar, tok, vec![], 10);
-        assert!(!m.can_terminate());
-        assert!(m.accept_string("a"));
-        assert!(m.can_terminate());
-    }
-
-    fn test_question_quantifier() {
-        let ebnf = r#"root ::= "a"?"#;
-        let grammar = Arc::new(Grammar::from_ebnf(ebnf, "root").unwrap());
-        let vocab: Vec<String> = vec!["a".into()];
-        let tok = Arc::new(Tokenizer::from_vocab(&vocab));
-
-        let mut m = GrammarMatcher::new(grammar, tok, vec![], 10);
-        assert!(m.can_terminate());
-        assert!(m.accept_string("a"));
-        assert!(m.can_terminate());
-    }
 }

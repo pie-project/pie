@@ -125,8 +125,7 @@ fn plane_rows(rows: u32) -> (Buffer, Vec<f32>) {
 
 #[test]
 fn a_guest_reads_no_row_past_its_seat() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a CUDA context");

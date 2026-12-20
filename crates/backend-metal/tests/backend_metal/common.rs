@@ -3,9 +3,17 @@
 
 #![allow(dead_code)]
 
+/// `v` truncated to bf16, as its little-endian bytes.
 pub(crate) fn bf16(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
     [(bits >> 16) as u8, (bits >> 24) as u8]
+}
+
+/// `v` rounded to the nearest bf16, ties to even, as its little-endian bytes.
+pub(crate) fn bf16_nearest(v: f32) -> [u8; 2] {
+    let bits = v.to_bits();
+    let rounding = 0x7fff + ((bits >> 16) & 1);
+    (((bits + rounding) >> 16) as u16).to_le_bytes()
 }
 
 pub(crate) fn bf16_bytes(v: &[f32]) -> Vec<u8> {

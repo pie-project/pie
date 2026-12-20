@@ -123,8 +123,7 @@ fn serve(graphs: Graphs) {
 
 #[test]
 fn a_lane_reads_no_slot_its_set_has_not_written() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     serve(Graphs::Off);

@@ -27,6 +27,17 @@ pub enum Role {
     Ids,
     KdaF,
     KdaB,
+    /// A gated delta product's (several updates a row) gates (f32, each
+    /// value head's log-decay, then its `householder` betas): what a
+    /// replayed row is re-stepped by and a beam group's fold decays by.
+    ProductGates,
+    /// A gated delta product's row keys (the conv output's `householder`
+    /// key heads a key head, bf16, as convolved): what a beam group's fold
+    /// reads a buffered row's keys by.
+    ProductKeys,
+    /// A gated delta product's row corrected values `u` (f32, `householder`
+    /// a value head): what a beam group's fold adds.
+    ProductU,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,9 +130,12 @@ pub fn compact(trace: &Trace) -> bool {
             }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
-            Operation::Ssm(Ssm::GatedDelta { k_dim, v_dim, .. }) => {
-                crate::kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim)
-            }
+            Operation::Ssm(Ssm::GatedDelta {
+                k_dim,
+                v_dim,
+                householder: 1,
+                ..
+            }) => crate::kernels_metal::ssm::gated_delta_verify_fits(*k_dim, *v_dim),
             _ => false,
         }
     });
@@ -329,18 +343,54 @@ impl Layout {
                     region(&mut layout, cache, "conv", *y)?;
                 }
                 Operation::Ssm(Ssm::GatedDelta {
+                    qkv,
                     gates,
                     state,
                     k_heads,
                     v_heads,
                     k_dim,
                     v_dim,
+                    householder,
                     y,
                     ..
                 }) => {
                     let cache = cache_of(trace, *state)?;
-                    let _ = k_heads;
                     gates_cache.insert(gates.0, cache);
+                    // A gated delta product (several updates a row) reads
+                    // no gate prep: its rows keep their gates themselves,
+                    // and (`rs_corrected`) their keys and corrected values,
+                    // as the chunk plan lays them
+                    // (`poem_compiler::chunk::census::rs_rows`). Both arms
+                    // of a layer read the planes by their own values.
+                    if *householder > 1 && deferred.contains(&qkv.0) {
+                        let n = *householder;
+                        let gate_width = v_heads * (1 + n);
+                        plane(
+                            &mut layout,
+                            cache,
+                            Role::ProductGates,
+                            *gates,
+                            Some((gate_width, Dtype::F32, u64::from(gate_width) * 4)),
+                        )?;
+                        if poem_compiler::chunk::ChunkProfile::ON_DEVICE_METAL.rs_corrected {
+                            let keys = k_heads * k_dim * n;
+                            let values = v_heads * v_dim * n;
+                            plane(
+                                &mut layout,
+                                cache,
+                                Role::ProductKeys,
+                                *qkv,
+                                Some((keys, Dtype::Bf16, u64::from(keys) * 2)),
+                            )?;
+                            plane(
+                                &mut layout,
+                                cache,
+                                Role::ProductU,
+                                *y,
+                                Some((values, Dtype::F32, u64::from(values) * 4)),
+                            )?;
+                        }
+                    }
                     region(&mut layout, cache, "scan", *y)?;
                     layout.work_elems = layout
                         .work_elems
@@ -811,12 +861,14 @@ impl Seat {
         at.max(256)
     }
 
+    /// Binds the seat in `scratch` from `base`, in the `bytes` the caller
+    /// sized for `lanes` ([`Seat::scratch_bytes`]).
     #[allow(clippy::too_many_arguments)]
     pub fn mint(
         handles: &Handles,
         layout: &Arc<Layout>,
         buffers: &Buffers,
-        (scratch, (base, have)): (&Buffer, (u64, u64)),
+        (scratch, (base, bytes)): (&Buffer, (u64, u64)),
         lanes: Vec<LanePlan>,
         (ext_replay, ext_replay_table): (Vec<u32>, Tensor),
         replay: Tensor,
@@ -828,14 +880,11 @@ impl Seat {
         folds: Option<(Tensor, u32)>,
     ) -> Result<Seat> {
         let lane_count = u32::try_from(lanes.len()).unwrap_or(u32::MAX);
-        let need = Seat::scratch_bytes(layout, rows_ext, lane_count);
-        if have < need {
-            return Err(Fault::Ceiling {
-                what: "recurrent buffer scratch bytes",
-                need,
-                have,
-            });
-        }
+        assert_eq!(
+            Seat::scratch_bytes(layout, rows_ext, lane_count),
+            bytes,
+            "the rs scratch is sized for the lanes the seat binds"
+        );
         let rows = u64::from(rows_ext.max(1));
         // Each scratch slot's place; a plane or region binds its own rows
         // at its slot's.

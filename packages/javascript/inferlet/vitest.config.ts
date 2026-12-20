@@ -1,7 +1,7 @@
 // vitest config for the inferlet library's unit tests.
 //
 // The hand-written modules import WIT specifiers directly
-// (`import * as _chat from 'pie:inferlet/chat'`). Under `tsc` those resolve
+// (`import * as _model from 'pie:inferlet/model'`). Under `tsc` those resolve
 // through tsconfig's generated `paths` map to jco's `.d.ts` files, which carry
 // types but no implementations; under `jco componentize` they resolve to the
 // host. Neither is loadable by a plain Node ESM run, so vitest aliases them to
@@ -20,7 +20,7 @@ const mock = (name: string) =>
 export default defineConfig({
   resolve: {
     alias: Object.fromEntries(
-      ['model', 'tokenizer', 'session', 'chat', 'reasoning', 'types', 'channel', 'pipeline', 'working-set', 'forward', 'grammar', 'tools', 'media', 'frames'].flatMap((name) => [
+      ['model', 'tokenizer', 'session', 'types', 'channel', 'pipeline', 'working-set', 'forward', 'grammar', 'media', 'frames', 'blob'].flatMap((name) => [
         [`pie:inferlet/${name}@0.3.0`, mock(name)],
         [`pie:inferlet/${name}`, mock(name)],
       ]),

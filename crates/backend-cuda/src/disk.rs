@@ -12,14 +12,17 @@ pub const CODE_OBJECTS: &str = "code_objects";
 
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Installs the process-wide cache root directory.
-///
-/// While `crates/kernels-{cuda,rocm}` remain present during Phases K0a–K3,
-/// also forwards to their cache root so both legacy and engine-owned JIT
-/// caches share the same on-disk directory.
+/// Installs the process-wide cache root directory, and the kernel modules'
+/// (`kernels_cuda::disk`) with it, so both JIT caches share one directory.
 pub fn install(root: Option<&Path>) {
     let _ = ROOT.set(root.map(Path::to_path_buf));
     crate::kernels_cuda::disk::install(root);
+}
+
+/// The installed cache root.
+#[must_use]
+pub fn root() -> Option<PathBuf> {
+    ROOT.get()?.clone()
 }
 
 /// Resolves a named subdirectory inside the installed cache root.

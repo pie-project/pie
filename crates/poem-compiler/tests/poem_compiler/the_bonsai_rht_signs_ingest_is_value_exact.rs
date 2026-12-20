@@ -1,5 +1,5 @@
 //! Ternary-Bonsai's RHT sign diagonals land in its contract value for value:
-//! the package's GGUF format decodes the GGUF's `prism.hadamard.sign_{widths,
+//! the program's GGUF import decodes the GGUF's `prism.hadamard.sign_{widths,
 //! values}` metadata into three constant tensors, keyed by width, identical to
 //! the PrismML llama.cpp fork's loaded sign arrays.
 //!
@@ -8,12 +8,12 @@
 //! (1 is +1, 0 is -1), the widths 5120, 6144 and 17408 concatenated in that
 //! order. A GGUF stating that table, and naming without holding every tensor
 //! the import reads, must land each sign constant equal to it; a table the
-//! Bonsai rotation cannot use is refused.
+//! Bonsai rotation cannot use is refused. Loyal 6GB states the same table
+//! signed after the Hadamard (`explicit-post`), which only its size reads.
 
 use std::collections::BTreeMap;
 
-use crate::sparse_gguf::{Kv, Scratch, reads};
-use poem::Dtype;
+use crate::sparse_gguf::{Kv, Scratch, reads_by};
 
 const WIDTH_HIDDEN: u32 = 5120;
 const WIDTH_SSM_OUT: u32 = 6144;
@@ -49,12 +49,16 @@ fn oracle() -> BTreeMap<u32, Vec<i8>> {
 }
 
 /// The Bonsai GGUF metadata stating the sign table `widths` / `values` over
-/// Hadamard blocks of `block`.
+/// Hadamard blocks of `block`, signed as `mode` says.
 fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
+    stated("explicit", block, widths, values)
+}
+
+fn stated(mode: &str, block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
     vec![
         ("general.architecture", Kv::Str("qwen35".into())),
         ("prism.hadamard.gdn_v_grouped", Kv::Bool(true)),
-        ("prism.hadamard.sign_mode", Kv::Str("explicit".into())),
+        ("prism.hadamard.sign_mode", Kv::Str(mode.into())),
         ("prism.hadamard.block_size", Kv::U32(block)),
         (
             "prism.hadamard.sign_widths",
@@ -65,6 +69,25 @@ fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
             Kv::I32s(values.iter().map(|&v| i32::from(v)).collect()),
         ),
     ]
+}
+
+/// The deployment the signs are read by: Bonsai 2.5's program over its
+/// release's own ternary blocks.
+const DEPLOYMENT: &str = "qwen36_bonsai(size=27b_2p5)-ptq1_0-kv-bf16";
+
+/// Loyal 6GB's: the same trunk signed after the Hadamard.
+const LOYAL: &str = "qwen36_bonsai(size=27b_loyal)-ptq1_0-kv-bf16";
+
+/// What [`DEPLOYMENT`] reads of a GGUF stating `kvs`.
+fn reads(scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {
+    reads_as(DEPLOYMENT, scratch, kvs)
+}
+
+fn reads_as(deployment: &str, scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {
+    let deployment = poem_compiler::testing::deployment(deployment);
+    reads_by(&scratch.0, "bonsai-signs", kvs, |src| {
+        deployment.contract(src, poem::Platform::Metal)
+    })
 }
 
 /// The `±1` values of the bf16 constant the recorded read of `weight` lands.
@@ -92,18 +115,37 @@ fn landed(log: &[String], weight: &str) -> Vec<i8> {
 
 #[test]
 fn the_contract_carries_the_forks_signs_value_for_value() {
+    let scratch = Scratch::new("bonsai-signs");
+    carries_the_oracle(&reads(
+        &scratch,
+        &table(1024, &BONSAI_SIGN_WIDTHS, &values()),
+    ));
+}
+
+/// Loyal's signs, stated `explicit-post`, land as Bonsai's do; Bonsai's
+/// size refuses such a table, and Loyal's one signed before the Hadamard.
+#[test]
+fn loyal_reads_the_table_signed_after_the_hadamard() {
+    let scratch = Scratch::new("loyal-signs");
+    let post = stated("explicit-post", 1024, &BONSAI_SIGN_WIDTHS, &values());
+    carries_the_oracle(&reads_as(LOYAL, &scratch, &post));
+    let pre = table(1024, &BONSAI_SIGN_WIDTHS, &values());
+    for (deployment, kvs) in [(DEPLOYMENT, &post), (LOYAL, &pre)] {
+        let refused = std::panic::catch_unwind(|| reads_as(deployment, &scratch, kvs));
+        assert!(refused.is_err(), "`{deployment}` read a table not its own");
+    }
+}
+
+fn values() -> Vec<i8> {
     let oracle = oracle();
-    let values: Vec<i8> = BONSAI_SIGN_WIDTHS
+    BONSAI_SIGN_WIDTHS
         .iter()
         .flat_map(|w| oracle[w].iter().copied())
-        .collect();
-    let scratch = Scratch::new("bonsai-signs");
-    let log = reads(
-        &scratch.0,
-        "qwen36-27b-bonsai",
-        Dtype::Ptq1_0,
-        &table(1024, &BONSAI_SIGN_WIDTHS, &values),
-    );
+        .collect()
+}
+
+fn carries_the_oracle(log: &[String]) {
+    let oracle = oracle();
     let mut checked = 0;
     for width in BONSAI_SIGN_WIDTHS {
         let bank = match width {
@@ -112,7 +154,7 @@ fn the_contract_carries_the_forks_signs_value_for_value() {
             17408 => "bonsai.ffn_down",
             other => panic!("no Bonsai sign bank is {other} wide"),
         };
-        let signs = landed(&log, bank);
+        let signs = landed(log, bank);
         assert_eq!(
             signs, oracle[&width],
             "width {width}: signs differ from the fork oracle"
@@ -124,20 +166,10 @@ fn the_contract_carries_the_forks_signs_value_for_value() {
 
 #[test]
 fn a_table_off_the_1024_block_is_refused() {
-    let oracle = oracle();
-    let values: Vec<i8> = BONSAI_SIGN_WIDTHS
-        .iter()
-        .flat_map(|w| oracle[w].iter().copied())
-        .collect();
+    let values = values();
     let scratch = Scratch::new("bonsai-signs-block");
-    let refused = std::panic::catch_unwind(|| {
-        reads(
-            &scratch.0,
-            "qwen36-27b-bonsai",
-            Dtype::Ptq1_0,
-            &table(512, &BONSAI_SIGN_WIDTHS, &values),
-        )
-    });
+    let refused =
+        std::panic::catch_unwind(|| reads(&scratch, &table(512, &BONSAI_SIGN_WIDTHS, &values)));
     assert!(
         refused.is_err(),
         "a 512-wide Hadamard block is not the Bonsai rotation's"

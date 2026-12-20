@@ -72,11 +72,6 @@ impl Grammar {
     pub(crate) fn rules(&self) -> &[Rule] {
         &self.rules
     }
-
-    #[cfg(test)]
-    pub(crate) fn root(&self) -> &Rule {
-        self.get_rule(self.root_rule)
-    }
 }
 
 impl fmt::Display for Grammar {

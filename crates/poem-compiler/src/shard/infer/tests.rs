@@ -31,6 +31,7 @@ fn mlp(hidden: u64, inner: u64, out: u64) -> (poem_ir::Trace, usize, usize) {
             layout: Default::default(),
             placement: Default::default(),
             experts: None,
+            format: None,
         });
         let ty = Ty::Tensor {
             shape: vec![Dim::Const(rows), Dim::Const(cols)],
@@ -155,14 +156,8 @@ fn resumed_walks_infer_as_fresh_ones(
     let mut wrong = Vec::new();
     for row in rows {
         let trace = row
-            .package
-            .trace(
-                &row.model.id,
-                &row.deploy,
-                &row.name,
-                poem_ir::Platform::Cuda,
-            )
-            .unwrap_or_else(|why| panic!("{}: {why:#}", row.name));
+            .recorded(poem_ir::Platform::Cuda)
+            .unwrap_or_else(|why| panic!("{}: {}", row.name, why.0));
         let mut worlds = vec![1, row.deploy.tp];
         worlds.dedup();
         for world in worlds {
@@ -181,19 +176,12 @@ fn resumed_walks_infer_as_fresh_ones(
 #[test]
 fn a_resumed_walk_infers_as_a_fresh_one() {
     let rows = [
-        "kimik31-pro-bf16-mxfp4-kv-bf16",
-        "kimik31-pro-bf16-mxfp4-kv-bf16-tp8",
+        "kimi_k3(size=k3p1_pro)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "kimi_k3(size=k3p1_pro)-bf16-mxfp4-kv-bf16-tp8@experts=mxfp4",
     ];
     // Each looked up by name: walking `splits()` to filter it builds all of them.
     resumed_walks_infer_as_fresh_ones(
         rows.iter()
-            .map(|name| crate::catalog::deployment(name).expect("a listed row")),
+            .map(|name| &*Box::leak(Box::new(crate::testing::deployment(name)))),
     );
-}
-
-/// [`a_resumed_walk_infers_as_a_fresh_one`] over every row and split.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn a_resumed_walk_infers_as_a_fresh_one_every_row() {
-    resumed_walks_infer_as_fresh_ones(crate::catalog::every());
 }

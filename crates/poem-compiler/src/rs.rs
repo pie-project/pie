@@ -63,10 +63,12 @@ pub struct BufferedConv {
 /// The causal convs of `trace` the rs buffer covers, in node order: every
 /// one whose state is a cache row, except one that feeds a recurrence
 /// committing as it runs (a Mamba-2 scan where the backend does not replay
-/// Mamba-2, `rs_mamba2` false), whose conv then commits with it.
+/// Mamba-2, `rs_mamba2` false), whose conv then commits with it. A gated
+/// delta rule of several updates a row (Gated DeltaProduct) buffers as one
+/// of one does; an engine that replays none refuses it by name.
 pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = BufferedConv> + '_ {
-    let mut feeds: HashMap<u32, Feeds> = HashMap::new();
-    let mut record_feed = |id: ValueId, kind: Feeds| {
+    let mut feeds: HashMap<u32, Option<Feeds>> = HashMap::new();
+    let mut record_feed = |id: ValueId, kind: Option<Feeds>| {
         feeds.insert(id.0, kind);
         if let Some(decl) = trace.values.get(id.0 as usize)
             && let Def::Merge(arms) = &decl.def
@@ -80,13 +82,13 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         if let Operation::Ssm(op) = &node.op {
             match op {
                 Ssm::GatedDelta { qkv, .. } => {
-                    record_feed(*qkv, Feeds::GatedDelta);
+                    record_feed(*qkv, Some(Feeds::GatedDelta));
                 }
                 Ssm::Kda { mixed, .. } => {
-                    record_feed(*mixed, Feeds::Kda);
+                    record_feed(*mixed, Some(Feeds::Kda));
                 }
                 Ssm::Mamba2 { xbc, .. } => {
-                    record_feed(*xbc, Feeds::Mamba2);
+                    record_feed(*xbc, Some(Feeds::Mamba2));
                 }
                 _ => {}
             }
@@ -113,7 +115,7 @@ pub fn buffered_convs(trace: &Trace, rs_mamba2: bool) -> impl Iterator<Item = Bu
         if !cached(state) {
             return None;
         }
-        let feeds = feeds.get(&y.0).copied().unwrap_or(Feeds::Alone);
+        let feeds = feeds.get(&y.0).copied().unwrap_or(Some(Feeds::Alone))?;
         if feeds == Feeds::Mamba2 && !rs_mamba2 {
             return None;
         }

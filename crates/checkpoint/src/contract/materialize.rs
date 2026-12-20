@@ -15,7 +15,7 @@ pub fn materialize_contract(metadata: &Metadata) -> Result<Materialization> {
     let mut passthrough = Vec::new();
     let mut tensors = Vec::new();
     let meta = metadata
-        .meta_objects()
+        .profiled()
         .map(|tensor| tensor.name.clone())
         .collect();
     for tensor in metadata.weights() {
@@ -42,6 +42,7 @@ pub fn materialize_contract(metadata: &Metadata) -> Result<Materialization> {
             alignment: 1,
             tensors,
             groups: Vec::new(),
+            factors: std::collections::BTreeMap::new(),
         },
         decoded,
         passthrough,

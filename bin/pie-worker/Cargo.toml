@@ -42,15 +42,15 @@ tracing = "0.1"
 
 [dev-dependencies]
 backend-cpu = { path = "../../crates/backend-cpu" }
-checkpoint = { path = "../../crates/checkpoint" }
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../../crates/checkpoint", features = ["import"] }
 client = { package = "pie-client", path = "../../crates/client" }
 comm = { path = "../../crates/comm" }
 controller = { path = "../../crates/controller" }
 engine = { path = "../../crates/engine" }
 gateway = { path = "../../crates/gateway" }
-poem = { package = "pie-poem", path = "../../crates/poem" }
+poem = { package = "pie-poem", path = "../../crates/poem", features = ["test-support"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
-poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
 pool = { path = "../../crates/pool" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 runtime = { path = "../../crates/runtime" }
@@ -59,7 +59,6 @@ serde_json = "1.0"
 state = { path = "../../crates/state" }
 tempfile = "3"
 tokenizer = { path = "../../crates/tokenizer" }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 transport = { path = "../../crates/transport", features = ["tcp"] }
 ztensor = { workspace = true }
 

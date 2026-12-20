@@ -1,13 +1,10 @@
 //! Weight streaming on XLA (`backend_xla::store::streamed`): a model's
 //! streamable weights (PLE row tables, routed experts) live in the pool,
 //! and whatever lies resident, every fire answers what the base build
-//! answered at the same pool size. Each case fires the bitwise gate's
-//! scenario (`common_llm::scenario`) after a residency and is compared bit
-//! for bit with a load that streams nothing (the base build's programs)
-//! whose pool is grown by the chunks the weights took; with
-//! `PIE_XLA_GOLDEN=<dir>` (the base build's dumps,
-//! `a_pool_answers_what_the_base_build_answered`) it says which cases also
-//! equal the base build at its own pool size. Skipped without a PJRT plugin.
+//! answered at the same pool size. Each case fires the scenario
+//! (`common_llm::scenario`) after a residency and is compared bit for bit
+//! with a load that streams nothing (the base build's programs) whose pool
+//! is grown by the chunks the weights took. Skipped without a PJRT plugin.
 
 use engine::chunk::{ResidentWeight, WeightAtom, WeightKind, WeightResidency, WeightShape};
 
@@ -64,11 +61,6 @@ fn residency(weights: &[WeightShape], held: Held) -> WeightResidency {
         out.staging.push((shape.id, free));
     }
     out
-}
-
-fn bits_file(name: &str) -> Option<Vec<u8>> {
-    let dir = std::env::var("PIE_XLA_GOLDEN").ok()?;
-    std::fs::read(std::path::Path::new(&dir).join(format!("{name}.bits"))).ok()
 }
 
 fn encode(readouts: &[Vec<u32>]) -> Vec<u8> {
@@ -137,7 +129,6 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let golden = bits_file(name);
     let mut seated: Option<Vec<u8>> = None;
     let mut grown = None;
     for held in [
@@ -153,18 +144,7 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
         // shows), its pool grown by the chunks the weights were seated in.
         let control = grown.get_or_insert_with(|| {
             let mut model = Model::load_held_grown(name, None, context, 7, chunks);
-            let bits = encode(&scenario(&mut model, long));
-            if let Some(want) = &golden {
-                if *want == bits {
-                    eprintln!("{name}: the base build grown by {chunks} chunks = the base build");
-                } else {
-                    eprintln!(
-                        "{name}: the base build grown by {chunks} chunks answers otherwise than \
-                         at its own size (the pool's size reaches its programs)"
-                    );
-                }
-            }
-            bits
+            encode(&scenario(&mut model, long))
         });
         assert!(
             *control == bits,
@@ -189,18 +169,25 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
                 "{name}: {held:?} answers otherwise than the seated load"
             ),
         }
-        if golden.as_ref() == Some(&bits) {
-            eprintln!("{name}: {held:?} = the base build's dump, bit for bit");
-        }
     }
 }
 
 #[test]
 fn a_streamed_row_table_answers_the_base_build_whatever_lies_resident() {
-    every_residency("gemma4-e4b-mini-l1", 1024, Some(700), WeightKind::Rows);
+    every_residency(
+        "gemma4(layers=1,size=e4b,vision=false)",
+        1024,
+        Some(700),
+        WeightKind::Rows,
+    );
 }
 
 #[test]
 fn streamed_experts_answer_the_base_build_whatever_lies_resident() {
-    every_residency("qwen3-30b-a3b-mini", 256, None, WeightKind::Expert);
+    every_residency(
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)",
+        256,
+        None,
+        WeightKind::Expert,
+    );
 }

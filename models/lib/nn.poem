@@ -64,12 +64,13 @@ def layernorm(dim = None, dtype = None, eps = 1e-5, bias = True):
 
     return module(s, forward)
 
-def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out = None):
-    """SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out = None, group = None):
+    """SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`), its
+    projections declared in `group` where one is named."""
     s = struct(
-        gate = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
-        up = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
-        down = linear(inter, hidden, dtype, bias = bias, turn = turn_out),
+        gate = linear(hidden, inter, dtype, bias = bias, turn = turn_in, group = group),
+        up = linear(hidden, inter, dtype, bias = bias, turn = turn_in, group = group),
+        down = linear(inter, hidden, dtype, bias = bias, turn = turn_out, group = group),
     )
 
     def forward(s, x):
@@ -77,12 +78,13 @@ def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out =
 
     return module(s, forward)
 
-def geglu(hidden, inter, dtype = None, bias = False):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+def geglu(hidden, inter, dtype = None, bias = False, group = None):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`), its
+    projections declared in `group` where one is named."""
     s = struct(
-        gate = linear(hidden, inter, dtype, bias = bias),
-        up = linear(hidden, inter, dtype, bias = bias),
-        down = linear(inter, hidden, dtype, bias = bias),
+        gate = linear(hidden, inter, dtype, bias = bias, group = group),
+        up = linear(hidden, inter, dtype, bias = bias, group = group),
+        down = linear(inter, hidden, dtype, bias = bias, group = group),
     )
 
     def forward(s, x):
@@ -104,7 +106,9 @@ def moe(
         act = None,
         limit = None,
         shared = None,
-        shared_gate = None):
+        shared_gate = None,
+        group = None,
+        router_group = None):
     """Routed gated-MLP mixture of experts (`module(s, forward)`).
 
     `experts_dt`: dtype of the routed expert banks (`s.gate`, `s.up`, `s.down`,
@@ -122,24 +126,28 @@ def moe(
     `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
         sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
         `moe_sigmoid_gate_add`.
+    `group`: the group the expert banks are declared in, which a
+        deployment's `act` knob names.
+    `router_group`: the group the router and the shared expert's gate are
+        declared in.
     """
     rule = routing.softmax() if score == None else score
     gating_act = gating.swiglu() if act == None else act
     fields = dict(
-        router = linear(hidden, experts, router_dt),
+        router = linear(hidden, experts, router_dt, group = router_group),
         bias = weight([experts], dtype.f32) if bias else None,
     )
     if packed:
-        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt)
+        fields["gate_up"] = expert_bank(experts, 2 * inter, hidden, experts_dt, group = group)
     else:
-        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt)
-        fields["up"] = expert_bank(experts, inter, hidden, experts_dt)
-    fields["down"] = expert_bank(experts, hidden, inter, experts_dt)
+        fields["gate"] = expert_bank(experts, inter, hidden, experts_dt, group = group)
+        fields["up"] = expert_bank(experts, inter, hidden, experts_dt, group = group)
+    fields["down"] = expert_bank(experts, hidden, inter, experts_dt, group = group)
     if shared != None:
         fields["shared"] = shared
     if shared_gate:
         gate_dt = router_dt if shared_gate == True else shared_gate
-        fields["shared_gate"] = linear(hidden, 1, gate_dt)
+        fields["shared_gate"] = linear(hidden, 1, gate_dt, group = router_group)
     s = struct(**fields)
 
     def forward(s, x, hint = None):
@@ -180,24 +188,26 @@ def attention(
         qk_norm = None,
         biased = False,
         adapted = False,
-        scores = True):
+        scores = True,
+        group = None):
     """Grouped-query attention over paged `kv` (`module(s, forward)`).
 
     `biased`: enables linear bias on `q`, `k`, `v` (`s.q.w`, `s.q.bias`, …).
     `qk_norm`: `"head"` (per-head RMSNorm) or `"width"` (full-width RMSNorm).
     `rotary_dim`: rotates only that many leading dims per head (default: full).
     `adapted`: wraps the output projection `o` with single-request LoRA (`lora`).
+    `group`: the group its projections are declared in, where one is named.
     """
     q_width = q_heads * head_dim
     kv_width = kv_heads * head_dim
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
     rotation = rotary.full() if rotary_dim == None else rotary.partial(rotary_dim)
 
-    o_proj = linear(q_width, hidden, dtype)
+    o_proj = linear(q_width, hidden, dtype, group = group)
     fields = dict(
-        q = linear(hidden, q_width, dtype, bias = biased),
-        k = linear(hidden, kv_width, dtype, bias = biased),
-        v = linear(hidden, kv_width, dtype, bias = biased),
+        q = linear(hidden, q_width, dtype, bias = biased, group = group),
+        k = linear(hidden, kv_width, dtype, bias = biased, group = group),
+        v = linear(hidden, kv_width, dtype, bias = biased, group = group),
         o = lora(o_proj) if adapted else o_proj,
         kv = kv,
     )
@@ -218,19 +228,6 @@ def attention(
         ops.attn.kv_append(k, v, s.kv)
         o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
         return s.o(o)
-
-    return module(s, forward)
-
-def conv1d(in_ch, out_ch, taps, dtype = None, bias = False):
-    """1D convolution (`s.w`, optional `s.bias`) evaluated via `ops.conv.conv3d`."""
-    bias_dt = dtype if bias == True else bias
-    s = struct(
-        w = weight([out_ch, in_ch * taps], dtype),
-        bias = weight([out_ch], bias_dt) if bias else None,
-    )
-
-    def forward(s, x, grid, shape, cache = None):
-        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, cache)
 
     return module(s, forward)
 
@@ -262,3 +259,54 @@ def causal_conv(channels, kernel, dtype = None, bias = False):
         return ops.ssm.causal_conv1d_dilated(x, s.w, conv_state, kernel, dilation)
 
     return module(s, forward)
+
+def window_geometry(grid, dim, heads, window):
+    """How a tower's windowed attention reads only a patch's window: the
+    stills' patches at `grid` (`(t, row, col)`) tiled from the top left into
+    `window`-patch squares. Each head of `hd = dim / heads` widens by six
+    columns, the query's `[2 L wh, -L, -L, 2 L ww, -L, -L]` and the key's
+    `[wh, hi(wh^2), lo(wh^2), ww, hi(ww^2), lo(ww^2)]` (`wh`, `ww` its
+    window's row and column, a square split so each part is exact in bf16
+    while a still is under 64 windows a side), so the product adds
+    `-L ((wh - wh')^2 + (ww - ww')^2)` up to the query's constant and a key
+    of another window weighs nothing. The query is scaled ahead of the
+    widening, the attention at 1 (`windowed_dense`)."""
+    hd = dim // heads
+    width = hd + 6
+    big = 32.0
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    wh, ww = (ph / float(window)).floor(), (pw / float(window)).floor()
+
+    def square(x):
+        sq = x * x
+        hi = (sq / 16.0).floor() * 16.0
+        return [hi, sq - hi]
+
+    neg = fill_like(ph, -big)
+    q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
+    k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
+    c = iota_like(ph, heads * width)
+    h = (c / float(width)).floor()
+    d = c - h * float(width)
+    oc = iota_like(ph, dim)
+    oh = (oc / float(hd)).floor()
+    return struct(
+        width = width,
+        q_extra = q_extra.cast(dtype.bf16),
+        k_extra = k_extra.cast(dtype.bf16),
+        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
+        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd)),
+        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(dim))),
+        o_at = oh * float(width) + (oc - oh * float(hd)),
+    )
+
+def windowed_dense(q, k, v, segments, head_dim, sm_scale, windows = None):
+    """A tower's attention over each still's patches (`segments`), within
+    each patch's window where `windows` (`window_geometry`) is given."""
+    if windows == None:
+        return ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+    w = windows
+    qx = ops.gather.concat_cols([ops.elemwise.scale(sm_scale, q), w.q_extra]).gather_cols(w.q_at)
+    kx = ops.gather.concat_cols([k, w.k_extra]).gather_cols(w.q_at)
+    vx = ops.gather.concat_cols([v, w.v_extra]).gather_cols(w.v_at)
+    return ops.attn.dense(qx, kx, vx, segments, w.width, 1.0).gather_cols(w.o_at)

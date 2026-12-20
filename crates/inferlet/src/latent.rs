@@ -3,20 +3,135 @@ use crate::eta::{
     reshape, sqrt,
 };
 use crate::model::{ScheduleFact, ScheduleKind};
+use crate::pieces::{Mark, Pieces};
 use eta_dsl::Tensor;
+
+mod conditions;
+pub use conditions::conditioned;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, apg, at, cfg_combine, dynamic_shift,
-        euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, PromptTemplate, ReadSchedule, Trace,
+        apg, at, cfg_combine, conditioned, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
+}
+
+/// How a model's text encoder reads a prompt: the text its release writes
+/// around one, and how many rows of its own it cuts from the encoder's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTemplate {
+    before: String,
+    after: String,
+    /// The leading rows of the encoder's output the denoiser does not read.
+    pub drop: u32,
+}
+
+impl Default for PromptTemplate {
+    /// The prompt's text alone.
+    fn default() -> Self {
+        Self {
+            before: String::new(),
+            after: String::new(),
+            drop: 0,
+        }
+    }
+}
+
+impl PromptTemplate {
+    /// `pattern` is text with one `{}` where the prompt goes.
+    pub fn new(pattern: &str, drop: u32) -> Result<Self, String> {
+        match pattern.split_once("{}") {
+            Some((before, after)) if !after.contains("{}") => Ok(Self {
+                before: before.into(),
+                after: after.into(),
+                drop,
+            }),
+            _ => Err(format!(
+                "a prompt's template is a pattern with one `{{}}` where the prompt goes, not \
+                 {pattern:?}"
+            )),
+        }
+    }
+
+    /// `prompt` as the template writes it, its text the request's.
+    #[must_use]
+    pub fn pieces(&self, prompt: &str) -> Pieces {
+        let mut pieces = Pieces::new();
+        pieces
+            .control(&self.before)
+            .data(prompt)
+            .control(&self.after);
+        pieces
+    }
+
+    /// The tokens the text encoder reads, in those its model states as roles:
+    /// one `bos` first (a pattern may have written it), and `eos` last where
+    /// the pattern writes nothing after the prompt (T5 reads the text alone).
+    /// A role the model does not state adds nothing.
+    ///
+    /// # Errors
+    ///
+    /// What `encode` fails with.
+    pub fn tokens<E>(
+        &self,
+        prompt: &str,
+        (bos, eos): (Option<u32>, Option<u32>),
+        encode: impl FnMut(&[(Mark, &str)]) -> Result<Vec<u32>, E>,
+    ) -> Result<Vec<u32>, E> {
+        let written = self.pieces(prompt).try_encode(encode)?.tokens;
+        let first = written.first().copied();
+        let mut ids: Vec<u32> = bos.filter(|&bos| first != Some(bos)).into_iter().collect();
+        ids.extend(written);
+        if self.after.is_empty() {
+            ids.extend(eos);
+        }
+        Ok(ids)
+    }
+}
+
+/// What a sampler hands the host, recorded on request (`"trace": true`)
+/// so two samplers can be held to the same inputs byte for byte: the
+/// latent's shape, each image's noise seed, the schedule, the guidance,
+/// each prompt's tokens, what the denoiser reads and every pass in order.
+/// Each float is written as its bits (hex), so the record reads the same
+/// however it is serialized.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Trace {
+    pub latent: Vec<u32>,
+    pub seeds: Vec<u32>,
+    #[serde(serialize_with = "bits")]
+    pub timesteps: Vec<f32>,
+    #[serde(serialize_with = "bits")]
+    pub sigmas: Vec<f32>,
+    #[serde(serialize_with = "bit")]
+    pub guidance: f32,
+    pub cfg: bool,
+    pub prompts: Vec<Vec<u32>>,
+    pub denoise_inputs: Vec<String>,
+    pub passes: Vec<String>,
+}
+
+fn bit<S: serde::Serializer>(x: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&format!("{:08x}", x.to_bits()))
+}
+
+fn bits<S: serde::Serializer>(xs: &[f32], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(xs.iter().map(|x| format!("{:08x}", x.to_bits())))
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowMatchEuler {
     pub sigmas: Vec<f32>,
     pub train_steps: u32,
+    /// The timestep of each sigma as the model states it (its `schedule`
+    /// reading's `timesteps`), one a sigma; empty where it states none and
+    /// a timestep is the sigma times `train_steps`.
+    pub timesteps: Vec<f32>,
+    /// The expert each step fires (its `schedule` reading's `expert`): 0
+    /// the `denoise` reading, `k` the `denoise_{k+1}`; empty where the
+    /// model states one expert.
+    pub experts: Vec<u32>,
 }
 
 impl FlowMatchEuler {
@@ -55,7 +170,68 @@ impl FlowMatchEuler {
         Ok(FlowMatchEuler {
             sigmas,
             train_steps: fact.train_steps.max(1),
+            timesteps: Vec::new(),
+            experts: Vec::new(),
         })
+    }
+
+    /// The model's own schedule for `steps` steps over a latent of `cells`
+    /// cells, fired from its `schedule` reading (the model computes it: a
+    /// row of `sigmas`, and of `timesteps` where it states them, as wide as
+    /// the lane's outputs); the stated schedule fact where the model has no
+    /// such reading.
+    pub async fn of_model(steps: u32, cells: u32) -> Result<FlowMatchEuler, String> {
+        let fact = crate::model::schedule();
+        match (schedule_sigmas(steps, cells).await?, fact) {
+            // The model's timesteps need no train steps of the host's.
+            (Some(read), fact) if !read.timesteps.is_empty() => Ok(FlowMatchEuler {
+                sigmas: read.sigmas,
+                train_steps: fact.map_or(1, |fact| fact.train_steps.max(1)),
+                timesteps: read.timesteps,
+                experts: read.experts,
+            }),
+            (Some(read), Some(fact)) => Ok(FlowMatchEuler {
+                sigmas: read.sigmas,
+                train_steps: fact.train_steps.max(1),
+                timesteps: Vec::new(),
+                experts: read.experts,
+            }),
+            (Some(_), None) => Err(
+                "this model's `schedule` reads out no `timesteps` and it states no train steps"
+                    .to_string(),
+            ),
+            (None, Some(fact)) => FlowMatchEuler::from_schedule(&fact, steps, None),
+            (None, None) => Err("this model states no schedule; nothing here denoises".to_string()),
+        }
+    }
+
+    /// The schedule from step `from` on: a partial denoise (img2img's
+    /// strength) runs its last steps, sigmas and timesteps alike.
+    #[must_use]
+    pub fn skip(&self, from: usize) -> FlowMatchEuler {
+        let from = from.min(self.sigmas.len().saturating_sub(1));
+        FlowMatchEuler {
+            sigmas: self.sigmas[from..].to_vec(),
+            train_steps: self.train_steps,
+            timesteps: self
+                .timesteps
+                .get(from..)
+                .map_or_else(Vec::new, <[f32]>::to_vec),
+            experts: self
+                .experts
+                .get(from..)
+                .map_or_else(Vec::new, <[u32]>::to_vec),
+        }
+    }
+
+    /// The reading step `i` fires: `denoise` for expert 0 (and where the
+    /// model states one expert), `denoise_{k+1}` for expert `k`.
+    #[must_use]
+    pub fn reading(&self, i: u32) -> String {
+        match self.experts.get(i as usize) {
+            None | Some(0) => "denoise".to_string(),
+            Some(k) => format!("denoise_{}", k + 1),
+        }
     }
 
     #[must_use]
@@ -66,6 +242,8 @@ impl FlowMatchEuler {
         FlowMatchEuler {
             sigmas,
             train_steps: train_steps.max(1),
+            timesteps: Vec::new(),
+            experts: Vec::new(),
         }
     }
 
@@ -90,6 +268,9 @@ impl FlowMatchEuler {
 
     #[must_use]
     pub fn timestep(&self, i: u32) -> f32 {
+        if let Some(&t) = self.timesteps.get(i as usize) {
+            return t;
+        }
         self.sigmas.get(i as usize).copied().unwrap_or(0.0) * self.train_steps as f32
     }
 
@@ -105,6 +286,101 @@ impl FlowMatchEuler {
             .position(|&sigma| sigma <= boundary)
             .map_or(self.steps(), |i| i as u32)
     }
+}
+
+/// What a model's `schedule` reading computes for one schedule: `steps + 1`
+/// sigmas, the timestep of each where the reading states `timesteps`, and
+/// the expert each step fires where it states `expert` (each empty where
+/// it does not).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadSchedule {
+    pub sigmas: Vec<f32>,
+    pub timesteps: Vec<f32>,
+    pub experts: Vec<u32>,
+}
+
+/// The schedule the model's `schedule` reading computes for `steps` steps
+/// over a latent of `cells` cells, or `None` when the model has no such
+/// reading. One row of `sigmas` (and of `timesteps`, where stated), as wide
+/// as the lane's output states, holds it: columns `0..steps` the schedule,
+/// column `steps` its terminal 0. A count of steps the row cannot hold is
+/// refused, naming that width.
+pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedule>, String> {
+    let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
+        return Ok(None);
+    };
+    let width_of = |name: &str| {
+        lane.outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.width)
+    };
+    let width = width_of("sigmas").ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let stated = |name: &str| match width_of(name) {
+        None => Ok(false),
+        Some(w) if w == width => Ok(true),
+        Some(w) => Err(format!(
+            "the `schedule` reading's `{name}` is {w} wide and its `sigmas` {width}"
+        )),
+    };
+    let (timesteps, experts) = (stated("timesteps")?, stated("expert")?);
+    let steps = steps.max(1);
+    if steps >= width {
+        return Err(format!(
+            "{steps} steps: this model's schedule holds at most {} (`sigmas` is {width} wide)",
+            width - 1
+        ));
+    }
+    let row = |x: f32| {
+        let ch = Channel::new([1, 1], crate::eta::dtype::f32);
+        ch.put([x]);
+        ch
+    };
+    let pass = ForwardPass::new();
+    pass.release_on_drop();
+    pass.switch(0, "reading", "schedule")?;
+    pass.input(0, "steps", &row(steps as f32))?;
+    // A schedule whose shift is fixed reads no extent, and its lane none.
+    if lane.inputs.iter().any(|i| i.name == "latent_cells") {
+        pass.input(0, "latent_cells", &row(cells as f32))?;
+    }
+    let sig = Channel::new([1, width], crate::eta::dtype::f32);
+    let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    pass.epilogue(move || {
+        sig.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1));
+        if let Some(ts) = ts {
+            ts.put(crate::eta::intrinsics::output_rows(0, "timesteps", 1));
+        }
+        if let Some(ex) = ex {
+            ex.put(crate::eta::intrinsics::output_rows(0, "expert", 1));
+        }
+    });
+    let pipe = Pipeline::new();
+    pass.submit(&pipe)?;
+    let take = |ch: Channel| async move {
+        let row: Vec<f32> = ch.take_host().await?;
+        ch.release();
+        Ok::<_, String>(row[..=steps as usize].to_vec())
+    };
+    let sigmas = take(sig).await?;
+    let timesteps = match ts {
+        Some(ts) => take(ts).await?,
+        None => Vec::new(),
+    };
+    // An expert per step: the row's first `steps` columns, as whole numbers.
+    let experts = match ex {
+        Some(ex) => take(ex).await?[..steps as usize]
+            .iter()
+            .map(|&k| k.round().max(0.0) as u32)
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok(Some(ReadSchedule {
+        sigmas,
+        timesteps,
+        experts,
+    }))
 }
 
 fn shift_sigma(sigma: f32, shift: f32) -> f32 {
@@ -333,6 +609,26 @@ pub struct Dpm2mChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token a character, its code point.
+    fn chars(run: &[(Mark, &str)]) -> Result<Vec<u32>, ()> {
+        Ok(run
+            .iter()
+            .flat_map(|(_, text)| text.chars().map(u32::from))
+            .collect())
+    }
+
+    #[test]
+    fn a_prompt_ends_as_its_template_does_or_in_one_stated_eos() {
+        let bare = PromptTemplate::default();
+        let eos = (None, Some(1));
+        assert_eq!(PromptTemplate::new("{}", 0).unwrap(), bare);
+        assert_eq!(bare.tokens("ab", eos, chars).unwrap(), [97, 98, 1]);
+        assert_eq!(bare.tokens("", eos, chars).unwrap(), [1]);
+        assert_eq!(bare.tokens("ab", (None, None), chars).unwrap(), [97, 98]);
+        let turn = PromptTemplate::new("<{}>", 0).unwrap();
+        assert_eq!(turn.tokens("ab", eos, chars).unwrap(), [60, 97, 98, 62]);
+    }
 
     #[test]
     fn latent_every_case() {

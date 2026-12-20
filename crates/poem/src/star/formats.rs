@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::Weight;
 use crate::import::format::{Stated, attribute, config};
@@ -63,6 +64,33 @@ impl Read {
             Read::Own(w) => b.read_own(&w),
             Read::Push(t) => b.push(t),
             Read::Extend(ts) => b.extend(ts),
+        }
+    }
+}
+
+/// A release's quantized leg as its format states it (`layout(...)`).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct LayoutValue(#[allocative(skip)] pub(crate) crate::import::layout::Layout);
+
+starlark_simple_value!(LayoutValue);
+
+impl fmt::Display for LayoutValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "layout({:?}, {:?})", self.0.scheme, self.0.dtype)
+    }
+}
+
+#[starlark_value(type = "layout")]
+impl<'v> StarlarkValue<'v> for LayoutValue {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        match attribute {
+            "dtype" => Some(heap.alloc(DtypeValue(self.0.dtype))),
+            _ => crate::import::layout::Plane::named(attribute).map(|plane| {
+                self.0
+                    .planes
+                    .get(&plane)
+                    .map_or_else(Value::new_none, |name| heap.alloc(name.as_str()))
+            }),
         }
     }
 }
@@ -351,14 +379,25 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         ))
     }
 
-    /// The values re-encoded as `encoding`; a block-scaled FP8 source states
-    /// the `chunks` its rows are stored cut into, each under factors of its
-    /// own.
+    /// The values re-encoded as `encoding`. A release's block-scaled FP8
+    /// source states the block `factors` its codes are scaled by (the
+    /// checkpoint's tensor of that name), and the `chunks` its rows are
+    /// stored cut into, each under factors of its own.
     fn cast(
         this: &ExprValue,
         #[starlark(require = pos)] encoding: &EncodingValue,
         #[starlark(require = named, default = 0)] chunks: u32,
+        #[starlark(require = named, default = NoneOr::None)] factors: NoneOr<String>,
     ) -> anyhow::Result<ExprValue> {
+        if let NoneOr::Other(factors) = factors {
+            let codes: Vec<String> = this.0.sources().into_iter().map(str::to_string).collect();
+            let [codes] = &codes[..] else {
+                anyhow::bail!(
+                    "a cast stating `factors = {factors:?}` reads one tensor of codes, not {codes:?}"
+                );
+            };
+            crate::import::layout::scaled(codes, &factors);
+        }
         Ok(ExprValue(
             this.0.clone().cast_chunked(encoding.0.clone(), chunks),
         ))
@@ -381,11 +420,55 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().scale_per_block(expr_of(by)?)))
     }
 
+    /// The values plus `by`, a declared tensor (`out(name)`) of addends of
+    /// the values' rank, each adding to an equal block of every axis, some
+    /// block wider than an element (`scale_by`'s twin): a table tiled over
+    /// the values is the values read with its period as an axis of its own.
     fn bias_by<'v>(
         this: &ExprValue,
         #[starlark(require = pos)] by: Value<'v>,
     ) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().bias_per_block(expr_of(by)?)))
+    }
+
+    /// The values of a `[.., h, w]` tensor, its last two axes resized to
+    /// `size` (`[h', w']`) as torch's `F.interpolate(mode="bicubic",
+    /// align_corners=False)` resizes them (`checkpoint::bicubic`): f32
+    /// `[b, h', w']`, the leading axes one (`b` their product). `shape` and
+    /// `encoding` are the tensor's own: by default, a `src(name)`'s as the
+    /// checkpoint stores it. A resize is a load step of its own: a read
+    /// states it as a tensor (`tensor(name, ..)`) and reads that (`out`).
+    fn resize_bicubic(
+        this: &ExprValue,
+        #[starlark(require = pos)] size: UnpackList<i64>,
+        #[starlark(require = named, default = NoneOr::None)] shape: NoneOr<UnpackList<i64>>,
+        #[starlark(require = named, default = NoneOr::None)] encoding: NoneOr<&EncodingValue>,
+    ) -> anyhow::Result<ExprValue> {
+        let stored = |what: &str| match &this.0 {
+            Expr::Src(name) => tensor(name, Clone::clone),
+            other => anyhow::bail!(
+                "a resize of {} states the {what} it reads (`{what} = ..`)",
+                other.node_name()
+            ),
+        };
+        let shape = match shape {
+            NoneOr::Other(shape) => shape.items,
+            NoneOr::None => (stored("shape")?.0.into_iter())
+                .map(i64::try_from)
+                .collect::<Result<_, _>>()?,
+        };
+        let encoding = match encoding {
+            NoneOr::Other(encoding) => encoding.0.clone(),
+            NoneOr::None => stored("encoding")?.1.map_err(|why| {
+                anyhow::anyhow!("a resize reads a tensor stored in terms no reader names ({why})")
+            })?,
+        };
+        Ok(ExprValue(resized_bicubic(
+            this.0.clone(),
+            &shape,
+            &encoding,
+            &size.items,
+        )?))
     }
 
     /// The values plus `by`.
@@ -429,10 +512,55 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().unary(op)))
     }
 
+    /// The values summed over `axes` (each kept at extent 1), accumulated
+    /// and held in f32.
+    fn sum(
+        this: &ExprValue,
+        #[starlark(require = pos)] axes: UnpackList<u32>,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().sum(axes.items)))
+    }
+
     /// This rank's share along `axis`.
     fn shard(this: &ExprValue, #[starlark(require = pos)] axis: u32) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().shard(self::axis(axis)?)))
     }
+}
+
+/// `expr`, a `shape` tensor of `encoding`, its last two axes resized to
+/// `size` by [`checkpoint::bicubic`]: read as f32, its leading axes one
+/// batch, `[batch, h', w']` (the repack outermost, the step a plan runs).
+pub(crate) fn resized_bicubic(
+    expr: Expr,
+    shape: &[i64],
+    encoding: &Encoding,
+    size: &[i64],
+) -> anyhow::Result<Expr> {
+    use checkpoint::types::{DType, RepackLayout};
+    let ([.., h, w], [to_h, to_w]) = (shape, size) else {
+        anyhow::bail!(
+            "a bicubic resize reads [.., h, w] into [h', w'], not {shape:?} into {size:?}"
+        );
+    };
+    anyhow::ensure!(
+        shape.iter().chain(size).all(|&n| n > 0),
+        "a bicubic resize of {shape:?} to {size:?} has an empty axis"
+    );
+    let from = match encoding {
+        Encoding::Raw(dtype @ (DType::F32 | DType::Bf16 | DType::F16)) => *dtype,
+        other => anyhow::bail!("a bicubic resize reads f32, bf16 or f16 values, not {other:?}"),
+    };
+    let batch: i64 = shape[..shape.len() - 2].iter().product();
+    let planes = vec![batch, *h, *w];
+    let expr = if shape == planes {
+        expr
+    } else {
+        expr.transmute(TensorType::new(planes, encoding.clone()))
+    };
+    Ok(expr.repack(
+        RepackLayout::Bicubic { from },
+        TensorType::new(vec![batch, *to_h, *to_w], Encoding::Raw(DType::F32)),
+    ))
 }
 
 /// What a format may read of a checkpoint without reading its bytes: its
@@ -444,7 +572,28 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn of(src: &ztensor::Source) -> Snapshot {
+    /// A checkpoint holding nothing: what a program's formats are probed
+    /// over before one is at hand.
+    pub(crate) fn empty() -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            names: std::collections::HashSet::new(),
+            tensors: std::collections::HashMap::new(),
+            attributes: None,
+        })
+    }
+
+    /// `src`'s headers: the one copy of them while they are [`Shared`].
+    pub(crate) fn of(src: &ztensor::Source) -> Arc<Snapshot> {
+        let shared = SHARED.with(|s| {
+            s.borrow()
+                .as_ref()
+                .filter(|(of, _)| std::ptr::eq(*of, src))
+                .map(|(_, snapshot)| snapshot.clone())
+        });
+        shared.unwrap_or_else(|| Arc::new(Snapshot::copied(src)))
+    }
+
+    fn copied(src: &ztensor::Source) -> Snapshot {
         let tensors = src
             .names()
             .filter_map(|name| {
@@ -462,6 +611,101 @@ impl Snapshot {
     }
 }
 
+/// While held, every program read over `src` on this thread reads one copy of
+/// its headers: a release stored expert by expert names some 200,000 tensors,
+/// and trying many programs over it would copy them many times.
+pub struct Shared<'a> {
+    was: Option<(*const ztensor::Source, Arc<Snapshot>)>,
+    _src: std::marker::PhantomData<&'a ztensor::Source>,
+}
+
+impl<'a> Shared<'a> {
+    #[must_use]
+    pub fn over(src: &'a ztensor::Source) -> Shared<'a> {
+        let snapshot = Snapshot::of(src);
+        Shared {
+            was: SHARED.with(|s| s.borrow_mut().replace((std::ptr::from_ref(src), snapshot))),
+            _src: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for Shared<'_> {
+    fn drop(&mut self) {
+        SHARED.with(|s| *s.borrow_mut() = self.was.take());
+    }
+}
+
+/// The reads a program states that the checkpoint being probed cannot fill:
+/// each weight's name and why, the first ending the probe where it `stops`.
+#[derive(Default)]
+pub(crate) struct Fitting {
+    pub(crate) stops: bool,
+    pub(crate) unfit: Vec<(String, String)>,
+}
+
+/// Why `read`, one a program states by `b`'s own methods (which read no
+/// part's weights, so the model needs it), cannot be read of the checkpoint
+/// being probed: a tensor it lacks, or, where the read lands one tensor as it
+/// is stored, one of another shape. Only what an import would refuse too;
+/// what else it checks is not told here.
+fn unfit(read: &Read) -> Option<String> {
+    let (w, names) = read.sources()?;
+    source(|src| {
+        if let Some(name) = names.iter().find(|n| !src.names.contains(*n)) {
+            return Some(format!("it misses `{}` (no tensor `{name}`)", w.name));
+        }
+        let name = match read {
+            Read::One(_, name) => name,
+            Read::Expr(_, Expr::Src(name)) => name,
+            _ => return None,
+        };
+        let (shape, encoding) = src.tensors.get(name)?;
+        let count = |shape: &[u64]| shape.iter().product::<u64>();
+        // Packed codes' last axis counts words or bytes, not columns.
+        let plain = matches!(
+            encoding,
+            Ok(Encoding::Raw(
+                checkpoint::types::DType::F32
+                    | checkpoint::types::DType::F16
+                    | checkpoint::types::DType::Bf16
+            ))
+        );
+        let rows = shape.len() > 1 && w.shape.len() > 1 && shape[0] != w.shape[0];
+        (rows || (plain && count(shape) != count(&w.shape))).then(|| {
+            format!(
+                "its `{}` is {:?}, and the tensor `{name}` is {shape:?}",
+                w.name, w.shape
+            )
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+/// States `read`, refusing one the checkpoint cannot fill where a program is
+/// only asked whether it fits ([`FITTING`]).
+fn state(read: Read) -> anyhow::Result<NoneType> {
+    let stop = FITTING.with(|f| match f.borrow_mut().as_mut() {
+        Some(fitting) => match unfit(&read) {
+            Some(why) => {
+                let weight = read
+                    .sources()
+                    .map_or_else(String::new, |(w, _)| w.name.clone());
+                fitting.unfit.push((weight, why));
+                fitting.stops
+            }
+            None => false,
+        },
+        None => false,
+    });
+    if stop {
+        anyhow::bail!("the checkpoint is another model's");
+    }
+    READS.with(|r| r.borrow_mut().push(read));
+    Ok(NoneType)
+}
+
 /// A tensor a format asked of a checkpoint that does not hold it.
 pub(crate) fn missed() -> Option<String> {
     MISSED.with(|m| m.borrow_mut().take())
@@ -477,42 +721,258 @@ fn tensor<R>(
     })
 }
 
+/// The tensors each part of a program reads, by part: a name, or a prefix
+/// (`true`) a bank's experts share.
+pub(crate) type PartReads = std::collections::BTreeMap<String, Vec<(String, bool)>>;
+
+/// The tensors each weight reads, by the weight's name: the weight, the
+/// names, in the order read, and the dtype its reader states its read
+/// yields, where it states one.
+pub(crate) type LeafReads =
+    std::collections::BTreeMap<String, (Weight, Vec<String>, Option<crate::Dtype>)>;
+
+/// Notes, where the weights' reads are surveyed, that `w` reads `names`.
+pub(crate) fn note_leaf(w: &Weight, names: impl IntoIterator<Item = String>) {
+    note_leaf_yielding(w, names, None);
+}
+
+/// [`note_leaf`], the read stating the dtype it yields, `yields`, where it
+/// lays the stored planes out anew (factors gathered a row each).
+pub(crate) fn note_leaf_yielding(
+    w: &Weight,
+    names: impl IntoIterator<Item = String>,
+    yields: Option<crate::Dtype>,
+) {
+    LEAVES.with(|l| {
+        if let Some(leaves) = l.borrow_mut().as_mut() {
+            let (_, read, stated) = leaves
+                .entry(w.name.clone())
+                .or_insert_with(|| (w.clone(), Vec::new(), None));
+            for name in names {
+                if !read.contains(&name) {
+                    read.push(name);
+                }
+            }
+            if yields.is_some() {
+                *stated = yields;
+            }
+        }
+    });
+}
+
+/// Notes, where the weights' reads are surveyed, the tensors each read `b`'s
+/// own methods stated so far lands, and lets them go.
+pub(crate) fn note_reads() {
+    let reads = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    for read in &reads {
+        if let Some((w, names)) = read.sources() {
+            note_leaf(w, names);
+        }
+    }
+}
+
+/// The weights whose reads, surveyed, state no dtype they yield, with the
+/// tensors each reads; none where no survey runs.
+pub(crate) fn unstated_leaves() -> Vec<(Weight, Vec<String>)> {
+    LEAVES.with(|l| {
+        l.borrow().as_ref().map_or_else(Vec::new, |leaves| {
+            leaves
+                .values()
+                .filter(|(_, _, stated)| stated.is_none())
+                .map(|(w, names, _)| (w.clone(), names.clone()))
+                .collect()
+        })
+    })
+}
+
+/// Whether the tensors `pushed` a read lands are `w`'s planes at its dtype:
+/// its codes at their encoding, and, for FP8 codes, their f32 factors at
+/// the extents its scaling counts. None where no plane layout of `w`'s dtype
+/// is checked.
+fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
+    use crate::Dtype;
+    let codes = pushed.iter().find(|t| t.name == w.name)?;
+    let scales = pushed
+        .iter()
+        .find(|t| t.name == crate::scales_name(&w.name));
+    Some(match w.dtype {
+        d if crate::compute_dtype(d) == Some(d) => {
+            codes.encoding == crate::import::encoding(d) && scales.is_none()
+        }
+        Dtype::E4m3tile128 | Dtype::E4m3g128 => {
+            let pairing = crate::import::scaling(w);
+            // Extents no whole number of blocks: no planes hold them.
+            let Ok(counted) = crate::import::divided(
+                &crate::import::extents(w),
+                pairing.channel_axis,
+                pairing.group_size,
+                &w.name,
+            ) else {
+                return Some(false);
+            };
+            codes.encoding == Encoding::Raw(checkpoint::types::DType::E4m3)
+                && scales.is_some_and(|s| {
+                    s.encoding == Encoding::Raw(checkpoint::types::DType::F32)
+                        && s.shape.as_deref() == Some(&counted[..])
+                })
+        }
+        Dtype::Mxfp4
+        | Dtype::U4g64
+        | Dtype::U8g64
+        | Dtype::U4g32
+        | Dtype::U2g32
+        | Dtype::U2g64
+        | Dtype::U2g128 => codes.encoding == crate::import::encoding(w.dtype),
+        _ => return None,
+    })
+}
+
+/// Whether the reads `reads` land, for each weight a reader stated its read
+/// yields the dtype of (`b.reads_leaf(w, names, yields = ...)`), the planes
+/// that dtype holds: a statement the read does not keep is refused, both
+/// dtypes named.
+pub(crate) fn yields_kept(reads: &[Read]) -> Result<(), String> {
+    let stated = YIELDED.with(|y| std::mem::take(&mut *y.borrow_mut()));
+    let pushed: Vec<&TensorContract> = reads
+        .iter()
+        .flat_map(|r| match r {
+            Read::Push(t) => std::slice::from_ref(t),
+            Read::Extend(ts) => ts.as_slice(),
+            _ => &[],
+        })
+        .collect();
+    for w in stated {
+        match holds_planes(&w, &pushed) {
+            Some(true) => {}
+            None if !pushed.iter().any(|t| t.name == w.name) => {
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, and the read pushes no `{}`",
+                    w.name, w.dtype, w.name
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, whose planes no read is \
+                     checked against",
+                    w.name, w.dtype
+                ));
+            }
+            Some(false) => {
+                use crate::Dtype;
+                let held = [
+                    Dtype::Bf16,
+                    Dtype::F32,
+                    Dtype::E4m3g128,
+                    Dtype::E4m3tile128,
+                    Dtype::Mxfp4,
+                    Dtype::U4g64,
+                ]
+                .into_iter()
+                .filter(|d| *d != w.dtype)
+                .find(|d| {
+                    let mut at = w.clone();
+                    at.dtype = *d;
+                    holds_planes(&at, &pushed) == Some(true)
+                });
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, and the read lands {}",
+                    w.name,
+                    w.dtype,
+                    held.map_or(
+                        "planes of no dtype it is checked against".to_string(),
+                        |d| { format!("{d:?}") }
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Read {
+    /// The weight this read lands and the checkpoint's tensors it reads,
+    /// where it lands one.
+    pub(crate) fn sources(&self) -> Option<(&Weight, Vec<String>)> {
+        let one = |n: &String| vec![n.clone()];
+        let of = |e: &Expr| e.sources().into_iter().map(str::to_string).collect();
+        Some(match self {
+            Read::One(w, n)
+            | Read::Columns(w, n, ..)
+            | Read::Rows(w, n, ..)
+            | Read::Gathered(w, n, _)
+            | Read::Scaled(w, n, _) => (w, one(n)),
+            Read::Over(w, n, _) => (w, one(n)),
+            Read::Concat(w, ns) | Read::ConcatPadded(w, ns) => (w, ns.clone()),
+            Read::Stack(w, rows) => (w, rows.iter().flatten().cloned().collect()),
+            Read::Expr(w, e) => (w, of(e)),
+            Read::Own(_) | Read::Push(_) | Read::Extend(_) => return None,
+        })
+    }
+}
+
 thread_local! {
+    /// The parts an import serves, while it runs: what `b.variant` answers
+    /// by once each `by_part` field is its served part's value.
+    pub(crate) static SERVED: RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { RefCell::new(None) };
     /// The reads the format reading a checkpoint states.
     pub(crate) static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
     /// The checkpoint a format is recognizing or reading.
-    pub(crate) static SOURCE: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
+    pub(crate) static SOURCE: RefCell<Option<Arc<Snapshot>>> = const { RefCell::new(None) };
+    /// The one copy of a checkpoint's headers, while [`Shared`] holds it.
+    static SHARED: RefCell<Option<(*const ztensor::Source, Arc<Snapshot>)>> =
+        const { RefCell::new(None) };
+    /// Set while a program is asked how it fits a checkpoint.
+    pub(crate) static FITTING: RefCell<Option<Fitting>> = const { RefCell::new(None) };
     /// The tensor a format asked for and the checkpoint does not hold.
     static MISSED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The weights whose readers stated, while a checkpoint is read, the
+    /// dtype their read yields, each at it: checked against what it lands.
+    pub(crate) static YIELDED: RefCell<Vec<Weight>> = const { RefCell::new(Vec::new()) };
+    /// Set while a program's declared weights are listed
+    /// (`Program::declared_weights`): the weights an own read lands, in
+    /// place of landing them.
+    pub(crate) static DECLARING: RefCell<Option<Vec<Weight>>> = const { RefCell::new(None) };
     /// The weights the compiler joins for the deployment being read.
     pub(crate) static JOINS: RefCell<Vec<crate::Join>> = const { RefCell::new(Vec::new()) };
     /// The weights the compiler lays out tiled for the deployment being read.
     pub(crate) static TILED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The cuts the compiler inferred for the deployment being read.
     pub(crate) static CUTS: RefCell<Vec<(String, crate::Split)>> = const { RefCell::new(Vec::new()) };
-    /// Set while a deployment's formats are recognized without its lowering
-    /// (`Package::may_read`): whether anything read the lowering.
-    pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// While a program's `checkpoints(b, s)` is probed, no weight read: the
+    /// tensors each part reads, by part (a name, or a prefix: `true`).
+    pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
+    /// While a program's `checkpoints(b, s)` is probed for the dtypes its
+    /// checkpoint stores its weights at: the tensors each weight reads, by
+    /// the weight's name.
+    pub(crate) static LEAVES: RefCell<Option<LeafReads>> = const { RefCell::new(None) };
     /// Set whenever `joined(...)` is queried during an import probe so the
     /// caller knows whether the lowering's join list could affect source lookups.
     pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A read of the deployment's lowering: noted where a recognition runs
-/// without one, whose verdict then rests on nothing it skipped.
-fn lowering_read() {
-    UNLOWERED.with(|u| {
-        if u.get().is_some() {
-            u.set(Some(true));
-        }
-    });
+/// The names `v` holds: a name, or lists (or tuples) of them, flattened.
+fn flat_names(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
+    if let Some(s) = v.unpack_str() {
+        out.push(s.to_string());
+        return Ok(());
+    }
+    let items = starlark::values::list::ListRef::from_value(v)
+        .map(|l| l.iter().collect::<Vec<_>>())
+        .or_else(|| {
+            starlark::values::tuple::TupleRef::from_value(v).map(|t| t.iter().collect::<Vec<_>>())
+        })
+        .ok_or_else(|| anyhow::anyhow!("a read names tensors by name, not {}", v.get_type()))?;
+    for item in items {
+        flat_names(item, out)?;
+    }
+    Ok(())
 }
 
 /// `w` as the deployment being read cuts it: as it states, else as the
 /// compiler inferred, else whole.
 pub(crate) fn resolved(mut w: Weight) -> Weight {
     if w.shard == crate::Split::Inferred {
-        lowering_read();
         w.shard = CUTS.with(|cuts| {
             cuts.borrow()
                 .iter()
@@ -521,6 +981,21 @@ pub(crate) fn resolved(mut w: Weight) -> Weight {
         });
     }
     w
+}
+
+/// Each weight below `value` (a program's named state) read as an artifact
+/// of the program holds it: by its own name, this rank's share, cut as the
+/// deployment being read cuts it.
+pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
+    if let Some(w) = value.downcast_ref::<crate::star::values::WeightValue>() {
+        out.push(Read::Own(resolved(w.0.clone())));
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        own_reads(m.state, out);
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(_, v)| own_reads(v, out));
+    } else if let Some(l) = starlark::values::list::ListRef::from_value(value) {
+        l.iter().for_each(|v| own_reads(v, out));
+    }
 }
 
 /// The weight `value` is, cut as the deployment being read cuts it.
@@ -571,6 +1046,135 @@ impl<'v> StarlarkValue<'v> for ReadsHandle {
 
 #[starlark_module]
 fn reads_methods(builder: &mut MethodsBuilder) {
+    /// Whether these reads read weights: they do where a program's
+    /// `checkpoints(b, s)` is read into a contract, and not while it is
+    /// probed for its tokenizers and its parts.
+    #[starlark(attribute)]
+    fn reads_weights(this: &ReadsHandle) -> anyhow::Result<bool> {
+        let _ = this;
+        Ok(PROBING.with(|p| p.borrow().is_none()))
+    }
+
+    /// Note that the part `part` (a field of the state) reads the checkpoint's
+    /// tensors `names` (a name, or lists of them), or, `prefix`, the tensors
+    /// they begin; read only while the reads are probed.
+    fn reads_part<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] part: String,
+        #[starlark(require = pos)] names: Value<'v>,
+        #[starlark(require = named, default = false)] prefix: bool,
+    ) -> anyhow::Result<NoneType> {
+        let mut read = Vec::new();
+        flat_names(names, &mut read)?;
+        PROBING.with(|p| match p.borrow_mut().as_mut() {
+            Some(parts) => {
+                parts
+                    .entry(part)
+                    .or_default()
+                    .extend(read.into_iter().map(|n| (n, prefix)));
+                Ok(NoneType)
+            }
+            None => anyhow::bail!(
+                "`reads_part` notes a part's tensors while the reads are probed; read its \
+                 weights by `read_weight(..., part = ...)`"
+            ),
+        })
+    }
+
+    /// The value of the part `part` of the field `field`, a `by_part`
+    /// field's: while the reads are probed, the part's own value (each
+    /// reader naming the part its checkpoint holds, by `has`); while a
+    /// checkpoint is read, `field` itself where `part` is served, else
+    /// `None`.
+    fn variant<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] field: Value<'v>,
+        #[starlark(require = pos)] part: &str,
+    ) -> anyhow::Result<Value<'v>> {
+        if let Some(members) = crate::star::program::by_part_members(field) {
+            return members
+                .into_iter()
+                .find(|(p, _)| p == part)
+                .map(|(_, v)| v)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("`b.variant(field, {part:?})`: the field is no part `{part}`'s")
+                });
+        }
+        let served = SERVED.with(|s| s.borrow().as_ref().map(|s| s.contains(part)));
+        Ok(match served {
+            Some(false) => Value::new_none(),
+            _ => field,
+        })
+    }
+
+    /// Note that the weight `w` reads the checkpoint's tensors `names` (a
+    /// name, or lists of them): read only while the reads are probed, where
+    /// the dtypes the checkpoint stores its weights at are surveyed.
+    ///
+    /// A read laying the stored planes out anew (block factors gathered a
+    /// row each) states the dtype it yields, `yields`: served as stored, `w`
+    /// is held at it, not at what its stored tensors spell. Stated while a
+    /// checkpoint is read too, where `w` is held at `yields`, the planes the
+    /// read lands are checked to be that dtype's.
+    fn reads_leaf<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] w: Value<'v>,
+        #[starlark(require = pos)] names: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] yields: NoneOr<Value<'v>>,
+    ) -> anyhow::Result<NoneType> {
+        let yields = match yields.into_option() {
+            Some(v) => Some(
+                v.downcast_ref::<DtypeValue>()
+                    .map(|d| d.0)
+                    .ok_or_else(|| anyhow::anyhow!("`yields` is a dtype, not {}", v.get_type()))?,
+            ),
+            None => None,
+        };
+        let probing = PROBING.with(|p| p.borrow().is_some());
+        if !probing && yields.is_none() {
+            anyhow::bail!("`reads_leaf` notes a weight's tensors while the reads are probed");
+        }
+        if w.is_none() {
+            return Ok(NoneType);
+        }
+        let w = weight(w)?;
+        if !probing {
+            if yields == Some(w.dtype) {
+                YIELDED.with(|y| y.borrow_mut().push(w));
+            }
+            return Ok(NoneType);
+        }
+        let mut read = Vec::new();
+        flat_names(names, &mut read)?;
+        note_leaf_yielding(&w, read, yields);
+        Ok(NoneType)
+    }
+
+    /// Read a program's tokenizer `field` from the first of `paths` the
+    /// checkpoint holds: each a path relative to its directory, or
+    /// `"gguf:tokenizer.ggml"` for the tables in a GGUF checkpoint's metadata.
+    fn read_tokenizer<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] field: Value<'v>,
+        #[starlark(require = pos)] paths: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            let mut i = i.borrow_mut();
+            let importing = i.as_mut().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`read_tokenizer` reads a program's tokenizer, and none is imported"
+                )
+            })?;
+            crate::star::tokenizers::record(
+                &importing.fields,
+                &mut importing.read,
+                field,
+                paths.items,
+            )
+        })?;
+        Ok(NoneType)
+    }
+
     /// `w` lands the checkpoint's tensor `name`.
     fn read<'v>(
         #[starlark(this)] _this: &ReadsHandle,
@@ -578,8 +1182,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] name: String,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::One(w, name)));
-        Ok(NoneType)
+        state(Read::One(w, name))
     }
 
     /// `w` lands columns `start .. start + len` (the last axis) of the
@@ -592,8 +1195,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] len: i64,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Columns(w, name, start, len)));
-        Ok(NoneType)
+        state(Read::Columns(w, name, start, len))
     }
 
     /// `w` lands rows `start .. start + len` (the first axis) of the
@@ -606,8 +1208,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] len: i64,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Rows(w, name, start, len)));
-        Ok(NoneType)
+        state(Read::Rows(w, name, start, len))
     }
 
     /// `w` lands the rows `rows` (the first axis, in that order) of the
@@ -619,8 +1220,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] rows: UnpackList<i64>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Gathered(w, name, rows.items)));
-        Ok(NoneType)
+        state(Read::Gathered(w, name, rows.items))
     }
 
     /// `w` lands the checkpoint's tensor `name` times `factor`: packed
@@ -633,8 +1233,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         let factor = factor.0 as f32;
-        READS.with(|r| r.borrow_mut().push(Read::Scaled(w, name, factor)));
-        Ok(NoneType)
+        state(Read::Scaled(w, name, factor))
     }
 
     /// `w` lands what `expr` computes.
@@ -644,8 +1243,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] expr: Value<'v>,
     ) -> anyhow::Result<NoneType> {
         let (w, expr) = (weight(w)?, expr_of(expr)?);
-        READS.with(|r| r.borrow_mut().push(Read::Expr(w, expr)));
-        Ok(NoneType)
+        state(Read::Expr(w, expr))
     }
 
     /// `w` lands what `over(src(name))` computes of the tensor `name`, as
@@ -663,8 +1261,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
             .eval_function(over, &[from], &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let expr = expr_of(expr)?;
-        READS.with(|r| r.borrow_mut().push(Read::Over(w, name, expr)));
-        Ok(NoneType)
+        state(Read::Over(w, name, expr))
     }
 
     /// `w` lands its rows from `rows`, each row's tensors joined.
@@ -675,8 +1272,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
         let rows = rows.items.into_iter().map(|r| r.items).collect();
-        READS.with(|r| r.borrow_mut().push(Read::Stack(w, rows)));
-        Ok(NoneType)
+        state(Read::Stack(w, rows))
     }
 
     /// The contract states `tensor` as it is.
@@ -721,8 +1317,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] names: UnpackList<String>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::Concat(w, names.items)));
-        Ok(NoneType)
+        state(Read::Concat(w, names.items))
     }
 
     /// `w` lands the checkpoint's tensors `names`, joined along its first
@@ -733,8 +1328,7 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] names: UnpackList<String>,
     ) -> anyhow::Result<NoneType> {
         let w = weight(w)?;
-        READS.with(|r| r.borrow_mut().push(Read::ConcatPadded(w, names.items)));
-        Ok(NoneType)
+        state(Read::ConcatPadded(w, names.items))
     }
 }
 
@@ -757,7 +1351,7 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
-    /// paths via `//pie/codec.poem`'s `mapped`, optionally guarded by
+    /// paths via the importer codec's `mapped` (`importers/lib/codec.poem`), optionally guarded by
     /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.
@@ -768,6 +1362,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
         #[starlark(require = named, default = "refuse")] quantized: &str,
+        #[starlark(require = named, default = NoneOr::None)] told: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         if !matches!(name, "hf" | "gguf" | "mlx") {
@@ -794,6 +1389,13 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             ("states", states),
             ("extra", extra),
             ("quantized", heap.alloc(quantized)),
+            (
+                "told",
+                match told {
+                    NoneOr::Other(f) => f,
+                    NoneOr::None => Value::new_none(),
+                },
+            ),
         ])))
     }
 
@@ -831,7 +1433,6 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] path: &str,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
-        lowering_read();
         JOINED_READ.with(|j| j.set(true));
         Ok(JOINS.with(|joins| {
             joins
@@ -862,7 +1463,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             .map(|leg| crate::star::values::weight(*leg).map(resolved))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::Weight::joined_along(name, &legs, Some(axis))
-            .map(crate::star::values::WeightValue)
+            .map(crate::star::values::WeightValue::new)
             .map_err(|why| anyhow::anyhow!("{why}"))
     }
 
@@ -984,7 +1585,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// blocks.
     fn scales_shape<'v>(#[starlark(require = pos)] w: Value<'v>) -> anyhow::Result<Vec<i64>> {
         let w = weight(w)?;
-        crate::star::forward::dsl("scales_shape", || {
+        Ok(crate::star::forward::dsl("scales_shape", || {
             let pairing = crate::import::scaling(&w);
             crate::import::divided(
                 &crate::import::extents(&w),
@@ -992,7 +1593,49 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
                 pairing.group_size,
                 &w.name,
             )
-        })
+        })??)
+    }
+
+    /// A release's quantized leg as its format states it (what its `told`
+    /// returns): its codes stored in `scheme` (`"affine"`, `"fp8"`,
+    /// `"mxfp8"`, `"mxfp4"`, `"nvfp4"`, `"int4"`), making `dtype` served as
+    /// stored, and the planes beside them by what each is (`scales`,
+    /// `biases`, `factors`, `exponents`, `global_scale`, `input_scale`,
+    /// `codes`, `zeros`, `order`), each the checkpoint's tensor of that name.
+    fn layout<'v>(
+        #[starlark(require = pos)] scheme: &str,
+        #[starlark(require = pos)] dtype: &DtypeValue,
+        #[starlark(kwargs)] planes: starlark::values::dict::DictRef<'v>,
+    ) -> anyhow::Result<LayoutValue> {
+        use crate::import::layout::{Layout, Plane, Scheme};
+        let scheme = Scheme::named(scheme).ok_or_else(|| {
+            anyhow::anyhow!(
+                "a layout's scheme is \"affine\", \"fp8\", \"mxfp8\", \"mxfp4\", \"nvfp4\" or \
+                 \"int4\", not {scheme:?}"
+            )
+        })?;
+        let mut stated = std::collections::BTreeMap::new();
+        for (key, name) in planes.iter() {
+            let key = key.unpack_str().unwrap_or_default();
+            let plane = Plane::named(key).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a layout's planes are `scales`, `biases`, `factors`, `exponents`, \
+                     `global_scale`, `input_scale`, `codes`, `zeros` and `order`, not `{key}`"
+                )
+            })?;
+            if name.is_none() {
+                continue;
+            }
+            let name = name
+                .unpack_str()
+                .ok_or_else(|| anyhow::anyhow!("a layout's `{key}` is a tensor's name"))?;
+            stated.insert(plane, name.to_string());
+        }
+        Ok(LayoutValue(Layout {
+            scheme,
+            dtype: dtype.0,
+            planes: stated,
+        }))
     }
 
     /// The name the scales of the weight `name` are held under.

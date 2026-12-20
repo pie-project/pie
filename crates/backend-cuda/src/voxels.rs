@@ -352,12 +352,9 @@ impl Store {
     }
 }
 
-#[must_use]
-pub(crate) fn host_grid(
-    trace: &poem_ir::Trace,
-    fire_grid: &[i32],
-    grid: poem_ir::ValueId,
-) -> Option<Vec<i32>> {
+/// The grid rules `grid` is made by from the fire's grid, in order; none
+/// where another op made it.
+fn chain(trace: &poem_ir::Trace, grid: poem_ir::ValueId) -> Option<Vec<poem_ir::GridRule>> {
     use poem_ir::{Conv, Def, Operation, RuntimeInput};
 
     let mut rules = Vec::new();
@@ -380,11 +377,78 @@ pub(crate) fn host_grid(
         }
     }
     rules.reverse();
+    Some(rules)
+}
+
+#[must_use]
+pub(crate) fn host_grid(
+    trace: &poem_ir::Trace,
+    fire_grid: &[i32],
+    grid: poem_ir::ValueId,
+) -> Option<Vec<i32>> {
     let mut table = fire_grid.to_vec();
-    for rule in rules {
+    for rule in chain(trace, grid)? {
         table = rule.apply(&table)?;
     }
     Some(table)
+}
+
+/// Whether a fire of one clip, `fire_grid`, writes no more of `rule`'s out
+/// rows than they are carved at: `ceil(voxels x num / den)` of the fire's
+/// voxels, the share the chain to `grid` and `rule` make together. A clip
+/// short of a stride makes a whole out row of a fraction of one; alone in
+/// its fire, that row is the one the carve rounds up to.
+fn fits_alone(
+    trace: &poem_ir::Trace,
+    fire_grid: &[i32],
+    grid: poem_ir::ValueId,
+    rule: poem_ir::GridRule,
+    extent: [u32; 3],
+) -> bool {
+    let [clip] = fire_grid.as_chunks::<4>().0 else {
+        return false;
+    };
+    let (Some(rules), Some(out)) = (chain(trace, grid), rule.out_extent(extent)) else {
+        return false;
+    };
+    let vol = |e: [u64; 3]| e[0] * e[1] * e[2];
+    let (num, den) = rules.iter().chain([&rule]).fold((1u64, 1u64), |(n, d), r| {
+        let (rn, rd) = r.row_scale();
+        (n * u64::from(rn), d * u64::from(rd))
+    });
+    let voxels = vol([clip[0], clip[1], clip[2]].map(|n| u64::try_from(n).unwrap_or(0)));
+    vol(out.map(u64::from)) <= (voxels * num).div_ceil(den)
+}
+
+/// Whether every grid rule of `trace` its chain reaches from the fire's grid
+/// maps a clip of `extent`, within the share its planes are carved at, and
+/// every tiling pads the clip it reaches within its share: the clips a fire
+/// passes [`check_grid_rules`] with.
+pub(crate) fn maps_clip(trace: &poem_ir::Trace, extent: [u32; 3]) -> bool {
+    use poem_ir::{Conv, Operation};
+
+    let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+    trace.nodes.iter().all(|node| {
+        if let Operation::Conv(
+            Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+        ) = &node.op
+        {
+            let Some(table) = host_grid(trace, &[t, h, w, 0], *grid) else {
+                return true;
+            };
+            let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
+            return tiling.admits(extent);
+        }
+        let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
+            return true;
+        };
+        // An unreached grid, or one an earlier rule (checked itself) refuses.
+        let Some(table) = host_grid(trace, &[t, h, w, 0], *grid) else {
+            return true;
+        };
+        let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
+        rule.out_extent(extent).is_some() && rule.admits(extent)
+    })
 }
 
 /// Refuses a fire whose clips some grid rule of the trace does not admit
@@ -394,6 +458,33 @@ pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Res
     use poem_ir::{Conv, Operation};
 
     for node in &trace.nodes {
+        // A tiling pads each clip within the share its window-major rows are
+        // carved at ([`poem_ir::Tiling::admits`]).
+        if let Operation::Conv(
+            Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+        ) = &node.op
+        {
+            let Some(table) = host_grid(trace, fire_grid, *grid) else {
+                continue;
+            };
+            for clip in table.as_chunks::<4>().0 {
+                let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
+                if !tiling.admits(extent) {
+                    return Err(Fault::Program {
+                        at: "voxel grid",
+                        why: format!(
+                            "a {}x{}x{} clip pads past the {:?} share {tiling:?} carves its \
+                             windows at (use extents whose padding stays within it)",
+                            extent[0],
+                            extent[1],
+                            extent[2],
+                            tiling.row_scale(),
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
         let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
             continue;
         };
@@ -405,7 +496,7 @@ pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Res
         };
         for clip in table.as_chunks::<4>().0 {
             let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
-            if !rule.admits(extent) {
+            if !rule.admits(extent) && !fits_alone(trace, fire_grid, *grid, *rule, extent) {
                 return Err(Fault::Program {
                     at: "voxel grid",
                     why: format!(

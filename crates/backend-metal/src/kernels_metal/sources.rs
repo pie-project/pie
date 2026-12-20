@@ -109,8 +109,8 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/elemwise/modulate.metal")),
     ),
     (
-        "elemwise/inkling.metal",
-        include_str!(concat!(source_root!(), "/elemwise/inkling.metal")),
+        "elemwise/composite.metal",
+        include_str!(concat!(source_root!(), "/elemwise/composite.metal")),
     ),
     (
         "elemwise/norm.metal",
@@ -203,6 +203,18 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "linear/gemm_mpp.metal",
         include_str!(concat!(source_root!(), "/linear/gemm_mpp.metal")),
+    ),
+    (
+        "linear/gemm_glu.metal",
+        include_str!(concat!(source_root!(), "/linear/gemm_glu.metal")),
+    ),
+    (
+        "linear/gemm_glu_mpp.metal",
+        include_str!(concat!(source_root!(), "/linear/gemm_glu_mpp.metal")),
+    ),
+    (
+        "linear/glu_unit.h",
+        include_str!(concat!(source_root!(), "/linear/glu_unit.h")),
     ),
     (
         "linear/glu_packed.metal",

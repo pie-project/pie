@@ -1,172 +1,18 @@
-# DINOv2 (`facebook/dinov2-with-registers-{small,base,large,giant}`,
-# `facebook/dinov2-{base,large}`): pre-LayerNorm Vision Transformer with
-# Conv2d patch stem, CLS token, optional register tokens, learned 2D position
-# embeddings, per-block LayerScale (lambda1), and exact-GELU or SwiGLU MLP.
+# DINOv2 as a program: `model(size)` is the family at one of its `SIZES`. A
+# pre-LayerNorm Vision Transformer over a Conv2d patch stem, a CLS token,
+# register tokens where `c.num_register_tokens` states some, learned
+# positions, per-block LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU
+# MLP, read from Hugging Face `Dinov2Model` / `Dinov2WithRegistersModel`
+# safetensors.
+#
+# Its weights state no dtype but the stem's and the LayerScales': the
+# deployment's precisions hold them, the encoder's projections the group
+# `proj`. It is given pixels; it states no media.
 
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "conv3d", "layernorm")
-load("//lib/reads.poem", "flattened")
-
-TEMPLATE = template("raw", stop = ["</s>"])
-TOKENIZER = tokenizer(markers = [["</s>"]])
-
-SPECS = [
-    spec(
-        "dinov2-with-registers-large",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 24,
-        vocab = 0,
-        hidden = 1024,
-        heads = 16,
-        head_dim = 64,
-        inter = 4096,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 4,
-        use_swiglu = False,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dinov2-with-registers-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 12,
-        vocab = 0,
-        hidden = 768,
-        heads = 12,
-        head_dim = 64,
-        inter = 3072,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 4,
-        use_swiglu = False,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dinov2-with-registers-small",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 12,
-        vocab = 0,
-        hidden = 384,
-        heads = 6,
-        head_dim = 64,
-        inter = 1536,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 4,
-        use_swiglu = False,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dinov2-with-registers-giant",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 40,
-        vocab = 0,
-        hidden = 1536,
-        heads = 24,
-        head_dim = 64,
-        inter = 4096,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 4,
-        use_swiglu = True,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dinov2-large",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 24,
-        vocab = 0,
-        hidden = 1024,
-        heads = 16,
-        head_dim = 64,
-        inter = 4096,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 0,
-        use_swiglu = False,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dinov2-base",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 12,
-        vocab = 0,
-        hidden = 768,
-        heads = 12,
-        head_dim = 64,
-        inter = 3072,
-        patch = 14,
-        image_size = 518,
-        grid_side = 37,
-        num_register_tokens = 0,
-        use_swiglu = False,
-        eps = 1e-6,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-    ),
-    spec(
-        "dino2-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "dino2",
-        layers = 2,
-        vocab = 0,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        patch = 14,
-        image_size = 112,
-        grid_side = 8,
-        num_register_tokens = 4,
-        use_swiglu = False,
-        eps = 1e-6,
-    ),
-]
-
-# Submodules: Conv2d patch stem, GELU / SwiGLU FFN, pre-LN LayerScale ViT layer,
-# and DINOv2 encoder with CLS + optional register token injection.
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -183,11 +29,11 @@ def patch_stem(c):
 
     return module(s, forward)
 
-def dinov2_mlp(c, proj):
+def dinov2_mlp(c):
     if c.use_swiglu:
         s = struct(
-            weights_in = linear(c.hidden, 2 * c.inter, proj, bias = True),
-            weights_out = linear(c.inter, c.hidden, proj, bias = True),
+            weights_in = linear(c.hidden, 2 * c.inter, bias = True, group = "proj"),
+            weights_out = linear(c.inter, c.hidden, bias = True, group = "proj"),
         )
 
         def forward(s, x):
@@ -197,8 +43,8 @@ def dinov2_mlp(c, proj):
         return module(s, forward)
 
     s = struct(
-        fc1 = linear(c.hidden, c.inter, proj, bias = True),
-        fc2 = linear(c.inter, c.hidden, proj, bias = True),
+        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
     )
 
     def forward(s, x):
@@ -206,19 +52,19 @@ def dinov2_mlp(c, proj):
 
     return module(s, forward)
 
-def dinov2_layer(c, proj, dense_dt):
+def dinov2_layer(c):
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        norm1 = layernorm(dim, dense_dt, eps = c.eps),
-        q = linear(dim, dim, proj, bias = True),
-        k = linear(dim, dim, proj, bias = True),
-        v = linear(dim, dim, proj, bias = True),
-        o = linear(dim, dim, proj, bias = True),
+        norm1 = layernorm(dim, eps = c.eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        o = linear(dim, dim, bias = True, group = "proj"),
         ls1 = weight([dim], dtype.f32),
-        norm2 = layernorm(dim, dense_dt, eps = c.eps),
-        mlp = dinov2_mlp(c, proj),
+        norm2 = layernorm(dim, eps = c.eps),
+        mlp = dinov2_mlp(c),
         ls2 = weight([dim], dtype.f32),
     )
 
@@ -241,14 +87,14 @@ def dinov2_layer(c, proj, dense_dt):
 
     return module(s, forward)
 
-def dinov2_encoder(c, n_layers, proj, dense_dt):
+def dinov2_encoder(c, n_layers):
     max_pos = 1 + c.grid_side * c.grid_side
     s = struct(
-        cls_token = weight([c.hidden], dense_dt),
-        register_tokens = weight([c.num_register_tokens, c.hidden], dense_dt) if c.num_register_tokens > 0 else None,
-        pos_embed = weight([max_pos, c.hidden], dense_dt),
-        layers = [dinov2_layer(c, proj, dense_dt) for _ in range(n_layers)],
-        layernorm = layernorm(c.hidden, dense_dt, eps = c.eps),
+        cls_token = weight([c.hidden]),
+        register_tokens = weight([c.num_register_tokens, c.hidden]) if c.num_register_tokens > 0 else None,
+        pos_embed = weight([max_pos, c.hidden]),
+        layers = [dinov2_layer(c) for _ in range(n_layers)],
+        layernorm = layernorm(c.hidden, eps = c.eps),
     )
 
     def forward(s, arm):
@@ -277,17 +123,13 @@ def dinov2_encoder(c, n_layers, proj, dense_dt):
 
     return module(s, forward)
 
-# Root model: DINOv2 Vision Transformer.
-
-def model(c, deploy):
+def dino2(c, layers = None):
+    """The DINOv2 of dimensions `c`, `layers` deep (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
         fail("DINOv2: heads * head_dim must equal hidden")
-    proj = roles(deploy, "proj", exact = True).proj
-    dense_dt = compute(proj)
-    n_layers = deploy.layers or c.layers
     s = struct(
         stem = patch_stem(c),
-        encoder = dinov2_encoder(c, n_layers, proj, dense_dt),
+        encoder = dinov2_encoder(c, layers or c.layers),
     )
 
     def forward(s, inputs):
@@ -296,87 +138,108 @@ def model(c, deploy):
         s.stem(reading("patch"))
         s.encoder(reading("encode"))
 
-    return module(s, forward)
+    return program(
+        s,
+        forward,
+    )
 
-# Checkpoints: Hugging Face Dinov2WithRegistersModel / Dinov2Model
-# (`embeddings.{cls_token,register_tokens,position_embeddings,patch_embeddings.projection}`,
-# `encoder.layer.{l}.*`, `layernorm.*`).
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # dinov2-base: the release's dimensions.
+    "base": struct(
+        layers = 12,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 0,
+        use_swiglu = False,
+        eps = 1e-6,
+    ),
+    # dinov2-large: the release's dimensions.
+    "large": struct(
+        layers = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 0,
+        use_swiglu = False,
+        eps = 1e-6,
+    ),
+    # dinov2-with-registers-small: the release's dimensions.
+    "registers_small": struct(
+        layers = 12,
+        hidden = 384,
+        heads = 6,
+        head_dim = 64,
+        inter = 1536,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        eps = 1e-6,
+    ),
+    # dinov2-with-registers-base: the release's dimensions.
+    "registers_base": struct(
+        layers = 12,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        eps = 1e-6,
+    ),
+    # dinov2-with-registers-large: the release's dimensions.
+    "registers_large": struct(
+        layers = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        eps = 1e-6,
+    ),
+    # dinov2-with-registers-giant: the release's dimensions.
+    "registers_giant": struct(
+        layers = 40,
+        hidden = 1536,
+        heads = 24,
+        head_dim = 64,
+        inter = 4096,
+        patch = 14,
+        image_size = 518,
+        grid_side = 37,
+        num_register_tokens = 4,
+        use_swiglu = True,
+        eps = 1e-6,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    max_pos = 1 + c.grid_side * c.grid_side
-    states = {
-        "hidden_size": c.hidden,
-        "num_hidden_layers": len(m.encoder.layers),
-        "num_attention_heads": c.heads,
-        "patch_size": c.patch,
-        "image_size": c.image_size,
-        "layer_norm_eps": c.eps,
-    }
-    if c.num_register_tokens > 0:
-        states["num_register_tokens"] = c.num_register_tokens
+def config(size = "base", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("dino2", SIZES, size, layers = layers, overrides = overrides)
 
-    def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
-
-    def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def read(reads, m):
-        p = "dinov2." if has("dinov2.embeddings.cls_token") else ""
-        pw = p + "embeddings.patch_embeddings.projection.weight"
-        reads.read_expr(m.stem.proj.w, src(pw).transmute(m.stem.proj.w.shape, stored(pw)))
-        reads.read(m.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
-
-        enc = m.encoder
-        reads.read_expr(enc.cls_token, flattened(p + "embeddings.cls_token", [c.hidden]))
-        if enc.register_tokens != None:
-            reads.read_expr(
-                enc.register_tokens,
-                flattened(p + "embeddings.register_tokens", [c.num_register_tokens, c.hidden]),
-            )
-        reads.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
-
-        for l, w in enumerate(enc.layers):
-            n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-            read_ln(reads, w.norm1, n("norm1"))
-            read_b(reads, w.q, n("attention.attention.query"))
-            read_b(reads, w.k, n("attention.attention.key"))
-            read_b(reads, w.v, n("attention.attention.value"))
-            read_b(reads, w.o, n("attention.output.dense"))
-            reads.read(w.ls1, n("layer_scale1.lambda1"))
-            read_ln(reads, w.norm2, n("norm2"))
-            if c.use_swiglu:
-                read_b(reads, w.mlp.weights_in, n("mlp.weights_in"))
-                read_b(reads, w.mlp.weights_out, n("mlp.weights_out"))
-            else:
-                read_b(reads, w.mlp.fc1, n("mlp.fc1"))
-                read_b(reads, w.mlp.fc2, n("mlp.fc2"))
-            reads.read(w.ls2, n("layer_scale2.lambda1"))
-        read_ln(reads, enc.layernorm, p + "layernorm")
-
-    def matches(chk):
-        p = "dinov2." if has("dinov2.embeddings.cls_token") else ""
-        base = (
-            has(p + "embeddings.patch_embeddings.projection.weight")
-            and has(p + "encoder.layer.0.layer_scale1.lambda1")
-            and has(p + "layernorm.weight")
-        )
-        if not base:
-            return False
-        has_reg = has(p + "embeddings.register_tokens")
-        if (c.num_register_tokens > 0) != has_reg:
-            return False
-        has_swi = has(p + "encoder.layer.0.mlp.weights_in.weight")
-        return c.use_swiglu == has_swi
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = matches,
-            states = states,
-            extra = read,
-        ),
-    ]
+def model(size = "base", layers = None, **overrides):
+    """The dino2 model at the size `size` names (`base`, `large`,
+    `registers_small`, `registers_base`, `registers_large`,
+    `registers_giant`), `layers` deep where it is given (a miniature
+    reading its checkpoint's first layers)."""
+    return dino2(config(size = size, layers = layers, **overrides))

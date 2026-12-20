@@ -23,7 +23,7 @@ pub(super) struct MediaCutCaps {
 /// Builds sorted lane-0 [`MediaSpan`]s from `matched` after `supplied` prefix
 /// rows were mapped in from KV cache.
 pub(super) fn media_spans_from_matched(
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     supplied: u32,
 ) -> Vec<MediaSpan> {
     let mut spans: Vec<MediaSpan> = matched
@@ -185,7 +185,7 @@ pub(super) fn host_cuts_from_with_media(
     let pre_media_end = ((held + first_media) / page * page).saturating_sub(held);
     let mut from = start;
 
-    // Phase 1: cut the text prefix before the first media span on page
+    // First, cut the text prefix before the first media span on page
     // boundaries (and forced checkpoint rows) so those full pages seal.
     if start < pre_media_end && pre_media_end <= tail && pre_media_end < rows {
         for &end in forced {
@@ -211,7 +211,7 @@ pub(super) fn host_cuts_from_with_media(
         from = pre_media_end;
     }
 
-    // Phase 2: keep each piece within `share` and `caps` whenever each
+    // Then keep each piece within `share` and `caps` whenever each
     // span's full tower fits. Preserve indivisible spans.
     let inside_span = |pos: u32| -> Option<MediaSpan> {
         spans
@@ -385,7 +385,7 @@ pub(crate) fn rows_of_lanes(
     // `req.media` (preserving lagged scalar M-RoPE positions for text rows
     // after an earlier image); a piece holding all of a `StepMedia`'s spans
     // shifts its routes and slices `token_positions` to `[from, to)`. Multi-span
-    // passes with `MatchedRun`s then refine per-piece `req.media` via
+    // passes with `BoundRun`s then refine per-piece `req.media` via
     // [`apply_piece_media`].
     if let Some((from, to)) = piece.first().copied().flatten() {
         let first_media = first_media_row(full);
@@ -403,6 +403,9 @@ pub(crate) fn rows_of_lanes(
                 {
                     media.token_positions =
                         media.token_positions[3 * from as usize..3 * to as usize].to_vec();
+                }
+                if !media.marks.is_empty() && media.marks.len() >= to as usize {
+                    media.marks = media.marks[from as usize..to as usize].to_vec();
                 }
                 kept_media.push(media);
             } else if media.lane == 0
@@ -429,14 +432,15 @@ pub(crate) fn rows_of_lanes(
     req
 }
 
-/// Keep only towers used by the piece. `rows_of_lanes` already sliced M-RoPE.
+/// Keep only the towers the piece `[from, to)` routes rows of, each whole.
+/// [`rows_of_lanes`] already sliced the M-RoPE positions and marks.
 pub(super) fn apply_piece_media(
     piece_req: &mut crate::engine::FireRequest,
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     from: u32,
     to: u32,
 ) {
-    let piece_matched: Vec<crate::pipeline::media::MatchedRun> = matched
+    let piece_matched: Vec<crate::pipeline::media::BoundRun> = matched
         .iter()
         .filter(|run| run.lane == 0 && run.anchor < to && from < run.anchor + run.rows)
         .cloned()
@@ -445,6 +449,7 @@ pub(super) fn apply_piece_media(
     if let Some(media) = media.first_mut() {
         if let Some(previous) = piece_req.media.first_mut() {
             media.token_positions = std::mem::take(&mut previous.token_positions);
+            media.marks = std::mem::take(&mut previous.marks);
         }
         crate::pipeline::media::clip_routes(&mut media.routes, from, to);
     }

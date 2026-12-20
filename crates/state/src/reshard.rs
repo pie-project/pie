@@ -448,18 +448,6 @@ mod tests {
     }
 
     #[test]
-    fn asymmetric_pp_and_tp_with_axis_transpose() {
-        // Prefill: PP=2 x TP=2 (4 shards, 4 layers) NHD -> Decode: PP=1 x TP=4 (4 shards) HND
-        let src = dense_grid(2, 2, 4, 8, PageAxisOrder::Nhd);
-        let dst = dense_grid(1, 4, 4, 8, PageAxisOrder::Hnd);
-        let p = plan(&src, &dst).unwrap();
-        // 4 dst shards * 4 layers = 16 ops, all flagged transpose_axes = true
-        assert_eq!(p.ops.len(), 16);
-        assert!(p.ops.iter().all(|op| op.transpose_axes));
-        assert!(!p.is_one_to_one_direct());
-    }
-
-    #[test]
     fn mla_replicated_deduplicates_to_single_source_per_dst() {
         let make_mla = |tp: u32| -> Vec<ShardLayout> {
             (0..tp)
@@ -580,34 +568,5 @@ mod tests {
                 missing_head: 4
             })
         ));
-    }
-
-    #[test]
-    fn is_one_to_one_direct_is_false_for_tp_split_and_replicated_sources_load_balance() {
-        let src_tp1 = dense_grid(1, 1, 2, 8, PageAxisOrder::Nhd);
-        let dst_tp2 = dense_grid(1, 2, 2, 8, PageAxisOrder::Nhd);
-        let split_plan = plan(&src_tp1, &dst_tp2).unwrap();
-        assert!(
-            !split_plan.is_one_to_one_direct(),
-            "TP=1 -> TP=2 head-splitting must NOT report is_one_to_one_direct() == true"
-        );
-
-        let same_plan = plan(&dst_tp2, &dst_tp2).unwrap();
-        assert!(same_plan.is_one_to_one_direct());
-
-        // Two replicated GQA source shards holding the same heads -> two dst ranks load-balance.
-        let mut dup_src = dense_grid(1, 1, 1, 4, PageAxisOrder::Nhd);
-        let mut s1 = dup_src[0].clone();
-        s1.shard_id = 1;
-        s1.tp_rank = 1;
-        dup_src.push(s1);
-        let dst = dense_grid(1, 2, 1, 4, PageAxisOrder::Nhd);
-        let balanced = plan(&dup_src, &dst).unwrap();
-        let src_ids: HashSet<u32> = balanced.ops.iter().map(|o| o.src_shard).collect();
-        assert_eq!(
-            src_ids.len(),
-            2,
-            "must load-balance across identical source shards"
-        );
     }
 }

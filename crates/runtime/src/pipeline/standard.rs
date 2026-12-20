@@ -212,7 +212,7 @@ pub fn traces(
     })
 }
 
-/// The built-in `prefill` program's one pass (`builtins/inferlets/prefill`):
+/// The built-in `prefill` program's one pass (`crates/server/inferlets/prefill`):
 /// its prompt embedded, every row folded, and its end awaited through the
 /// argmax of the last row's logits. Its channels are made in that program's
 /// order; its prompt's length is data ([`super::program::register`]), so

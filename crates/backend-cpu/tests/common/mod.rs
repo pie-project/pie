@@ -62,6 +62,7 @@ pub fn make_load_req(trace: Trace) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: 1,
         steps: StepRules::default(),
+        contract: None,
     }
 }
 

@@ -8,7 +8,7 @@ description = "Unified Pie policy guest SDK (default) and Wasmtime host (`host` 
 [features]
 default = ["guest"]
 guest = ["dep:wit-bindgen"]
-host = ["dep:wasmtime", "dep:serde", "dep:serde_json", "dep:imbl"]
+host = ["dep:wasmtime", "dep:serde", "dep:serde_json", "dep:imbl", "dep:wit-component"]
 
 [dependencies]
 wit-bindgen = { version = "0.58", default-features = false, features = ["macros", "realloc"], optional = true }
@@ -16,6 +16,18 @@ wasmtime = { version = "49.0.2", default-features = false, features = ["runtime"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 imbl = { version = "5", optional = true }
+# Makes a policy built as a core module (PLEX 1.1 policies target
+# wasm32-unknown-unknown) the component it carries the type of.
+wit-component = { version = "0.251", optional = true }
+
+# iOS, iPadOS, visionOS, tvOS and watchOS give an app no executable memory.
+[target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
+wasmtime = { version = "49.0.2", default-features = false, features = ["pulley"], optional = true }
+
+[dev-dependencies]
+# The policy tests (`tests/policies`) run the stock policies on a host.
+policy = { path = ".", default-features = false, features = ["host"] }
+policy-testing = { path = "../policy-testing" }
 
 [lints]
 

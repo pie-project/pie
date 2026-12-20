@@ -70,6 +70,8 @@ fn mount(expr: Expr, metadata: &mut Metadata) -> Result<Expr> {
             span_bytes: size_bytes,
             shape: ty.shape.clone(),
             encoding: ty.encoding.clone(),
+            profile: None,
+            factors: None,
         });
     }
     Ok(Expr::Src(name))

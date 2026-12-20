@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use server::{Server, Settings};
 
@@ -112,6 +112,92 @@ unsafe fn server<'a>(ptr: *const pie_server) -> Result<&'a Server, Failure> {
         .ok_or_else(|| Failure::invalid("server is NULL"))
 }
 
+/// The `share/pie` installed with this library, for a config that states no
+/// `share_dir`: `<its directory>/../share/pie` (as loaded, then with its links
+/// resolved); none where there is none and one is found as for an executable.
+/// Refuses, saying what to state, where there is neither.
+fn share_dir() -> Result<Option<PathBuf>, Failure> {
+    let library = library_path();
+    let real = library.as_ref().and_then(|path| path.canonicalize().ok());
+    let mut looked: Vec<PathBuf> = library
+        .iter()
+        .chain(&real)
+        .filter_map(|path| Some(path.parent()?.parent()?.join("share").join("pie")))
+        .collect();
+    if let Some(share) = looked.iter().find(|share| share.join("policies").is_dir()) {
+        return Ok(Some(share.clone()));
+    }
+    let beside_the_executable = server::share_dirs("policies");
+    if beside_the_executable.iter().any(|dir| dir.is_dir()) {
+        return Ok(None);
+    }
+    looked.extend(
+        beside_the_executable
+            .iter()
+            .filter_map(|dir| dir.parent().map(Path::to_path_buf)),
+    );
+    looked.dedup();
+    let looked: Vec<String> = looked.iter().map(|dir| dir.display().to_string()).collect();
+    Err(Failure(
+        pie_status::PIE_ERR_FAILED,
+        format!(
+            "no share/pie, which holds the policies, drivers and models pie runs by: none of {} has any. An app that \
+             links libpie statically, or copies the library without the share/pie installed \
+             beside it, must state where that is as `share_dir` in the config",
+            looked.join(", ")
+        ),
+    ))
+}
+
+/// The file this code was loaded from: the shared library, or the executable
+/// it is linked into.
+#[cfg(unix)]
+fn library_path() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    // SAFETY: `info` is the size `dladdr` writes, and all zeroes is valid for it.
+    let info = unsafe {
+        if libc::dladdr(library_path as *const c_void, info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    if info.dli_fname.is_null() {
+        return None;
+    }
+    // SAFETY: a name `dladdr` gives is a C string that lives while the library is loaded.
+    let name = unsafe { CStr::from_ptr(info.dli_fname) };
+    std::path::absolute(std::ffi::OsStr::from_bytes(name.to_bytes())).ok()
+}
+
+/// The file this code was loaded from: the shared library, or the executable
+/// it is linked into.
+#[cfg(windows)]
+fn library_path() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the name is an address in the module, not a string.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            library_path as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    // The longest path Windows takes.
+    let mut name = vec![0u16; 1 << 15];
+    // SAFETY: `name` holds the length passed with it.
+    let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+    (len > 0 && len < name.len()).then(|| std::ffi::OsString::from_wide(&name[..len]).into())
+}
+
 fn boot(artifact: &Path, settings: Option<&str>) -> Result<pie_server, Failure> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -121,9 +207,12 @@ fn boot(artifact: &Path, settings: Option<&str>) -> Result<pie_server, Failure> 
         .with_ansi(false)
         .try_init();
 
-    let settings = settings
+    let mut settings = settings
         .map_or_else(|| Ok(Settings::default()), Settings::parse)
         .map_err(|e| Failure::invalid(format!("config: {e:#}")))?;
+    if settings.share_dir.is_none() {
+        settings.share_dir = share_dir()?;
+    }
     let failed = |e: anyhow::Error| Failure(pie_status::PIE_ERR_FAILED, format!("{e:#}"));
     let server = Server::embed(artifact, &settings).map_err(failed)?;
     let summary = serde_json::to_string(server.summary()).map_err(|e| failed(e.into()))?;

@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::pipeline::media::MatchedRun;
+use crate::pipeline::media::BoundRun;
 
 pub(super) type Anyhow<T> = anyhow::Result<T>;
 
@@ -123,7 +123,7 @@ pub(super) fn host_wrote(
 /// The lags of the media runs `lanes` carry that start in `slots`.
 pub(super) fn lagging_spans(
     landings: &[geometry::Landing],
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     lanes: &[usize],
     slots: &std::ops::Range<u64>,
 ) -> Vec<(u32, u32, u32)> {
@@ -542,24 +542,18 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     Ok(())
 }
 
-/// A lane binding no span carries no run of the model's placeholder.
-pub(super) fn scan_lane_media(
+/// Each lane's bound spans as runs over its tokens.
+pub(super) fn bind_lane_media(
     lane_tokens: &[&[u32]],
-    spans: &[Vec<Arc<media::front::EncodedSpan>>],
-) -> Result<Vec<crate::pipeline::media::MatchedRun>, crate::pipeline::media::Refusal> {
+    spans: &[Vec<crate::pipeline::media::Bound>],
+) -> Result<Vec<crate::pipeline::media::BoundRun>, crate::pipeline::media::Refusal> {
     let mut matched = Vec::new();
     for (lane, tokens) in lane_tokens.iter().enumerate() {
-        match spans.get(lane).filter(|spans| !spans.is_empty()) {
-            Some(spans) => {
-                for mut run in crate::pipeline::media::scan(&[tokens], spans)? {
-                    run.lane = lane as u32;
-                    matched.push(run);
-                }
-            }
-            None => {
-                crate::pipeline::media::refuse_orphan_runs(&[tokens], crate::model::media_pad())?
-            }
-        }
+        let Some(bound) = spans.get(lane) else {
+            continue;
+        };
+        let rows = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        matched.extend(crate::pipeline::media::bind(lane as u32, rows, bound)?);
     }
     Ok(matched)
 }
@@ -567,7 +561,7 @@ pub(super) fn scan_lane_media(
 /// Check picture width before checking what the pieces replay.
 pub(super) fn checked_piece_width(
     cuts: &[Vec<Option<(u32, u32)>>],
-    matched: &[MatchedRun],
+    matched: &[BoundRun],
     capacity: usize,
 ) -> Result<usize, String> {
     let widest = cuts
@@ -616,7 +610,7 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 /// (client 400) rather than tripping mid-serve fire-size errors.
 pub(crate) fn admit_pass_media(
     req: &crate::engine::FireRequest,
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     limits: &crate::engine::SchedulerLimits,
     split_rows: bool,
 ) -> Result<(), String> {
@@ -954,7 +948,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             "fire geometry resolved on host path"
         );
         req.single_token_mode = req.lanes.iter().all(|lane| lane.tokens.len() == 1);
-        let media_spans: Vec<Vec<Arc<media::front::EncodedSpan>>> = ctx
+        let media_spans: Vec<Vec<crate::pipeline::media::Bound>> = ctx
             .resources()
             .get(&fwd)?
             .bindings
@@ -969,7 +963,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .iter()
                 .map(|lane| lane.tokens.as_slice())
                 .collect();
-            match scan_lane_media(&lane_tokens, &media_spans) {
+            match bind_lane_media(&lane_tokens, &media_spans) {
                 Ok(matched) => matched,
                 Err(refusal) => return Ok(Err(format!("pipeline: {refusal}"))),
             }
@@ -994,7 +988,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let spec = crate::engine::get_spec(ws.engine).ok();
         let split_images = carries_media
             && !fire_wide_mask
-            && spec.as_ref().is_some_and(|spec| spec.kind == "metal")
+            && spec.as_ref().is_some_and(|spec| spec.picture_row_cuts)
             && matches!(req.lanes.as_slice(), [lane] if lane.mask.is_none())
             && crate::model::model().splits_picture_rows();
         if let Some(spec) = &spec
@@ -1291,9 +1285,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             stamp_lane_words(&mut full, &switched, &lanes_of, false, None);
             pass_slots = pass_slots.map(|slots| slots[supplied as usize..].to_vec());
         }
-        let pass_matched: Vec<crate::pipeline::media::MatchedRun> = matched
+        let pass_matched: Vec<crate::pipeline::media::BoundRun> = matched
             .iter()
-            .map(|run| crate::pipeline::media::MatchedRun {
+            .map(|run| crate::pipeline::media::BoundRun {
                 lane: run.lane,
                 anchor: if run.lane == 0 {
                     run.anchor.saturating_sub(supplied)
@@ -1480,6 +1474,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if switched.rows_read {
                 why.push("it reads out an output of rows a cut fire would not hold");
             }
+            if switched.tails.contains(&u32::MAX) {
+                why.push("it reads out an output pooled over each lane's every row");
+            }
             if !folds_all && !window_only {
                 why.push("it states where its recurrent state folds");
             }
@@ -1537,6 +1534,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // The pieces in frames of their own, in the order they are cut, so
         // the pieces of concurrent prompts seal together.
         let frame_size = crate::scheduler::configured_frame_size().max(1);
+        // A lone prompt's piece has a frame to itself.
+        let mut alone = crate::inferlet::process::live_count() <= 1;
+        let mut per_frame = steps_a_frame(&cuts, alone, frame_size);
         // A cut pass behind fires of its own frame would run its leading
         // pieces (unframed) between them and its last piece (framed with
         // them): no order runs both before it. The frame goes with the fires
@@ -1558,9 +1558,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
         };
         let mut frames = {
             let pipeline = ctx.resources().get(&this)?;
-            piece_frames(frame, cuts.len(), frame_size, || pipeline.next_frame_seq())
+            piece_frames(frame, cuts.len(), per_frame, || pipeline.next_frame_seq())
         };
         let framed = matches!(frame, Some(stamp) if stamp.fires == 1);
+        // Where the frames as they are laid out now began.
+        let mut frames_from = 0;
         let mut submitted: Vec<crate::engine::completion::WorkItemCompletion> = Vec::new();
         // The working sets a piece of this pass has moved the cursor of.
         let mut advanced = vec![false; groups.len()];
@@ -1606,7 +1608,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     }
                 }
                 let cap = crate::store::shared::fire_cap(engine);
-                if cap > cut_at && (!framed || at % frame_size == 0) {
+                // A new frame opens here: the pieces before it filled theirs.
+                let opens =
+                    !framed || at == frames_from || (at - frames_from).is_multiple_of(per_frame);
+                if cap > cut_at && opens {
                     cut_at = cap;
                     let start = cuts[at - 1][0].map_or(0, |(_, to)| to);
                     let rest = host_cuts_from_with_media(
@@ -1632,8 +1637,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                         frame
                     };
                     let pipeline = ctx.resources().get(&this)?;
+                    frames_from = at;
+                    alone = crate::inferlet::process::live_count() <= 1;
+                    per_frame = steps_a_frame(&cuts[at..], alone, frame_size);
                     frames.truncate(at);
-                    frames.extend(piece_frames(stamp, cuts.len() - at, frame_size, || {
+                    frames.extend(piece_frames(stamp, cuts.len() - at, per_frame, || {
                         pipeline.next_frame_seq()
                     }));
                 }
@@ -1686,6 +1694,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             req.carried = counted.carried;
             req.replayed = piece_replayed(&full, piece, &frozen, folds_each && at > 0);
             req.scratch_compact = piece_compact;
+            req.more_behind = more_behind(&cuts, at, alone);
             req.replay_rungs = fire_rungs(&stores, !rs_ws_ids.is_empty());
             // A piece's request keeps only the lanes with rows in it,
             // renumbered; `groups` holds the pass's lane indices. What reads
@@ -2110,6 +2119,39 @@ pub async fn submit_pass_stamped<C: FireContext>(
         crate::probe_fire_record!(submit_probe.total_us, submit_clock.elapsed());
         crate::probe_fire_count!(submit_probe.submits);
         Ok(Ok(()))
+    }
+}
+
+/// The rows `piece` takes of its pass, over its lanes.
+pub(super) fn piece_width(piece: &[Option<(u32, u32)>]) -> u32 {
+    piece
+        .iter()
+        .flatten()
+        .map(|&(from, to)| to - from)
+        .fold(0, u32::saturating_add)
+}
+
+/// Whether piece `at` of a pass, of the one process live where `alone`, is a
+/// lone prompt's full piece ([`LONE_PIECE_ROWS`]) with more of it behind.
+///
+/// Such a piece goes in a frame of its own with nothing dispatched behind it
+/// ([`steps_a_frame`], [`crate::engine::FireRequest::more_behind`]), so each
+/// waits for the one before it to land. On one device that is the turnaround
+/// between two frames; over shards it is a round trip of their link a piece,
+/// which over a slow link is a large part of a short one.
+pub(crate) fn more_behind(cuts: &[Vec<Option<(u32, u32)>>], at: usize, alone: bool) -> bool {
+    alone && at + 1 < cuts.len() && piece_width(&cuts[at]) >= LONE_PIECE_ROWS
+}
+
+/// How many of a pass's pieces go to a frame of `k` steps: one where any has
+/// [`more_behind`] it. A process that ends has what the scheduler still
+/// queues dropped, never what the engine was handed, so a lone prompt's
+/// pieces are handed over one at a time. Any other pass fills its frames.
+pub(crate) fn steps_a_frame(cuts: &[Vec<Option<(u32, u32)>>], alone: bool, k: usize) -> usize {
+    if (0..cuts.len()).any(|at| more_behind(cuts, at, alone)) {
+        1
+    } else {
+        k
     }
 }
 

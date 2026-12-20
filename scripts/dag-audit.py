@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the strictly acyclic workspace Cargo DAG and wire-type purity (Phase 1 gate).
+"""Verify the strictly acyclic workspace Cargo DAG and wire-type purity.
 
 Checks:
 1. Zero cycles in the entire workspace normal-dependency graph (`cargo metadata`).
@@ -13,6 +13,16 @@ Checks:
    - `engine` has zero direct or transitive dependency on `shard`, `runtime`, `poem-compiler`, `engine-*`, `backend-*`, or `kernels-*`.
 4. Wire purity on `crates/engine/src/wire.rs`: zero `dyn Any`, `dyn Fn`/`FnOnce`/`FnMut`,
    `&'static` borrows, or raw pointers (`*const`/`*mut`) inside any serialized `pub struct`/`pub enum`.
+5. Zero vendor names (`openai`, `anthropic`, `gemini`, any case) in any file under
+   `crates/`, always enforced.
+6. The model-file invariants, enforced (`--report` prints them without failing):
+   - zero `driver`, `driver_args` or `ROUTES` in any `.poem`;
+   - zero checkpoint mapping (`checkpoints`) in `models/**/*.poem`;
+   - no `.poem` under `models/` but parameterized families (`models/<family>.poem` defining
+     `def model(`) and `models/lib/`.
+
+`--invariants-only` runs the vendor-name gate and the model-file invariants alone
+(no `cargo`), and prints their tally.
 """
 
 import json
@@ -54,6 +64,7 @@ TIERS = {
     "backend-cerebras": 2,
     # Tier 3: shard transport & multi-shard group
     "shard": 3,
+    "pie-artifact": 3,
     # Tier 4: single-model replica runtime
     "runtime": 4,
     # Tier 5: role hosts & tuning libraries
@@ -398,9 +409,139 @@ def check_wasm32_feature_leaks():
     return problems
 
 
-def main() -> int:
-    graph, pkgs = load_workspace_graph()
+def tracked(*pathspecs):
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--", *pathspecs],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [p for p in out.stdout.split("\0") if p]
+
+
+def text_lines(rel):
+    """`rel`'s lines, or none for a binary or unreadable file."""
+    try:
+        data = (ROOT / rel).read_bytes()
+    except OSError:
+        return []
+    if b"\0" in data[:8192]:
+        return []
+    return data.decode("utf-8", errors="replace").splitlines()
+
+
+def poem_code(line):
+    """A `.poem` line without its `#` comment (a `#` inside a string kept)."""
+    quote = None
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
+VENDORS = re.compile(r"openai|anthropic|gemini", re.IGNORECASE)
+DRIVER_WORDS = re.compile(r"\b(?:driver_args|driver|ROUTES)\b")
+CHECKPOINTS = re.compile(r"\bcheckpoints\b")
+FAMILY = re.compile(r"^def\s+model\s*\(", re.MULTILINE)
+
+
+def check_vendor_names():
+    """Each file under `crates/` naming a vendor API, with its line count."""
     problems = []
+    for rel in tracked("crates"):
+        hits = [n for n, line in enumerate(text_lines(rel), 1) if VENDORS.search(line)]
+        if hits:
+            problems.append(
+                f"vendor names in `{rel}`: {len(hits)} line(s), first at line {hits[0]}"
+            )
+    return problems
+
+
+def check_poem_drivers():
+    """Each `.poem` line naming a driver, its arguments or a route table (comments too)."""
+    problems = []
+    for rel in tracked("*.poem"):
+        for n, line in enumerate(text_lines(rel), 1):
+            m = DRIVER_WORDS.search(line)
+            if m:
+                problems.append(f"`{m.group(0)}` in `{rel}:{n}`")
+    return problems
+
+
+def check_poem_checkpoints():
+    """Each `models/` `.poem` carrying checkpoint mapping code, with its line count."""
+    problems = []
+    for rel in tracked("models/*.poem"):
+        hits = [
+            n
+            for n, line in enumerate(text_lines(rel), 1)
+            if CHECKPOINTS.search(poem_code(line))
+        ]
+        if hits:
+            problems.append(
+                f"checkpoint mapping in `{rel}`: {len(hits)} line(s), first at line {hits[0]}"
+            )
+    return problems
+
+
+def check_models_layout():
+    """Each `.poem` under `models/` that is neither a family nor under `models/lib/`."""
+    problems = []
+    for rel in tracked("models/*.poem"):
+        parts = Path(rel).parts
+        if parts[1] == "lib":
+            continue
+        if len(parts) > 2:
+            problems.append(f"`{rel}` sits outside `models/<family>.poem` and `models/lib/`")
+        elif not FAMILY.search("\n".join(text_lines(rel))):
+            problems.append(f"`{rel}` is no family (defines no `def model(`)")
+    return problems
+
+
+INVARIANTS = [
+    ("poem-drivers", "driver/driver_args/ROUTES lines in .poem", check_poem_drivers),
+    ("poem-checkpoints", "models/ .poem with checkpoint mapping", check_poem_checkpoints),
+    ("models-layout", "models/ .poem neither a family nor in models/lib", check_models_layout),
+]
+
+
+def run_invariants():
+    """Every model-file invariant's violations, printed, and how many each has."""
+    tally = []
+    for key, what, check in INVARIANTS:
+        found = check()
+        for p in found:
+            print(f"dag-audit [{key}]: {p}", file=sys.stderr)
+        tally.append((key, what, len(found)))
+    for key, what, n in tally:
+        print(f"dag-audit [{key}]: {n} {what}")
+    return sum(n for _, _, n in tally)
+
+
+def main() -> int:
+    args = set(sys.argv[1:])
+    unknown = args - {"--report", "--invariants-only"}
+    if unknown:
+        print(f"dag-audit: unknown argument(s) {sorted(unknown)}", file=sys.stderr)
+        return 2
+    strict = "--report" not in args
+    vendors = check_vendor_names()
+    for p in vendors:
+        print(f"dag-audit: {p}", file=sys.stderr)
+    print(f"dag-audit: {len(vendors)} vendor-name files in crates/")
+    invariants = run_invariants()
+    if invariants and not strict:
+        print("dag-audit: report-only (`--report`); without it these fail")
+    if "--invariants-only" in args:
+        return 1 if vendors or (strict and invariants) else 0
+    graph, pkgs = load_workspace_graph()
+    problems = list(vendors)
     problems.extend(check_cycles(graph))
     problems.extend(check_tiers_and_seams(graph, pkgs))
     problems.extend(check_workspace_layout(pkgs))
@@ -414,7 +555,7 @@ def main() -> int:
             f"dag-audit: {len(graph)} workspace crates strictly acyclic, "
             "0 reverse tier edges, clean-seam isolation, wire purity & wasm32 feature-leak gates verified"
         )
-    return 1 if problems else 0
+    return 1 if problems or (strict and invariants) else 0
 
 
 if __name__ == "__main__":

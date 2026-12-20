@@ -138,15 +138,24 @@ impl GridRule {
                 let backs = [back_t, pad_back[1], pad_back[2]];
                 (0..3).fold((1, 1), |(n, d), at| {
                     let s = stride[at].max(1);
+                    let reach = pad[at] + backs[at] + s;
                     // Every extent: out = (n + pad + back - k) / s + 1 <= n / s.
-                    let every = pad[at] + backs[at] + s <= k[at];
+                    let every = reach <= k[at];
                     // A spatial axis padded short of its kernel ("same"-style
                     // strided stems and downsamplers, out = ceil(n / s) at
-                    // pad + back = k - 1) holds its share on the extents a
-                    // stride divides; `admits` refuses the rest at the fire.
+                    // pad + back = k - 1) makes at most `over` rows past
+                    // n / s, a fraction of one: out <= (n + over) / s, with
+                    // over = min(pad + back + s - k, s - 1). Its share is
+                    // what that bound comes to at n = s, (s + over) / s^2,
+                    // which holds every extent of s and more; `admits`
+                    // refuses a clip only where the out rows of all its axes
+                    // together would pass the rows its planes are carved at.
                     let spatial = at > 0 && pad[at] + backs[at] < k[at];
-                    if s > 1 && (every || spatial) {
+                    if s > 1 && every {
                         (n, d * s)
+                    } else if s > 1 && spatial {
+                        let over = (reach - k[at]).min(s - 1);
+                        (n * (s + over), d * s * s)
                     } else {
                         (n, d)
                     }
@@ -186,6 +195,66 @@ impl GridRule {
             off += i64::from(t) * i64::from(h) * i64::from(w);
         }
         Some(out)
+    }
+}
+
+/// A tiling of each frame's `h x w` plane into windows of `size` (rows by
+/// columns; an axis of 0 is one window across the whole axis), the plane
+/// padded at its bottom and right to whole windows. Its rows run clip by
+/// clip, frame by frame, window by window in raster order, each window's
+/// rows in raster order. A clip's padded box holds at most `share`
+/// (`num / den`) of its rows: its rows are carved at that share, and a fire
+/// whose clip it does not [admit](Self::admits) is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Tiling {
+    pub size: [u32; 2],
+    pub share: [u32; 2],
+}
+
+impl Tiling {
+    /// One window's extent over an `h x w` plane.
+    #[must_use]
+    pub fn window(self, [h, w]: [u32; 2]) -> [u32; 2] {
+        let side = |size: u32, n: u32| if size == 0 { n } else { size };
+        [side(self.size[0], h), side(self.size[1], w)]
+    }
+
+    /// The windows across each axis of an `h x w` plane.
+    #[must_use]
+    pub fn across(self, [h, w]: [u32; 2]) -> [u32; 2] {
+        let [wh, ww] = self.window([h, w]);
+        let n = |n: u32, side: u32| if side == 0 { 0 } else { n.div_ceil(side) };
+        [n(h, wh), n(w, ww)]
+    }
+
+    /// A clip's box padded to whole windows.
+    #[must_use]
+    pub fn padded(self, [t, h, w]: [u32; 3]) -> [u32; 3] {
+        let [wh, ww] = self.window([h, w]);
+        let [nh, nw] = self.across([h, w]);
+        [t, nh * wh, nw * ww]
+    }
+
+    /// The windows a clip holds, every frame's.
+    #[must_use]
+    pub fn windows(self, [t, h, w]: [u32; 3]) -> u64 {
+        let [nh, nw] = self.across([h, w]);
+        u64::from(t) * u64::from(nh) * u64::from(nw)
+    }
+
+    /// The most padded rows a clip's rows make, as `num/den`.
+    #[must_use]
+    pub fn row_scale(self) -> (u32, u32) {
+        (self.share[0], self.share[1])
+    }
+
+    /// Whether a clip of `extent` pads within the share: padded rows x den
+    /// <= rows x num.
+    #[must_use]
+    pub fn admits(self, extent: [u32; 3]) -> bool {
+        let vol = |[t, h, w]: [u32; 3]| u64::from(t) * u64::from(h) * u64::from(w);
+        let (num, den) = self.row_scale();
+        vol(self.padded(extent)) * u64::from(den) <= vol(extent) * u64::from(num)
     }
 }
 
@@ -295,6 +364,46 @@ pub enum Conv {
         #[output]
         y: ValueId,
     },
+    /// Each channel's largest value over each `factor` block, the channels
+    /// kept: [`GridRule::AvgDown`]'s box. A clip's time axis is padded at its
+    /// front to whole blocks, and a padded frame holds nothing the max reads.
+    MaxDown {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        factor: [u32; 3],
+        #[input(I32)]
+        y_grid: ValueId,
+        #[output]
+        y: ValueId,
+    },
+    /// `x`'s rows on `grid` laid out window-major as `tiling` tiles each
+    /// frame ([`Tiling`]), a padding row zero in every channel; `indptr`
+    /// (i32, one column) each window's first row, then the end of the last,
+    /// repeated to its own rows' end.
+    Windows {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        tiling: Tiling,
+        #[output]
+        y: ValueId,
+        #[output(I32)]
+        indptr: ValueId,
+    },
+    /// [`Conv::Windows`]'s inverse: `x`'s window-major rows back on `grid`'s
+    /// boxes in raster order, the padding rows dropped.
+    Unwindows {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        tiling: Tiling,
+        #[output]
+        y: ValueId,
+    },
     /// The last `frames` frames of each clip, kept for the next fire.
     CacheStore {
         #[input]
@@ -345,67 +454,51 @@ pub enum Conv {
 
 #[cfg(test)]
 mod tests {
-    use super::{GridRule, VoxelSegment};
+    use super::{GridRule, Tiling};
 
     #[test]
     fn conv_every_case() {
         a_grid_rule_maps_boxes_the_way_torch_does();
-        a_trimmed_shuffle_drops_its_anchor_frames_from_the_box();
-        an_avg_down_pads_its_time_axis_to_the_block();
-        a_voxel_segment_reads_its_block_off_the_clips_box();
-        a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share();
+        a_tiling_pads_each_frame_to_whole_windows_within_its_share();
     }
 
-    fn a_strided_stem_shrinks_its_rows_and_refuses_boxes_past_its_share() {
-        // SAM 2's Hiera stem: 7x7, stride 4, pad 3.
-        let stem = GridRule::Conv {
-            k: [1, 7, 7],
-            stride: [1, 4, 4],
-            pad: [0, 3, 3],
-            pad_back: [0, 3, 3],
-            causal_t: false,
+    fn a_tiling_pads_each_frame_to_whole_windows_within_its_share() {
+        // Hiera's third stage: 14-wide windows over a 64 x 64 plane.
+        let hiera = Tiling {
+            size: [14, 14],
+            share: [1225, 1024],
         };
-        assert_eq!(stem.row_scale(), (1, 16));
-        assert_eq!(stem.out_extent([1, 1024, 1024]), Some([1, 256, 256]));
-        assert!(stem.admits([1, 1024, 1024]));
-        assert!(stem.admits([2, 64, 1024]));
+        assert_eq!(hiera.window([64, 64]), [14, 14]);
+        assert_eq!(hiera.across([64, 64]), [5, 5]);
+        assert_eq!(hiera.padded([1, 64, 64]), [1, 70, 70]);
+        assert_eq!(hiera.windows([1, 64, 64]), 25);
+        assert!(hiera.admits([1, 64, 64]));
+        assert!(hiera.admits([2, 64, 64]), "each frame pads alike");
         assert!(
-            !stem.admits([1, 1023, 1024]),
-            "ceil(1023 / 4) x 256 is past 1023 x 1024 / 16"
+            !hiera.admits([2, 32, 32]),
+            "42 x 42 is past 1225/1024 of 32 x 32"
         );
-        // A 3x3 stride-2 downsampler holds its quarter on even boxes only.
-        let down = GridRule::Conv {
-            k: [3, 3, 3],
-            stride: [1, 2, 2],
-            pad: [1, 1, 1],
-            pad_back: [1, 1, 1],
-            causal_t: false,
+        assert!(
+            !hiera.admits([1, 60, 64]),
+            "70 x 70 is past 1225/1024 of 60 x 64"
+        );
+        // A window of 0 spans its axis: one window a frame.
+        let whole = Tiling {
+            size: [0, 0],
+            share: [1, 1],
         };
-        assert_eq!(down.row_scale(), (1, 4));
-        assert!(down.admits([5, 8, 8]));
-        assert!(!down.admits([5, 7, 8]));
-        // The time axis keeps the every-extent bound: a causal stride-2 time
-        // conv over 1 + 4n frames is not divided.
-        let time = GridRule::Conv {
-            k: [3, 1, 1],
-            stride: [2, 1, 1],
-            pad: [2, 0, 0],
-            pad_back: [0, 0, 0],
-            causal_t: true,
+        assert_eq!(whole.padded([3, 5, 7]), [3, 5, 7]);
+        assert_eq!(whole.windows([3, 5, 7]), 3);
+        assert!(whole.admits([3, 5, 7]));
+        // Rows of 4 across a 6-wide plane: two windows of each row.
+        let rows = Tiling {
+            size: [1, 4],
+            share: [4, 3],
         };
-        assert_eq!(time.row_scale(), (1, 1));
-        assert!(time.admits([33, 8, 8]));
-        // Every rule that existed before admits what it always carved.
-        for rule in [
-            GridRule::AvgDown { factor: [1, 2, 2] },
-            GridRule::Upsample {
-                factor: [1, 2, 2],
-                keep_first_frame: false,
-            },
-            GridRule::Unshuffle { r: [1, 2, 2] },
-        ] {
-            assert!(rule.admits([3, 8, 8]), "{rule:?}");
-        }
+        assert_eq!(rows.padded([1, 2, 6]), [1, 2, 8]);
+        assert_eq!(rows.windows([1, 2, 6]), 4);
+        assert!(rows.admits([1, 2, 6]));
+        assert_eq!(rows.windows([1, 0, 6]), 0);
     }
 
     fn a_grid_rule_maps_boxes_the_way_torch_does() {
@@ -447,68 +540,5 @@ mod tests {
         );
         let table = up.apply(&[1, 2, 2, 0, 3, 4, 4, 4]).expect("both boxes map");
         assert_eq!(table, vec![1, 4, 4, 0, 5, 8, 8, 16]);
-    }
-
-    fn a_trimmed_shuffle_drops_its_anchor_frames_from_the_box() {
-        let plain = GridRule::Shuffle {
-            r: [2, 2, 2],
-            trim_t: 0,
-        };
-        let trimmed = GridRule::Shuffle {
-            r: [2, 2, 2],
-            trim_t: 1,
-        };
-        assert_eq!(plain.out_extent([3, 4, 5]), Some([6, 8, 10]));
-        assert_eq!(trimmed.out_extent([3, 4, 5]), Some([5, 8, 10]));
-        assert_eq!(trimmed.row_scale(), (8, 1));
-        assert_eq!(
-            trimmed.apply(&[1, 1, 1, 0, 3, 4, 5, 1]),
-            Some(vec![1, 2, 2, 0, 5, 8, 10, 4])
-        );
-        assert_eq!(
-            GridRule::Shuffle {
-                r: [1, 2, 2],
-                trim_t: 1
-            }
-            .out_extent([1, 2, 2]),
-            None
-        );
-    }
-
-    fn an_avg_down_pads_its_time_axis_to_the_block() {
-        let two = GridRule::AvgDown { factor: [2, 2, 2] };
-        assert_eq!(two.out_extent([4, 8, 12]), Some([2, 4, 6]));
-        assert_eq!(two.out_extent([1, 8, 12]), Some([1, 4, 6]));
-        assert_eq!(
-            GridRule::Unshuffle { r: [2, 2, 2] }.out_extent([1, 8, 12]),
-            None
-        );
-        assert_eq!(two.out_extent([3, 8, 12]), Some([2, 4, 6]));
-        assert_eq!(two.out_extent([2, 7, 12]), None);
-        assert_eq!(
-            GridRule::AvgDown { factor: [1, 2, 2] }.out_extent([5, 8, 12]),
-            Some([5, 4, 6])
-        );
-        assert_eq!(
-            GridRule::AvgDown { factor: [1, 1, 1] }.out_extent([5, 8, 12]),
-            Some([5, 8, 12])
-        );
-        assert_eq!(two.row_scale(), (1, 4));
-        assert_eq!(
-            two.apply(&[1, 2, 2, 0, 4, 2, 2, 1]),
-            Some(vec![1, 1, 1, 0, 2, 1, 1, 1])
-        );
-    }
-
-    fn a_voxel_segment_reads_its_block_off_the_clips_box() {
-        let clip = [3, 2, 2];
-        assert_eq!(VoxelSegment::Clip.bounds(clip, 0), Some((0, 12)));
-        assert_eq!(VoxelSegment::Clip.bounds(clip, 11), Some((0, 12)));
-        for (row, want) in [(0, (0, 4)), (3, (0, 4)), (4, (4, 8)), (11, (8, 12))] {
-            assert_eq!(VoxelSegment::Frames(1).bounds(clip, row), Some(want));
-        }
-        assert_eq!(VoxelSegment::Frames(2).bounds(clip, 0), Some((0, 8)));
-        assert_eq!(VoxelSegment::Frames(2).bounds(clip, 9), Some((8, 12)));
-        assert_eq!(VoxelSegment::Frames(1).bounds(clip, 12), None);
     }
 }

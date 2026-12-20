@@ -76,10 +76,15 @@ enum Same {
     Stated(String),
 }
 
-/// Which layout value `v` is, as a weight turned by it holds it.
+/// Which layout value `v` is, as a weight turned by it holds it: a weight
+/// by its declaration, which a program's frozen model keeps (its heap
+/// identity it does not), any other value by its identity.
 pub(crate) fn origin(v: Star<'_>) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&v.identity(), &mut h);
+    match v.downcast_ref::<WeightValue>() {
+        Some(w) => std::hash::Hash::hash(&("weight", w.serial()), &mut h),
+        None => std::hash::Hash::hash(&v.identity(), &mut h),
+    }
     std::hash::Hasher::finish(&h)
 }
 
@@ -154,7 +159,7 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                         None => stray = Some(path.to_string()),
                     }
                 }
-                heap.alloc(WeightValue(renamed))
+                heap.alloc(WeightValue::new(renamed))
             }
             Item::Adapter(a) => {
                 let name = seen[&same_adapter(a, origin(v))].clone();
@@ -191,9 +196,9 @@ pub(crate) fn named<'v>(heap: Heap<'v>, m: Star<'v>) -> anyhow::Result<Star<'v>>
                                 None => stray = Some(path.to_string()),
                             }
                         }
-                        let wv = heap.alloc(WeightValue(w));
+                        let wv = heap.alloc(WeightValue::new(w));
                         if let Some(b) = bias {
-                            let bv = heap.alloc(WeightValue(b));
+                            let bv = heap.alloc(WeightValue::new(b));
                             let st = heap.alloc(AllocStruct([("w", wv), ("bias", bv)]));
                             heap.alloc(Module {
                                 state: st,
@@ -287,6 +292,14 @@ fn walk<'v>(
             spec: m.spec,
             primary: m.primary,
         });
+    }
+    if let Some(members) = crate::star::program::by_part_members(v) {
+        // Each part's value, named alike: one field, whichever is served.
+        let members = members
+            .into_iter()
+            .map(|(part, x)| (part, walk(heap, x, path, visit, states)))
+            .collect();
+        return crate::star::program::alloc_by_part(heap, members);
     }
     if let Some(s) = v.downcast_ref::<StateValue>() {
         let mut named = s.0.clone();

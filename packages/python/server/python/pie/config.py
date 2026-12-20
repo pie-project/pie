@@ -9,6 +9,7 @@ and are left out of the TOML, so the Rust side supplies its own defaults.
 from __future__ import annotations
 
 import io
+import json
 import os
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Optional
@@ -24,6 +25,8 @@ class ServerConfig:
     max_upload_mb: Optional[int] = None
     # False: clients run only the built-ins and what the operator installed.
     allow_upload: Optional[bool] = None
+    # True: a client may write new weights over the served model's.
+    allow_weight_reload: Optional[bool] = None
 
 
 @dataclass
@@ -40,8 +43,9 @@ class RuntimeConfig:
     frame_size: Optional[int] = None
     frame_dispatch_depth: Optional[int] = None
     max_concurrent_processes: Optional[int] = None
-    # The worker-plane policy: a built-in name or a .wasm path. None: the
-    # server's default ("default"); "noop" writes no rows.
+    # The worker-plane policy: a stock policy's file ("fair.wasm") or a
+    # path. None: the server's default ("default.wasm"); "noop.wasm" writes
+    # no rows.
     worker_policy: Optional[str] = None
     # Whether prompt checkpoints are kept for prefix reuse. None: the
     # server's default (True); False matches vLLM's --no-enable-prefix-caching.
@@ -106,7 +110,6 @@ class EngineConfig:
     # The longest sequence one lane holds; omit for the model's own context.
     max_context: Optional[int] = None
     measure: Optional[bool] = None
-    allow_weight_reload: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
     kernels_dir: Optional[str | os.PathLike[str]] = None
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -121,65 +124,25 @@ class OffloadConfig:
 
 
 @dataclass
-class RopeScalingConfig:
-    rope_type: str = "yarn"
-    factor: float = 2.0
-    original_max_position_embeddings: Optional[int] = None
+class ModelConfig:
+    name: str = "default"
+    # The architecture serving the weights: a model file ("qwen35.poem", one
+    # of share/pie/models) or a path to one ("./my_model.poem"). Required: the
+    # server serves no artifact whose architecture is unstated.
+    arch: Optional[str] = None
+    # Its arguments ({"size": "d0p8b", "kv_dtype": "e4m3"}), as `-a` states each.
+    args: Optional[dict] = None
+    # The `.zt` artifact served, as `ztensor import` wrote it.
+    weights: str | os.PathLike[str] = ""
 
 
 @dataclass
-class ModelConfig:
-    name: str = "default"
-    # Path to a `.zt` artifact or a local checkpoint directory.
-    source: str | os.PathLike[str] = ""
-    # What the deployment changes about the one its checkpoint states:
-    # the precision it expects ("u4g64", "u4g64+u2g64"), the kv dtype, the
-    # parts left unloaded ("vision") and the drafter ("mtp", or "none").
-    weight_precision: Optional[str] = None
-    kv_dtype: Optional[str] = None
-    skip_parts: list[str] = field(default_factory=list)
-    drafter: Optional[str] = None
-    weight_dtype: Optional[str] = None
-    rope_scaling: Optional[RopeScalingConfig | dict] = None
-
-    def __post_init__(self) -> None:
-        if isinstance(self.source, os.PathLike):
-            self.source = os.fspath(self.source)
-        if self.source and not self.source.startswith(("/", "./", "../", "~")):
-            from pathlib import Path
-
-            if Path(self.source).exists():
-                return
-            encoded = f"models--{self.source.replace('/', '--')}"
-            roots = []
-            if cache := os.environ.get("HF_HUB_CACHE"):
-                roots.append(Path(cache).expanduser())
-            if home := os.environ.get("HF_HOME"):
-                roots.append(Path(home).expanduser() / "hub")
-            roots.extend(
-                (
-                    Path("/workspace/.cache/huggingface/hub"),
-                    Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser()
-                    / "huggingface"
-                    / "hub",
-                )
-            )
-            for root in roots:
-                repo = root / encoded
-                for ref_name in ("main", "master"):
-                    ref = repo / "refs" / ref_name
-                    if ref.is_file():
-                        rev = ref.read_text().strip()
-                        snap = repo / "snapshots" / rev
-                        if snap.is_dir():
-                            self.source = str(snap.resolve())
-                            return
-                snaps_dir = repo / "snapshots"
-                if snaps_dir.is_dir():
-                    snaps = sorted(p for p in snaps_dir.iterdir() if p.is_dir())
-                    if snaps:
-                        self.source = str(snaps[-1].resolve())
-                        return
+class Route:
+    # The driver mounted at a route: a file name ("chatml.wasm", one of
+    # share/pie/drivers) or a path ("./my_driver.wasm"), and the knobs
+    # carried to it as they are.
+    driver: str
+    args: Optional[dict] = None
 
 
 @dataclass
@@ -187,6 +150,9 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
+    # The drivers mounted by URL prefix: {"/": Route(driver="chatml.wasm")}.
+    # With none, the HTTP API routes answer 404.
+    routes: dict = field(default_factory=dict)
     engine: EngineConfig = field(default_factory=EngineConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
@@ -201,9 +167,14 @@ class Config:
                 table[key] = value
 
         m = self.model
-        model: dict = {"name": m.name, "source": os.fspath(m.source)}
-        for name in ("weight_precision", "kv_dtype", "drafter", "weight_dtype", "rope_scaling"):
-            put(model, name, getattr(m, name))
+        model: dict = {"name": m.name}
+        put(model, "arch", m.arch)
+        put(model, "args", m.args)
+        model["weights"] = os.fspath(m.weights)
+        routes = {
+            prefix: _block(route) if is_dataclass(route) else route
+            for prefix, route in self.routes.items()
+        }
         memory = _block(self.engine.memory)
         if "budget_host" not in memory:
             env_hkv = os.environ.get("PIE_HOST_KV_BUDGET")
@@ -213,15 +184,12 @@ class Config:
             env_device = os.environ.get("PIE_BUDGET_DEVICE")
             if env_device:
                 memory["budget_device"] = env_device
-        if m.skip_parts:
-            model["skip_parts"] = list(m.skip_parts)
 
         e = self.engine
         engine: dict = {"type": e.type, "device": e.device}
         put(engine, "tensor_parallel_size", e.tensor_parallel_size)
         put(engine, "max_context", e.max_context)
         put(engine, "measure", e.measure)
-        put(engine, "allow_weight_reload", e.allow_weight_reload)
         put(engine, "profile", e.profile)
         put(engine, "kernels_dir", e.kernels_dir)
         for key, value in e.options.items():
@@ -240,6 +208,7 @@ class Config:
         _emit_table(buf, "server", _block(self.server))
         _emit_table(buf, "telemetry", _block(self.telemetry), leading_newline=True)
         _emit_table(buf, "model", model, leading_newline=True)
+        _emit_table(buf, "routes", routes, leading_newline=True)
         _emit_table(buf, "engine", engine, leading_newline=True)
         _emit_table(buf, "engine.memory", memory, leading_newline=True)
         _emit_table(buf, "runtime", _block(self.runtime), leading_newline=True)
@@ -279,7 +248,12 @@ def _emit_table(buf, name: str, kv: dict, leading_newline: bool = False) -> None
         buf.write("\n")
     buf.write(f"[{name}]\n")
     for k, v in kv.items():
-        buf.write(f"{k} = {_render(v)}\n")
+        buf.write(f"{_key(k)} = {_render(v)}\n")
+
+
+def _key(name: str) -> str:
+    bare = name and all(c.isascii() and (c.isalnum() or c in "_-") for c in name)
+    return name if bare else json.dumps(name, ensure_ascii=False)
 
 
 def _render(v) -> str:
@@ -292,11 +266,11 @@ def _render(v) -> str:
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, str):
-        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
+        # A JSON string is a TOML basic string.
+        return json.dumps(v, ensure_ascii=False)
     if isinstance(v, list):
         return "[" + ", ".join(_render(x) for x in v) + "]"
     if isinstance(v, dict):
-        items = ", ".join(f"{k} = {_render(val)}" for k, val in v.items() if val is not None)
+        items = ", ".join(f"{_key(k)} = {_render(val)}" for k, val in v.items() if val is not None)
         return "{ " + items + " }"
     raise TypeError(f"cannot render {type(v).__name__} as TOML: {v!r}")

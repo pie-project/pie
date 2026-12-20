@@ -156,6 +156,7 @@ impl<'a> OnDevice<'a> {
                 why: format!("stage {at} has no heap"),
             })?;
 
+        let seated = self.session.seated(at);
         for &global in roots {
             let Some(local) = local_of(package, at, global)? else {
                 continue;
@@ -170,6 +171,14 @@ impl<'a> OnDevice<'a> {
                 // Row `r` of a root read at lane `k` is lane `k + r`'s
                 // readout row, each through its own seat.
                 let rows = backend_gpu::guest::run::row_seats(&self.seats, root, values)?;
+                // An output the stage reads where it lies takes no bytes:
+                // its steps read the seat over its rows' window.
+                if seated == Some(local) {
+                    let (seat, bytes) = backend_gpu::guest::run::seated_rows(&rows, local)?;
+                    self.session
+                        .seat(at, seat.seat, seat.at, bytes, seat.dtype)?;
+                    continue;
+                }
                 let (heap, base) = (&heap_of.0, heap_of.1);
                 let (into, _) = self
                     .session

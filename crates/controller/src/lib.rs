@@ -42,8 +42,9 @@ pub struct Config {
     pub listen: String,
     pub heartbeat_timeout: Duration,
     pub tick_interval: Duration,
-    /// The cluster policies: each a built-in policy's name or a `.wasm`
-    /// path, no two granted the same write. Default: `default-cluster`.
+    /// The cluster policies: each a stock policy's file
+    /// (`share/pie/policies/<name>.wasm`) or a path, no two granted the same
+    /// write. Default: `default-cluster.wasm`.
     /// None: every gateway goes by the columns' own defaults.
     pub cluster_policies: Vec<String>,
 }
@@ -54,7 +55,7 @@ impl Default for Config {
             listen: "0.0.0.0:7000".to_string(),
             heartbeat_timeout: Duration::from_secs(8),
             tick_interval: Duration::from_secs(2),
-            cluster_policies: vec![builtins::DEFAULT_CLUSTER_POLICY.to_string()],
+            cluster_policies: vec![daemon::paths::DEFAULT_CLUSTER_POLICY.to_string()],
         }
     }
 }
@@ -470,11 +471,12 @@ pub fn embed(config: Config) -> ControllerHandle {
     }
 }
 
-/// The components `specs` names, each a built-in policy's name or a file.
+/// The components `specs` names, each a stock policy's file or a path
+/// ([`daemon::paths::policy_component`]).
 fn policy_components(specs: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
     specs
         .iter()
-        .map(|spec| Ok((spec.clone(), builtins::policy_component(spec)?.into_owned())))
+        .map(|spec| Ok((spec.clone(), daemon::paths::policy_component(spec)?)))
         .collect()
 }
 
@@ -565,19 +567,7 @@ mod tests {
 
     #[test]
     fn lib_every_case() {
-        parse_empty_is_default();
         parse_overrides_fields();
-    }
-
-    fn parse_empty_is_default() {
-        let cfg = Config::parse("").expect("empty config parses to defaults");
-        let d = Config::default();
-        assert_eq!(cfg.listen, d.listen);
-        assert_eq!(cfg.heartbeat_timeout, d.heartbeat_timeout);
-        assert_eq!(cfg.tick_interval, d.tick_interval);
-        assert_eq!(cfg.cluster_policies, ["default-cluster"]);
-        let none = Config::parse("cluster_policies = []").unwrap();
-        assert!(none.cluster_policies.is_empty(), "[] runs none");
     }
 
     fn parse_overrides_fields() {
@@ -586,14 +576,14 @@ mod tests {
             listen = "127.0.0.1:9000"
             heartbeat_timeout = "12s"
             tick_interval = "500ms"
-            cluster_policies = ["my-policy"]
+            cluster_policies = ["my-policy.wasm"]
             "#,
         )
         .expect("valid config parses");
         assert_eq!(cfg.listen, "127.0.0.1:9000");
         assert_eq!(cfg.heartbeat_timeout, Duration::from_secs(12));
         assert_eq!(cfg.tick_interval, Duration::from_millis(500));
-        assert_eq!(cfg.cluster_policies, ["my-policy"]);
+        assert_eq!(cfg.cluster_policies, ["my-policy.wasm"]);
         assert!(
             Config::parse("heartbeat_timeout = 12").is_err(),
             "a duration is written with its unit"

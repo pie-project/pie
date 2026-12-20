@@ -12,10 +12,9 @@ use backend_xla::bench::{assert_close, client, round_bf16};
 use backend_xla::device::element_type;
 use backend_xla::emit::{Cx, Emit, Env};
 use backend_xla::handle::{Bank, Tensor};
-use backend_xla::lower::stablehlo::gather;
 use backend_xla::lower::stablehlo::hlo::{Func, Val, bf16_bits};
 use backend_xla::lower::stablehlo::linear::moe;
-use backend_xla::lower::stablehlo::tuning::{MoePath, Tuning};
+use backend_xla::lower::stablehlo::tuning::Tuning;
 use backend_xla::pack;
 use backend_xla::pjrt::Arg;
 use backend_xla::trace::storage;
@@ -214,37 +213,6 @@ fn pack_codes(q: &[u32], bits: u32) -> Vec<u8> {
         .collect()
 }
 
-fn affine(dtype: Dtype, rows: usize, k: usize, seed: u32) -> HostBank {
-    let (group, bits) = match dtype {
-        Dtype::U4g64 => (64, 4),
-        Dtype::U4g32 => (32, 4),
-        Dtype::U2g32 => (32, 2),
-        Dtype::U8g64 => (64, 8),
-        other => panic!("{other:?}"),
-    };
-    let g = group as usize;
-    let q: Vec<u32> = (0..rows * k).map(|i| hash(i, seed) % (1 << bits)).collect();
-    let scales: Vec<f32> = (0..rows * k / g)
-        .map(|i| round_bf16(0.01 + (hash(i, seed + 1) % 50) as f32 / 1000.0))
-        .collect();
-    let biases: Vec<f32> = (0..rows * k / g)
-        .map(|i| round_bf16((hash(i, seed + 2) % 400) as f32 / 1000.0 - 0.2))
-        .collect();
-    let w = (0..rows * k)
-        .map(|i| scales[i / g] * q[i] as f32 + biases[i / g])
-        .collect();
-    HostBank {
-        w,
-        codes: pack_codes(&q, bits),
-        scales,
-        biases,
-        exps: Vec::new(),
-        dtype,
-        group,
-        bits,
-    }
-}
-
 fn mxfp4(rows: usize, k: usize, seed: u32) -> HostBank {
     let q: Vec<u32> = (0..rows * k).map(|i| hash(i, seed) % 16).collect();
     let exps: Vec<u8> = (0..rows * k / 32)
@@ -309,107 +277,9 @@ impl HostBank {
     }
 }
 
-fn gemm_ref(w: &[f32], n: usize, k: usize, x: &[f32], m: usize) -> Vec<f32> {
-    let mut y = vec![0.0; m * n];
-    for r in 0..m {
-        for c in 0..n {
-            y[r * n + c] = round_bf16((0..k).map(|j| w[c * k + j] * x[r * k + j]).sum());
-        }
-    }
-    y
-}
-
 fn check(got: &[f32], want: &[f32]) {
     let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1.0);
     assert_close(got, want, 0.01 * scale, 1e-2);
-}
-
-#[test]
-fn dense_projections_read_native_codes_and_prescaled_weights() {
-    let (n, k) = (48usize, 256usize);
-    let mut banks: Vec<(HostBank, bool)> = [Dtype::U4g64, Dtype::U4g32, Dtype::U2g32, Dtype::U8g64]
-        .into_iter()
-        .enumerate()
-        .map(|(i, d)| (affine(d, n, k, 10 + i as u32), false))
-        .collect();
-    banks.push((mxfp4(n, k, 20), false));
-    banks.push((mxfp4(n, k, 21), true));
-    // 3 rows run group-batched, 70 decode the weight once.
-    for m in [3usize, 70] {
-        let x = data(m * k, 30 + m as u32);
-        let mut nat = Native::default();
-        let xt = nat.bf16(m as u32, k as u32, &x);
-        let mut outs = Vec::new();
-        for (bank, pre) in &banks {
-            let landed = bank.land(&mut nat, n as u32, *pre);
-            let y = nat.bf16(m as u32, n as u32, &vec![0.0; m * n]);
-            outs.push((landed, y));
-        }
-        let o = outs.clone();
-        if !nat.run(|ctx| {
-            for (bank, y) in &o {
-                backend_xla::lower::linear::quant(ctx, false, xt, *bank, *y)?;
-            }
-            Ok(())
-        }) {
-            return;
-        }
-        for ((bank, _), (_, y)) in banks.iter().zip(&outs) {
-            check(&nat.read(*y), &gemm_ref(&bank.w, n, k, &x, m));
-        }
-    }
-}
-
-#[test]
-fn an_embedding_gathers_native_codes() {
-    let (vocab, width) = (40usize, 128usize);
-    let table = affine(Dtype::U4g64, vocab, width, 40);
-    let ids: Vec<i32> = vec![3, 39, 0, 17, 50];
-    let mut nat = Native::default();
-    let it = nat.add(
-        Dtype::I32,
-        ids.len() as u32,
-        1,
-        ids.iter().flat_map(|i| i.to_le_bytes()).collect(),
-    );
-    let bank = table.land(&mut nat, vocab as u32, false);
-    let y = nat.bf16(
-        ids.len() as u32,
-        width as u32,
-        &vec![0.0; ids.len() * width],
-    );
-    if !nat.run(|ctx| {
-        backend_xla::lower::lower(ctx, |l| {
-            let ids_v = l.read(it)?;
-            let table_v = l.bank(bank)?;
-            let o_y = y;
-            let v =
-                gather::embed_gather_mb_4bit(l.f(), ids_v, table_v, vocab as u32, o_y.landing())?;
-            l.land(o_y, v)
-        })
-    }) {
-        return;
-    }
-    let want: Vec<f32> = ids
-        .iter()
-        .flat_map(|&i| {
-            (0..width).map(move |c| {
-                if (i as usize) < vocab {
-                    i as usize * width + c
-                } else {
-                    usize::MAX
-                }
-            })
-        })
-        .map(|at| {
-            if at == usize::MAX {
-                0.0
-            } else {
-                round_bf16(table.w[at])
-            }
-        })
-        .collect();
-    assert_close(&nat.read(y), &want, 1e-2, 1e-2);
 }
 
 /// `y[p] = W[routes[p]] · x_row(p) (+ bias)`; unrouted rows keep `prev`.
@@ -442,93 +312,6 @@ fn select_ref(
         }
     }
     y
-}
-
-#[test]
-fn routed_banks_read_native_codes_and_prescaled_weights_every_way() {
-    let (e, n, k, t, tk) = (5usize, 24usize, 128usize, 3usize, 2usize);
-    let banks = [
-        (affine(Dtype::U4g64, e * n, k, 50), false),
-        (affine(Dtype::U2g32, e * n, k, 51), false),
-        (mxfp4(e * n, k, 52), false),
-        (mxfp4(e * n, k, 53), true),
-    ];
-    let x = data(t * k, 54);
-    let bias = data(e * n, 55);
-    let mut routes: Vec<i32> = (0..t * tk)
-        .map(|i| (hash(i, 56) % e as u32) as i32)
-        .collect();
-    routes[1] = -1;
-    for path in [MoePath::All, MoePath::Slice, MoePath::Ragged] {
-        let mut nat = Native {
-            tuning: Tuning {
-                moe_path: path,
-                ..Tuning::DEFAULT
-            },
-            ..Native::default()
-        };
-        let xt = nat.bf16(t as u32, k as u32, &x);
-        let rt = nat.add(
-            Dtype::I32,
-            t as u32,
-            tk as u32,
-            routes.iter().flat_map(|r| r.to_le_bytes()).collect(),
-        );
-        let bt = nat.bf16(e as u32, n as u32, &bias);
-        let mut outs = Vec::new();
-        for (bank, pre) in &banks {
-            let landed = bank.land(&mut nat, e as u32, *pre);
-            let y = nat.bf16((t * tk) as u32, n as u32, &vec![7.0; t * tk * n]);
-            outs.push((landed, y));
-        }
-        let o = outs.clone();
-        let ran = nat.run(|ctx| {
-            for (i, (bank, y)) in o.iter().enumerate() {
-                if i % 2 == 0 {
-                    backend_xla::lower::lower(ctx, |l| {
-                        let x_v = l.read(xt)?;
-                        let routes_v = l.read(rt)?;
-                        let y_v = l.read(*y)?;
-                        let bank_v = l.bank(*bank)?;
-                        let o_y = *y;
-                        let tuning = l.tuning();
-                        let v =
-                            moe::matmul_select_quant(l.f(), x_v, bank_v, routes_v, y_v, tuning)?;
-                        l.land(o_y, v)
-                    })?;
-                } else {
-                    backend_xla::lower::lower(ctx, |l| {
-                        let x_v = l.read(xt)?;
-                        let routes_v = l.read(rt)?;
-                        let bias_v = l.read(bt)?;
-                        let y_v = l.read(*y)?;
-                        let bank_v = l.bank(*bank)?;
-                        let o_y = *y;
-                        let tuning = l.tuning();
-                        let v = moe::matmul_select_bias(
-                            l.f(),
-                            x_v,
-                            bank_v,
-                            bias_v,
-                            routes_v,
-                            y_v,
-                            tuning,
-                        )?;
-                        l.land(o_y, v)
-                    })?;
-                }
-            }
-            Ok(())
-        });
-        if !ran {
-            return;
-        }
-        for (i, ((bank, _), (_, y))) in banks.iter().zip(&outs).enumerate() {
-            let b = (i % 2 == 1).then_some(&bias[..]);
-            let want = select_ref(&bank.w, e, n, k, &x, &routes, tk, b, 7.0);
-            check(&nat.read(*y), &want);
-        }
-    }
 }
 
 /// mxfp4 codes as landed (`f4E2M1FN`, their exponent bytes beside them) run

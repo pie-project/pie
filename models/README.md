@@ -1,74 +1,40 @@
 # Models
 
-Each `.poem` file (or directory of `.poem` files) here is a model package,
-written in Starlark against [`crates/poem`](../crates/poem). Shared helpers
-live in [`lib/`](lib) and are loaded as `//lib/…`.
+Each `.poem` file here is a model family, written in Starlark against
+[`crates/poem`](../crates/poem). Shared helpers are in [`lib/`](lib). How a
+release's checkpoint maps onto a family is in
+[`importers/<family>.poem`](../importers). A model states no chat format; its
+[driver](../drivers/README.md) does.
 
-| Entry | Purpose |
+A family defines:
+
+| Name | Purpose |
 |---|---|
-| `MODELS`, `PUBLISHED` | Model metadata (`template`, `tokenizer`, parts, drafters, declarative `schema(...)` serving recipes), and published draft heads |
-| `declare(id, deploy)` | Weights (`linear`, `embed`, `expert_bank`, `weight`), composable `module(s, forward)` blocks, and `state(shape, dtype)` declarations; each field's path (`layers.3.attn.q`, `layers.3.attn.kv`) names its parameter/state in the trace |
-| `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
-| `forward(m, inputs)` | The traced forward pass; calls declared `module`s and hands each `state(...)` handle to the ops that read and write it |
-| `CHECKPOINTS` / `checkpoints(m)` | Declarative `checkpoint(...)` weight mappings from external formats (HuggingFace, ModelOpt, GGUF, diffusers) onto declared model paths |
+| `def model(size = ..., ...)` | The program its arguments name (`--arch qwen3.poem -a size=8b`; `[model] arch` and `args`) |
+| `def config(size = ..., ...)` | The dimensions `model` is built from; `-a hidden=256` overrides one field of the size |
+| `SIZES` | Each size's dimensions, by the name `-a size=` gives it (`0p6b`, `v4p1_flash`: `p` for a point) |
+| `TOKENIZER` | The tokenizer and its special tokens |
+| `media.image(...)` | How the host resizes and patches pictures (vision models) |
+| `precisions(target)` | Weight dtypes per group for an import to `target` |
 
-Deployments follow the naming convention
-`{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-yarn{f}][-tap.{key}][-tp{n}]`.
-Quantized checkpoint formats (block FP8, per-channel FP8, MXFP8, NVFP4) are
-decoded by `//pie/codec.poem`.
+## Where Pie looks
 
-## Tokenizers, templates, and media
+- `share/pie/models` beside the executable, or this directory in a checkout.
+- `PIE_MODELS_DIR` replaces it.
+- `[runtime] models_dir` (or `ztensor --models-dir`) adds an overlay that
+  overrides or extends it.
 
-No Rust code names a model family:
+## Naming
 
-- `template(format, …)` configures a built-in chat format (`chatml`, `harmony`,
-  `gemma`, `deepseek`, `dots`, `glm`, `kimi`, `kimi3`, `inkling`, `atem`,
-  `mimo`, `minimax`, `hy`, `lines`, `raw`).
-- `tokenizer(markers, pinned, parts)` declares required vocabulary markers and
-  pinned token IDs.
-- `media(id, deploy)` declares how the host resizes and cuts images into RGB
-  patch rows before the forward pass normalizes and positions them.
+`{family}{gen}[_{qualifier}].poem`, lowercase `a-z0-9_`, flat (only `lib/` is
+a subdirectory). Names are stable keys used by `.zt` stamps and overlays.
 
-## Runtime catalog
-
-All packages are embedded at build time and served directly from memory on
-startup with zero disk seeding. When `[runtime] models_dir` is configured (or
-`--models-dir` is passed to offline tools), `.poem` packages in that overlay
-directory override or extend the embedded catalog without rebuilding Pie.
-
-## Package naming
-
-1. **Flat namespace**: Do not group packages into modality/task subdirectories
-   (`llm/`, `vlm/`, `audio/`); express multimodality through package
-   declarations (`parts`, `generative`, etc.). Only `lib/` is a subdirectory
-   under `models/`.
-2. **Topology over marketing**: A package name identifies a shared
-   architecture lineage (`model`/`checkpoints`), not a model size or release
-   edition (which live in `SPECS` `id`s). Treat package names as stable keys
-   used by `.zt` artifact stamps and `[runtime] models_dir` overlays.
-3. **Grammar — `{family}{gen}[_{qualifier}].poem`** (lowercase `a-z`, `0-9`,
-   `_` only):
-   - **Tight binding (family + generation)**: Attach generation digits directly
-     with no `_`, `.`, or `v` (`llama4`, `gemma4`, `deepseek4`, `qwen25`,
-     `qwen35`, `flux2`, `glm5`, `mimo2`).
-   - **Loose binding (`_`)**: Reserve `_` for compound proper nouns
-     (`gpt_oss`, `fish_drama3`, `cohere_transcribe`), letter+digit sub-series
-     (`kimi_k3`, `minimax_m3`, `f5_tts`), and trailing variant/role qualifiers
-     (`_moe`, `_vl`, `_next`).
-   - **Consistent lineage stem**: Siblings in one family share the same stem
-     (`hunyuan4` + `hunyuan3_image`, never `hy4` + `hunyuan_image3`).
-4. **Word order & minimal disambiguation**:
-   - **Family+generation before qualifier**: Always lead with lineage so `ls`
-     groups siblings together (`gemma4_diffusion`, `hunyuan3_image`,
-     `qwen25_vl`, `glm5_next`).
-   - **Zero-suffix default**: Omit `_dense`, `_base`, `_llm` on the default
-     architecture of a generation (`qwen3`, not `qwen3_dense`). Always omit `1`
-     on first-generation packages and start numbering at `2` (`llama` →
-     `llama2`, `flux` → `flux2`, `mistral` → `mistral3`, `inkling` →
-     `inkling2`, `falcon`, `infix`, `whisper`).
-   - **Disambiguate, don't tag**: Never add `_vl`, `_asr`, `_tts`, `_embed`,
-     `_image` as category tags on standalone models (`bert`, `xlm_roberta`,
-     `whisper`, `sdxl`, `gemma4`). Use them only when part of the proper name
-     (`f5_tts`, `nomic_embed`, `z_image`, `paddleocr_vl`) or to separate
-     distinct graphs within the same family/generation (`qwen3` vs `qwen3_vl`
-     vs `qwen3_asr` vs `qwen3_embed`).
+- Generation attaches directly: `llama4`, `qwen25`, `flux2`. No `1` on the
+  first generation (`flux`, `inkling`).
+- `_` only for compound names (`gpt_oss`), letter series (`kimi_k3`), and
+  qualifiers (`_moe`, `_vl`, `_next`).
+- Lineage first, so siblings sort together: `qwen25_vl`, `glm5_next`.
+- No default suffixes (`qwen3`, not `qwen3_dense`), and no category tags
+  unless they separate graphs in one generation (`qwen3` vs `qwen3_vl` vs
+  `qwen3_embed`) or are part of the name (`z_image`).
+- Sizes and editions are `SIZES` keys, not package names.

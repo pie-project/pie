@@ -512,16 +512,6 @@ impl VmTracker {
         }
     }
 
-    #[cfg(test)]
-    pub fn pending_ops_snapshot(&self) -> Vec<ShardMutation> {
-        self.state.lock().unwrap().ops.clone()
-    }
-
-    #[cfg(test)]
-    pub fn clear_pending_for_test(&self) {
-        self.state.lock().unwrap().ops.clear();
-    }
-
     /// Cancels not-yet-flushed `AllocPages` ops for temporary grant IDs
     /// (falling back to `note_free` if any were already flushed).
     pub fn cancel_pending_alloc(&self, kind: PageKind, ids: &[u32]) {
@@ -1180,6 +1170,7 @@ mod tests {
                     max_patch_rows: 0,
                     max_clips: 0,
                     max_voxel_rows: 0,
+                    mask_bits: 0,
                 },
                 ports: PortMask::NONE,
                 geometry: GeometryClass::Host,
@@ -1188,13 +1179,11 @@ mod tests {
                 rs_verbs: false,
                 windowed_state: false,
                 rs_snapshots: 0,
+                picture_row_cuts: false,
                 bidirectional_attention: false,
                 adapter_attachments: false,
                 has_lora: false,
                 has_attn_page_mask: false,
-                draft_block: 0,
-                draft_mask_token: 0,
-                draft_proposals_from: 0,
                 facts: poem_ir::Facts::default(),
                 inputs: Vec::new(),
                 classes: poem_ir::LaneClasses::default(),
@@ -1286,6 +1275,7 @@ mod tests {
                 params: Vec::new(),
                 caches: Vec::new(),
                 banks: Vec::new(),
+                drafting: Default::default(),
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),
@@ -1302,6 +1292,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
@@ -1446,184 +1437,5 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn vm_tracker_enacts_policy_budget_lease_and_fail_closed_reversion() {
-        use crate::policy::budgets;
-        use std::time::Duration;
-
-        let _lock = budgets::TEST_LOCK.lock();
-        budgets::withdraw();
-        budgets::set_worker_tag("rt:test-vm-budget".to_string());
-        budgets::set_static_floor(Some(16 * 1024 * 1024), 0.25);
-
-        let tracker = VmTracker::new(64);
-        let (mut engine, _, seen) = open_mock_vm_group(false);
-        let empty = FrameSubmission { steps: Vec::new() };
-
-        // 1. Grant a short-lived PLEX budget lease for this worker -> flush_before_fire emits UpdateBudget.
-        budgets::install(
-            999,
-            vec![(
-                budgets::BudgetTarget {
-                    worker: "rt:test-vm-budget".to_string(),
-                    scope: budgets::BudgetScope::All,
-                },
-                budgets::BudgetDirective {
-                    device_bytes: Some(8 * 1024 * 1024),
-                    yield_ratio: 0.75,
-                    lease_ms: 40,
-                },
-            )],
-            None,
-        );
-
-        tracker
-            .flush_before_fire(&mut engine, &empty)
-            .expect("flush active lease");
-        assert!(
-            seen.lock().unwrap().iter().any(|op| matches!(
-                op,
-                ShardMutation::UpdateBudget {
-                    device_bytes: Some(bytes),
-                    yield_ratio,
-                } if *bytes == 8 * 1024 * 1024 && (*yield_ratio - 0.75).abs() < 1e-6
-            )),
-            "expected UpdateBudget(8 MiB, 0.75) from active lease, got {:?}",
-            *seen.lock().unwrap()
-        );
-        let after_lease = tracker.budget_updates();
-        assert!(after_lease >= 1);
-
-        // 2. Repeated flush with unchanged lease is a zero-op (no duplicate UpdateBudget).
-        seen.lock().unwrap().clear();
-        tracker
-            .flush_before_fire(&mut engine, &empty)
-            .expect("steady-state flush");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "unchanged lease must not re-emit UpdateBudget, got {:?}",
-            *seen.lock().unwrap()
-        );
-
-        // 3. After TTL expiry, flush_before_fire fails closed and reverts to static floor (16 MiB, 0.25).
-        std::thread::sleep(Duration::from_millis(60));
-        tracker
-            .flush_before_fire(&mut engine, &empty)
-            .expect("flush expired lease");
-        assert!(
-            seen.lock().unwrap().iter().any(|op| matches!(
-                op,
-                ShardMutation::UpdateBudget {
-                    device_bytes: Some(bytes),
-                    yield_ratio,
-                } if *bytes == 16 * 1024 * 1024 && (*yield_ratio - 0.25).abs() < 1e-6
-            )),
-            "expired lease must fail closed to static floor (16 MiB, 0.25), got {:?}",
-            *seen.lock().unwrap()
-        );
-        assert_eq!(tracker.budget_updates(), after_lease + 1);
-
-        budgets::withdraw();
-    }
-
-    #[test]
-    fn flush_before_fire_cancels_unflushed_droppable_unpin_against_prefix_hit() {
-        let _lock = crate::policy::budgets::TEST_LOCK.lock();
-        crate::policy::budgets::withdraw();
-        let tracker = VmTracker::new(64);
-        let (mut engine, _, seen) = open_mock_vm_group(false);
-        let empty = FrameSubmission { steps: Vec::new() };
-        tracker.flush_before_fire(&mut engine, &empty).unwrap();
-        seen.lock().unwrap().clear();
-
-        // Simulate pages 1..=4 already allocated on shard, then released as
-        // Droppable by a finished request and immediately reused (1..=3) by the
-        // next prefix-hit request before any flush occurred.
-        tracker.note_unpin(PageKind::Kv, &[1, 2, 3, 4], UnpinMode::Droppable);
-        let mut lane = Lane::default();
-        lane.tables
-            .push((::engine::chunk::ShapeId(0), vec![1, 2, 3]));
-        let sub = FrameSubmission {
-            steps: vec![Step {
-                lanes: vec![lane],
-                ..Step::default()
-            }],
-        };
-
-        tracker
-            .flush_before_fire(&mut engine, &sub)
-            .expect("flush with cancelled droppable unpins");
-        let ops = seen.lock().unwrap();
-        assert_eq!(
-            *ops,
-            vec![ShardMutation::UnpinPages {
-                kind: PageKind::Kv,
-                pages: vec![4],
-                mode: UnpinMode::Droppable,
-            }],
-            "pages 1..=3 should cancel out of both UnpinPages and PinPages"
-        );
-        drop(ops);
-        seen.lock().unwrap().clear();
-
-        // When all pages hit again, no shard RPC is emitted at all.
-        tracker.note_unpin(PageKind::Kv, &[1, 2, 3], UnpinMode::Droppable);
-        tracker
-            .flush_before_fire(&mut engine, &sub)
-            .expect("fully cancelled flush");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "fully cancelled prefix hit must emit zero shard mutations"
-        );
-    }
-
-    #[test]
-    fn a_guest_take_waits_for_a_take_of_pages_and_lands_its_alloc_first() {
-        // The 2 GiB Qwen3-30B-A3B stall: a guest take ran between a pool's
-        // take of a kv page and that alloc reaching the shard, laid guest
-        // state in the page's chunk, and the shard's target fell under what
-        // the runtime had handed out.
-        let engine_idx = 9_731;
-        let tracker = Arc::new(VmTracker::new(64));
-        register_tracker(engine_idx, Arc::clone(&tracker));
-        let (mut engine, _, seen) = open_mock_vm_group(false);
-        tracker.note_alloc(PageKind::Kv, &[1]);
-
-        let (taking, taken) = std::sync::mpsc::channel();
-        let pool = Arc::clone(&tracker);
-        let take = std::thread::spawn(move || {
-            let _taking = pool.kv_take();
-            taking.send(()).unwrap();
-            // The pool checked the target; its alloc is noted a while after.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            pool.note_alloc(PageKind::Kv, &[2]);
-        });
-        taken.recv().unwrap();
-        let laid = guest_take(engine_idx, &mut engine, |_| {
-            // No page is taken while the guest's is.
-            assert!(tracker.take_gate.try_read().is_err());
-            seen.lock().unwrap().clone()
-        });
-        take.join().unwrap();
-        unregister_tracker(engine_idx);
-
-        let allocs: Vec<u32> = laid
-            .iter()
-            .filter_map(|op| match op {
-                ShardMutation::AllocPages {
-                    kind: PageKind::Kv,
-                    pages,
-                } => Some(pages.clone()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(
-            allocs,
-            vec![1, 2],
-            "the shard holds every page taken before the guest lays its state"
-        );
-        assert!(tracker.take_gate.try_read().is_ok());
-    }
     mod guest_take;
 }

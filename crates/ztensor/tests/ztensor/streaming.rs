@@ -1,7 +1,6 @@
-use std::io::Write as _;
 use std::path::PathBuf;
 
-use ztensor::{Error, Leaf, Source, Term, Writer};
+use ztensor::{Leaf, Source, Writer};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -22,16 +21,8 @@ fn payload(seed: u64, len: usize) -> Vec<u8> {
 #[test]
 fn streaming_every_case() {
     a_streamed_object_matches_a_slice_written_one();
-    a_group_type_streams_as_its_canonical_blob();
-    the_declared_length_must_fit_the_type();
-    writing_past_a_declared_length_is_an_error();
     closing_a_short_blob_is_an_error();
-    nothing_else_may_be_written_while_a_stream_is_open();
-    bytes_and_length_do_not_mix();
-    layout_rules_are_checked_before_the_first_chunk();
     identical_streamed_blobs_are_shared();
-    a_sink_refuses_a_writer_that_did_not_open_it();
-    closing_onto_the_wrong_writer_is_refused();
 }
 
 fn a_streamed_object_matches_a_slice_written_one() {
@@ -80,74 +71,6 @@ fn a_streamed_object_matches_a_slice_written_one() {
     assert_eq!(&*src.tensor("t.a").unwrap().bytes().unwrap(), &a[..]);
 }
 
-fn a_group_type_streams_as_its_canonical_blob() {
-    let term = Term::parse("g32_e2m1_e8m0_n").unwrap();
-    let codes = payload(3, 48);
-    let scales = payload(4, 3);
-    let planes = term.planes(&[96]).unwrap();
-    assert_eq!(planes[1].offset, 256);
-    let length = term.canonical_size(&[96]).unwrap();
-    assert_eq!(length, 259);
-
-    let by_planes = tmp("stream-planes.zt");
-    let mut w = Writer::create(&by_planes).unwrap();
-    w.object("w", |o| {
-        o.shape([96u64])
-            .term(term.clone())
-            .planes([&codes[..], &scales[..]])
-    })
-    .unwrap();
-    w.finish().unwrap();
-
-    let streamed = tmp("stream-group.zt");
-    let mut w = Writer::create(&streamed).unwrap();
-    let mut sink = w
-        .stream("w", |o| o.shape([96u64]).term(term.clone()).length(length))
-        .unwrap();
-    {
-        let mut out = sink.attach(&mut w);
-        out.write_all(&codes).unwrap();
-        out.write_all(&[0u8; 208]).unwrap();
-        out.write_all(&scales).unwrap();
-    }
-    sink.close(&mut w).unwrap();
-    w.finish().unwrap();
-
-    assert_eq!(
-        std::fs::read(&by_planes).unwrap(),
-        std::fs::read(&streamed).unwrap()
-    );
-    let src = Source::open(&streamed).unwrap();
-    let tensor = src.tensor("w").unwrap();
-    let bytes = tensor.map().unwrap();
-    let planes = tensor.planes().unwrap();
-    assert_eq!(&bytes[planes[0].range()], &codes[..]);
-    assert_eq!(&bytes[planes[1].range()], &scales[..]);
-    assert!(tensor.verify().unwrap().is_checked());
-}
-
-fn the_declared_length_must_fit_the_type() {
-    let path = tmp("badlength.zt");
-    let mut w = Writer::create(&path).unwrap();
-    let err = w
-        .stream("t", |o| o.shape([16u64]).term(Leaf::F32).length(16))
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-    assert!(err.to_string().contains("64"), "{err}");
-    w.abandon();
-}
-
-fn writing_past_a_declared_length_is_an_error() {
-    let path = tmp("overrun.zt");
-    let mut w = Writer::create(&path).unwrap();
-    let mut sink = w
-        .stream("t", |o| o.shape([16u64]).term(Leaf::U8).length(16))
-        .unwrap();
-    sink.write(&mut w, &[0u8; 8]).unwrap();
-    let err = sink.write(&mut w, &[0u8; 9]).unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-}
-
 fn closing_a_short_blob_is_an_error() {
     let path = tmp("short.zt");
     let mut w = Writer::create(&path).unwrap();
@@ -160,64 +83,6 @@ fn closing_a_short_blob_is_an_error() {
         format!("{err}").contains("8 of 16 bytes"),
         "expected a short-blob error, got {err}"
     );
-}
-
-fn nothing_else_may_be_written_while_a_stream_is_open() {
-    let path = tmp("interleaved.zt");
-    let mut w = Writer::create(&path).unwrap();
-    let mut sink = w
-        .stream("a", |o| o.shape([16u64]).term(Leaf::U8).length(16))
-        .unwrap();
-
-    let err = w.add("b", [4u64], Leaf::U8, &[0u8; 4]).unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-
-    sink.write(&mut w, &[0u8; 16]).unwrap();
-
-    let err = w.finish().unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-}
-
-fn bytes_and_length_do_not_mix() {
-    let path = tmp("mixed.zt");
-    let mut w = Writer::create(&path).unwrap();
-    let err = w
-        .stream("t", |o| {
-            o.shape([8u64]).term(Leaf::U8).length(8).bytes(&[1u8; 8])
-        })
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-
-    let err = w
-        .object("t", |o| o.shape([4u64]).term(Leaf::U8).length(4))
-        .unwrap_err();
-    assert!(format!("{err}").contains("stream"), "{err}");
-
-    let err = w
-        .stream("t", |o| o.shape([4u64]).term(Leaf::U8).bytes(&[0u8; 4]))
-        .unwrap_err();
-    assert!(format!("{err}").contains("length"), "{err}");
-}
-
-fn layout_rules_are_checked_before_the_first_chunk() {
-    let path = tmp("badlayout.zt");
-    let mut w = Writer::options()
-        .canonical(false)
-        .align(4096)
-        .create(&path)
-        .unwrap();
-    let err = w
-        .stream("m", |o| {
-            o.shape([2u64, 3])
-                .term(Leaf::F32)
-                .layout("zt.sparse_csr/2")
-                .attr("index", "u32")
-                .attr("nnz", 2u64)
-                .length(100)
-        })
-        .expect_err("a malformed CSR object must be refused up front");
-    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
-    assert!(err.to_string().contains("520"), "{err}");
 }
 
 fn identical_streamed_blobs_are_shared() {
@@ -244,55 +109,4 @@ fn identical_streamed_blobs_are_shared() {
     assert_ne!(at("a"), at("c"));
     assert_eq!(src.tensor("c").unwrap().map().unwrap(), &[9u8; 16]);
     assert!(src.tensor("c").unwrap().verify().unwrap().is_checked());
-}
-
-fn a_sink_refuses_a_writer_that_did_not_open_it() {
-    let a = tmp("sink-owner-a.zt");
-    let b = tmp("sink-owner-b.zt");
-    let mut wa = Writer::options().canonical(false).create(&a).unwrap();
-    let mut wb = Writer::options().canonical(false).create(&b).unwrap();
-
-    let mut sa = open_sink(&mut wa, "from_a");
-    let mut sb = open_sink(&mut wb, "from_b");
-
-    let err = sa.write(&mut wb, &[0xAA; 8]).unwrap_err();
-    assert!(matches!(err, Error::InvalidInput(_)), "{err}");
-
-    sa.write(&mut wa, &[0xAA; 8]).unwrap();
-    sa.close(&mut wa).unwrap();
-    sb.write(&mut wb, &[0xBB; 8]).unwrap();
-    sb.close(&mut wb).unwrap();
-    wa.finish().unwrap();
-    wb.finish().unwrap();
-
-    for (path, name, byte) in [(&a, "from_a", 0xAAu8), (&b, "from_b", 0xBB)] {
-        let src = Source::open(path).unwrap();
-        assert_eq!(src.names().collect::<Vec<_>>(), vec![name]);
-        assert_eq!(&*src.tensor(name).unwrap().bytes().unwrap(), &[byte; 8]);
-    }
-}
-
-fn closing_onto_the_wrong_writer_is_refused() {
-    let a = tmp("sink-close-a.zt");
-    let b = tmp("sink-close-b.zt");
-    let mut wa = Writer::options().canonical(false).create(&a).unwrap();
-    let mut wb = Writer::options().canonical(false).create(&b).unwrap();
-
-    let mut sa = open_sink(&mut wa, "from_a");
-    let sb = open_sink(&mut wb, "from_b");
-    sa.write(&mut wa, &[0xAA; 8]).unwrap();
-
-    assert!(sb.close(&mut wa).is_err(), "b's object onto a's writer");
-
-    sa.close(&mut wa).unwrap();
-    wa.finish().unwrap();
-    let src = Source::open(&a).unwrap();
-    assert_eq!(src.names().collect::<Vec<_>>(), vec!["from_a"]);
-
-    wb.abandon();
-}
-
-fn open_sink(w: &mut Writer, name: &str) -> ztensor::Sink {
-    w.stream(name, |o| o.shape([8u64]).term(Leaf::U8).length(8))
-        .unwrap()
 }

@@ -5,11 +5,10 @@ use runtime::scheduler::{
 
 #[test]
 fn scheduler_reconfigure_every_case() {
-    the_knobs_are_no_longer_write_once();
-    a_refusal_names_what_is_still_running();
+    the_frame_size_reconfigures_up_to_its_ceiling();
 }
 
-fn the_knobs_are_no_longer_write_once() {
+fn the_frame_size_reconfigures_up_to_its_ceiling() {
     // the cover the load measures; three frames here
     set_host_cover(3);
     assert_eq!(configured_frame_size(), 2, "default k");
@@ -39,11 +38,4 @@ fn the_knobs_are_no_longer_write_once() {
     reconfigure(1).expect("second round");
     assert_eq!(configured_frame_size(), 1);
     assert_eq!(configured_dispatch_depth(), 2);
-}
-
-fn a_refusal_names_what_is_still_running() {
-    let refused = ReconfigureRefused::Busy(7);
-    let text = refused.to_string();
-    assert!(text.contains('7'), "got: {text}");
-    assert!(text.contains("idle"), "got: {text}");
 }

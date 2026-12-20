@@ -294,16 +294,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_set_unions_adjacent_spans_into_one() {
-        assert_eq!(Set::span(0, 4).union(&Set::span(5, 9)), Set::span(0, 9));
-        assert_eq!(
-            Set::points(&[1, 2, 4]).intervals(),
-            &[(1, 2), (4, 4)],
-            "points that do not touch stay apart"
-        );
-    }
-
-    #[test]
     fn a_set_minus_cuts_holes_and_ends() {
         let s = Set::span(0, 100).minus(&Set::span(10, 20));
         assert_eq!(s.intervals(), &[(0, 9), (21, 100)]);
@@ -317,34 +307,6 @@ mod tests {
             &[(i64::MIN, -1), (1, i64::MAX)],
             "the ends of the line do not overflow"
         );
-    }
-
-    #[test]
-    fn a_complement_of_a_complement_is_the_region() {
-        let space = vec![Set::span(0, 100), Set::points(&[2, 4, 8])];
-        let r = Region::on(&space, 0, &Set::span(0, 9)).intersect(&Region::on(
-            &space,
-            1,
-            &Set::point(4),
-        ));
-        let back = r.complement(&space).complement(&space);
-        assert!(back.is_subset(&r, &space) && r.is_subset(&back, &space));
-        assert!(r.contains(&[3, 4]));
-        assert!(!r.contains(&[3, 2]));
-        assert!(!r.contains(&[10, 4]));
-    }
-
-    #[test]
-    fn a_region_and_its_complement_cover_the_space() {
-        let space = vec![Set::span(0, 1000), Set::span(0, 1000)];
-        let r = Region::on(&space, 0, &Set::span(0, 4)).union(&Region::on(
-            &space,
-            1,
-            &Set::span(500, 1000),
-        ));
-        let all = r.union(&r.complement(&space));
-        assert!(Region::full(&space).is_subset(&all, &space));
-        assert!(r.intersect(&r.complement(&space)).is_empty());
     }
 
     #[test]

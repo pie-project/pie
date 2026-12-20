@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 
 use crate::bpe::BpeTable;
-use crate::loader::{QWEN_SPLIT_REGEX, QWEN2_SPLIT_REGEX};
-use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
+use crate::spec::TokenizerSpec;
+use crate::{AddedToken, Pipeline, Tokenizer};
 
 const NORMAL: i64 = 1;
 const CONTROL: i64 = 3;
@@ -20,7 +20,39 @@ pub struct Tables<'a> {
     pub merges: &'a [String],
 }
 
+/// GGUF names its pre-tokenizer (`tokenizer.ggml.pre`) rather than stating
+/// its pattern, so its tables are read only through a [`TokenizerSpec`].
 pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
+    bail!(
+        "this GGUF names its pre-tokenizer `{}` without stating its pattern; \
+         its tokenizer loads through `Tokenizer::from_spec` with the model's \
+         tokenizer spec",
+        tables.pre.unwrap_or("(none)")
+    )
+}
+
+/// The `tokenizer.ggml.model` this reads: byte-level BPE, whatever
+/// pre-tokenizer `tokenizer.ggml.pre` names.
+const BYTE_LEVEL_BPE: &str = "gpt2";
+
+/// The tables read with the pipeline `spec` states. Only the vocabulary,
+/// merges and token types come from the GGUF; the split and normalization
+/// are the spec's, which also pins the specials, and `tokenizer.ggml.pre`
+/// selects nothing.
+pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokenizer> {
+    ensure!(
+        tables.model == BYTE_LEVEL_BPE,
+        "this GGUF's tokenizer.ggml.model is `{}`; GGUF metadata is read only \
+         as byte-level BPE (`{BYTE_LEVEL_BPE}`); a SentencePiece, unigram or \
+         WordPiece vocabulary is read from a tokenizer.json beside the \
+         checkpoint instead",
+        tables.model
+    );
+    let pipeline = spec.kind.byte_level_pipeline("GGUF")?;
+    read(tables, pipeline)
+}
+
+fn read(tables: &Tables, pipeline: Pipeline) -> Result<Tokenizer> {
     ensure!(
         !tables.tokens.is_empty(),
         "this GGUF carries no tokenizer.ggml.tokens"
@@ -32,20 +64,17 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
         tables.token_types.len(),
         tables.tokens.len()
     );
-    ensure!(
-        tables.model == "gpt2",
-        "unsupported tokenizer.ggml.model `{}`; this reads byte-level BPE \
-         (`gpt2`) and refuses the rest rather than compiling a SentencePiece \
-         vocabulary into a byte-level pipeline",
-        tables.model
-    );
-    let pipeline = pipeline_named(tables.pre)?;
 
     let mut vocab = HashMap::with_capacity(tables.tokens.len());
     let mut added = Vec::new();
     let mut trailing_unused = 0usize;
     for (id, (token, kind)) in tables.tokens.iter().zip(tables.token_types).enumerate() {
         let id = u32::try_from(id).expect("a vocabulary that size cannot be indexed");
+        ensure!(
+            trailing_unused == 0 || *kind == UNUSED,
+            "token {id} ({token:?}) follows an unused token; only the padding \
+             at the end of tokenizer.ggml.tokens may be unused"
+        );
         match *kind {
             NORMAL => {
                 ensure!(
@@ -60,6 +89,7 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
                 special: *kind == CONTROL,
                 lstrip: false,
                 rstrip: false,
+                text: false,
             }),
             other => bail!(
                 "token {id} ({token:?}) has ggml token type {other}, which \
@@ -94,33 +124,4 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
     }
 
     Tokenizer::new(bpe, pipeline, added)
-}
-
-fn pipeline_named(pre: Option<&str>) -> Result<Pipeline> {
-    let pre = pre.unwrap_or_default();
-    let (pattern, nfc) = match pre {
-        "qwen2" => (QWEN2_SPLIT_REGEX, true),
-        "qwen35" => (QWEN_SPLIT_REGEX, true),
-        "" => bail!(
-            "this GGUF names no tokenizer.ggml.pre, so its pre-tokenizer is \
-             not recoverable -- llama.cpp writes the name of a hard-coded \
-             splitter rather than its pattern"
-        ),
-        other => bail!(
-            "unknown tokenizer.ggml.pre `{other}`; the pattern it stands for \
-             is not in the file, and defaulting would silently pick a \
-             different model's splitter"
-        ),
-    };
-    Ok(Pipeline::ByteLevelRegex {
-        nfc,
-        collapse_whitespace: false,
-        lowercase: false,
-        splitters: vec![Splitter {
-            regex: fancy_regex::Regex::new(pattern)?,
-            keep_gaps: true,
-        }],
-        bpe_mode: BpeMode::Merge,
-        end_of_word_suffix: None,
-    })
 }

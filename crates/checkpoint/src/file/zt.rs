@@ -5,19 +5,34 @@ use ztensor::{Plane, Source, Tensor, Term};
 
 use crate::error::Error;
 use crate::file::{Attribute, Attributes, File, Metadata, RawTensor, TokenizerTables};
-use crate::term::{
-    MMA_TILED, dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical,
-};
+use crate::term::{dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical};
 use crate::types::{Axis, CheckpointFormat, DType, Encoding, FileId, QuantSpec, TensorId};
 
 fn index(path: &Path) -> Result<Source, Error> {
     if ztensor::memfs::is_mounted(path) {
         return Source::open(path).map_err(Error::from);
     }
-    ztensor_compat::index(path).map_err(Error::from)
+    #[cfg(feature = "import")]
+    return ztensor_compat::index(path).map_err(Error::from);
+    #[cfg(not(feature = "import"))]
+    native(path)
+}
+
+/// The `.zt` at `path`: what a build without `import` reads, refusing any
+/// other format with the command that converts it.
+#[cfg(not(feature = "import"))]
+pub(crate) fn native(path: &Path) -> Result<Source, Error> {
+    if path.extension().is_some_and(|e| e == "zt") {
+        return Source::open(path).map_err(Error::from);
+    }
+    Err(Error::Unsupported(format!(
+        "{} is not a `.zt`; this build reads `.zt` alone: convert it with `ztensor import`",
+        path.display()
+    )))
 }
 
 fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
+    #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
         return ztensor_compat::index_all(paths).map_err(Error::from);
     }
@@ -209,6 +224,7 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 tensor.name()
             ))
         })?;
+        let profile = ztensor::vocab::profile_in(tensor.attributes()).map(str::to_string);
         for plane in planes_of(&tensor)? {
             let id = TensorId(u32::try_from(tensors.len()).map_err(|_| {
                 Error::Checkpoint("checkpoint has more tensors than a tensor id holds".into())
@@ -221,6 +237,8 @@ pub fn describe(source: &Source) -> Result<Metadata, Error> {
                 span_bytes: plane.len,
                 shape: plane.shape,
                 encoding: plane.encoding,
+                profile: profile.clone(),
+                factors: plane.factors,
             });
         }
     }
@@ -233,6 +251,8 @@ struct PlaneRead {
     len: u64,
     shape: Vec<i64>,
     encoding: Encoding,
+    /// The plane holding its block factors, as its object's type states.
+    factors: Option<String>,
 }
 
 fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
@@ -248,7 +268,7 @@ fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
             .collect()
     };
     match (tensor.layout(), tensor.term()) {
-        (None | Some(MMA_TILED), Some(term)) => {
+        (None, Some(term)) => {
             let planes = term.planes(tensor.shape()).map_err(Error::from)?;
             canonical(name, term, &planes, signed)
         }
@@ -279,6 +299,7 @@ fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
                 len: tensor.nbytes(),
                 shape: signed(tensor.shape())?,
                 encoding: Encoding::Quant(spec),
+                factors: None,
             }])
         }
         (None, None) => Err(Error::Checkpoint(format!("{name}: no type and no layout"))),
@@ -292,15 +313,22 @@ fn canonical(
     signed: impl Fn(&[u64]) -> Result<Vec<i64>, Error>,
 ) -> Result<Vec<PlaneRead>, Error> {
     let mut out = Vec::with_capacity(planes.len());
+    // Codes no quantization decodes are scaled by the gain plane beside
+    // them, as the type states: block FP8's factors or exponents.
+    let gain = planes
+        .iter()
+        .any(|plane| plane.path == "gain")
+        .then(|| plane_name(name, "gain"));
     for plane in planes {
-        let encoding = match plane.path.as_str() {
-            "code" => {
-                let mut spec = spec_of_canonical(term).ok_or_else(|| {
-                    Error::Unsupported(format!(
-                        "{name}: type `{term}` names no quantization this loader decodes \
-                         out of separate planes"
-                    ))
-                })?;
+        // A format no quantization decodes (block FP8: plain e4m3 codes,
+        // their scales beside them) is read plane by plane, each its own
+        // elements.
+        let spec = match plane.path.as_str() {
+            "code" => spec_of_canonical(term),
+            _ => None,
+        };
+        let encoding = match spec {
+            Some(mut spec) => {
                 spec.channel_axis = plane
                     .shape
                     .len()
@@ -309,12 +337,16 @@ fn canonical(
                     .map(Axis);
                 Encoding::Quant(spec)
             }
-            _ => Encoding::Raw(dtype_of_leaf(plane.leaf).ok_or_else(|| {
+            None => Encoding::Raw(dtype_of_leaf(plane.leaf).ok_or_else(|| {
                 Error::Unsupported(format!(
                     "{name}: plane {:?} holds `{}`, which has no device representation",
                     plane.path, plane.leaf
                 ))
             })?),
+        };
+        let factors = match (&encoding, plane.path.as_str()) {
+            (Encoding::Raw(_), "code") => gain.clone(),
+            _ => None,
         };
         out.push(PlaneRead {
             name: plane_name(name, &plane.path),
@@ -322,6 +354,7 @@ fn canonical(
             len: plane.len,
             shape: signed(&plane.shape)?,
             encoding,
+            factors,
         });
     }
     Ok(out)
@@ -338,6 +371,53 @@ fn checkpoint_format(label: &str) -> CheckpointFormat {
         "onnx" => CheckpointFormat::Onnx,
         _ => CheckpointFormat::Unknown,
     }
+}
+
+/// The plane `name` of `src`, its encoding and shape: an object of that
+/// name, else the plane of an object its name is one of (`w.scales`, the
+/// scales of `w`); none where `src` holds neither.
+pub fn plane_in(src: &ztensor::Source, name: &str) -> Option<Result<(Encoding, Vec<i64>), Error>> {
+    let read = |object: &str| {
+        let tensor = src.get(object)?;
+        match planes_of(&tensor) {
+            Ok(planes) => planes
+                .into_iter()
+                .find(|plane| plane.name == name)
+                .map(|plane| Ok((plane.encoding, plane.shape))),
+            Err(why) => Some(Err(why)),
+        }
+    };
+    std::iter::once(name.to_string())
+        .chain(
+            crate::term::plane_of(name)
+                .into_iter()
+                .map(|(object, _)| object),
+        )
+        .find_map(|object| read(&object))
+}
+
+/// The block factors of the plane `name` of `src`, where a `.zt` holds the
+/// object it is a plane of: the plane that object's type states scales it
+/// (a block-FP8 group's gain), else none. `None` where no `.zt` object
+/// holds `name`: a release's tensor, whose factors its import states.
+pub fn typed_factors(src: &ztensor::Source, name: &str) -> Option<Option<String>> {
+    let read = |object: &str| {
+        let tensor = src.get(object)?;
+        let at = tensor.locate().ok()?;
+        if src.stores().get(at.store.0 as usize)?.format() != "zt" {
+            return None;
+        }
+        let planes = planes_of(&tensor).ok()?;
+        let plane = planes.into_iter().find(|plane| plane.name == name)?;
+        Some(plane.factors)
+    };
+    std::iter::once(name.to_string())
+        .chain(
+            crate::term::plane_of(name)
+                .into_iter()
+                .map(|(object, _)| object),
+        )
+        .find_map(|object| read(&object))
 }
 
 pub fn encoding_of(tensor: &Tensor<'_>) -> Result<Encoding, Error> {

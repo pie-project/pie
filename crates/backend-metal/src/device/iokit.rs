@@ -91,7 +91,9 @@ pub(crate) fn gpu_cores() -> Option<u32> {
     }
 }
 
-/// System GPU memory in use, including this process.
+/// The system memory every process on the GPU has in use, this one's
+/// included, in bytes (`PerformanceStatistics`' `In use system memory`), or
+/// `None` when the registry does not say.
 pub(crate) fn gpu_system_in_use() -> Option<u64> {
     // SAFETY: as in `gpu_cores`; the statistics dictionary and every key
     // created here are released here, and the value read from the

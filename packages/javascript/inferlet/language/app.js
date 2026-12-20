@@ -24,10 +24,9 @@ import * as witWorkingSet from 'pie:inferlet/working-set@0.3.0';
 import * as witChannel from 'pie:inferlet/channel@0.3.0';
 import * as witForward from 'pie:inferlet/forward@0.3.0';
 import * as witGrammar from 'pie:inferlet/grammar@0.3.0';
-import * as witChat from 'pie:inferlet/chat@0.3.0';
-import * as witTools from 'pie:inferlet/tools@0.3.0';
-import * as witReasoning from 'pie:inferlet/reasoning@0.3.0';
 import * as witMedia from 'pie:inferlet/media@0.3.0';
+import * as witFrames from 'pie:inferlet/frames@0.3.0';
+import * as witBlob from 'pie:inferlet/blob@0.3.0';
 import * as witSession from 'pie:inferlet/session@0.3.0';
 import * as witSystem from 'pie:inferlet/system@0.3.0';
 
@@ -66,10 +65,9 @@ const HOST = {
   channel: witChannel,
   forward: witForward,
   grammar: witGrammar,
-  chat: witChat,
-  tools: witTools,
-  reasoning: witReasoning,
   media: witMedia,
+  frames: witFrames,
+  blob: witBlob,
   session: witSession,
   system: witSystem,
 };

@@ -8,7 +8,7 @@ public protocol PieTransport: Sendable {
     func close()
 }
 
-/// A `pie serve` gateway at `ws://host:port` (its `/v1/ws` route when the
+/// A `pie serve` gateway at `ws://host:port` (its `/_pie/ws` route when the
 /// URL names no path). `identity` is the `x-pie-identity` header
 /// (`tenant/user`) the gateway requires of a client no edge proxy fronts.
 public final class WebSocketTransport: PieTransport {
@@ -19,7 +19,7 @@ public final class WebSocketTransport: PieTransport {
     public init(url: URL, identity: String? = "default/swift", session: URLSession = .shared) {
         var url = url
         if url.path().trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty {
-            url.append(path: "v1/ws")
+            url.append(path: "_pie/ws")
         }
         var request = URLRequest(url: url)
         request.setValue(identity, forHTTPHeaderField: "x-pie-identity")

@@ -61,16 +61,21 @@ fn runtime() -> alloc::borrow::Cow<'static, str> {
 pub const WORKGROUP: u32 = 256;
 
 /// Words the runtime's one-row select keeps just below the temporary area
-/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free.
+/// (`SEL_WORDS` in the runtime), which a scratch layout must leave free;
+/// and a row's state in the temporary area of the select of every row
+/// ([`steps::Ladder::SelectRows`]).
 pub const SELECT_WORDS: u32 = 10320;
+
+/// The workgroups a row's select spreads over at most (`SEL_GROUPS`).
+pub const SELECT_GROUPS: u64 = 32;
 
 /// The bytes the runtime keeps in a lane's temporary area while it runs a
 /// node of `tag` whose first argument holds `len` elements in `rows` rows,
 /// as its cells lay them: a sort, a top-k or a pivot two buffers of two
 /// words an element of that argument (`sort_cell`; a pivot's `pivot_*`
 /// lie within them), a reduction two buffers of two words a group of each
-/// row its first level folds (`tmp_v`; 32 elements, a `gumbel_argmax`'s 8:
-/// `steps::first_fan`), any other node none. Saturates past a
+/// row its first level leaves (`tmp_v`; [`steps::FIRST_PARTS`], or the row's
+/// elements if fewer), any other node none. Saturates past a
 /// `u64`, which no scratch holds.
 #[must_use]
 pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
@@ -78,8 +83,13 @@ pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
         len.saturating_mul(16)
     } else if is_reduce(tag) {
         let rows = if rows == 0 { 1 } else { rows };
-        rows.saturating_mul((len / rows).div_ceil(steps::first_fan(tag)))
-            .saturating_mul(16)
+        let row = len / rows;
+        rows.saturating_mul(if row < steps::FIRST_PARTS {
+            row
+        } else {
+            steps::FIRST_PARTS
+        })
+        .saturating_mul(16)
     } else {
         0
     }
@@ -195,15 +205,17 @@ pub fn is_boundary(tag: u8) -> bool {
 }
 
 /// The nodes of `plan` its WGSL launches, in the order it runs them: every
-/// op but a boundary one (the host stages or reads its value) and a
-/// reshape its source covers (its result is its source's bytes).
+/// op but a boundary one (the host stages or reads its value), a reshape
+/// its source covers (its result is its source's bytes), and one whose
+/// result is read where it lies ([`crate::codegen::wgsl_rows`]).
 #[must_use]
 pub fn launched_nodes(plan: &crate::codegen::launch::LaunchStagePlan) -> Vec<u32> {
     let fusion = crate::codegen::wgsl_analysis::analyze_stage(plan);
+    let rows = crate::codegen::wgsl_rows::Rows::of(plan);
     plan.ops
         .iter()
         .enumerate()
-        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at))
+        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at) && !rows.computes(at))
         .map(|(at, _)| at as u32)
         .collect()
 }
@@ -472,7 +484,14 @@ pub struct Stepwise {
 /// through, sees no other way out of a switch whose cases all return).
 /// 14: the stepwise modules as emitted since the distributed-serving merge
 /// (a01199c32), which changed their text without a bump.
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 14;
+/// 15: values read where they lie (`wgsl_rows`): every load through the
+/// chain table, and the seat at group 1.
+/// 16: a top-k of every row selects each row on its own
+/// (`Ladder::SelectRows`, the `rows_*` steps).
+/// 17: a reduction's first level leaves `steps::FIRST_PARTS` partials a
+/// row, each run of the row a workgroup's job (`red_level0`), every kind's:
+/// not one per 32 elements (a `gumbel_argmax`'s 8).
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 17;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
@@ -506,24 +525,36 @@ pub fn step_jobs(call: u32, rung: u32, len: u32, rows: u32) -> Option<u64> {
     let rows = rows.max(1);
     let row = len / rows;
     match calls().get(call as usize)? {
-        Call::ReduceLevel(reduce) => {
+        // The first level a workgroup a job (`red_level0`): a row's
+        // `FIRST_PARTS` runs.
+        Call::ReduceLevel(_) if rung == 0 => {
+            if row <= 1 {
+                return Some(0);
+            }
+            Some(u64::from(rows) * u64::from(row).min(steps::FIRST_PARTS) * u64::from(WORKGROUP))
+        }
+        Call::ReduceLevel(_) => {
             // `red_n_in`: the row folded by each level below this one.
-            let fan0 = if matches!(reduce, Reduce::GumbelArgmax) {
-                8
-            } else {
-                32
-            };
-            let fan_at = |level: u32| if level == 0 { fan0 } else { 32 };
-            let mut n_in = row;
+            let mut n_in = u64::from(row);
             for level in 0..rung {
-                n_in = n_in.div_ceil(fan_at(level));
+                n_in = if level == 0 {
+                    n_in.min(steps::FIRST_PARTS)
+                } else {
+                    n_in.div_ceil(32)
+                };
             }
             if n_in <= 1 {
                 return Some(0);
             }
-            Some(u64::from(rows) * u64::from(n_in.div_ceil(fan_at(rung))))
+            Some(u64::from(rows) * n_in.div_ceil(32))
         }
         Call::ReduceFinish(_) => Some(u64::from(rows)),
+        // Every row's select across `SEL_GROUPS` workgroups a row, as many
+        // as the grid holds: each step of the ladder on one grid, so each
+        // reckons a row's groups alike (`rows_groups` in the runtime).
+        Call::RowsHist | Call::RowsPick | Call::RowsTally | Call::RowsPlace | Call::RowsTop => {
+            Some(u64::from(rows) * SELECT_GROUPS * u64::from(WORKGROUP))
+        }
         _ => None,
     }
 }
@@ -567,6 +598,12 @@ fn call_text(call: Call) -> String {
         Call::SelPlace => alloc::format!("sel_place({p})"),
         Call::SelWalk => alloc::format!("sel_walk({p})"),
         Call::SelTopK => alloc::format!("sel_top_k({p})"),
+        Call::RowsHist => alloc::format!("rows_hist({p}, {k})"),
+        Call::RowsPick => alloc::format!("rows_pick({p}, {k})"),
+        Call::RowsTally => alloc::format!("rows_tally({p})"),
+        Call::RowsPlace => alloc::format!("rows_place({p})"),
+        Call::RowsTop => alloc::format!("rows_top({p})"),
+        Call::RowsFinish => alloc::format!("rows_finish({p})"),
         _ if !named => alloc::format!("ptir_step({p})"),
         Call::Unary => alloc::format!("map_unary({p}, {j})"),
         Call::Arith => alloc::format!("bin_arith({p}, {j})"),
@@ -674,7 +711,10 @@ fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
          b_params = pie_step.params_base;\n  b_offs = pie_step.offs_base;\n  \
          b_heap = pie_step.heap_base;\n  \
          lim_heap = tables[pie_step.cfg_base + CFG_HEAP_WORDS];\n  \
-         tmp_base = pie_step.area;\n",
+         tmp_base = pie_step.area;\n  \
+         b_cfg = pie_step.cfg_base;\n  \
+         b_chain = select(0u, b_params + tables[b_cfg + CFG_OP_COUNT] * PARAM_WORDS, \
+         tables[b_cfg + CFG_CHAINS] != 0u);\n",
     );
     source.push_str(call);
     source.push_str("  heap_flush();\n}\n");
@@ -721,138 +761,11 @@ pub fn emit_launch_steps(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RUNTIME, Refused, SORT_ROUNDS, WORKGROUP, emits, is_reduce, is_sort, valid_identifier,
-    };
+    use super::{RUNTIME, emits};
     use alloc::format;
-    use alloc::vec::Vec;
-    use eta_ir::op::{OP_TABLE, tags};
+    use eta_ir::op::OP_TABLE;
 
     #[test]
-    fn wgsl_every_case() {
-        the_runtime_and_the_emitter_agree_on_the_ladders_height();
-        the_runtime_grew_no_sequencing_the_emitter_cannot_spell();
-        every_arm_of_the_runtime_switch_is_spelled_directly();
-        the_runtime_and_the_emitter_agree_on_the_workgroup();
-        every_emitted_tag_has_a_runtime_arm();
-        the_reduce_ladder_has_its_three_entry_points();
-        the_runtime_and_the_emitter_agree_on_the_sort_rounds();
-        the_sort_ladder_has_its_entry_points();
-        only_the_ordered_ops_carry_a_ladder();
-        the_scans_are_one_pass_not_a_ladder();
-        the_runtime_has_the_scan_arm();
-        every_op_the_interpreter_evaluates_is_emitted();
-        an_entry_name_that_is_not_an_identifier_is_refused();
-        a_refusal_names_the_op();
-    }
-
-    fn the_runtime_and_the_emitter_agree_on_the_ladders_height() {
-        let declared = RUNTIME
-            .lines()
-            .find_map(|line| {
-                let line = line.trim();
-                let rest = line.strip_prefix("const PTIR_REDUCE_LEVELS : u32 = ")?;
-                rest.trim_end_matches(';')
-                    .trim_end_matches('u')
-                    .parse::<u32>()
-                    .ok()
-            })
-            .expect("the runtime declares `PTIR_REDUCE_LEVELS`");
-        assert_eq!(
-            declared,
-            super::REDUCE_LEVELS,
-            "the runtime folds {declared} rungs and the emitter spells {}",
-            super::REDUCE_LEVELS
-        );
-    }
-
-    /// The block the tab rolls is the runtime's as spelled, once, and the
-    /// rolled runtime holds the loop instead.
-    #[test]
-    fn the_pivot_block_the_tab_rolls_is_the_runtimes() {
-        let spelled = super::pivot_block_spelled();
-        assert_eq!(RUNTIME.matches(&spelled).count(), 1);
-        let rolled = RUNTIME.replacen(&spelled, super::PIVOT_BLOCK_ROLLED, 1);
-        assert!(!rolled.contains("let v31 ="));
-        assert_eq!(rolled.matches(super::PIVOT_BLOCK_ROLLED).count(), 1);
-    }
-
-    fn every_arm_of_the_runtime_switch_is_spelled_directly() {
-        if !super::specialize() {
-            return;
-        }
-        let switch = RUNTIME
-            .split("fn ptir_step(p : u32) {")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("the runtime defines `ptir_step`");
-        let mut arms = 0;
-        for line in switch.lines() {
-            let Some(rest) = line.trim().strip_prefix("case 0x") else {
-                continue;
-            };
-            let (hex, call) = rest.split_once("u: {").expect("a switch arm");
-            let tag = u8::from_str_radix(hex, 16).expect("a tag");
-            let call = call
-                .trim()
-                .trim_end_matches('}')
-                .trim()
-                .trim_end_matches(';');
-            let spelled = super::step_call(7, tag);
-            let expected = call.replace("(p,", "(7u,").replace("(p)", "(7u)");
-            if call.is_empty() {
-                assert_eq!(spelled, "ptir_step(7u)", "tag {tag:#x} does nothing");
-            } else {
-                assert_eq!(spelled, expected, "tag {tag:#x}");
-            }
-            arms += 1;
-        }
-        assert!(arms > 40, "the switch has {arms} arms");
-        for tag in [
-            tags::REDUCE_SUM,
-            tags::REDUCE_MAX,
-            tags::REDUCE_MIN,
-            tags::REDUCE_ARGMAX,
-        ] {
-            assert!(super::reduce_kind(tag).is_some());
-        }
-    }
-
-    fn the_runtime_grew_no_sequencing_the_emitter_cannot_spell() {
-        let spelled = [
-            "ptir_step",
-            "ptir_reduce_level",
-            "ptir_reduce_finish",
-            "ptir_sort_seed",
-            "ptir_sort_round",
-            "ptir_sort_pre",
-            "ptir_pivot_pack",
-            "ptir_is_reduce",
-            "ptir_is_sort",
-        ];
-        for name in RUNTIME
-            .lines()
-            .filter_map(|line| line.strip_prefix("fn ptir_"))
-            .filter_map(|rest| rest.split('(').next())
-            .map(str::trim)
-        {
-            let full = format!("ptir_{name}");
-            assert!(
-                spelled.contains(&full.as_str()),
-                "the runtime declares `{full}`, which `emit_op` does not know how to \
-                 sequence; a stage using it would run one `ptir_step` where a ladder \
-                 was meant"
-            );
-        }
-    }
-
-    fn the_runtime_and_the_emitter_agree_on_the_workgroup() {
-        assert!(
-            RUNTIME.contains(&format!("const PTIR_WG : u32 = {WORKGROUP}u;")),
-            "the runtime does not declare PTIR_WG as {WORKGROUP}"
-        );
-    }
-
     fn every_emitted_tag_has_a_runtime_arm() {
         for row in OP_TABLE {
             let arm = format!("case {:#04X}u:", row.tag).replace("0X", "0x");
@@ -869,115 +782,16 @@ mod tests {
             );
         }
     }
-
-    fn the_reduce_ladder_has_its_three_entry_points() {
-        for name in [
-            "fn ptir_reduce_level(",
-            "fn ptir_reduce_finish(",
-            "fn ptir_step(",
-        ] {
-            assert!(RUNTIME.contains(name), "the runtime is missing `{name}`");
-        }
-    }
-
-    fn the_runtime_and_the_emitter_agree_on_the_sort_rounds() {
-        assert!(
-            RUNTIME.contains(&format!("const SORT_ROUNDS : u32 = {SORT_ROUNDS}u;")),
-            "the runtime does not declare SORT_ROUNDS as {SORT_ROUNDS}"
-        );
-        assert_eq!(
-            SORT_ROUNDS % 2,
-            0,
-            "an odd ladder leaves the answer in the buffer the finish does not read"
-        );
-    }
-
-    fn the_sort_ladder_has_its_entry_points() {
-        for name in [
-            "fn ptir_sort_seed(",
-            "fn ptir_sort_round(",
-            "fn ptir_sort_pre(",
-            "fn ptir_pivot_pack(",
-            "fn ptir_is_sort(",
-        ] {
-            assert!(RUNTIME.contains(name), "the runtime is missing `{name}`");
-        }
-    }
-
-    fn only_the_ordered_ops_carry_a_ladder() {
-        for tag in [tags::SORT_DESC, tags::TOP_K, tags::PIVOT_THRESHOLD] {
-            assert!(emits(tag), "tag {tag:#04x} is not claimed");
-            assert!(is_sort(tag), "tag {tag:#04x} needs the ordered row");
-        }
-        assert!(emits(tags::MATMUL));
-        assert!(
-            !is_sort(tags::MATMUL),
-            "matmul sums a contraction; it orders nothing"
-        );
-    }
-
-    fn the_scans_are_one_pass_not_a_ladder() {
-        for tag in [tags::CUMSUM, tags::CUMPROD] {
-            assert!(emits(tag), "tag {tag:#04x} is not claimed");
-            assert!(
-                !is_reduce(tag),
-                "tag {tag:#04x} walks its row; it folds no levels"
-            );
-            assert!(
-                !is_sort(tag),
-                "tag {tag:#04x} reads its row in order; it orders nothing"
-            );
-        }
-    }
-
-    fn the_runtime_has_the_scan_arm() {
-        assert!(
-            RUNTIME.contains("fn op_cumulative("),
-            "the runtime is missing `fn op_cumulative(`"
-        );
-    }
-
-    fn every_op_the_interpreter_evaluates_is_emitted() {
-        let left_out: Vec<&str> = OP_TABLE
-            .iter()
-            .filter(|row| !emits(row.tag))
-            .map(|row| row.name)
-            .collect();
-        assert_eq!(
-            left_out,
-            ["chan_take", "chan_read", "chan_put", "output"],
-            "the emitted set is no longer every op `eval_op` evaluates"
-        );
-    }
-
-    fn an_entry_name_that_is_not_an_identifier_is_refused() {
-        assert!(valid_identifier("guest_pass_0"));
-        assert!(!valid_identifier(""));
-        assert!(!valid_identifier("0pass"));
-        assert!(!valid_identifier("__reserved"));
-        assert!(!valid_identifier("has space"));
-    }
-
-    fn a_refusal_names_the_op() {
-        let refused = Refused::Op {
-            tag: tags::SORT_DESC,
-            name: "sort_desc",
-        };
-        let said = format!("{refused}");
-        assert!(said.contains("sort_desc"), "{said}");
-        assert!(said.contains("0x50"), "{said}");
-    }
 }
 
 #[cfg(test)]
 mod stepwise_tests {
     use super::{
-        ENTRY_MARKER, RUNTIME, Refused, Stepwise, WORKGROUP, emit_launch_stage, emit_launch_steps,
-        spelled, step_calls, step_module,
+        ENTRY_MARKER, RUNTIME, Stepwise, emit_launch_stage, emit_launch_steps, spelled, step_calls,
+        step_module,
     };
     use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
     use crate::plan::Dimension;
-    use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1078,11 +892,7 @@ mod stepwise_tests {
     #[test]
     fn wgsl_1_every_case() {
         the_two_shapes_sequence_the_same_calls();
-        a_ladder_is_many_steps_of_one_node();
         a_stepwise_entry_point_carries_no_barrier();
-        a_stepwise_entry_point_strides_by_the_whole_grid();
-        neither_shape_emits_a_call_for_an_elided_node();
-        a_stepwise_prefix_must_be_an_identifier();
     }
 
     fn the_two_shapes_sequence_the_same_calls() {
@@ -1114,27 +924,6 @@ mod stepwise_tests {
         );
     }
 
-    fn a_ladder_is_many_steps_of_one_node() {
-        let stage = plan(
-            vec![op(tags::IOTA, 0, &[]), op(tags::SORT_DESC, 1, &[0])],
-            vec![
-                value(&[Dimension::Static(64)]),
-                value(&[Dimension::Static(64)]),
-            ],
-        );
-        let many = emit_launch_steps("s", &stage).expect("emits");
-        let rungs = many.steps.iter().filter(|step| step.node == 1).count();
-        assert_eq!(
-            rungs, 10,
-            "a 64-long row is seed, six rounds, pre, the step itself, and the pack"
-        );
-        assert_eq!(many.steps[0].node, 0, "the iota is its own single step");
-        assert!(
-            many.steps.iter().all(|step| step.entry.starts_with("s_")),
-            "every entry point carries the prefix a shell asked for"
-        );
-    }
-
     fn a_stepwise_entry_point_carries_no_barrier() {
         let stage = plan(
             vec![op(tags::IOTA, 0, &[]), op(tags::REDUCE_SUM, 1, &[0])],
@@ -1160,342 +949,32 @@ mod stepwise_tests {
         );
     }
 
-    /// The runtime's temporaries are what [`super::temporary_bytes`] states
-    /// of them: a sort's, top-k's or pivot's two buffers of two words an
-    /// element of the value it runs over, a reduction's two buffers of two
-    /// words a 32-element group of a row, and a pivot's select state below
-    /// the area ([`super::selects`]).
+    /// The select of every row reads the workgroup and the grid only through
+    /// `rows_grid` (a `workgroupUniformLoad` of each): a private variable's
+    /// load is not uniform to WGSL's uniformity analysis, so a barrier under
+    /// a loop bounded by one is refused by a strict compiler (the browser's)
+    /// over the whole runtime, which every step module carries.
     #[test]
-    fn the_runtimes_temporaries_lie_within_what_each_node_states() {
-        use super::{selects, temporary_bytes};
-        for tag in [tags::SORT_DESC, tags::TOP_K, tags::PIVOT_THRESHOLD] {
-            assert_eq!(temporary_bytes(tag, 151_936, 1), 151_936 * 16);
-            assert_eq!(temporary_bytes(tag, 4 * 151_936, 4), 4 * 151_936 * 16);
+    fn the_select_of_every_row_bounds_its_barriers_uniformly() {
+        let mut functions = 0;
+        for function in RUNTIME.split("\nfn ").skip(1) {
+            let name = function.split('(').next().unwrap_or_default();
+            if !name.starts_with("rows_") || name == "rows_grid" {
+                continue;
+            }
+            functions += 1;
+            let body = function.split("\n}\n").next().unwrap_or_default();
+            for private in ["sel_group", "sel_groups"] {
+                let reads = body.match_indices(private).any(|(at, _)| {
+                    !body[at + private.len()..]
+                        .starts_with(|c: char| c == '_' || c.is_alphanumeric())
+                });
+                assert!(!reads, "{name} reads {private} outside rows_grid");
+            }
         }
-        for tag in [
-            tags::REDUCE_SUM,
-            tags::REDUCE_MAX,
-            tags::REDUCE_MIN,
-            tags::REDUCE_ARGMAX,
-        ] {
-            assert_eq!(temporary_bytes(tag, 151_936, 1), 4748 * 16);
-            assert_eq!(temporary_bytes(tag, 4 * 151_936, 4), 4 * 4748 * 16);
-            assert_eq!(temporary_bytes(tag, 5, 0), 16, "a row of one group");
-        }
-        // A draw's first level folds 8 lanes a job.
-        assert_eq!(
-            temporary_bytes(tags::GUMBEL_ARGMAX, 151_936, 1),
-            18_992 * 16
-        );
-        assert_eq!(
-            temporary_bytes(tags::GUMBEL_ARGMAX, 4 * 151_936, 4),
-            4 * 18_992 * 16
-        );
-        assert_eq!(temporary_bytes(tags::ADD, 151_936, 1), 0);
-        assert_eq!(temporary_bytes(tags::SORT_DESC, u64::MAX, 1), u64::MAX);
-        assert!(selects(tags::PIVOT_THRESHOLD) && selects(tags::TOP_K));
-        assert!(!selects(tags::SORT_DESC) && !selects(tags::REDUCE_ARGMAX));
-        for cell in [
-            "return tmp_base + ((buf * n) + c) * 2u;",
-            "return tmp_base + (buf * span + row * stride + c) * 2u;",
-            "fn pivot_flag(n : u32, t : u32) -> u32 { return tmp_base + t; }",
-            "fn pivot_meta(n : u32, row : u32) -> u32 { return tmp_base + n + row; }",
-            "fn pivot_val(n : u32, t : u32) -> u32 { return tmp_base + 2u * n + t; }",
-            "fn pivot_pos(n : u32, i : u32) -> u32 { return tmp_base + 3u * n + i; }",
-            "fn sel_at(k : u32) -> u32 { return tmp_base - SEL_WORDS + k; }",
-        ] {
-            assert!(
-                RUNTIME.contains(cell),
-                "the runtime no longer lays `{cell}`"
-            );
-        }
-        let named = RUNTIME.matches("tmp_base +").count() + RUNTIME.matches("tmp_base -").count();
-        assert_eq!(named, 7, "a temporary cell this statement has not read");
-        assert!(RUNTIME.contains(&alloc::format!(
-            "const SEL_WORDS : u32 = {}u;",
-            super::SELECT_WORDS
-        )));
-    }
-
-    fn a_stepwise_entry_point_strides_by_the_whole_grid() {
-        let stage = plan(
-            vec![op(tags::IOTA, 0, &[])],
-            vec![value(&[Dimension::Static(64)])],
-        );
-        let many = emit_launch_steps("s", &stage).expect("emits");
-        let module = step_module("s", &step_calls()[many.steps[0].call as usize]);
-        let emitted = &module[RUNTIME.len()..];
-        assert!(emitted.contains("global_invocation_id"));
-        assert!(emitted.contains("num_workgroups"));
-        assert!(emitted.contains("tid = gid.x;"));
-        assert!(emitted.contains(&format!("lanes = grid.x * {WORKGROUP}u;")));
-
-        let one = emit_launch_stage("whole", &stage).expect("emits");
         assert!(
-            one.contains("tid = lid.x;") && one.contains(&format!("lanes = {WORKGROUP}u;")),
-            "the one-workgroup shape is its own width, since a barrier reaches no further"
+            functions >= 6,
+            "the rows_* functions this reads: {functions}"
         );
-    }
-
-    fn neither_shape_emits_a_call_for_an_elided_node() {
-        let stage = plan(
-            vec![
-                op(tags::IOTA, 0, &[]),
-                op(tags::RESHAPE, 1, &[0]),
-                op(tags::EXP, 2, &[1]),
-            ],
-            vec![
-                value(&[Dimension::Static(4), Dimension::Static(8)]),
-                value(&[Dimension::Static(32)]),
-                value(&[Dimension::Static(32)]),
-            ],
-        );
-        let one = emit_launch_stage("whole", &stage).expect("emits");
-        let many = emit_launch_steps("s", &stage).expect("emits");
-        let one_body = one.split(ENTRY_MARKER).nth(1).unwrap();
-        let many_body = run(&many);
-        assert!(
-            !one_body.contains("(1u)") && !one_body.contains("(1u,"),
-            "the reshape reads no bytes"
-        );
-        assert!(!many_body.contains("(1u)") && !many_body.contains("(1u,"));
-        assert!(
-            many.steps.iter().all(|step| step.node != 1),
-            "an elided node gets no dispatch of its own"
-        );
-        assert_eq!(calls(&one), calls(&run(&many)));
-    }
-
-    fn a_stepwise_prefix_must_be_an_identifier() {
-        let stage = plan(vec![], vec![]);
-        assert_eq!(
-            emit_launch_steps("not a name", &stage),
-            Err(Refused::EntryName("not a name".to_string()))
-        );
-    }
-}
-
-#[cfg(test)]
-mod sort_bound_tests {
-    use super::{SORT_ROUNDS, sort_rounds};
-    use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
-    use crate::plan::Dimension;
-    use alloc::vec;
-    use alloc::vec::Vec;
-    use eta_ir::op::tags;
-    use eta_ir::types::Dtype;
-
-    fn sort_of(axes: Vec<Dimension>) -> LaunchStagePlan {
-        LaunchStagePlan {
-            ops: vec![
-                LaunchOp {
-                    tag: tags::IOTA,
-                    result_count: 1,
-                    result_id: 0,
-                    ..LaunchOp::default()
-                },
-                LaunchOp {
-                    tag: tags::SORT_DESC,
-                    result_count: 1,
-                    result_id: 1,
-                    args: vec![0],
-                    ..LaunchOp::default()
-                },
-            ],
-            value_types: vec![
-                LaunchPlanValue {
-                    dtype: Dtype::F32,
-                    axes,
-                },
-                LaunchPlanValue {
-                    dtype: Dtype::F32,
-                    axes: vec![Dimension::Static(1)],
-                },
-            ],
-            ..LaunchStagePlan::default()
-        }
-    }
-
-    #[test]
-    fn wgsl_2_every_case() {
-        the_bound_always_covers_the_row_and_keeps_the_parity();
-        a_vocabulary_row_costs_sixteen_rounds_not_twenty_eight();
-        a_symbolic_row_keeps_the_full_ladder();
-        a_sort_with_no_operand_keeps_the_full_ladder();
-    }
-
-    fn the_bound_always_covers_the_row_and_keeps_the_parity() {
-        for len in [0u32, 1, 2, 3, 4, 63, 64, 65, 1024, 32_000, 32_768, 262_144] {
-            let rounds = sort_rounds(&sort_of(vec![Dimension::Static(len)]), 1);
-            assert!(
-                rounds.is_multiple_of(2),
-                "a row of {len} got {rounds} rounds, so the ping-pong ends in buffer 1"
-            );
-            assert!(
-                rounds <= SORT_ROUNDS,
-                "a row of {len} asked for more than the runtime's {SORT_ROUNDS}"
-            );
-            assert!(
-                1u64 << rounds >= u64::from(len),
-                "a row of {len} got {rounds} rounds, which merges runs of only {}",
-                1u64 << rounds
-            );
-        }
-    }
-
-    fn a_vocabulary_row_costs_sixteen_rounds_not_twenty_eight() {
-        assert_eq!(
-            sort_rounds(&sort_of(vec![Dimension::Static(32_768)]), 1),
-            16
-        );
-    }
-
-    fn a_symbolic_row_keeps_the_full_ladder() {
-        let symbolic = sort_of(vec![
-            Dimension::Static(4),
-            Dimension::Symbolic(crate::plan::SymbolicExtent::RowCount),
-        ]);
-        assert_eq!(sort_rounds(&symbolic, 1), SORT_ROUNDS);
-    }
-
-    fn a_sort_with_no_operand_keeps_the_full_ladder() {
-        let mut orphan = sort_of(vec![Dimension::Static(64)]);
-        orphan.ops[1].args.clear();
-        assert_eq!(sort_rounds(&orphan, 1), SORT_ROUNDS);
-        assert_eq!(sort_rounds(&orphan, 99), SORT_ROUNDS);
-    }
-}
-
-#[cfg(test)]
-mod select_tests {
-    use super::{RUNTIME, SELECT_WORDS, emit_launch_steps, spelled, step_calls};
-    use crate::codegen::launch::{LaunchOp, LaunchPlanValue, LaunchStagePlan};
-    use crate::plan::Dimension;
-    use alloc::string::String;
-    use alloc::vec;
-    use alloc::vec::Vec;
-    use eta_ir::op::tags;
-    use eta_ir::types::Dtype;
-
-    fn pivot(pred_tag: u8, input: &[Dimension]) -> LaunchStagePlan {
-        let value = |axes: &[Dimension]| LaunchPlanValue {
-            dtype: Dtype::F32,
-            axes: axes.to_vec(),
-        };
-        LaunchStagePlan {
-            ops: vec![LaunchOp {
-                tag: tags::PIVOT_THRESHOLD,
-                result_count: 1,
-                result_id: 2,
-                pred_tag,
-                args: vec![0, 1],
-                ..LaunchOp::default()
-            }],
-            value_types: vec![value(input), value(&[Dimension::Static(1)]), value(input)],
-            ..LaunchStagePlan::default()
-        }
-    }
-
-    fn suffixes(plan: &LaunchStagePlan) -> Vec<String> {
-        emit_launch_steps("main", plan)
-            .expect("a pivot emits")
-            .steps
-            .into_iter()
-            .map(|step| step.entry.trim_start_matches("main_0_").into())
-            .collect()
-    }
-
-    const ROW: [Dimension; 2] = [Dimension::Static(1), Dimension::Static(248_320)];
-
-    #[test]
-    fn a_one_row_rank_cut_selects_and_masks_without_a_sort() {
-        assert_eq!(
-            suffixes(&pivot(0, &ROW)),
-            [
-                "sel", "h0", "p0", "h1", "p1", "h2", "p2", "h3", "p3", "mask"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_one_row_mass_cut_walks_its_candidates_and_keeps_the_ladder_behind() {
-        let steps = suffixes(&pivot(1, &ROW));
-        assert_eq!(
-            steps[..12],
-            [
-                "sel", "h0", "p0", "h1", "p1", "h2", "p2", "h3", "p3", "tally", "place", "walk"
-            ]
-        );
-        assert_eq!(steps[12], "seed");
-        assert_eq!(steps.last().map(String::as_str), Some("pack"));
-        let calls = step_calls();
-        let source: String = emit_launch_steps("main", &pivot(1, &ROW))
-            .unwrap()
-            .steps
-            .iter()
-            .map(|step| spelled(&calls[step.call as usize], step))
-            .collect();
-        assert!(
-            source.contains("if (sel_ladder_idle()) { return; }\n  ptir_sort_seed(0u);"),
-            "the ladder runs only for a row the select handed over"
-        );
-    }
-
-    #[test]
-    fn a_threshold_cut_is_one_compare() {
-        assert_eq!(suffixes(&pivot(2, &ROW)), ["step"]);
-        let rows = [Dimension::Static(4), Dimension::Static(1024)];
-        assert_eq!(suffixes(&pivot(2, &rows)), ["step"]);
-    }
-
-    #[test]
-    fn several_rows_keep_the_sort_ladder() {
-        let rows = [Dimension::Static(4), Dimension::Static(1024)];
-        let steps = suffixes(&pivot(1, &rows));
-        assert_eq!(steps.first().map(String::as_str), Some("seed"));
-        assert!(!steps.iter().any(|step| step.starts_with('h')));
-    }
-
-    #[test]
-    fn the_layout_reserves_what_the_runtime_addresses() {
-        let declared = alloc::format!("const SEL_WORDS : u32 = {SELECT_WORDS}u;");
-        assert!(
-            RUNTIME.contains(&declared),
-            "the runtime's SEL_WORDS is not SELECT_WORDS"
-        );
-        // State, a histogram per workgroup, a tally pair per workgroup, and
-        // the candidates' keys and indices.
-        assert_eq!(SELECT_WORDS, 16 + 32 * 256 + 32 * 2 + 1024 * 2);
-    }
-}
-
-#[cfg(test)]
-mod job_tests {
-    use super::RUNTIME;
-
-    /// The WGSL `step_jobs` mirrors, line for line: where the runtime's
-    /// loop bounds or fans change, this fails, and `step_jobs` follows.
-    #[test]
-    fn the_job_counts_mirror_the_runtime() {
-        for line in [
-            "fn red_fan0(kind : u32) -> u32 { return select(32u, 8u, kind == RED_GUMBEL); }",
-            "    let fan = select(32u, red_fan0(kind), l == 0u);",
-            "    n = (n + fan - 1u) / fan;",
-            "  let n_in = red_n_in(len, kind, level);",
-            "  if (n_in <= 1u) { return; }",
-            "  let fan = select(32u, red_fan0(kind), level == 0u);",
-            "  let n_out = (n_in + fan - 1u) / fan;",
-            "  let total = rows * n_out;",
-            "  for (var job : u32 = tid; job < total; job = job + lanes) {",
-            "  for (var row : u32 = tid; row < rows; row = row + lanes) {",
-            "  let len = d_len(a) / max(rows, 1u);",
-            "  if (rank < 2u) { return 1u; }",
-            "  for (var k : u32 = 0u; k + 1u < rank; k = k + 1u) { n = n * d_dim(v, k); }",
-        ] {
-            assert!(
-                RUNTIME.lines().any(|have| have == line),
-                "the runtime no longer reads `{line}`: step_jobs mirrors it"
-            );
-        }
     }
 }

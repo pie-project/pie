@@ -1,6 +1,6 @@
 //! The SDK's standard sampler: the stage bodies the built-in inferlets'
 //! generation loop runs (`inferlet::sampler`), here so a host can trace the
-//! same programs. The OpenAI penalties over a vocabulary histogram carried
+//! same programs. The presence and frequency penalties over a vocabulary histogram carried
 //! on the device, an optional grammar mask, temperature, then min-p, top-k
 //! and top-p truncation and a Gumbel-max draw; temperature zero is exact
 //! greedy. Asked for logprobs, a step also lands the sampled token's
@@ -199,7 +199,8 @@ pub struct Landed {
 
 /// The channels a step reads beside the logits: its rng, the histogram
 /// (`(counts, present)`) where it penalizes, the grammar mask where it is
-/// guided, and where it lands logprobs (`(values, ids)`).
+/// guided (packed u32 words, a bit a token, or a bool a token), and where it
+/// lands logprobs (`(values, ids)`).
 pub struct Slots {
     pub rng: Channel,
     pub hist: Option<(Channel, Channel)>,
@@ -364,7 +365,11 @@ pub fn sample(
         }
     }
     if let Some(mask) = mask {
-        logits = mask_apply(&logits, mask);
+        logits = if mask.dtype() == dtype::u32 {
+            mask_apply_packed(&logits, mask)
+        } else {
+            mask_apply(&logits, mask)
+        };
     }
     let processed = k.logprobs.is_some() && mode.processed();
     let (token, drawn_from) = match &k.temperature {

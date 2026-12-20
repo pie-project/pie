@@ -354,6 +354,10 @@ pub trait Engine: Send {
         None
     }
 
+    /// The device memory this engine holds now, which a host-pressure
+    /// reading counts as its own, not the system's
+    /// ([`crate::pressure::Source::sample_beside`]); `None` where it cannot
+    /// say.
     fn own_memory_in_use(&self) -> Option<u64> {
         None
     }

@@ -526,7 +526,7 @@ def _rocm_residual_add_bf16(call, dev):
             entry = "pie_gated_residual_add_bf16",
             grid = [call.bucket_rows, 1, 1],
             block = [_hip_block(w), 1, 1],
-            args = [IN("x"), IN("y"), IN("g", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
+            args = [IN("x"), IN("y"), IN_WIDE("g") if has_lanes else IN("g"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y_out"), WINDOW, LIVE_ROWS, w, g_is_f32],
         )
     return launch(
         source = "elemwise_k2.hip",
@@ -1071,7 +1071,7 @@ def _rocm_modulate_bf16(call, dev):
         entry = "pie_modulate_bf16",
         grid = [call.bucket_rows, 1, 1],
         block = [_hip_block(w), 1, 1],
-        args = [IN("x"), IN("m", offset = not has_lanes), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, form, m_f32],
+        args = [IN("x"), IN_WIDE("m") if has_lanes else IN("m"), IN("lane_of_row") if has_lanes else NULL_PTR, OUT("y"), WINDOW, LIVE_ROWS, w, form, m_f32],
     )
 
 kernel(
@@ -1121,7 +1121,7 @@ def _floor_dtype_tag(dt):
         return 5
     return -1
 
-# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, last, yarn)
+# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _rocm_elemwise_rope(call, dev):
     if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
         return None
@@ -1227,7 +1227,7 @@ def _rocm_elemwise_rope(call, dev):
             ],
         )
 
-    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
         if not has_k or call.dtype("k") != dtype.bf16:
             return None
         k_width = call.cols("k")
@@ -1249,7 +1249,11 @@ def _rocm_elemwise_rope(call, dev):
         entry = (
             "::pie::elemwise::rope_mrope"
             if mode == "mrope_interleaved"
-            else ("::pie::elemwise::rope_mrope_blocked" if mode == "mrope_blocked" else "::pie::elemwise::rope_mrope_split")
+            else (
+                "::pie::elemwise::rope_mrope_blocked"
+                if mode == "mrope_blocked"
+                else ("::pie::elemwise::rope_mrope_sections" if mode == "mrope_sections" else "::pie::elemwise::rope_mrope_split")
+            )
         )
         return launch(
             source = "rocm/elemwise/rope_mrope.hip",
@@ -1545,10 +1549,11 @@ def _rocm_elemwise_unary(call, dev):
     n = rows * width
     blocks = min((n + 255) // 256, 65535)
     op = call.attr("op", "")
+    # The rows a token takes: a recorded body's window counts tokens.
+    fan = call.attr("fan", 1)
+    if fan <= 0:
+        return None
     if op == "gelu_tanh":
-        fan = call.attr("fan", 1)
-        if fan <= 0:
-            return None
         return launch(
             source = "rocm/linear/glu.hip",
             entry = "::pie::linear::mlp_act<{}, false, unsigned>".format(t),
@@ -1583,7 +1588,7 @@ def _rocm_elemwise_unary(call, dev):
             IN("x", offset = False),
             OUT("y", offset = False),
             u32_val(n),
-            u32_val(width),
+            u32_val(width * fan),
             WINDOW,
         ],
     )
@@ -1640,7 +1645,8 @@ def _rocm_elemwise_binary(call, dev):
             IN("y", offset = False),
             OUT("z", offset = False),
             u32_val(n),
-            u32_val(width),
+            # A recorded body's window counts tokens, `call.fan` rows each.
+            u32_val(width * call.fan),
             WINDOW,
         ],
     )

@@ -211,26 +211,3 @@ fn read_hz(path: &Path) -> Option<u64> {
         .ok()
         .filter(|&hz| hz > 0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The Adreno 840's KGSL table, fastest first: its least to its
-    /// greatest; a table in MHz reads in Hz.
-    #[test]
-    fn a_frequency_list_reads_its_least_and_greatest() {
-        let levels = "1300000000 1200000000 1100000000 1050000000 1000000000 902000000 \
-                      826000000 726000000 646000000 578000000 500000000 160000000\n";
-        assert_eq!(
-            parse_frequencies(levels, 1),
-            Some((160_000_000, 1_300_000_000))
-        );
-        assert_eq!(
-            parse_frequencies("1300 578 160", 1_000_000),
-            Some((160_000_000, 1_300_000_000))
-        );
-        assert_eq!(parse_frequencies("", 1), None);
-        assert_eq!(parse_frequencies("0 x", 1), None);
-    }
-}

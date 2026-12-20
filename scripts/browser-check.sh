@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 WASM_CRATES=(pie-browser runtime backend-wgpu backend-gpu web-std wasmtime-web
-  checkpoint ztensor ztensor-compat tokenizer grammar chat-template
+  checkpoint ztensor ztensor-compat tokenizer grammar
   pie-poem-ir pie-poem pie-poem-compiler engine shard pie-poem-exec pie-eta-ir pie-eta-dsl eta-compiler
   eta-exec waker ids pie-dtype)
 NATIVE_CRATES=(pie-browser runtime backend-wgpu backend-gpu web-std wasmtime-web)

@@ -78,7 +78,7 @@ fn a_guest_reading_no_plane_is_refused_at_registration() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen3-micro-text", None, 256, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     register(&mut model, "logits").expect("a program reading the load's logits registers");
     let why = register(&mut model, "absent").expect_err("a program reading no plane is refused");
     assert!(

@@ -4,16 +4,15 @@
 // The container bytes the `eta` port encodes are pinned to the Rust
 // encoder's by `eta_goldens.test.ts`.
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
 import * as session from '../session.js';
 import * as chat from '../chat.js';
-import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, chatScript, reasoningScript, sessionSpy } from './stubs.js';
+import { ForwardPassStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -25,10 +24,8 @@ describe('package surface', () => {
       'mask',
       'media',
       'model',
-      'reasoning',
       'session',
       'tokenizer',
-      'tools',
     ]);
   });
 
@@ -45,7 +42,7 @@ describe('package surface', () => {
 describe('model', () => {
   it('reports identity', () => {
     expect(model.name()).toBe('mock-model');
-    expect(model.architecture()).toBe('qwen3_5');
+    expect(model.meta()).toEqual({});
   });
 
   it('reports recurrent state and declared switches', () => {
@@ -64,7 +61,46 @@ describe('model', () => {
   it('exposes diffusion and drafting facts', () => {
     expect(model.lane([['mode', 'denoise']]).inputs.map((i) => i.name)).toEqual(['self_cond_ids']);
     expect(model.draftBlock()).toBeUndefined();
+    expect(model.latent()).toBeUndefined();
+    expect(model.schedule()).toBeUndefined();
     expect(model.runAheadWindow()).toBe(4);
+  });
+
+  it('reads the meta as what it states', () => {
+    const stated = {
+      draft: { depth: 1, block: { rows: 16, mask_token: 7, proposals_from: 1 } },
+      latent: { channels: 32, spatial_compression: 8, temporal_compression: 1, first_frames: 1 },
+      schedule: {
+        kind: 'flow',
+        shift: 3,
+        train_steps: 1000,
+        boundary: 0.875,
+        pinned_sigmas: [1, 0.5],
+        stream_shifts: { video: 12 },
+      },
+    };
+    const meta = vi.spyOn(modelStub, 'meta').mockReturnValue(JSON.stringify(stated));
+    try {
+      expect(model.draftBlock()).toBeUndefined();
+      const switches = vi.spyOn(modelStub, 'switches').mockReturnValue([{ name: 'reading', values: ['trunk', 'draft'] }]);
+      try {
+        expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      } finally {
+        switches.mockRestore();
+      }
+      expect(model.draftDepth()).toBe(1);
+      expect(model.latent()).toEqual({ channels: 32, spatialCompression: 8, temporalCompression: 1, firstFrames: 1 });
+      expect(model.schedule()).toEqual({
+        kind: 'flow',
+        shift: 3,
+        trainSteps: 1000,
+        boundary: 0.875,
+        pinnedSigmas: Float32Array.from([1, 0.5]),
+        streamShifts: [{ lane: 'video', shift: 12 }],
+      });
+    } finally {
+      meta.mockRestore();
+    }
   });
 
   it('reports an output vocab that may exceed the tokenizer vocab', () => {
@@ -101,6 +137,25 @@ describe('tokenizer', () => {
 
   it('returns the split regex', () => {
     expect(tokenizer.splitRegex()).toBe('\\w+');
+  });
+
+  it('is asked for by name', () => {
+    expect(tokenizer.names()).toEqual(['tokenizer', 'tokenizer_2']);
+    expect(tokenizer.get('other')).toBeUndefined();
+    const tok = tokenizer.get('tokenizer_2')!;
+    expect(Array.from(tok.encode('a<eos>'))).toEqual([97, 256]);
+    expect(tok.decode([97, 256])).toBe('a<eos>');
+    expect([tok.tokenId('<eos>'), tok.role('eos'), tok.role('pad')]).toEqual([256, 256, undefined]);
+    expect(tok.tokenBytes([97]).map((b) => Array.from(b))).toEqual([[97]]);
+    expect(Array.from(tok.tokensWithPrefix(Uint8Array.of(97, 98)))).toEqual([97, 98]);
+    expect(Array.from(tok.specialTokens()[0])).toEqual([256]);
+    expect(tok.vocabSize()).toBe(257);
+  });
+
+  it('matches added tokens of a marked run in control alone', () => {
+    const run = [tokenizer.control('<eos>'), tokenizer.data('<eos>')];
+    const ids = tokenizer.get('tokenizer')!.encodeMarked(run);
+    expect(Array.from(ids)).toEqual([256, 60, 101, 111, 115, 62]);
   });
 });
 
@@ -141,89 +196,55 @@ describe('session', () => {
   });
 });
 
-describe('chat fillers', () => {
-  it('returns token sequences', () => {
-    expect(chat.system('s')[0]).toBe(1);
-    expect(chat.user('u')[0]).toBe(3);
-    expect(chat.assistant('a')[0]).toBe(5);
-    expect(Array.from(chat.cue())).toEqual([6]);
-    expect(Array.from(chat.seal())).toEqual([7]);
-    expect(Array.from(chat.stopTokens())).toEqual([8, 9]);
-  });
-
-  it('opens a conversation as the template writes it', () => {
-    expect(Array.from(chat.open('s', ['t1', 't2'], 'medium'))).toEqual([1, 115, 2, 1]);
-    expect(Array.from(chat.systemUser('s', 'u'))).toEqual([1, 115, 0, 0, 3, 117]);
-  });
-});
-
-describe('chat decoder', () => {
+describe('chat formats', () => {
+  const text = (tokens: number[]) => String.fromCharCode(...tokens);
   beforeEach(() => {
-    chatScript.events = [];
+    tokenizers.splice(0, tokenizers.length, 'tokenizer');
+    Object.assign(tokenIds, { '<|eot_id|>': 7, '<|eom_id|>': 8, '<|end_of_text|>': 9 });
+  });
+  afterEach(() => {
+    tokenizers.splice(0, tokenizers.length, 'tokenizer', 'tokenizer_2');
+    for (const key of Object.keys(tokenIds)) delete tokenIds[key];
   });
 
-  const decoder = (events: { tag: string; val?: unknown }[]) => {
-    chatScript.events = events;
-    return new chat.Decoder();
-  };
-
-  it('maps delta and done', () => {
-    const d = decoder([
-      { tag: 'delta', val: 'he' },
-      { tag: 'delta', val: 'llo' },
-      { tag: 'done', val: 'hello' },
-    ]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Delta('he'));
-    expect(d.feed(Uint32Array.from([2]))).toEqual(chat.Event.Delta('llo'));
-    expect(d.feed(Uint32Array.from([3]))).toEqual(chat.Event.Done('hello'));
+  it('resolves a name bare or whole, and lists them for an unknown one', () => {
+    expect(chat.resolve('llama31')).toBe('llama/llama31');
+    expect(chat.resolve('llama/llama31')).toBe('llama/llama31');
+    expect(() => chat.Format.named('qwen9')).toThrow(chat.NAMES.join(', '));
+    expect(() => chat.Format.asked(undefined)).toThrow('llama/llama31');
   });
 
-  it('turns an empty delta into idle', () => {
-    // So callers never need an `if (text)` guard around a Delta branch.
-    const d = decoder([{ tag: 'delta', val: '' }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Idle());
+  it("writes the template's runs, its slots filled", () => {
+    const now = new Date();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const today = `${String(now.getUTCDate()).padStart(2, '0')} ${months[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
+    const prompt = chat.Format.named('llama/llama31').prompt('  Be terse. ', 'Count.\n');
+    expect(text(prompt)).toBe(
+      '<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n' +
+        `Cutting Knowledge Date: December 2023\nToday Date: ${today}\n\n` +
+        'Be terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nCount.<|eot_id|>' +
+        '<|start_header_id|>assistant<|end_header_id|>\n\n',
+    );
   });
 
-  it('surfaces interrupt raw', () => {
-    const d = decoder([{ tag: 'interrupt', val: 42 }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Interrupt(42));
+  it('writes today where a template dates its prompt', () => {
+    const now = new Date();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const today = `${String(now.getUTCDate()).padStart(2, '0')} ${months[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
+    expect(text(chat.Format.named('llama/llama32').prompt(undefined, 'hi'))).toContain(`Today Date: ${today}\n`);
   });
 
-  it('forwards tokens and resets to the host decoder', () => {
-    const d = decoder([{ tag: 'delta', val: 'x' }]);
-    d.feed(Uint32Array.from([7, 8]));
-    expect(chatScript.last!.fed).toEqual([[7, 8]]);
-    d.reset();
-    expect(chatScript.last!.resets).toBe(1);
-  });
-});
-
-describe('reasoning decoder', () => {
-  beforeEach(() => {
-    reasoningScript.events = [];
+  it("answers the model's stop tokens for the format's literals", () => {
+    const fmt = chat.Format.named('llama/llama31');
+    expect(fmt.stopTokens()).toEqual([7, 8, 9]);
+    expect(fmt.isStop(7)).toBe(true);
+    expect(fmt.isStop(1)).toBe(false);
+    expect(() => chat.Format.named('gemma/gemma3').stopTokens()).toThrow("not this model's format");
   });
 
-  const decoder = (events: { tag: string; val?: unknown }[]) => {
-    reasoningScript.events = events;
-    return new reasoning.Decoder();
-  };
-
-  it('maps start, delta and complete', () => {
-    const d = decoder([
-      { tag: 'start' },
-      { tag: 'delta', val: 'think' },
-      { tag: 'complete', val: 'think' },
-    ]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Start());
-    expect(d.feed(Uint32Array.from([2]))).toEqual(reasoning.Event.Delta('think'));
-    // The WIT case is `complete`; the inferlet library calls it `End`. The rename is the
-    // reason this mapping is worth pinning.
-    expect(d.feed(Uint32Array.from([3]))).toEqual(reasoning.Event.End('think'));
-  });
-
-  it('turns an empty delta into idle', () => {
-    const d = decoder([{ tag: 'delta', val: '' }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Idle());
+  it('refuses what the template refuses', () => {
+    expect(() => chat.Format.named('gemma/gemma2').prompt('s', 'u')).toThrow('System role not supported');
+    expect(chat.Format.named('gemma/gemma2').prompt(undefined, 'u').length).toBeGreaterThan(0);
   });
 });
 

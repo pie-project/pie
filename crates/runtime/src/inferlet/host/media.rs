@@ -1,9 +1,10 @@
 pub mod decode;
 
+use super::blob::Blob;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use anyhow::Result;
-use media::front::{Budget, EncodedSpan, Fault, Rgb8};
+use media::front::{EncodedSpan, Fault, Rgb8};
 use std::sync::Arc;
 use wasmtime::component::Resource;
 use wasmtime_wasi::WasiView;
@@ -13,19 +14,134 @@ pub struct Image {
     pub span: Arc<EncodedSpan>,
 }
 
-pub struct Video {
-    pub frames: Vec<Image>,
-    pub timestamps: Vec<f32>,
-}
-
-#[derive(Clone)]
+/// A clip as its model hears it: its log-mel, `[mels][frames]` row-major.
+#[derive(Clone, Debug)]
 pub struct Audio {
-    pub span: Arc<EncodedSpan>,
+    pub mel: Arc<Vec<f32>>,
+    pub mels: u32,
+    pub frames: u32,
+    pub seconds: f64,
 }
 
-/// A still `rgb` as this model reads it under `budget`: framed by the
-/// package, cut, and spelled.
-fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
+/// The log-mel the bound model hears, as its program's `meta.audio` states
+/// it: `{"rate", "mels", "n_fft", "hop"}`.
+fn hearing() -> Result<media::mel::Spec, String> {
+    let m = crate::model::model();
+    let none = || {
+        Fault::NoAudioFrontEnd {
+            model: m.name().to_string(),
+        }
+        .to_string()
+    };
+    let meta: serde_json::Value = serde_json::from_str(m.meta()).map_err(|_| none())?;
+    let audio = meta.get("audio").ok_or_else(none)?;
+    let figure = |key: &str| {
+        audio
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("the model's `meta.audio` states no `{key}`"))
+    };
+    Ok(media::mel::Spec {
+        rate: u32::try_from(figure("rate")?).map_err(|e| e.to_string())?,
+        mels: figure("mels")? as usize,
+        n_fft: figure("n_fft")? as usize,
+        hop: figure("hop")? as usize,
+    })
+}
+
+/// `bytes`, a WAV file, as `spec` hears it.
+pub fn hear(bytes: &[u8], spec: media::mel::Spec) -> Result<Audio, String> {
+    let samples = media::clip::wav(bytes, spec.rate).map_err(|f| f.to_string())?;
+    let (mel, frames) = media::mel::log_mel(&samples, spec);
+    if frames == 0 {
+        return Err(Fault::Empty(format!(
+            "the clip's {} samples are shorter than one frame of {}",
+            samples.len(),
+            spec.hop
+        ))
+        .to_string());
+    }
+    Ok(Audio {
+        mel: Arc::new(mel),
+        mels: spec.mels as u32,
+        frames: frames as u32,
+        seconds: samples.len() as f64 / f64::from(spec.rate),
+    })
+}
+
+impl Audio {
+    /// `count` runs of `len` frames from `start`, each `[mels][len]`
+    /// row-major, one after the next: the cell `to-channel` puts.
+    pub fn runs(&self, start: u32, len: u32, count: u32) -> Result<Vec<f32>, String> {
+        let (start, len, count) = (start as usize, len as usize, count as usize);
+        let frames = self.frames as usize;
+        if len == 0 || count == 0 || start + len * count > frames {
+            return Err(format!(
+                "audio.to-channel: {count} runs of {len} frames from {start} are no part of the clip's {frames}"
+            ));
+        }
+        let mut out = Vec::with_capacity(count * self.mels as usize * len);
+        for c in 0..count {
+            for m in 0..self.mels as usize {
+                let at = m * frames + start + c * len;
+                out.extend_from_slice(&self.mel[at..at + len]);
+            }
+        }
+        Ok(out)
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> Vec<u8> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"pie:media-audio:v1");
+        h.update(&self.mels.to_le_bytes());
+        h.update(&self.frames.to_le_bytes());
+        for v in self.mel.iter() {
+            h.update(&v.to_le_bytes());
+        }
+        h.finalize().as_bytes().to_vec()
+    }
+}
+
+/// The most blocks one picture may carry on engine 0: its patch limit over
+/// a block's patches and, where no fire may hold part of a picture, its
+/// widest fire; 0 when nothing bounds it.
+///
+/// # Errors
+///
+/// A patch limit under one block's patches: no picture fits.
+pub(crate) fn picture_blocks() -> Result<u32, String> {
+    let m = crate::model::model();
+    let (Some(spec), Ok(engine)) = (m.image(), crate::engine::get_spec(0)) else {
+        return Ok(0);
+    };
+    let limits = engine.limits;
+    let per_block = (spec.block * spec.block).max(1) as usize;
+    let patches = match limits.max_patch_rows {
+        0 => usize::MAX,
+        rows if rows < per_block => {
+            return Err(format!(
+                "no picture fits this engine: one block of {per_block} patches is more than \
+                 its limit of {rows} patches a forward step"
+            ));
+        }
+        rows => rows / per_block,
+    };
+    let split = engine.picture_row_cuts && m.splits_picture_rows();
+    let fire = match limits.max_forward_tokens {
+        0 => usize::MAX,
+        _ if split => usize::MAX,
+        tokens => tokens,
+    };
+    Ok(match patches.min(fire) {
+        usize::MAX => 0,
+        blocks => u32::try_from(blocks).unwrap_or(u32::MAX),
+    })
+}
+
+/// A still `rgb` cut as this model cuts it, at the size it arrives.
+fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
     let m = crate::model::model();
     let Some(spec) = m.image() else {
         return Err(Fault::NoVisionFrontEnd {
@@ -33,128 +149,16 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
-    let mut framed = m
-        .frame(rgb.h, rgb.w, budget.word())
-        .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
-    if let Ok(engine) = crate::engine::get_spec(0)
-        && engine.kind == "metal"
-    {
-        let step = if m.splits_picture_rows() {
-            0
-        } else {
-            engine.limits.max_forward_tokens
-        };
-        // The model's smallest reading of this picture: its video-frame framing,
-        // unless its framing ignores the budget word and so states none.
-        let least = || {
-            let frame = |budget: Budget| {
-                m.frame(rgb.h, rgb.w, budget.word())
-                    .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())
-            };
-            let small = frame(Budget::VideoFrame)?;
-            Ok((small != frame(Budget::Still)?).then_some(small))
-        };
-        framed = fit_picture(framed, spec, engine.limits.max_patch_rows, step, least)?;
-    }
-    let image = media::front::Image {
+    picture_blocks()?;
+    media::front::Image {
         patch: spec.patch,
         block: spec.block,
         mrope: spec.mrope,
-    };
-    let mut span = image
-        .encode(rgb, framed, decode::resize_exact)
-        .map_err(|fault| fault.to_string())?;
-    spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
-    Ok(span)
-}
-
-/// Shrink a framed picture by whole blocks until its patches fit
-/// `max_patch_rows` and, for a picture read in one forward step, its
-/// placeholder rows (one a block) fit `step` (each 0: no limit). A picture
-/// shrunk to fit a step is kept at or above `least`, the model's smallest
-/// reading, or refused when that does not fit.
-fn fit_picture(
-    framed: (u32, u32),
-    spec: &poem::star::ImageSpec,
-    max_patch_rows: usize,
-    step: usize,
-    least: impl FnOnce() -> Result<Option<(u32, u32)>, String>,
-) -> Result<(u32, u32), String> {
-    let blocks = |limit: usize, per_block: u32| match limit {
-        0 => u32::MAX,
-        _ => u32::try_from(limit / per_block as usize).unwrap_or(u32::MAX),
-    };
-    let patches_per_block = spec.block * spec.block;
-    let limit = blocks(max_patch_rows, patches_per_block).min(blocks(step, 1));
-    if limit == 0 {
-        return Err(format!(
-            "no picture fits this engine: one block of {patches_per_block} patches is more than its \
-             limit of {max_patch_rows} patches a forward step"
-        ));
+        row_end: spec.row_end,
+        end: spec.end,
     }
-    let edge = spec.patch * spec.block;
-    let fitted = fit_frame(framed, edge, limit);
-    if step > 0
-        && fitted != framed
-        && let Some((h, w)) = least()?
-    {
-        let rows = (h / edge) * (w / edge);
-        if (fitted.0 / edge) * (fitted.1 / edge) < rows {
-            if rows <= limit {
-                return Ok((h, w));
-            }
-            return Err(format!(
-                "this model cannot read this picture at this memory setting: shrunk to \
-                 fit, it would be smaller than the model can read ({h} x {w} pixels at least)"
-            ));
-        }
-    }
-    Ok(fitted)
-}
-
-/// Reduce an already framed shape by whole merge blocks before resampling.
-fn fit_frame((h, w): (u32, u32), edge: u32, limit: u32) -> (u32, u32) {
-    let (rows, cols) = (h / edge, w / edge);
-    let blocks = u64::from(rows) * u64::from(cols);
-    if limit == 0 || blocks <= u64::from(limit) {
-        return (h, w);
-    }
-    let scale = (f64::from(limit) / blocks as f64).sqrt();
-    let short = rows.min(cols);
-    let long = rows.max(cols);
-    let short = ((f64::from(short) * scale) as u32).max(1);
-    let long = ((f64::from(long) * scale) as u32).clamp(1, limit / short);
-    if h <= w {
-        (short * edge, long * edge)
-    } else {
-        (long * edge, short * edge)
-    }
-}
-
-fn spell(
-    span: &mut EncodedSpan,
-    prefix: &str,
-    placeholder: &str,
-    suffix: &str,
-) -> Result<(), String> {
-    let encode = |s: &str| -> Vec<u32> {
-        if s.is_empty() {
-            Vec::new()
-        } else {
-            crate::model::model().tokenize(s)
-        }
-    };
-    let pad = encode(placeholder);
-    let [id] = pad[..] else {
-        return Err(format!(
-            "MediaSpelling: this model's tokenizer spells the placeholder \
-             '{placeholder}' as {} tokens; a media run is one reserved id repeated, so a \
-             span it cannot spell has no run the submission scan could match",
-            pad.len()
-        ));
-    };
-    span.spell_with(encode(prefix), id, encode(suffix));
-    Ok(())
+    .cut(rgb)
+    .map_err(|fault| fault.to_string())
 }
 
 #[must_use]
@@ -175,6 +179,12 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
         h.update(&n.to_le_bytes());
     }
     h.update(&[u8::from(span.uses_mrope)]);
+    // A span with marked rows hashes them; one without hashes as it always
+    // has.
+    if span.is_marked() {
+        h.update(&span.row_end.to_le_bytes());
+        h.update(&span.end.to_le_bytes());
+    }
     h.update(&span.payload);
     for p in &span.positions {
         h.update(&p.to_le_bytes());
@@ -182,38 +192,9 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
     h.finalize().as_bytes().to_vec()
 }
 
-fn sample_indices(n: usize, max_frames: usize) -> Vec<usize> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let k = max_frames.clamp(1, n);
-    if k == 1 {
-        return vec![0];
-    }
-    if k >= n {
-        return (0..n).collect();
-    }
-    (0..k).map(|i| i * (n - 1) / (k - 1)).collect()
-}
-
 impl pie::inferlet::media::Host for ProcessCtx {}
 
 impl pie::inferlet::media::HostImage for ProcessCtx {
-    async fn from_bytes(&mut self, bytes: Vec<u8>) -> Result<Result<Resource<Image>, String>> {
-        let rgb = match decode::decode(&bytes) {
-            Ok(rgb) => rgb,
-            Err(fault) => return Ok(Err(fault.to_string())),
-        };
-        let span = match encode(&rgb, Budget::Still) {
-            Ok(span) => span,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let image = Image {
-            span: Arc::new(span),
-        };
-        Ok(Ok(self.ctx().table.push(image)?))
-    }
-
     async fn from_frames(
         &mut self,
         f: Resource<crate::inferlet::host::frames::Frames>,
@@ -232,17 +213,13 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
         };
         let span = Rgb8::new(height, width, rgb)
             .map_err(|fault| fault.to_string())
-            .and_then(|rgb| encode(&rgb, Budget::Still));
+            .and_then(|rgb| cut(&rgb));
         Ok(match span {
             Ok(span) => Ok(self.ctx().table.push(Image {
                 span: Arc::new(span),
             })?),
             Err(why) => Err(why),
         })
-    }
-
-    async fn tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.tokens())
     }
 
     async fn digest(&mut self, this: Resource<Image>) -> Result<Vec<u8>> {
@@ -266,124 +243,61 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
         })
     }
 
-    async fn prefix_tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.prefix.clone())
-    }
-
-    async fn suffix_tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.suffix.clone())
-    }
-
     async fn drop(&mut self, this: Resource<Image>) -> Result<()> {
         self.ctx().table.delete(this)?;
         Ok(())
     }
 }
 
-impl pie::inferlet::media::HostVideo for ProcessCtx {
-    async fn from_bytes(
-        &mut self,
-        bytes: Vec<u8>,
-        max_frames: u32,
-    ) -> Result<Result<Resource<Video>, String>> {
-        let mut decoded = match media::gif::frames(&bytes) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(Fault::Decode(e).to_string())),
-        };
-        let sel = sample_indices(decoded.len(), max_frames as usize);
-        let mut frames = Vec::with_capacity(sel.len());
-        let mut timestamps = Vec::with_capacity(sel.len());
-        for &i in &sel {
-            let picture = &mut decoded[i];
-            let (height, width, timestamp) = (picture.height, picture.width, picture.timestamp);
-            let frame = match Rgb8::new(height, width, std::mem::take(&mut picture.rgb)) {
-                Ok(frame) => frame,
-                Err(fault) => return Ok(Err(fault.to_string())),
-            };
-            let span = match encode(&frame, Budget::VideoFrame) {
-                Ok(span) => span,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            frames.push(Image {
-                span: Arc::new(span),
-            });
-            timestamps.push(timestamp);
-        }
-        let video = Video { frames, timestamps };
-        Ok(Ok(self.ctx().table.push(video)?))
-    }
-
-    async fn frame_count(&mut self, this: Resource<Video>) -> Result<u32> {
-        Ok(self.ctx().table.get(&this)?.frames.len() as u32)
-    }
-
-    async fn frame(
-        &mut self,
-        this: Resource<Video>,
-        index: u32,
-    ) -> Result<Result<Resource<Image>, String>> {
-        let img = {
-            let v = self.ctx().table.get(&this)?;
-            match v.frames.get(index as usize) {
-                Some(f) => f.clone(),
-                None => {
-                    return Ok(Err(format!(
-                        "video frame index {index} out of range ({} frames)",
-                        v.frames.len()
-                    )));
-                }
-            }
-        };
-        Ok(Ok(self.ctx().table.push(img)?))
-    }
-
-    async fn timestamp(&mut self, this: Resource<Video>, index: u32) -> Result<f32> {
-        Ok(self
-            .ctx()
-            .table
-            .get(&this)?
-            .timestamps
-            .get(index as usize)
-            .copied()
-            .unwrap_or(0.0))
-    }
-
-    async fn drop(&mut self, this: Resource<Video>) -> Result<()> {
-        self.ctx().table.delete(this)?;
-        Ok(())
-    }
-}
-
 impl pie::inferlet::media::HostAudio for ProcessCtx {
-    async fn from_bytes(&mut self, _bytes: Vec<u8>) -> Result<Result<Resource<Audio>, String>> {
-        Ok(Err(Fault::NoAudioFrontEnd {
-            model: crate::model::model().name().to_string(),
-        }
-        .to_string()))
-    }
-
-    async fn tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.tokens())
+    async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Audio>, String>> {
+        let bytes = self.ctx().table.get(&b)?.data.clone();
+        let heard = hearing().and_then(|spec| hear(&bytes, spec));
+        Ok(match heard {
+            Ok(audio) => Ok(self.ctx().table.push(audio)?),
+            Err(why) => Err(why),
+        })
     }
 
     async fn digest(&mut self, this: Resource<Audio>) -> Result<Vec<u8>> {
-        Ok(span_digest(&self.ctx().table.get(&this)?.span))
+        Ok(self.ctx().table.get(&this)?.digest())
     }
 
-    async fn token_count(&mut self, this: Resource<Audio>) -> Result<u32> {
-        Ok(self.ctx().table.get(&this)?.span.token_count)
+    async fn mels(&mut self, this: Resource<Audio>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.mels)
     }
 
-    async fn position_span(&mut self, this: Resource<Audio>) -> Result<u32> {
-        Ok(self.ctx().table.get(&this)?.span.position_span)
+    async fn frames(&mut self, this: Resource<Audio>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.frames)
     }
 
-    async fn prefix_tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.prefix.clone())
+    async fn seconds(&mut self, this: Resource<Audio>) -> Result<f64> {
+        Ok(self.ctx().table.get(&this)?.seconds)
     }
 
-    async fn suffix_tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.suffix.clone())
+    async fn to_channel(
+        &mut self,
+        this: Resource<Audio>,
+        ch: Resource<super::forward::Channel>,
+        start: u32,
+        len: u32,
+        count: u32,
+    ) -> Result<Result<(), String>> {
+        let values = match self.ctx().table.get(&this)?.runs(start, len, count) {
+            Ok(values) => values,
+            Err(why) => return Ok(Err(why)),
+        };
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in &values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let cell = self.ctx().table.get(&ch)?.cell.clone();
+        let result = cell
+            .lock()
+            .unwrap()
+            .put_ref(&bytes)
+            .map_err(|error| format!("audio.to-channel: {error}"));
+        Ok(result)
     }
 
     async fn drop(&mut self, this: Resource<Audio>) -> Result<()> {
@@ -394,55 +308,52 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_picture;
-
-    fn spec(patch: u32, block: u32) -> poem::star::ImageSpec {
-        poem::star::ImageSpec {
-            patch,
-            block,
-            mrope: false,
-            split_rows: false,
-            prefix: String::new(),
-            placeholder: String::new(),
-            suffix: String::new(),
-        }
-    }
+    use super::*;
 
     #[test]
-    fn a_picture_is_fitted_to_the_patch_limit_and_to_one_step_unless_split() {
-        let blocks = |(h, w): (u32, u32), edge: u32| (h / edge) * (w / edge);
-        // Qwen (2x2 merge), split across steps: only the 4,096-patch limit holds.
-        let qwen = spec(16, 2);
-        let never = || -> Result<Option<(u32, u32)>, String> { unreachable!() };
-        let fitted = fit_picture((4096, 4096), &qwen, 4096, 0, never).unwrap();
-        assert_eq!(fitted, (1024, 1024));
-        assert_eq!(blocks(fitted, 32) * 4, 4096);
-        // Gemma (3x3 pool), read in one step: 448 rows fitted to a 128-row step,
-        // above its smallest reading (the 70-token video framing, 66 rows).
-        let gemma = spec(16, 3);
-        let least = || Ok(Some((288, 528)));
-        let fitted = fit_picture((768, 1344), &gemma, 4096, 128, least).unwrap();
-        assert_eq!(fitted, (384, 672));
-        assert!(blocks(fitted, 48) <= 128);
-        // A 1-row step would leave one block, below the smallest reading.
-        let refusal = fit_picture((768, 1344), &gemma, 4096, 1, least).unwrap_err();
-        assert!(refusal.contains("at this memory setting"), "{refusal}");
-        assert!(refusal.contains("(288 x 528 pixels at least)"), "{refusal}");
-        // A 66-row step holds the 66-row smallest reading, which rounding
-        // down alone (60 rows) would miss: the smallest reading is used.
-        assert_eq!(
-            fit_picture((768, 1344), &gemma, 4096, 66, least).unwrap(),
-            (288, 528)
+    fn audio_every_case() {
+        a_clip_is_heard_as_its_spec_states();
+        runs_are_cut_band_by_band();
+    }
+
+    const SPEC: media::mel::Spec = media::mel::Spec {
+        rate: 16_000,
+        mels: 8,
+        n_fft: 400,
+        hop: 160,
+    };
+
+    fn wav(samples: usize) -> Vec<u8> {
+        let pcm: Vec<f32> = (0..samples).map(|i| (i as f32 * 0.3).sin() * 0.5).collect();
+        media::wav::encode(&pcm, 16_000, 1)
+    }
+
+    fn a_clip_is_heard_as_its_spec_states() {
+        let audio = hear(&wav(1600), SPEC).unwrap();
+        assert_eq!((audio.mels, audio.frames), (8, 10));
+        assert!((audio.seconds - 0.1).abs() < 1e-9);
+        assert_eq!(audio.digest().len(), 32);
+        assert!(
+            hear(&wav(100), SPEC)
+                .unwrap_err()
+                .contains("shorter than one frame")
         );
-        // A model whose framing states no smaller reading is fitted, not refused.
-        let none = || Ok(None);
+        assert!(hear(b"fLaC\0\0\0\x22", SPEC).unwrap_err().contains("FLAC"));
+    }
+
+    fn runs_are_cut_band_by_band() {
+        let audio = Audio {
+            mel: Arc::new((0..2 * 6).map(|v| v as f32).collect()),
+            mels: 2,
+            frames: 6,
+            seconds: 0.0,
+        };
+        // Band 0 is 0..6, band 1 is 6..12: two runs of 2 from frame 1.
         assert_eq!(
-            fit_picture((768, 1344), &gemma, 4096, 1, none).unwrap(),
-            (48, 48)
+            audio.runs(1, 2, 2).unwrap(),
+            [1.0, 2.0, 7.0, 8.0, 3.0, 4.0, 9.0, 10.0]
         );
-        // A patch limit below one block fits no picture: refused by name.
-        let refusal = fit_picture((768, 1344), &gemma, 8, 128, least).unwrap_err();
-        assert!(refusal.contains("one block of 9 patches"), "{refusal}");
-        assert!(refusal.contains("limit of 8 patches"), "{refusal}");
+        assert!(audio.runs(5, 2, 1).is_err());
+        assert!(audio.runs(0, 0, 1).is_err());
     }
 }

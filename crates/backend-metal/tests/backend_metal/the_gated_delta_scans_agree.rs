@@ -5,6 +5,7 @@
 //! through `backend_metal::kernels_metal::ssm`'s dispatch (the step, committed and chunked
 //! scans, plain and staged) leave the same bank and output, row by row.
 
+use crate::common::bf16_nearest;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
@@ -46,12 +47,6 @@ fn noise(at: u64) -> u32 {
 
 fn unit(at: u64) -> f32 {
     (noise(at) as f32 / u32::MAX as f32) * 2.0 - 1.0
-}
-
-fn bf16(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let rounding = 0x7fff + ((bits >> 16) & 1);
-    (((bits + rounding) >> 16) as u16).to_le_bytes()
 }
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -111,7 +106,7 @@ fn scans_agree(kernel: &str) {
     {
         let mut bytes = Vec::with_capacity((T * QKV_WIDTH * 2) as usize);
         for at in 0..u64::from(T) * u64::from(QKV_WIDTH) {
-            bytes.extend_from_slice(&bf16(
+            bytes.extend_from_slice(&bf16_nearest(
                 unit(at) * 2.0f32.powi((noise(at ^ 0xabcd) % 17) as i32 - 8),
             ));
         }

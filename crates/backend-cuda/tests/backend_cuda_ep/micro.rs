@@ -11,7 +11,7 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
 use poem_ir::Trace;
 
-pub const MICRO: &str = "qwen3-a3b-micro";
+pub const MICRO: &str = "qwen35(experts=32,layers=4,size=a3b)";
 
 /// The group's ranks: `PIE_EP_RANKS` (2, 4 or 8), two by default.
 pub fn ranks() -> u32 {
@@ -33,21 +33,29 @@ pub fn ordinals(ranks: u32) -> Vec<i32> {
     (0..ranks).map(|rank| (rank % count) as i32).collect()
 }
 
-/// What a load may take of its device past what this process's context
+/// What one rank may take of its device past what this process's context
 /// and modules charge it (`[engine.memory] budget_device`): small and
-/// fixed, so the ranks sharing a device fit beside each other.
+/// fixed, so the ranks sharing a device fit beside each other. The a3b's
+/// untied embedding and head (248320 rows of 2048) are 1.9 GiB of it before
+/// a layer, and a rank that runs out of it mid-fire leaves its peer spinning
+/// in the collective until the device's barrier traps.
 const ROOM: u64 = if cfg!(feature = "rocm") {
-    4 << 30
+    6 << 30
 } else {
-    1 << 30
+    4 << 30
 };
 
-/// What a load may take of its device: [`ROOM`] past the charge the engine
-/// states for this process's context and modules ([`charged`]), so the
-/// ranks get the same room on any card, whatever its context takes.
+/// What a load may take of its device: [`ROOM`] for each rank the device
+/// holds, past the charge the engine states for this process's context and
+/// modules ([`charged`]), so the ranks get the same room on any card,
+/// whatever its context takes. The ranks are this process's threads, and a
+/// budget is measured against all this process holds on the device, the
+/// other ranks' loads with it.
 pub fn allowance() -> engine::Allowance {
+    let count = backend_cuda::device::ctx::count().max(1) as u32;
+    let sharing = u64::from(ranks().div_ceil(count));
     engine::Allowance {
-        budget: Some(charged() + ROOM),
+        budget: Some(charged() + ROOM * sharing),
     }
 }
 
@@ -83,7 +91,7 @@ fn charged() -> u64 {
 }
 
 /// Each load's kv.
-pub const KV: u64 = 64 << 20;
+pub const KV: u64 = 256 << 20;
 
 pub struct Scratch(pub PathBuf);
 
@@ -124,24 +132,32 @@ pub fn write_checkpoint(path: &Path, whole: &Trace) {
     let mut planes: Vec<_> = whole.params.iter().collect();
     planes.sort_by(|a, b| a.name.cmp(&b.name));
     for param in planes {
-        assert_eq!(param.dtype, Dtype::Bf16, "`{}` is not bf16", param.name);
+        // A plane the program states at f32 (a gated delta's `a_log`) is
+        // written so, its values the same bf16 ones widened.
+        let wide = match param.dtype {
+            Dtype::Bf16 => false,
+            Dtype::F32 => true,
+            other => panic!("`{}` is {other:?}, neither bf16 nor f32", param.name),
+        };
         assert!(
             param.experts.is_none(),
             "`{}` is a rank's part of a bank",
             param.name
         );
         let count: usize = param.shape.iter().product::<u64>() as usize;
-        let bytes: Vec<u8> = values(&param.name, count)
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let values = values(&param.name, count);
+        let (leaf, bytes): (_, Vec<u8>) = if wide {
+            let bytes = values
+                .iter()
+                .flat_map(|&v| (u32::from(v) << 16).to_le_bytes())
+                .collect();
+            (ztensor::Leaf::F32, bytes)
+        } else {
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (ztensor::Leaf::BF16, bytes)
+        };
         writer
-            .add(
-                param.name.as_str(),
-                param.shape.clone(),
-                ztensor::Leaf::BF16,
-                &bytes,
-            )
+            .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
             .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
     }
     writer.finish().expect("the checkpoint closes");
@@ -211,6 +227,7 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
         ordinal: -1,
         frames_in_flight: 1,
         steps: Default::default(),
+        contract: None,
     }
 }
 

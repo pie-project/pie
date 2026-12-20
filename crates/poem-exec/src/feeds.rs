@@ -368,11 +368,17 @@ fn output_decl(
              product differs"
         ));
     }
-    let tail = values
-        .iter()
-        .filter_map(|value| observed(trace, *value))
-        .max()
-        .unwrap_or(0);
+    // An output pooled from a lane's first row or from all of them is computed over every
+    // row of the lane: the lane's last fire holds them all, so its pass is never cut.
+    let tail = if values.iter().any(|value| pools_whole_lanes(trace, *value)) {
+        u32::MAX
+    } else {
+        values
+            .iter()
+            .filter_map(|value| observed(trace, *value))
+            .max()
+            .unwrap_or(0)
+    };
     Ok(OutputDecl {
         name: name.to_string(),
         axis,
@@ -420,6 +426,43 @@ fn computing_classes(trace: &Trace, compiled: &CompiledModel, value: ValueId) ->
         },
         _ => ClassSet::default(),
     }
+}
+
+/// Whether `value` is made from a [`poem_ir::Gather::SegmentPool`] of a lane's first row or
+/// mean, which a piece of a cut pass would compute over its own rows alone. A pool of each
+/// lane's last row is not: a causal model's last piece holds it, its context in the kv the
+/// earlier pieces wrote. (A bidirectional model's pass is not cut at all: its lanes are wide.)
+fn pools_whole_lanes(trace: &Trace, value: ValueId) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![value];
+    let mut inputs = Vec::new();
+    while let Some(value) = stack.pop() {
+        if !seen.insert(value) {
+            continue;
+        }
+        match trace.values.get(value.0 as usize).map(|decl| &decl.def) {
+            Some(Def::Op(node)) => {
+                let Some(node) = trace.nodes.get(*node as usize) else {
+                    continue;
+                };
+                if let poem_ir::Operation::Gather(poem_ir::Gather::SegmentPool {
+                    pooling, ..
+                }) = node.op
+                {
+                    if pooling != poem_ir::Pooling::Last {
+                        return true;
+                    }
+                    continue;
+                }
+                inputs.clear();
+                node.op.inputs(&mut inputs);
+                stack.extend_from_slice(&inputs);
+            }
+            Some(Def::Merge(arms)) => stack.extend(arms.iter().map(|(arm, _)| *arm)),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The rows a score capture `value` (or its gather across ranks) observes.

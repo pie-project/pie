@@ -151,7 +151,7 @@ pub struct Report {
     /// What a keyed resolve ([`Registry::resolve_keyed`]) said of the
     /// stored measurements, the user's file's and a committed measured
     /// profile's: each entry taken, by the layer that decides it and its
-    /// key, and each not taken (its key no longer matches this build on
+    /// key, and each not taken (its key does not match this build on
     /// this device) and why, a line each.
     pub stored: Vec<String>,
 }
@@ -667,7 +667,7 @@ impl Registry {
 
     /// [`Registry::resolve`], the user's file's measurements sifted by their
     /// keys against `now` first ([`crate::rates::Rates::sift`]): one whose
-    /// key no longer matches is dropped, so the load measures it again.
+    /// key does not match is dropped, so the load measures it again.
     #[must_use]
     pub fn resolve_keyed(
         &self,
@@ -749,7 +749,7 @@ impl Registry {
             }
             if !file.ignored_rates.is_empty() {
                 tracing::info!(
-                    "{origin}: ignored `[rates]` {}, which this pie no longer reads; the rest is \
+                    "{origin}: ignored `[rates]` {}, which this pie does not read; the rest is \
                      read and what it lacks is measured",
                     file.ignored_rates.join(", ")
                 );

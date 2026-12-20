@@ -1,8 +1,6 @@
 #![allow(unsafe_code)]
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -27,7 +25,7 @@ use crate::serve::{Attached, Boot, Landed, Lane, Seated, Shell, StepView};
 use crate::settle::Done;
 use crate::weights::AdapterPlane;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceBoot {
@@ -893,7 +891,9 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
+            contract,
         } = request;
+        let trace = crate::legs::a16(trace);
 
         if ordinal > 0 {
             return Err(Error::unsupported("metal", "device ordinal selection"));
@@ -907,9 +907,12 @@ impl Engine for Metal {
                     .into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
-        let ((load_memory @ (working_set, used), system_reading), caches) = {
+        let (memory, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.load_memory(),
@@ -943,8 +946,8 @@ impl Engine for Metal {
         });
         let accounting = |weights: u64, scratch: u64| {
             crate::store::accounting::Accounting::of(
-                working_set,
-                used,
+                memory.working_set,
+                memory.used,
                 residency.device.budget,
                 weights,
                 scratch,
@@ -1045,7 +1048,7 @@ impl Engine for Metal {
                     top: self.boot.top(),
                     measure: self.boot.measure,
                 };
-                let prepared = Shell::prepare_with(boot, Some(load_memory)).map_err(fault)?;
+                let prepared = Shell::prepare(boot).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
@@ -1121,16 +1124,19 @@ impl Engine for Metal {
                 Err(other) => {
                     let mut error = fault(other);
                     if let Error::DoesNotFit { detail, .. } = &mut error
-                        && system_reading
-                        && used > 0
+                        && memory.system_wide
+                        && memory.used > 0
                     {
-                        let (limit, binding) =
-                            crate::store::accounting::limit(working_set, residency.device.budget);
-                        let remaining = limit.saturating_sub(used);
+                        let used = memory.used;
+                        let left = crate::store::accounting::capacity(
+                            memory.working_set,
+                            used,
+                            residency.device.budget,
+                        );
                         *detail = format!(
                             "At startup, {used} bytes of graphics memory were in use, leaving \
-                             {remaining} bytes of the {limit}-byte {binding}. If other apps are \
-                             using the GPU, try again when they are idle. {detail}"
+                             {left} bytes for this load. If other apps are using the GPU, try \
+                             again when they are idle. {detail}"
                         );
                     }
                     return Err(error);
@@ -1230,6 +1236,7 @@ impl Engine for Metal {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: 0,
             },
             has_lora: true,
             pages_per_lane: false,
@@ -1239,9 +1246,6 @@ impl Engine for Metal {
             // first one's (one frame of prompts goes at a time).
             hold_for_arrivals: true,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)
@@ -1254,6 +1258,9 @@ impl Engine for Metal {
             // with any states the rings and the window buffer in its facts.
             windowed_state: shell.pool_ring().is_some(),
             rs_snapshots: crate::rs::snapshots(shell.trace()),
+            // A piece carries each picture's whole tower input and routes
+            // the rows it holds.
+            picture_row_cuts: true,
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -2639,12 +2646,8 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let trace = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
-            .trace(poem_ir::Platform::Metal);
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
@@ -2695,19 +2698,10 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let dep = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
-            .package
-            .trace(
-                &dep.model.id,
-                &dep.deploy,
-                &dep.name,
-                poem_ir::Platform::Metal,
-            )
+            .recorded(poem_ir::Platform::Metal)
             .expect("the miniature traces");
         let one = project_all_stages(&whole, &MeshPlan::new(1, 1, 1)).expect("one rank");
         let two = project_all_stages(&whole, &MeshPlan::new(1, 2, 1)).expect("two ranks");

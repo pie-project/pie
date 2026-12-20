@@ -84,7 +84,7 @@ impl ForwardHybrid for Decoder {
             None,
         );
         let h = conv::group_norm(&h, &g1, GROUPS as u32, &self.gn_w, &self.gn_b, EPS, true);
-        let h = attn::voxel(&h, &h, &h, &g1, sm_scale());
+        let h = attn::voxel(&h, &h, &h, &g1, sm_scale()).unwrap();
         let (h, g2) = conv::upsample_nearest(&h, &g1, [1, 2, 2], false);
         let (h, g3) = conv::conv3d(
             &h,

@@ -103,6 +103,15 @@ pub fn emit_slang_for(
             ),
         ));
     }
+    // No Slang kernel computes an arctangent yet: refused by name, not
+    // read as some other op.
+    if region
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Unary(Unary::Atan, _)))
+    {
+        return Err(refuse(OP, "no Slang kernel computes atan".to_string()));
+    }
     let (canonical, stem, specs) = region.hoist_spec_scalars();
     let region = &canonical;
     let types = region
@@ -471,6 +480,7 @@ fn emit_op_slang(
             Unary::Abs => format!("abs(v{a})"),
             Unary::Sign => format!("((v{a} > 0.0) ? 1.0 : ((v{a} < 0.0) ? -1.0 : 0.0))"),
             Unary::Not => format!("(!v{a})"),
+            Unary::Atan => unreachable!("refused before emission"),
         },
         Op::Binary(b, a, c) => match b {
             Binary::Add => format!("(v{a} + v{c})"),
@@ -559,186 +569,4 @@ fn emit_op_slang(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn slangc_path() -> Option<std::path::PathBuf> {
     std::env::var_os("PIE_SLANGC").map(std::path::PathBuf::from)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emits_slang_for_f32_tail_erf_floor_262k_softcap_and_residual_norm() {
-        // 1. Odd width=3 F32 Erf + Floor
-        let erf_floor = Region {
-            width: 3,
-            params: vec![Shape::Row],
-            ops: vec![
-                Op::Unary(Unary::Erf, 0),
-                Op::Unary(Unary::Floor, 0),
-                Op::Binary(Binary::Add, 1, 2),
-            ],
-            results: vec![3],
-            rounds: vec![],
-        };
-        let k1 = emit_slang(
-            &erf_floor,
-            &[In::Rows(Dtype::F32)],
-            &[Out::Rows(Dtype::F32)],
-        )
-        .expect("emits width=3 f32");
-        assert!(k1.source.contains("pie_erf(v0)"));
-        assert!(k1.source.contains("floor(v0)"));
-        assert!(k1.source.contains("RWStructuredBuffer<float> out0"));
-
-        // 2. 262,144-wide Softcap Bf16 (packed pairs)
-        let softcap = Region {
-            width: 262_144,
-            params: vec![Shape::Row],
-            ops: vec![
-                Op::Const(Literal::F32(30.0)),
-                Op::Binary(Binary::Div, 0, 1),
-                Op::Unary(Unary::Tanh, 2),
-                Op::Binary(Binary::Mul, 1, 3),
-            ],
-            results: vec![4],
-            rounds: vec![(4, Dtype::Bf16)],
-        };
-        let k2 = emit_slang(
-            &softcap,
-            &[In::Rows(Dtype::Bf16)],
-            &[Out::Rows(Dtype::Bf16)],
-        )
-        .expect("emits 262k bf16 softcap");
-        assert!(k2.source.contains("WIDTH = 262144u"));
-        assert!(k2.source.contains("pack_bf16"));
-
-        // 3. Residual + RMSNorm (workgroup groupshared reduction)
-        let res_norm = Region {
-            width: 4096,
-            params: vec![Shape::Row; 3],
-            ops: vec![
-                Op::Binary(Binary::Add, 1, 0),
-                Op::Binary(Binary::Mul, 3, 3),
-                Op::Reduce(Reduce::Sum, 4),
-                Op::Const(Literal::F32(4096.0)),
-                Op::Binary(Binary::Div, 5, 6),
-                Op::Const(Literal::F32(1e-6)),
-                Op::Binary(Binary::Add, 7, 8),
-                Op::Unary(Unary::Rsqrt, 9),
-                Op::Binary(Binary::Mul, 3, 10),
-                Op::Binary(Binary::Mul, 11, 2),
-            ],
-            results: vec![3, 12],
-            rounds: vec![(3, Dtype::Bf16), (12, Dtype::Bf16)],
-        };
-        let k3 = emit_slang(
-            &res_norm,
-            &[
-                In::Rows(Dtype::Bf16),
-                In::Rows(Dtype::Bf16),
-                In::Shared(Dtype::Bf16),
-            ],
-            &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
-        )
-        .expect("emits residual norm");
-        assert!(k3.source.contains("groupshared float wg_red"));
-        assert!(k3.source.contains("GroupMemoryBarrierWithGroupSync"));
-        assert!(k3.source.contains("rsqrt(v9)"));
-        assert!(
-            k3.source
-                .contains("[SpecializationConstant] const float spec_0")
-        );
-
-        // 4. M6 ShapeStem + SpecScalar gate:
-        //    - Two regions differing only in `eps` (1e-6 vs 1e-5) produce
-        //      IDENTICAL Slang source & entry name (0 extra shader compiles).
-        //    - No specialization constant sizes any groupshared array (WGSL §7.3.2).
-        //    - WebGPU 8-storage-buffer stage limit is enforced when requested.
-        let mut res_norm_eps5 = res_norm.clone();
-        res_norm_eps5.ops[5] = Op::Const(Literal::F32(1e-5));
-        let k3_b = emit_slang_for(
-            &res_norm_eps5,
-            &[
-                In::Rows(Dtype::Bf16),
-                In::Rows(Dtype::Bf16),
-                In::Shared(Dtype::Bf16),
-            ],
-            &[Out::Rows(Dtype::Bf16), Out::Rows(Dtype::Bf16)],
-            true,
-        )
-        .expect("emits under WebGPU 8-buffer limit (5 <= 8)");
-        assert_eq!(k3.stem, k3_b.stem);
-        assert_eq!(k3.entry, k3_b.entry);
-        assert_eq!(k3.source, k3_b.source);
-        assert_ne!(k3.specs, k3_b.specs);
-        assert!(
-            !k3.source.contains("[spec_"),
-            "no specialization constant may size an array (WGSL §7.3.2)"
-        );
-
-        // Exceeding 8 storage buffers on WebGPU target is rejected.
-        let too_many_ins = vec![In::Rows(Dtype::F32); 8];
-        let mut big_region = Region {
-            width: 64,
-            params: vec![Shape::Row; 8],
-            ops: vec![Op::Binary(Binary::Add, 0, 1)],
-            results: vec![8],
-            rounds: vec![],
-        };
-        assert!(
-            emit_slang_for(&big_region, &too_many_ins, &[Out::Rows(Dtype::F32)], true).is_err()
-        );
-        big_region.params.truncate(7);
-        big_region.results = vec![7];
-        assert!(
-            emit_slang_for(
-                &big_region,
-                &too_many_ins[..7],
-                &[Out::Rows(Dtype::F32)],
-                true
-            )
-            .is_ok()
-        );
-
-        // 5. Real `slangc` compile check to BOTH SPIR-V and WGSL when PIE_SLANGC is set.
-        if let Ok(slangc) = std::env::var("PIE_SLANGC") {
-            let kernels_dir =
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
-            let tmp = std::env::temp_dir().join(format!("pie-m6-slang-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&tmp);
-            for (name, kernel) in [("softcap", &k2), ("res_norm", &k3)] {
-                let src_path = tmp.join(format!("{name}.slang"));
-                std::fs::write(&src_path, &kernel.source).expect("write slang source");
-                for (target, ext, backend) in [("spirv", "spv", "vulkan"), ("wgsl", "wgsl", "wgpu")]
-                {
-                    let slang_dir = kernels_dir.join(backend);
-                    let out_path = tmp.join(format!("{name}.{ext}"));
-                    let status = std::process::Command::new(&slangc)
-                        .arg(&src_path)
-                        .arg("-I")
-                        .arg(&slang_dir)
-                        .arg("-target")
-                        .arg(target)
-                        .arg("-entry")
-                        .arg(&kernel.entry)
-                        .arg("-o")
-                        .arg(&out_path)
-                        .output()
-                        .expect("spawn slangc");
-                    assert!(
-                        status.status.success(),
-                        "slangc failed for {name} ({target}): {}",
-                        String::from_utf8_lossy(&status.stderr)
-                    );
-                    if target == "wgsl" {
-                        let wgsl = std::fs::read_to_string(&out_path).expect("read wgsl");
-                        assert!(
-                            wgsl.contains("override "),
-                            "WGSL output for {name} must contain override specialization constants:\n{wgsl}"
-                        );
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir_all(&tmp);
-        }
-    }
 }

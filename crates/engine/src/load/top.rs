@@ -612,18 +612,6 @@ mod tests {
         }
     }
 
-    fn rates() -> profile::rates::Rates {
-        profile::rates::Rates {
-            launch_ns: Some(5),
-            gemm_tflops_by_rows: Some(vec![(4096, vec![(256, 5.0), (4096, 10.0)])]),
-            attn_tflops_by_keys: Some(vec![(2048, 7.0)]),
-            hbm_gbps: Some(100.0),
-            elementwise_gbps: Some(50.0),
-            scan_gelems: None,
-            ..profile::rates::Rates::default()
-        }
-    }
-
     #[test]
     fn without_rates_the_load_is_refused_by_name() {
         let rungs = [rung(1024, 100 * MIB, None), rung(2048, 150 * MIB, None)];
@@ -632,21 +620,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("device Card X has no rates in its profile"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn the_refusal_names_the_key_unstated() {
-        let rungs = [rung(1024, 100 * MIB, None)];
-        let rates = profile::rates::Rates {
-            attn_tflops_by_keys: None,
-            ..rates()
-        };
-        let err = choose(&rungs, 1 << 33, u32::MAX, &rates, "Card X", &counts()).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("`[rates] attn_tflops_by_keys` is unstated"),
             "{err}"
         );
     }

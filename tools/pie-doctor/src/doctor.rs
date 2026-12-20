@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use runtime::inferlet::program::{Language, Program, ProgramHash, ProgramRef, Repository};
+use runtime::inferlet::program::Language;
 
 use crate::ui::{Mark, Palette};
 
@@ -146,7 +146,8 @@ impl<'a> LoadedConfig<'a> {
             return Some(cfg.engine.kind.as_str().to_string());
         }
         let doc = self.toml_doc.as_ref()?;
-        server::config::schema::lookup(doc, "engine.type")
+        doc.get("engine")
+            .and_then(|engine| engine.get("type"))
             .and_then(toml::Value::as_str)
             .map(str::to_string)
     }
@@ -164,7 +165,6 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     let named_engine = loaded_cfg.as_ref().and_then(LoadedConfig::named_engine);
 
     let languages_dir = parsed_cfg.and_then(|c| c.runtime.languages_dir.as_deref());
-    let inferlets_dir = parsed_cfg.and_then(|c| c.runtime.inferlets_dir.as_deref());
     let models_dir = opts
         .models_dir
         .as_deref()
@@ -191,7 +191,7 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
             .map(|l| check_language(l, languages_dir)),
     );
     sections.push(("system", system));
-    sections.push(("built-in inferlets", check_builtin_inferlets(inferlets_dir)));
+    sections.push(("routes", check_routes(parsed_cfg)));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -315,24 +315,26 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
-    let overrides = worker.model.overrides().ok();
-    let want = server::weights::Want {
-        backend: flavor.as_ref().ok().map(|f| f.as_str()),
-        overrides: overrides.as_ref(),
+    let arch = match worker.model.arch() {
+        Ok(arch) => match arch.open() {
+            Ok(program) => {
+                out.push(("arch".into(), program.identity(), Status::Pass));
+                Some(arch)
+            }
+            Err(why) => {
+                out.push(("arch".into(), why.0, Status::Fail));
+                None
+            }
+        },
+        Err(why) => {
+            out.push(("arch".into(), format!("{why:#}"), Status::Fail));
+            None
+        }
     };
-    match server::weights::resolve(&worker.model.source, want) {
+    match server::weights::resolve(&worker.model.weights, arch.as_ref()) {
         Ok(resolved) => out.push((
             "weights".into(),
-            match resolved {
-                server::weights::Model::Artifact(path) => {
-                    format!("artifact {}", crate::ui::short_path(&path))
-                }
-                server::weights::Model::Snapshot(path) => format!(
-                    "raw snapshot {} — `ztensor import` packs a serving `.zt` artifact",
-                    crate::ui::short_path(&path)
-                ),
-            },
+            format!("artifact {}", crate::ui::short_path(resolved.path())),
             Status::Pass,
         )),
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),
@@ -370,85 +372,54 @@ fn absent_because(name: &str) -> String {
     }
 }
 
-fn installed(inferlets_dir: Option<&Path>, name: &str) -> Option<Program> {
-    let dir = inferlets_dir?;
-    let repo = Repository::new(dir.to_path_buf());
-    repo.resolve(None, &ProgramRef::parse(name).ok()?).ok()
-}
-
-fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
-    let mut programs: Vec<&str> = client::COMPAT_ROUTES
+/// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
+/// outside `/_pie/*` it answers.
+fn check_routes(config: Option<&server::Config>) -> Checks {
+    let routes = config
+        .map(|c| &c.routes)
+        .filter(|routes| !routes.is_empty());
+    let Some(routes) = routes else {
+        return vec![(
+            "/".to_string(),
+            "no `[routes]` mounts a driver: every HTTP path but `/_pie/*` answers 404 \
+             (`--driver <file>.wasm` mounts one at `/`)"
+                .to_string(),
+            Status::Pass,
+        )];
+    };
+    routes
         .iter()
-        .map(|(_, name)| *name)
-        .collect();
-    programs.sort_unstable();
-    programs.dedup();
-    programs
-        .into_iter()
-        .map(|name| {
-            let routes: Vec<&str> = client::COMPAT_ROUTES
-                .iter()
-                .filter(|(_, program)| *program == name)
-                .map(|(route, _)| *route)
-                .collect();
-            let routes = routes.join(", ");
-            let builtin = builtins::find(name).map(|builtin| Program {
-                name: name.to_string(),
-                hash: ProgramHash::of(builtin.component),
-            });
-            match (builtin, installed(inferlets_dir, name)) {
-                (Some(builtin), None) => (
-                    name.to_string(),
-                    format!("{builtin} built in, serves {routes}"),
-                    Status::Pass,
-                ),
-                (Some(builtin), Some(overridden)) => (
-                    name.to_string(),
-                    format!(
-                        "{builtin} built in; {overridden} in `[runtime] inferlets_dir` serves {routes} in its place"
-                    ),
-                    Status::Pass,
-                ),
-                (None, Some(overridden)) => (
-                    name.to_string(),
-                    format!("{overridden} installed, serves {routes} (not built into this binary)"),
-                    Status::Pass,
-                ),
-                (None, None) => (
-                    name.to_string(),
-                    format!("not built into this binary, so {routes} answer 404"),
-                    Status::Warn,
-                ),
-            }
+        .map(|(prefix, route)| {
+            (
+                prefix.clone(),
+                format!("`{}` answers the paths under it", route.driver()),
+                Status::Pass,
+            )
         })
         .collect()
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
-    let embedded = runtime::catalog::embedded();
-    let pkg_count = runtime::catalog::embedded_tree().packages.len();
-    let dep_count = embedded.deployments().count();
-    let mut out = vec![(
-        "embedded".to_string(),
-        format!(
-            "{pkg_count} built-in packages, {dep_count} deployments (in-memory, zero disk seeding)"
-        ),
-        Status::Pass,
-    )];
-    for why in runtime::catalog::template_faults(&embedded) {
-        out.push(("template".to_string(), why.to_string(), Status::Fail));
+    let mut out = Checks::new();
+    match runtime::catalog::require() {
+        Ok(()) => out.push((
+            "shipped".to_string(),
+            format!("{} model entries", runtime::catalog::entries().len()),
+            Status::Pass,
+        )),
+        Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
     }
     if let Some(dir) = overlay_dir {
         let short = crate::ui::short_path(dir);
         match runtime::catalog::overlay_dir(dir) {
-            Ok(()) => {
-                let overlaid_deps = runtime::catalog::deployments().len();
-                out.push((
-                    "models overlay".to_string(),
-                    format!("{short} overlaid cleanly ({overlaid_deps} total deployments)"),
-                    Status::Pass,
-                ));
-            }
+            Ok(()) => out.push((
+                "models overlay".to_string(),
+                format!(
+                    "{short} overlaid cleanly ({} model entries)",
+                    runtime::catalog::entries().len()
+                ),
+                Status::Pass,
+            )),
             Err(why) => {
                 out.push((
                     "models overlay".to_string(),
@@ -523,7 +494,7 @@ fn check_language(language: Language, configured_dir: Option<&Path>) -> (String,
         };
     }
 
-    let candidates: Vec<PathBuf> = daemon::paths::exe_languages_dirs()
+    let candidates: Vec<PathBuf> = daemon::paths::languages_dirs()
         .into_iter()
         .map(|d| d.join(&file))
         .collect();
@@ -676,15 +647,12 @@ fn check_profiles(
 }
 
 fn check_tuning_doc(doc: Option<&toml::Value>) -> Checks {
-    let empty = toml::Value::Table(Default::default());
-    let file = doc.unwrap_or(&empty);
-    let set = |key: &str| server::config::schema::lookup(file, key).map(|v| v.to_string());
-
-    let frame_knobs = ["runtime.frame_size", "runtime.frame_dispatch_depth"];
+    let runtime = doc.and_then(|file| file.get("runtime"));
+    let frame_knobs = ["frame_size", "frame_dispatch_depth"];
     let pinned: Vec<&str> = frame_knobs
         .iter()
         .copied()
-        .filter(|k| set(k).is_some())
+        .filter(|k| runtime.and_then(|table| table.get(k)).is_some())
         .collect();
     vec![if pinned.is_empty() {
         (
@@ -712,30 +680,6 @@ mod tests {
     fn tuning_of(config: &str) -> Checks {
         let parsed: toml::Value = toml::from_str(config).unwrap();
         check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn every_route_is_served_by_a_built_in_program_and_vice_versa() {
-        if builtins::all().is_empty()
-            && std::env::var_os("PIE_BUILTINS").is_some_and(|v| v == "skip")
-        {
-            return;
-        }
-        let routes = client::COMPAT_ROUTES;
-        for (route, name) in routes {
-            assert!(
-                builtins::find(name).is_some(),
-                "{route}: {name} is not built in"
-            );
-        }
-        for builtin in builtins::all() {
-            assert!(
-                routes.iter().any(|(_, name)| *name == builtin.name)
-                    || builtin.name == runtime::offload::prefill::PROGRAM,
-                "{} is built in but neither a route nor the runtime runs it",
-                builtin.name
-            );
-        }
     }
 
     #[test]

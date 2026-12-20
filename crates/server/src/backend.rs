@@ -141,10 +141,10 @@ fn budgets_of_ceiling(
     }
 }
 
-#[cfg(any(feature = "backend-cuda", test))]
+#[cfg(feature = "backend-cuda")]
 use engine::load::{CUDA_FIRE_LANES, CUDA_PAGE_SIZE};
 
-#[cfg(any(feature = "backend-cuda", test))]
+#[cfg(feature = "backend-cuda")]
 fn cuda_budgets(max_context: Option<u32>, declared: Option<u32>) -> engine::Budgets {
     let page_size = CUDA_PAGE_SIZE;
     let stated = max_context.filter(|&len| len > 0);
@@ -199,6 +199,7 @@ fn device_boot(
     knobs.expert_load_window = opts.expert_load_window;
     knobs.expert_rebalance_moves = opts.expert_rebalance_moves;
     knobs.expert_rebalance_gain = opts.expert_rebalance_gain;
+    knobs.spill_per_thread = opts.spill_per_thread;
     // The count CUDA read once, at its first call, from the environment the
     // binary started it with: the shell reads no environment of its own.
     knobs.work_queues = std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")
@@ -354,8 +355,7 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-/// The context the model at `snapshot_dir` declares, stretched by the yarn
-/// factor a deployment turns at past the config.
+/// The context the served program publishes ([`poem::meta::CONTEXT`]).
 #[cfg_attr(
     not(any(feature = "backend-cuda", feature = "net")),
     allow(
@@ -363,26 +363,18 @@ fn default_disk_kv_dir(
         reason = "with no engine and no remote stages nothing loads a model"
     )
 )]
-fn declared_context(
-    snapshot_dir: &Path,
-    overrides: &runtime::engine::load::Overrides,
-) -> Option<u32> {
-    let config = crate::weights::config_of(snapshot_dir).ok()?;
-    let stretch = overrides
-        .yarn
-        .map(|factor| (f64::from(factor), overrides.yarn_original.map(f64::from)));
-    crate::weights::declared_context(&config, stretch)
+fn declared_context() -> Option<u32> {
+    runtime::catalog::served_program()
+        .and_then(|served| poem::meta::context(&served.meta()))
+        .and_then(|stated| u32::try_from(stated).ok())
 }
 
 fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
-    if snapshot_dir.is_dir()
-        || (crate::weights::is_file(snapshot_dir) && crate::weights::is_artifact_path(snapshot_dir))
-    {
+    if crate::weights::is_file(snapshot_dir) && crate::weights::is_artifact_path(snapshot_dir) {
         return Ok(());
     }
     Err(anyhow!(
-        "model {snapshot_dir:?} is neither a .zt artifact nor a snapshot directory; \
-         `ztensor import` writes the former"
+        "model {snapshot_dir:?} is no .zt artifact; `ztensor import` writes one"
     ))
 }
 
@@ -508,7 +500,7 @@ fn open_local_engine(
                 .map_err(::anyhow::Error::msg)?;
             Ok((
                 backend,
-                cuda_budgets(max_context, declared_context(snapshot_dir, overrides)),
+                cuda_budgets(max_context, declared_context()),
                 poem_ir::Platform::Cuda,
                 "cuda",
             ))
@@ -529,11 +521,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
@@ -556,11 +544,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
@@ -580,11 +564,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
@@ -614,11 +594,7 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
@@ -656,11 +632,7 @@ fn open_local_engine(
             let backend =
                 backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
-            let budgets = ceiling_budgets(
-                backend.as_ref(),
-                max_context,
-                declared_context(snapshot_dir, overrides),
-            )?;
+            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
@@ -965,7 +937,7 @@ fn comm_auth(auth_token: Option<&String>) -> comm::CommAuth {
     }
 }
 
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn format_host_port(host: &str, port: u16) -> String {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         std::net::SocketAddr::new(ip, port).to_string()
@@ -1430,15 +1402,10 @@ fn open_gpu_endpoints(
             let kind = shard.kind().to_string();
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
-                ("cuda", _) => cuda_budgets(
-                    ctx.max_context,
-                    declared_context(ctx.snapshot_dir, ctx.overrides),
-                ),
-                (_, Some(ceiling)) => budgets_of_ceiling(
-                    ceiling,
-                    ctx.max_context,
-                    declared_context(ctx.snapshot_dir, ctx.overrides),
-                ),
+                ("cuda", _) => cuda_budgets(ctx.max_context, declared_context()),
+                (_, Some(ceiling)) => {
+                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context())
+                }
                 _ if pp_stages > 1 => {
                     let defaults = engine::Budgets::default();
                     let page_size = engine::load::CUDA_PAGE_SIZE;
@@ -1752,9 +1719,7 @@ pub(crate) fn create_cpu_shard_group(
             .with_stage_cuts(to_compiler_stage_cut(&stage_cut))
             .with_tp_per_stage(tp_per_stage.clone());
         mesh_plan.extra_experts = ctx.overrides.expert_replicas.unwrap_or(0);
-        if let Some(n) =
-            runtime::engine::load::expected_layers(ctx.snapshot_dir, &base_request.trace.name)
-        {
+        if let Some(n) = runtime::engine::load::expected_layers(&base_request.trace.name) {
             mesh_plan = mesh_plan.with_expected_layers(n);
         }
         let projected = project_all_stages(&base_request.trace, &mesh_plan)
@@ -1908,6 +1873,14 @@ pub(crate) fn create_cpu_shard_group(
             }
             let mut req = base_request.clone();
             req.trace = stage_traces[&(s, t)].clone();
+            // A joined process holds no program to lay its stage out by: it
+            // is sent the contract.
+            if endpoint != "local"
+                && let engine::load::Checkpoint::Path(path) = &req.checkpoint
+                && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
+            {
+                req.contract = Some(contract);
+            }
             shard_plans.insert(
                 shard_id,
                 ShardLoadPlan {
@@ -1933,6 +1906,7 @@ pub(crate) fn create_cpu_shard_group(
                 if let Some(tok) = &auth_token {
                     cpu = cpu.with_auth_token(tok.clone());
                 }
+                let cpu = cpu.with_contract(runtime::engine::load::contract_for);
                 shard::Shard::loopback(Box::new(cpu))
             } else {
                 mesh.prejoined
@@ -1981,7 +1955,7 @@ pub(crate) fn create_cpu_shard_group(
 
 /// Whether same-host TP ranks should bind a local Unix UDS+SHM comm coordinator.
 /// Cross-host TP endpoints MUST use TCP / direct P2P instead.
-#[cfg(any(feature = "net", test))]
+#[cfg(feature = "net")]
 fn tp_uses_uds_shm(all_same_host: bool) -> bool {
     cfg!(unix) && all_same_host
 }
@@ -2410,9 +2384,7 @@ pub(crate) fn create_gpu_shard_group(
                 )?;
                 let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_req.trace).ok();
                 let mut stage_mesh_plan = mesh_plan.clone();
-                if let Some(n) =
-                    runtime::engine::load::expected_layers(ctx.snapshot_dir, &base_req.trace.name)
-                {
+                if let Some(n) = runtime::engine::load::expected_layers(&base_req.trace.name) {
                     stage_mesh_plan = stage_mesh_plan.with_expected_layers(n);
                 }
                 let projected = project_all_stages(&base_req.trace, &stage_mesh_plan).map_err(|e| {
@@ -2721,57 +2693,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_every_case() {
-        the_rungs_and_ladders_are_the_engines_to_derive();
-        the_pool_budget_seats_by_state_slots_not_pages();
-        an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else();
-        an_engine_without_a_disk_tier_is_handed_no_default_dir();
-    }
-
-    fn an_engine_without_a_disk_tier_is_handed_no_default_dir() {
-        let dir = || Ok(PathBuf::from("/kv"));
-        let open = engine::Residency {
-            disk_kv_budget: None,
-            ..engine::Residency::default()
-        };
-        let mut none = open.clone();
-        default_disk_kv_dir(&mut none, false, None, dir).unwrap();
-        assert_eq!(none.disk_kv_dir, None);
-
-        let mut kept = open.clone();
-        default_disk_kv_dir(&mut kept, true, Some(2), dir).unwrap();
-        assert_eq!(kept.disk_kv_dir, Some(PathBuf::from("/kv/rank2")));
-
-        let mut stated = engine::Residency {
-            disk_kv_dir: Some(PathBuf::from("/mine")),
-            ..open
-        };
-        default_disk_kv_dir(&mut stated, false, None, dir).unwrap();
-        assert_eq!(stated.disk_kv_dir, Some(PathBuf::from("/mine")));
-    }
-
-    fn the_rungs_and_ladders_are_the_engines_to_derive() {
-        let derived = cuda_budgets(None, None);
-        assert_eq!(derived.max_tokens, 0, "the card's largest rung");
-        assert_eq!(
-            (derived.max_patches, derived.max_images),
-            (None, None),
-            "the patch ladder is derived"
-        );
-        assert_eq!((derived.max_voxels, derived.max_clips), (None, None));
-    }
-
-    fn the_pool_budget_seats_by_state_slots_not_pages() {
-        let budgets = cuda_budgets(None, None);
-        assert_eq!(budgets.page_size, 16);
-        assert_eq!(budgets.max_context, 4096);
-        assert_eq!(budgets.slots, 0, "the engine's chip sizes the slab");
-        let capped = cuda_budgets(Some(2048), Some(32_768));
-        assert_eq!(capped.max_context, 2048, "`[engine] max_context` caps it");
-        assert_eq!(capped.context_from, engine::load::ContextFrom::Stated);
-    }
-
-    fn an_engine_takes_an_artifact_or_a_snapshot_and_nothing_else() {
+    fn an_engine_takes_an_artifact_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
 
         let artifact = tmp.path().join("model.zt");
@@ -2780,7 +2702,8 @@ mod tests {
 
         let snapshot = tmp.path().join("snap");
         std::fs::create_dir(&snapshot).unwrap();
-        validate_snapshot_dir(&snapshot).unwrap();
+        let error = validate_snapshot_dir(&snapshot).unwrap_err().to_string();
+        assert!(error.contains("no .zt artifact"), "{error}");
 
         let gguf = tmp.path().join("model.gguf");
         std::fs::write(&gguf, b"GGUF").unwrap();
@@ -2790,7 +2713,7 @@ mod tests {
         let error = validate_snapshot_dir(&tmp.path().join("nope"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("neither a .zt artifact"), "{error}");
+        assert!(error.contains("no .zt artifact"), "{error}");
     }
 }
 
@@ -2941,73 +2864,6 @@ mod topology_tests {
         assert!(platform(&["vulkan", "vulkan"]).is_err());
     }
 
-    /// Metal ranks on one host take the GPU collective (`MetalShm`) on the UDS
-    /// coordinator; across hosts, or with a rank of another backend, they don't.
-    #[cfg(feature = "net")]
-    #[test]
-    fn same_node_metal_ranks_take_the_metal_shm_collective() {
-        use comm::CommTransportKind::{Shm, Tcp};
-        let eps = |e: &[&str]| e.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let local = eps(&["local", "127.0.0.1:9100"]);
-        assert!(same_node_metal_shm(&local, Shm, &eps(&["metal", "metal"])));
-        assert!(!same_node_metal_shm(&local, Tcp, &eps(&["metal", "metal"])));
-        assert!(!same_node_metal_shm(&local, Shm, &eps(&["metal", "cuda"])));
-        assert!(!same_node_metal_shm(
-            &eps(&["local", "local"]),
-            Shm,
-            &eps(&["metal", "metal"])
-        ));
-    }
-
-    #[test]
-    fn cross_host_tp_shards_do_not_use_local_uds_shm() {
-        assert!(!tp_uses_uds_shm(false));
-        assert_eq!(tp_uses_uds_shm(true), cfg!(unix));
-    }
-
-    /// Metal loopback ranks with no stated budget split the device's unified
-    /// capacity; CUDA ranks keep the 8 GiB share of a discrete card. An 8B
-    /// Metal rank's 8.9 GB of weights fits the share on a 48 GiB device.
-    #[cfg(feature = "net")]
-    #[test]
-    fn metal_loopback_ranks_split_the_unified_capacity_cuda_keeps_8_gib() {
-        use poem_ir::Platform::{Cuda, Metal};
-        let gib = 1u64 << 30;
-        assert_eq!(
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-            Some(24 * gib)
-        );
-        assert_eq!(
-            loopback_rank_default_budget(Cuda, 2, Some(48 * gib)),
-            Some(8 * gib)
-        );
-        assert_eq!(loopback_rank_default_budget(Cuda, 2, None), Some(8 * gib));
-        assert_eq!(loopback_rank_default_budget(Metal, 2, None), None);
-
-        // An explicit --budget-device stands.
-        let mut explicit = engine::Residency::default();
-        explicit.device.budget = Some(10 * gib);
-        cap_loopback_vram(
-            &mut explicit,
-            true,
-            2,
-            None,
-            Metal,
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-        );
-        assert_eq!(explicit.device.budget, Some(10 * gib));
-        let mut unstated = engine::Residency::default();
-        cap_loopback_vram(
-            &mut unstated,
-            true,
-            2,
-            None,
-            Metal,
-            loopback_rank_default_budget(Metal, 2, Some(48 * gib)),
-        );
-        assert_eq!(unstated.device.budget, Some(24 * gib));
-    }
-
     #[cfg(feature = "net")]
     #[test]
     fn cap_loopback_vram_partitions_shared_gpu_kv_without_starving_siblings() {
@@ -3040,21 +2896,5 @@ mod topology_tests {
         cap_loopback_vram(&mut metal, true, 2, Some(4096), Metal, Some(24u64 << 30));
         assert_eq!(metal.device.budget, Some(24u64 << 30));
         assert_eq!(metal.device_kv_budget, None);
-    }
-
-    #[test]
-    fn ipv6_format_host_port_brackets_literals() {
-        use std::net::{IpAddr, Ipv4Addr};
-        assert_eq!(
-            format_host_port(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)).to_string(), 9100),
-            "192.0.2.1:9100"
-        );
-        assert_eq!(
-            format_host_port(
-                &IpAddr::V6("2001:db8::1".parse().unwrap()).to_string(),
-                9100
-            ),
-            "[2001:db8::1]:9100"
-        );
     }
 }

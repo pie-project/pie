@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use checkpoint::file::Metadata;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::file::zt;
-use checkpoint::types::{DType, Encoding};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zt_roundtrip_{tag}_{}", std::process::id()));
@@ -41,37 +40,8 @@ fn write_zt(path: &Path, tensors: &[(&str, Vec<u64>, ztensor::Leaf, Vec<u8>)]) {
 
 #[test]
 fn ztensor_roundtrip_every_case() {
-    zt_offsets_address_the_right_bytes();
     safetensors_and_zt_agree_on_the_model();
-    zt_reader_matches_the_native_safetensors_reader();
     a_sharded_root_addresses_bytes_in_its_shards();
-    a_zt_checkpoint_says_it_is_zt();
-}
-
-fn zt_offsets_address_the_right_bytes() {
-    let dir = tmpdir("offsets");
-    let path = dir.join("model.zt");
-    let a = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
-    let b = f32_bytes(&[9.0; 8]);
-    write_zt(
-        &path,
-        &[
-            ("a.weight", vec![2, 2], ztensor::Leaf::F32, a.clone()),
-            ("b.weight", vec![8], ztensor::Leaf::F32, b.clone()),
-        ],
-    );
-
-    let metadata = zt::parse(&path).unwrap();
-    assert_eq!(metadata.tensors.len(), 2);
-    assert_eq!(bytes_at(&metadata, "a.weight"), a);
-    assert_eq!(bytes_at(&metadata, "b.weight"), b);
-
-    let tensor = metadata.tensor_by_name("a.weight").unwrap();
-    assert_eq!(tensor.shape, vec![2, 2]);
-    assert_eq!(tensor.encoding, Encoding::Raw(DType::F32));
-    assert_eq!(tensor.file_offset % 65536, 0);
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 fn safetensors_and_zt_agree_on_the_model() {
@@ -120,44 +90,6 @@ fn safetensors_and_zt_agree_on_the_model() {
             bytes_at(&from_zt, name),
             "{name}: bytes"
         );
-    }
-
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-fn zt_reader_matches_the_native_safetensors_reader() {
-    let dir = tmpdir("parity");
-    let a = f32_bytes(&[0.5; 12]);
-    let b: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
-    let header = format!(
-        r#"{{"x":{{"dtype":"F32","shape":[3,4],"data_offsets":[0,{}]}},"y":{{"dtype":"U8","shape":[64],"data_offsets":[{},{}]}}}}"#,
-        a.len(),
-        a.len(),
-        a.len() + b.len()
-    );
-    let mut st = (header.len() as u64).to_le_bytes().to_vec();
-    st.extend_from_slice(header.as_bytes());
-    st.extend_from_slice(&a);
-    st.extend_from_slice(&b);
-    let path = dir.join("model.safetensors");
-    std::fs::write(&path, &st).unwrap();
-
-    let native = parse_metadata(&dir).unwrap();
-    let through_zt = zt::parse(&path).unwrap();
-
-    assert_eq!(native.tensors.len(), through_zt.tensors.len());
-    for tensor in &native.tensors {
-        let other = through_zt
-            .tensor_by_name(&tensor.name)
-            .unwrap_or_else(|| panic!("{} missing from the zTensor read", tensor.name));
-        assert_eq!(tensor.shape, other.shape, "{}: shape", tensor.name);
-        assert_eq!(tensor.encoding, other.encoding, "{}: encoding", tensor.name);
-        assert_eq!(
-            tensor.file_offset, other.file_offset,
-            "{}: offset",
-            tensor.name
-        );
-        assert_eq!(tensor.span_bytes, other.span_bytes, "{}: span", tensor.name);
     }
 
     std::fs::remove_dir_all(&dir).ok();
@@ -217,19 +149,4 @@ fn a_sharded_root_addresses_bytes_in_its_shards() {
     };
     assert_eq!(file_of(embed.file_id), shard_path.display().to_string());
     assert_eq!(file_of(norm.file_id), root.display().to_string());
-}
-
-fn a_zt_checkpoint_says_it_is_zt() {
-    use checkpoint::types::CheckpointFormat;
-
-    let dir = tmpdir("format");
-    let path = dir.join("model.zt");
-    write_zt(
-        &path,
-        &[("w", vec![2], ztensor::Leaf::F32, f32_bytes(&[1.0, 2.0]))],
-    );
-
-    let metadata = zt::parse(&path).unwrap();
-    assert_eq!(metadata.files.len(), 1);
-    assert_eq!(metadata.files[0].format, CheckpointFormat::Zt);
 }

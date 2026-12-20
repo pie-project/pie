@@ -13,7 +13,7 @@ use crate::plan::geometry::{
 };
 use crate::plan::{
     BufferDecl, CheckpointFileDecl, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
-    SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, TileMapKind, TileSpec,
+    SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, SumSpec, TileMapKind, TileSpec,
     TransformSpec,
 };
 use crate::types::{
@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 /// The runs a copy list may hold: an NVFP4 bank's row tensor scales are one
-/// run a row (Qwen 3.8 Flash Next's 512-expert down bank is 1.3M of them).
+/// run a row (a 512-expert down bank holds 1.3M of them).
 const MAX_RUNS: usize = 1 << 22;
 
 pub fn build(
@@ -39,7 +39,7 @@ pub fn build_instance(
     target: StorageTarget,
     instance: Option<u32>,
 ) -> Result<LoadPlan> {
-    let sources = Sources::new(metadata);
+    let sources = Sources::new(metadata).stating(&contract.factors);
     let partition = Partition::new(target.tp_rank, target.tp_size);
     let resolver = Resolver::new(&sources, partition).for_expert_rank(target.ep_rank);
     let resolver = match instance {
@@ -287,6 +287,20 @@ impl Builder<'_> {
                 };
                 let value =
                     self.transform_with(payload, &decl, TileMapKind::Unary, Vec::new(), spec)?;
+                (value, decl)
+            }
+            Expr::Sum { src, axes } => {
+                let operand = self.resolver.infer(src, &contract.name)?;
+                let (payload, _) = self.operand_bytes(src, &decl)?;
+                let spec = TransformSpec {
+                    sum: Some(Box::new(SumSpec {
+                        shape: operand.shape,
+                        axes: axes.clone(),
+                    })),
+                    ..TransformSpec::default()
+                };
+                let value =
+                    self.transform_with(payload, &decl, TileMapKind::Sum, Vec::new(), spec)?;
                 (value, decl)
             }
             Expr::Cast { src, to, chunks } => {
@@ -603,6 +617,20 @@ impl Builder<'_> {
             (Encoding::Raw(_), Encoding::Quant(target)) => {
                 let metadata = self.quant_metadata_outputs(&out)?;
                 self.encode(value, &out, target.scheme, &metadata, chunks)?
+            }
+            (Encoding::Quant(source), Encoding::Quant(target))
+                if source.scheme.transcodes_to(target.scheme) =>
+            {
+                self.transform(
+                    value,
+                    &out,
+                    TileMapKind::Transcode,
+                    TransformSpec {
+                        from: Some(source.scheme),
+                        to: Some(target.scheme),
+                        ..TransformSpec::default()
+                    },
+                )?
             }
             (Encoding::Quant(_), Encoding::Quant(_)) => {
                 return Err(Error::Internal(

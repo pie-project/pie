@@ -1,75 +1,26 @@
-# LTX-2.5, an audio-video diffusion transformer, with its Gemma 4 text
-# encoder and its VAE decoder; and a miniature of its transformer alone.
+# LTX-2 as a program: `def model(size, kv_dtype)` is the program its
+# arguments name (`-a size=2p5`), `ltx2(c)` the model of dimensions
+# `c`. Lightricks' audio-video DiT, its video and audio streams
+# attending each other, with a Gemma 4 12B text encoder and its connector
+# projections, and the causal 3D video VAE's decoder. Its readings: `text`,
+# `vae.decode`, `denoise` and `schedule`, the flow schedule it samples under (its eight distilled
+# sigmas, resampled to the steps asked). Its DiT's and text encoder's
+# projections and table are the group `proj`, held at the deployment's
+# precision; the VAE states its own dtypes.
 
-load(
-    "//lib/elemwise.poem",
-    "add_bias",
-    "clamp",
-    "copy",
-    "gate_sigmoid_mul_heads",
-    "gated_residual_add",
-    "modulate",
-    "residual_add",
-    "sinusoid",
-)
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
-load("//lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
+load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
+load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
-TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "ltx25",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "ltx_2",
-        layers = 48,
-        vocab = 0,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u4g64, kv = dtype.bf16),
-        ],
-        heads = 32,
-        head_dim = 128,
-        audio_heads = 32,
-        audio_head_dim = 64,
-        channels = 128,
-        cross_dim = 4096,
-        audio_cross_dim = 2048,
-        conn_layers = 8,
-        flagship = True,
-    ),
-    spec(
-        "ltx25-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "ltx_2",
-        layers = 2,
-        vocab = 0,
-        heads = 2,
-        head_dim = 128,
-        audio_heads = 2,
-        audio_head_dim = 64,
-        channels = 128,
-        cross_dim = 256,
-        audio_cross_dim = 128,
-        conn_layers = 1,
-        flagship = False,
-    ),
-]
-
-# Submodules: audio-video diffusion transformer (embedder, adaLN, gated
-# self/cross attention, FFN, dual-stream block, text connectors, denoiser),
-# Gemma 4 text encoder with connector projections, and causal 3D VAE decoder.
-
-def embedder(in_dim, dim, banks):
+def embedder(in_dim, dim):
     """Two-layer SiLU timestep embedder returning `(emb, hidden)`."""
     s = struct(
-        linear_1 = linear(in_dim, dim, banks, bias = True),
-        linear_2 = linear(dim, dim, banks, bias = True),
+        linear_1 = linear(in_dim, dim, group = "proj", bias = True),
+        linear_2 = linear(dim, dim, group = "proj", bias = True),
     )
 
     def forward(s, x):
@@ -78,11 +29,11 @@ def embedder(in_dim, dim, banks):
 
     return module(s, forward)
 
-def adaln(dim, slices, banks):
+def adaln(dim, slices):
     """Timestep adaLN modulation head emitting `slices * dim` shifts/scales/gates."""
     s = struct(
-        embed = embedder(256, dim, banks),
-        proj = linear(dim, slices * dim, banks, bias = True),
+        embed = embedder(256, dim),
+        proj = linear(dim, slices * dim, group = "proj", bias = True),
     )
 
     def forward(s, sin):
@@ -91,7 +42,7 @@ def adaln(dim, slices, banks):
 
     return module(s, forward)
 
-def gated_attention(dim, heads, head_dim, banks, ctx = None):
+def gated_attention(dim, heads, head_dim, ctx = None):
     """Per-head sigmoid-gated self- or cross-attention with full-width Q/K RMSNorm."""
     inner = heads * head_dim
     kv_in = dim if ctx == None else ctx
@@ -100,13 +51,13 @@ def gated_attention(dim, heads, head_dim, banks, ctx = None):
     thetas = [10000.0] * 4
     gate_scale = 2.0
     s = struct(
-        q = linear(dim, inner, banks, bias = True),
-        k = linear(kv_in, inner, banks, bias = True),
-        v = linear(kv_in, inner, banks, bias = True),
+        q = linear(dim, inner, group = "proj", bias = True),
+        k = linear(kv_in, inner, group = "proj", bias = True),
+        v = linear(kv_in, inner, group = "proj", bias = True),
         q_norm = rmsnorm(inner, eps = eps),
         k_norm = rmsnorm(inner, eps = eps),
-        gate = linear(dim, heads, banks, bias = True),
-        out = linear(inner, dim, banks, bias = True),
+        gate = linear(dim, heads, group = "proj", bias = True),
+        out = linear(inner, dim, group = "proj", bias = True),
     )
 
     def forward(s, h, qg, kv = None, kg = None, rope = None):
@@ -134,12 +85,12 @@ def gated_attention(dim, heads, head_dim, banks, ctx = None):
 
     return module(s, forward)
 
-def ffn(dim, mult, bias, banks):
+def ffn(dim, mult, bias):
     """Approximate-GELU feed-forward network with optional linear bias."""
     inner = dim * mult
     s = struct(
-        up = linear(dim, inner, banks, bias = bias),
-        down = linear(inner, dim, banks, bias = bias),
+        up = linear(dim, inner, group = "proj", bias = bias),
+        down = linear(inner, dim, group = "proj", bias = bias),
     )
 
     def forward(s, h):
@@ -147,7 +98,7 @@ def ffn(dim, mult, bias, banks):
 
     return module(s, forward)
 
-def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims, banks):
+def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
     """One modality side (video or audio) of a dual-stream LTX block."""
     eps = 1e-6
     s = struct(
@@ -155,9 +106,9 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims, banks):
         av_ss_table = weight([4 * width], dtype.f32),
         av_gate_table = weight([width], dtype.f32),
         prompt_table = weight([2 * width], dtype.f32),
-        self_attn = gated_attention(width, heads, head_dim, banks),
-        cross = gated_attention(width, heads, head_dim, banks, ctx_dim),
-        ffn = ffn(width, 4, bias, banks),
+        self_attn = gated_attention(width, heads, head_dim),
+        cross = gated_attention(width, heads, head_dim, ctx_dim),
+        ffn = ffn(width, 4, bias),
     )
 
     def forward(s, x, ctx, mods, prompt, g, cg):
@@ -186,7 +137,7 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims, banks):
 
     return module(s, forward)
 
-def block(c, banks):
+def block(c):
     """Dual-stream audio-video transformer block with bidirectional A/V cross-attention."""
     dim = c.heads * c.head_dim
     audio_dim = c.audio_heads * c.audio_head_dim
@@ -195,10 +146,10 @@ def block(c, banks):
     audio_rope_dims = [audio_dim, 0, 0, 0]
     eps = 1e-6
     s = struct(
-        video = stream_side(dim, c.heads, c.head_dim, c.cross_dim, False, rope_dims, banks),
-        audio = stream_side(audio_dim, c.audio_heads, c.audio_head_dim, c.audio_cross_dim, True, audio_rope_dims, banks),
-        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, banks, audio_dim),
-        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, banks, dim),
+        video = stream_side(dim, c.heads, c.head_dim, c.cross_dim, False, rope_dims),
+        audio = stream_side(audio_dim, c.audio_heads, c.audio_head_dim, c.audio_cross_dim, True, audio_rope_dims),
+        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, audio_dim),
+        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, dim),
     )
 
     def forward(s, xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx, actx, vg, ag, v_time, cg, acg):
@@ -232,16 +183,16 @@ def block(c, banks):
 
     return module(s, forward)
 
-def stream_head(channels, dim, banks):
+def stream_head(channels, dim):
     """Per-modality patch embedding, timestep adaLN heads, and final unpatch projection."""
     s = struct(
-        patchify = linear(channels, dim, banks, bias = True),
-        adaln = adaln(dim, 9, banks),
-        av_ss = adaln(dim, 4, banks),
-        av_gate = adaln(dim, 1, banks),
-        head_proj = linear(dim, 2 * dim, banks, bias = True),
+        patchify = linear(channels, dim, group = "proj", bias = True),
+        adaln = adaln(dim, 9),
+        av_ss = adaln(dim, 4),
+        av_gate = adaln(dim, 1),
+        head_proj = linear(dim, 2 * dim, group = "proj", bias = True),
         head_table = weight([2 * dim], dtype.f32),
-        proj_out = linear(dim, channels, banks, bias = True),
+        proj_out = linear(dim, channels, group = "proj", bias = True),
     )
 
     def forward(s, t):
@@ -254,13 +205,13 @@ def stream_head(channels, dim, banks):
 
     return module(s, forward)
 
-def connector_block(dim, heads, head_dim, banks):
+def connector_block(dim, heads, head_dim):
     """Transformer block inside a text connector."""
     eps = 1e-6
     rope_dims = [dim, 0, 0, 0]
     s = struct(
-        attn = gated_attention(dim, heads, head_dim, banks),
-        ffn = ffn(dim, 4, True, banks),
+        attn = gated_attention(dim, heads, head_dim),
+        ffn = ffn(dim, 4, True),
     )
 
     def forward(s, h, g):
@@ -270,7 +221,7 @@ def connector_block(dim, heads, head_dim, banks):
 
     return module(s, forward)
 
-def connector(dim, heads, layers, cross_dim, audio_cross_dim, side, banks):
+def connector(dim, heads, layers, cross_dim, audio_cross_dim, side):
     """Text connector refining padded prompt rows with tiled learnable registers."""
     head_dim = dim // heads
     text_len = 1024
@@ -279,7 +230,7 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side, banks):
     patch = [1, 1, 1]
     s = struct(
         registers = weight([text_len, dim]),
-        blocks = [connector_block(dim, heads, head_dim, banks) for _ in range(layers)],
+        blocks = [connector_block(dim, heads, head_dim) for _ in range(layers)],
     )
 
     def forward(s, arm, minus_half_pi, one):
@@ -304,7 +255,7 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side, banks):
 
     return module(s, forward)
 
-def denoiser(c, banks):
+def denoiser(c):
     """LTX-2.5 paired audio-video denoiser and its two text connectors."""
     dim = c.heads * c.head_dim
     audio_dim = c.audio_heads * c.audio_head_dim
@@ -327,13 +278,13 @@ def denoiser(c, banks):
         minus_half_pi = weight([1], dtype.f32, values = [-half_pi]),
         one = weight([1], dtype.f32, values = [1.0]),
         hw_bias = weight([2], dtype.f32, values = [hw_bias, hw_bias]),
-        video = stream_head(c.channels, dim, banks),
-        audio = stream_head(c.channels, audio_dim, banks),
-        prompt = adaln(dim, 2, banks),
-        audio_prompt = adaln(audio_dim, 2, banks),
-        blocks = [block(c, banks) for _ in range(c.layers)],
-        video_conn = connector(c.cross_dim, c.heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 0, banks),
-        audio_conn = connector(c.audio_cross_dim, c.audio_heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 1, banks),
+        video = stream_head(c.channels, dim),
+        audio = stream_head(c.channels, audio_dim),
+        prompt = adaln(dim, 2),
+        audio_prompt = adaln(audio_dim, 2),
+        blocks = [block(c) for _ in range(c.layers)],
+        video_conn = connector(c.cross_dim, c.heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 0),
+        audio_conn = connector(c.audio_cross_dim, c.audio_heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 1),
     )
 
     def forward(s, arm):
@@ -403,7 +354,7 @@ def denoiser(c, banks):
 
     return module(s, forward)
 
-def gemma_layer(l, banks, kv):
+def gemma_layer(l, kv):
     """Gemma 4 12B layer: sliding-window or every-6th global attention, plus GeGLU FFN."""
     hidden = 3840
     q_heads = 16
@@ -422,15 +373,15 @@ def gemma_layer(l, banks, kv):
         post_attn_norm = rmsnorm(hidden, eps = eps),
         pre_ffw_norm = rmsnorm(hidden, eps = eps),
         post_ffw_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_w, banks),
-        k = linear(hidden, kv_w, banks),
-        v = linear(hidden, kv_w, banks),
+        q = linear(hidden, q_w, group = "proj"),
+        k = linear(hidden, kv_w, group = "proj"),
+        v = linear(hidden, kv_w, group = "proj"),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        o = linear(q_w, hidden, banks),
-        gate = linear(hidden, inter, banks),
-        up = linear(hidden, inter, banks),
-        down = linear(inter, hidden, banks),
+        o = linear(q_w, hidden, group = "proj"),
+        gate = linear(hidden, inter, group = "proj"),
+        up = linear(hidden, inter, group = "proj"),
+        down = linear(inter, hidden, group = "proj"),
         scalar = weight([1]),
         kv = state([tokens, 2, kv_heads, head_dim], kv),
     )
@@ -452,11 +403,11 @@ def gemma_layer(l, banks, kv):
 
     return module(s, forward)
 
-def text_proj(in_dim, out_dim, hidden, banks):
+def text_proj(in_dim, out_dim, hidden):
     """Connector input projection rescaled by `sqrt(out_dim / hidden)` before bias."""
     rescale = f32(sqrt(out_dim / hidden))
     s = struct(
-        w = linear(in_dim, out_dim, banks),
+        w = linear(in_dim, out_dim, group = "proj"),
         bias = weight([out_dim]),
     )
 
@@ -465,7 +416,7 @@ def text_proj(in_dim, out_dim, hidden, banks):
 
     return module(s, forward)
 
-def text_encoder(c, banks, kv):
+def text_encoder(c, kv):
     """Gemma 4 12B text encoder with stacked-layer connector projections."""
     hidden = 3840
     vocab = 262144
@@ -474,11 +425,11 @@ def text_encoder(c, banks, kv):
     eps = 1e-6
     text_states = layers + 1
     s = struct(
-        embed = embed(vocab, hidden, banks),
-        layers = [gemma_layer(l, banks, kv) for l in range(layers)],
+        embed = embed(vocab, hidden, group = "proj"),
+        layers = [gemma_layer(l, kv) for l in range(layers)],
         final_norm = rmsnorm(hidden, eps = eps),
         proj = [
-            text_proj(hidden * text_states, width, hidden, banks)
+            text_proj(hidden * text_states, width, hidden)
             for width in [c.cross_dim, c.audio_cross_dim]
         ],
     )
@@ -505,13 +456,13 @@ def text_encoder(c, banks, kv):
 
     return module(s, forward)
 
-def vae_resnet(ch, banks):
+def vae_resnet(ch):
     """Replicate-padded 3D VAE residual block."""
     eps = 1e-8
     shape = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1], time_pad = "replicate")
     s = struct(
-        conv1 = conv_3d(ch, ch, 27, banks, bias = dtype.f32),
-        conv2 = conv_3d(ch, ch, 27, banks, bias = dtype.f32),
+        conv1 = conv_3d(ch, ch, 27, dtype.bf16, bias = dtype.f32),
+        conv2 = conv_3d(ch, ch, 27, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, x, g):
@@ -521,12 +472,12 @@ def vae_resnet(ch, banks):
 
     return module(s, forward)
 
-def vae_up_block(c_in, c_out, stride, n_resnets, banks):
+def vae_up_block(c_in, c_out, stride, n_resnets):
     """3D VAE upsampling stage: depth-to-space conv, trimmed pixel shuffle, and resnets."""
     shape = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1], time_pad = "replicate")
     s = struct(
-        upsampler = conv_3d(c_in, c_out * stride[0] * stride[1] * stride[2], 27, banks, bias = dtype.f32),
-        resnets = [vae_resnet(c_out, banks) for _ in range(n_resnets)],
+        upsampler = conv_3d(c_in, c_out * stride[0] * stride[1] * stride[2], 27, dtype.bf16, bias = dtype.f32),
+        resnets = [vae_resnet(c_out) for _ in range(n_resnets)],
     )
 
     def forward(s, x, g):
@@ -538,7 +489,7 @@ def vae_up_block(c_in, c_out, stride, n_resnets, banks):
 
     return module(s, forward)
 
-def vae_decoder(banks):
+def vae_decoder():
     """LTX-2.5 causal 3D video VAE decoder."""
     z_ch = 128
     rgb = 3
@@ -552,10 +503,10 @@ def vae_decoder(banks):
         latents_mean = weight([z_ch]),
         latents_std = weight([z_ch]),
         zero = weight([z_ch]),
-        conv_in = conv_3d(z_ch, dims[0], 27, banks, bias = dtype.f32),
-        mid = [vae_resnet(dims[0], banks) for _ in range(2)],
-        up = [vae_up_block(dims[i], dims[i + 1], up_strides[i], up_resnets[i], banks) for i in range(4)],
-        conv_out = conv_3d(dims[4], rgb * patch * patch, 27, banks, bias = dtype.f32),
+        conv_in = conv_3d(z_ch, dims[0], 27, dtype.bf16, bias = dtype.f32),
+        mid = [vae_resnet(dims[0]) for _ in range(2)],
+        up = [vae_up_block(dims[i], dims[i + 1], up_strides[i], up_resnets[i]) for i in range(4)],
+        conv_out = conv_3d(dims[4], rgb * patch * patch, 27, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, arm):
@@ -578,240 +529,66 @@ def vae_decoder(banks):
 
     return module(s, forward)
 
-# Root model: LTX-2.5 denoiser, with Gemma 4 text encoder and VAE decoder for
-# the flagship model.
+# The distilled model's eight sigmas.
+DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 
-def model(c, deploy):
-    banks = roles(deploy, "banks", exact = True).banks
+def ltx2(c, kv = None):
+    """The LTX-2 model of dimensions `c`."""
     s = struct(
-        dit = denoiser(c, banks),
-        te = text_encoder(c, banks, deploy.kv) if c.flagship else None,
-        vae = vae_decoder(dtype.bf16) if c.flagship else None,
+        tokenizer = GEMMA4_TEXT_TOKENIZER,
+        dit = denoiser(c),
+        te = text_encoder(c, kv),
+        vae = vae_decoder(),
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + (["vae.decode"] if s.vae != None else []))
+        switch("reading", ["text", "denoise", "vae.decode", "schedule"])
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        if s.te != None:
-            s.te(reading("text"))
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
+        s.te(reading("text"))
         s.dit(reading("denoise"))
-        if s.vae != None:
-            s.vae(reading("vae.decode"))
+        s.vae(reading("vae.decode"))
 
-    return module(s, forward)
-
-# Domain metadata: latent geometry and distilled flow schedule.
-
-def generative(m):
-    c = m.spec
-    return generation(
-        latent = latent_space(
-            channels = c.channels,
-            spatial_compression = 32,
-            temporal_compression = 8,
-            first_frames = 1,
-        ),
-        schedule = schedule(
-            "flow",
-            shift = 1.0,
-            train_steps = 1000,
-            pinned_sigmas = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875],
-        ),
+    return program(
+        s,
+        forward,
+        meta = {
+            "latent": {
+                "channels": c.channels,
+                "spatial_compression": 32,
+                "temporal_compression": 8,
+                "first_frames": 1,
+            },
+        },
     )
 
-# Checkpoints: a diffusers pipeline (`dit.`, `connectors.`, `te.`, `vae.`).
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # LTX-2.5: an audio-video DiT with its Gemma 4 12B text encoder and its causal
+    # 3D VAE decoder.
+    "2p5": struct(
+        layers = 48,
+        vocab = 0,
+        heads = 32,
+        head_dim = 128,
+        audio_heads = 32,
+        audio_head_dim = 64,
+        channels = 128,
+        cross_dim = 4096,
+        audio_cross_dim = 2048,
+        conn_layers = 8,
+    ),
+}
 
-def checkpoints(m):
-    c = m.spec
-    dim = c.heads * c.head_dim
-    audio_dim = c.audio_heads * c.audio_head_dim
+def config(size = "2p5", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("LTX-2", SIZES, size, overrides = overrides)
 
-    def read_biased(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
-
-    def adaln_order(slices):
-        return {
-            2: [1, 0],
-            9: [1, 0, 2, 4, 3, 5, 7, 6, 8],
-        }[slices]
-
-    def reordered(e, order, width, axis = 0):
-        return concat(axis, [e.slice(axis, i * width, width) for i in order])
-
-    def ordered(name, order, width):
-        if order == list(range(len(order))):
-            return src(name)
-        return reordered(src(name), order, width)
-
-    def table(reads, w, name, order):
-        held = stored(name)
-        reads.read_expr(w, ordered(name, order, 1).transmute(w.shape, held))
-
-    def banded(reads, w, name, start, length):
-        held = stored(name)
-        reads.read_expr(w, src(name).slice(0, start, length).transmute(w.shape, held))
-
-    def zero_row(reads, w):
-        want = encoding(w.dtype)
-        if want.raw == None:
-            fail("`{}`: declared {}; a stated zero row wants a raw dtype".format(w.name, want))
-        reads.push(tensor(w.name, fill(0.0, w.shape, raw(want.raw)), want, shape = w.shape))
-
-    def conv_out_rows():
-        p = 4
-        rows = []
-        for ch in range(3):
-            for ph in range(p):
-                for pw in range(p):
-                    rows.append(ch * p * p + pw * p + ph)
-        return rows
-
-    def read_vae_conv(reads, cv, stem, rows = None):
-        name = stem + ".conv.weight"
-        held = stored(name)
-        bias = stem + ".conv.bias"
-        if rows != None:
-            reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
-            reads.read_over(cv.bias, bias, lambda e: e.gather(0, rows))
-        else:
-            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
-            reads.read(cv.bias, bias)
-
-    def read_vae_resnet(reads, r, stem):
-        read_vae_conv(reads, r.conv1, stem + ".conv1")
-        read_vae_conv(reads, r.conv2, stem + ".conv2")
-
-    def read_vae(reads, v):
-        at = lambda tail: "vae." + tail
-        reads.read(v.latents_mean, at("latents_mean"))
-        reads.read(v.latents_std, at("latents_std"))
-        zero_row(reads, v.zero)
-
-        read_vae_conv(reads, v.conv_in, at("decoder.conv_in"))
-        for r, res in enumerate(v.mid):
-            read_vae_resnet(reads, res, at("decoder.mid_block.resnets.{}".format(r)))
-        for i, up in enumerate(v.up):
-            stem = at("decoder.up_blocks.{}".format(i))
-            read_vae_conv(reads, up.upsampler, stem + ".upsamplers.0.conv")
-            for r, res in enumerate(up.resnets):
-                read_vae_resnet(reads, res, "{}.resnets.{}".format(stem, r))
-        read_vae_conv(reads, v.conv_out, at("decoder.conv_out"), conv_out_rows())
-
-    def read_adaln(reads, head, stem, width, order):
-        emb = stem + ".emb.timestep_embedder"
-        read_biased(reads, head.embed.linear_1, emb + ".linear_1")
-        read_biased(reads, head.embed.linear_2, emb + ".linear_2")
-        proj = stem + ".linear"
-        reads.read_expr(head.proj.w, ordered(proj + ".weight", order, width))
-        reads.read_expr(head.proj.bias, ordered(proj + ".bias", order, width))
-
-    def read_stream(reads, st, proj_in, time_embed, prefix, width):
-        video = prefix == ""
-        read_biased(reads, st.patchify, proj_in)
-        read_adaln(reads, st.adaln, time_embed, width, adaln_order(9))
-        l2 = time_embed + ".emb.timestep_embedder.linear_2"
-        rows = list(range(width)) + list(range(width))
-        twice = lambda tail: src(l2 + "." + tail).gather(0, rows)
-        reads.read_expr(st.head_proj.w, twice("weight"))
-        reads.read_expr(st.head_proj.bias, twice("bias"))
-        table(reads, st.head_table, "dit.{}scale_shift_table".format(prefix), adaln_order(2))
-        av = "dit.av_cross_attn_{}".format("video" if video else "audio")
-        read_adaln(reads, st.av_ss, av + "_scale_shift", width, [0, 1, 2, 3])
-        read_adaln(reads, st.av_gate, av + ("_a2v_gate" if video else "_v2a_gate"), width, [0])
-        read_biased(reads, st.proj_out, "dit.{}proj_out".format(prefix))
-
-    def read_attention(reads, a, stem):
-        read_biased(reads, a.q, stem + ".to_q")
-        read_biased(reads, a.k, stem + ".to_k")
-        read_biased(reads, a.v, stem + ".to_v")
-        reads.read(a.q_norm.w, stem + ".norm_q.weight")
-        reads.read(a.k_norm.w, stem + ".norm_k.weight")
-        read_biased(reads, a.gate, stem + ".to_gate_logits")
-        read_biased(reads, a.out, stem + ".to_out.0")
-
-    def read_ffn(reads, ff, stem, biased):
-        if biased:
-            read_biased(reads, ff.up, stem + ".net.0.proj")
-            read_biased(reads, ff.down, stem + ".net.2")
-        else:
-            reads.read(ff.up, stem + ".net.0.proj.weight")
-            reads.read(ff.down, stem + ".net.2.weight")
-
-    def read_side(reads, sd, stem, prefix, biased):
-        table(reads, sd.table, "{}.{}scale_shift_table".format(stem, prefix), adaln_order(9))
-        av = "{}.{}_a2v_cross_attn_scale_shift_table".format(stem, "video" if prefix == "" else "audio")
-        banded(reads, sd.av_ss_table, av, 0, 4)
-        banded(reads, sd.av_gate_table, av, 4, 1)
-        table(reads, sd.prompt_table, "{}.{}prompt_scale_shift_table".format(stem, prefix), adaln_order(2))
-        read_attention(reads, sd.self_attn, "{}.{}attn1".format(stem, prefix))
-        read_attention(reads, sd.cross, "{}.{}attn2".format(stem, prefix))
-        read_ffn(reads, sd.ffn, "{}.{}ff".format(stem, prefix), biased)
-
-    def read_connector(reads, conn, stem):
-        registers = "connectors.{}_connector.learnable_registers".format(stem)
-        reads.read_expr(conn.registers, concat(0, [src(registers)] * (1024 // 128)))
-        for l, b in enumerate(conn.blocks):
-            at = "connectors.{}_connector.transformer_blocks.{}".format(stem, l)
-            read_attention(reads, b.attn, at + ".attn1")
-            read_ffn(reads, b.ffn, at + ".ff", True)
-
-    def read_dit(reads, dit):
-        at = lambda tail: "dit." + tail
-        read_stream(reads, dit.video, at("proj_in"), at("time_embed"), "", dim)
-        read_stream(reads, dit.audio, at("audio_proj_in"), at("audio_time_embed"), "audio_", audio_dim)
-        read_adaln(reads, dit.prompt, at("prompt_adaln"), dim, adaln_order(2))
-        read_adaln(reads, dit.audio_prompt, at("audio_prompt_adaln"), audio_dim, adaln_order(2))
-        for i, b in enumerate(dit.blocks):
-            stem = at("transformer_blocks.{}".format(i))
-            read_side(reads, b.video, stem, "", False)
-            read_side(reads, b.audio, stem, "audio_", True)
-            read_attention(reads, b.a2v, stem + ".audio_to_video_attn")
-            read_attention(reads, b.v2a, stem + ".video_to_audio_attn")
-        read_connector(reads, dit.video_conn, "video")
-        read_connector(reads, dit.audio_conn, "audio")
-
-    def read_text_encoder(reads, te):
-        at = lambda leaf: "te.model.language_model." + leaf
-        reads.read(te.embed, at("embed_tokens.weight"))
-        reads.read(te.final_norm.w, at("norm.weight"))
-        for l, w in enumerate(te.layers):
-            n = lambda leaf: at("layers.{}.{}".format(l, leaf))
-            reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.post_attn_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
-            reads.read(w.post_ffw_norm.w, n("post_feedforward_layernorm.weight"))
-            reads.read(w.q, n("self_attn.q_proj.weight"))
-            reads.read(w.k, n("self_attn.k_proj.weight"))
-            v = n("self_attn.v_proj.weight")
-            reads.read(w.v, v if has(v) else n("self_attn.k_proj.weight"))
-            reads.read(w.o, n("self_attn.o_proj.weight"))
-            reads.read(w.q_norm.w, n("self_attn.q_norm.weight"))
-            reads.read(w.k_norm.w, n("self_attn.k_norm.weight"))
-            reads.read(w.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.up, n("mlp.up_proj.weight"))
-            reads.read(w.down, n("mlp.down_proj.weight"))
-            reads.read(w.scalar, n("layer_scalar"))
-
-        # The checkpoint stacks the states channel-major (`c·49 + state`), ours
-        # state-major.
-        gemma_hidden = 3840
-        text_states = 49
-        cols = [ch * text_states + st for st in range(text_states) for ch in range(gemma_hidden)]
-        for p, stream_name in zip(te.proj, ["video", "audio"]):
-            stem = "connectors.{}_text_proj_in".format(stream_name)
-            reads.read_expr(p.w, src(stem + ".weight").gather(1, cols))
-            reads.read(p.bias, stem + ".bias")
-
-    def read(reads, m):
-        read_dit(reads, m.dit)
-        if m.te != None:
-            read_text_encoder(reads, m.te)
-        if m.vae != None:
-            read_vae(reads, m.vae)
-
-    return [
-        checkpoint("hf", extra = read),
-    ]
+def model(size = "2p5", kv_dtype = None, **overrides):
+    """LTX-2 of the size `size` names (`SIZES`), its text encoders' kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
+    return ltx2(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

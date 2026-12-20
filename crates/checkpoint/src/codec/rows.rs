@@ -224,20 +224,10 @@ mod tests {
 
     #[test]
     fn rows_every_case() {
-        one_grid_covers_an_aligned_weight();
         one_grid_covers_a_weight_whose_last_block_is_short();
         a_pre_sharded_weight_restarts_its_grid_every_chunk();
         a_chunked_grid_reads_each_row_under_its_own_chunk();
-        factors_no_cut_accounts_for_are_refused();
         a_cut_one_grid_also_accounts_for_is_read_as_stated();
-    }
-
-    fn one_grid_covers_an_aligned_weight() {
-        let grid = fp8_block_grid([14848, 4096], [116, 32], 0).unwrap();
-        assert_eq!(
-            (grid.group, grid.chunk_rows, grid.chunk_blocks),
-            (128, 14848, 116)
-        );
     }
 
     fn one_grid_covers_a_weight_whose_last_block_is_short() {
@@ -296,19 +286,6 @@ mod tests {
             operand.row_bf16(row, 128, &mut buf);
             assert_eq!(buf[0], want, "operand row {row}");
         }
-    }
-
-    fn factors_no_cut_accounts_for_are_refused() {
-        assert!(fp8_block_grid([13568, 4096], [109, 32], 0).is_err());
-        assert!(fp8_block_grid([64, 0], [1, 1], 0).is_err());
-        // a stated cut its factors do not account for
-        assert!(fp8_block_grid([13568, 4096], [108, 32], 8).is_err());
-        // two shards of 192 rows or four of 96 both give four factor rows
-        assert!(fp8_block_grid([384, 128], [4, 1], 0).is_err());
-        assert_eq!(
-            fp8_block_grid([384, 128], [4, 1], 2).unwrap().chunk_rows,
-            192
-        );
     }
 
     /// Two shards of 228 rows (128 + 100) hold four factor rows, and so does

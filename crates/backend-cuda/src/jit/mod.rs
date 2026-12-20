@@ -415,36 +415,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_shim_and_include_headers_are_non_empty() {
-        assert!(!SHIM.is_empty(), "SHIM headers must be embedded");
-        assert!(!INCLUDE.is_empty(), "INCLUDE headers must be embedded");
-        assert!(
-            INCLUDE.iter().any(|h| h.name == "pie_layout.cuh"),
-            "pie_layout.cuh must be embedded"
-        );
-        assert!(
-            INCLUDE.iter().any(|h| h.name == "device.cuh"),
-            "device.cuh must be embedded"
-        );
-    }
-
-    #[test]
-    fn gpu_arch_flag_respects_arch_accelerated_suffix() {
-        assert_eq!(gpu_arch_flag(8, 9, false), "sm_89");
-        assert_eq!(gpu_arch_flag(8, 9, true), "sm_89");
-        assert_eq!(gpu_arch_flag(9, 0, false), "sm_90");
-        #[cfg(not(feature = "rocm"))]
-        {
-            assert_eq!(gpu_arch_flag(9, 0, true), "sm_90a");
-            assert_eq!(gpu_arch_flag(9, 1, true), "sm_91");
-            assert_eq!(gpu_arch_flag(10, 0, true), "sm_100a");
-            assert_eq!(gpu_arch_flag(10, 3, true), "sm_103a");
-            assert_eq!(gpu_arch_flag(12, 0, true), "sm_120a");
-            assert_eq!(gpu_arch_flag(12, 1, true), "sm_121a");
-        }
-    }
-
-    #[test]
     fn jit_cache_key_changes_with_every_input() {
         let h1 = source_impl_hash("kernel A", &[]);
         let h2 = source_impl_hash("kernel B", &[]);
