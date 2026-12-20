@@ -6,7 +6,7 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/muse_spark.poem", "config")
-load("./lib/codec.poem", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
+load("./lib/codec.poem", "read_expr", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
 
 def probed(b, w, names):
     """Whether the reads are probed, `w`'s tensors `names` noted if so: a
@@ -65,9 +65,15 @@ def read_spark(b, s, c):
         read_over(b, w.post_ffw_scale, n("post_feedforward_layernorm.weight"), lambda x: x.bias(1.0))
         read_tensor(b, w.ffw_gate, n("post_feedforward_residual_gate.gate"))
         f = w.mlp
+        # A miniature's first experts: each expert-indexed tensor cut to
+        # them (the whole where it keeps every one).
+        count = f.gate.shape[0]
+        first = lambda name: lambda: src(name) if shape(name)[0] == count else src(name).slice(0, 0, count)
         # The router's output multiplier folded into its weight, as vLLM does.
-        read_over(b, f.router, n("mlp.gate.weight"), lambda x: x.scale(c.output_multiplier))
-        read_tensor(b, f.router_bias, n("mlp.gate.e_score_correction_bias"))
+        router = n("mlp.gate.weight")
+        read_over(b, f.router, router, lambda x: (x if shape(router)[0] == count else x.slice(0, 0, count)).scale(c.output_multiplier))
+        bias = n("mlp.gate.e_score_correction_bias")
+        read_expr(b, f.router_bias, bias, first(bias))
         read_tensor(b, f.pool, n("mlp.pre_expert_proj.weight"))
         read_tensor(b, f.pool_norm.w, n("mlp.pre_expert_norm.weight"))
         read_over(b, f.expert_scale, n("mlp.experts.post_expert_norm.weight"), lambda x: x.bias(1.0))
@@ -88,36 +94,63 @@ def read_spark(b, s, c):
                 quark_bank(b, bank, [n("mlp.experts.{}.{}_proj.weight".format(e, leg)) for e in range(experts)])
             continue
         gate_up, down = n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")
-        if probing or f.down.dtype == dtype.bf16:
+        if probing:
             read_fused(b, [f.gate, f.up], gate_up, axis = 1)
             read_tensor(b, f.down, down)
         else:
+            # Joined by the deployment, gate and up are read as the one bank
+            # the release stacks them in; apart, each leg its rows of it.
             j = joined(f.gate.name)
-            if j != None:
-                read_stacked_bank(b, join([f.gate, f.up], j.name, axis = 1), gate_up, legs = 2)
+            legs = [(join([f.gate, f.up], j.name, axis = 1), None)] if j != None else [(f.gate, 0), (f.up, 1)]
+            if f.down.dtype == dtype.bf16:
+                for w, leg in legs:
+                    rows = f.gate.shape[1]
+                    b.read_expr(w, first(gate_up)() if leg == None else first(gate_up)().slice(1, leg * rows, rows))
+                b.read_expr(f.down, first(down)())
+            elif count == shape(gate_up)[0] and j != None:
+                read_stacked_bank(b, legs[0][0], gate_up, legs = 2)
+                read_stacked_bank(b, f.down, down)
             else:
-                # Not joined (an import naming no deployment): each leg its
-                # rows of the stack.
-                nvfp4_leg(b, f.gate, gate_up, 0)
-                nvfp4_leg(b, f.up, gate_up, 1)
-            read_stacked_bank(b, f.down, down)
+                # An import naming no deployment, or a miniature's first
+                # experts.
+                for w, leg in legs:
+                    nvfp4_leg(b, w, gate_up, leg)
+                if count == shape(down)[0]:
+                    read_stacked_bank(b, f.down, down)
+                else:
+                    nvfp4_leg(b, f.down, down, None)
 
 def nvfp4_leg(b, w, stem, leg):
     """The routed bank `w`, the `leg`th of the two (gate, up) unsloth's
     NVFP4 release stacks under `stem` (`[experts, 2 * rows, cols / 2]` e2m1
-    pairs): its rows of the codes and of the e4m3 scales a 16, its column of
-    the `[experts, 2]` tensor scales landed once a row, and the expert's
-    input scale (its first leg's, as both legs read one activation)."""
+    pairs), or (`leg` None) all `stem` stores: its first experts' rows of
+    the codes and of the e4m3 scales a 16, each leg's column of the
+    `[experts, 2]` tensor scales (or the `[experts]` one) landed once a row
+    of it, and the expert's input scale (its first leg's, as both legs read
+    one activation)."""
     if w.dtype not in [dtype.nvfp4, dtype.nvfp4a4]:
         fail("`{}`: this checkpoint's experts are NVFP4, and this deployment reads them as {}; import the deployment that keeps them NVFP4".format(w.name, w.dtype))
     count, rows = w.shape[0], w.shape[1]
+    kept = lambda e: e if count == shape(stem)[0] else e.slice(0, 0, count)
+    part = lambda e: kept(e) if leg == None else kept(e).slice(1, leg * rows, rows)
+    gains = kept(src(stem + "_weight_scale_2"))
+    inputs = kept(src(stem + "_input_scale"))
+    stacked = len(shape(stem + "_weight_scale_2")) == 2
     f32 = raw(dtype.f32)
+    if not stacked:
+        per_row = gains.transmute([count, 1], f32).gather(1, [0] * rows)
+        input = inputs
+    else:
+        own = rows if leg != None else rows // 2
+        picks = [leg] if leg != None else [0, 1]
+        per_row = gains.gather(1, [p for p in picks for _ in range(own)])
+        input = inputs.slice(1, 0, 1).transmute([count], f32)
     b.extend([
-        tensor(w.name + ".pairs", src(stem).slice(1, leg * rows, rows), raw(dtype.u8), internal = True),
+        tensor(w.name + ".pairs", part(src(stem)), raw(dtype.u8), internal = True),
         tensor(w.name, out(w.name + ".pairs").transmute(w.shape, grouped(w)), grouped(w)),
-        tensor(scales_name(w.name), src(stem + "_weight_scale").slice(1, leg * rows, rows), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
-        tensor(global_scales_name(w.name), src(stem + "_weight_scale_2").slice(1, leg, 1).gather(1, [0] * rows), f32, shape = [count, rows], tensor_scaling = w),
-        tensor(input_scales_name(w.name), src(stem + "_input_scale").slice(1, 0, 1).transmute([count], f32), f32, shape = [count]),
+        tensor(scales_name(w.name), part(src(stem + "_weight_scale")), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
+        tensor(global_scales_name(w.name), per_row, f32, shape = [count, rows], tensor_scaling = w),
+        tensor(input_scales_name(w.name), input, f32, shape = [count]),
     ])
 
 def checkpoints(b, s, m):
