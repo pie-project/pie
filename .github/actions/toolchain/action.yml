@@ -118,3 +118,7 @@ runs:
           C:/t/pie-inferlets
         key: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ inputs.cache-key }}-${{ steps.rustc.outputs.release }}-
+
+    - if: inputs.cache-key != '' && runner.os != 'Windows'
+      shell: bash
+      run: bash scripts/ci/target-tmp-outside.sh

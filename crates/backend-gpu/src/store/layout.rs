@@ -441,12 +441,7 @@ impl Layout {
                     carried_max: Some(tokens),
                     // The replay lies in the rung's own rooms, laid for its
                     // tokens of own and of carried rows: no bytes beyond.
-                    scratch: engine::ScratchBytes {
-                        slot_bytes: Vec::new(),
-                        lane_bytes: 0,
-                        room_bytes: 0,
-                        pad: 1,
-                    },
+                    scratch: engine::ScratchBytes::default(),
                 })
                 .collect(),
             rs_compact: false,

@@ -24,15 +24,17 @@ def stored_as(w, plane, want):
 
 def bank_planes(w, blocks, scales, codes, lay):
     """The bank `w` (MXFP4) from its `blocks` codes and its `scales`
-    exponents, each laid out by `lay`."""
+    exponents, each read at the rows it stores (gate and up interleaved,
+    two banks' rows) and laid out by `lay`."""
     stored_as(w, blocks, codes)
     stored_as(w, scales, dtype.u8)
     e8m0 = encoding(dtype.e8m0)
+    held = lambda dims: [dims[0], shape(blocks)[BANK_ROWS], dims[2]]
     return [
-        tensor(w.name, lay(src(blocks).transmute(w.shape, grouped(w))), grouped(w)),
+        tensor(w.name, lay(src(blocks).transmute(held(w.shape), grouped(w))), grouped(w)),
         tensor(
             scales_name(w.name),
-            lay(src(scales).transmute(scales_shape(w), e8m0)),
+            lay(src(scales).transmute(held(scales_shape(w)), e8m0)),
             e8m0,
             shape = scales_shape(w),
             scaling = w,

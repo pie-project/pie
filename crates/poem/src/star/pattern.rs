@@ -1757,6 +1757,7 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 libraries: ctx_libraries,
                 base_dir: ctx_base,
                 variants: parsed,
+                module: poem_ir::ConfigureModule::default(),
             })
         } else {
             KernelImpl::Builtin
@@ -2449,6 +2450,10 @@ fn spec_libraries(spec: &PoemConfigureSpec) -> Vec<(&str, &str)> {
 }
 
 fn configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
+    spec.module.get_or_make(|| evaluate_configure_module(spec))
+}
+
+fn evaluate_configure_module(spec: &PoemConfigureSpec) -> anyhow::Result<FrozenModule> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     spec.manifest_source.hash(&mut hasher);
@@ -2500,76 +2505,223 @@ pub fn eval_configure_variants(
     call: &CallSnapshot,
     dev: &DevSnapshot,
 ) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
-    let matching: Vec<&ConfigureVariant> = spec
-        .variants
-        .iter()
-        .filter(|v| when_matches(&v.when, call, dev))
-        .collect();
+    let matching = matching_variants(spec, call, dev);
     if matching.is_empty() {
         return Ok(None);
     }
+    eval_matching(&configure_module(spec)?, spec, &matching, call, dev)
+}
 
-    let frozen = configure_module(spec)?;
+fn matching_variants<'s>(
+    spec: &'s PoemConfigureSpec,
+    call: &CallSnapshot,
+    dev: &DevSnapshot,
+) -> Vec<&'s ConfigureVariant> {
+    spec.variants
+        .iter()
+        .filter(|v| when_matches(&v.when, call, dev))
+        .collect()
+}
+
+/// The evaluator every configure call inside a [`configure_scope`] shares,
+/// made at the first one, over the scope's module.
+struct Scope<'v, 'a> {
+    module: &'a Module<'v>,
+    eval: RefCell<Option<Evaluator<'v, 'a, 'static>>>,
+}
+
+thread_local! {
+    /// The [`Scope`] open on this thread, erased; null where none is. Only
+    /// [`configure_scope`] sets it, to a `Scope` on its own stack frame, and
+    /// its drop guard clears it before that frame ends (on a panic too); a
+    /// thread-local, it is read only on the thread whose frame holds it.
+    static SCOPE: std::cell::Cell<*const ()> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Runs `f` with every configure call it makes on this thread sharing one
+/// evaluator, made at the first call and dropped, with every value the
+/// calls allocated, when `f` returns. A starlark evaluator allocates and
+/// zeroes its own stack, a megabyte, as it is made: a caller that configures
+/// many calls at once (a fire's walk, each new shape a call) makes it once.
+/// Inside an open scope, `f` joins it.
+pub fn configure_scope<R>(f: impl FnOnce() -> R) -> R {
+    if !SCOPE.with(std::cell::Cell::get).is_null() {
+        return f();
+    }
+    Module::with_temp_heap(|module| {
+        let scope = Scope {
+            module: &module,
+            eval: RefCell::new(None),
+        };
+        struct Open;
+        impl Drop for Open {
+            fn drop(&mut self) {
+                SCOPE.with(|open| open.set(std::ptr::null()));
+            }
+        }
+        SCOPE.with(|open| open.set(std::ptr::from_ref(&scope).cast()));
+        let open = Open;
+        let out = f();
+        drop(open);
+        out
+    })
+}
+
+fn eval_matching(
+    frozen: &FrozenModule,
+    spec: &PoemConfigureSpec,
+    matching: &[&ConfigureVariant],
+    call: &CallSnapshot,
+    dev: &DevSnapshot,
+) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
     let prev = COLLECTED_SPECS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    let result = Module::with_temp_heap(|module| -> anyhow::Result<Option<ConcreteLaunchPlan>> {
-        let mut eval = Evaluator::new(&module);
-        let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
-        let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
+    let open = SCOPE.with(std::cell::Cell::get);
+    let result = if open.is_null() {
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            configure_in(&mut eval, &module, frozen, spec, matching, call, dev)
+        })
+    } else {
+        // SAFETY: `open` is the `Scope` `configure_scope` keeps on its
+        // stack for as long as it is set, on this thread; the lifetimes
+        // erased are its module's, which outlives the evaluator the scope
+        // holds, and nothing this call returns borrows either (a plan is
+        // owned).
+        #[allow(unsafe_code)]
+        let scope = unsafe { &*open.cast::<Scope<'static, 'static>>() };
+        match scope.eval.try_borrow_mut() {
+            Ok(mut held) => {
+                let eval = held.get_or_insert_with(|| Evaluator::new(scope.module));
+                configure_in(eval, scope.module, frozen, spec, matching, call, dev)
+            }
+            // A configure call made from inside another's evaluation takes
+            // an evaluator of its own.
+            Err(_) => Module::with_temp_heap(|module| {
+                let mut eval = Evaluator::new(&module);
+                configure_in(&mut eval, &module, frozen, spec, matching, call, dev)
+            }),
+        }
+    };
+    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
+    result
+}
 
-        for var in matching {
-            // Configure fns are module-private (`_name`), so not `get`.
-            let (configure, _) = frozen.get_any_visibility(&var.configure_fn).map_err(|e| {
+/// The first of `matching`'s configure fns that answers a plan, run in
+/// `eval` over `module`.
+fn configure_in<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    module: &Module<'v>,
+    frozen: &FrozenModule,
+    spec: &PoemConfigureSpec,
+    matching: &[&ConfigureVariant],
+    call: &CallSnapshot,
+    dev: &DevSnapshot,
+) -> anyhow::Result<Option<ConcreteLaunchPlan>> {
+    let call_val = eval.heap().alloc(CallInfoValue(call.clone()));
+    let dev_val = eval.heap().alloc(DevInfoValue(dev.clone()));
+    for var in matching {
+        // Configure fns are module-private (`_name`), so not `get`.
+        let (configure, _) = frozen.get_any_visibility(&var.configure_fn).map_err(|e| {
+            anyhow::anyhow!(
+                "{}: `{}()` failed: {e}",
+                spec.manifest_path,
+                var.configure_fn
+            )
+        })?;
+        // SAFETY: `owned_frozen_value` adds a reference from this
+        // module's frozen heap to the cached manifest's, which keeps the
+        // function alive for as long as this module (and its values) are.
+        #[allow(unsafe_code)]
+        let configure = unsafe { configure.owned_frozen_value(module.frozen_heap()) }.to_value();
+        let out = eval
+            .eval_function(configure, &[call_val, dev_val], &[])
+            .map_err(|e| {
                 anyhow::anyhow!(
                     "{}: `{}()` failed: {e}",
                     spec.manifest_path,
                     var.configure_fn
                 )
             })?;
-            // SAFETY: `owned_frozen_value` adds a reference from this
-            // module's frozen heap to the cached manifest's, which keeps the
-            // function alive for as long as this module (and its values) are.
-            #[allow(unsafe_code)]
-            let configure =
-                unsafe { configure.owned_frozen_value(module.frozen_heap()) }.to_value();
-            let out = eval
-                .eval_function(configure, &[call_val, dev_val], &[])
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "{}: `{}()` failed: {e}",
-                        spec.manifest_path,
-                        var.configure_fn
-                    )
-                })?;
-            if out.is_none() {
-                continue;
-            }
-            if let Some(lp) = out.downcast_ref::<LaunchPassValue>() {
-                return Ok(Some(ConcreteLaunchPlan {
-                    step_prepare: None,
-                    passes: vec![PassOp::Launch(lp.pass.clone())],
-                    scratch_bytes: lp.scratch_bytes,
-                    zeroed_bytes: lp.zeroed_bytes,
-                }));
-            }
-            if let Some(cp) = out.downcast_ref::<ConcretePlanValue>() {
-                return Ok(Some(cp.0.clone()));
-            }
-            anyhow::bail!(
-                "{}: `{}()` must return `launch(...)`, `plan(...)`, or `None`, got {}",
-                spec.manifest_path,
-                var.configure_fn,
-                out.get_type()
-            );
+        if out.is_none() {
+            continue;
         }
-        Ok(None)
-    });
-    COLLECTED_SPECS.with(|c| *c.borrow_mut() = prev);
-    result
+        if let Some(lp) = out.downcast_ref::<LaunchPassValue>() {
+            return Ok(Some(ConcreteLaunchPlan {
+                step_prepare: None,
+                passes: vec![PassOp::Launch(lp.pass.clone())],
+                scratch_bytes: lp.scratch_bytes,
+                zeroed_bytes: lp.zeroed_bytes,
+            }));
+        }
+        if let Some(cp) = out.downcast_ref::<ConcretePlanValue>() {
+            return Ok(Some(cp.0.clone()));
+        }
+        anyhow::bail!(
+            "{}: `{}()` must return `launch(...)`, `plan(...)`, or `None`, got {}",
+            spec.manifest_path,
+            var.configure_fn,
+            out.get_type()
+        );
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Configure calls sharing a scope's evaluator answer as each in an
+    /// evaluator of its own, a failed call's leftovers included.
+    #[test]
+    fn configure_calls_in_one_scope_answer_as_calls_alone() {
+        let manifest = r#"
+def _rows(call, dev):
+    m = call.bucket_rows
+    if m > 64:
+        return None
+    return launch(
+        source = "rows.cu",
+        entry = "rows<%d>" % m,
+        grid = [(call.cols("x") + 127) // 128, m, 1],
+        block = [128, 1, 1],
+        args = [IN("x"), OUT(), m],
+    )
+
+kernel("rows", variants = [variant(when = {}, configure = _rows)])
+"#;
+        let specs = eval_optim_source("cuda/rows/rows.poem", manifest).expect("eval manifest");
+        let KernelImpl::PoemConfigure(cfg) = &specs[0].impl_ else {
+            panic!("expected PoemConfigure");
+        };
+        let mut missing = cfg.clone();
+        missing.variants[0].configure_fn = "no_such_configure".to_owned();
+        let dev = DevSnapshot::default();
+        let calls: Vec<(PoemConfigureSpec, CallSnapshot)> = [1u32, 8, 1011, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(at, m)| {
+                let mut call = CallSnapshot {
+                    symbol: "rows".into(),
+                    bucket_rows: m,
+                    ..Default::default()
+                };
+                call.cols.insert("x".into(), 1024);
+                let spec = if at == 2 { &missing } else { cfg };
+                (spec.clone(), call)
+            })
+            .collect();
+        let show = |(cfg, call): &(PoemConfigureSpec, CallSnapshot)| match eval_configure_variants(
+            cfg, call, &dev,
+        ) {
+            Ok(plan) => format!("{plan:?}"),
+            Err(e) => format!("error: {e}"),
+        };
+        let alone: Vec<String> = calls.iter().map(show).collect();
+        let scoped: Vec<String> = configure_scope(|| calls.iter().map(show).collect());
+        assert_eq!(scoped, alone);
+        assert!(alone[0].starts_with("Some"), "{alone:?}");
+        assert!(alone[2].starts_with("error"), "{alone:?}");
+    }
 
     #[test]
     fn a_plan_states_a_scratch_past_two_gib() {

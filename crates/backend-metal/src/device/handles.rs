@@ -10,6 +10,9 @@ pub const NIL: u32 = u32::MAX;
 pub struct Binding {
     slab: Slab,
     offset: u64,
+    /// The bytes the handle binds from `offset`: as it was bound or cut, or
+    /// to the buffer's end where it was bound by an offset alone.
+    len: u64,
 }
 
 impl Binding {
@@ -19,6 +22,7 @@ impl Binding {
         Binding {
             slab: buffer.slab().clone(),
             offset,
+            len: buffer.bytes().saturating_sub(offset),
         }
     }
 
@@ -80,6 +84,7 @@ impl Handles {
         rows.push(Binding {
             slab: buffer.slab().clone(),
             offset,
+            len,
         });
         Ok(at as u32)
     }
@@ -197,19 +202,25 @@ impl Handles {
     }
 
     pub fn cut(&self, handle: u32, skip: u64, len: u64) -> Result<u32> {
-        let (slab, offset) = {
+        let (slab, offset, held) = {
             let rows = self.rows.borrow();
             let row = rows.get(handle as usize).ok_or_else(|| Fault::Unbound {
                 what: format!("handle {handle}, which this load minted no row for"),
             })?;
-            (row.slab.clone(), row.offset)
+            (row.slab.clone(), row.offset, row.len)
         };
         let at_offset = offset.checked_add(skip).ok_or(Fault::Ceiling {
             what: "bytes of a device reservation",
             need: u64::MAX,
             have: offset,
         })?;
-        let _ = len;
+        if skip.checked_add(len).is_none_or(|end| end > held) {
+            return Err(Fault::Ceiling {
+                what: "bytes of a handle a cut takes",
+                need: skip.saturating_add(len),
+                have: held,
+            });
+        }
         let mut rows = self.rows.borrow_mut();
         let at = rows.len();
         if at >= NIL as usize {
@@ -222,6 +233,7 @@ impl Handles {
         rows.push(Binding {
             slab,
             offset: at_offset,
+            len,
         });
         Ok(at as u32)
     }
@@ -241,6 +253,7 @@ impl Handles {
         *row = Binding {
             slab: buffer.slab().clone(),
             offset,
+            len: buffer.bytes().saturating_sub(offset),
         };
         Ok(())
     }
@@ -255,6 +268,7 @@ impl Handles {
         *row = Binding {
             slab: buffer.slab().clone(),
             offset: 0,
+            len: buffer.bytes(),
         };
         Ok(())
     }

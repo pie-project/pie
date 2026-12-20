@@ -310,6 +310,14 @@ impl Grid {
     pub const fn of(lanes: [u32; 3], group: [u32; 3]) -> Self {
         Self { lanes, group }
     }
+
+    /// The threadgroups the grid launches.
+    #[must_use]
+    pub fn groups(&self) -> u64 {
+        (0..3)
+            .map(|at| u64::from(self.lanes[at].div_ceil(self.group[at].max(1))))
+            .product()
+    }
 }
 
 impl Geometry for Grid {

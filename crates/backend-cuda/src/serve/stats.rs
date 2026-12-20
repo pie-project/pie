@@ -361,9 +361,8 @@ impl Shell {
                     carried_max: Some(max_tokens),
                     scratch: engine::ScratchBytes {
                         slot_bytes: vec![row],
-                        lane_bytes: 0,
                         room_bytes: rows.saturating_mul(row),
-                        pad: 1,
+                        ..engine::ScratchBytes::default()
                     },
                 })
                 .collect();

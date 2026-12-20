@@ -264,8 +264,11 @@ pub fn split_rows(
         x.width,
         "the two halves cover the packed row"
     );
-    let left_dim = stated(OP, nonzero(OP, "the left half of this cut", left.width)?)?;
-    let right_dim = stated(OP, nonzero(OP, "the right half of this cut", right.width)?)?;
+    // Either half may be empty (a latent rotating no dims cuts off none),
+    // the row it cuts not.
+    nonzero(OP, "the row this cut halves", x.width)?;
+    let left_dim = stated(OP, left.width)?;
+    let right_dim = stated(OP, right.width)?;
     let vectors = x.dtype == Dtype::Bf16
         && left.width.is_multiple_of(VEC_WIDTH)
         && right.width.is_multiple_of(VEC_WIDTH)

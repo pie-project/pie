@@ -269,6 +269,10 @@ struct Chunk {
     alias: Retained<ProtocolObject<dyn MTLBuffer>>,
     bytes: u64,
     mapped: u64,
+    /// The bytes from the heap's start a mapping has ever named: past them
+    /// the heap holds what it was made with, zeroes; under them, what it
+    /// last held.
+    ever: u64,
     /// In the mapping side's residency set. A heap kept spare is not: every
     /// heap in the set is backed whole by the first frame committed.
     resident: bool,
@@ -796,7 +800,7 @@ impl Elastic {
                     // A heap given back holds what its last owner wrote; a
                     // made one comes zeroed, and so does this. Its unmap has
                     // landed, so no GPU work touches it.
-                    if chunk.mapped > 0 {
+                    if chunk.ever > 0 {
                         // SAFETY: the alias spans the heap's `bytes`,
                         // host-visible.
                         unsafe {
@@ -824,6 +828,7 @@ impl Elastic {
                         0,
                     );
                     chunk.mapped = bytes;
+                    chunk.ever = bytes;
                     self.top[slot] = Some(chunk);
                     mapped += bytes;
                 }
@@ -1103,6 +1108,8 @@ impl Elastic {
     /// addressable, not host owned -- between frames the host owns them
     /// outright, during one it does not.
     pub unsafe fn zero(&self, offset: u64, bytes: u64) -> Result<()> {
+        #[cfg(test)]
+        HOST_CLEARED.with(|cleared| cleared.set(cleared.get() + bytes));
         if bytes < ZERO_SPLIT {
             return self.walk_spans(offset, bytes, |span, _, take| {
                 // SAFETY: `host_span` returned `take` writable bytes there.
@@ -1365,6 +1372,12 @@ pub fn heaps_made() -> u64 {
     HEAPS_MADE.with(std::cell::Cell::get)
 }
 
+#[cfg(all(test, target_vendor = "apple"))]
+thread_local! {
+    /// The bytes [`Elastic::zero`] cleared on the host, on this thread.
+    pub static HOST_CLEARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The bytes from which [`Elastic::zero`] clears on several threads.
 #[cfg(target_vendor = "apple")]
 const ZERO_SPLIT: u64 = 32 * 1024 * 1024;
@@ -1448,6 +1461,7 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
         alias,
         bytes,
         mapped: 0,
+        ever: 0,
         resident: false,
         set: sparse.heap_set(),
     })
@@ -1515,12 +1529,12 @@ pub fn create(sparse: &Arc<Sparse>, arena: &Arena, len: u64) -> Result<Elastic> 
 /// Queue the remaps that attach memory to `buffer` until at least `bytes`
 /// of it is mapped, charging the arena as it goes.
 ///
-/// Returns the newly mapped range, or `None` when nothing had to change.
+/// Returns what was newly mapped, or `None` when nothing had to change.
 /// Idempotent: an ask below what is already mapped costs nothing, which is
 /// what lets a caller ask on every step. The remaps have been issued, not
 /// landed, when this returns -- [`map_all`] is the caller that flushes.
 #[cfg(target_vendor = "apple")]
-fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
+fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<Grown>> {
     if bytes > buffer.len {
         return Err(Fault::Ceiling {
             what: "bytes of an elastic buffer",
@@ -1544,6 +1558,7 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     // queue while `buffer.chunks` is borrowed mutably.
     let target_buffer = buffer.buffer.clone();
     let mut resided = false;
+    let mut fresh: Vec<(u64, u64)> = Vec::new();
     while buffer.committed < target {
         if buffer
             .chunks
@@ -1587,7 +1602,17 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
             grow / TILE,
             chunk.mapped / TILE,
         );
+        // What this maps past the heap's `ever` reads as the heap was made.
+        let held = grow.min(chunk.ever.saturating_sub(chunk.mapped));
+        if held < grow {
+            let at = buffer.committed + held;
+            match fresh.last_mut() {
+                Some((from, len)) if *from + *len == at => *len += grow - held,
+                _ => fresh.push((at, grow - held)),
+            }
+        }
         chunk.mapped += grow;
+        chunk.ever = chunk.ever.max(chunk.mapped);
         buffer.committed += grow;
 
         let mut state = state.lock().expect("state lock poisoned");
@@ -1597,7 +1622,24 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     if resided {
         sparse.commit_heaps();
     }
-    Ok(Some((from, buffer.committed)))
+    Ok(Some(Grown {
+        from,
+        to: buffer.committed,
+        fresh,
+    }))
+}
+
+/// What a growth newly mapped of a buffer: `[from, to)`, and of it the runs
+/// mapped onto heap bytes no mapping had named before, which read zero
+/// already (a heap's memory comes from the system zero-filled, as every
+/// fresh page does); the rest holds what its heap last held.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grown {
+    pub from: u64,
+    pub to: u64,
+    /// `(offset, bytes)` runs in the buffer, ascending.
+    pub fresh: Vec<(u64, u64)>,
 }
 
 /// One buffer and how many bytes of it a batch growth wants mapped.
@@ -1618,9 +1660,10 @@ pub struct Target<'a> {
 /// host wait rather than one per layer. Callers must initialize new bytes
 /// before reading, because a placement heap's memory is whatever it
 /// was last used for and a kv page that reads stale keys is a wrong answer
-/// nothing downstream can detect.
+/// nothing downstream can detect; the runs [`Grown::fresh`] names were
+/// never used, and read zero as the heap was made.
 ///
-/// Returns, per target, the range that was newly mapped.
+/// Returns, per target, what was newly mapped ([`Grown`]).
 ///
 /// # Errors
 ///
@@ -1629,7 +1672,7 @@ pub struct Target<'a> {
 /// [`Fault::Device`] for mapping queue errors or a batch across two arenas -- two budgets
 /// cannot be priced as one.
 #[cfg(target_vendor = "apple")]
-pub fn map_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<(u64, u64)>>> {
+pub fn map_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<Grown>>> {
     let mut arena: Option<Arena> = None;
     let mut delta = 0u64;
     for target in targets.iter() {

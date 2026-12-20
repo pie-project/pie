@@ -30,14 +30,16 @@ def sublayers(pattern):
 
 def mxfp8_snapped(b, name):
     """The bf16 `name` rounded to the MXFP8 grid its `qscale_weight` states:
-    `e4m3(w / s) * s` (s a power of two, so exact at bf16)."""
+    `e4m3(w / s) * s` (s a power of two, so exact at bf16), each tensor one
+    kernel's op over stored or landed bytes."""
     scale = name[:-len(".weight")] + ".qscale_weight"
     b.extend([
         tensor(name + ".inv", src(scale).unary("recip"), F32_, internal = True),
-        tensor(name + ".codes", src(name).cast(F32_).scale_by(out(name + ".inv")).cast(E4M3_), E4M3_, internal = True),
-        tensor(name + ".f32", out(name + ".codes").cast(F32_), F32_, internal = True),
+        tensor(name + ".scaled", src(name).scale_by(out(name + ".inv")), BF16_, internal = True),
+        tensor(name + ".codes", out(name + ".scaled").cast(E4M3_), E4M3_, internal = True),
+        tensor(name + ".grid", out(name + ".codes").cast(BF16_), BF16_, internal = True),
     ])
-    return out(name + ".f32").scale_by(src(scale)).cast(BF16_)
+    return out(name + ".grid").scale_by(src(scale))
 
 def proj(b, w, name, part = None):
     """A projection stored bf16, beside its MXFP8 factors where it has
@@ -47,14 +49,15 @@ def proj(b, w, name, part = None):
         # Probed, the weight is noted by its bf16 values alone.
         if not b.reads_weights:
             read_expr(b, w, name, None, part = part)
-        else:
-            read_expr(b, w, [name, scale], lambda: mxfp8_snapped(b, name), part = part)
+        elif w != None or part == None:
+            # Landed as `name` is stored (bf16), then brought to `w`'s dtype.
+            b.read_over(w, name, lambda _: mxfp8_snapped(b, name))
     else:
         read_weight(b, w, name, part = part)
 
 def f32(b, w, name):
-    """A small vector stored bf16 (or f32), held f32."""
-    read_expr(b, w, name, lambda: src(name).cast(F32_) if stored(name) != F32_ else src(name))
+    """A small vector stored bf16 (or f32), held f32: the read casts it."""
+    read_expr(b, w, name, lambda: src(name))
 
 def mxfp4_bank(b, w, stems):
     """A routed bank from each expert's MXFP4 `*.weight` (`[rows, cols/2]`

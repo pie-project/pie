@@ -1237,23 +1237,19 @@ impl PoolRoom<'_> {
             .rows
             .windows
             .iter()
-            .map(|w| {
-                if self.addressing == Addressing::Refs {
-                    return 0;
-                }
-                let context = seated.context().div_ceil(w.tokens.max(1)).max(1);
-                let ring = self.rows.ring.as_ref().map_or(0, |_| {
-                    crate::chunks::MetalRing::rows(w.rows, w.tokens.max(1)) / w.tokens.max(1)
-                });
-                context.max(ring)
+            .map(|w| match self.addressing {
+                Addressing::Refs => 0,
+                Addressing::Seats => Layout::window_seat_pages(
+                    seated.context(),
+                    w.rows,
+                    w.tokens,
+                    self.rows.ring.is_some(),
+                ),
             })
             .collect();
         let least = match self.addressing {
             Addressing::Refs => self.rows.sequence_chunks(seated),
-            Addressing::Seats => {
-                self.rows.least_chunks(seated.pages_per_slot)
-                    + self.rows.window_chunks(window_pages.iter().copied())
-            }
+            Addressing::Seats => self.rows.least_chunks(seated.pages_per_slot, &window_pages),
         };
         let total = engine::chunk::fit(self.room, chunk, 0, least)
             .map_err(Fault::FitShort)?
@@ -1442,7 +1438,28 @@ impl PreparedLoad<'_> {
         // wired for the life of the load, in what the device's measured
         // capacity leaves once the model's bytes and one fire's are placed.
         // A stated `kv_budget` is its bytes; none takes all of the room.
-        let rs_layout = crate::rs::Layout::read(&boot.trace)?.map(std::sync::Arc::new);
+        // Its work area holds the lanes that fill the device in the kernels
+        // reading it: the device's full-rate workgroups, its cores times the
+        // workgroups a core holds at once as its profile measures them
+        // (`engine::roofline::Constants::full_rate_workgroups`).
+        let full_rate = chip
+            .rates()
+            .workgroups_per_core
+            .zip(device.cores())
+            .map(|(per, cores)| per * f64::from(cores.max(1)));
+        let rs_layout = crate::rs::Layout::read(&boot.trace)?
+            .map(|layout| layout.with_work_lanes(full_rate))
+            .map(std::sync::Arc::new);
+        if let Some(layout) = rs_layout.as_deref()
+            && let Some(lanes) = layout.work_lanes
+        {
+            tracing::info!(
+                lanes,
+                full_rate,
+                groups_a_lane = layout.work_lane_groups,
+                "metal: the recurrent work area holds a lane group"
+            );
+        }
         let rows = crate::store::Rows::plan(&boot.trace, &recipe, &facts, rs_layout.as_deref())?;
         let page_size = rows.page_size(boot.page_size);
         let paging_at = |pages: u64, slots: u32| Paging::of(page_size, boot.context, slots, pages);
@@ -2842,6 +2859,7 @@ impl Shell {
             scratch: engine::ScratchBytes {
                 slot_bytes: layout.slots.clone(),
                 lane_bytes: layout.work_elems.saturating_mul(4),
+                lane_cap: layout.work_lanes,
                 room_bytes: self
                     .arena
                     .rs_rooms()
@@ -3928,6 +3946,11 @@ impl engine::frame::Shell for Shell {
         // What the fire touches of the carve is mapped before it runs.
         self.pools.touch(&prepared.touched)?;
         let walked = self.walk_once(&prepared)?;
+        // What its kernels were handed of the rs scratch, mapped before the
+        // frame is committed: the slots the fire's path binds, at its rows.
+        if let Some(seat) = prepared.bindings.rs.as_ref() {
+            self.pools.touch(&seat.touched())?;
+        }
         fire_trace(|| "forward-encoded".to_string());
         let profile = crate::encode::kernel_profile();
         if !profile.is_empty() {
@@ -4667,7 +4690,7 @@ mod tables {
         let mut layout = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, 16)
             .expect("a ref-addressed sequence")
             .with_tables(2);
-        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0], 1, 16);
+        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0, 0], 1, 16, []);
         // Null, two table chunks and sixteen KV pages leave eight chunks for weights.
         assert!(Pools::seats_every_atom(&layout, &[(8, 1)]));
         assert!(!Pools::seats_every_atom(&layout, &[(9, 1)]));

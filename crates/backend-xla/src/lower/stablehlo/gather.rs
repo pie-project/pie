@@ -719,8 +719,8 @@ pub fn split_rows(
     right: Landing,
 ) -> Result<(Val, Val), Error> {
     const OP: &str = "gather.split_rows";
-    nonzero(OP, "the left half of this cut", left.width)?;
-    nonzero(OP, "the right half of this cut", right.width)?;
+    // Either half may be empty, the row it cuts not.
+    nonzero(OP, "the row this cut halves", x.width)?;
     if left.width != width {
         return Err(refuse(
             OP,

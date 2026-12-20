@@ -511,8 +511,8 @@ pub fn split_rows(
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_rows";
     dtype_dispatch!(OP, x.dtype, { Bf16 => (), F32 => () });
-    nonzero(OP, "the left half of this cut", left.width)?;
-    nonzero(OP, "the right half of this cut", right.width)?;
+    // Either half may be empty, the row it cuts not.
+    nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(
         left.width, width,
         "the left half is the width this cut states"

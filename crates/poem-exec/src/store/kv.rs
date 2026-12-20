@@ -135,13 +135,15 @@ pub fn width_of(trace: &Trace, value: ValueId) -> Result<u64> {
 pub fn attention_counts(trace: &Trace) -> Result<(u64, u64)> {
     let mut query = std::collections::BTreeMap::new();
     for node in &trace.nodes {
-        let Some(read) = reads(&node.op) else {
+        // A key costs the same whatever a paged attention carries beside
+        // its scores (a bias, a log-sum-exp, a selection).
+        let Operation::Attn(Attn::Paged { q, cache, .. }) = &node.op else {
             continue;
         };
-        let Some(row) = row_of(trace, read.cache) else {
+        let Some(row) = row_of(trace, *cache) else {
             continue;
         };
-        let width = width_of(trace, read.q)?;
+        let width = width_of(trace, *q)?;
         let seat = query.entry(row).or_insert(0u64);
         *seat = (*seat).max(width);
     }

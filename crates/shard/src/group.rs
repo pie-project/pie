@@ -2507,12 +2507,7 @@ mod tests {
         let replay = |own: u32| engine::RungReplay {
             own_max: Some(own),
             carried_max: Some(own),
-            scratch: engine::fire::ScratchBytes {
-                slot_bytes: Vec::new(),
-                lane_bytes: 0,
-                room_bytes: 0,
-                pad: 1,
-            },
+            scratch: engine::fire::ScratchBytes::default(),
         };
         let mut chunks = engine::chunk::ChunkFacts {
             act_chunks: vec![(16, 1), (128, 2), (512, 6), (2048, 12)],

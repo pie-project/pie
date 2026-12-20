@@ -260,7 +260,7 @@ template <typename T, int WIDTH, int DMAX>
   const float qscale = metal::rsqrt(float(d));
   const size_t cells = size_t(d) * size_t(d);
   device float* bank = pie_state_atom(rstate, map, ids, uint(h), ulong(cells));
-  device float* state = work + (size_t(lane0 + r) * size_t(heads) + size_t(h)) * cells;
+  device float* state = work + (size_t(r) * size_t(heads) + size_t(h)) * cells;
 
   for (int vi = tid; vi < d; vi += WIDTH) {
     for (int i = 0; i < d; ++i) {

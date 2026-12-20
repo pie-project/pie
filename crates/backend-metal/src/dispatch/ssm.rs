@@ -239,11 +239,11 @@ impl Run<'_> {
                                 scalars_row_bytes: scalars.row_bytes,
                             }),
                         (Some(((kp, up), sp)), None) => Some(ssm::Corrected {
-                            keys: seat.ext_in[kp],
+                            keys: seat.plane(kp),
                             key_row_bytes: plane_row_bytes(&seat, kp, OP)?,
-                            u: seat.ext_in[up],
+                            u: seat.plane(up),
                             u_row_bytes: plane_row_bytes(&seat, up, OP)?,
-                            scalars: seat.ext_in[sp],
+                            scalars: seat.plane(sp),
                             scalars_row_bytes: plane_row_bytes(&seat, sp, OP)?,
                         }),
                     };
@@ -278,27 +278,19 @@ impl Run<'_> {
                         && self.rs_snapshots(*state)?.is_none()
                         && self.carried_window(&seat)?
                     {
-                        return ssm::gated_delta_carried(
-                            self.ctx(),
-                            self.tuning(),
+                        return self.rs_carried(
+                            &seat,
                             ext_qkv,
-                            self.qo_indptr()?,
-                            &self.rs_committed(&seat, *state)?,
+                            *state,
                             &ssm::VerifyGates {
                                 ba,
                                 dt_bias,
                                 a_log,
                                 gates: self.tensor(*gates)?,
                             },
-                            ba_paged,
-                            corrected,
-                            &self.recurrent(*state)?,
-                            *k_heads,
-                            *v_heads,
-                            *k_dim,
-                            *v_dim,
+                            (ba_paged, corrected),
+                            (*k_heads, *v_heads, *k_dim, *v_dim),
                             self.tensor(*y)?,
-                            self.dots_table(&seat, *k_heads)?,
                         );
                     }
                     let scattered = planes.filter(|_| paged.is_none());
@@ -324,9 +316,9 @@ impl Run<'_> {
                         self.rs_snapshots(*state)?,
                     );
                     if let (Ok(()), Some(((kp, up), sp))) = (&landed, scattered) {
-                        self.rs_scatter(OP, &seat, kp, seat.ext_in[kp])?;
-                        self.rs_scatter(OP, &seat, up, seat.ext_in[up])?;
-                        self.rs_scatter(OP, &seat, sp, seat.ext_in[sp])?;
+                        self.rs_scatter(OP, &seat, kp, seat.plane(kp))?;
+                        self.rs_scatter(OP, &seat, up, seat.plane(up))?;
+                        self.rs_scatter(OP, &seat, sp, seat.plane(sp))?;
                     }
                     landed?;
                     // A compact fire's decode lanes beside wider ones read
@@ -335,27 +327,19 @@ impl Run<'_> {
                     if let (Some(ba_paged), Some(corrected)) = (paged, corrected)
                         && self.window_has_compact_decode(&seat)
                     {
-                        ssm::gated_delta_carried(
-                            self.ctx(),
-                            self.tuning(),
+                        self.rs_carried(
+                            &seat,
                             ext_qkv,
-                            self.qo_indptr()?,
-                            &self.rs_committed(&seat, *state)?,
+                            *state,
                             &ssm::VerifyGates {
                                 ba,
                                 dt_bias,
                                 a_log,
                                 gates: self.tensor(*gates)?,
                             },
-                            ba_paged,
-                            corrected,
-                            &self.recurrent(*state)?,
-                            *k_heads,
-                            *v_heads,
-                            *k_dim,
-                            *v_dim,
+                            (ba_paged, corrected),
+                            (*k_heads, *v_heads, *k_dim, *v_dim),
                             self.tensor(*y)?,
-                            self.dots_table(&seat, *k_heads)?,
                         )?;
                     }
                     return Ok(());
@@ -367,22 +351,25 @@ impl Run<'_> {
                 }
                 let ext_gates = self.rs_ext_of(OP, &seat, *gates)?;
                 let ext_y = self.rs_out(OP, &seat, *y)?;
-                ssm::gated_delta_committed_landing(
-                    self.ctx(),
-                    self.tuning(),
-                    ext_qkv,
-                    self.qo_indptr()?,
-                    &self.rs_committed(&seat, *state)?,
-                    ext_gates,
-                    &self.recurrent(*state)?,
-                    seat.work,
-                    *k_heads,
-                    *v_heads,
-                    *k_dim,
-                    *v_dim,
-                    ext_y,
-                    self.rs_snapshots(*state)?,
-                )?;
+                let dims = (*k_heads, *v_heads, *k_dim, *v_dim);
+                let form = ssm::CommittedForm::of(self.tuning(), dims);
+                let work = form.reads_work().then(|| seat.work());
+                for group in self.work_groups(&seat, form.reads_work())? {
+                    ssm::gated_delta_committed_landing(
+                        self.ctx(),
+                        self.tuning(),
+                        form,
+                        self.rows_on(ext_qkv, group.ext_rows)?,
+                        group.indptr,
+                        &group.committed(self.rs_committed(&seat, *state)?),
+                        self.rows_on(ext_gates, group.ext_rows)?,
+                        &self.recurrent(*state)?,
+                        work,
+                        dims,
+                        self.rows_on(ext_y, group.ext_rows)?,
+                        group.snapshots(self.rs_snapshots(*state)?),
+                    )?;
+                }
                 self.rs_land(OP, &seat, ext_y, *y)
             }
             Ssm::CausalConv1d {
@@ -661,23 +648,27 @@ impl Run<'_> {
                 let ext_f = self.rs_extend(OP, &seat, *f)?;
                 let ext_b = self.rs_extend(OP, &seat, *b)?;
                 let ext_y = self.rs_out(OP, &seat, *y)?;
-                ssm::kda_committed(
-                    self.ctx(),
-                    ext_mixed,
-                    self.qo_indptr()?,
-                    &self.rs_committed(&seat, *state)?,
-                    ext_f,
-                    ext_b,
-                    self.tensor(*dt_bias)?,
-                    self.tensor(*a_log)?,
-                    &self.recurrent(*state)?,
-                    seat.work,
-                    *heads,
-                    *head_dim,
-                    *norm_eps,
-                    *gate_floor,
-                    ext_y,
-                )?;
+                // Its kernel holds each lane's state in the work area.
+                let work = seat.work();
+                for group in self.work_groups(&seat, true)? {
+                    ssm::kda_committed(
+                        self.ctx(),
+                        self.rows_on(ext_mixed, group.ext_rows)?,
+                        group.indptr,
+                        &group.committed(self.rs_committed(&seat, *state)?),
+                        self.rows_on(ext_f, group.ext_rows)?,
+                        self.rows_on(ext_b, group.ext_rows)?,
+                        self.tensor(*dt_bias)?,
+                        self.tensor(*a_log)?,
+                        &self.recurrent(*state)?,
+                        work,
+                        *heads,
+                        *head_dim,
+                        *norm_eps,
+                        *gate_floor,
+                        self.rows_on(ext_y, group.ext_rows)?,
+                    )?;
+                }
                 self.rs_land(OP, &seat, ext_y, *y)
             }
             Ssm::Kda {
@@ -823,34 +814,75 @@ impl crate::run::Run<'_> {
         }
         let ext_y = self.rs_out(OP, seat, y)?;
         let planes = ssm::ProductPlanes {
-            keys: seat.ext_in[keys_plane],
-            u: seat.ext_in[u_plane],
+            keys: seat.plane(keys_plane),
+            u: seat.plane(u_plane),
         };
-        ssm::gated_delta_product_committed(
-            self.ctx(),
-            ext_qkv,
-            self.qo_indptr()?,
-            &self.rs_committed(seat, state)?,
-            ext_gates,
-            &self.recurrent(state)?,
-            seat.work,
-            dims,
-            ext_y,
-            planes,
-            self.rs_snapshots(state)?,
-        )?;
+        // Its kernel holds each lane's state in the work area; the planes
+        // land at the own rows, which the group's indptr keeps.
+        let work = seat.work();
+        for group in self.work_groups(seat, true)? {
+            ssm::gated_delta_product_committed(
+                self.ctx(),
+                self.rows_on(ext_qkv, group.ext_rows)?,
+                group.indptr,
+                &group.committed(self.rs_committed(seat, state)?),
+                self.rows_on(ext_gates, group.ext_rows)?,
+                &self.recurrent(state)?,
+                work,
+                dims,
+                self.rows_on(ext_y, group.ext_rows)?,
+                planes,
+                group.snapshots(self.rs_snapshots(state)?),
+            )?;
+        }
         self.rs_scatter(OP, seat, keys_plane, planes.keys)?;
         self.rs_scatter(OP, seat, u_plane, planes.u)?;
         self.rs_land(OP, seat, ext_y, y)
     }
 
-    /// Whether this window's lanes each run one row of their own over their
-    /// carried rows (any number of them): a decode step the carried scan
-    /// serves.
+    /// The carried scan ([`ssm::gated_delta_carried`]) over the window's
+    /// lanes: in the groups the seat's work area holds where it reads the
+    /// area ([`Self::work_groups`]), else in one launch.
+    #[allow(clippy::too_many_arguments)]
+    fn rs_carried(
+        &self,
+        seat: &crate::rs::Seat,
+        ext_qkv: crate::kernels_metal::Tensor,
+        state: poem_ir::ValueId,
+        gates: &ssm::VerifyGates,
+        (ba_paged, corrected): (ssm::Paged, ssm::Corrected),
+        (k_heads, v_heads, k_dim, v_dim): (u32, u32, u32, u32),
+        y: crate::kernels_metal::Tensor,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        let table = self.dots_table(seat, k_heads)?;
+        let lanes = self.window_lanes()?.1;
+        let form = ssm::CarriedForm::of(self.tuning(), lanes, k_heads, v_heads, table);
+        let work = form.reads_work().then(|| seat.work());
+        for group in self.work_groups(seat, form.reads_work())? {
+            ssm::gated_delta_carried(
+                self.ctx(),
+                self.rows_on(ext_qkv, group.ext_rows)?,
+                group.indptr,
+                &group.committed(self.rs_committed(seat, state)?),
+                gates,
+                ba_paged,
+                corrected,
+                &self.recurrent(state)?,
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                y,
+                table,
+                form,
+                work,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The per-head table a carried window's scan reads (`ssm::DotsTable`),
-    /// in the seat's work area (the verify path's, unused by the carried
-    /// scan): refused by name where the window's lanes carry more rows than
-    /// it holds for each lane and key head.
+    /// in the seat's work area.
     pub(crate) fn dots_table(
         &self,
         seat: &crate::rs::Seat,
@@ -872,11 +904,7 @@ impl crate::run::Run<'_> {
         // each chunk's reductions itself (`ssm::DotsTable::fits`).
         let rows = u32::try_from(seat.layout.work_elems * 4 / 16 / u64::from(k_heads.max(1)))
             .unwrap_or(u32::MAX);
-        Ok(ssm::DotsTable {
-            table: seat.work,
-            rows,
-            max_rep,
-        })
+        Ok(ssm::DotsTable { rows, max_rep })
     }
 
     /// Whether a lane of this window takes fewer extended rows than it
@@ -904,6 +932,9 @@ impl crate::run::Run<'_> {
         ))
     }
 
+    /// Whether this window's lanes each run one row of their own over their
+    /// carried rows (any number of them): a decode step the carried scan
+    /// serves.
     pub(crate) fn carried_window(&self, seat: &crate::rs::Seat) -> crate::run::Ran<bool> {
         let indptr = self.qo_indptr_host()?;
         let lane0 = self.window()?.span.lane_offset as usize;

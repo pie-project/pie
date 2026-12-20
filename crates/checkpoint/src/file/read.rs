@@ -12,35 +12,14 @@ pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, E
     let index = snapshot_dir.join("model.safetensors.index.json");
 
     if single.is_file() {
-        return Ok(with_sidecars(snapshot_dir, vec![single]));
+        let copy = whole_copy(snapshot_dir);
+        let mut files = with_sidecars(snapshot_dir, vec![single]);
+        files.retain(|file| !copy.contains(file));
+        return Ok(files);
     }
 
     if index.is_file() {
-        let text = std::fs::read_to_string(&index)
-            .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
-            Error::Checkpoint(format!("{} is not valid JSON: {err}", index.display()))
-        })?;
-        let weight_map = value
-            .get("weight_map")
-            .and_then(serde_json::Value::as_object)
-            .ok_or_else(|| {
-                Error::Checkpoint(format!("{} missing 'weight_map'", index.display()))
-            })?;
-        let mut shard_names = BTreeSet::new();
-        for shard in weight_map.values() {
-            let shard = shard.as_str().ok_or_else(|| {
-                Error::Checkpoint(format!(
-                    "{} weight_map has a non-string shard",
-                    index.display()
-                ))
-            })?;
-            shard_names.insert(shard.to_string());
-        }
-        let shards: Vec<PathBuf> = shard_names
-            .into_iter()
-            .map(|s| snapshot_dir.join(s))
-            .collect();
+        let shards = indexed_shards(snapshot_dir, &index)?;
         // An index a converter copied over unchanged names the original's
         // shards (mlx-community's Qwen3-VL ships `-of-00004` names beside
         // two `-of-00002` files); the files present are the checkpoint then.
@@ -62,6 +41,48 @@ pub fn discover_safetensors_files(snapshot_dir: &Path) -> Result<Vec<PathBuf>, E
         "no model.safetensors[.index.json] in {}",
         snapshot_dir.display()
     )))
+}
+
+/// The shards `index` (a `model.safetensors.index.json`) names, in `snapshot_dir`.
+fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Error> {
+    let text = std::fs::read_to_string(index)
+        .map_err(|err| Error::Checkpoint(format!("cannot read {}: {err}", index.display())))?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+        Error::Checkpoint(format!("{} is not valid JSON: {err}", index.display()))
+    })?;
+    let weight_map = value
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Error::Checkpoint(format!("{} missing 'weight_map'", index.display())))?;
+    let mut shard_names = BTreeSet::new();
+    for shard in weight_map.values() {
+        let shard = shard.as_str().ok_or_else(|| {
+            Error::Checkpoint(format!(
+                "{} weight_map has a non-string shard",
+                index.display()
+            ))
+        })?;
+        shard_names.insert(shard.to_string());
+    }
+    Ok(shard_names
+        .into_iter()
+        .map(|s| snapshot_dir.join(s))
+        .collect())
+}
+
+/// The shards a release's index names where it also ships the whole file
+/// (`model.safetensors`): the same weights twice, read from the whole file.
+/// An index that does not parse names no copy: the whole file is read as it
+/// is read beside no index.
+pub(crate) fn whole_copy(snapshot_dir: &Path) -> Vec<PathBuf> {
+    let whole = snapshot_dir.join("model.safetensors");
+    let index = snapshot_dir.join("model.safetensors.index.json");
+    if !whole.is_file() || !index.is_file() {
+        return Vec::new();
+    }
+    let mut shards = indexed_shards(snapshot_dir, &index).unwrap_or_default();
+    shards.retain(|shard| *shard != whole);
+    shards
 }
 
 /// `files` plus every other `.safetensors` beside them: a sidecar written next

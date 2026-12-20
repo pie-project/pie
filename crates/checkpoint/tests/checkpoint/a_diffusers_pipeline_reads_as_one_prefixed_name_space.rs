@@ -203,3 +203,28 @@ fn a_diffusers_pipeline_reads_as_one_prefixed_name_space() {
     let pipeline = &configs[0].1;
     assert!(String::from_utf8_lossy(pipeline).contains("APipeline"));
 }
+
+#[test]
+fn an_index_beside_a_root_checkpoint_reads_as_that_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        &root.join("model_index.json"),
+        r#"{
+            "_class_name": "ABlockDiffusionPipeline",
+            "model": ["transformers", "ABlockDiffusionModel"],
+            "scheduler": ["diffusers", "AScheduler"]
+        }"#,
+    );
+    write(&root.join("scheduler/scheduler_config.json"), "{}");
+    write(&root.join("config.json"), r#"{"num_layers": 1}"#);
+    safetensors(
+        &root.join("model.safetensors"),
+        &[("model.norm.weight", "BF16", &[2], &bf16(&[1.0, 2.0]))],
+    );
+
+    assert!(!diffusers::is_pipeline(root));
+    let metadata = parse_metadata(root).unwrap();
+    let names: Vec<&str> = metadata.tensors.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["model.norm.weight"]);
+}

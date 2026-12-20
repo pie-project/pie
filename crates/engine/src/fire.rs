@@ -998,7 +998,9 @@ pub struct RungReplay {
 /// A rung's rs scratch as bytes, the engine's own reserve formula: a fire
 /// of `rows` scratch rows over `lanes` lanes (each at least one) takes, for
 /// each scratch slot, `rows * slot_bytes` (at least 4) rounded up to `pad`,
-/// and `lanes * lane_bytes` (at least 4) rounded up to `pad`, the whole at
+/// and `lanes * lane_bytes` (at least 4, `lanes` at most `lane_cap` where
+/// one is stated: a work area its kernels walk a group of lanes at a time)
+/// rounded up to `pad`, the whole at
 /// least one `pad` (Metal's `Seat::scratch_bytes` to the byte), and fits
 /// where that is at most `room_bytes`. An engine laying no rs scratch
 /// beyond its rung's rows (its replay inside the rung's own rooms, bounded
@@ -1007,8 +1009,24 @@ pub struct RungReplay {
 pub struct ScratchBytes {
     pub slot_bytes: Vec<u64>,
     pub lane_bytes: u64,
+    /// The most lanes the work area holds at once, where its kernels run a
+    /// fire's lanes in groups of so many; `None`, every lane of a fire.
+    pub lane_cap: Option<u32>,
     pub room_bytes: u64,
     pub pad: u64,
+}
+
+/// No rs scratch: no slot binds.
+impl Default for ScratchBytes {
+    fn default() -> Self {
+        Self {
+            slot_bytes: Vec::new(),
+            lane_bytes: 0,
+            lane_cap: None,
+            room_bytes: 0,
+            pad: 1,
+        }
+    }
 }
 
 impl ScratchBytes {
@@ -1021,7 +1039,7 @@ impl ScratchBytes {
         let pad = self.pad.max(1);
         let up = |bytes: u64| bytes.max(4).div_ceil(pad).saturating_mul(pad);
         let rows = u64::from(rows.max(1));
-        let lanes = u64::from(lanes.max(1));
+        let lanes = u64::from(self.lane_cap.map_or(lanes, |cap| lanes.min(cap)).max(1));
         let slots = self.slot_bytes.iter().fold(0u64, |sum, &slot| {
             sum.saturating_add(up(rows.saturating_mul(slot)))
         });

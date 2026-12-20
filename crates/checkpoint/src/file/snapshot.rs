@@ -126,6 +126,8 @@ fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {
         }
     }
     found.sort();
+    let copy = crate::file::read::whole_copy(path);
+    found.retain(|container| !copy.contains(container));
     if found.is_empty() {
         return Err(Error::Checkpoint(format!(
             "{} holds no `.safetensors` and no `.zt` container",

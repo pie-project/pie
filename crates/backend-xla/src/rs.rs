@@ -305,9 +305,7 @@ pub fn carried_room(rung: u32) -> u32 {
 pub fn rung_replay(rung: u32) -> engine::RungReplay {
     let mut scratch = engine::ScratchBytes {
         slot_bytes: vec![1],
-        lane_bytes: 0,
-        room_bytes: 0,
-        pad: 1,
+        ..engine::ScratchBytes::default()
     };
     scratch.room_bytes = scratch.bytes(rung.saturating_add(carried_room(rung)), 1);
     engine::RungReplay {

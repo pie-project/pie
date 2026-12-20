@@ -1,0 +1,57 @@
+use std::path::Path;
+
+fn safetensors(path: &Path, name: &str, values: &[f32]) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let header = format!(
+        "{{\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[0,{}]}}}}",
+        values.len(),
+        bytes.len()
+    );
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&bytes);
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn a_release_shipping_its_weights_twice_reads_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(
+        &dir.path().join("model.safetensors"),
+        "lm_head.weight",
+        &[1.0, 2.0],
+    );
+    safetensors(
+        &dir.path().join("model-00001-of-000001.safetensors"),
+        "lm_head.weight",
+        &[1.0, 2.0],
+    );
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        r#"{"weight_map": {"lm_head.weight": "model-00001-of-000001.safetensors"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        checkpoint::file::read::discover_safetensors_files(dir.path()).unwrap(),
+        vec![dir.path().join("model.safetensors")]
+    );
+    let source = checkpoint::file::snapshot::open(dir.path()).unwrap();
+    assert_eq!(source.names().collect::<Vec<_>>(), vec!["lm_head.weight"]);
+}
+
+#[test]
+fn a_stray_index_that_does_not_parse_leaves_the_whole_file_read() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(
+        &dir.path().join("model.safetensors"),
+        "lm_head.weight",
+        &[1.0, 2.0],
+    );
+    std::fs::write(dir.path().join("model.safetensors.index.json"), "not json").unwrap();
+    assert_eq!(
+        checkpoint::file::read::discover_safetensors_files(dir.path()).unwrap(),
+        vec![dir.path().join("model.safetensors")]
+    );
+    let source = checkpoint::file::snapshot::open(dir.path()).unwrap();
+    assert_eq!(source.names().collect::<Vec<_>>(), vec!["lm_head.weight"]);
+}
