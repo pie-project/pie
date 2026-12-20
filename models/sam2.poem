@@ -307,6 +307,7 @@ def hiera_block(in_dim, out_dim, heads, eps, plan):
 
 def vision_backbone(c):
     shape_patch = conv([7, 7], [4, 4], [3, 3])
+    stem = [1, 4, 4]
     shape1 = conv([1, 1], [1, 1], [0, 0])
     side = c.image_size // 4
     plan = hiera_plan(c)
@@ -319,9 +320,8 @@ def vision_backbone(c):
     s = struct(
         patch_embed = conv3d(3, c.dims[0], 49, dtype.bf16, bias = dtype.f32),
         # the background resized to the stage-0 grid plus the window's
-        # embedding tiled over it, [C, side, side] flat (the importer), a
-        # column a 1 is multiplied through: its rows place anywhere
-        pos_embed = linear(1, c.dims[0] * side * side, group = "dense"),
+        # embedding tiled over it, a row a cell (the importer)
+        pos_embed = weight([side * side, c.dims[0]]),
         stages = stages,
         neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
         conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
@@ -329,18 +329,16 @@ def vision_backbone(c):
     )
 
     def forward(s, arm):
+        # The position embedding: the stage-0 grid's cells as tokens (a 4 x
+        # 4 patch of pixels each), each its row of the table (read before
+        # the voxels, as a tower is stated before what reads it), laid on
+        # the grid after the stem.
+        pos = ops.gather.embed(arm.positions(), s.pos_embed, side * side)
+        tgrid = arm.token_grid(stem)
         grid = arm.grid()
         x = arm.input("pixels", dtype.bf16, "voxel", 3)
         x, grid = s.patch_embed(x, grid, shape_patch)
-
-        # The position embedding: the whole table as one row a clip (its
-        # pixels unshuffled to one row), shuffled back onto its grid.
-        one, _ = ops.gather.split_cols(x, 1)
-        clip, clip_grid = ops.conv.pixel_unshuffle(one, grid, [1, side, side])
-        first, _ = ops.gather.split_cols(clip, 1)
-        table = s.pos_embed(fill_like(first, 1.0))
-        pos, _ = ops.conv.pixel_shuffle(table, clip_grid, [1, side, side])
-        x = residual_add(pos, x)
+        x = residual_add(ops.conv.unpatchify(pos, tgrid, [1, 1, 1], grid), x)
 
         feats, grids = [], []
         for stage in s.stages:

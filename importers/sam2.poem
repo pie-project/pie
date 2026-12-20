@@ -32,18 +32,19 @@ def read_tw_attn(b, a, stem):
 def read_pos_embed(b, table, stem, dim, side, window):
     """Hiera's position embedding at a `side x side` stage-0 grid: its
     background (`pos_embed`) resized bicubically to it, plus its window's
-    (`pos_embed_window`, `window x window`) tiled over it, `[C, side, side]`
-    flat. The tiling is a per-block bias: the grid read as `[C, side /
-    window, window, side / window, window]`, the window's `[C, 1, window, 1,
-    window]` addends each block one cell of every window."""
+    (`pos_embed_window`, `window x window`) tiled over it, a row a cell
+    (`[side * side, C]`). The tiling is a per-block bias: the grid read as
+    `[C, side / window, window, side / window, window]`, the window's `[C, 1,
+    window, 1, window]` addends each block one cell of every window."""
     win = stem + "pos_embed_window"
     n = side // window
     f32 = raw(dtype.f32)
-    resized, tiled, summed = [table.name + "." + part for part in ["background", "window", "sum"]]
+    resized, tiled, summed, rows = [table.name + "." + part for part in ["background", "window", "sum", "rows"]]
     b.push(tensor(resized, src(stem + "pos_embed").resize_bicubic([side, side]), f32, internal = True))
     b.push(tensor(tiled, src(win).transmute([dim, 1, window, 1, window], stored(win)), stored(win), internal = True))
     b.push(tensor(summed, out(resized).transmute([dim, n, window, n, window], f32).bias_by(out(tiled)), f32, internal = True))
-    flat = out(summed).transmute([dim * side * side, 1], f32)
+    b.push(tensor(rows, out(summed).transmute([dim, side * side], f32).permute([dim, side * side], [1, 0], f32), f32, internal = True))
+    flat = out(rows)
     want = encoding(table.dtype)
     b.push(tensor(table.name, flat if table.dtype == dtype.f32 else flat.cast(want), want, shape = table.shape))
 
