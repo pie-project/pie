@@ -53,6 +53,7 @@ mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
 mod the_short_conv_answers_a_running_reference;
 mod the_softmax_router_picks_the_host_top_k;
+mod the_split_product_lands_its_halves;
 mod the_tower_reads_pixels_as_the_host_cut_them;
 
 /// The guest state places the runtime takes for instance `nth` of

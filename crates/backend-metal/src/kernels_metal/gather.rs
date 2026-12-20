@@ -342,6 +342,14 @@ pub fn split_qkv(
     )
 }
 
+/// The fire [`split_rows`] launches for bf16 rows: what a load builds for
+/// a product whose split it lands at some row counts and copies at others
+/// (`linear::gemm::Out::Split`).
+#[must_use]
+pub fn split_rows_bf16_fire() -> Fire {
+    Fire::at("gather/deinterleave.metal", "split_rows_bfloat16")
+}
+
 pub fn split_rows(
     ctx: &Ctx<'_>,
     x: Tensor,
