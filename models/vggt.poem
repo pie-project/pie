@@ -22,6 +22,7 @@ load("./lib/sizes.poem", "sized")
 
 RESNET_MEAN = [0.485, 0.456, 0.406]
 RESNET_STD = [0.229, 0.224, 0.225]
+LN_100 = 4.605170185988092
 
 def layernorm_head(head_dim, eps):
     """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""
@@ -228,7 +229,9 @@ def camera_head(c, cam_layers):
     return module(s, forward)
 
 def rcu(ch):
-    """DPT ResidualConvUnit: ReLU -> 3x3 conv -> ReLU -> 3x3 conv + residual."""
+    """DPT ResidualConvUnit: ReLU -> 3x3 conv -> ReLU -> 3x3 conv, plus the
+    input's ReLU (the release's ReLU runs in place, so its residual is the
+    rectified input)."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     s = struct(
         conv1 = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32),
@@ -236,14 +239,16 @@ def rcu(ch):
     )
 
     def forward(s, x, grid):
-        h = s.conv1(relu(x), grid, shape3)[0]
+        x = relu(x)
+        h = s.conv1(x, grid, shape3)[0]
         h = s.conv2(relu(h), grid, shape3)[0]
         return residual_add(h, x)
 
     return module(s, forward)
 
 def refinenet(ch, has_rcu1):
-    """DPT FeatureFusionBlock: optional skip RCU1, fusion RCU2, 2x upsample, 1x1 out_conv."""
+    """DPT FeatureFusionBlock: optional skip RCU1, fusion RCU2, a bilinear
+    (corners aligned) resize onto `to_grid`'s plane, 1x1 out_conv."""
     shape1 = conv([1, 1], [1, 1], [0, 0])
     s = struct(
         rcu1 = rcu(ch) if has_rcu1 else None,
@@ -251,20 +256,40 @@ def refinenet(ch, has_rcu1):
         out_conv = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, x, grid, skip = None):
+    def forward(s, x, grid, skip, to_grid):
         if s.rcu1 != None and skip != None:
             x = residual_add(x, s.rcu1(skip, grid))
         h = s.rcu2(x, grid)
-        h, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-        return (s.out_conv(h, grid, shape1)[0], grid)
+        h = ops.conv.resize_bilinear(h, grid, to_grid, True)
+        return (s.out_conv(h, to_grid, shape1)[0], to_grid)
 
     return module(s, forward)
 
-def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, has_out_conv2, eps, out_name):
-    """DPT multi-scale dense prediction head (depth, 3D point map, or tracker feature map)."""
+def uv_embed(uv, span, ch):
+    """VGGT's UV embedding of `ch` channels: each half the `[sin, cos]` of a
+    coordinate (x then y) over `ch / 4` frequencies of period base 100.
+    `uv` is `(u, v)` normalized to `[-1, 1]` over the plane, `span` the
+    reach it scales to."""
+    half, quarter = ch // 2, ch // 4
+    u, v = ops.gather.split_cols(uv, [1, 1])
+    cols = iota_like(u, ch)
+    within = cols % float(half)
+    k = within % float(quarter)
+    coord = cols.ge(float(half)).select(cols * 0.0 + v * span, cols * 0.0 + u * span)
+    angle = coord * (k * (-LN_100 / quarter)).exp()
+    return within.ge(float(quarter)).select(angle.cos(), angle.sin())
+
+def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, act, pos_embed, down_ratio, patch, side, eps, out_name):
+    """DPT multi-scale dense prediction head (depth, 3D point map, or
+    tracker feature map): given each patch's four tapped layers
+    (`pyramid`, a frame's patch grid), the frame's pixels' prediction, its
+    last channel the confidence (`act` the rest's activation), or its
+    `feat_dim` features (`act` None), at `1 / down_ratio` of its pixels.
+    A frame is `side` patches square."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape1 = conv([1, 1], [1, 1], [0, 0])
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    shape_down = conv([3, 3], [2, 2], [1, 1])
+    up = patch // down_ratio
     s = struct(
         norm = layernorm(in_dim, eps = eps),
         proj0 = linear(in_dim, stage_dims[0], bias = True, group = "dense"),
@@ -285,8 +310,8 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, has_out_conv2, ep
         ref2 = refinenet(feat_dim, True),
         ref1 = refinenet(feat_dim, True),
         out_conv1 = conv3d(feat_dim, mid1, 9, dtype.bf16, bias = dtype.f32),
-        out_conv2_0 = conv3d(mid1, mid2, 9, dtype.bf16, bias = dtype.f32) if has_out_conv2 else None,
-        out_conv2_2 = conv3d(mid2, out_ch, 1, dtype.bf16, bias = dtype.f32) if has_out_conv2 else None,
+        out_conv2_0 = conv3d(mid1, mid2, 9, dtype.bf16, bias = dtype.f32) if act != None else None,
+        out_conv2_2 = conv3d(mid2, out_ch, 1, dtype.bf16, bias = dtype.f32) if act != None else None,
     )
 
     def forward(s, arm):
@@ -294,29 +319,76 @@ def dpt_head(in_dim, stage_dims, feat_dim, mid1, mid2, out_ch, has_out_conv2, ep
         pyr = arm.input("pyramid", dtype.bf16, "voxel", 4 * in_dim)
         f0, f1, f2, f3 = ops.gather.split_cols(pyr, [in_dim, in_dim, in_dim, in_dim])
 
-        p0 = s.proj0(s.norm(f0))
+        # Each patch's cell over the frame's square plane, `(u, v)` in
+        # [-1, 1]: column `k` of a frame's one row, shuffled onto the patch
+        # grid, is cell `k` of `u`'s then `v`'s plane (an index a bf16 holds
+        # exactly).
+        n = float(side)
+        one, one_grid = ops.conv.max_down(f0, grid, [1, side, side])
+        k = iota_like(one, 2 * side * side)
+        is_v = k.ge(n * n)
+        cell = k - is_v.select(fill_like(k, n * n), fill_like(k, 0.0))
+        row = (cell * (1.0 / n)).floor()
+        at = is_v.select(row, cell - row * n)
+        at, _ = ops.conv.pixel_shuffle(at.cast(dtype.bf16), one_grid, [1, side, side])
+        uv = at.cast(dtype.f32) * (2.0 / (n - 1.0)) - 1.0
+        span = sqrt(0.5) * (n - 1.0) / n
+
+        def placed(x, ch):
+            if not pos_embed:
+                return x
+            return (x.cast(dtype.f32) + uv_embed(uv, span, ch) * 0.1).cast(x.dtype)
+
+        p0 = placed(s.proj0(s.norm(f0)), stage_dims[0])
         p0, g0 = ops.conv.pixel_shuffle(s.up0(p0), grid, [1, 4, 4])
         l1 = s.rn1(add_bias(s.up0_bias, p0), g0, shape3)[0]
 
-        p1 = s.proj1(s.norm(f1))
+        p1 = placed(s.proj1(s.norm(f1)), stage_dims[1])
         p1, g1 = ops.conv.pixel_shuffle(s.up1(p1), grid, [1, 2, 2])
         l2 = s.rn2(add_bias(s.up1_bias, p1), g1, shape3)[0]
 
-        l3 = s.rn3(s.proj2(s.norm(f2)), grid, shape3)[0]
+        l3 = s.rn3(placed(s.proj2(s.norm(f2)), stage_dims[2]), grid, shape3)[0]
 
-        p3, g3 = s.down3(s.proj3(s.norm(f3)), grid, shape_down)
+        p3, g3 = s.down3(placed(s.proj3(s.norm(f3)), stage_dims[3]), grid, shape_down)
         l4 = s.rn4(p3, g3, shape3)[0]
 
-        h, hg = s.ref4(l4, g3)
-        h, hg = s.ref3(h, hg, l3)
-        h, hg = s.ref2(h, hg, l2)
-        h, hg = s.ref1(h, hg, l1)
-
+        h, hg = s.ref4(l4, g3, None, grid)
+        h, hg = s.ref3(h, hg, l3, g1)
+        h, hg = s.ref2(h, hg, l2, g0)
+        h, hg = s.ref1(h, hg, l1, ops.conv.upsample_grid(g0, [1, 2, 2], False))
         h = s.out_conv1(h, hg, shape3)[0]
-        if s.out_conv2_0 != None:
-            h = relu(s.out_conv2_0(h, hg, shape3)[0])
-            h = s.out_conv2_2(h, hg, shape1)[0]
-        output(out_name, h, grid = hg)
+
+        # Onto the frame's pixels (over `down_ratio`), corners aligned.
+        og = ops.conv.upsample_grid(grid, [1, up, up], False)
+        h = ops.conv.resize_bilinear(h, hg, og, True)
+        if pos_embed:
+            # A pixel's cell is its patch's cell times `up` plus its place
+            # within the patch, each shuffled out of the patch's row apart
+            # (both indices a bf16 holds exactly).
+            q = iota_like(f0, 2 * up * up)
+            q_v = q.ge(float(up * up))
+            sub = q - q_v.select(fill_like(q, float(up * up)), fill_like(q, 0.0))
+            sub_row = (sub * (1.0 / up)).floor()
+            sub = q_v.select(sub_row, sub - sub_row * float(up))
+            at_u, at_v = ops.gather.split_cols(at.cast(dtype.f32), [1, 1])
+            base = q_v.select(fill_like(q, 0.0) + at_v, fill_like(q, 0.0) + at_u)
+            base, _ = ops.conv.pixel_shuffle(base.cast(dtype.bf16), grid, [1, up, up])
+            sub, _ = ops.conv.pixel_shuffle(sub.cast(dtype.bf16), grid, [1, up, up])
+            n_o = n * up
+            uv_o = (base.cast(dtype.f32) * float(up) + sub.cast(dtype.f32)) * (2.0 / (n_o - 1.0)) - 1.0
+            h = (h.cast(dtype.f32) + uv_embed(uv_o, sqrt(0.5) * (n_o - 1.0) / n_o, mid1) * 0.1).cast(h.dtype)
+        if act == None:
+            output(out_name, h, grid = og)
+            return
+        h = relu(s.out_conv2_0(h, og, shape3)[0])
+        h = s.out_conv2_2(h, og, shape1)[0].cast(dtype.f32)
+        conf = h.exp() + 1.0
+        if act == "exp":
+            val = h.exp()
+        else:
+            val = h.sign() * (h.abs().exp() - 1.0)
+        out = iota_like(h, out_ch).ge(float(out_ch - 1)).select(conf, val)
+        output(out_name, out, grid = og)
 
     return module(s, forward)
 
@@ -444,9 +516,9 @@ def vggt(c, layers = None):
         stem = patch_stem(c),
         aggregator = aggregator(c, depth(c.patch_layers), layers or c.agg_layers),
         camera = camera_head(c, depth(c.cam_layers)),
-        depth = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 2, True, c.eps, "depth"),
-        point = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 4, True, c.eps, "points"),
-        track_feat = dpt_head(dpt_in, c.dpt_dims, c.track_feat, c.track_feat, 0, 0, False, c.eps, "track_fmap"),
+        depth = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 2, "exp", True, 1, c.patch_size, c.grid_side, c.eps, "depth"),
+        point = dpt_head(dpt_in, c.dpt_dims, c.dpt_feat, c.dpt_mid1, c.dpt_mid2, 4, "inv_log", True, 1, c.patch_size, c.grid_side, c.eps, "points"),
+        track_feat = dpt_head(dpt_in, c.dpt_dims, c.track_feat, c.track_feat, 0, 0, None, False, 2, c.patch_size, c.grid_side, c.eps, "track_fmap"),
         tracker = point_tracker(c, depth(c.track_layers)),
     )
 
