@@ -367,13 +367,10 @@ fn factor_shape(g: Group, shape: &[u64]) -> Result<Vec<u64>> {
             let [lead @ .., rows, cols] = shape else {
                 return Err(bad(format!("{g} needs rank ≥ 2")));
             };
-            if rows % r != 0 || cols % c != 0 {
-                return Err(bad(format!(
-                    "{g} does not divide the last two axes ({rows}×{cols})"
-                )));
-            }
+            // A last tile short of `r` rows or `c` columns keeps a factor of
+            // its own, as block-FP8 releases store their edge blocks.
             let mut s = lead.to_vec();
-            s.extend([rows / r, cols / c]);
+            s.extend([rows.div_ceil(r), cols.div_ceil(c)]);
             s
         }
         Group::Row => {
@@ -533,5 +530,15 @@ mod tests {
             t.check_bytes(&[16], &blob).unwrap_err().rule(),
             Some(Rule::LayoutData)
         );
+    }
+
+    #[test]
+    fn a_tile_short_of_its_block_keeps_a_factor() {
+        // MLA's latent down-projection: 576 rows, four whole 128-row blocks
+        // and a 64-row one, as a block-FP8 release stores it.
+        let t = Term::parse("g128x128_e4m3_f32_n").unwrap();
+        let planes = t.planes(&[576, 7168]).unwrap();
+        assert_eq!(planes[0].shape, vec![576, 7168]);
+        assert_eq!(planes[1].shape, vec![5, 56]);
     }
 }
