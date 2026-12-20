@@ -2735,6 +2735,26 @@ fn without_vision(
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "metal", target_vendor = "apple"))]
+    #[test]
+    fn metal_checks_the_stated_context_limits_before_rounding() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let open = |max| {
+            let cfg: config::EngineConfig = toml::from_str(&format!(
+                "type = \"metal\"\ndevice = \"metal:0\"\nmin_context = 32\nmax_context = {max}"
+            ))?;
+            let opts = build_options(&cfg, Flavor::Metal)?;
+            let overrides = Default::default();
+            open_local_engine(&opts, p, p, p, 0, cfg.max_context, false, &overrides, None)
+                .map(|(_, budgets, _, _)| budgets.max_context)
+        };
+        assert_eq!(open(32).unwrap(), 32);
+        let error = open(31).expect_err("31/32 must be refused").to_string();
+        assert!(error.contains("max_context` of 31 tokens"), "{error}");
+        assert!(error.contains("min_context` of 32 tokens"), "{error}");
+    }
+
     #[test]
     fn backend_every_case() {
         the_rungs_and_ladders_are_the_engines_to_derive();
