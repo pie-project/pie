@@ -3135,7 +3135,7 @@ impl VmPool {
                 return self.last_pressure;
             }
             self.last_pressure_at = Some(std::time::Instant::now());
-            match source.sample() {
+            match source.sample_beside(|| engine.own_memory_in_use()) {
                 Ok(sample) => {
                     self.last_pressure_failed = false;
                     self.last_pressure = sample.pressure.clamp(0.0, 1.0);
@@ -3248,6 +3248,7 @@ impl VmPool {
             self.current_rung_idx = new_idx;
         }
         self.reclaim_to_budget(engine, events)?;
+        tracing::debug!(pressure, target_chunks, "shard applied memory budget");
         events.push(self.capacity_event(pressure as f32, host_room));
         Ok(())
     }
@@ -4832,6 +4833,7 @@ mod tests {
         table: ChunkTable,
         refused_bytes: Option<u64>,
         host_room_bytes: Option<i64>,
+        own_bytes: std::cell::Cell<Option<u64>>,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4846,6 +4848,7 @@ mod tests {
                 table: ChunkTable::identity(n),
                 refused_bytes: None,
                 host_room_bytes: None,
+                own_bytes: std::cell::Cell::new(None),
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4864,6 +4867,9 @@ mod tests {
         fn host_room(&self) -> Option<engine::HostRoom> {
             let bytes = self.host_room_bytes?;
             Some(std::sync::Arc::new(move || Ok(bytes)))
+        }
+        fn own_memory_in_use(&self) -> Option<u64> {
+            self.own_bytes.take()
         }
         fn load(&mut self, _: LoadRequest) -> Result<DriverLoaded> {
             Err(Error::unsupported("mock", "load"))
@@ -6367,6 +6373,14 @@ mod tests {
             "budget must recover when pressure eases"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(target_os = "macos")]
+        {
+            eng.own_bytes.set(Some(u64::MAX));
+            pool.set_pressure_source(Some(engine::pressure::Source::MacosBesideOwn));
+            let pressure = pool.sample_pressure(&eng, true);
+            assert_eq!(eng.own_bytes.get(), None, "the pool must ask its driver");
+            assert_eq!(pressure, 0.0);
+        }
     }
 
     /// A pressure reading that wavers by less than a step leaves the budget
