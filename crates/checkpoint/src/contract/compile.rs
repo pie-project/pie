@@ -172,6 +172,59 @@ impl CopyList {
         self.runs.iter().any(|run| run.source == RunSource::Zero)
     }
 
+    /// The same elements as one gather over the one leaf they all come from
+    /// (`leaf_elements` long), in blocks of the widest width every run's
+    /// length and both ends' offsets share. `None` where the list reads two
+    /// leaves, fills a hole, or leaves some of the leaf unread: a gather
+    /// reads its leaf whole, so it lands a permutation or a broadcast of the
+    /// leaf, and a pick of part of one (a shard) stays a copy of that part.
+    pub fn as_gather(&self, leaf_elements: i64) -> Option<GatherList> {
+        let mut leaf = None;
+        let mut block = leaf_elements;
+        let mut read = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            let RunSource::Leaf { leaf: at, src_elem } = run.source else {
+                return None;
+            };
+            if *leaf.get_or_insert(at) != at {
+                return None;
+            }
+            block = gcd(gcd(gcd(block, run.len), src_elem), run.dst_elem);
+            read.push((src_elem, src_elem.checked_add(run.len)?));
+        }
+        let leaf = leaf?;
+        read.sort_unstable();
+        let mut covered = 0_i64;
+        for (start, end) in read {
+            if start > covered {
+                return None;
+            }
+            covered = covered.max(end);
+        }
+        if covered < leaf_elements {
+            return None;
+        }
+        if block <= 0 {
+            return None;
+        }
+        let mut indices = Vec::with_capacity(usize::try_from(self.elements / block).ok()?);
+        for run in &self.runs {
+            let RunSource::Leaf { src_elem, .. } = run.source else {
+                return None;
+            };
+            indices.extend((0..run.len / block).map(|k| src_elem / block + k));
+        }
+        Some(GatherList {
+            leaves: self.leaves.clone(),
+            leaf,
+            indices,
+            block,
+            rows: 1,
+            src_row: leaf_elements,
+            elements: self.elements,
+        })
+    }
+
     pub fn byte_pieces(&self, encoding: &Encoding) -> Result<Vec<Rect>, Error> {
         let scale = ByteScale::of(encoding);
         self.copy_pieces()
@@ -893,4 +946,8 @@ fn flatten(coord: &Coord, shape: &[i64]) -> i64 {
         flat = flat * extent + coord.dims[axis];
     }
     flat
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
 }

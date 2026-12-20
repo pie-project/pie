@@ -464,6 +464,20 @@ impl Builder<'_> {
         let output_bytes = encoding_nbytes(&decl.shape, &decl.encoding)
             .or_overflow(format!("'{}' size overflow", decl.name))?;
         let rects = lowering.byte_pieces(&decl.encoding)?;
+        // Several pieces of one leaf are a file read each (a transposed
+        // kernel's, laid in another axis order, a read an element); one
+        // gather lands the same bytes from one read of the leaf.
+        if rects.len() > 1 {
+            let leaf = rects[0].leaf;
+            let (shape, encoding) = self.leaf_type(lowering.leaves.as_slice(), leaf)?;
+            let leaf_elements = shape.iter().product::<i64>();
+            if encoding == decl.encoding
+                && let Some(gather) = lowering.as_gather(leaf_elements)
+                && gather.byte_geometry(&decl.encoding).is_ok()
+            {
+                return self.gather(&gather, decl);
+            }
+        }
 
         if lowering.cost() == 1
             && let [rect] = rects.as_slice()
