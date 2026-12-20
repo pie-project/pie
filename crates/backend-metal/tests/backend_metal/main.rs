@@ -28,6 +28,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 }
 
 mod a_grid_tap_answers_the_host_reference;
+mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
