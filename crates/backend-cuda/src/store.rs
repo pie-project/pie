@@ -491,7 +491,17 @@ impl Pools {
         own_rows_tokens: u32,
     ) -> Result<Pools> {
         let pool = PhysicalPool::open(device, ceiling)?;
+        // A load windowed in every kv row pages its lanes by a kv list of
+        // no bytes, their pages at the context a chunk, as many as slot
+        // refs of every chunk the range may hold still count in a u32.
         let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
+        let refs = (u64::from(u32::MAX) + 1)
+            / u64::from(chunks::Chunks::ceiling(&pool, &layout, 0).max(1));
+        let lanes = u64::from(paging.slots) * u64::from(paging.pages_per_slot);
+        let layout = layout.paged_beside_rings(
+            paging.page_size,
+            u32::try_from(lanes.min(refs)).unwrap_or(u32::MAX),
+        );
         // The pages a fire's own rows take where its lane folds them past
         // what its ring holds (`OwnRows`): at the activation's top, above
         // every carve.
@@ -2636,9 +2646,7 @@ fn elem_size(dtype: Dtype) -> u32 {
 
 /// The widest window a windowed kv row is declared with. Every read of such
 /// a row must look through a window no wider, since the pages behind it
-/// read the null page. A load windowed in every kv row has none: its
-/// working sets page their tokens by the kv list, so its rows are held
-/// whole there, each still read through its window.
+/// read the null page.
 pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
     for node in &trace.nodes {
         let Some(read) = kv::reads(&node.op) else {
@@ -2664,18 +2672,14 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
             });
         }
     }
-    let windows: Vec<Option<u32>> = trace
+    Ok(trace
         .caches
         .iter()
         .filter_map(|row| match row {
-            CacheRow::Kv { window, .. } => Some(*window),
+            CacheRow::Kv { window, .. } => *window,
             CacheRow::State { .. } => None,
         })
-        .collect();
-    if windows.iter().all(Option::is_some) {
-        return Ok(None);
-    }
-    Ok(windows.into_iter().flatten().max())
+        .max())
 }
 
 fn narrow(n: u64) -> i32 {
@@ -2690,14 +2694,48 @@ fn wide(n: u64) -> i64 {
 mod tests {
     use super::*;
 
+    // Mistral 7B v0.1 and Mimi hold windowed kv rows alone: laid as rings
+    // and a window buffer with no kv list, their pool held 0 kv pages, and
+    // a working set's first page was refused as past it.
     #[test]
-    fn a_load_windowed_in_every_kv_row_holds_its_rows_whole() {
-        let trace =
-            |name: &str| poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
-        let all = trace("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
-        assert_eq!(window_of(&all).unwrap(), None);
-        let mixed = trace("gemma3(layers=6,size=1b)-bf16-kv-bf16");
-        assert!(window_of(&mixed).unwrap().is_some());
+    fn a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes() {
+        const CONTEXT: u32 = 8192;
+        let laid = |name: &str| {
+            let trace = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+            let profile = poem_compiler::DeviceProfile {
+                chunk: poem_compiler::chunk::ChunkProfile::SERVER_CUDA.paged(16, CONTEXT),
+                ..poem_compiler::DeviceProfile::default()
+            };
+            let view = crate::weights::laid_view(&trace);
+            let recipe = poem_compiler::chunk::plan_windowed(&view, &budgets, &profile, &CudaRings)
+                .expect("the chunk recipe plans");
+            layout::Layout::of(&trace, &recipe, &[], &[]).expect("the layout builds")
+        };
+        // Four lanes at the context: 2048 pages, every one in a chunk.
+        let pages = 4 * CONTEXT / 16;
+        let rings = laid("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
+        assert!(rings.list.is_none() && rings.ring.is_some());
+        let paged = rings.clone().paged_beside_rings(16, pages);
+        let list = paged.list.as_ref().expect("a kv list");
+        assert_eq!(
+            (list.id, list.tokens, list.slot_bytes, list.per_chunk),
+            (layout::LIST, 16, 0, pages)
+        );
+        assert!(list.rows.is_empty() && list.pools.is_empty());
+        assert_eq!(paged.chunks_for(Kind::List, u64::from(pages)), 1);
+        // Its rows still lie in the rings and the buffer, as they did.
+        assert_eq!((&paged.windows, &paged.ring), (&rings.windows, &rings.ring));
+        // A load with a full-retention row (full attention alone, or beside
+        // windows) lays its kv list as it did.
+        for name in [
+            "qwen3(layers=2,size=0p6b)-bf16-kv-bf16",
+            "gemma3(layers=6,size=1b)-bf16-kv-bf16",
+        ] {
+            let held = laid(name);
+            assert!(held.list.as_ref().is_some_and(|list| list.slot_bytes > 0));
+            assert_eq!(held.clone().paged_beside_rings(16, pages), held, "{name}");
+        }
     }
 
     #[test]
