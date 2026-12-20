@@ -348,6 +348,7 @@ jobs:
             ~/.cargo/git
             ~/.cargo/bin/wasm-bindgen
             target
+            !target/tmp
             target-wasm
           key: ${{ runner.os }}-browser-v2-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-browser-v2-
