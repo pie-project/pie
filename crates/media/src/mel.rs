@@ -286,6 +286,7 @@ mod tests {
 
     /// `ParakeetFeatureExtractor`'s figures (torch's STFT, 8 bands) of a
     /// tenth of a second, two tones: by `ln`, and normalized.
+    #[test]
     fn a_nemo_log_mel_is_the_parakeet_extractors() {
         let clip: Vec<f32> = (0..1600)
             .map(|i| (i as f32 * 0.3).sin() * 0.5 + 0.1 * (i as f32 * 0.013).sin())
@@ -323,6 +324,9 @@ mod tests {
     /// `Wav2Vec2FeatureExtractor.zero_mean_unit_var_norm`'s figures,
     /// `(x - mean) / sqrt(var + 1e-7)`: of a loud clip, and of one so quiet
     /// that the 1e-7 holds it down.
+    // -0.707107 is the extractor's figure, not 1/√2 spelled short.
+    #[test]
+    #[allow(clippy::approx_constant)]
     fn a_clip_of_samples_is_normalized_as_wav2vec2s_extractor() {
         let wav2vec2 = Normalization {
             eps: 1e-7,
@@ -344,6 +348,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn a_normalized_band_has_zero_mean_and_unit_deviation() {
         let spec = Spec {
             n_fft: 512,
@@ -368,6 +373,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn a_tone_is_loudest_in_the_band_holding_its_pitch() {
         let tone: Vec<f32> = (0..WHISPER.rate as usize / 4)
             .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / WHISPER.rate as f32).sin())
