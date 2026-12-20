@@ -1582,6 +1582,14 @@ def _linear_moe_route(call, dev):
         return None
     logits_dt = call.dtype("logits")
     pdl = call.tuning("pdl", False)
+    # A pick limited to its best groups: only the ranked sigmoid and
+    # sqrt-softplus picks take one, a group of at least two of 32 at most.
+    groups = call.attr("groups", 0)
+    kept = call.attr("kept", 0)
+    if groups > 0 and sk != "sigmoid" and sk != "sqrt_softplus":
+        return None
+    if groups > 0 and (groups > 32 or experts % groups != 0 or experts // groups < 2 or kept <= 0 or kept > groups):
+        return None
 
     if sk == "softmax" or sk == "softmax_scaled":
         t = _f32_bf16_f16(logits_dt)
@@ -1669,6 +1677,8 @@ def _linear_moe_route(call, dev):
                 i32_val(top_k),
                 i32_val(renorm),
                 f32_val(scaling),
+                i32_val(groups),
+                i32_val(kept),
                 WINDOW,
             ],
         )
@@ -1754,7 +1764,7 @@ kernel(
     stage = "pre",
     ins = ["logits", "bias", "scale", "ids", "table"],
     outs = ["routes", "weights"],
-    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab", "groups", "kept"],
     variants = [
         variant(when = {"logits.dtype": dtype.bf16}, configure = _linear_moe_route),
         variant(when = {"logits.dtype": dtype.f16}, configure = _linear_moe_route),

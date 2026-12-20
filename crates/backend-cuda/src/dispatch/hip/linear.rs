@@ -309,6 +309,10 @@ impl Run<'_> {
     /// A MoE router: the routes and their weights, and the routes grouped.
     fn linear_moe_route(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
+            // A pick limited to its best groups of experts no kernel here takes.
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,

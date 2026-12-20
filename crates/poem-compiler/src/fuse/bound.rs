@@ -1240,6 +1240,7 @@ fn try_bind_builtin(
                 experts,
                 top_k,
                 score,
+                groups: None,
                 ..
             }) = m.op("routes")
             else {
