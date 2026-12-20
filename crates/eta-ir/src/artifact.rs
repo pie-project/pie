@@ -422,7 +422,6 @@ pub struct LaunchStagePlan {
     pub value_map: Vec<u32>,
     pub channel_bindings: Vec<u32>,
     pub names: Vec<String>,
-    /// One region per op, with default stream scheduling fields.
     pub singleton: Vec<LaunchRegion>,
     pub fused: Vec<LaunchRegion>,
     pub used_extents: Vec<SymbolicExtent>,
