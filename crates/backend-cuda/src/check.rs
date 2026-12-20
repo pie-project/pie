@@ -267,7 +267,7 @@ pub fn summarize_logits(
 #[allow(clippy::too_many_arguments)]
 pub fn teacher_forced_logits(
     artifact: &Path,
-    deployment: &str,
+    row: &poem_compiler::catalog::Deployment,
     tokens: &[u32],
     prefill: usize,
     top_k: usize,
@@ -282,8 +282,6 @@ pub fn teacher_forced_logits(
         return Err("teacher_forced_logits requires at least one token".into());
     }
     let prefill = prefill.clamp(1, tokens.len());
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(poem::Platform::Cuda);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     // Read as serving reads a canonical artifact: lowered for the platform,

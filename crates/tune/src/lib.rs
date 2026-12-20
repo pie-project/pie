@@ -131,11 +131,20 @@ pub fn served_as(
     arch: &runtime::arch::Arch,
     backend: &str,
 ) -> Result<String, String> {
+    let served = served(artifact, arch, backend)?;
+    Ok(format!("{}-{}", served.name, served.deploy))
+}
+
+/// The deployment `arch` serves `artifact` as on `backend`: as a load
+/// composes it, whatever precisions the artifact's groups hold.
+pub fn served(
+    artifact: &Path,
+    arch: &runtime::arch::Arch,
+    backend: &str,
+) -> Result<runtime::catalog::Deployment, String> {
     let platform = platform_of(backend)?;
     runtime::catalog::clear_program();
-    let served =
-        runtime::catalog::serve_program(arch, artifact, Some(platform)).map_err(|why| why.0)?;
-    Ok(format!("{}-{}", served.name, served.deploy))
+    runtime::catalog::serve_program(arch, artifact, Some(platform)).map_err(|why| why.0)
 }
 
 /// The platform `backend` (`cuda`, `metal`, ...) compiles for.
@@ -926,7 +935,7 @@ pub struct TeacherForcedCandidate {
 #[allow(clippy::too_many_arguments)]
 pub fn teacher_forced_logits(
     artifact: &Path,
-    deployment: &str,
+    deployment: &runtime::catalog::Deployment,
     tokens: &[u32],
     prefill: usize,
     top_k: usize,

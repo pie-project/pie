@@ -6951,10 +6951,13 @@ dependencies = [
  "checkpoint",
  "dirs",
  "engine",
+ "pie-poem",
+ "pie-poem-ir",
  "pie-profile",
  "runtime",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
 ]
 
