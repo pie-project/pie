@@ -180,6 +180,19 @@ pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
                 Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
                     rows.saturating_mul(width)
                 }
+                // A ternary bank states its logical width: its 28-byte blocks
+                // are `row_bytes` of it a row.
+                Dtype::Ptq1_0 => {
+                    let row = u32::try_from(width)
+                        .ok()
+                        .and_then(|k| Dtype::Ptq1_0.row_bytes(k))
+                        .ok_or_else(|| Fault::Param {
+                            name: param.name.clone(),
+                            why: "is a PTQ1_0 bank whose rows are no whole number of \
+                                  128-wide ternary blocks",
+                        })?;
+                    rows.saturating_mul(row)
+                }
                 other => {
                     let element =
                         poem_compiler::arena::elem_bytes(other).ok_or_else(|| Fault::Param {

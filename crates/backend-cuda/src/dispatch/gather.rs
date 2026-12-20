@@ -398,6 +398,15 @@ impl Run<'_> {
                     *vocab,
                     &mut self.tensor(*y),
                 ),
+                None if self.tensor(*table).dtype == poem_ir::Dtype::Ptq1_0 => {
+                    crate::kernels_cuda::gather::embed_ptq1_0(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        self.tensor(*table),
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
                 None if self.tensor(*table).rows < *vocab => {
                     {
                         let tbl = self.tensor(*table);

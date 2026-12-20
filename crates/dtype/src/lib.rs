@@ -305,6 +305,16 @@ impl Dtype {
         }
     }
 
+    /// The GGUF block (`ptq1_0`) a format is laid out as where no type
+    /// spells it: its trits are no element of the type grammar.
+    #[must_use]
+    pub const fn gguf_block(self) -> Option<&'static str> {
+        match self {
+            Self::Ptq1_0 => Some("ptq1_0"),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn spelling(self) -> &'static str {
         match self {

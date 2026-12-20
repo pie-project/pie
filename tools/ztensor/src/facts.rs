@@ -29,7 +29,7 @@ pub fn of_artifact(
     arch: Option<&runtime::arch::Arch>,
     platform: poem::Platform,
 ) -> Option<ServedFacts> {
-    let served = runtime::catalog::serve_program(arch?, artifact, Some(platform));
+    let served = runtime::catalog::serve_program(arch?, artifact, Some(platform), &[]);
     runtime::catalog::clear_program();
     let served = served.ok()?;
     let mut facts = from_deployment(&served)?;

@@ -93,6 +93,8 @@ mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
 mod a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it;
+#[cfg(feature = "cuda")]
+mod a_ternary_bank_answers_the_host_decoder;
 mod a_tower_region_reads_the_patch_window;
 mod a_two_sided_window_bounds_the_keys_ahead;
 mod a_verify_lands_what_the_point_rule_reads;

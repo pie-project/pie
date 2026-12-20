@@ -242,7 +242,7 @@ fn entry_serves(
     path: &Path,
     platform: Platform,
 ) -> Result<runtime::catalog::Deployment> {
-    let served = runtime::catalog::serve_program(arch, path, Some(platform))
+    let served = runtime::catalog::serve_program(arch, path, Some(platform), &[])
         .map_err(|why| anyhow::anyhow!("{}", why.0))?;
     runtime::catalog::clear_program();
     let source = runtime::engine::load::open_source(path)?;

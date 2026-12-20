@@ -353,6 +353,7 @@ dependencies = [
  "engine",
  "eta-compiler",
  "eta-exec",
+ "half",
  "inferlet",
  "libc",
  "libloading 0.9.0",

@@ -28,6 +28,46 @@ pub fn embed(
     embed_tabled(ctx, ids, table, RowTable::RESIDENT, vocab, y)
 }
 
+/// [`embed`] of a PTQ1_0 table (`g128_t3_f16_n`), its rows' ternary blocks
+/// decoded to bf16 as they land.
+pub fn embed_ptq1_0(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(table.dtype, Dtype::Ptq1_0, "a ternary table");
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let hidden = nonzero(OP, "the embedded row's width", y.width)?;
+    if table.width != hidden || !hidden.is_multiple_of(128) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a PTQ1_0 table {} wide lands {hidden}-wide rows: its rows are whole \
+                 128-weight blocks of them",
+                table.width
+            ),
+        ));
+    }
+    let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, "::pie::gather::embed_ptq1_0"))
+            .apply(Launch::grid([rows, hidden / 128, 1], [128, 1, 1])),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            stated(OP, hidden)?.arg(),
+            vocab.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 /// [`embed`] over a table whose row blocks lie where `rows` says (the weight
 /// cache's: a block in a pool slot, or in the mapped host copy), each read a
 /// plain load. A null row table is the contiguous `table`.
