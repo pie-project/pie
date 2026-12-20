@@ -973,6 +973,55 @@ fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
     );
 }
 
+/// A gated-delta layer's grouped in-projection lands its two halves where
+/// its split would copy them, when its prompt's product runs on the
+/// tensor-op tile and the split falls on its column tiles: the packed
+/// fixture's (Qwen3.5-0.8B's head shape, a 6144-column convolved half and a
+/// 2048-column gate) prompts of 150 and 90 rows fire no copy of a split.
+/// Prefills only, recorded after the load: a decode's product of one row
+/// runs on the vector forms, whose split copies.
+#[test]
+fn a_prompt_lands_its_projections_split_without_a_copy() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let family = backend_metal::device::Context::bind()
+        .expect("the device binds")
+        .family();
+    if !backend_metal::kernels_metal::tuning::apple10(family) {
+        eprintln!("skipping: the tensor-op tile is Apple10's");
+        return;
+    }
+    // Packed as an import lays a served artifact: the in-projection's qkv
+    // and z one product split back after it, beta and alpha one product.
+    let model = "qwen35(layers=4,size=d0p8b)";
+    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
+    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{model}` traces: {}", why.0));
+    let shape = poem_compiler::pack::shape(&trace);
+    let fixture = fixture_from(poem_compiler::pack::pack_as(trace, &shape), "packed-qwen35");
+    let mut shell = Load::default()
+        .boot(&fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    let _ = backend_metal::encode::record_fired(true);
+    serve(
+        &mut shell,
+        &fixture.trace,
+        &Placement::Seats,
+        0,
+        usize::MAX,
+        &mut |_| {},
+    );
+    let fired = backend_metal::encode::record_fired(false);
+    assert!(
+        !fired.contains(&"gather/deinterleave.metal"),
+        "the prompts copied a split: {fired:?}"
+    );
+}
+
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
 /// small model's range spans several buffers; lifted when dropped.
 struct OverBuffers;

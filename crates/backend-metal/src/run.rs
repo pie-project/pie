@@ -2326,6 +2326,16 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Whether `id`, a value the trace computes, holds an arena slot: one
+    /// the compiler cut (a split's half nothing reads) does not.
+    pub(crate) fn slotted(&self, id: ValueId) -> bool {
+        let at = id.0 as usize;
+        matches!(
+            self.values.get(at).map(|v| &v.def),
+            Some(Def::Op(_) | Def::Merge(_))
+        ) && self.arena.0.get(at).copied().flatten().is_some()
+    }
+
     fn whole(&self, id: ValueId) -> Ran<Tensor> {
         let at = id.0 as usize;
         Ok(match &self.values[at].def {
