@@ -72,6 +72,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "codec-roundtrip"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "compat"
 version = "0.1.0"
 dependencies = [

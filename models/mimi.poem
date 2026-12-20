@@ -205,9 +205,11 @@ def mimi_quantizer(c):
         proj = ops.gather.concat_cols([s.sem_in(e), s.ac_in(e)])
         output("codes_proj", ops.gather.rows(proj, enc_arm.readout_rows()))
 
-        # Decoder codebook lookup projected both ways (semantic half | acoustic half).
-        d = s.out_proj(s.codes(dec_arm.tokens()))
-        output("hidden", ops.gather.rows(d, dec_arm.readout_rows()))
+        # Decoder codebook lookup projected both ways (semantic half | acoustic half),
+        # and the code's own row, which an encode's residual search reads.
+        e = s.codes(dec_arm.tokens())
+        output("hidden", ops.gather.rows(s.out_proj(e), dec_arm.readout_rows()))
+        output("codebook", ops.gather.rows(e, dec_arm.readout_rows()))
 
     return module(s, forward)
 
@@ -247,7 +249,19 @@ def mimi(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # What a guest that codes through it reads: the audio's rate, a code
+    # frame's samples, and the codebooks (each one's codes, and the books
+    # of each group of the split quantizer: a group quantizes its own block
+    # of `codes_proj`'s columns and decodes into its own block of `hidden`'s).
+    hop = c.down_stride
+    for r in c.ratios:
+        hop = hop * r
+    meta = {
+        "rate": 24000,
+        "frame_samples": hop,
+        "codebooks": {"size": c.codebook_size, "groups": [c.semantic_books, c.acoustic_books]},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
