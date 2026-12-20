@@ -22,6 +22,32 @@ thread_local! {
     static KERNELS: RefCell<(HashSet<usize>, Vec<&'static crate::kernels_cuda::jit::Kernel>)> =
         RefCell::new((HashSet::new(), Vec::new()));
     static CALLS: RefCell<RecordedCalls> = RefCell::new((HashSet::new(), Vec::new()));
+    static FIRE_ROWS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+}
+
+/// The row counts this walk's fires launch at (the load's buckets): a
+/// launcher asking what a fire of fewer rows than its walk's takes asks it
+/// of these alone. Unstated, every count may launch. [`end`] forgets them.
+pub fn fire_rows(rows: impl IntoIterator<Item = u32>) {
+    let mut rows: Vec<u32> = rows.into_iter().collect();
+    rows.sort_unstable();
+    rows.dedup();
+    FIRE_ROWS.with(|cell| *cell.borrow_mut() = Some(rows));
+}
+
+/// The row counts up to `m` a fire of a walk at `m` rows may launch at,
+/// ascending, `m` last: the stated [`fire_rows`] below it, or every count.
+#[must_use]
+pub fn rows_upto(m: u32) -> Vec<u32> {
+    FIRE_ROWS.with(|cell| match &*cell.borrow() {
+        Some(rows) => rows
+            .iter()
+            .copied()
+            .filter(|&rows| rows > 0 && rows < m)
+            .chain([m])
+            .collect(),
+        None => (1..=m).collect(),
+    })
 }
 
 /// A deferred `(op, kernel, arg_widths)` launch site recorded during a
@@ -184,6 +210,7 @@ pub fn begin() {
 #[must_use]
 pub fn end() -> Footprint {
     ACTIVE.with(|active| active.set(false));
+    FIRE_ROWS.with(|cell| *cell.borrow_mut() = None);
     let mut fp = crate::kernels_cuda::jit::device::sizing_take();
     fp.kernels = KERNELS.with(|cell| {
         let mut guard = cell.borrow_mut();
