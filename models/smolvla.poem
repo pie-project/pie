@@ -33,6 +33,7 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+PI = 3.141592653589793
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
@@ -135,6 +136,7 @@ def vlm_backbone(c, n_layers):
                 arm.patch_routes().on(vlm_media),
                 y.on(vlm_media),
             ).everywhere().on(is_vlm)
+        y = y * f32(sqrt(c.hidden))
         dense_dt = s.state_proj.bias.dtype
         state_emb = ops.gather.rows(
             s.state_proj(arm.input("state", dense_dt, "lane", c.state_dim)),
@@ -231,7 +233,7 @@ def action_expert(c, n_layers):
 
         act_emb = s.action_in_proj(tok_arm.input("actions", dense_dt, "row", c.action_dim))
         t = tok_arm.input("timestep", dtype.f32, "lane", 1)
-        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 2.0 * PI / c.min_period, span = eh // 2 - 1).cast(dense_dt)
         time_emb = ops.gather.rows(t_freq, tok_arm.request_of_token())
         y = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
 
@@ -296,7 +298,7 @@ SIZES = {
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,
-        theta = 100000.0,
+        theta = 10000.0,
         eps = 1e-5,
         vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072, patch = 16, image_size = 512, merge = 4, norm_eps = 1e-6),
     ),
