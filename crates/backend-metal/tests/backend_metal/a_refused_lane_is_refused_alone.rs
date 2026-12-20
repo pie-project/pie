@@ -281,8 +281,12 @@ fn a_refused_lane_is_refused_alone() {
     drop(engine);
     use backend_metal::{Context, device::ctx::wired_limit, store::accounting::DRIVER_FLOOR};
     let limit = wired_limit().unwrap_or_else(|| Context::bind().unwrap().recommended_working_set());
-    let load = |tokens, room| {
+    let load = |tokens, room, fixed_context| {
         let mut attempt = request();
+        if let Some(context) = fixed_context {
+            attempt.budgets.max_context = context;
+            attempt.budgets.context_from = engine::load::ContextFrom::Stated;
+        }
         attempt.budgets.max_tokens = tokens;
         attempt.budgets.buckets.clear();
         attempt.budgets.max_lanes = tokens;
@@ -296,7 +300,7 @@ fn a_refused_lane_is_refused_alone() {
     let chunks = &loaded.caps.chunks;
     let tight = loaded.facts.weight_bytes + chunks.chunk_bytes;
     let refused = |width| {
-        let outcome = load(width, tight);
+        let outcome = load(width, tight, None);
         let Err(engine::Error::DoesNotFit { room, detail, .. }) = outcome else {
             panic!("the {width}-row load must refuse for lack of memory: {outcome:?}");
         };
@@ -305,8 +309,11 @@ fn a_refused_lane_is_refused_alone() {
     };
     assert!(refused(1).abs_diff(refused(512)) <= 16 << 10);
     let room = tight + u64::from(chunks.segment_chunks + 1) * chunks.chunk_bytes;
-    let fitted = load(512, room).expect("a narrower load serves the minimum");
-    assert!(fitted.caps.limits.max_tokens < 512, "{:?}", fitted.facts);
-    assert_eq!(fitted.caps.limits.max_context, 80);
+    for fixed_context in [None, Some(80)] {
+        let fitted = load(512, room, fixed_context)
+            .unwrap_or_else(|error| panic!("context {fixed_context:?} must fit: {error:?}"));
+        assert!(fitted.caps.limits.max_tokens < 512, "{:?}", fitted.facts);
+        assert_eq!(fitted.caps.limits.max_context, 80);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

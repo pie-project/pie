@@ -1100,8 +1100,7 @@ impl Engine for Metal {
             );
             prepared.set_ane_cache(self.boot.cache.clone());
             // After the picture retries, a stated minimum may trade lanes for context.
-            let floor = if fits
-                && min_context > 0
+            let floor = if min_context > 0
                 && budgets.max_tokens <= MIN_FITTED_FORWARD_TOKENS
                 && (!fit_patches || patch_rows <= PATCH_LATTICE_FLOOR)
             {

@@ -1203,14 +1203,14 @@ impl PoolRoom<'_> {
     /// whose working set it holds.
     fn lay(&self) -> Result<(Paging, u64, Layout)> {
         let short = |fault: &Fault| matches!(fault, Fault::FitShort(_) | Fault::DoesNotFit { .. });
+        let at_floor = |error| match error {
+            Fault::DoesNotFit { .. } if self.min_context > 0 => Fault::FloorLayout(Box::new(error)),
+            other => other,
+        };
         match self.lay_at(self.context) {
             Err(fault) if self.fits && short(&fault) => {
                 let page = self.page_size.max(1);
                 let mut lo = self.min_context.div_ceil(page);
-                let at_floor = |error| match error {
-                    Fault::DoesNotFit { .. } => Fault::FloorLayout(Box::new(error)),
-                    other => other,
-                };
                 if self.min_context > 0 && self.context == self.min_context {
                     return Err(at_floor(fault));
                 }
@@ -1228,7 +1228,7 @@ impl PoolRoom<'_> {
                 }
                 laid.ok_or(fault)
             }
-            laid => laid,
+            laid => laid.map_err(at_floor),
         }
     }
 
