@@ -17,6 +17,8 @@ load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
 
+TWO_PI = 6.283185307179586
+
 def mlp3(in_dim, hidden_dim, out_dim):
     s = struct(
         proj_in = linear(in_dim, hidden_dim, bias = True, group = "dense"),
@@ -42,6 +44,9 @@ def conv_transpose_2d(in_ch, out_ch, factor):
     return module(s, forward)
 
 def two_way_attn(in_dim, inner_dim, heads):
+    """SAM's attention: `q`, `k` and `v` projected from three inputs to
+    `inner_dim`, the rows `qg` gives attending the rows `kg` gives of their
+    own group, projected back to `in_dim`."""
     hd = inner_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
@@ -51,102 +56,138 @@ def two_way_attn(in_dim, inner_dim, heads):
         o = linear(inner_dim, in_dim, bias = True, group = "proj"),
     )
 
-    def forward(s, y, perm, segs):
-        o = ops.attn.dense(
-            ops.gather.pack_rows(s.q(y), perm),
-            ops.gather.pack_rows(s.k(y), perm),
-            ops.gather.pack_rows(s.v(y), perm),
-            segs,
+    def forward(s, q_in, k_in, v_in, qg, kg):
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.q(q_in), qg.perm),
+            ops.gather.pack_rows(s.k(k_in), kg.perm),
+            ops.gather.pack_rows(s.v(v_in), kg.perm),
+            qg.csr,
+            kg.csr,
             hd,
             sm_scale,
+            group_block_diagonal(),
         )
-        return s.o(ops.gather.unpack_rows(o, perm))
+        return s.o(ops.gather.unpack_rows(o, qg.perm))
 
     return module(s, forward)
 
-def two_way_layer(c):
+def two_way_layer(c, first):
+    """A two-way block: the tokens attend themselves (the first block
+    without their positions, and in place of its residual), then the image,
+    then an MLP; then the image attends the tokens."""
     d = c.dec_dim
-    inner = d // 2
+    inner = d // c.dec_downsample
     s = struct(
         self_attn = two_way_attn(d, d, c.dec_heads),
-        ln1 = layernorm(d, eps = c.eps),
+        ln1 = layernorm(d, eps = c.dec_eps),
         t2i = two_way_attn(d, inner, c.dec_heads),
-        ln2 = layernorm(d, eps = c.eps),
+        ln2 = layernorm(d, eps = c.dec_eps),
         mlp_in = linear(d, c.dec_mlp, bias = True, group = "proj"),
         mlp_out = linear(c.dec_mlp, d, bias = True, group = "proj"),
-        ln3 = layernorm(d, eps = c.eps),
+        ln3 = layernorm(d, eps = c.dec_eps),
         i2t = two_way_attn(d, inner, c.dec_heads),
-        ln4 = layernorm(d, eps = c.eps),
+        ln4 = layernorm(d, eps = c.dec_eps),
     )
 
-    def forward(s, y, perm, segs):
-        y = s.ln1(residual_add(s.self_attn(y, perm, segs), y))
-        y = s.ln2(residual_add(s.t2i(y, perm, segs), y))
-        y = s.ln3(residual_add(s.mlp_out(relu(s.mlp_in(y))), y))
-        return s.ln4(residual_add(s.i2t(y, perm, segs), y))
+    def forward(s, q, k, q_pe, k_pe, tg, ig):
+        if first:
+            q = s.self_attn(q, q, q, tg, tg)
+        else:
+            qp = residual_add(q_pe, q)
+            q = residual_add(s.self_attn(qp, qp, q, tg, tg), q)
+        q = s.ln1(q)
+        kp = residual_add(k_pe, k)
+        q = s.ln2(residual_add(s.t2i(residual_add(q_pe, q), kp, k, tg, ig), q))
+        q = s.ln3(residual_add(s.mlp_out(relu(s.mlp_in(q))), q))
+        k = s.ln4(residual_add(s.i2t(kp, residual_add(q_pe, q), q, ig, tg), k))
+        return (q, k)
 
     return module(s, forward)
 
-def mask_decoder_tokens(c):
+def mask_decoder(c):
+    """SAM 2's prompt encoder and mask decoder. A request is a group of two
+    lanes: its tokens (`stream` `tokens`), the six output tokens at
+    positions 0-5 (object score, IoU, four masks) and then its prompt
+    points, each a row `[x, y, label]` of `prompts` in the model's input
+    pixels (label 1 a positive click, 0 a negative one, 2 and 3 a box's
+    corners, -1 no point); and its image (`stream` `image`), the frame's
+    embeddings as rows (`image`, row-major). The two-way transformer reads
+    out the tokens' heads (`mask_heads`, a readout row each: the four
+    hypernetworks, the IoU and object-score heads and the object pointer,
+    each over every row) and the image's rows (`image_tokens`), which
+    `mask.upscale` turns into the mask features the hypernetworks weigh."""
     d = c.dec_dim
-    inner = d // 2
+    inner = d // c.dec_downsample
+    side = c.image_size // 16
     s = struct(
-        obj_score_token = weight([d]),
-        iou_token = weight([d]),
-        mask_tokens = weight([4, d]),
+        pe_x = weight([d // 2], dtype.f32),
+        pe_y = weight([d // 2], dtype.f32),
         point_embed = weight([4, d]),
-        not_a_point_embed = weight([d]),
-        no_mask_embed = weight([d]),
-        layers = [two_way_layer(c) for _ in range(c.dec_layers)],
+        not_a_point_embed = weight([d], dtype.f32),
+        no_mask_embed = weight([d], dtype.f32),
+        obj_score_token = weight([d], dtype.f32),
+        iou_token = weight([d], dtype.f32),
+        mask_tokens = weight([4, d]),
+        layers = [two_way_layer(c, i == 0) for i in range(c.dec_layers)],
         final_t2i = two_way_attn(d, inner, c.dec_heads),
-        final_ln = layernorm(d, eps = c.eps),
+        final_ln = layernorm(d, eps = c.dec_eps),
         hyper_mlps = [mlp3(d, d, d // 8) for _ in range(4)],
         iou_head = mlp3(d, d, 4),
         obj_score_head = mlp3(d, d, 1),
         obj_pointer_proj = mlp3(d, d, d),
     )
 
+    def encode(s, nx, ny):
+        """The random-Fourier position of `[0, 1]` coordinates, f32."""
+        e = ((nx * 2.0 - 1.0) * s.pe_x + (ny * 2.0 - 1.0) * s.pe_y) * TWO_PI
+        return ops.gather.concat_cols([e.sin(), e.cos()])
+
     def forward(s, arm):
-        perm = arm.row_permutation()
-        segs = arm.lane_indptr()
-        # Its client side encodes clicks and boxes at f32 and rounds only the
-        # encoded rows to bf16: one rounded or encoded at bf16 (853 reads as
-        # 852) moves the click, and the mask with it.
-        y = arm.input("tokens", dtype.bf16, "row", d)
-        posf = arm.positions().cast(dtype.f32)
-        z = fill_like(y, 0.0)
+        is_img = fact.switch("stream", "image")
+        img, tok = arm.on(is_img), arm.on(~is_img)
+        tg = struct(perm = tok.row_permutation(), csr = tok.group_indptr())
+        ig = struct(perm = img.row_permutation(), csr = img.group_indptr())
 
-        # Learned special tokens at positions 0..5, point embeddings at 6..10,
-        # and no_mask_embed bias on image tokens at positions >= 11.
-        is_obj = ops.gather.reshape(posf.eq(0.0), [1])
-        is_iou = ops.gather.reshape(posf.eq(1.0), [1])
-        is_msk = ops.gather.reshape(posf.ge(2.0) * posf.le(5.0), [1])
-        is_pt = ops.gather.reshape(posf.ge(6.0) * posf.le(9.0), [1])
-        is_nap = ops.gather.reshape(posf.eq(10.0), [1])
-        is_img = ops.gather.reshape(posf.ge(11.0), [1])
-
-        yf = y.cast(dtype.f32)
-        yf = is_obj.select(z + s.obj_score_token, yf)
-        yf = is_iou.select(z + s.iou_token, yf)
+        # The tokens: the output tokens, then each point's position plus its
+        # label's embedding (`not_a_point` in place of a position at -1).
+        pts = tok.input("prompts", dtype.f32, "row", 3)
+        px, py, label = ops.gather.split_cols(pts, [1, 1, 1])
+        size = float(c.image_size)
+        pe = encode(s, (px + 0.5) * (1.0 / size), (py + 0.5) * (1.0 / size))
+        z = fill_like(pe, 0.0)
+        pe = label.eq(-1.0).select(z + s.not_a_point_embed, pe)
+        lab_idx = label.max(0.0).min(3.0).cast(dtype.i32)
+        lab_emb = ops.gather.embed(lab_idx, s.point_embed, 4).cast(dtype.f32)
+        sparse = pe + label.ge(0.0).select(lab_emb, z)
+        posf = z + tok.positions().cast(dtype.f32)
         msk_idx = (posf - 2.0).max(0.0).min(3.0).cast(dtype.i32)
-        yf = is_msk.select(ops.gather.embed(msk_idx, s.mask_tokens, 4).cast(dtype.f32), yf)
-        pt_idx = (posf - 6.0).max(0.0).min(3.0).cast(dtype.i32)
-        yf = is_pt.select(yf + ops.gather.embed(pt_idx, s.point_embed, 4).cast(dtype.f32), yf)
-        yf = is_nap.select(yf + (z + s.not_a_point_embed), yf)
-        yf = is_img.select(yf + (z + s.no_mask_embed), yf)
-        y = yf.cast(y.dtype)
+        special = ops.gather.embed(msk_idx, s.mask_tokens, 4).cast(dtype.f32)
+        special = posf.eq(1.0).select(z + s.iou_token, special)
+        special = posf.eq(0.0).select(z + s.obj_score_token, special)
+        q = posf.lt(6.0).select(special, sparse).cast(dtype.bf16)
+        q_pe = q
+
+        # The image: its embeddings plus `no_mask` (no mask prompt), and the
+        # position of each row's cell on the `side x side` grid.
+        image = img.input("image", dtype.bf16, "row", d)
+        k = add_bias(s.no_mask_embed, image)
+        ipos = fill_like(image, 0.0) + img.positions().cast(dtype.f32)
+        row = (ipos * (1.0 / side)).floor()
+        col = ipos - row * float(side)
+        k_pe = encode(s, (col + 0.5) * (1.0 / side), (row + 0.5) * (1.0 / side)).cast(dtype.bf16)
 
         for layer in s.layers:
-            y = layer(y, perm, segs)
-        y = s.final_ln(residual_add(s.final_t2i(y, perm, segs), y))
-        x = ops.gather.rows(y, arm.readout_rows())
+            q, k = layer(q, k, q_pe, k_pe, tg, ig)
+        kp = residual_add(k_pe, k)
+        q = s.final_ln(residual_add(s.final_t2i(residual_add(q_pe, q), kp, k, tg, ig), q))
+
+        x = ops.gather.rows(q, tok.readout_rows())
         heads = [hm(x) for hm in s.hyper_mlps]
-        heads.append(s.iou_head(x))
+        heads.append(s.iou_head(x).sigmoid())
         heads.append(s.obj_score_head(x))
         heads.append(s.obj_pointer_proj(x))
-        out = ops.gather.concat_cols(heads)
-        output("mask_heads", out)
-        return out
+        output("mask_heads", ops.gather.concat_cols(heads))
+        output("image_tokens", k)
 
     return module(s, forward)
 
@@ -326,6 +367,8 @@ def vision_backbone(c):
         neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
         conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
         conv_s1 = conv3d(c.fpn_dim, c.dec_dim // 4, 1, dtype.bf16, bias = dtype.f32),
+        # what a frame decoded with no memory adds to its features
+        no_memory = weight([c.fpn_dim], dtype.f32),
     )
 
     def forward(s, arm):
@@ -355,16 +398,23 @@ def vision_backbone(c):
         p1 = s.neck_convs[2](feats[1], grids[1], shape1)[0]
         p0 = s.neck_convs[3](feats[0], grids[0], shape1)[0]
 
-        s0 = s.conv_s0(p0, grids[0], shape1)[0]
-        s1 = s.conv_s1(p1, grids[1], shape1)[0]
+        # The high-resolution skips the mask upscaler adds, each cell's
+        # block of them on the embeddings' grid.
+        s0, _ = ops.conv.pixel_unshuffle(s.conv_s0(p0, grids[0], shape1)[0], grids[0], [1, 4, 4])
+        s1, _ = ops.conv.pixel_unshuffle(s.conv_s1(p1, grids[1], shape1)[0], grids[1], [1, 2, 2])
         output("features", p2, grid = grids[2])
-        output("feat_s1", s1, grid = grids[1])
-        output("feat_s0", s0, grid = grids[0])
+        output("embeddings", add_bias(s.no_memory, p2), grid = grids[2])
+        output("high_res", ops.gather.concat_cols([s1, s0]), grid = grids[2])
         return p2
 
     return module(s, forward)
 
 def mask_upscaler(c):
+    """SAM's output upscaling: of a frame's cells, its image tokens (what
+    `mask.decode` reads out) beside its `high_res` skips, the mask features
+    at four times the grid each way (two transposed convolutions, the skips
+    added after each) that a mask token's hypernetwork weighs into its
+    mask's logits."""
     d = c.dec_dim
     s = struct(
         up1 = conv_transpose_2d(d, d // 4, 2),
@@ -441,7 +491,7 @@ def memory_encoder(c):
 def sam2(c):
     """The SAM 2.1 of dimensions `c`."""
     s = struct(
-        mask_dec = mask_decoder_tokens(c),
+        mask_dec = mask_decoder(c),
         mem_attn = memory_attention(c),
         vision = vision_backbone(c),
         mask_up = mask_upscaler(c),
@@ -450,7 +500,7 @@ def sam2(c):
 
     def forward(s, inputs):
         switch("reading", ["mask.decode", "memory.attend", "vision", "mask.upscale", "memory.encode"])
-        switch("stream", ["tokens", "memory"])
+        switch("stream", ["tokens", "image", "memory"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.mask_dec(reading("mask.decode"))
         s.mem_attn(reading("memory.attend"))
@@ -483,6 +533,8 @@ SIZES = {
         dec_heads = 8,
         dec_layers = 2,
         dec_mlp = 2048,
+        dec_downsample = 2,
+        dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
         mem_heads = 1,
@@ -508,6 +560,8 @@ SIZES = {
         dec_heads = 8,
         dec_layers = 2,
         dec_mlp = 2048,
+        dec_downsample = 2,
+        dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
         mem_heads = 1,
@@ -533,6 +587,8 @@ SIZES = {
         dec_heads = 8,
         dec_layers = 2,
         dec_mlp = 2048,
+        dec_downsample = 2,
+        dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
         mem_heads = 1,
@@ -558,6 +614,8 @@ SIZES = {
         dec_heads = 8,
         dec_layers = 2,
         dec_mlp = 2048,
+        dec_downsample = 2,
+        dec_eps = 1e-5,
         mem_dim = 256,
         mem_kv_dim = 64,
         mem_heads = 1,

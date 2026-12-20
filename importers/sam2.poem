@@ -80,12 +80,16 @@ def read_hf(b, s, c):
     read_deconv(b, up.up2, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
 
     md = s.mask_dec
-    b.read_expr(md.obj_score_token, flattened("mask_decoder.obj_score_token.weight", [d]))
-    b.read_expr(md.iou_token, flattened("mask_decoder.iou_token.weight", [d]))
-    b.read(md.mask_tokens, "mask_decoder.mask_tokens.weight")
+    pe = "prompt_encoder.shared_embedding.positional_embedding"
+    b.read_expr(md.pe_x, src(pe).slice(0, 0, 1).transmute([d // 2], stored(pe)))
+    b.read_expr(md.pe_y, src(pe).slice(0, 1, 1).transmute([d // 2], stored(pe)))
     b.read(md.point_embed, "prompt_encoder.point_embed.weight")
     b.read_expr(md.not_a_point_embed, flattened("prompt_encoder.not_a_point_embed.weight", [d]))
     b.read_expr(md.no_mask_embed, flattened("prompt_encoder.no_mask_embed.weight", [d]))
+    b.read_expr(md.obj_score_token, flattened("mask_decoder.obj_score_token.weight", [d]))
+    b.read_expr(md.iou_token, flattened("mask_decoder.iou_token.weight", [d]))
+    b.read(md.mask_tokens, "mask_decoder.mask_tokens.weight")
+    b.read_expr(v.no_memory, flattened("no_memory_embedding", [c.fpn_dim]))
     for i, l in enumerate(md.layers):
         lp = "mask_decoder.transformer.layers.{}.".format(i)
         read_tw_attn(b, l.self_attn, lp + "self_attn")
