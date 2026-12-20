@@ -1,5 +1,5 @@
 //! MiniMax-H3 as diffusers releases it (a pipeline's `transformer` and
-//! `text_encoder` under `dit.` and `te.`): each attention's q, k and v
+//! `text_encoder` and `vae` under `dit.`, `te.` and `vae.`): each attention's q, k and v
 //! apart, each feed-forward's packed input `[up | gate]`, each block's
 //! adaLN rows shift before scale. Imported, a block's q, k and v land as
 //! its one `qkv`, its feed-forward's halves as `[gate | up]`, and each
@@ -14,6 +14,7 @@ const INTER: u64 = 14336;
 const T_DIM: u64 = 2688;
 const TE: u64 = 5120;
 const MODALITIES: u64 = 3;
+const VAE: u64 = 2048;
 
 fn release() -> Vec<Held> {
     let mut t: Vec<Held> = Vec::new();
@@ -68,6 +69,36 @@ fn release() -> Vec<Held> {
         vec![adaln],
         "BF16",
     );
+    put(
+        "vae.post_quant_conv.weight".into(),
+        vec![24, 24, 1, 1, 1],
+        "F32",
+    );
+    put("vae.post_quant_conv.bias".into(), vec![24], "F32");
+    put("vae.decoder.register_tokens".into(), vec![1, 4, VAE], "F32");
+    for (stem, rows, cols) in [
+        ("decoder.proj_in", VAE, 24),
+        ("decoder.proj_out", 3072, VAE),
+        ("decoder.transformer_blocks.0.attn.to_q", VAE, VAE),
+        ("decoder.transformer_blocks.0.attn.to_k", VAE, VAE),
+        ("decoder.transformer_blocks.0.attn.to_v", VAE, VAE),
+        ("decoder.transformer_blocks.0.attn.to_out.0", VAE, VAE),
+        ("decoder.transformer_blocks.0.ff.net.0.proj", 8 * VAE, VAE),
+        ("decoder.transformer_blocks.0.ff.net.2", VAE, 4 * VAE),
+    ] {
+        put(format!("vae.{stem}.weight"), vec![rows, cols], "F32");
+        put(format!("vae.{stem}.bias"), vec![rows], "F32");
+    }
+    for leaf in [
+        "norm_out.weight",
+        "norm_out.bias",
+        "transformer_blocks.0.norm1.weight",
+        "transformer_blocks.0.norm2.weight",
+        "transformer_blocks.0.scale1",
+        "transformer_blocks.0.scale2",
+    ] {
+        put(format!("vae.decoder.{leaf}"), vec![VAE], "F32");
+    }
     let te = |leaf: &str| format!("te.model.language_model.{leaf}");
     put(te("embed_tokens.weight"), vec![151_936, TE], "BF16");
     put(te("norm.weight"), vec![TE], "BF16");
@@ -117,7 +148,8 @@ fn minimax_h3_s_diffusers_release_lands_as_its_program_holds_it() {
         });
     }
     let src = |leaf: &str| bytes(&file, &format!("{block}.{leaf}"));
-    let program = crate::programs::program("minimax_h3(blocks=1,size=fl2va,te_layers=1).poem");
+    let program =
+        crate::programs::program("minimax_h3(blocks=1,size=fl2va,te_layers=1,vae_layers=1).poem");
     let planes = [
         "dit.blocks.0.attn.qkv",
         "dit.blocks.0.mlp.fc1",

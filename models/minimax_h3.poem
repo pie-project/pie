@@ -7,12 +7,21 @@
 # pinned sigmas resampled to the steps asked, and the audio and reference
 # streams each on a grid of their own shift. Its projections and the
 # encoder's table are the group `proj`, held at the deployment's precision.
+# Its video VAE's decoder, the `vae.decode` reading, is a ViT over every
+# latent voxel of a clip and the registers it appends: a clip of fewer than
+# `vae_clip` latent frames is held out to that many, its last repeated
+# (`latent.decode_frames`), and decoded as one chunk, its first
+# `vae_pre_pad` pixel frames dropped. A clip of more latent frames, or a
+# frame of more than `latent.decode_pixels` a side, the reference decodes in
+# cross-faded chunks and blended tiles, which this decoder does not: the meta
+# states both bounds for a caller to refuse past.
 # `def model(size)` is the program its argument names (`-a size=image`); a
 # release is read onto it by importers/minimax_h3.poem.
 
-load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/norm.poem", "rmsnorm_per_head", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "stream_flow_sigmas")
 load("./lib/sizes.poem", "amended", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
@@ -33,6 +42,10 @@ QWEN3_TEXT_TOKENIZER = tokenizer.byte_bpe(
     },
     roles = {"pad": "<|endoftext|>"},
 )
+
+# The pixels the VAE's decoder is trained toward, ImageNet-standardized.
+PIXEL_MEAN = [0.485, 0.456, 0.406]
+PIXEL_STD = [0.229, 0.224, 0.225]
 
 # Submodules: Qwen3 text encoder, joint video/audio DiT attention and SwiGLU
 # MLP, refiner and per-modality adaLN denoiser blocks, and 3-D RoPE position
@@ -334,11 +347,9 @@ def denoiser(c):
             output("audio.velocity", audio_velocity)
         else:
             h_video = rest.on(fact.switch("stream", "latents"))
-        # The video head last: the forward ends on the voxel axis.
-        video_tokens = s.video_out(h_video)
-        velocity = ops.conv.unpatchify(video_tokens, video_tgrid, c.patch, video_grid)
-        output("velocity", velocity)
-        return velocity
+        # The video head's rows; its voxels are laid after every token row
+        # of the script (`minimax_h3`).
+        return struct(rows = s.video_out(h_video), tgrid = video_tgrid, grid = video_grid)
 
     return module(s, forward)
 
@@ -349,6 +360,108 @@ def sampling_schedule(arm, c):
     else:
         stream_flow_sigmas(arm, SCHEDULE_WIDTH, c.train_steps, shift = c.video_shift, streams = streams)
 
+def vae_block(c):
+    dim = c.vae_heads * c.vae_head_dim
+    inner = dim * c.vae_ffn_mult
+    s = struct(
+        norm1 = rmsnorm(dim, dtype.f32, eps = c.vae_eps),
+        q = linear(dim, dim, group = "vae", bias = True),
+        k = linear(dim, dim, group = "vae", bias = True),
+        v = linear(dim, dim, group = "vae", bias = True),
+        out = linear(dim, dim, group = "vae", bias = True),
+        scale1 = weight([dim], dtype.f32),
+        norm2 = rmsnorm(dim, dtype.f32, eps = c.vae_eps),
+        fc1 = linear(dim, 2 * inner, group = "vae", bias = True),
+        fc2 = linear(inner, dim, group = "vae", bias = True),
+        scale2 = weight([dim], dtype.f32),
+        # q and k are normed per head without a gain.
+        unit = weight([c.vae_head_dim], dtype.f32, values = [1.0] * c.vae_head_dim),
+    )
+    hd = c.vae_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    axis = 2 * c.vae_rope_freqs
+    rotary_dim = 3 * axis
+
+    def forward(s, x, joint, positions):
+        h = s.norm1(x).cast(dtype.bf16)
+        q = rmsnorm_per_head(s.q(h).cast(dtype.f32), s.unit, hd, c.vae_eps).cast(dtype.bf16)
+        k = rmsnorm_per_head(s.k(h).cast(dtype.f32), s.unit, hd, c.vae_eps).cast(dtype.bf16)
+        q = ops.elemwise.rope_axes(q, positions, [axis, axis, axis, 0], [c.vae_rope_theta] * 4, "neox", rotary_dim, hd)
+        k = ops.elemwise.rope_axes(k, positions, [axis, axis, axis, 0], [c.vae_rope_theta] * 4, "neox", rotary_dim, hd)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, joint.perm),
+            ops.gather.pack_rows(k, joint.perm),
+            ops.gather.pack_rows(s.v(h), joint.perm),
+            joint.csr,
+            joint.csr,
+            hd,
+            sm_scale,
+            joint.mask,
+        )
+        x = x + s.out(ops.gather.unpack_rows(o, joint.perm)).cast(dtype.f32) * s.scale1
+        h = s.norm2(x).cast(dtype.bf16)
+        return x + s.fc2(glu(s.fc1(h), gating.swiglu(), inner)).cast(dtype.f32) * s.scale2
+
+    return module(s, forward)
+
+def vae_decoder(c):
+    """The video VAE's decoder, from a clip's latents to its pixels in
+    [-1, 1]: one token a latent voxel and `vae_registers` rows of the
+    `registers` stream, attended over as one; each voxel's token unfolds to
+    its pixels."""
+    dim = c.vae_heads * c.vae_head_dim
+    z = c.latent_channels
+    r = [c.temporal_compression, c.spatial_compression, c.spatial_compression]
+    pi = 3.141592653589793
+    s = struct(
+        denorm_bias = weight([z], values = [f32(-mu / sd) for mu, sd in zip(c.vae_latents_mean, c.vae_latents_std)]),
+        denorm_scale = weight([z], values = [f32(sd) for sd in c.vae_latents_std]),
+        post_quant = linear(z, z, dtype.f32, bias = True),
+        proj_in = linear(z, dim, dtype.f32, bias = True),
+        registers = weight([c.vae_registers, dim], dtype.f32),
+        blocks = [vae_block(c) for _ in range(c.vae_layers)],
+        norm_out = layernorm(dim, dtype.f32, eps = c.vae_eps),
+        proj_out = linear(dim, 3 * r[0] * r[1] * r[2], group = "vae", bias = True),
+        # The reference's pixels are ImageNet-standardized; `pixels` are in
+        # [-1, 1]: `2 (x std + mean) - 1`.
+        pixel_bias = weight([3], values = [f32(-(2.0 * m - 1.0) / (2.0 * sd)) for m, sd in zip(PIXEL_MEAN, PIXEL_STD)]),
+        pixel_scale = weight([3], values = [f32(2.0 * sd) for sd in PIXEL_STD]),
+    )
+
+    def forward(s, arm):
+        clip = arm.on(fact.switch("stream", "latents"))
+        appended = arm.on(~fact.switch("stream", "latents"))
+        grid = clip.grid()
+        tgrid = clip.token_grid([1, 1, 1])
+        latents = ops.conv.patchify(clip.input("latents", dtype.bf16, "voxel", z), grid, [1, 1, 1], tgrid)
+        voxels = s.proj_in(s.post_quant(standardize(latents.cast(dtype.f32), s.denorm_bias, s.denorm_scale))).cast(dtype.f32)
+        x = merge([voxels, ops.gather.embed(appended.tokens(), s.registers, c.vae_registers).cast(dtype.f32)])
+
+        # Each voxel at `2 pi (2 (i + 1/2) / n - 1)` along each axis; the
+        # registers at the origin.
+        cells, size = ops.gather.split_cols(ops.conv.cells(arm.token_grid([1, 1, 1]), arm.positions(), 0), 3)
+        # (a register's size is none, held at 1 so its row stays finite)
+        at = (cells * 2.0 - size + 1.0) / size.max(1.0) * (2.0 * pi)
+        positions = merge([at.on(fact.switch("stream", "latents")), ops.elemwise.fill_width(at.on(~fact.switch("stream", "latents")), 3, 0.0)])
+
+        joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr(), mask = group_block_diagonal())
+        for b in s.blocks:
+            x = b(x, joint, positions)
+        h = s.norm_out(x).on(fact.switch("stream", "latents")).cast(dtype.bf16)
+        rows = s.proj_out(h)
+
+        # Each voxel's token unfolded to its pixels: the voxels, laid after
+        # every token row of the script (`minimax_h3`).
+        def pixels():
+            y = ops.conv.unpatchify(rows, tgrid, [1, 1, 1], grid)
+            p, gp = ops.conv.pixel_shuffle_trimming(y, grid, r, c.vae_pre_pad)
+            p = clamp(standardize(p.cast(dtype.f32), s.pixel_bias, s.pixel_scale), -1.0, 1.0)
+            output("pixels", p, grid = gp)
+
+        return pixels
+
+    return module(s, forward)
+
 def minimax_h3(c):
     """The MiniMax H3 model of dimensions `c`."""
     rotary_dim = 6 * c.rope_freqs
@@ -358,17 +471,27 @@ def minimax_h3(c):
         tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = qwen3_encoder(c),
+        # The image transformer's VAE is another, a still's.
+        vae = vae_decoder(c) if c.temporal_compression > 1 else None,
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "schedule"])
-        switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
+        switch("reading", ["text", "denoise", "schedule"] + (["vae.decode"] if s.vae != None else []))
+        streams = ["context", "latents"] + (["audio"] if c.has_audio else []) + ["reference"]
+        switch("stream", streams + (["registers"] if s.vae != None else []))
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's.
         sampling_schedule(reading("schedule"), c)
         s.te(reading("text"))
-        s.dit(reading("denoise"))
+        # Every token row, then every voxel: each axis is one stretch of the script.
+        # The decoder's registers are no stream of the denoiser's.
+        denoised = reading("denoise")
+        d = s.dit(denoised.on(~fact.switch("stream", "registers")) if s.vae != None else denoised)
+        pixels = s.vae(reading("vae.decode")) if s.vae != None else None
+        output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, c.patch, d.grid))
+        if pixels != None:
+            pixels()
 
     return program(
         s,
@@ -379,7 +502,19 @@ def minimax_h3(c):
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": c.temporal_compression,
                 "first_frames": 1,
-            },
+            } | ({
+                "first_frames": c.first_frames,
+                "first_latents": c.first_latents,
+                "frame_period": c.frame_period,
+                "latent_period": c.latent_period,
+                "fps": c.fps,
+                "decode_frames": c.vae_clip,
+                "decode_pixels": c.vae_pixels,
+                "decode_streams": {"registers": c.vae_registers},
+            } if c.temporal_compression > 1 else {}) | ({
+                "stream_rates": {"audio": c.audio_rate},
+                "stream_channels": {"audio": c.audio_tracks},
+            } if c.has_audio else {}),
         },
     )
 
@@ -420,6 +555,80 @@ SIZES = {
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 50,
+        vae_layers = 36,
+        vae_heads = 32,
+        vae_head_dim = 64,
+        vae_ffn_mult = 4,
+        vae_registers = 5,
+        vae_rope_freqs = 8,
+        vae_rope_theta = 100.0,
+        vae_eps = 1e-5,
+        vae_clip = 7,
+        vae_pre_pad = 3,
+        vae_pixels = 256,
+        # 17n + 5 pixel frames are 5n + 2 latent frames, at 24 a second; the
+        # soundtrack is 40 latent rows a second a track, its two tracks one
+        # after the other.
+        fps = 24,
+        first_frames = 5,
+        first_latents = 2,
+        frame_period = 17,
+        latent_period = 5,
+        audio_rate = 40,
+        audio_tracks = 2,
+        # The latent's per-channel statistics, as the VAE's config states them.
+        vae_latents_mean = [
+            0.858090341091156,
+            -0.9606591463088989,
+            1.0661640167236328,
+            -0.5090325474739075,
+            -0.2727581858634949,
+            -1.3675414323806763,
+            -0.2553254961967468,
+            -0.26907554268836975,
+            -0.5376840829849243,
+            -0.0464097298681736,
+            0.6657370328903198,
+            0.19690127670764923,
+            -0.5460608005523682,
+            -0.4035342037677765,
+            -0.23683024942874908,
+            0.25928452610969543,
+            -0.30133944749832153,
+            0.211341992020607,
+            -1.1206848621368408,
+            0.3581933379173279,
+            -0.04225143790245056,
+            0.2604829967021942,
+            0.22864092886447906,
+            0.7056031823158264,
+        ],
+        vae_latents_std = [
+            1.2223774194717407,
+            1.2767263650894165,
+            1.6831774711608887,
+            1.7549455165863037,
+            1.5636216402053833,
+            2.194143533706665,
+            0.9653137922286987,
+            1.0569885969161987,
+            0.841948926448822,
+            0.7729952931404114,
+            1.8955937623977661,
+            0.946841835975647,
+            0.7996809482574463,
+            0.44988900423049927,
+            0.7197399735450745,
+            0.6936293244361877,
+            2.961095094680786,
+            2.7694199085235596,
+            3.0496184825897217,
+            2.1088054180145264,
+            3.276226282119751,
+            3.1627357006073,
+            2.2816812992095947,
+            2.6127843856811523,
+        ],
     ),
 }
 
