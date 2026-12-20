@@ -477,11 +477,27 @@ pub(crate) fn maps_clip(
 
 /// Refuses a fire whose clips some grid rule of the trace does not admit
 /// ([`poem_ir::GridRule::admits`]): its out rows would pass the share the
-/// rule's planes were carved at.
-pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Result<()> {
+/// rule's planes were carved at. A clip meets only the rules that run over
+/// its lane's class (`clip_classes`, a class a clip, `u32::MAX` for one no
+/// lane claims, which meets every rule): another reading's never sees its
+/// grid.
+pub(crate) fn check_grid_rules(
+    trace: &poem_ir::Trace,
+    classes: &poem_ir::ClassTable,
+    clip_classes: &[u32],
+    fire_grid: &[i32],
+) -> Result<()> {
     use poem_ir::{Conv, Operation};
 
-    for node in &trace.nodes {
+    for (at, node) in trace.nodes.iter().enumerate() {
+        let meets = |clip: usize| {
+            clip_classes
+                .get(clip)
+                .is_none_or(|&class| runs_over(trace, classes, at, class as usize))
+        };
+        if !(0..fire_grid.len() / 4).any(meets) {
+            continue;
+        }
         // A tiling pads each clip within the share its window-major rows are
         // carved at ([`poem_ir::Tiling::admits`]).
         if let Operation::Conv(
@@ -491,7 +507,13 @@ pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Res
             let Some(table) = host_grid(trace, fire_grid, *grid) else {
                 continue;
             };
-            for clip in table.as_chunks::<4>().0 {
+            for (_, clip) in table
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| meets(*k))
+            {
                 let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
                 if !tiling.admits(extent) {
                     return Err(Fault::Program {
@@ -518,7 +540,13 @@ pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Res
         let Some(table) = host_grid(trace, fire_grid, *grid) else {
             continue;
         };
-        for clip in table.as_chunks::<4>().0 {
+        for (_, clip) in table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| meets(*k))
+        {
             let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
             if !rule.admits(extent) && !fits_alone(trace, fire_grid, *grid, *rule, extent) {
                 return Err(Fault::Program {
