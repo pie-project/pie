@@ -720,6 +720,11 @@ impl Engine for Xla {
                     &budgets,
                 )))
                 .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    shell.trace(),
+                    &bake_budgets(&budgets),
+                ))
+                .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth: 0,

@@ -9,12 +9,13 @@ use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand, Stored};
 use dtype::Dtype;
+use poem_ir::VoxelSegment;
 
 /// Queries a chunk of the dense score matrix holds, bounded by bytes.
 const SCORE_BUDGET: i64 = 64 << 20;
 
-/// Single-head attention of each row over the keys of its clip (or its block
-/// of frames), `softmax(q·kᵀ · sm_scale) · v` in f32 with one bf16 rounding;
+/// Single-head attention of each row over the keys of its clip, its block
+/// of frames, or its clip's frames through its own, `softmax(q·kᵀ · sm_scale) · v` in f32 with one bf16 rounding;
 /// a row no lane holds lands zero. kernels-cuda `attn::voxel::attention`.
 /// Computed as a dense masked product over all rows of the fire, in query
 /// chunks of at most 64 MiB of scores.
@@ -24,7 +25,7 @@ pub fn attention(
     k_: Operand,
     v: Operand,
     grid: Operand,
-    segment: Segment,
+    segment: poem_ir::VoxelSegment,
     sm_scale: f32,
     y: Landing,
     base: u32,
@@ -48,10 +49,10 @@ pub fn attention(
             ));
         }
     }
-    if segment == Segment::Frames(0) {
+    if segment.code().is_none() {
         return Err(refuse(
             OP,
-            "a block of zero frames holds no keys; state `Segment::Lane`",
+            "a block of zero frames holds no keys; state `Clip`",
         ));
     }
     lanes_of(OP, "input", grid)?;
@@ -61,13 +62,21 @@ pub fn attention(
     let gv = grid.val;
     let p = place(f, gv, rows)?;
     let (begin, end) = match segment {
-        Segment::Lane | Segment::Frames(0) => {
+        VoxelSegment::Clip | VoxelSegment::Frames(0) => {
             let vox = f.mul(p.b.h, p.b.w)?;
             let vox = f.mul(vox, p.b.t)?;
             let end = f.add(p.b.off, vox)?;
             (p.b.off, end)
         }
-        Segment::Frames(n) => {
+        VoxelSegment::Causal => {
+            let plane = f.mul(p.b.h, p.b.w)?;
+            let last = add_k(f, p.v.t, 1)?;
+            let last = f.min(last, p.b.t)?;
+            let e = f.mul(last, plane)?;
+            let e = f.add(e, p.b.off)?;
+            (p.b.off, e)
+        }
+        VoxelSegment::Frames(n) => {
             let plane = f.mul(p.b.h, p.b.w)?;
             let first = div_k(f, p.v.t, i64::from(n))?;
             let first = mul_k(f, first, i64::from(n))?;
@@ -126,13 +135,4 @@ pub fn attention(
     let o = f.concat(&outs, 0)?;
     let o = zero_invalid(f, o, p.valid)?;
     Ok(o)
-}
-
-/// Which keys a spatial attention row sees: its whole clip, or its block of
-/// `n` frames (`poem_ir::VoxelSegment`).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Segment {
-    #[default]
-    Lane,
-    Frames(u32),
 }

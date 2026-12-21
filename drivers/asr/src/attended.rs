@@ -10,9 +10,10 @@
 
 use crate::ear::Ear;
 use crate::format::unsent;
-use crate::transcriber::{Heard, Lane, Sampling, one};
+use crate::transcriber::{Heard, Sampling};
 use compat::seq2seq::{Attending, Pick, Readout};
 use inferlet::eta::prelude::*;
+use inferlet::lane::{Lane, one};
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
@@ -87,7 +88,7 @@ impl Attended {
         let meta: Meta = serde_json::from_value(model::meta_value()?).map_err(|why| {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })?;
-        let encode = Lane::of("audio.encode", None)?;
+        let encode = Lane::of("audio.encode")?;
         let hidden = encode.width("hidden")?;
         if hidden != decoder.width() {
             return Err(format!(
@@ -132,7 +133,7 @@ impl Attended {
             );
         }
         Ok(Attended {
-            conv: Lane::of("audio.conv", None)?,
+            conv: Lane::of("audio.conv")?,
             encode,
             decoder,
             prompt,

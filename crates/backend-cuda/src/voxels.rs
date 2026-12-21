@@ -18,24 +18,33 @@ pub struct Seat {
     pub class_patches: Vec<Option<[u32; 3]>>,
 }
 
-impl Seat {
-    /// The widest voxel input row, in bytes.
-    fn row_bytes(&self) -> u64 {
-        (self.inputs.iter())
-            .map(poem_exec::feeds::Seat::row_bytes)
-            .max()
-            .unwrap_or(0)
-    }
+/// Where each voxel input's rows lie in a payload of `rows` rows: one
+/// rectangle an input, in the order the seat names them, each at its own
+/// width and element (a fire may feed several).
+fn regions(inputs: &[poem_exec::feeds::Seat], rows: u64) -> (Vec<(u32, u64)>, u64) {
+    let mut at = 0u64;
+    let regions = (inputs.iter())
+        .map(|input| {
+            let first = at;
+            at += (rows * input.row_bytes()).next_multiple_of(256);
+            (input.id, first)
+        })
+        .collect();
+    (regions, at)
+}
 
+impl Seat {
     /// The voxel input `id`.
     #[must_use]
     pub fn input(&self, id: u32) -> Option<poem_exec::feeds::Seat> {
         (self.inputs.iter()).find(|seat| seat.id == id).copied()
     }
 
+    /// The bytes of every voxel input's rows at the seat's rows, each its
+    /// own rectangle.
     #[must_use]
     pub fn payload_bytes(&self) -> u64 {
-        self.rows * self.row_bytes()
+        regions(&self.inputs, self.rows).1
     }
 
     #[must_use]
@@ -76,16 +85,29 @@ pub struct Store {
     grid: u64,
     token_grid: u64,
     clip_lanes: u64,
+    /// Each voxel input's rectangle, past `payload`.
+    regions: Vec<(u32, u64)>,
     payload: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Handles {
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire feeds, by id, over the fire's voxel rows.
+    pub voxels: Vec<(u32, Tensor)>,
     /// Each clip's lane: its row in the fire's recurrent lane tables.
     pub clip_lanes: Tensor,
+}
+
+impl Handles {
+    /// The rows of the voxel input `id`, where the fire feeds it.
+    #[must_use]
+    pub fn voxel(&self, id: u32) -> Option<Tensor> {
+        (self.voxels.iter())
+            .find(|(fed, _)| *fed == id)
+            .map(|(_, t)| *t)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,104 +129,112 @@ impl Clips<'_> {
     }
 }
 
+/// A voxel input a fire feeds: its seat, and its rows laid from the host
+/// (none where a channel feeds them on the device).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fed {
+    pub input: poem_exec::feeds::Seat,
+    pub payload: Vec<u8>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Tables {
     pub grid: Vec<i32>,
     pub token_grid: Vec<i32>,
-    pub payload: Vec<u8>,
-    pub channels: u32,
-    /// The element of the voxel input the fire feeds.
-    pub dtype: Option<Dtype>,
+    /// Each voxel input the fire feeds, in the order first fed.
+    pub fed: Vec<Fed>,
     pub rows: u64,
     /// Each clip's lane in the fire ([`Handles::clip_lanes`]).
     pub clip_lanes: Vec<i32>,
 }
 
 impl Tables {
+    /// The tables of a fire of `lanes`: each lane's clips (its first shot
+    /// of `of_lane`; every shot of a lane states the same clips), each
+    /// voxel input a shot lays from the host at the lane's rows, and each
+    /// input a channel feeds (`fed`), every input its own rows.
     pub fn of(
         seat: &Seat,
         lanes: &[LaneRow],
-        of_lane: &[Option<Clips<'_>>],
+        of_lane: &[Vec<Clips<'_>>],
         lane_of: &[u32],
-        fed: Option<u32>,
+        fed: &[u32],
     ) -> Result<Tables> {
         let clips_total: usize = lanes.iter().map(|lane| lane.clips as usize).sum();
         let voxels_total: usize = lanes.iter().map(|lane| lane.voxels as usize).sum();
-        let host_fed = of_lane
-            .iter()
-            .flatten()
-            .any(|shot| !shot.payload.is_empty());
         let reads = !seat.inputs.is_empty();
-        // The one voxel input the fire stages: its channel's, or the one its
-        // host payloads name.
-        let mut input = None;
-        if reads
-            && !host_fed
-            && let Some(id) = fed
-        {
-            let Some(fed) = seat.input(id) else {
-                return Err(Fault::VoxelPayload {
-                    lane: lanes.first().map_or(0, |lane| lane.source),
-                    what: "the channel-fed voxel input is not one the plan reads",
-                });
-            };
-            input = Some(fed);
-        }
-        if reads && host_fed {
-            for lane in lanes {
-                let Some(shot) = of_lane.get(lane.source as usize).copied().flatten() else {
-                    continue;
-                };
-                let Some(named) = seat
-                    .input(shot.input)
-                    .filter(|named| shot.payload.len() as u64 == shot.voxels() * named.row_bytes())
-                else {
+        let mut inputs: Vec<Fed> = Vec::new();
+        if reads {
+            for &id in fed {
+                let Some(input) = seat.input(id) else {
                     return Err(Fault::VoxelPayload {
-                        lane: lane.source,
-                        what: "the payload is not one row per voxel of the clips of a voxel \
-                               input the plan reads",
+                        lane: lanes.first().map_or(0, |lane| lane.source),
+                        what: "the channel-fed voxel input is not one the plan reads",
                     });
                 };
-                // The fire stages one voxel payload, which every voxel input
-                // it reads is bound over: its lanes feed one input.
-                if input.is_some_and(|held: poem_exec::feeds::Seat| held.id != named.id) {
-                    return Err(Fault::VoxelPayload {
-                        lane: lane.source,
-                        what: "two lanes fed two voxel inputs in one fire, which stages one",
+                if !inputs.iter().any(|held| held.input.id == id) {
+                    inputs.push(Fed {
+                        input,
+                        payload: Vec::new(),
                     });
                 }
-                input = Some(named);
+            }
+            for lane in lanes {
+                let shots = of_lane
+                    .get(lane.source as usize)
+                    .map_or(&[][..], Vec::as_slice);
+                for shot in shots.iter().filter(|shot| !shot.payload.is_empty()) {
+                    let Some(named) = seat.input(shot.input).filter(|named| {
+                        shot.payload.len() as u64 == shot.voxels() * named.row_bytes()
+                    }) else {
+                        return Err(Fault::VoxelPayload {
+                            lane: lane.source,
+                            what: "the payload is not one row per voxel of the clips of a voxel \
+                                   input the plan reads",
+                        });
+                    };
+                    let row_bytes = named.row_bytes() as usize;
+                    let at = match inputs.iter().position(|held| held.input.id == named.id) {
+                        Some(at) => at,
+                        None => {
+                            inputs.push(Fed {
+                                input: named,
+                                payload: Vec::new(),
+                            });
+                            inputs.len() - 1
+                        }
+                    };
+                    let payload = &mut inputs[at].payload;
+                    if payload.is_empty() {
+                        payload.resize(voxels_total * row_bytes, 0);
+                    }
+                    let first = lane.voxel_offset as usize * row_bytes;
+                    payload[first..first + shot.payload.len()].copy_from_slice(shot.payload);
+                }
             }
         }
-        let channels = input.map_or(0, |input| input.width);
-        let dtype = input.map(|input| input.dtype);
-        let row_bytes = input.map_or(0, |input| input.row_bytes()) as usize;
         let mut grid = vec![0i32; clips_total * 4];
         let mut token_grid = if seat.token_patch.is_some() {
             vec![0i32; clips_total * 4]
         } else {
             Vec::new()
         };
-        let mut payload = if host_fed {
-            vec![0u8; voxels_total * row_bytes]
-        } else {
-            Vec::new()
-        };
         let mut clip_lanes = vec![0i32; clips_total];
         for lane in lanes {
-            let Some(shot) = of_lane.get(lane.source as usize).copied().flatten() else {
+            let shots = of_lane
+                .get(lane.source as usize)
+                .map_or(&[][..], Vec::as_slice);
+            let Some(shot) = shots.first().copied() else {
                 continue;
             };
-            if shot.clips.len() != lane.clips as usize || shot.voxels() != u64::from(lane.voxels) {
+            if shot.clips.len() != lane.clips as usize
+                || shot.voxels() != u64::from(lane.voxels)
+                || shots.iter().any(|other| other.clips != shot.clips)
+            {
                 return Err(Fault::VoxelPayload {
                     lane: lane.source,
                     what: "the clips composed are not the clips submitted",
                 });
-            }
-            let need = shot.voxels() as usize * row_bytes;
-            if reads && host_fed {
-                let at = lane.voxel_offset as usize * row_bytes;
-                payload[at..at + need].copy_from_slice(shot.payload);
             }
             let patch = seat.patch_for_class(lane.class as usize);
             let mut row: i64 = i64::from(lane.voxel_offset);
@@ -247,9 +277,7 @@ impl Tables {
         Ok(Tables {
             grid,
             token_grid,
-            payload,
-            channels,
-            dtype,
+            fed: inputs,
             rows: voxels_total as u64,
             clip_lanes,
         })
@@ -268,7 +296,8 @@ impl Store {
                 0
             };
         let payload = clip_lanes + align(seat.clips * 4);
-        let total = payload + align(seat.rows * seat.row_bytes());
+        let (regions, bytes) = regions(&seat.inputs, seat.rows);
+        let total = payload + bytes;
         Ok(Store {
             seat,
             // A run of the activation's span, laid by the load.
@@ -276,6 +305,7 @@ impl Store {
             grid,
             token_grid,
             clip_lanes,
+            regions,
             payload,
         })
     }
@@ -322,17 +352,31 @@ impl Store {
         }
         self.buffer
             .stage(stream, self.clip_lanes, i32_bytes(&tables.clip_lanes))?;
-        if !tables.payload.is_empty() {
-            self.buffer.stage(stream, self.payload, &tables.payload)?;
+        let mut voxels = Vec::with_capacity(tables.fed.len());
+        for fed in &tables.fed {
+            let Some(&(_, first)) = (self.regions.iter()).find(|(id, _)| *id == fed.input.id)
+            else {
+                return Err(Fault::VoxelPayload {
+                    lane: 0,
+                    what: "a voxel input the fire feeds is not one the store seats",
+                });
+            };
+            if !fed.payload.is_empty() {
+                self.buffer
+                    .stage(stream, self.payload + first, &fed.payload)?;
+            }
+            let rows = rows as u32;
+            let at = base + self.payload + first;
+            voxels.push((
+                fed.input.id,
+                Tensor::new(at, rows, fed.input.width, fed.input.dtype),
+            ));
         }
         Ok(Handles {
             grid: Tensor::new(base + self.grid, clips as u32, 4, Dtype::I32),
             token_grid: (!tables.token_grid.is_empty())
                 .then(|| Tensor::new(base + self.token_grid, clips as u32, 4, Dtype::I32)),
-            voxels: tables
-                .dtype
-                .filter(|_| tables.channels > 0)
-                .map(|dtype| Tensor::new(base + self.payload, rows as u32, tables.channels, dtype)),
+            voxels,
             clip_lanes: Tensor::new(base + self.clip_lanes, clips as u32, 1, Dtype::I32),
         })
     }
@@ -705,7 +749,11 @@ mod tests {
         let seat = Seat::of(&trace, &poem_compiler::VoxelLadder::new(4, 1));
         let named: Vec<(u32, Dtype)> = seat.inputs.iter().map(|s| (s.width, s.dtype)).collect();
         assert_eq!(named, [(4, Dtype::F32), (8, Dtype::Bf16), (1, Dtype::I32)]);
-        assert_eq!(seat.payload_bytes(), 4 * 16, "the widest row, 16 bytes");
+        assert_eq!(
+            seat.payload_bytes(),
+            3 * 256,
+            "each input its own rectangle, every one aligned"
+        );
         let lane = LaneRow {
             voxels: 4,
             clips: 1,
@@ -722,11 +770,24 @@ mod tests {
                 payload: &payload,
                 input: seat.inputs[input].id,
             };
-            let tables = Tables::of(&seat, &[lane], &[Some(shot)], &[0], None).expect("staged");
-            assert_eq!((tables.channels, tables.dtype), (staged.0, Some(staged.1)));
-            assert_eq!(tables.payload, payload);
+            let tables = Tables::of(&seat, &[lane], &[vec![shot]], &[0], &[]).expect("staged");
+            let fed: Vec<_> = (tables.fed.iter())
+                .map(|fed| (fed.input.width, fed.input.dtype, fed.payload.clone()))
+                .collect();
+            assert_eq!(fed, [(staged.0, staged.1, payload.clone())]);
         }
-        // Four codes, staged as the integers they name.
+    }
+
+    #[test]
+    fn a_lane_feeds_two_voxel_inputs_of_two_elements_in_one_fire() {
+        let trace = trace_hybrid("pixels-and-features", &PixelsAndFeatures, Platform::Cuda);
+        let seat = Seat::of(&trace, &poem_compiler::VoxelLadder::new(4, 1));
+        let lane = LaneRow {
+            voxels: 4,
+            clips: 1,
+            ..LaneRow::default()
+        };
+        let clips = [[1, 2, 2]];
         let (_, codes) = poem_exec::feeds::voxel_payload(
             &seat.inputs,
             seat.inputs[2].id,
@@ -735,13 +796,43 @@ mod tests {
         )
         .expect("i32 codes");
         assert_eq!(&codes[4..8], &1i32.to_le_bytes());
-        let shot = Clips {
+        let pixels: Vec<u8> = (0..16u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        let shot = |input: usize, payload| Clips {
             lane: 0,
             clips: &clips,
-            payload: &codes,
-            input: seat.inputs[2].id,
+            payload,
+            input: seat.inputs[input].id,
         };
-        let tables = Tables::of(&seat, &[lane], &[Some(shot)], &[0], None).expect("the codes");
-        assert_eq!((tables.channels, tables.dtype), (1, Some(Dtype::I32)));
+        let tables = Tables::of(
+            &seat,
+            &[lane],
+            &[vec![shot(2, &codes), shot(0, &pixels)]],
+            &[0],
+            &[],
+        )
+        .expect("both inputs");
+        let fed: Vec<_> = (tables.fed.iter())
+            .map(|fed| (fed.input.id, fed.input.dtype, fed.payload.clone()))
+            .collect();
+        assert_eq!(
+            fed,
+            [
+                (seat.inputs[2].id, Dtype::I32, codes.clone()),
+                (seat.inputs[0].id, Dtype::F32, pixels.clone()),
+            ]
+        );
+        // A channel beside them: its input staged, its rows the device's.
+        let tables = Tables::of(
+            &seat,
+            &[lane],
+            &[vec![shot(2, &codes)]],
+            &[0],
+            &[seat.inputs[1].id],
+        )
+        .expect("a channel beside a payload");
+        let fed: Vec<_> = (tables.fed.iter())
+            .map(|fed| (fed.input.dtype, fed.payload.len()))
+            .collect();
+        assert_eq!(fed, [(Dtype::Bf16, 0), (Dtype::I32, 16)]);
     }
 }

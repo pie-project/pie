@@ -24,6 +24,9 @@ pub struct SpeechRequest {
     pub voice: String,
     pub encoding: Encoding,
     pub language: Option<String>,
+    /// How much faster than as the model speaks, from 0.25 to 4 (1 unless
+    /// the request says): a model that cannot honour it refuses it.
+    pub speed: f64,
 }
 
 /// The most characters `input` holds, as OpenAI's.
@@ -90,21 +93,12 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
             ));
         }
     };
-    match wire.speed {
-        None => {}
-        Some(1.0) => {}
-        Some(s) if (0.25..=4.0).contains(&s) => {
-            return Err(ApiError::openai(
-                format!("speed {s} is not spoken here: only 1"),
-                Some("speed"),
-            ));
-        }
-        Some(s) => {
-            return Err(ApiError::openai(
-                format!("speed {s} is not from 0.25 to 4"),
-                Some("speed"),
-            ));
-        }
+    let speed = wire.speed.unwrap_or(1.0);
+    if !(0.25..=4.0).contains(&speed) {
+        return Err(ApiError::openai(
+            format!("speed {speed} is not from 0.25 to 4"),
+            Some("speed"),
+        ));
     }
     if wire
         .instructions
@@ -137,6 +131,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         voice,
         encoding,
         language: wire.language.filter(|l| !l.trim().is_empty()),
+        speed,
     })
 }
 
@@ -165,10 +160,6 @@ mod tests {
         assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "response_format": "ogg"}"#),
             "response_format"
-        );
-        assert_eq!(
-            param(r#"{"input": "Hi", "voice": "ryan", "speed": 1.5}"#),
-            "speed"
         );
         assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "speed": 9}"#),

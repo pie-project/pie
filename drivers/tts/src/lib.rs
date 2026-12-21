@@ -13,6 +13,11 @@
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
 //! one voice it holds, its audio answered whole.
 //!
+//! A model whose meta states `durations` is spoken whole instead, by the
+//! non-autoregressive path [`durations`] reads: its `input` the phonemes
+//! the model reads (the release's G2P is the client's), its voices its
+//! meta's.
+//!
 //! The route's args:
 //! - `voices`: OpenAI voice names (or any) to the model's speakers, as
 //!   `{"alloy": "serena"}`;
@@ -23,9 +28,10 @@
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
 //!   (by default the meta's `sampling`; temperature 0 takes the argmax).
 
+pub mod durations;
 pub mod encode;
 pub mod flow;
-pub mod lane;
+pub mod kv;
 pub mod request;
 pub mod speech;
 
@@ -176,12 +182,16 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             "this model has no speech program the tts driver reads: {why}"
         ))
     };
-    let meta = inferlet::meta::meta_value().map_err(unread)?;
-    if let Some(flow) = flow::FlowMeta::of(&meta).map_err(unread)? {
+    let stated = inferlet::meta::meta_value().map_err(unread)?;
+    if let Some(meta) = durations::Meta::of(&stated) {
+        return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
+    }
+    unhurried(&ask)?;
+    if let Some(flow) = flow::FlowMeta::of(&stated).map_err(unread)? {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
     }
-    let meta = Meta::bound().map_err(unread)?;
+    let meta = Meta::of(&stated).map_err(unread)?;
     let speaker = voice(&ask.voice, &args, &meta)?;
     let language = language(&ask, &meta)?;
     let by = sampling(&args, meta.sampling)?;
@@ -311,6 +321,70 @@ async fn speak_flow(
     ))
 }
 
+/// The voice `voice` names among a durations model's: by the route's map,
+/// the model's own names, or (for one of the API's stock voices) the
+/// route's default over the model's.
+pub fn durations_voice(
+    voice: &str,
+    args: &Args,
+    meta: &durations::Meta,
+) -> Result<usize, ApiError> {
+    let name = match args.voices.get(voice) {
+        Some(mapped) => mapped.as_str(),
+        None if meta.voice(voice).is_some() => voice,
+        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
+            args.default_voice.as_deref().unwrap_or(&meta.default_voice)
+        }
+        None => voice,
+    };
+    meta.voice(name).ok_or_else(|| {
+        ApiError::openai(
+            format!(
+                "this model has no voice `{name}`: it speaks as {}",
+                meta.voices.join(", ")
+            ),
+            Some("voice"),
+        )
+    })
+}
+
+/// A talker or a flow model speaks at its own pace: a request for another
+/// speed is refused by name.
+fn unhurried(ask: &SpeechRequest) -> Result<(), ApiError> {
+    if ask.speed == 1.0 {
+        return Ok(());
+    }
+    Err(ApiError::openai(
+        format!(
+            "speed {} is not spoken by this model: it speaks at its own pace, speed 1",
+            ask.speed
+        ),
+        Some("speed"),
+    ))
+}
+
+/// A durations model's speech of the request's phonemes, whole.
+async fn speak_durations(
+    ask: &SpeechRequest,
+    args: &Args,
+    meta: &durations::Meta,
+) -> Result<Response, ApiError> {
+    let voice = durations_voice(&ask.voice, args, meta)?;
+    durations::tokens(meta, &ask.input).map_err(|why| ApiError::openai(why, Some("input")))?;
+    let wave = durations::speak(meta, &ask.input, voice, ask.speed, seed())
+        .await
+        .map_err(ApiError::openai_server)?;
+    let headers = [(
+        "content-type".to_string(),
+        encode::content_type(ask.encoding).to_string(),
+    )];
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, meta.rate, &wave),
+    ))
+}
+
 /// A seed for a request's draws.
 fn seed() -> u64 {
     let now = std::time::SystemTime::now()
@@ -330,7 +404,18 @@ mod tests {
             voice: "ryan".into(),
             encoding: request::Encoding::Wav,
             language: language.map(str::to_string),
+            speed: 1.0,
         }
+    }
+
+    #[test]
+    fn a_talker_refuses_a_speed_it_does_not_speak() {
+        assert!(unhurried(&ask(None)).is_ok());
+        let fast = SpeechRequest {
+            speed: 1.5,
+            ..ask(None)
+        };
+        assert!(unhurried(&fast).is_err());
     }
 
     #[test]

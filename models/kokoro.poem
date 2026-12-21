@@ -1,26 +1,45 @@
 # Kokoro as a program: `model(size)` is the model of the size `size` names
-# (`SIZES`). StyleTTS2-based 24kHz TTS: a shared-layer PLBERT/ALBERT phoneme
-# encoder, a Conv1d + BiLSTM text encoder, a style-conditioned BiLSTM
-# duration/prosody predictor (AdaIN F0 and energy stacks) and an iSTFTNet
-# vocoder, each its own reading. The ALBERT layer's projections state no
-# dtype: the deployment's precisions hold them. The rest computes in bf16 or
-# f32 as declared.
+# (`SIZES`). StyleTTS2-based 24kHz TTS over phonemes: a shared-layer ALBERT
+# phoneme encoder (PL-BERT), a Conv1d + BiLSTM text encoder, a
+# style-conditioned BiLSTM duration and prosody predictor (AdaIN F0 and
+# energy stacks) and an iSTFTNet decoder excited by a harmonic-plus-noise
+# source, each step its own reading; the release's voices are a table of
+# style rows. The ALBERT layer's projections state no dtype: the
+# deployment's precisions hold them. The rest computes in bf16 or f32 as
+# declared.
+#
+# A guest speaks it by its meta's `durations` (`META`): the phonemes
+# read through `plbert`, the text encoder (`text_conv`, then `lstm.text`) and
+# the duration encoder (`lstm.p0`..`lstm.p2`, `lstm.dur`, `duration`) a
+# step of a BiLSTM a fire; the durations align the phonemes to frames, whose
+# rows `lstm.shared` and `prosody` turn to F0 and energy; the host sums F0 to
+# a sine source (`source` merges it) and its STFT, packed beside the aligned
+# rows, is what `vocoder` decodes to the bins the host inverts.
 
-load("./lib/elemwise.poem", "modulate", "residual_add")
+load("./lib/elemwise.poem", "add_bias", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/sizes.poem", "sized")
+load("./lib/vocoder.poem", "conv_transpose1d", "harmonic_merge", "instance_norm", "istft_head")
 
-# Kokoro's tokenizer: its phonemes (the G2P's output, outside the model)
-# one character at a time, each the id `config.json`'s `vocab` maps it to,
-# a character it does not map dropped. The map wraps no text, so no role is
-# stated; the release's model code puts id 0 before the text's ids and after
-# them, which its caller must do.
+# Kokoro's tokenizer: its phonemes (the G2P's output, outside the model:
+# the release's `misaki`) one character at a time, each the id
+# `config.json`'s `vocab` maps it to, a character it does not map dropped.
+# The map wraps no text, so no role is stated; the release's model code puts
+# id 0 before the text's ids and after them (`META`'s `bos` and `eos`).
 TOKENIZER = tokenizer.char_bpe(vocab = 178)
 
-# Submodules: Conv1d text encoder, AdaIN1d ResBlock1d prosody & decoder blocks,
-# iSTFTNet vocoder, shared-layer ALBERT PLBERT encoder, and BiLSTM duration
-# predictor.
+# The release's voices (`voices/*.pt`), each a table of style rows by the
+# phonemes' count, in the order the import stacks them.
+VOICES = [
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore", "af_nicole", "af_nova",
+    "af_river", "af_sarah", "af_sky", "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam",
+    "am_michael", "am_onyx", "am_puck", "am_santa", "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis", "ef_dora", "em_alex", "em_santa", "ff_siwis",
+    "hf_alpha", "hf_beta", "hm_omega", "hm_psi", "if_sara", "im_nicola", "jf_alpha", "jf_gongitsune",
+    "jf_nezumi", "jf_tebukuro", "jm_kumo", "pf_dora", "pm_alex", "pm_santa", "zf_xiaobei", "zf_xiaoni",
+    "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang",
+]
 
 def leaky_relu(x, slope = 0.2):
     xf = x.cast(dtype.f32)
@@ -33,34 +52,52 @@ def snake1d(ch):
         xf = x.cast(dtype.f32)
         a = s.alpha
         sn = (xf * a).sin()
-        return (xf + (sn * sn) / (a + 1e-9)).cast(x.dtype)
+        return (xf + (sn * sn) / a).cast(x.dtype)
 
     return module(s, forward)
 
-def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
-    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
-    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    k_pool = conv([3, 1, 1], [1, 1, 1], [1, 0, 0], depthwise = True)
+def adain1d(ch, style_dim, eps):
+    """StyleTTS2's `AdaIN1d`: each channel standardized over the clip,
+    then `(1 + gamma) · x + beta` of the style."""
     s = struct(
-        norm1 = linear(style_dim, 2 * in_ch, dtype.bf16, bias = True),
-        conv1 = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
-        norm2 = linear(style_dim, 2 * out_ch, dtype.bf16, bias = True),
-        conv2 = conv3d(out_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
-        conv1x1 = conv3d(in_ch, out_ch, 1, dtype.bf16) if in_ch != out_ch else None,
-        pool = conv3d(1, in_ch, 3, dtype.bf16, bias = dtype.f32) if upsample else None,
+        norm = instance_norm(ch, eps),
+        fc = linear(style_dim, 2 * ch, dtype.bf16, bias = True),
     )
 
     def forward(s, x, style, grid):
-        h = leaky_relu(modulate(layernorm_no_scale(x, eps), s.norm1(style), None, "scale_shift"))
+        return modulate(s.norm(x, grid), s.fc(style), None, "scale_shift")
+
+    return module(s, forward)
+
+def up2(x, grid):
+    """Each frame twice (torch's `interpolate(scale_factor = 2)`)."""
+    return ops.conv.upsample_nearest(x, grid, [2, 1, 1], False)
+
+def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
+    """StyleTTS2's `AdainResBlk1d`, its frames doubled where `upsample`
+    (the residual by a depthwise transposed convolution, the shortcut by
+    repeating each frame)."""
+    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+    s = struct(
+        norm1 = adain1d(in_ch, style_dim, eps),
+        conv1 = conv3d(in_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        norm2 = adain1d(out_ch, style_dim, eps),
+        conv2 = conv3d(out_ch, out_ch, 3, dtype.bf16, bias = dtype.f32),
+        conv1x1 = conv3d(in_ch, out_ch, 1, dtype.bf16) if in_ch != out_ch else None,
+        pool = conv_transpose_depthwise(in_ch, 3, 2, 1) if upsample else None,
+    )
+
+    def forward(s, x, style, grid):
+        h = leaky_relu(s.norm1(x, style, grid))
         res = x
         cur_grid = grid
         if s.pool != None:
-            h, cur_grid = ops.conv.upsample_nearest(h, grid, [2, 1, 1], False)
-            h = s.pool(h, cur_grid, k_pool)[0]
-            res, _ = ops.conv.upsample_nearest(res, grid, [2, 1, 1], False)
-            style, _ = ops.conv.upsample_nearest(style, grid, [2, 1, 1], False)
+            h, cur_grid = s.pool(h, grid)
+            res, _ = up2(res, grid)
+            style, _ = up2(style, grid)
         h = s.conv1(h, cur_grid, k3)[0]
-        h = leaky_relu(modulate(layernorm_no_scale(h, eps), s.norm2(style), None, "scale_shift"))
+        h = leaky_relu(s.norm2(h, style, cur_grid))
         h = s.conv2(h, cur_grid, k3)[0]
         if s.conv1x1 != None:
             res = s.conv1x1(res, cur_grid, k1)[0]
@@ -69,63 +106,205 @@ def adain_resblk(in_ch, out_ch, style_dim, eps, upsample):
 
     return module(s, forward)
 
+def conv_transpose_depthwise(ch, kernel, stride, pad):
+    """A depthwise `ConvTranspose1d` (`groups = ch`, `output_padding = 1`:
+    twice its frames), laid dense: each
+    channel's phases read its own channel alone."""
+    return conv_transpose1d(ch, ch, kernel, stride, pad, dtype.bf16, dtype.f32, output_padding = 1)
+
+def plbert_text(c):
+    """The phonemes' rows: PL-BERT's (`bert_hidden`) and the text encoder's
+    embedding of each (`text_embed`)."""
+    dim = c.plbert_dim
+    hd = dim // c.plbert_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    layer = struct(
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
+        attn_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+        ff1 = linear(dim, c.plbert_ffn, bias = True),
+        ff2 = linear(c.plbert_ffn, dim, bias = True),
+        ff_norm = layernorm(dim, dtype.bf16, eps = c.bert_eps),
+    )
+    s = struct(
+        word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
+        pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
+        tok_type_bias = weight([c.plbert_emb], dtype.bf16),
+        emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.bert_eps),
+        emb_proj = linear(c.plbert_emb, dim, dtype.bf16, bias = True),
+        layer = layer,
+        bert_proj = linear(dim, c.hidden, dtype.bf16, bias = True),
+        text_embed = embed(c.vocab, c.hidden, dtype.bf16),
+    )
+
+    def albert(l, y, g):
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(l.q(y), g.perm),
+            ops.gather.pack_rows(l.k(y), g.perm),
+            ops.gather.pack_rows(l.v(y), g.perm),
+            g.csr,
+            g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = l.attn_norm(residual_add(l.o(ops.gather.unpack_rows(o, g.perm)), y))
+        return l.ff_norm(residual_add(l.ff2(ops.elemwise.gelu(l.ff1(y), True)), y))
+
+    def forward(s, arm):
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        tokens = arm.tokens()
+        y = residual_add(
+            s.word_embed(tokens),
+            ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
+        )
+        y = s.emb_proj(s.emb_norm(add_bias(s.tok_type_bias, y)))
+        for _ in range(c.plbert_layers):
+            y = albert(s.layer, y, g)
+        output("bert_hidden", s.bert_proj(y))
+        output("text_embed", s.text_embed(tokens))
+
+    return module(s, forward)
+
 def text_cnn(c):
+    """The text encoder's convolutions over the phonemes' embedded rows."""
     k_shape = conv([c.text_kernel, 1, 1], [1, 1, 1], [c.text_kernel // 2, 0, 0])
     s = struct(
-        embedding = embed(c.vocab, c.hidden, dtype.bf16),
         convs = [conv3d(c.hidden, c.hidden, c.text_kernel, dtype.bf16, bias = dtype.f32) for _ in range(c.text_conv_layers)],
         norms = [layernorm(c.hidden, dtype.bf16, eps = c.eps) for _ in range(c.text_conv_layers)],
     )
 
     def forward(s, arm):
-        grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
-        x = ops.conv.unpatchify(s.embedding(arm.tokens()), tgrid, [1, 1, 1], grid)
+        grid = arm.grid()
+        x = arm.input("embedded", dtype.bf16, "voxel", c.hidden)
         for cv, ln in zip(s.convs, s.norms):
             x = leaky_relu(ln(cv(x, grid, k_shape)[0]))
         output("text_conv", x, grid = grid)
-        return x
 
     return module(s, forward)
 
-def prosody_conv(c):
+def lstm_step(c, in_dim, norm):
+    """One step of a BiLSTM (`hidden // 2` a direction) a row: the forward
+    direction's next row `fwd_x` and the backward's `bwd_x`, each with its
+    state (`h`, `c`, f32), to the next states. Where `norm`, a row is first
+    the duration encoder's `AdaLayerNorm` of the step before, and the style
+    rides beside every row (`in_dim` the row's width before)."""
+    half = c.hidden // 2
+    width = in_dim + (c.style_dim if norm != "none" else 0)
+    s = struct(
+        fwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
+        fwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
+        bwd_ih = linear(width, 4 * half, dtype.bf16, bias = True),
+        bwd_hh = linear(half, 4 * half, dtype.bf16, bias = True),
+        ada = linear(c.style_dim, 2 * in_dim, dtype.bf16, bias = True) if norm == "ada" else None,
+    )
+
+    def cell(ih, hh, x, h, cp):
+        gates = (ih(x).cast(dtype.f32) + hh(h.cast(dtype.bf16)).cast(dtype.f32))
+        i_r, rem = ops.gather.split_cols(gates, half)
+        f_r, rem = ops.gather.split_cols(rem, half)
+        g_r, o_r = ops.gather.split_cols(rem, half)
+        cn = f_r.sigmoid() * cp + i_r.sigmoid() * g_r.tanh()
+        return (o_r.sigmoid() * cn.tanh(), cn)
+
+    def forward(s, arm):
+        style = arm.input("style", dtype.bf16, "row", c.style_dim) if norm != "none" else None
+
+        def row(name):
+            x = arm.input(name, dtype.bf16, "row", in_dim)
+            if s.ada != None:
+                x = modulate(layernorm_no_scale(x, c.eps), s.ada(style), None, "scale_shift")
+            if style != None:
+                x = ops.gather.concat_cols([x, style])
+            return x
+
+        state = lambda name: arm.input(name, dtype.f32, "row", half)
+        fh, fc = cell(s.fwd_ih, s.fwd_hh, row("fwd_x"), state("fwd_h"), state("fwd_c"))
+        bh, bc = cell(s.bwd_ih, s.bwd_hh, row("bwd_x"), state("bwd_h"), state("bwd_c"))
+        output("fwd_h", fh)
+        output("fwd_c", fc)
+        output("bwd_h", bh)
+        output("bwd_c", bc)
+
+    return module(s, forward)
+
+def duration_head(c):
+    """Each phoneme's duration logits (`max_dur` a row) of the duration
+    LSTM's rows: the host sums their sigmoids."""
+    s = struct(proj = linear(c.hidden, c.max_dur, dtype.bf16, bias = True))
+
+    def forward(s, arm):
+        output("durations", s.proj(arm.input("x", dtype.bf16, "row", c.hidden)).cast(dtype.f32))
+
+    return module(s, forward)
+
+def voice_table(c):
+    """The style row (`style_dim` for the decoder, then `style_dim` for the
+    prosody predictor) the token id names: voice `v`'s row for `n`
+    phonemes is `v · voice_rows + n - 1`."""
+    s = struct(table = embed(len(VOICES) * c.voice_rows, 2 * c.style_dim, dtype.bf16))
+
+    def forward(s, arm):
+        output("style", s.table(arm.tokens()).cast(dtype.f32))
+
+    return module(s, forward)
+
+def prosody(c):
+    """F0 and energy of the aligned frames' rows (the shared LSTM's, the
+    prosody style beside each), each at twice the frames."""
     h = c.hidden
     half = h // 2
     k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
+
+    def stack():
+        return [
+            adain_resblk(h, h, c.style_dim, c.eps, False),
+            adain_resblk(h, half, c.style_dim, c.eps, True),
+            adain_resblk(half, half, c.style_dim, c.eps, False),
+        ]
+
     s = struct(
-        f0 = [
-            adain_resblk(h, h, c.style_dim, c.eps, False),
-            adain_resblk(h, half, c.style_dim, c.eps, True),
-            adain_resblk(half, half, c.style_dim, c.eps, False),
-        ],
-        n = [
-            adain_resblk(h, h, c.style_dim, c.eps, False),
-            adain_resblk(h, half, c.style_dim, c.eps, True),
-            adain_resblk(half, half, c.style_dim, c.eps, False),
-        ],
+        f0 = stack(),
+        n = stack(),
         f0_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
         n_proj = conv3d(half, 1, 1, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        x, style = ops.gather.split_cols(arm.input("prosody", dtype.bf16, "voxel", h + c.style_dim), h)
+        x, style = ops.gather.split_cols(arm.input("features", dtype.bf16, "voxel", h + c.style_dim), h)
         fx, fs, fgrid = x, style, grid
         for blk in s.f0:
             fx, fs, fgrid = blk(fx, fs, fgrid)
         nx, ns, ngrid = x, style, grid
         for blk in s.n:
             nx, ns, ngrid = blk(nx, ns, ngrid)
-        output("f0", s.f0_proj(fx, fgrid, k1)[0], grid = fgrid)
-        output("energy", s.n_proj(nx, ngrid, k1)[0], grid = ngrid)
+        output("f0", s.f0_proj(fx, fgrid, k1)[0].cast(dtype.f32), grid = fgrid)
+        output("energy", s.n_proj(nx, ngrid, k1)[0].cast(dtype.f32), grid = ngrid)
+
+    return module(s, forward)
+
+def source(c):
+    """The harmonic source's excitation, a sample's sines merged to one."""
+    s = struct(m_source = harmonic_merge(c.harmonics, dtype.bf16))
+
+    def forward(s, arm):
+        grid = arm.grid()
+        sines = arm.input("sines", dtype.bf16, "voxel", c.harmonics)
+        output("excitation", s.m_source(sines), grid = grid)
 
     return module(s, forward)
 
 def istft_resblock(ch, kernel, dilations, style_dim, eps):
+    """iSTFTNet's `AdaINResBlock1`: snake-activated, AdaIN-normed dilated
+    convolutions, each pair a residual."""
     s = struct(
         convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
         convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
-        adain1 = [linear(style_dim, 2 * ch, dtype.bf16, bias = True) for _ in dilations],
-        adain2 = [linear(style_dim, 2 * ch, dtype.bf16, bias = True) for _ in dilations],
+        adain1 = [adain1d(ch, style_dim, eps) for _ in dilations],
+        adain2 = [adain1d(ch, style_dim, eps) for _ in dilations],
         alpha1 = [snake1d(ch) for _ in dilations],
         alpha2 = [snake1d(ch) for _ in dilations],
     )
@@ -134,32 +313,59 @@ def istft_resblock(ch, kernel, dilations, style_dim, eps):
         for i, d in enumerate(dilations):
             pad1 = (kernel * d - d) // 2
             pad2 = (kernel - 1) // 2
-            h = s.alpha1[i](modulate(layernorm_no_scale(x, eps), s.adain1[i](style), None, "scale_shift"))
+            h = s.alpha1[i](s.adain1[i](x, style, grid))
             h = s.convs1[i](h, grid, conv([kernel, 1, 1], [1, 1, 1], [pad1, 0, 0], dilation = d))[0]
-            h = s.alpha2[i](modulate(layernorm_no_scale(h, eps), s.adain2[i](style), None, "scale_shift"))
+            h = s.alpha2[i](s.adain2[i](h, style, grid))
             h = s.convs2[i](h, grid, conv([kernel, 1, 1], [1, 1, 1], [pad2, 0, 0]))[0]
             x = residual_add(h, x)
         return x
 
     return module(s, forward)
 
-def istft_vocoder(c):
+def vocoder(c):
+    """The decoder and iSTFTNet generator over the aligned frames: each
+    frame's row packs the text encoder's aligned row, its two F0 and two
+    energy values, the decoder style and the source's STFT frames
+    (`source_frames` a frame, channel-major: torch's 1..T, its frame 0 left
+    to the host). It writes each STFT frame's bins (`magnitude`, `phase`)
+    of frames 1..T for the host to invert."""
     h = c.hidden
     dec_ch = 2 * h
     dec_in = dec_ch + c.asr_res_ch + 2
+    n_bins = c.n_fft + 2
+    up = 2
+    src_frames = up
+    for r in c.up_rates:
+        src_frames *= r
     k1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    k3 = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
+    k3_s2 = conv([3, 1, 1], [2, 1, 1], [1, 0, 0], pad_back = [0, 0, 0])
     k7 = conv([7, 1, 1], [1, 1, 1], [3, 0, 0])
-    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
 
     ups = []
     resblocks = []
+    noise_convs = []
+    noise_res = []
+    noise_shapes = []
     ch = c.istft_ch
-    for r in c.up_rates:
+    for i, (r, k) in enumerate(zip(c.up_rates, c.up_kernels)):
         c_out = ch // 2
-        ups.append(conv3d(ch, r * c_out, 2, dtype.bf16, bias = dtype.f32))
-        stage_res = [istft_resblock(c_out, k, c.res_dilations, c.style_dim, c.eps) for k in c.res_kernels]
-        resblocks.append(stage_res)
+        ups.append(conv_transpose1d(ch, c_out, k, r, (k - r) // 2, dtype.bf16, dtype.f32))
+        resblocks.append([istft_resblock(c_out, rk, c.res_dilations, c.style_dim, c.eps) for rk in c.res_kernels])
+        if i + 1 < len(c.up_rates):
+            stride = 1
+            for later in c.up_rates[i + 1:]:
+                stride *= later
+            pad = (stride + 1) // 2
+            # torch's frame 0 is not among the source's rows: one frame
+            # more of front padding stands for it, one less at the back
+            # (all the last window reads past the rows)
+            noise_shapes.append(conv([2 * stride, 1, 1], [stride, 1, 1], [pad + 1, 0, 0], pad_back = [pad - 1, 0, 0]))
+            noise_convs.append(conv3d(n_bins, c_out, 2 * stride, dtype.bf16, bias = dtype.f32))
+            noise_res.append(istft_resblock(c_out, 7, c.res_dilations, c.style_dim, c.eps))
+        else:
+            noise_shapes.append(k1)
+            noise_convs.append(conv3d(n_bins, c_out, 1, dtype.bf16, bias = dtype.f32))
+            noise_res.append(istft_resblock(c_out, 11, c.res_dilations, c.style_dim, c.eps))
         ch = c_out
 
     s = struct(
@@ -175,187 +381,127 @@ def istft_vocoder(c):
         ],
         ups = ups,
         resblocks = resblocks,
-        conv_post = conv3d(ch, c.n_fft_bins, 7, dtype.bf16, bias = dtype.f32),
+        noise_convs = noise_convs,
+        noise_res = noise_res,
+        conv_post = conv3d(ch, n_bins, 7, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.bf16, "voxel", h + 2 + c.style_dim)
+        packed = arm.input("features", dtype.bf16, "voxel", h + 2 * up + c.style_dim + src_frames * n_bins)
         asr, rest = ops.gather.split_cols(packed, h)
-        f0, rest = ops.gather.split_cols(rest, 1)
-        en, style = ops.gather.split_cols(rest, 1)
+        f0, rest = ops.gather.split_cols(rest, up)
+        en, rest = ops.gather.split_cols(rest, up)
+        style, har = ops.gather.split_cols(rest, c.style_dim)
+        har, har_grid = ops.conv.pixel_shuffle(har, grid, [src_frames, 1, 1])
+        f0, f0_grid = ops.conv.pixel_shuffle(f0, grid, [up, 1, 1])
+        en, _ = ops.conv.pixel_shuffle(en, grid, [up, 1, 1])
 
-        f0_d = s.f0_conv(f0, grid, k3)[0]
-        en_d = s.n_conv(en, grid, k3)[0]
+        f0_d = s.f0_conv(f0, f0_grid, k3_s2)[0]
+        en_d = s.n_conv(en, f0_grid, k3_s2)[0]
         res_asr = s.asr_res(asr, grid, k1)[0]
-        x = ops.gather.concat_cols([asr, f0_d, en_d])
-        x, style, grid = s.encode(x, style, grid)
-
+        x, style, grid = s.encode(ops.gather.concat_cols([asr, f0_d, en_d]), style, grid)
         for blk in s.decode:
-            x = ops.gather.concat_cols([x, res_asr, f0_d, en_d])
-            x, style, grid = blk(x, style, grid)
+            x, style, grid = blk(ops.gather.concat_cols([x, res_asr, f0_d, en_d]), style, grid)
 
         for i, r in enumerate(c.up_rates):
             x = leaky_relu(x, 0.1)
-            prev_grid = grid
-            x = s.ups[i](x, prev_grid, k2_up)[0]
-            x, grid = ops.conv.pixel_shuffle(x, prev_grid, [r, 1, 1])
-            style, _ = ops.conv.upsample_nearest(style, prev_grid, [r, 1, 1], False)
+            src_style, _ = ops.conv.upsample_nearest(style, grid, [r, 1, 1], False)
+            x, grid = s.ups[i](x, grid)
+            style = src_style
+            xs = s.noise_convs[i](har, har_grid, noise_shapes[i])[0]
+            xs = s.noise_res[i](xs, style, grid)
+            x = residual_add(x, xs)
             acc = None
             for rb in s.resblocks[i]:
                 part = rb(x, style, grid)
                 acc = part if acc == None else residual_add(part, acc)
             x = ops.elemwise.scale(f32(1.0 / len(s.resblocks[i])), acc)
 
-        x = leaky_relu(x, 0.1)
-        output("stft", s.conv_post(x, grid, k7)[0], grid = grid)
+        x = leaky_relu(x, 0.01)
+        mag, phase = istft_head(s.conv_post(x, grid, k7)[0], c.n_fft)
+        output("magnitude", mag, grid = grid)
+        output("phase", phase, grid = grid)
 
     return module(s, forward)
 
-def albert_layer(c):
-    dim = c.plbert_dim
-    hd = dim // c.plbert_heads
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        q = linear(dim, dim, bias = True),
-        k = linear(dim, dim, bias = True),
-        v = linear(dim, dim, bias = True),
-        o = linear(dim, dim, bias = True),
-        attn_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        ff1 = linear(dim, c.plbert_ffn, bias = True),
-        ff2 = linear(c.plbert_ffn, dim, bias = True),
-        ff_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-    )
-
-    def forward(s, y, g):
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(y), g.perm),
-            ops.gather.pack_rows(s.k(y), g.perm),
-            ops.gather.pack_rows(s.v(y), g.perm),
-            g.csr,
-            g.csr,
-            hd,
-            sm_scale,
-            group_block_diagonal(),
-        )
-        y = s.attn_norm(residual_add(s.o(ops.gather.unpack_rows(o, g.perm)), y))
-        return s.ff_norm(residual_add(s.ff2(ops.elemwise.gelu(s.ff1(y), False)), y))
-
-    return module(s, forward)
-
-def plbert_encoder(c):
-    s = struct(
-        word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
-        pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
-        emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.eps),
-        emb_proj = linear(c.plbert_emb, c.plbert_dim, dtype.bf16, bias = True),
-        layer = albert_layer(c),
-        bert_proj = linear(c.plbert_dim, c.hidden, dtype.bf16, bias = True),
-    )
-
-    def forward(s, arm):
-        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        y = residual_add(
-            s.word_embed(arm.tokens()),
-            ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
-        )
-        y = s.emb_proj(s.emb_norm(y))
-        for _ in range(c.plbert_layers):
-            y = s.layer(y, g)
-        output("bert_hidden", s.bert_proj(y))
-
-    return module(s, forward)
-
-def bilstm_cell(in_dim, hidden_dim):
-    s = struct(
-        fwd_ih = linear(in_dim, 4 * hidden_dim, dtype.bf16, bias = True),
-        fwd_hh = linear(hidden_dim, 4 * hidden_dim, dtype.bf16, bias = True),
-        bwd_ih = linear(in_dim, 4 * hidden_dim, dtype.bf16, bias = True),
-        bwd_hh = linear(hidden_dim, 4 * hidden_dim, dtype.bf16, bias = True),
-    )
-
-    def step(ih, hh, x, hp, cp):
-        gates = residual_add(ih(x), hh(hp))
-        i_r, rem = ops.gather.split_cols(gates, hidden_dim)
-        f_r, rem = ops.gather.split_cols(rem, hidden_dim)
-        g_r, o_r = ops.gather.split_cols(rem, hidden_dim)
-        cn = f_r.cast(dtype.f32).sigmoid() * cp.cast(dtype.f32) + i_r.cast(dtype.f32).sigmoid() * g_r.cast(dtype.f32).tanh()
-        hn = (o_r.cast(dtype.f32).sigmoid() * cn.tanh()).cast(x.dtype)
-        return (hn, cn.cast(x.dtype))
-
-    def forward(s, x, fh, fc, bh, bc):
-        fn, fcn = step(s.fwd_ih, s.fwd_hh, x, fh, fc)
-        bn, bcn = step(s.bwd_ih, s.bwd_hh, x, bh, bc)
-        return (ops.gather.concat_cols([fn, bn]), fn, fcn, bn, bcn)
-
-    return module(s, forward)
-
-def duration_predictor(c):
-    h = c.hidden
-    half = h // 2
-    hs = h + c.style_dim
-    s = struct(
-        text_lstm = bilstm_cell(h, half),
-        pred_lstms = [bilstm_cell(hs, half) for _ in range(c.pred_layers)],
-        pred_norms = [linear(c.style_dim, 2 * h, dtype.bf16, bias = True) for _ in range(c.pred_layers)],
-        dur_lstm = bilstm_cell(hs, half),
-        duration_proj = linear(h, c.max_dur, dtype.bf16, bias = True),
-        shared_lstm = bilstm_cell(hs, half),
-    )
-
-    def run_bi(arm, cell, x, tag):
-        fh = arm.input(tag + "_fh", dtype.bf16, "row", half)
-        fc = arm.input(tag + "_fc", dtype.bf16, "row", half)
-        bh = arm.input(tag + "_bh", dtype.bf16, "row", half)
-        bc = arm.input(tag + "_bc", dtype.bf16, "row", half)
-        y, fn, fcn, bn, bcn = cell(x, fh, fc, bh, bc)
-        output(tag + "_fh", fn)
-        output(tag + "_fc", fcn)
-        output(tag + "_bh", bn)
-        output(tag + "_bc", bcn)
-        return y
-
-    def forward(s, arm):
-        tc = arm.input("text_conv", dtype.bf16, "row", h)
-        bert_h = arm.input("bert_hidden", dtype.bf16, "row", h)
-        style = arm.input("style", dtype.bf16, "row", c.style_dim)
-
-        text_out = run_bi(arm, s.text_lstm, tc, "txt")
-        output("text_hidden", text_out)
-
-        d = bert_h
-        for i, (cell, norm) in enumerate(zip(s.pred_lstms, s.pred_norms)):
-            d = run_bi(arm, cell, ops.gather.concat_cols([d, style]), "p{}".format(i))
-            d = modulate(layernorm_no_scale(d, c.eps), norm(style), None, "scale_shift")
-
-        dur_h = run_bi(arm, s.dur_lstm, ops.gather.concat_cols([d, style]), "dur")
-        output("durations", s.duration_proj(dur_h))
-        pros_h = run_bi(arm, s.shared_lstm, ops.gather.concat_cols([d, style]), "shr")
-        output("prosody_hidden", pros_h)
-
-    return module(s, forward)
+def meta_of(c):
+    """What a guest reads the model by (`durations`)."""
+    hop = c.hop
+    upsample = 2 * hop
+    for r in c.up_rates:
+        upsample *= r
+    return {
+        "durations": {
+            "rate": c.rate,
+            "input": "phonemes",
+            "bos": 0,
+            "eos": 0,
+            "max_tokens": c.max_pos,
+            "voices": VOICES,
+            "voice_rows": c.voice_rows,
+            "default_voice": "af_heart",
+            "style": c.style_dim,
+            "max_dur": c.max_dur,
+            "frame_samples": upsample,
+            "f0_frames": 2,
+            "source_frames": upsample // hop,
+            "source": {
+                "rate": c.rate,
+                "harmonics": c.harmonics,
+                "integrate": upsample // 2,
+                "sine_amp": 0.1,
+                "noise_std": 0.003,
+                "voiced_threshold": 10.0,
+            },
+            "istft": {"n_fft": c.n_fft, "hop": hop, "win_length": c.n_fft},
+        },
+    }
 
 def kokoro(c):
     """The model of dimensions `c`."""
     s = struct(
         tokenizer = TOKENIZER,
+        plbert = plbert_text(c),
         text_cnn = text_cnn(c),
-        prosody = prosody_conv(c),
-        vocoder = istft_vocoder(c),
-        plbert = plbert_encoder(c),
-        duration = duration_predictor(c),
+        lstm_text = lstm_step(c, c.hidden, "none"),
+        lstm_p = [lstm_step(c, c.hidden, "style" if i == 0 else "ada") for i in range(c.pred_layers)],
+        lstm_dur = lstm_step(c, c.hidden, "ada"),
+        lstm_shared = lstm_step(c, c.hidden, "ada"),
+        duration = duration_head(c),
+        voice = voice_table(c),
+        prosody = prosody(c),
+        source = source(c),
+        vocoder = vocoder(c),
     )
+    readings = ["plbert", "text_conv", "lstm.text"] + ["lstm.p{}".format(i) for i in range(c.pred_layers)] + [
+        "lstm.dur",
+        "lstm.shared",
+        "duration",
+        "voice",
+        "prosody",
+        "source",
+        "vocoder",
+    ]
 
     def forward(s, inputs):
-        switch("reading", ["text_conv", "prosody_conv", "vocoder", "plbert", "duration"])
+        switch("reading", readings)
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # the release's order: the text read, its durations, then its frames
         s.plbert(reading("plbert"))
-        s.duration(reading("duration"))
+        s.voice(reading("voice"))
         s.text_cnn(reading("text_conv"))
-        s.prosody(reading("prosody_conv"))
+        s.lstm_text(reading("lstm.text"))
+        for i, step in enumerate(s.lstm_p):
+            step(reading("lstm.p{}".format(i)))
+        s.lstm_dur(reading("lstm.dur"))
+        s.lstm_shared(reading("lstm.shared"))
+        s.duration(reading("duration"))
+        s.prosody(reading("prosody"))
+        s.source(reading("source"))
         s.vocoder(reading("vocoder"))
 
-    return program(s, forward)
+    return program(s, forward, meta = meta_of(c))
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -370,6 +516,7 @@ SIZES = {
         plbert_ffn = 2048,
         plbert_layers = 12,
         max_pos = 512,
+        bert_eps = 1e-12,
         hidden = 512,
         style_dim = 128,
         text_conv_layers = 3,
@@ -379,9 +526,14 @@ SIZES = {
         asr_res_ch = 64,
         istft_ch = 512,
         up_rates = [10, 6],
+        up_kernels = [20, 12],
         res_kernels = [3, 7, 11],
         res_dilations = [1, 3, 5],
-        n_fft_bins = 22,
+        n_fft = 20,
+        hop = 5,
+        harmonics = 9,
+        rate = 24000,
+        voice_rows = 510,
         eps = 1e-5,
     ),
 }

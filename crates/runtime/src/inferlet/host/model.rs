@@ -46,6 +46,7 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
         rows: input.rows.map(|rows| match rows {
             poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
             poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
+            poem_ir::RowCount::Most(n) => RowCount::Most(n),
             poem_ir::RowCount::PatchesPlus { rows, patches } => {
                 RowCount::PatchesPlus(pie::inferlet::model::RowsPastPatches { rows, patches })
             }
@@ -149,13 +150,19 @@ impl pie::inferlet::model::Host for ProcessCtx {
     }
 }
 
-/// The most rows one pass reads out of `output`: its layers for a lane's,
-/// the readout ceiling for readout rows, else the fire's tokens.
+/// The most rows one pass reads out of `output`: its layers for a lane's;
+/// for readout rows, the plane the program carves at its readouts ceiling
+/// (`max_plane_readouts`, under the engine's `max_readouts`), where it
+/// carves one; else the fire's tokens.
 fn output_rows(output: &poem_ir::OutputDecl, limits: crate::engine::SchedulerLimits) -> usize {
     match output.axis {
         poem_ir::InputAxis::Lane => output.layers.max(1) as usize,
-        _ if output.readout && limits.max_readouts > 0 => {
-            limits.max_readouts.min(limits.max_forward_tokens)
+        _ if output.readout && limits.max_plane_readouts > 0 => {
+            let read = match limits.max_readouts {
+                0 => limits.max_plane_readouts,
+                cap => cap.min(limits.max_plane_readouts),
+            };
+            read.min(limits.max_forward_tokens)
         }
         _ => limits.max_forward_tokens,
     }
@@ -186,6 +193,7 @@ mod tests {
         let limits = |max_forward_tokens, prefill_rows| crate::engine::SchedulerLimits {
             max_readouts: 0,
             readout_store: 0,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 0,
             max_patch_rows: 0,
@@ -203,6 +211,43 @@ mod tests {
         assert_eq!(super::prefill_budget(limits(10240, 0)), 10240);
         assert_eq!(super::prefill_budget(limits(10240, 2048)), 2048);
         assert_eq!(super::prefill_budget(limits(1024, 2048)), 1024);
+    }
+
+    /// A readout output reads out at most the plane its program carves at
+    /// the readouts ceiling, where it carves one; where it carves none (a
+    /// DiT's velocity, a flow speaker's features), every row of the fire.
+    #[test]
+    fn a_readout_output_reads_out_its_plane_or_the_fire() {
+        let limits = |max_plane_readouts| crate::engine::SchedulerLimits {
+            max_readouts: 2048,
+            readout_store: 0,
+            max_plane_readouts,
+            max_replayed_rows: 0,
+            max_images: 0,
+            max_patch_rows: 0,
+            max_clips: 0,
+            max_voxel_rows: 0,
+            max_mask_bits: 0,
+            shapes: None,
+            max_forward_requests: 256,
+            max_forward_tokens: 65_536,
+            max_page_refs: 64,
+            max_context: 0,
+            prefill_rows: 0,
+            prefill_lanes: 0,
+        };
+        let output = poem_ir::OutputDecl {
+            name: "velocity".to_string(),
+            axis: poem_ir::InputAxis::Row,
+            width: 128,
+            dtype: poem_ir::Dtype::Bf16,
+            layers: 0,
+            readout: true,
+            tail: 0,
+            planes: Vec::new(),
+        };
+        assert_eq!(super::output_rows(&output, limits(0)), 65_536);
+        assert_eq!(super::output_rows(&output, limits(2048)), 2048);
     }
 
     #[test]

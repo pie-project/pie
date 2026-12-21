@@ -12,6 +12,7 @@ pub mod kernel;
 pub mod lane;
 pub mod operands;
 pub mod ops;
+pub mod packing;
 pub mod regime;
 pub mod request;
 pub mod residency;
@@ -51,10 +52,11 @@ pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
-    NormWeight, Operation, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp, Relative,
-    RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, TimePad, Turn,
+    NormWeight, Operation, PadMode, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp,
+    Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
     UnaryOp, VoxelSegment, Yarn,
 };
+pub use packing::packing_rowed;
 pub use poem_ir_macros::Op;
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,

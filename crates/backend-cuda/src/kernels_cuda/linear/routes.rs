@@ -10,8 +10,11 @@
 //! config) and the measuring method's version, never the pie version, so a
 //! profile that holds a shape's candidates measures nothing again whatever
 //! build reads it.
+//!
+//! A cuBLASLt algorithm sums in an order cuBLASLt does not state, so it
+//! rivals no other candidate: it serves only where it is the stated one.
 
-pub use profile::routes::{Kind, Routes, Shape, Wanted, product_times};
+pub use profile::routes::{Candidate, Kind, Reduction, Routes, Shape, Wanted, product_times};
 
 /// The measuring method's version: a change to how a product is timed
 /// measures every shape again (it is folded into each kernel's code).

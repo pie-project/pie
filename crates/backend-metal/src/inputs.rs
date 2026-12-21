@@ -43,11 +43,24 @@ pub struct VoxelSeat {
     /// The widest voxel input row, in bytes: each input is staged at its
     /// own width and element.
     pub row_bytes: u64,
+    /// The voxel inputs the plan reads: each its own rectangle of `rows`
+    /// rows, in the order of their ids.
+    pub inputs: u64,
     pub token_patch: Option<[u32; 3]>,
+}
+
+impl VoxelSeat {
+    /// The bytes between one input's rectangle and the next's.
+    #[must_use]
+    pub fn stride(&self) -> u64 {
+        (self.rows * self.row_bytes).next_multiple_of(256)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct VoxelAt {
+    /// The first input's rectangle; the next lie a [`VoxelSeat::stride`]
+    /// apart.
     payload: u64,
     grid: u64,
     token_grid: u64,
@@ -220,9 +233,11 @@ pub struct Handles {
     pub voxels: Option<VoxelHandles>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VoxelHandles {
-    pub payload: Tensor,
+    /// Each voxel input's rows, by id: its bytes, read at its own width and
+    /// element.
+    pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
     pub slots: Tensor,
@@ -293,7 +308,10 @@ pub struct VoxelFire<'a> {
     pub grid: &'a [i32],
     pub token_grid: &'a [i32],
     pub slots: &'a [i32],
-    pub payload: &'a [u8],
+    /// Each voxel input's id, in the seat's order, and the rows the host
+    /// lays in it (none where a channel feeds it or no lane does).
+    pub inputs: &'a [u32],
+    pub payloads: &'a [Vec<u8>],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -995,7 +1013,7 @@ impl Inputs {
             })
             .collect();
         let voxels = voxel.map(|seat| VoxelAt {
-            payload: take(seat.rows * seat.row_bytes, Scales::WHOLE),
+            payload: take(seat.inputs * seat.stride(), Scales::WHOLE),
             grid: take(seat.clips * 4 * 4, Scales::WHOLE),
             token_grid: if seat.token_patch.is_some() {
                 take(seat.clips * 4 * 4, Scales::WHOLE)
@@ -1367,9 +1385,14 @@ impl Inputs {
     }
 
     #[must_use]
-    pub fn voxel_payload(&self) -> Option<(&Buffer, u64)> {
-        self.voxels
-            .map(|at| (self.store.view(), self.store.at(at.payload)))
+    /// Where the voxel input at `index` of the seat's order lies.
+    pub fn voxel_payload(&self, index: usize) -> Option<(&Buffer, u64)> {
+        (self.voxels)
+            .filter(|at| (index as u64) < at.seat.inputs)
+            .map(|at| {
+                let first = at.payload + index as u64 * at.seat.stride();
+                (self.store.view(), self.store.at(first))
+            })
     }
 
     #[must_use]
@@ -1837,8 +1860,16 @@ impl Inputs {
                     ("voxel clips", clips, seat.clips),
                     (
                         "voxel payload bytes",
-                        staged.payload.len() as u64,
+                        (staged.payloads.iter())
+                            .map(|payload| payload.len() as u64)
+                            .max()
+                            .unwrap_or(0),
                         seat.rows * seat.row_bytes,
+                    ),
+                    (
+                        "voxel inputs",
+                        staged.inputs.len().max(staged.payloads.len()) as u64,
+                        seat.inputs,
                     ),
                     (
                         "voxel token grid",
@@ -1865,25 +1896,33 @@ impl Inputs {
                     self.store
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
                 }
-                if !staged.payload.is_empty() {
-                    self.store.write(at.payload, staged.payload)?;
-                }
                 let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
-                // Its bytes: a voxel input reads it at its own width and
+                // Its bytes: a voxel input reads them at its own width and
                 // element.
                 let width = u32::try_from(seat.row_bytes).unwrap_or(u32::MAX);
                 let voxel_rows = u32::try_from(seat.rows).unwrap_or(u32::MAX);
+                let mut payloads = Vec::with_capacity(staged.inputs.len());
+                for (k, &id) in staged.inputs.iter().enumerate() {
+                    let first = at.payload + k as u64 * seat.stride();
+                    if let Some(payload) = staged.payloads.get(k).filter(|p| !p.is_empty()) {
+                        self.store.write(first, payload)?;
+                    }
+                    payloads.push((
+                        id,
+                        Tensor::new(
+                            handles.bind(
+                                self.store.view(),
+                                self.store.at(first),
+                                seat.rows * seat.row_bytes,
+                            )?,
+                            voxel_rows,
+                            width,
+                            Dtype::U8,
+                        ),
+                    ));
+                }
                 Some(VoxelHandles {
-                    payload: Tensor::new(
-                        handles.bind(
-                            self.store.view(),
-                            self.store.at(at.payload),
-                            seat.rows * seat.row_bytes,
-                        )?,
-                        voxel_rows,
-                        width,
-                        Dtype::U8,
-                    ),
+                    payloads,
                     grid: Tensor::new(
                         handles.bind(self.store.view(), self.store.at(at.grid), clips * 4 * 4)?,
                         clips32,

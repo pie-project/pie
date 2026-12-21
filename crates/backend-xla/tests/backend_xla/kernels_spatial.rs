@@ -3,7 +3,8 @@
 //! of different boxes and trailing rows no lane covers.
 
 use backend_xla::bench::{Bench, assert_close, round_bf16};
-use backend_xla::lower::stablehlo::conv::{self, Conv3d, TimePad};
+use backend_xla::lower::stablehlo::conv::{self, Conv3d};
+use poem_ir::PadMode;
 
 fn data(n: usize, seed: u32) -> Vec<f32> {
     (0..n)
@@ -72,7 +73,7 @@ fn conv_ref(
     let [kt, kh, kw] = conv.k.map(|v| v as i32);
     let [st, sh, sw] = conv.stride.map(|v| v as i32);
     let [pt, ph, pw] = conv.pad.map(|v| v as i32);
-    let replicate = conv.time_pad == TimePad::Replicate;
+    let [replicate, rep_h, rep_w] = conv.pad_mode.map(|m| m == PadMode::Replicate);
     let taps = (kt * kh * kw) as usize;
     let mut y = vec![0.0f32; y_rows * c_out];
     for m in 0..y_rows as i32 {
@@ -86,11 +87,11 @@ fn conv_ref(
             let mut acc = 0.0f64;
             for tap in 0..taps as i32 {
                 let (it, ih, iw) = (tap / (kh * kw), (tap / kw) % kh, tap % kw);
-                let hi = oh * sh - ph + ih;
-                let wi = ow * sw - pw + iw;
-                if hi < 0 || hi >= ig[1] || wi < 0 || wi >= ig[2] {
+                let (hi, wi) = (oh * sh - ph + ih, ow * sw - pw + iw);
+                if (!rep_h && (hi < 0 || hi >= ig[1])) || (!rep_w && (wi < 0 || wi >= ig[2])) {
                     continue;
                 }
+                let (hi, wi) = (hi.clamp(0, ig[1] - 1), wi.clamp(0, ig[2] - 1));
                 let mut ti = ot * st - pt + it;
                 let mut row: Option<&[f32]> = None;
                 if ti < 0 {
@@ -136,7 +137,7 @@ fn conv3d_answers_by_gather_and_by_convolution() {
             pad: [1, 1, 1],
             pad_back: [1, 1, 1],
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [PadMode::Zero; 3],
         },
         Conv3d {
             k: [3, 3, 3],
@@ -144,7 +145,16 @@ fn conv3d_answers_by_gather_and_by_convolution() {
             pad: [2, 1, 1],
             pad_back: [2, 1, 1],
             causal_t: true,
-            time_pad: TimePad::Replicate,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Zero],
+        },
+        // HunyuanVideo's causal downsample: every axis replicates.
+        Conv3d {
+            k: [3, 3, 3],
+            stride: [2, 2, 2],
+            pad: [2, 1, 1],
+            pad_back: [0, 1, 1],
+            causal_t: true,
+            pad_mode: [PadMode::Replicate; 3],
         },
         Conv3d {
             k: [3, 1, 3],
@@ -152,7 +162,7 @@ fn conv3d_answers_by_gather_and_by_convolution() {
             pad: [1, 0, 1],
             pad_back: [1, 0, 1],
             causal_t: false,
-            time_pad: TimePad::Replicate,
+            pad_mode: [PadMode::Replicate, PadMode::Zero, PadMode::Replicate],
         },
     ];
     let x = data(rows as usize * c_in, 1);

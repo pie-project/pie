@@ -1806,6 +1806,7 @@ impl Shell {
             );
         }
         let readout_rowed = crate::run::readout_rowed(&boot.trace, &compiled.arena);
+        let packing_rowed = poem_ir::packing_rowed(&boot.trace);
         let grid_makers = crate::voxels::grid_makers(&boot.trace);
         let mut shell = Shell {
             ring_runs,
@@ -1879,6 +1880,7 @@ impl Shell {
             held: vec![0; boot.slots as usize],
             readout_rows,
             readout_rowed,
+            packing_rowed,
             capture,
             // Lent at the stand-in span until laid, as the readout rows
             // are: the size-only walk stages into it and copies nothing.

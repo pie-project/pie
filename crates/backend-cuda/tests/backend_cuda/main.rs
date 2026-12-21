@@ -26,6 +26,8 @@ mod a_capture_survives_a_load_on_another_thread;
 mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_channel_attention_answers_the_host_reference;
 mod a_closed_contexts_kept_memory_serves_the_next;
+#[cfg(feature = "cuda")]
+mod a_column_cut_over_i32_moves_the_exact_values;
 mod a_conv_decoder_fires_over_a_voxel_input;
 #[cfg(feature = "cuda")]
 mod a_cut_leaving_an_empty_half_answers_the_host;
@@ -36,6 +38,7 @@ mod a_double_block_fires_two_streams_through_the_engine;
 mod a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s;
 mod a_dropped_shell_takes_its_queues_with_it;
 mod a_faulted_epilogue_faults_its_own_lanes;
+mod a_fire_reads_two_voxel_inputs_of_two_elements;
 mod a_floor_launch_lands_the_rows_its_staged_window_names;
 #[cfg(feature = "cuda")]
 mod a_floored_window_is_read_by_its_fused_attention_under_generated_regions;
@@ -54,7 +57,9 @@ mod a_host_function_runs_off_the_drivers_thread;
 mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
+mod a_kv_less_lane_starts_no_record_its_slot_names;
 mod a_lane_embeds_tokens_beside_its_clip;
+mod a_lane_past_another_classs_rows_reads_out_its_own;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_load_that_seats_no_weights_ahead_walks_its_streamed_experts;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
@@ -80,6 +85,7 @@ mod a_prologue_that_does_not_commit_folds_no_state;
 mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;
+mod a_replicate_pad_and_a_frame_causal_segment_answer_what_torch_answers;
 mod a_ring_page_id_reaches_its_address;
 #[cfg(feature = "cuda")]
 mod a_route_limited_to_its_best_groups_answers_the_host;
@@ -95,6 +101,7 @@ mod a_star_piepack_loads_without_rebuilding_rust;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
+mod a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes;
 mod a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it;
 #[cfg(feature = "cuda")]
 mod a_ternary_bank_answers_the_host_decoder;

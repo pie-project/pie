@@ -534,6 +534,7 @@ forward_all!(
     on_owner_waits(owner: ProcessId),
     on_owner_unblocked(owner: ProcessId),
     on_owner_away(owner: ProcessId),
+    on_guest_runs(owner: ProcessId),
     on_bind_enqueued(pid: Option<ProcessId>),
     on_bind_completed(pid: Option<ProcessId>),
 );

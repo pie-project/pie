@@ -18,22 +18,6 @@ const WAVE: u32 = 64;
 /// answers at each.
 const WIDTHS: [(u32, u32); 4] = [(256, 4), (512, 2), (640, 1), (1024, 1)];
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Segment {
-    #[default]
-    Lane,
-    Frames(u32),
-}
-
-impl Segment {
-    fn frames(self) -> u32 {
-        match self {
-            Segment::Lane => 0,
-            Segment::Frames(n) => n,
-        }
-    }
-}
-
 /// `base`: the row `grid` addresses the rectangles' row 0 at.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -42,7 +26,7 @@ pub fn attention(
     k: Tensor,
     v: Tensor,
     grid: Tensor,
-    segment: Segment,
+    segment: poem_ir::VoxelSegment,
     sm_scale: f32,
     o: &mut Tensor,
     base: u32,
@@ -69,18 +53,17 @@ pub fn attention(
             ),
         ));
     };
-    if segment == Segment::Frames(0) {
+    let Some(seg) = segment.code() else {
         return Err(refuse(
             OP,
-            "a block of zero frames holds no keys; state `Segment::Lane` for the whole clip",
+            "a block of zero frames holds no keys; state `Clip` for the whole clip",
         ));
-    }
+    };
     if !(aligned16(q.ptr) && aligned16(k.ptr) && aligned16(v.ptr) && aligned16(o.ptr)) {
         return Err(refuse(OP, "the rectangles must be 16-byte aligned"));
     }
     let lanes = lanes_of(OP, "input", grid)?;
     let rows = count(OP, "rows", q.rows)?;
-    let seg = stated(OP, segment.frames())?;
     let per_block = BLOCK / WAVE * qpw;
     let blocks = q.rows.div_ceil(per_block);
     let scale_log2 = sm_scale * core::f32::consts::LOG2_E;

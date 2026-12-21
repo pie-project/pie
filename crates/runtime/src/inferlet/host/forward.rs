@@ -91,15 +91,32 @@ pub(crate) fn validate_input_channel(
             "input `{name}` reads `[rows, {width}]`; this channel is {shape:?}"
         )),
         (poem_ir::InputAxis::Voxel, [h, w, c]) if *c == width && *h > 0 && *w > 0 => {
-            Ok((None, Some([1, *h, *w])))
+            within_most(input, [1, *h, *w])
         }
         (poem_ir::InputAxis::Voxel, [t, h, w, c]) if *c == width && *t > 0 && *h > 0 && *w > 0 => {
-            Ok((None, Some([*t, *h, *w])))
+            within_most(input, [*t, *h, *w])
         }
         (poem_ir::InputAxis::Voxel, _) => Err(format!(
             "input `{name}` reads one clip `[h, w, {width}]` (or `[t, h, w, {width}]`) on the \
              voxel axis; this channel is {shape:?}"
         )),
+    }
+}
+
+/// A clip `[t, h, w]` of a voxel input, refused by the input's name where
+/// it holds more voxels than the input states it serves (`most(n)`).
+fn within_most(
+    input: &poem_ir::InputDecl,
+    clip: [u32; 3],
+) -> Result<(Option<u32>, Option<[u32; 3]>), String> {
+    let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
+    match input.rows {
+        Some(poem_ir::RowCount::Most(n)) if voxels > u64::from(n) => Err(format!(
+            "input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, holds \
+             {voxels}",
+            input.name
+        )),
+        _ => Ok((None, Some(clip))),
     }
 }
 
@@ -187,9 +204,10 @@ fn lane_count(
 /// The rows a lane of `patches` patches carries under its voxel input's
 /// `stated` count, or what the input reads that the patches break.
 fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
-    use poem_ir::RowCount::{Exact, Multiple, PatchesPlus};
+    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus};
     match stated {
-        None => Ok(patches),
+        // (the clip's voxels were held to it as it was bound)
+        None | Some(Most(_)) => Ok(patches),
         Some(Exact(n)) if patches == n => Ok(n),
         Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
         Some(Multiple(n)) => patches
@@ -432,6 +450,7 @@ async fn materialize_channel(
     this: Resource<Channel>,
     mode: ChannelReadMode,
 ) -> Anyhow<Result<Vec<u8>, String>> {
+    let waits = accessor.with(|mut access| access.get().guest_waits());
     let mut settle_ready_take = true;
     loop {
         let state = accessor
@@ -447,7 +466,7 @@ async fn materialize_channel(
                 })?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires), false);
+                        crate::pipeline::fire::tell_front_awaited(Some(&fires), &waits, false);
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -473,7 +492,7 @@ async fn materialize_channel(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), false);
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &waits, false);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {
@@ -501,7 +520,11 @@ pub(crate) async fn materialize_channel_blocking(
                 let state = poll_channel(ctx, &this, mode, true, settle_ready_take)?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires), true);
+                        crate::pipeline::fire::tell_front_awaited(
+                            Some(&fires),
+                            &ctx.guest_waits(),
+                            true,
+                        );
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -525,7 +548,7 @@ pub(crate) async fn materialize_channel_blocking(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), true);
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &ctx.guest_waits(), true);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {
@@ -2172,6 +2195,22 @@ mod tests {
         );
     }
 
+    /// A voxel input stating `most(n)` takes a clip of up to `n` voxels and
+    /// refuses a larger one by the input's name.
+    #[test]
+    fn a_clip_past_its_inputs_most_is_refused_by_name() {
+        use poem_ir::InputAxis::Voxel;
+        let mut latents = input("latents", Voxel, 16, poem_ir::Dtype::Bf16);
+        latents.rows = Some(poem_ir::RowCount::Most(24));
+        assert_eq!(
+            validate_input_channel(&latents, &[2, 3, 4, 16], Dtype::F32),
+            Ok((None, Some([2, 3, 4])))
+        );
+        let refused = validate_input_channel(&latents, &[5, 5, 16], Dtype::F32)
+            .expect_err("25 voxels is past the most the input serves");
+        assert!(refused.contains("`latents`"), "{refused}");
+    }
+
     /// A voxel lane carries its clips' patches, padded or extended as its
     /// input states: `patches_plus(k)` the patches and `k` rows after them,
     /// and a clip of other patches than it states exactly is refused.
@@ -2473,6 +2512,7 @@ mod tests {
             prefill_lanes: 4,
             max_readouts: 8,
             readout_store: 8,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 16,
             max_patch_rows: 4096,

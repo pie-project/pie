@@ -4,8 +4,9 @@
 //! the stem's grid (`grid`), through the stem (`audio.conv`), whose
 //! convolutions (`convs`) say the rows it writes, then the encoder.
 
-use crate::transcriber::Lane;
+use crate::transcriber::encoded;
 use inferlet::eta::prelude::*;
+use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::{Deserialize, Deserializer};
@@ -129,9 +130,7 @@ impl Ear {
                 "the clip's {len} frames are fewer than the model's convolutions read"
             ));
         }
-        let features = conv
-            .run(model::InputAxis::Voxel, "features", x, steps, pipe)
-            .await?;
+        let features = encoded(conv, model::InputAxis::Voxel, "features", x, steps, pipe).await?;
         Ok((features, steps))
     }
 
@@ -148,7 +147,7 @@ impl Ear {
     ) -> Result<(Vec<f32>, u32)> {
         let (features, steps) = self.stem(conv, clip, start, len, pipe).await?;
         let (axis, x) = rows_for(encode, features, steps)?;
-        let hidden = encode.run(axis, "hidden", x, steps, pipe).await?;
+        let hidden = encoded(encode, axis, "hidden", x, steps, pipe).await?;
         Ok((hidden, steps))
     }
 }
@@ -161,8 +160,8 @@ pub(crate) fn rows_for(
     steps: u32,
 ) -> Result<(model::InputAxis, Channel)> {
     let input = encode
-        .input(model::InputAxis::Row)
-        .or_else(|_| encode.input(model::InputAxis::Voxel))?;
+        .input_on(model::InputAxis::Row)
+        .or_else(|_| encode.input_on(model::InputAxis::Voxel))?;
     let width = input.width;
     if features.len() != (steps * width) as usize {
         return Err(format!(

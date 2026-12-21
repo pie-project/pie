@@ -211,6 +211,7 @@ impl Shell {
             predicate: &mut self.predicate,
             readout_rows: &mut self.readout_rows,
             readout_rowed: (&self.readout_rowed.0, self.readout_rowed.1),
+            packing_rowed: &self.packing_rowed,
             capture: self.capture.as_mut(),
             budget: &self.budget,
             owed: &mut self.owed,
@@ -318,6 +319,7 @@ struct FireCtx<'a> {
     predicate: &'a mut Predicate,
     readout_rows: &'a mut Buffer,
     readout_rowed: (&'a [bool], Option<poem_ir::ValueId>),
+    packing_rowed: &'a [bool],
     /// Where the fire's capturing lanes write their readers' rows.
     capture: Option<&'a mut crate::scores::CaptureLayout>,
     budget: &'a Budget,
@@ -617,13 +619,13 @@ impl FireCtx<'_> {
             })?;
             Some(store.stage(self.device.stream(), &p.voxel_tables)?)
         };
-        if let Some(handles) = voxels {
+        if let Some(handles) = &voxels {
             for feed in &p.voxel_feeds {
-                let dest = handles.voxels.ok_or_else(|| Fault::Unbound {
+                let dest = handles.voxel(feed.input).ok_or_else(|| Fault::Unbound {
                     what: format!(
-                        "lane {}'s voxel input payload, which this fire's tables reserved \
+                        "lane {}'s voxel input {} payload, which this fire's tables reserved \
                          no rectangle for",
-                        feed.lane
+                        feed.lane, feed.input
                     ),
                 })?;
                 let row_bytes = feed.bytes / u64::from(feed.rows.max(1));
@@ -634,10 +636,7 @@ impl FireCtx<'_> {
                         self.device.ctx(),
                         crate::kernels_cuda::Tensor::new(source, feed.rows, feed.width, Dtype::F32),
                         &mut crate::kernels_cuda::Tensor::new(
-                            at,
-                            feed.rows,
-                            feed.width,
-                            Dtype::Bf16,
+                            at, feed.rows, feed.width, dest.dtype,
                         ),
                     )
                     .map_err(Fault::from)?;
@@ -957,7 +956,10 @@ impl FireCtx<'_> {
             image_marks: staged.marks,
             grid: staged.voxels.as_ref().map(|seats| seats.grid),
             token_grid: staged.voxels.as_ref().and_then(|seats| seats.token_grid),
-            voxels: staged.voxels.as_ref().and_then(|seats| seats.voxels),
+            voxels: staged
+                .voxels
+                .as_ref()
+                .map_or_else(Vec::new, |seats| seats.voxels.clone()),
             clip_lanes: staged.voxels.as_ref().map(|seats| seats.clip_lanes),
             lane_of_row: handles.lane_of_row,
             group_of_lane: handles.group_of_lane,
@@ -1076,6 +1078,7 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
+        .packing_rowed(self.packing_rowed)
         .regions(self.regions)
         .packs(self.packs)
         .resolving_builtins(self.size_bypass_packs)

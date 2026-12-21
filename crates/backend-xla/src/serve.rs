@@ -501,6 +501,9 @@ pub struct Shell {
     /// Token-declared values on a readout-rowed path (`crate::rows`), and
     /// a readout-rowed value that tells their rows.
     readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
+    /// Per value of the trace: a selection's packing table, or made of
+    /// them alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: std::sync::Arc<Vec<bool>>,
     /// Each readout output a lane may read every row of: the values its
     /// readout program reads (the final hidden rows), which a fire with
     /// prompt rows returns beside its planes (`crate::rows::readout_slice`).
@@ -1289,6 +1292,7 @@ impl Shell {
             std::sync::Arc::new(crate::rows::readout_rowed(&boot.trace)),
             crate::rows::readout_probe(&boot.trace),
         );
+        let packing_rowed = std::sync::Arc::new(poem_ir::packing_rowed(&boot.trace));
         // the classes whose lanes read kv: a lane of another (a float lane,
         // an encoder's or a DiT's) reads its every row out through the
         // readout planes, with no final hidden rows to read again
@@ -1375,6 +1379,7 @@ impl Shell {
             gather_shapes: std::collections::BTreeSet::new(),
             readout_specs: readout_specs.clone(),
             readout_rowed,
+            packing_rowed,
             readout_entries,
             readout_slice,
             readout_programs: std::collections::HashMap::new(),
@@ -2703,7 +2708,7 @@ impl Shell {
         let lanes: &[Seated<'_>] = &cut;
         let token_feeds = std::mem::take(&mut self.token_feeds);
         self.check_media(lanes)?;
-        let clips_of = clips_by_lane(clips, lanes)?;
+        let (clips_of, shots_of) = clips_by_lane(clips, lanes)?;
         let mut submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&clips_of)
@@ -3550,6 +3555,7 @@ impl Shell {
                 group: s.group,
                 inputs: s.inputs,
                 clips: *shot,
+                shots: &shots_of[at],
                 mask: s.mask.filter(|_| s.kv_less),
             })
             .collect();
@@ -4660,6 +4666,7 @@ impl Shell {
                 &place,
             )
             .with_readout_rowed(&self.readout_rowed)
+            .with_packing_rowed(&self.packing_rowed)
             .with_streamed(self.fire_streamed.clone())
             .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             for &node in &self.readout_slice.0 {
@@ -4937,6 +4944,7 @@ impl Shell {
             .with_compressor(self.pools.compressors())
             .with_rs(rs)
             .with_readout_rowed(&self.readout_rowed)
+            .with_packing_rowed(&self.packing_rowed)
             .with_probes(self.probes.clone())
             .with_head_norms(Self::head_norms(&self.trace))
             .with_streamed(self.fire_streamed.clone())
@@ -5373,8 +5381,15 @@ fn readout_table(
 
 /// Each submitted lane's clips, checked: one submission per lane, no box
 /// with a zero side, never beside an image tower's rows.
-fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Option<Clips<'a>>>> {
+/// A lane may submit a record a voxel input it lays, each over the same
+/// clips: each lane's first, and every one.
+#[allow(clippy::type_complexity)]
+fn clips_by_lane<'a>(
+    clips: &[Clips<'a>],
+    lanes: &[Seated<'_>],
+) -> Result<(Vec<Option<Clips<'a>>>, Vec<Vec<Clips<'a>>>)> {
     let mut of: Vec<Option<Clips<'a>>> = vec![None; lanes.len()];
+    let mut shots: Vec<Vec<Clips<'a>>> = vec![Vec::new(); lanes.len()];
     for shot in clips {
         let at = shot.lane as usize;
         let refuse = |why: &str| Fault::Program {
@@ -5384,8 +5399,13 @@ fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Op
         let Some(slot) = of.get_mut(at) else {
             return Err(refuse("the lane index is past the submission"));
         };
-        if slot.is_some() {
-            return Err(refuse("a lane's clips are one submission"));
+        if slot.is_some_and(|first| {
+            first.clips != shot.clips || shots[at].iter().any(|held| held.input == shot.input)
+        }) {
+            return Err(refuse(
+                "a lane's clips are one submission, and each voxel input it lays one payload \
+                 over them",
+            ));
         }
         if shot.clips.is_empty() {
             return Err(refuse("a lane with no clip carries no voxel row at all"));
@@ -5396,9 +5416,10 @@ fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Op
         if lanes[at].media.is_some() {
             return Err(refuse("a lane carries either images or clips, not both"));
         }
-        *slot = Some(*shot);
+        slot.get_or_insert(*shot);
+        shots[at].push(*shot);
     }
-    Ok(of)
+    Ok((of, shots))
 }
 
 fn narrow(n: u64) -> i32 {

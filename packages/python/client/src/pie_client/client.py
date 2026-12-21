@@ -101,12 +101,12 @@ class Process:
         self.process_id = process_id
         # What this process gives back: it exists once the process has ended.
         self.landing = landing or []
-        self.event_queue = self.client.process_event_queues.get(process_id)
-        if self.event_queue is None:
-            raise Exception(
-                f"Internal error: No event queue for process {process_id}"
-            )
+        self.event_queue = self.client.process_event_queues.setdefault(
+            process_id, asyncio.Queue()
+        )
         self.output: list[str] = []
+        # How it ended, once `recv` has handed that out: nothing follows it.
+        self.ended: "tuple[Event, str] | None" = None
 
     async def signal(self, message: str):
         """Send a string message to the process (fire-and-forget)."""
@@ -123,13 +123,18 @@ class Process:
         `ReceivedFile` -- bytes carrying the name the inferlet suggested --
         for `Event.File`.
         """
-        if self.event_queue is None:
-            raise Exception("Event queue is not available for this process.")
+        if self.ended is not None:
+            event, value = self.ended
+            raise RuntimeError(
+                f"process {self.process_id} has ended ({event.value}): nothing more comes; {value}"[:2000]
+            )
         event_str, value = await self.event_queue.get()
         event = Event(event_str)
         if event == Event.Return:
             for handle in self.landing:
                 handle.exists = True
+        if event in (Event.Return, Event.Error):
+            self.ended = (event, value)
         return event, value
 
     async def result(self) -> Any:
@@ -311,8 +316,9 @@ class PieClient:
         self.process_event_queues = {}
         self.pending_downloads = {}  # For reassembling file chunks
 
-        # Buffer for early events to prevent race conditions.
-        self.orphan_events = {}
+        # Frames for a process before this client listens to it (a launch's
+        # process can send before the launch's answer lands), by its id.
+        self.early = {}
         # The gateway says why before it closes a socket it refuses (an
         # `{"type": "error"}` text frame ahead of the close); that reason is
         # what the waiters hear instead of a bare "connection closed".
@@ -409,10 +415,7 @@ class PieClient:
                 if event in ("return", "error"):
                     del self.process_event_queues[process_id]
             else:
-                # Queue doesn't exist yet, buffer the event
-                if process_id not in self.orphan_events:
-                    self.orphan_events[process_id] = []
-                self.orphan_events[process_id].append(event_tuple)
+                self.early.setdefault(process_id, []).append(message)
 
         elif msg_type == "file":
             await self._handle_file_chunk(message)
@@ -425,6 +428,7 @@ class PieClient:
         total_chunks = message.get("total_chunks")
 
         if process_id not in self.process_event_queues:
+            self.early.setdefault(process_id, []).append(message)
             return
 
         if file_hash not in self.pending_downloads:
@@ -639,6 +643,11 @@ class PieClient:
     # Process Lifecycle
     # =========================================================================
 
+    async def _replay_early(self, process_id: str) -> None:
+        """What the process sent before this client listened, as it came."""
+        for message in self.early.pop(process_id, []):
+            await self._process_server_message(message)
+
     def _open_reader(self, reader_id: str) -> Process:
         """A process-like stream that is listening before anything is sent."""
         self.process_event_queues[reader_id] = asyncio.Queue()
@@ -760,14 +769,9 @@ class PieClient:
             raise Exception(f"Failed to launch process: {result}")
 
         process_id = result
-        queue = asyncio.Queue()
-        self.process_event_queues[process_id] = queue
-        # Replay any orphan events
-        if process_id in self.orphan_events:
-            for event_tuple in self.orphan_events.pop(process_id):
-                await queue.put(event_tuple)
-
-        return Process(self, process_id, landing=list((returns or {}).values()))
+        process = Process(self, process_id, landing=list((returns or {}).values()))
+        await self._replay_early(process_id)
+        return process
 
     async def run(self, program: "Inferlet | str", /, **kwargs: Any) -> Process:
         """Launch an inferlet with keyword arguments as its input.
@@ -809,13 +813,9 @@ class PieClient:
         if not ok:
             raise Exception(f"Failed to attach to process: {result}")
 
-        queue = asyncio.Queue()
-        self.process_event_queues[process_id] = queue
-        if process_id in self.orphan_events:
-            for event_tuple in self.orphan_events.pop(process_id):
-                await queue.put(event_tuple)
-
-        return Process(self, process_id)
+        process = Process(self, process_id)
+        await self._replay_early(process_id)
+        return process
 
     async def list_processes(self) -> list[dict]:
         """Get a list of running process stats (dicts with id, username, program, arguments, elapsed_secs)."""

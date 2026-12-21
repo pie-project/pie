@@ -22,6 +22,12 @@ pub struct SchedulerLimits {
     /// rows its fixed readout store holds ([`Self::read_out_by`]). 0: up to
     /// `max_forward_tokens`.
     pub max_readouts: usize,
+    /// The most rows every lane of one step reads out together, a float
+    /// lane's every row included, where the load's program carves a plane
+    /// at its readouts ceiling ([`::engine::FireLimits::max_plane_readouts`]).
+    /// 0: it carves none, and a float lane's rows are bounded by the step's
+    /// tokens alone.
+    pub max_plane_readouts: usize,
     /// The rows the engine's fixed readout store holds
     /// ([`::engine::ReadoutFacts::store_rows`]; 0: no store). A request whose
     /// sequence lanes alone read out more is refused at admission, by name
@@ -491,6 +497,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 1,
                 max_images: 0,

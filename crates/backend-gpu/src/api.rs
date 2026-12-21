@@ -1173,6 +1173,11 @@ where
         let (max_lanes, max_tokens) = (shell.budget().max_lanes, shell.budget().max_tokens);
         let max_readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
             .unwrap_or(u32::MAX);
+        let max_plane_readouts = u32::try_from(poem_compiler::arena::plane_readouts(
+            shell.trace(),
+            shell.budget(),
+        ))
+        .unwrap_or(u32::MAX);
         shell
             .seat_disk_kv(
                 disk_kv_budget,
@@ -1264,6 +1269,7 @@ where
                     .unwrap_or(0),
                 prefill_lanes: 0,
                 max_readouts,
+                max_plane_readouts,
                 // A fire's staged rs table holds as many carried tokens as
                 // its widest bucket's rows, every lane's summed, a decode
                 // lane's included (`inputs::rs_carry_ints`).

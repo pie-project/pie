@@ -30,9 +30,11 @@ template <typename T>
       const device itype*, device itype*, device itype*,                    \
       const constant int&, const constant int&, uint2);
 
-instantiate_split_rows(bfloat16, bfloat)
-
-instantiate_split_rows(float32, float)
+// A cut moves its elements' bits, whatever they mean: one instance a width.
+instantiate_split_rows(b8, uchar)
+instantiate_split_rows(b16, ushort)
+instantiate_split_rows(b32, uint)
+instantiate_split_rows(b64, ulong)
 
 template <typename T>
 [[kernel]] void select_slice(
@@ -57,8 +59,10 @@ template <typename T>
       const device itype*, device itype*, const constant int&,              \
       const constant int&, const constant int&, uint2);
 
-instantiate_select_slice(bfloat16, bfloat)
-instantiate_select_slice(float32, float)
+instantiate_select_slice(b8, uchar)
+instantiate_select_slice(b16, ushort)
+instantiate_select_slice(b32, uint)
+instantiate_select_slice(b64, ulong)
 
 // `x`'s `width` columns land at column `offset` of `y`'s `stride`-wide rows.
 template <typename T>

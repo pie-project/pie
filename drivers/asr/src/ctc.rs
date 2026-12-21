@@ -4,8 +4,9 @@
 //! and the blank dropped, each spelled as the model's `meta.ctc` spells it.
 
 use crate::ear::{Ear, rows_for};
-use crate::transcriber::{Heard, Lane};
+use crate::transcriber::Heard;
 use inferlet::eta::prelude::*;
+use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use serde::Deserialize;
 
@@ -57,7 +58,7 @@ impl Ctc {
         let spelling: Spelling = serde_json::from_value(spelling).map_err(|why| {
             format!("the model's `meta.ctc` is no spelling (`blank`, `spell`): {why}")
         })?;
-        let encode = Lane::of("encode", None)?;
+        let encode = Lane::of("encode")?;
         let classes = encode.width("logits")? as usize;
         if spelling.spell.len() != classes {
             return Err(format!(
@@ -68,7 +69,7 @@ impl Ctc {
         Ok(Ctc {
             ear: Ear::bound()?,
             spelling,
-            conv: Lane::of("audio.conv", None)?,
+            conv: Lane::of("audio.conv")?,
             encode,
         })
     }
@@ -82,7 +83,7 @@ impl Ctc {
         let (axis, x) = rows_for(&self.encode, features, rows)?;
         let classes = self.encode.width("logits")?;
         let pass = self.encode.pass()?;
-        pass.input(0, &self.encode.input(axis)?.name, &x)?;
+        pass.input(0, &self.encode.input_on(axis)?.name, &x)?;
         pass.readout(&Channel::from_iter(0..rows))?;
         let out = Channel::new([rows, classes], dtype::f32);
         let n = rows;

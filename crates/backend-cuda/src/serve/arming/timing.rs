@@ -63,7 +63,7 @@ impl Shell {
         buckets.dedup();
         for shape in shapes {
             let mut times = Vec::new();
-            for &kernel in &wanted[&shape].candidates {
+            for kernel in wanted[&shape].candidates.iter().map(|c| c.code) {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
                 // Re-arm only the single decode body being timed for this
@@ -210,7 +210,7 @@ fn routes_pick_changed(
 #[cfg(test)]
 mod tests {
     use super::routes_pick_changed;
-    use crate::kernels_cuda::linear::routes::{Kind, Routes, Shape, Wanted};
+    use crate::kernels_cuda::linear::routes::{Candidate, Kind, Reduction, Routes, Shape, Wanted};
     use std::collections::BTreeMap;
 
     #[test]
@@ -225,7 +225,12 @@ mod tests {
         wanted.insert(
             shape,
             Wanted {
-                candidates: vec![11, 22],
+                candidates: [11, 22]
+                    .map(|code| Candidate {
+                        code,
+                        reduction: Reduction::Stated("rows"),
+                    })
+                    .to_vec(),
                 weights: Vec::new(),
             },
         );

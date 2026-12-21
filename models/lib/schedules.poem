@@ -1,6 +1,8 @@
 # Flow-matching sampling schedules a model computes in its `schedule` reading:
 # the lane binds one row, `steps` (the step count `n`) and `latent_cells`
-# (the latent's cell count), and reads out two rows, each `width` wide:
+# (the latent's cell count: a picture's latent pixels, a clip's voxels
+# `t · h · w`, which a shift by extent reads), and reads out two rows, each
+# `width` wide:
 # `sigmas`, whose first `n` columns are the schedule and whose columns from
 # `n` on are 0 (the terminal sigma), and `timesteps`, each sigma as the
 # denoiser reads its time (`sigma · train_steps`). A schedule of up to
@@ -45,6 +47,23 @@ def shifted_flow_sigmas(arm, width, shift, train_steps):
     t = (i / n) * -1.0 + 1.0
     sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
     return _schedule(n, i, sigma, train_steps)
+
+def unipc_flow_sigmas(arm, width, shift, train_steps):
+    """diffusers' UniPCMultistepScheduler's flow sigmas (`use_flow_sigmas`,
+    `final_sigmas_type = "zero"`): `shift · t / (1 + (shift - 1) · t)` on
+    `t_i = 1 - i · (1 - 1/T) / n` (`linspace(1, 1/T, n + 1)[:-1]`, `T` the
+    train steps), the first held below 1 (by 1e-6, so its log-SNR is
+    finite), each timestep the whole `floor(sigma · T)` the scheduler casts
+    it to."""
+    n, i = _columns(arm, width)
+    steps = float(max(train_steps, 1))
+    t = (i / n) * -(1.0 - 1.0 / steps) + 1.0
+    sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
+    sigma = i.lt(0.5).select(sigma.min(1.0 - 1e-6), sigma)
+    sigmas = i.lt(n).select(sigma, 0.0 * i)
+    output("sigmas", sigmas)
+    output("timesteps", (sigmas * steps).floor())
+    return sigmas
 
 def resolution_shifted_flow_sigmas(arm, width, cells_per_token, seq, shifts, train_steps, terminal = None):
     """diffusers' resolution-dependent shift (`use_dynamic_shifting`,

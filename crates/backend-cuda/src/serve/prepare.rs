@@ -622,7 +622,10 @@ impl Shell {
             }
         }
 
+        // Each lane's clips (its first shot), and every shot it submits: one
+        // a voxel input it lays from the host, each over the same clips.
         let mut clips_of: Vec<Option<crate::voxels::Clips<'_>>> = vec![None; lanes.len()];
+        let mut shots_of: Vec<Vec<crate::voxels::Clips<'_>>> = vec![Vec::new(); lanes.len()];
         for shot in step.voxels {
             let at = shot.lane as usize;
             if at >= lanes.len() {
@@ -631,10 +634,14 @@ impl Shell {
                     what: "the lane index is past the submission",
                 });
             }
-            if clips_of[at].is_some() {
+            if let Some(first) = clips_of[at]
+                && (first.clips != shot.clips
+                    || shots_of[at].iter().any(|held| held.input == shot.input))
+            {
                 return Err(Fault::VoxelPayload {
                     lane: shot.lane,
-                    what: "a lane's clips are one submission",
+                    what: "a lane's clips are one submission, and each voxel input it lays \
+                           one payload over them",
                 });
             }
             if shot.clips.iter().any(|b| b.contains(&0)) {
@@ -643,7 +650,8 @@ impl Shell {
                     what: "a clip's box has a zero side",
                 });
             }
-            clips_of[at] = Some(*shot);
+            clips_of[at].get_or_insert(*shot);
+            shots_of[at].push(*shot);
         }
 
         let row_bytes = self.patch_seat.map_or(0, |seat| seat.row_bytes);
@@ -1022,10 +1030,11 @@ impl Shell {
                         continue;
                     }
                     if seat.voxel()
-                        && clips_of
-                            .get(row.source as usize)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|shot| !shot.payload.is_empty())
+                        && shots_of.get(row.source as usize).is_some_and(|shots| {
+                            shots
+                                .iter()
+                                .any(|shot| shot.input == seat.id && !shot.payload.is_empty())
+                        })
                     {
                         continue;
                     }
@@ -1108,14 +1117,12 @@ impl Shell {
                 });
             }
         }
-        // The fire stages one voxel payload, which every voxel input it
-        // reads is bound over: its lanes feed one input.
-        let fed = voxel_feeds.first().map(|feed| feed.input);
-        if voxel_feeds.iter().any(|feed| Some(feed.input) != fed) {
-            return Err(Fault::VoxelPayload {
-                lane: voxel_feeds[0].lane,
-                what: "two lanes feed two voxel inputs in one fire, which stages one",
-            });
+        // Each voxel input a channel feeds: the fire stages each its own rows.
+        let mut fed: Vec<u32> = Vec::new();
+        for feed in &voxel_feeds {
+            if !fed.contains(&feed.input) {
+                fed.push(feed.input);
+            }
         }
         let voxel_tables = if composition.voxel_rows() == 0 {
             // Token rows reading their cells need a token grid even with no clips: one empty clip.
@@ -1146,7 +1153,13 @@ impl Shell {
             // row is: through the fire's lane table, which names each
             // lane's record. A clip names its lane.
             let lane_of: Vec<u32> = (0..lanes.len() as u32).collect();
-            crate::voxels::Tables::of(&store.seat(), composition.lanes(), &clips_of, &lane_of, fed)?
+            crate::voxels::Tables::of(
+                &store.seat(),
+                composition.lanes(),
+                &shots_of,
+                &lane_of,
+                &fed,
+            )?
         };
 
         // The patch rows the fire launches over, the padded ones inert.
@@ -1324,8 +1337,10 @@ impl Shell {
                 tokens.len(),
                 "a lane's rows stand where the composition placed them"
             );
+            // A kv-less lane takes no seat: the slot it names is no record
+            // of its own, and holding no rows starts none.
             let begins = match seated.rs_reset {
-                RsReset::Inferred => have == 0,
+                RsReset::Inferred => !seated.kv_less && have == 0,
                 RsReset::Fresh => true,
                 RsReset::Held => false,
             };
@@ -1489,9 +1504,12 @@ impl Shell {
             let (verb, folded) = match &seated.rs {
                 RsVerb::Fold => {
                     // A lane that folds its rows itself leaves nothing ahead:
-                    // a working set new to this record starts so.
-                    let slot = seated.rs_slot.unwrap_or(lane.slot);
-                    fold_held(&mut self.rs_ahead, slot, None, false);
+                    // a working set new to this record starts so. A kv-less
+                    // lane names no record, and leaves its slot's as it is.
+                    if !seated.kv_less {
+                        let slot = seated.rs_slot.unwrap_or(lane.slot);
+                        fold_held(&mut self.rs_ahead, slot, None, false);
+                    }
                     (RsMove::None, row.rows)
                 }
                 RsVerb::Buffer {

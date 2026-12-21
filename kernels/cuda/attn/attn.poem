@@ -1749,8 +1749,9 @@ def _voxel_attn(call, dev):
         qpw = 1
     q_rows = call.attr("q_rows", 0)
     lanes = call.attr("lanes", 0)
-    seg_frames = call.attr("seg_frames", -1)
-    if q_rows <= 0 or lanes <= 0 or seg_frames < 0:
+    # 0 the clip, n > 0 blocks of n frames, -1 frame-causal.
+    seg_frames = call.attr("seg_frames", 0)
+    if q_rows <= 0 or lanes <= 0:
         return None
     if call.cols("k") != width or call.cols("v") != width or call.cols("o") != width:
         return None

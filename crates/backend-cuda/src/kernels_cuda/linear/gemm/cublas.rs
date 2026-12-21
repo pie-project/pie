@@ -71,13 +71,20 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
             }
             let stated = skinny_rows(&tuning, rows, cols, depth).is_some();
             // Where the device's measured product times are laid (a served
-            // load's), they choose among the candidates, the tile rule's
-            // stated first; unmeasured, the stated one serves, noted.
+            // load's), they choose among the candidates that sum in the
+            // tile rule's stated one's order; unmeasured, the stated one
+            // serves, noted.
             let Some(routes) = ctx.routes() else {
                 return stated.then_some(Skeleton::Skinny);
             };
             let listed = candidates(&tuning, rows, cols, depth, stated);
-            let codes: Vec<u32> = listed.iter().map(|c| c.code).collect();
+            let codes: Vec<_> = listed
+                .iter()
+                .map(|c| crate::kernels_cuda::linear::routes::Candidate {
+                    code: c.code,
+                    reduction: c.serves.reduction(),
+                })
+                .collect();
             let shape = crate::kernels_cuda::linear::routes::Shape {
                 kind: crate::kernels_cuda::linear::routes::Kind::Plain,
                 rows: cols,
@@ -1578,6 +1585,18 @@ const LT_CANDIDATES: usize = 2;
 enum Serves {
     Skinny,
     Lt(lt::cublasLtMatmulHeuristicResult_t),
+}
+
+impl Serves {
+    /// The order it sums K in: the skinny skeleton's own; a cuBLASLt
+    /// algorithm's is cuBLASLt's, stated nowhere.
+    fn reduction(&self) -> crate::kernels_cuda::linear::routes::Reduction {
+        use crate::kernels_cuda::linear::routes::Reduction;
+        match self {
+            Serves::Skinny => Reduction::Stated("skinny"),
+            Serves::Lt(_) => Reduction::Opaque,
+        }
+    }
 }
 
 /// One kernel that can serve a decode product, under its code.

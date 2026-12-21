@@ -122,6 +122,12 @@ pub(crate) fn notify_lane_waits(
     }
 }
 
+/// `pid`'s guest runs again after every task of it waited: its lanes are
+/// waited for again ([`super::frame::FramePolicy::on_guest_runs`]).
+pub(crate) fn notify_guest_runs(pid: ProcessId) {
+    broadcast(|| SchedulerItem::GuestRuns(pid));
+}
+
 pub(crate) fn notify_process_resume(pid: ProcessId) {
     broadcast(|| SchedulerItem::ProcessResume(pid));
 }
@@ -313,6 +319,8 @@ enum SchedulerItem {
     AdmissionQueued(ProcessId),
     AdmissionDequeued(ProcessId),
     ProcessResume(ProcessId),
+    /// The process's guest runs again after every task of it waited.
+    GuestRuns(ProcessId),
     /// The process waits on something the frame's firing would free (a
     /// raise of the activation rung): its lanes go out of the frame
     /// ([`super::frame::FramePolicy::on_owner_waits`]).

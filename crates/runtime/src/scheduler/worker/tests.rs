@@ -245,6 +245,7 @@ fn refused_limits() -> SchedulerLimits {
         prefill_lanes: 0,
         max_readouts: 0,
         readout_store: 0,
+        max_plane_readouts: 0,
         max_replayed_rows: 0,
         max_images: 0,
         max_patch_rows: 0,

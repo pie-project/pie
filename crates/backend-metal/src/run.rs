@@ -412,6 +412,10 @@ pub struct Run<'c> {
     /// Per value, the nodes that read it.
     readers: &'c Readers,
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The register tile's input table the precast room holds, if one does.
     table: std::cell::Cell<Option<Laid>>,
 
@@ -640,6 +644,7 @@ impl<'c> Run<'c> {
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
             readers,
+            packing_rowed: &[],
             table: std::cell::Cell::new(None),
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
@@ -1882,6 +1887,14 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// The packing tables of the trace, and what is made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub(crate) fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.packing_rowed = rowed;
+        self
+    }
+
     /// The compiled regions the walk's place indexes.
     #[must_use]
     pub(crate) fn with_regions(mut self, regions: &'c [poem_compiler::Region]) -> Self {
@@ -1996,8 +2009,8 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
-    fn voxel_seat(&self, at: usize) -> Ran<crate::inputs::VoxelHandles> {
-        self.fire.voxels.ok_or_else(|| {
+    fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
+        self.fire.voxels.as_ref().ok_or_else(|| {
             run_fault(format!(
                 "value {at} reads the voxel axis, and no lane of this fire submitted a clip"
             ))
@@ -2167,14 +2180,13 @@ impl<'c> Run<'c> {
         if self.window()?.gathered.is_some() {
             return self.compacted(id, handle);
         }
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return Ok(handle);
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -2269,7 +2281,7 @@ impl<'c> Run<'c> {
 
     /// The fire's clip slots cut to this window's clips, indexed as its grids index lanes.
     pub(crate) fn clip_slots(&self) -> Ran<Option<Tensor>> {
-        let Some(slots) = self.fire.voxels.map(|voxels| voxels.slots) else {
+        let Some(slots) = self.fire.voxels.as_ref().map(|voxels| voxels.slots) else {
             return Ok(None);
         };
         let seated = self.window()?;
@@ -2397,18 +2409,28 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            // The seat is as wide as the widest voxel input row; each is fed
-            // at its own width and element.
+            // Each voxel input its own rectangle, as wide as the widest
+            // voxel input row; each read at its own width and element.
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
                 dtype,
-                ..
-            }) => Tensor {
-                width: *width,
-                dtype: *dtype,
-                ..self.voxel_seat(at)?.payload
-            },
+            }) => {
+                let rows = (self.voxel_seat(at)?.payloads.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .ok_or_else(|| {
+                        run_fault(format!(
+                            "value {at} reads voxel input {id}, which this fire seats none of"
+                        ))
+                    })?;
+                Tensor {
+                    width: *width,
+                    dtype: *dtype,
+                    ..rows
+                }
+            }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id)?,
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupOfLane,

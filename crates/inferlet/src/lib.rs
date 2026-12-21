@@ -90,6 +90,7 @@ pub mod date;
 pub mod demux;
 pub mod guide;
 pub mod holdback;
+pub mod lane;
 pub mod mask;
 pub mod pieces;
 pub mod speculative;
@@ -104,8 +105,8 @@ pub mod vocoder;
 pub mod model {
     pub use crate::meta::{
         AudioSpace, BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind,
-        StreamShift, audio, conditions, draft_block, draft_depth, latent, meta_value, schedule,
-        text_max_tokens,
+        Solver, StreamShift, audio, conditions, draft_block, draft_depth, latent, meta_value,
+        schedule, solver, text_max_tokens,
     };
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,

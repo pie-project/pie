@@ -437,7 +437,8 @@ pub struct FireBindings {
     pub image_marks: Option<Tensor>,
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire feeds, by id.
+    pub voxels: Vec<(u32, Tensor)>,
     pub clip_lanes: Option<Tensor>,
 
     pub lane_of_row: Tensor,
@@ -749,6 +750,10 @@ pub struct Run<'c> {
     /// seated `Dim::Readouts` probe value whose row count sets the readout span.
     readout_rowed: (&'c [bool], Option<ValueId>),
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a class window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -848,6 +853,7 @@ impl<'c> Run<'c> {
             tapping: None,
             expert: &[],
             readout_rowed: (&[], None),
+            packing_rowed: &[],
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -947,6 +953,12 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn readout_rowed(mut self, held: (&'c [bool], Option<ValueId>)) -> Self {
         self.readout_rowed = held;
+        self
+    }
+
+    #[must_use]
+    pub fn packing_rowed(mut self, held: &'c [bool]) -> Self {
+        self.packing_rowed = held;
         self
     }
 
@@ -2099,18 +2111,11 @@ impl<'c> Run<'c> {
         // A selection's packing tables are indexed by group, or by the
         // selection's own lanes in packing order, never by the fire's lanes:
         // a class window's lane offset does not slice them (as the kv
-        // indptr it shares a shape with is sliced).
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices
-                        | GeomKind::GroupOfLane
-                        | GeomKind::GroupIndptr { .. }
-                        | GeomKind::LaneIndptr { .. },
-                    ..
-                })
-        ) {
+        // indptr it shares a shape with is sliced), nor what is made of them
+        // alone, row for row (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return handle;
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -2347,6 +2352,24 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether `id` is laid over the fire's token rows as a row index
+    /// names them: from the fire's first row, as `readout_rows` counts
+    /// every lane's rows, so a window that starts past it reads `id` from
+    /// the fire's first row and not its own. A gathered window's rows are
+    /// its own, and so are a readout-rowed or expert value's.
+    pub(crate) fn indexed_fire_wide(&self, id: ValueId) -> bool {
+        #[cfg(feature = "device")]
+        if self.expert_shaped(id) {
+            return false;
+        }
+        self.window().gathered.is_none()
+            && !self.readout_rowed_shaped(id)
+            && matches!(
+                &self.values[id.0 as usize].ty,
+                Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Tokens))
+            )
+    }
+
     pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
         matches!(
             &self.values[id.0 as usize].ty,
@@ -2496,9 +2519,10 @@ impl<'c> Run<'c> {
                 RuntimeInput::Grid => self.fire.grid.is_some(),
                 RuntimeInput::TokenGrid { .. } => self.fire.token_grid.is_some(),
                 RuntimeInput::Guest {
+                    id,
                     axis: poem_ir::InputAxis::Voxel,
                     ..
-                } => self.fire.voxels.is_some(),
+                } => self.fire.voxels.iter().any(|(fed, _)| fed == id),
                 RuntimeInput::RowPermutation { select } => {
                     self.fire.packings.iter().any(|(have, _)| *have == *select)
                 }
@@ -2644,19 +2668,25 @@ impl<'c> Run<'c> {
                 })
             }
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
                 dtype,
-                ..
             }) => {
-                let fed = self.fire.voxels.unwrap_or_else(|| {
-                    panic!("value {at} reads this fire's voxel input, which no lane of it fed")
-                });
+                let fed = (self.fire.voxels.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "value {at} reads this fire's voxel input {id}, which no lane of it \
+                             fed"
+                        )
+                    });
                 assert_eq!(
                     (fed.width, fed.dtype),
                     (*width, *dtype),
-                    "value {at} reads a {width}-wide {dtype:?} voxel input and this fire fed \
-                     another: the clips ran in another class",
+                    "value {at} reads voxel input {id} as {width}-wide {dtype:?} and this fire \
+                     staged it otherwise",
                 );
                 fed
             }

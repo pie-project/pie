@@ -493,6 +493,9 @@ pub enum RowCount {
     Exact(u32),
     /// The fewest rows, a multiple of this, that hold the guest's own.
     Multiple(u32),
+    /// A voxel input's clips: at most this many voxels a lane, the most
+    /// the program serves (a clip past them is refused by the input's name).
+    Most(u32),
     /// A voxel input's clips' patches and `rows` rows after them, which the
     /// program makes from their index (a class token, registers); exactly
     /// `patches` patches where it states them (a fixed position table).

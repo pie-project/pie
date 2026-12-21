@@ -130,6 +130,19 @@ pub fn embed_vocab_shard(
     )
 }
 
+/// Which of the 1, 2, 4 and 8-byte instances of a kernel that only moves
+/// elements moves `dtype`'s: their bits, whatever they mean. A packed
+/// element (under a byte, or a block's) is refused by name.
+fn moved(op: &'static str, dtype: Dtype) -> Result<usize, Error> {
+    match dtype.elem().map(|_| dtype.bits()) {
+        Some(8) => Ok(0),
+        Some(16) => Ok(1),
+        Some(32) => Ok(2),
+        Some(64) => Ok(3),
+        _ => Err(Error::DtypeUnsupported { op, dtype }),
+    }
+}
+
 /// The row-table arguments of `embed.metal`: the address table, its rows a
 /// block (0: the contiguous table), the hit counters and whether to count.
 fn row_args(
@@ -350,10 +363,13 @@ pub fn split_rows(
     right: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_rows";
-    let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "split_rows_bfloat16",
-        F32 => "split_rows_float32",
-    });
+    // A cut moves its elements' bits, whatever they mean.
+    let entry = [
+        "split_rows_b8",
+        "split_rows_b16",
+        "split_rows_b32",
+        "split_rows_b64",
+    ][moved(OP, x.dtype)?];
     // Either half may be empty, the row it cuts not.
     nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(
@@ -421,10 +437,12 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
 
 pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
-    let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "select_slice_bfloat16",
-        F32 => "select_slice_float32",
-    });
+    let entry = [
+        "select_slice_b8",
+        "select_slice_b16",
+        "select_slice_b32",
+        "select_slice_b64",
+    ][moved(OP, x.dtype)?];
     nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,

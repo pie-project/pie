@@ -786,11 +786,17 @@ impl Session {
                     return;
                 }
 
+                let mut file = Bytes::from(buffer);
                 if let Some(sender) = self.file_waiters.remove(&process_id) {
-                    let _ = sender.send(Bytes::from(buffer));
-                } else {
-                    tracing::warn!("TransferFile: no waiter for process {}", process_id);
+                    match sender.send(file) {
+                        Ok(()) => return,
+                        Err(back) => file = back,
+                    }
                 }
+                self.pending_files
+                    .entry(process_id)
+                    .or_default()
+                    .push_back(file);
             }
         }
     }
