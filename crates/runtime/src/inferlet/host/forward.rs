@@ -432,6 +432,7 @@ async fn materialize_channel(
     this: Resource<Channel>,
     mode: ChannelReadMode,
 ) -> Anyhow<Result<Vec<u8>, String>> {
+    let waits = accessor.with(|mut access| access.get().guest_waits());
     let mut settle_ready_take = true;
     loop {
         let state = accessor
@@ -447,7 +448,7 @@ async fn materialize_channel(
                 })?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires), false);
+                        crate::pipeline::fire::tell_front_awaited(Some(&fires), &waits, false);
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -473,7 +474,7 @@ async fn materialize_channel(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), false);
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &waits, false);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {
@@ -501,7 +502,11 @@ pub(crate) async fn materialize_channel_blocking(
                 let state = poll_channel(ctx, &this, mode, true, settle_ready_take)?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires), true);
+                        crate::pipeline::fire::tell_front_awaited(
+                            Some(&fires),
+                            &ctx.guest_waits(),
+                            true,
+                        );
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -525,7 +530,7 @@ pub(crate) async fn materialize_channel_blocking(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), true);
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &ctx.guest_waits(), true);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {

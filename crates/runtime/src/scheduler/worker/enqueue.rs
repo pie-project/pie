@@ -154,6 +154,9 @@ impl BatchScheduler {
             SchedulerItem::ProcessResume(pid) => {
                 frame_policy.on_process_resume(pid);
             }
+            SchedulerItem::GuestRuns(pid) => {
+                frame_policy.on_guest_runs(pid);
+            }
             SchedulerItem::OwnerWaits(pid) => {
                 frame_policy.on_owner_waits(pid);
             }

@@ -69,6 +69,8 @@ pub struct ProcessCtx {
     serve_opened: bool,
     /// Whether the opened body stream was finished whole.
     serve_finished: bool,
+    /// The fires its guest waits on ([`super::idle::idling`]).
+    guest_waits: super::idle::GuestWaits,
 }
 
 /// How a process's working sets key what they share.
@@ -289,6 +291,7 @@ impl ProcessCtx {
             serve_sink: None,
             serve_opened: false,
             serve_finished: false,
+            guest_waits: super::idle::GuestWaits::default(),
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),
@@ -301,6 +304,11 @@ impl ProcessCtx {
 
     pub fn id(&self) -> ProcessId {
         self.id
+    }
+
+    /// The fires its guest waits on, told as it reads them.
+    pub(crate) fn guest_waits(&self) -> super::idle::GuestWaits {
+        self.guest_waits.clone()
     }
 
     /// What the guest last wrote to stderr; `None` if nothing.

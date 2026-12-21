@@ -639,23 +639,23 @@ impl PendingOp {
         }
     }
 
-    /// Tells the scheduler that the process waits on this fire's output:
-    /// until it settles, its lane submits nothing, and no frame waits on it;
-    /// nor on its process's idle lanes, where its whole guest waits
-    /// (`suspended`).
-    pub(crate) fn tell_awaited(&self, suspended: bool) {
+    /// Tells the scheduler, through its guest's `waits`, that the process
+    /// waits on this fire's output: until it settles, its lane submits
+    /// nothing, and no frame waits on it; nor on its process's idle lanes,
+    /// where its whole guest waits (`suspended`, or every task of it
+    /// waiting: [`crate::inferlet::process::GuestWaits`]).
+    pub(crate) fn tell_awaited(
+        &self,
+        waits: &crate::inferlet::process::GuestWaits,
+        suspended: bool,
+    ) {
         match self {
             PendingOp::Fire(PendingFire {
                 completion,
                 engine,
                 lane: Some(lane),
                 ..
-            }) => crate::scheduler::worker::notify_lane_waits(
-                *engine,
-                *lane,
-                completion.clone(),
-                suspended,
-            ),
+            }) => waits.tell(*engine, *lane, completion, suspended),
             PendingOp::Fire(_) => {}
         }
     }
