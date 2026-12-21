@@ -420,6 +420,16 @@ async fn generate(
     // Each picture a clip of one frame, beside its prompt's `context` lane.
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
+    let vae = lane("vae.decode", "latents")?;
+    // A size past the latents a reading states it reads a lane is the
+    // request's to fix: a 400 naming both, before any pass.
+    for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
+        for input in decl.inputs.iter().filter(|i| i.name == "latents") {
+            if let Some(model::RowCount::Most(most)) = input.rows {
+                images::voxels_fit(reading, n, most)?;
+            }
+        }
+    }
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
     }
@@ -543,7 +553,6 @@ async fn generate(
         .map(|item| item[1].ok_or("a picture's latent"))
         .collect::<std::result::Result<_, _>>()?;
 
-    let vae = lane("vae.decode", "latents")?;
     // The decoder's pixels are RGB, then any channel it reads out past them
     // (an alpha), which a picture here leaves out.
     let colours = (vae.outputs.iter().find(|o| o.name == "pixels")).map_or(0, |o| o.width);
