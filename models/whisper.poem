@@ -176,7 +176,9 @@ def mel_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.bf16, "voxel", c.mel_bins)
+        # A fire reads one 30-second window's frames: the stem's stride-2
+        # conv halves them to the encoder's `max_src` positions.
+        x = arm.input("mel", dtype.bf16, "voxel", c.mel_bins, rows = most(2 * c.max_src))
         x, grid = s.conv1(x, grid, s_conv1)
         x = ops.elemwise.gelu(x, False)
         x, grid = s.conv2(x, grid, s_conv2)
