@@ -213,6 +213,7 @@ fn serve(fixture: &Fixture, mode: Mode, pool: (u64, Option<u32>)) -> (Vec<Vec<f3
                 staging: Vec::new(),
                 resident,
                 held,
+                ..WeightResidency::default()
             })
             .expect("the residency lands");
         assert_eq!(shell.weight_atoms().0, count, "{mode:?}: the blocks named");
@@ -301,6 +302,7 @@ fn serve(fixture: &Fixture, mode: Mode, pool: (u64, Option<u32>)) -> (Vec<Vec<f3
                     staging: Vec::new(),
                     resident: moved,
                     held: true,
+                    ..WeightResidency::default()
                 })
                 .is_err(),
             "a held block named a new slot after its table went"
@@ -311,6 +313,7 @@ fn serve(fixture: &Fixture, mode: Mode, pool: (u64, Option<u32>)) -> (Vec<Vec<f3
                     staging: Vec::new(),
                     resident: all,
                     held: false,
+                    ..WeightResidency::default()
                 })
                 .is_err(),
             "a set that is not held after a held one"
@@ -325,6 +328,7 @@ fn serve(fixture: &Fixture, mode: Mode, pool: (u64, Option<u32>)) -> (Vec<Vec<f3
                 staging: Vec::new(),
                 resident: seat_named,
                 held: false,
+                ..WeightResidency::default()
             })
             .expect("the residency lands");
         let seated = Seated {
@@ -843,6 +847,7 @@ fn a_ring_beside_a_table_held_whole_keeps_no_copy_of_the_table() {
             staging: Vec::new(),
             resident: seated,
             held: true,
+            ..WeightResidency::default()
         })
         .expect("the held set lands");
     let after = allocated();
@@ -907,6 +912,7 @@ fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
         staging,
         resident: Vec::new(),
         held: true,
+        ..WeightResidency::default()
     };
     ringed
         .weight_residency(&lend(staging.clone()))

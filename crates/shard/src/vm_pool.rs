@@ -275,6 +275,7 @@ pub struct VmPool {
     adapter_shape: Option<ShapeMeta>,
     table: ChunkTable,
     reserved_chunks: BTreeSet<u32>,
+    fixed_weight_chunks: u64,
     /// The chunks lent to the engine's own weight caches (shapes it fills
     /// itself, `WeightShape::lendable`), by the shape each is lent to. Not
     /// reserved: kv counts them as room, and takes them back when no free
@@ -391,6 +392,7 @@ impl VmPool {
             adapter_shape: None,
             table: ChunkTable::default(),
             reserved_chunks: BTreeSet::new(),
+            fixed_weight_chunks: 0,
             lent: BTreeMap::new(),
             rings: Vec::new(),
             weight_residency: None,
@@ -734,6 +736,7 @@ impl VmPool {
 
         self.table = initial_table.unwrap_or_else(|| ChunkTable::identity(facts.total_chunks));
         self.reserved_chunks.clear();
+        self.fixed_weight_chunks = 0;
         for run in &facts.reserved {
             self.reserved_chunks
                 .extend(run.first..run.first.saturating_add(run.chunks));
@@ -828,6 +831,7 @@ impl VmPool {
             held,
             ..WeightResidency::default()
         };
+        let reserved_before_weights = self.reserved_chunks.len();
 
         for w in &weights {
             let spc = w.slots_per_chunk.max(1);
@@ -884,10 +888,14 @@ impl VmPool {
                 residency.staging.push((w.id, staging));
             }
         }
+        self.fixed_weight_chunks = (self.reserved_chunks.len() - reserved_before_weights) as u64;
         if !rings.is_empty() {
             self.rings = rings;
             self.lend_to_rings(engine, None)?;
             residency.staging.extend(self.ring_staging());
+        }
+        residency.backed_chunks = Some(self.fixed_weight_chunks + self.lent.len() as u64);
+        if !self.rings.is_empty() {
             self.weight_residency = Some(residency.clone());
         }
 
@@ -1039,6 +1047,7 @@ impl VmPool {
             .staging
             .retain(|(id, _)| !staging.iter().any(|(ring, _)| ring == id));
         residency.staging.extend(staging);
+        residency.backed_chunks = Some(self.fixed_weight_chunks + self.lent.len() as u64);
         engine.set_weight_residency(&residency)?;
         self.weight_residency = Some(residency);
         Ok(())
@@ -5261,6 +5270,24 @@ mod tests {
                 available: 0,
             })
         ));
+    }
+
+    #[test]
+    fn weight_backing_counts_chunks_across_lends_and_returns() {
+        let (mut pool, mut eng) = lending_pool();
+        let mut fixed = pool.facts.weights[0].clone();
+        fixed.id = ShapeId(11);
+        fixed.lendable = 0;
+        fixed.count = 3;
+        pool.facts.weights.push(fixed);
+
+        pool.boot_weights(&mut eng).unwrap();
+        assert_eq!(eng.residencies.last().unwrap().backed_chunks, Some(17));
+        pool.cap_weight_loan(&mut eng, Some(3 * 1024)).unwrap();
+        assert_eq!(eng.residencies.last().unwrap().backed_chunks, Some(5));
+        let returned = *pool.lent.keys().next().unwrap();
+        pool.return_lent(&mut eng, &[returned]).unwrap();
+        assert_eq!(eng.residencies.last().unwrap().backed_chunks, Some(4));
     }
 
     #[test]

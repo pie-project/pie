@@ -3144,6 +3144,7 @@ fn served_rows(fixture: &Fixture, cache: &Path, rows: Rows) -> (Vec<(u64, u32)>,
                 staging: Vec::new(),
                 resident,
                 held: false,
+                ..WeightResidency::default()
             })
             .expect("the blocks are cached");
     }
@@ -3341,6 +3342,7 @@ fn served_experts_as(fixture: &Fixture, cache: &Path, rows: Rows, told: bool) ->
                 // A set that holds every expert is a deployment's that
                 // streams nothing.
                 held: rows == Rows::Cached,
+                ..WeightResidency::default()
             })
             .expect("the experts are cached");
     }

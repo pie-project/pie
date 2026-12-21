@@ -120,6 +120,9 @@ pub struct WeightResidency {
     /// never followed by one that names fewer atoms.
     #[serde(default)]
     pub held: bool,
+    /// Backed chunks assigned to weights by the pool, with each chunk counted once.
+    #[serde(default)]
+    pub backed_chunks: Option<u64>,
 }
 
 /// How often fires read each atom since the engine last said, misses

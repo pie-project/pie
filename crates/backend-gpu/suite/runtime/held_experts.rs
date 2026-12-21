@@ -207,6 +207,7 @@ fn a_held_load_whose_experts_overflow_its_pool_serves_what_the_runtime_places() 
             staging: Vec::new(),
             resident,
             held: false,
+            ..engine::chunk::WeightResidency::default()
         })
         .expect("the experts land where the runtime placed them");
     let from_slots = serve(&mut shell, &fixture.trace);
