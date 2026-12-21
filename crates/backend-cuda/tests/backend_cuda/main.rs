@@ -102,6 +102,7 @@ mod a_two_sided_window_bounds_the_keys_ahead;
 mod a_verify_lands_what_the_point_rule_reads;
 mod a_walk_lays_the_side_streams_a_fire_of_its_bucket_forks_onto;
 mod a_weight_wider_than_the_compute_dtype_is_refused_by_name;
+mod a_weighted_gather_answers_the_host;
 mod a_wide_class_attends_every_key_without_a_mask;
 #[cfg(feature = "cuda")]
 mod a_window_of_tokens_holds_their_routed_rows;
