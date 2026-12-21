@@ -22,6 +22,7 @@ poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 poem-exec = { package = "pie-poem-exec", path = "../poem-exec" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
 poem-loop = { path = "../poem-loop" }
+rayon = "1.12"
 state = { path = "../state" }
 tracing = "0.1"
 ztensor = { workspace = true }
