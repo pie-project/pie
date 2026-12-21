@@ -29,26 +29,31 @@ def read_tf(b, tf, pfx):
         b.read(layer.fc2, lp + "mlp.fc2.weight")
         b.read(layer.mlp_scale, lp + "mlp_layer_scale.scale")
 
-def read_codebooks(b, codes, books, c):
-    """Each codebook its `embed_sum` over its `cluster_usage`, stacked."""
+def read_codebooks(b, q, books, c):
+    """Each codebook its `embed_sum` over its `cluster_usage`, and each
+    code's squared norm of its row as held."""
     # Derived from running statistics (kept f32 by the release), the table
     # is no weight stored at a dtype: it holds its group's precision, so the
     # survey of stored
     # dtypes does not note it.
     if not b.reads_weights:
         return
-    parts = []
+    f32 = encoding(dtype.f32)
     for k, stem in enumerate(books):
         usage = stem + ".cluster_usage"
         inv_name = "mimi.usage.{}".format(k)
         code_name = "mimi.codes.{}".format(k)
         b.push(tensor(inv_name, src(usage).transmute([c.codebook_size, 1], stored(usage)).unary("recip"), stored(usage), shape = [c.codebook_size, 1], internal = True))
         b.push(tensor(code_name, src(stem + ".embed_sum").scale_by(out(inv_name)), stored(usage), shape = [c.codebook_size, c.codebook_dim], internal = True))
-        parts.append(out(code_name))
-    want = encoding(codes.dtype)
-    books_at = stored(books[0] + ".cluster_usage")
-    joined = concat(0, parts)
-    b.push(tensor(codes.name, joined if books_at == want else joined.cast(want), want, shape = codes.shape))
+        book = q.books[k]
+        want = encoding(book.dtype)
+        held = out(code_name)
+        b.push(tensor(book.name, held if stored(usage) == want else held.cast(want), want, shape = book.shape))
+        rows, squares, norms = ["mimi.{}.{}".format(n, k) for n in ["rows", "squares", "norms"]]
+        b.push(tensor(rows, out(book.name).cast(f32), f32, shape = book.shape, internal = True))
+        b.push(tensor(squares, out(rows).unary("square"), f32, shape = book.shape, internal = True))
+        b.push(tensor(norms, out(squares).sum([1]), f32, shape = [c.codebook_size, 1], internal = True))
+        b.push(tensor(q.norms[k].name, out(norms).transmute([c.codebook_size], f32), f32, shape = q.norms[k].shape))
 
 def read_hf(b, s, c):
     """Transformers' `MimiModel`."""
@@ -80,7 +85,7 @@ def read_hf(b, s, c):
     )
     books = [sem + "layers.{}.codebook".format(k) for k in range(c.semantic_books)]
     books += [ac + "layers.{}.codebook".format(k) for k in range(c.acoustic_books)]
-    read_codebooks(b, q.codes, books, c)
+    read_codebooks(b, q, books, c)
 
     up_w = "upsample.conv.weight"
     r = c.down_stride

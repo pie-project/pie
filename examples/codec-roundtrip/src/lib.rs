@@ -5,9 +5,8 @@
 //! - `audio.encode`: the clip (a voxel run of samples) to encoder frames;
 //! - `encode.transformer`: those frames through its transformer;
 //! - `audio.downsample`: to the code frames;
-//! - `quantize.encode`: each code frame's projection into each quantizer
-//!   group's space, which the residual search here quantizes against the
-//!   codebooks (`quantize.decode`'s `codebook` rows);
+//! - `quantize.encode`: each code frame's codes, every book's, each group's
+//!   books searched in turn over what the books before left (`codes`);
 //! - `quantize.decode`: each code's row projected out, a frame's summed;
 //! - `audio.upsample`, `decode.transformer`, `audio.decode`: back to samples.
 //!
@@ -231,6 +230,22 @@ impl Lane {
     }
 }
 
+/// Each of `rows` frames' codes, `[frame][book]` within each book: the
+/// `quantize.encode` lane's `codes` of the code frames `x`.
+async fn quantize(lane: &Lane, x: &Channel, rows: u32, pipe: &Pipeline) -> Result<Vec<Vec<u32>>> {
+    let books = lane.width("codes")?;
+    let pass = lane.pass()?;
+    pass.input(0, &lane.input()?.name, x)?;
+    let out = Channel::new([rows, books], dtype::i32);
+    pass.epilogue(move || out.put(intrinsics::output_rows(0, "codes", rows)));
+    pass.submit(pipe).context("the `quantize.encode` pass")?;
+    let codes = out.take_host::<Vec<i32>>().await?;
+    Ok(codes
+        .chunks_exact(books as usize)
+        .map(|frame| frame.iter().map(|&c| c as u32).collect())
+        .collect())
+}
+
 /// `rows` rows of `width` as a voxel run along time.
 fn run_of(rows: &[f32], width: u32) -> Channel {
     let t = rows.len() as u32 / width;
@@ -261,39 +276,6 @@ async fn lookup(
         all.extend(out.take_host::<Vec<f32>>().await?);
     }
     Ok(all)
-}
-
-/// Each row of `x` (`[rows][dim]`) quantized by the residual search over
-/// `books` codebooks (`[book][code][dim]` from `book0`): `[row][book]`.
-fn search(x: &[f32], dim: usize, table: &[f32], size: usize, books: usize) -> Vec<Vec<u32>> {
-    let norms: Vec<f32> = table
-        .chunks_exact(dim)
-        .map(|c| c.iter().map(|v| v * v).sum())
-        .collect();
-    x.chunks_exact(dim)
-        .map(|row| {
-            let mut residual = row.to_vec();
-            (0..books)
-                .map(|b| {
-                    let mut best = (0usize, f32::INFINITY);
-                    for code in 0..size {
-                        let at = b * size + code;
-                        let c = &table[at * dim..(at + 1) * dim];
-                        let dot: f32 = residual.iter().zip(c).map(|(r, v)| r * v).sum();
-                        let d = norms[at] - 2.0 * dot;
-                        if d < best.1 {
-                            best = (code, d);
-                        }
-                    }
-                    let at = b * size + best.0;
-                    for (r, v) in residual.iter_mut().zip(&table[at * dim..(at + 1) * dim]) {
-                        *r -= v;
-                    }
-                    best.0 as u32
-                })
-                .collect()
-        })
-        .collect()
 }
 
 #[inferlet::main]
@@ -342,48 +324,31 @@ async fn main(input: Input) -> Result<Output> {
         .await?;
     let t = frames as u32;
     let h = down.run(&run_of(&h, hidden), t, &pipe).await?;
-    let proj = q_enc
-        .run(&Channel::from_shaped([t, hidden], h.as_slice()), t, &pipe)
-        .await?;
-
-    // Each group's codebooks, and each frame's codes, group after group.
-    let dim = q_dec.width("codebook")? as usize;
-    let groups = cb.groups.len();
-    if proj.len() != frames * groups * dim {
+    let found = quantize(
+        &q_enc,
+        &Channel::from_shaped([t, hidden], h.as_slice()),
+        t,
+        &pipe,
+    )
+    .await?;
+    if found.iter().any(|frame| frame.len() != total) {
         return Err(format!(
-            "`quantize.encode` projects {} values a frame, not {groups} groups of {dim}",
-            proj.len() / frames
+            "`quantize.encode` codes a frame other than by {total} books"
         ));
     }
-    let mut codes: Vec<Vec<u32>> = vec![Vec::new(); frames];
-    let mut first = 0;
-    for (g, &books) in cb.groups.iter().enumerate() {
-        let books = books.min(keep.saturating_sub(first));
-        if books == 0 {
-            break;
-        }
-        let tokens: Vec<u32> = (first * cb.size..(first + books) * cb.size)
-            .map(|t| t as u32)
-            .collect();
-        let table = lookup(&q_dec, &tokens, "codebook", &pipe).await?;
-        let x: Vec<f32> = proj
-            .chunks_exact(groups * dim)
-            .flat_map(|row| row[g * dim..(g + 1) * dim].to_vec())
-            .collect();
-        for (frame, found) in codes
-            .iter_mut()
-            .zip(search(&x, dim, &table, cb.size, books))
-        {
-            frame.extend(
-                found
-                    .into_iter()
-                    .enumerate()
-                    .map(|(b, c)| c + ((first + b) * cb.size) as u32),
-            );
-        }
-        first += cb.groups[g];
-    }
+    // A frame's first `keep` codes, each its book's own.
+    let codes: Vec<Vec<u32>> = found
+        .iter()
+        .map(|frame| {
+            frame[..keep]
+                .iter()
+                .enumerate()
+                .map(|(b, &c)| c + (b * cb.size) as u32)
+                .collect()
+        })
+        .collect();
 
+    let groups = cb.groups.len();
     // Each frame's codes projected out, each summed into its group's block.
     let flat: Vec<u32> = codes.iter().flatten().copied().collect();
     let rows = lookup(&q_dec, &flat, "hidden", &pipe).await?;
