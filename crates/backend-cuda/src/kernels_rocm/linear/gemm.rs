@@ -314,10 +314,16 @@ pub fn act_x_wt(
     bias: Option<Tensor>,
     y: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    // The product reads both operands bf16, as the CUDA twin does: a weight
+    // The product reads both operands at the activation's width, bf16 or f16,
+    // as the CUDA twin does, and an f16 one lands f16: a weight or result
     // held at another width is refused by name, never read at this one.
-    dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    let half = dtype_dispatch!(op, act.dtype, { Bf16 => false, F16 => true });
+    if half {
+        dtype_dispatch!(op, w.dtype, { F16 => () });
+        dtype_dispatch!(op, y.dtype, { F16 => () });
+    } else {
+        dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    }
     debug_assert_eq!(
         act.rows, y.rows,
         "the activation's rows are the rows the result lands"
@@ -331,6 +337,13 @@ pub fn act_x_wt(
 
     #[cfg(feature = "rocm")]
     {
+        if half {
+            dense::act_x_wt_f16(ctx, op, act.ptr, w.ptr, y.ptr, m, n, k)?;
+            return match bias {
+                Some(bias) => crate::kernels_cuda::elemwise::pointwise::add_bias(ctx, bias, y),
+                None => Ok(()),
+            };
+        }
         // The gemv folds a bf16 bias into its store; any other tactic leaves it
         // to the add.
         let folded = bias
@@ -346,43 +359,7 @@ pub fn act_x_wt(
     }
     #[cfg(not(feature = "rocm"))]
     {
-        let _ = (ctx, w, bias, m, n, k);
+        let _ = (ctx, w, bias, m, n, k, half);
         Err(crate::kernels_cuda::jit::runtimeless(op))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::act_x_wt;
-    use crate::kernels_cuda::error::Error;
-    use crate::kernels_cuda::jit::Ctx;
-    use crate::kernels_cuda::tensor::Tensor;
-    use dtype::Dtype;
-
-    /// ROCm has no verified f16 product: an f16 projection is refused by the
-    /// op's name before anything is enqueued (the plan a load compiles
-    /// fails there), never run through the bf16 one.
-    #[test]
-    #[allow(unsafe_code)]
-    fn an_f16_product_is_refused_by_name() {
-        // SAFETY: the refusal comes before any fire, so the null stream is
-        // never handed to the runtime.
-        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
-        let act = Tensor::new(0, 4, 32, Dtype::F16);
-        let w = Tensor::new(0, 16, 32, Dtype::F16);
-        let mut y = Tensor::new(0, 4, 16, Dtype::F16);
-        let refused = act_x_wt(&ctx, "linear.matmul", act, w, None, &mut y)
-            .expect_err("an f16 product is refused");
-        assert!(
-            matches!(
-                refused,
-                Error::DtypeUnsupported {
-                    op: "linear.matmul",
-                    dtype: Dtype::F16
-                }
-            ),
-            "{refused}"
-        );
-        assert_eq!(refused.to_string(), "`linear.matmul` has no F16 kernel");
     }
 }

@@ -361,6 +361,47 @@ pub(crate) fn act_x_wt(
     Ok(false)
 }
 
+/// `y = act · wᵀ` over f16 operands landing f16, one rocBLAS call as torch
+/// runs a half product on ROCm (`at::cuda::blas::gemm<at::Half>`:
+/// `rocblas_gemm_ex` over `rocblas_datatype_f16_r` with an f32 compute
+/// type): the products summed in f32 and rounded to f16 once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn act_x_wt_f16(
+    ctx: &Ctx,
+    op: &'static str,
+    act: u64,
+    w: u64,
+    y: u64,
+    m: i32,
+    n: i32,
+    k: i32,
+) -> Result<(), Error> {
+    if m <= 0 || n <= 0 || k <= 0 {
+        return Ok(());
+    }
+    let handle = ctx.blas(op)?;
+    // Row-major `y[m, n] = act[m, k] · w[n, k]ᵀ`, column-major as in
+    // [`act_x_wt`].
+    // SAFETY: the context's handle is live; the three planes are device
+    // ranges the caller sized at [n, k], [m, k] and [m, n].
+    unsafe {
+        blas::bind(handle, ctx.stream())?;
+        blas::gemm(
+            handle,
+            sys::BLAS_OP_T,
+            sys::BLAS_OP_N,
+            n,
+            m,
+            k,
+            Operand::new(w, sys::BLAS_F16, k),
+            Operand::new(act, sys::BLAS_F16, k),
+            Operand::new(y, sys::BLAS_F16, n),
+            &mut ctx.blas_workspace(op),
+        )
+    }
+    .map_err(|why| refuse(op, format!("{why} at M={m} N={n} K={k}")))
+}
+
 /// `y = act · wᵀ` over bf16 operands landing f32: the skinny kernel for a
 /// decode's few rows, hipBLASLt above them, rocBLAS where hipBLASLt offers
 /// nothing.
