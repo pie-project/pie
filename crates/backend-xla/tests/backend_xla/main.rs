@@ -2,6 +2,7 @@
 
 mod a_batched_decode_answers_what_each_lane_answers_alone;
 mod a_beam_step_matches_the_host_replay;
+mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_guest_reading_no_plane_is_refused_at_registration;
 mod a_readout_lands_in_one_plane_shape;
 mod a_registered_channel_carries_one_cell_across_its_instances;

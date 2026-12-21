@@ -106,6 +106,7 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
 }
 
 // Packed row csr[g] of `x` for the row's lane's group `g`, zeros where the group packs none.
+// `csr` counts fire rows, so `x` is read fire-wide, whatever window `y`'s rows are run in.
 [[kernel]] void group_first(
     const device float* x             [[buffer(0)]],
     const device int* csr             [[buffer(1)]],
@@ -113,10 +114,9 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
     const device int* lanes           [[buffer(3)]],
     device float* y                   [[buffer(4)]],
     const constant int& width         [[buffer(5)]],
-    const constant int& x_rows        [[buffer(6)]],
-    const constant int& lane_count    [[buffer(7)]],
-    const constant int& group_count   [[buffer(8)]],
-    const constant int& rows          [[buffer(9)]],
+    const constant int& lane_count    [[buffer(6)]],
+    const constant int& group_count   [[buffer(7)]],
+    const constant int& rows          [[buffer(8)]],
     uint gid                          [[thread_position_in_grid]]) {
   const int row = int(gid);
   if (row >= rows) return;
@@ -125,7 +125,7 @@ inline int conv_axis(int n, int k, int s, int front, int back, thread bool& ok) 
   const int at = (g >= 0 && g < group_count && csr[g + 1] > csr[g]) ? csr[g] : -1;
   device float* o = y + size_t(width) * size_t(row);
   for (int c = 0; c < width; ++c) {
-    o[c] = (at >= 0 && at < x_rows) ? x[size_t(width) * size_t(at) + size_t(c)] : 0.0f;
+    o[c] = at >= 0 ? x[size_t(width) * size_t(at) + size_t(c)] : 0.0f;
   }
 }
 

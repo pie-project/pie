@@ -202,7 +202,6 @@ pub fn group_first(
             lanes.arg(),
             y.arg_mut(),
             stated(OP, y.width)?.arg(),
-            stated(OP, x.rows)?.arg(),
             stated(OP, groups.rows)?.arg(),
             stated(OP, csr.rows - 1)?.arg(),
             stated(OP, y.rows)?.arg(),
