@@ -245,6 +245,7 @@ pub(crate) fn act_x_wt(
         let status = gemm_ex(
             handle,
             call,
+            BF16,
             cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         );
         // SAFETY: as above.
@@ -305,6 +306,7 @@ pub(crate) fn act_x_wt(
     let status = gemm_ex(
         handle,
         call,
+        BF16,
         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     );
     if status != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
@@ -814,7 +816,18 @@ fn size_unfused_leg(
 /// The plane an anchored region's unfused leg lands its products in.
 const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
 
-fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublasStatus_t {
+/// How a product's operands and its result are stored: `(a and b, c)`.
+type Planes = (cudaDataType, cudaDataType);
+
+/// bf16 operands landing bf16.
+const BF16: Planes = (cudaDataType::CUDA_R_16BF, cudaDataType::CUDA_R_16BF);
+
+fn gemm_ex(
+    handle: cublasHandle_t,
+    call: Call,
+    (ab, c): Planes,
+    algo: cublasGemmAlgo_t,
+) -> cublasStatus_t {
     let alpha = 1.0f32;
     let beta = 0.0f32;
     if crate::kernels_cuda::sizing::active() {
@@ -825,8 +838,8 @@ fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublas
         // SAFETY: `handle` is a live cuBLAS handle (a `Ctx`'s, or the arena's
         // borrowed one) and `alpha`/`beta` are host f32 locals, as the default
         // pointer mode and the 32F compute type take. `call` names an `m x k`
-        // act, an `n x k` weight and an `m x n` y, all bf16: the caller's
-        // tensors, or the arena's slabs allocated at those sizes.
+        // act, an `n x k` weight stored `ab` and an `m x n` y stored `c`: the
+        // caller's tensors, or the arena's slabs allocated at those sizes.
         unsafe {
             cublasGemmEx(
                 handle,
@@ -837,14 +850,14 @@ fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublas
                 call.k,
                 std::ptr::from_ref(&alpha).cast(),
                 dev(call.w),
-                cudaDataType::CUDA_R_16BF,
+                ab,
                 call.k,
                 dev(call.act),
-                cudaDataType::CUDA_R_16BF,
+                ab,
                 call.k,
                 std::ptr::from_ref(&beta).cast(),
                 dev_mut(call.y),
-                cudaDataType::CUDA_R_16BF,
+                c,
                 call.n,
                 cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 algo,
@@ -867,7 +880,12 @@ pub(crate) fn act_x_wt_f32(
 ) -> Result<(), Error> {
     let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
     let call = Call { act, w, y, m, n, k };
-    let status = gemm_ex_f32(handle, call);
+    let status = gemm_ex(
+        handle,
+        call,
+        (cudaDataType::CUDA_R_16BF, cudaDataType::CUDA_R_32F),
+        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+    );
     if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
         Ok(())
     } else {
@@ -878,41 +896,51 @@ pub(crate) fn act_x_wt_f32(
     }
 }
 
-/// `call`'s product landing f32 (`call.y` an `m x n` f32 plane) on
-/// `handle`'s stream: an anchored region's products where it reads them as
-/// they are summed.
-fn gemm_ex_f32(handle: cublasHandle_t, call: Call) -> cublasStatus_t {
-    let (alpha, beta) = (1.0f32, 0.0f32);
-    if crate::kernels_cuda::sizing::active() {
-        // A size-only walk (`crate::kernels_cuda::sizing`) runs no product.
-        crate::kernels_cuda::sizing::counted();
-        cublasStatus_t::CUBLAS_STATUS_SUCCESS
+/// `y = act . w^T` over f16 operands landing f16, one cuBLAS call as torch
+/// runs a half product (`at::cuda::blas::gemm<at::Half>`: `cublasGemmEx` on
+/// `CUDA_R_16F` planes, `CUBLAS_COMPUTE_32F`, `CUBLAS_GEMM_DEFAULT_TENSOR_OP`).
+/// Its products sum in f32 and land rounded to f16 once; the handle takes
+/// the default math mode for it, as torch's default
+/// `allow_fp16_reduced_precision_reduction = True` leaves it (a split's
+/// partials may then sum in f16), and is set back at once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn act_x_wt_f16(
+    ctx: &Ctx,
+    op: &'static str,
+    act: u64,
+    w: u64,
+    y: u64,
+    m: i32,
+    n: i32,
+    k: i32,
+) -> Result<(), Error> {
+    use cudarc::cublas::sys::{cublasMath_t, cublasSetMathMode};
+    if m <= 0 || n <= 0 || k <= 0 {
+        return Ok(());
+    }
+    let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
+    // SAFETY: `handle` is this context's live cuBLAS handle.
+    unsafe { cublasSetMathMode(handle, cublasMath_t::CUBLAS_DEFAULT_MATH) };
+    let status = gemm_ex(
+        handle,
+        Call { act, w, y, m, n, k },
+        (cudaDataType::CUDA_R_16F, cudaDataType::CUDA_R_16F),
+        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    );
+    // SAFETY: as above.
+    unsafe {
+        cublasSetMathMode(
+            handle,
+            cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+        )
+    };
+    if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        Ok(())
     } else {
-        // SAFETY: `handle` is a live cuBLAS handle bound to the caller's stream;
-        // the operands are device rows of the call's extents.
-        unsafe {
-            cublasGemmEx(
-                handle,
-                cublasOperation_t::CUBLAS_OP_T,
-                cublasOperation_t::CUBLAS_OP_N,
-                call.n,
-                call.m,
-                call.k,
-                std::ptr::from_ref(&alpha).cast(),
-                dev(call.w),
-                cudaDataType::CUDA_R_16BF,
-                call.k,
-                dev(call.act),
-                cudaDataType::CUDA_R_16BF,
-                call.k,
-                std::ptr::from_ref(&beta).cast(),
-                dev_mut(call.y),
-                cudaDataType::CUDA_R_32F,
-                call.n,
-                cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )
-        }
+        Err(refuse(
+            op,
+            format!("`cublasGemmEx` answered {status:?} at M={m} N={n} K={k}"),
+        ))
     }
 }
 

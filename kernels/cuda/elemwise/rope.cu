@@ -8,10 +8,11 @@ namespace pie::elemwise {
 template <class T>
 using Elem = ::pie::Elem<T>;
 
-template <bool kWriteKv, bool kHnd>
+// Heads of `T`: bf16, or f16 (each turned pair rounded to f16 once).
+template <bool kWriteKv, bool kHnd, class T = bf16>
 __global__ void rope_full(
-    bf16* __restrict__ q,
-    bf16* __restrict__ k,
+    T* __restrict__ q,
+    T* __restrict__ k,
     const i32* __restrict__ positions,
     int num_q_heads,
     int num_kv_heads,
@@ -20,9 +21,9 @@ __global__ void rope_full(
     bool interleaved,
     int cache_pairs,
     int heads_per_block,
-    const bf16* __restrict__ v,
-    bf16* __restrict__ k_pages,
-    bf16* __restrict__ v_pages,
+    const T* __restrict__ v,
+    T* __restrict__ k_pages,
+    T* __restrict__ v_pages,
     const u32* __restrict__ qo_indptr,
     const u32* __restrict__ kv_page_indices,
     const u32* __restrict__ kv_page_indptr,
@@ -85,7 +86,7 @@ __global__ void rope_full(
         }
 
         if (head_idx < num_q_heads) {
-            bf16* qp = q + (static_cast<long long>(row) * num_q_heads +
+            T* qp = q + (static_cast<long long>(row) * num_q_heads +
                                      head_idx) * head_dim;
             if (interleaved) rotate_pair_interleaved(qp, dim_pair, cos_v, sin_v);
             else rotate_pair(qp, half, dim_pair, cos_v, sin_v);
@@ -93,7 +94,7 @@ __global__ void rope_full(
         }
         {
             const int kv_h = head_idx - num_q_heads;
-            bf16* kp = k + (static_cast<long long>(row) * num_kv_heads +
+            T* kp = k + (static_cast<long long>(row) * num_kv_heads +
                                      kv_h) * head_dim;
             if (interleaved) rotate_pair_interleaved(kp, dim_pair, cos_v, sin_v);
             else rotate_pair(kp, half, dim_pair, cos_v, sin_v);
@@ -103,7 +104,7 @@ __global__ void rope_full(
                     const int j0 = interleaved ? dim_pair * 2 : dim_pair;
                     const int j1 = interleaved ? dim_pair * 2 + 1
                                                : dim_pair + half;
-                    const bf16* vp =
+                    const T* vp =
                         v + (static_cast<long long>(row) * num_kv_heads + kv_h) *
                                 head_dim;
                     const int base = kv_h * head_dim;

@@ -149,9 +149,18 @@ pub fn conv3d_on(
     o_grid: Tensor,
     bases: [u32; 2],
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    debug_assert_eq!(w.dtype, Dtype::Bf16, "`{OP}` reads a bf16 weight");
-    debug_assert_eq!(o.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    // bf16 planes, or f16 ones (torch's half convolution), weight and result
+    // at the input's width; the tensor-core kernel stamps bf16 alone
+    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    if w.dtype != x.dtype || o.dtype != x.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "the input is {:?}, the weight {:?} and the result {:?}: one width",
+                x.dtype, w.dtype, o.dtype
+            ),
+        ));
+    }
     let lanes = lane_pair(OP, grid, o_grid)?;
     let c_in = count(OP, "the input channels", x.width)?;
     let c_out = count(OP, "the output channels", o.width)?;
@@ -203,12 +212,12 @@ pub fn conv3d_on(
                 "a frame cache is read only under `causal_t` with a front pad",
             ));
         }
-        if c.dtype != Dtype::Bf16 || c.width != x.width {
+        if c.dtype != x.dtype || c.width != x.width {
             return Err(refuse(
                 OP,
                 format!(
-                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` bf16",
-                    c.rows, c.width, c.dtype
+                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` {:?}",
+                    c.rows, c.width, c.dtype, x.dtype
                 ),
             ));
         }
@@ -258,8 +267,11 @@ pub fn conv3d_on(
         })?;
         return ctx.fire(
             OP,
-            Fire::at(kernel(FILE, "::pie::conv::conv3d_depthwise"))
-                .apply(Launch::flat(lanes, DIRECT_BLOCK)),
+            Fire::at(kernel(
+                FILE,
+                &format!("::pie::conv::conv3d_depthwise<{elem}>"),
+            ))
+            .apply(Launch::flat(lanes, DIRECT_BLOCK)),
             &args(o),
         );
     }
@@ -270,7 +282,7 @@ pub fn conv3d_on(
         && cache.is_none_or(|c| aligned16(c.ptr))
         && (!o.width.is_multiple_of(8) || aligned16(o.ptr));
     // Every GPU pie serves is sm_80 or later, which has the tensor cores.
-    let tensor_core = vectorised;
+    let tensor_core = vectorised && x.dtype == Dtype::Bf16;
     let mma = match path {
         ConvPath::Auto => tensor_core,
         ConvPath::Direct => false,
@@ -279,8 +291,9 @@ pub fn conv3d_on(
                 return Err(refuse(
                     OP,
                     format!(
-                        "the tensor-core kernel needs C_in % 8 == 0 ({}) and 16-byte planes",
-                        x.width
+                        "the tensor-core kernel needs bf16 planes ({:?}), C_in % 8 == 0 ({}) \
+                         and 16-byte planes",
+                        x.dtype, x.width
                     ),
                 ));
             }
@@ -297,7 +310,7 @@ pub fn conv3d_on(
         )
     } else {
         (
-            format!("::pie::conv::conv3d_direct<{vectorised}>"),
+            format!("::pie::conv::conv3d_direct<{elem}, {vectorised}>"),
             DIRECT_TILE,
             DIRECT_BLOCK,
             0,
@@ -320,8 +333,9 @@ pub fn conv_weight_taps_major(
 ) -> Result<(), Error> {
     const OP: &str = "conv.conv_weight_taps_major";
     const BLOCK: u32 = 256;
-    dtype_dispatch!(OP, src.dtype, { Bf16 => () });
-    debug_assert_eq!(dst.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    // a relabelling moves each 2-byte element as it is, bf16 or f16
+    dtype_dispatch!(OP, src.dtype, { Bf16 => (), F16 => () });
+    debug_assert_eq!(dst.dtype, src.dtype, "`{OP}` lands what it reads");
     let c_in = count(OP, "the input channels", c_in)?;
     let taps = count(OP, "the tap count", taps)?;
     let c_out = count(OP, "the output channels", src.rows)?;

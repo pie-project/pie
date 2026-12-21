@@ -112,7 +112,7 @@ pub fn ragged(
     mask: RaggedMask,
     o: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    let half = dtype_dispatch!(OP, q.dtype, { Bf16 => false, F16 => true });
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     if head_dim == 0 || head_dim > MAX_GENERAL_HEAD_DIM {
@@ -166,6 +166,15 @@ pub fn ragged(
     };
     let groups = kv::lanes_of(OP, shorter)?;
     if !HEAD_DIMS.contains(&head_dim) {
+        if half {
+            return Err(refuse(
+                OP,
+                format!(
+                    "f16 rows are stamped at head widths {HEAD_DIMS:?} alone; this head is \
+                     {head_dim} wide"
+                ),
+            ));
+        }
         return ragged_general(
             ctx,
             q,
@@ -275,6 +284,7 @@ pub fn ragged(
         padded_batch_size: padded_u32,
         num_kv_heads,
         device,
+        half,
     };
     match mask {
         RaggedMask::None => fa2::prefill_ragged(ctx, OP, point(RaggedArm::Full), &params),
