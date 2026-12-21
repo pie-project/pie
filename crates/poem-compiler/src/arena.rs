@@ -188,6 +188,28 @@ pub fn readouts_ceiling(budget: &crate::Budget) -> u64 {
     bucket.min(u64::from(budget.max_tokens))
 }
 
+/// The rows one fire reads out through the planes `trace` carves at the
+/// readouts ceiling under `budget` ([`readouts_ceiling`]). Such a plane is
+/// a value whose rows are the fire's readouts and whose row is too wide to
+/// be carved for every token ([`readout_rows`]), such as a vocab-wide head
+/// over the fire's readout rows. A fire computes that value over every row
+/// it reads out, whichever lane's: a float lane reading out its every row
+/// included. 0 where the program carves no such plane: every value over the
+/// readouts is then carved for the fire's tokens, which bound them.
+#[must_use]
+pub fn plane_readouts(trace: &Trace, budget: &crate::Budget) -> u64 {
+    let carved = trace.values.iter().any(|decl| match &decl.ty {
+        Ty::Tensor { shape, dtype } if shape.first() == Some(&Dim::Readouts) => rect(shape)
+            .ok()
+            .zip(elem_bytes(*dtype))
+            .is_some_and(|((_, width), elem)| {
+                width.saturating_mul(elem) > NARROW_READOUT_ROW_BYTES
+            }),
+        _ => false,
+    });
+    if carved { readouts_ceiling(budget) } else { 0 }
+}
+
 #[must_use]
 pub fn readout_rows(width: u64, elem: u64, budget: &crate::Budget) -> u64 {
     if width.saturating_mul(elem) <= NARROW_READOUT_ROW_BYTES {

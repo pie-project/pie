@@ -44,6 +44,13 @@ pub struct FireLimits {
     /// 0: as many as `max_tokens`.
     #[serde(default)]
     pub max_readouts: u32,
+    /// The most rows every lane of one fire reads out together, a float
+    /// lane's every row included, where the load's program carves a plane
+    /// at its readouts ceiling (`poem_compiler::arena::plane_readouts`: a
+    /// vocab-wide head over every row the fire reads out). 0: it carves
+    /// none, and a float lane's rows are bounded by the fire's tokens alone.
+    #[serde(default)]
+    pub max_plane_readouts: u32,
     /// The most buffered recurrent rows one fire's lanes replay, summed over
     /// every lane, a decode lane's (`lane_carried`'s none) included: what
     /// the engine's staged replay table holds a fire (0: no bound past each
@@ -372,6 +379,7 @@ mod mixed_lanes {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 0,
                 max_images: 0,

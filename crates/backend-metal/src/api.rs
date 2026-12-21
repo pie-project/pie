@@ -1206,6 +1206,11 @@ impl Engine for Metal {
                     &budgets, &trace,
                 )))
                 .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    &trace,
+                    &bake_budgets(&budgets, &trace),
+                ))
+                .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth: 0,

@@ -2512,6 +2512,7 @@ mod tests {
             prefill_lanes: 4,
             max_readouts: 8,
             readout_store: 8,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 16,
             max_patch_rows: 4096,
