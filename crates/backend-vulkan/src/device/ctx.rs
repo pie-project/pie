@@ -2457,19 +2457,35 @@ impl Drop for Inner {
         // SAFETY: this is the last `Arc<Inner>`, so nothing else records into
         // `cmd` or allocates from its descriptor pools. A submitted frame is
         // waited on first, so the pools, queries and buffer are no longer in
-        // use (a wait that times out after two minutes is taken as a lost
-        // device). The command buffer is freed only on the thread whose pool
-        // it came from, and otherwise left to that thread as an orphan.
+        // use. The command buffer is freed only on the thread whose pool it
+        // came from, and otherwise left to that thread as an orphan.
         unsafe {
             // A fence already signaled is not waited on: the frame landed,
             // its segments before it.
-            if self.submitted.load(Ordering::Acquire) {
-                if d.get_fence_status(self.fence) != Ok(true) {
-                    let _ = d.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NS);
-                }
+            let landed = if self.submitted.load(Ordering::Acquire) {
+                d.get_fence_status(self.fence) == Ok(true)
+                    || d.wait_for_fences(&[self.fence], true, FENCE_TIMEOUT_NS)
+                        .is_ok()
             } else if self.segmented.load(Ordering::Acquire) {
                 let queue = self.core.queue.lock().expect("queue lock poisoned");
-                let _ = d.queue_wait_idle(*queue);
+                d.queue_wait_idle(*queue).is_ok()
+            } else {
+                true
+            };
+            // A wait that failed (two minutes passed, or the device is lost)
+            // leaves the work running, or of unknown state: everything it
+            // reads and writes is leaked, never freed under it (a slow
+            // device still running it faults on the freed memory).
+            if !landed {
+                tracing::error!(
+                    "vulkan: a dropped frame's submission did not land; its buffers, \
+                     pools, queries and fence are leaked"
+                );
+                std::mem::forget(std::mem::take(
+                    self.keep.get_mut().expect("keep lock poisoned"),
+                ));
+                std::mem::forget(self.span.get_mut().expect("span lock poisoned").take());
+                return;
             }
             // Its descriptor pools go back to the device's spares, reset:
             // the next frame takes them rather than making its own.
@@ -4375,8 +4391,10 @@ impl Drop for Submission {
         // A lent fence goes back once nothing waits on it: its wait has
         // returned (the watcher's, or the caller's), else it is waited on
         // here (a submission dropped unwaited, as on a refused step).
-        if !self.landed.load(Ordering::Acquire) {
-            let _ = self.inner.block_on_fence(self.fence);
+        // A fence whose wait failed may still be signaled by work in
+        // flight: it is not lent again.
+        if !self.landed.load(Ordering::Acquire) && self.inner.block_on_fence(self.fence).is_err() {
+            return;
         }
         self.inner.core.return_fence(self.fence);
     }
