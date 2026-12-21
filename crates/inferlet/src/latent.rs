@@ -655,7 +655,7 @@ pub struct Dpm2mChannels {
 
 /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a variance-
 /// exploding sigma schedule, for a model preconditioned at `sigma_data`
-/// (k-diffusion's `VDenoiser` / `EpsDenoiser`), as per-step scalar tables:
+/// (k-diffusion's `VDenoiser`), as per-step scalar tables:
 /// step `k` runs the model on `c_in[k] · x` at `sigmas[k]`, reads the
 /// denoised `D = c_skip[k] · x + c_out[k] · F`, and lands on `sigmas[k + 1]`
 /// as `x <- ratio[k] · x + gain[k] · ((1 + mix[k]) · D - mix[k] · D_prev)`.
@@ -677,7 +677,7 @@ pub struct KDpm2m {
 
 impl KDpm2m {
     /// The tables over `sigmas` (descending, ending in 0) for a model of
-    /// prediction `kind`, epsilon or v.
+    /// prediction `kind`, v.
     ///
     /// # Errors
     ///
@@ -685,13 +685,10 @@ impl KDpm2m {
     pub fn of(sigmas: &[f32], sigma_data: f32, kind: ScheduleKind) -> Result<KDpm2m, String> {
         let sign = match kind {
             ScheduleKind::V => -1.0,
-            ScheduleKind::Epsilon => 1.0,
             ScheduleKind::Flow => {
-                return Err(
-                    "DPM-Solver++ over sigmas preconditions an epsilon or v model; a \
+                return Err("DPM-Solver++ over sigmas preconditions a v model; a \
                             flow model integrates its velocity"
-                        .into(),
-                );
+                    .into());
             }
         };
         let sd2 = sigma_data * sigma_data;
@@ -947,8 +944,6 @@ mod tests {
         // Equal log-steps mix half the last denoised in; the first step and
         // the one onto sigma 0 none.
         assert_eq!(t.mix, vec![0.0, 0.5, 0.0]);
-        let eps = KDpm2m::of(&[1.0, 0.0], 1.0, ScheduleKind::Epsilon).unwrap();
-        assert!(eps.c_out[0] > 0.0);
         assert!(KDpm2m::of(&[1.0, 0.0], 1.0, ScheduleKind::Flow).is_err());
     }
 

@@ -12,6 +12,14 @@ load("//lib/elemwise.poem", "relu", "residual_add")
 load("//lib/mlp.poem", "gating", "glu", "quick_gelu")
 load("//lib/nn.poem", "layernorm", "rmsnorm")
 
+def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
+    """A prompt as the text reading `reading` writes it, for a guest to
+    make a denoiser input of (`meta["conditions"]`): tokenized by the
+    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
+    ids, its `output` read out: every row, or the row of its last token
+    (`rows = "end"`), where a CLIP pools."""
+    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
+
 def clip_layer(hidden, heads, head_dim, inter, eps, kv, quick = True):
     """CLIP causal text encoder layer over paged kv rows of the dtype `kv`,
     its MLP's activation QuickGELU (CLIP-L) or exact GELU where not `quick`

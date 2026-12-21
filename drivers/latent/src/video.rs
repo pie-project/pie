@@ -500,7 +500,18 @@ pub async fn generate(
         .or(stated_steps)
         .ok_or_else(images::steps_required)?;
     let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
-    let cfg = guidance != 1.0;
+    let cfg = match space.guidance {
+        model::Guidance::Embedded => false,
+        model::Guidance::Cfg => guidance != 1.0,
+        model::Guidance::Unguided if guidance == 1.0 => false,
+        model::Guidance::Unguided => {
+            return Err(format!(
+                "this model's release samples without guidance (`latent.guidance` `none`); \
+                 guidance {guidance} asks for it"
+            )
+            .into());
+        }
+    };
     let sched = SamplingSchedule::of_model(steps, cells).await?;
 
     // The denoiser's streams that bind inputs, those it conditions on first;
@@ -553,6 +564,7 @@ pub async fn generate(
             guidance,
             cfg,
             constants: Vec::new(),
+            zeroed: Vec::new(),
         },
     )
     .await?;

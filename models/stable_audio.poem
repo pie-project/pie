@@ -319,6 +319,9 @@ def stable_audio(c):
                 "spatial_compression": 1,
                 "temporal_compression": c.hop,
                 "first_frames": c.hop,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
             },
             "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch},
             # The release's T5 tokenizer cuts a prompt at 128 tokens.

@@ -16,8 +16,16 @@
 //! `i` seeded `seed + i`; its group the prompt's lane, the latent's, and a
 //! `reference` lane a picture), the VAE's decode, and each picture back as
 //! a PNG. An edit that names no `size` is the size of its first picture as
-//! the model reads it. With `trace: true` the reply carries what
-//! was handed the host ([`Trace`]), recorded as text-to-media records it.
+//! the model reads it. A denoiser whose latent space states
+//! `guidance = "cfg"` is guided free of a classifier where the request's
+//! `guidance` is past 1 (one that states `"embedded"` reads `guidance`
+//! itself): each picture denoised beside the empty prompt (zeros where a
+//! prompt's inputs go, where its latent space says `negative = "zeros"`).
+//! A denoiser reading `image_size` reads the picture's `[height, width]`
+//! in pixels. With `trace: true` the reply carries what was handed the
+//! host ([`Trace`]), recorded as text-to-media records it.
+
+use std::collections::BTreeMap;
 
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
@@ -407,6 +415,18 @@ async fn generate(
         return Err("`denoise` reads no `context`".into());
     }
     let guidance = req.guidance.unwrap_or(1.0);
+    let cfg = match space.guidance {
+        model::Guidance::Embedded => false,
+        model::Guidance::Cfg => guidance > 1.0,
+        model::Guidance::Unguided if guidance == 1.0 => false,
+        model::Guidance::Unguided => {
+            return Err(format!(
+                "this model's release samples without guidance (`latent.guidance` `none`); \
+                 guidance {guidance} asks for it"
+            )
+            .into());
+        }
+    };
     let mut streams = vec![
         sampler::Stream {
             name: "context".into(),
@@ -428,8 +448,31 @@ async fn generate(
 
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
-    let texts: Vec<&str> = vec![req.prompt.as_str(); images];
-    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    // (each picture's prompt, and the empty prompt, its unconditional,
+    // beside it under guidance where the model reads it so; zeros where it
+    // reads those, in the shape of what the prompt makes)
+    let zeros = cfg && space.zero_negative;
+    let texts: Vec<&str> = (0..images)
+        .flat_map(|_| std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some("")))
+        .collect();
+    let mut made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let mut zeroed = Vec::new();
+    if zeros {
+        made = (made.into_iter())
+            .flat_map(|cond| {
+                let uncond: BTreeMap<String, Channel> = (cond.iter())
+                    .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
+                    .collect();
+                zeroed.extend(uncond.values().copied());
+                [cond, uncond]
+            })
+            .collect();
+    }
+    // (the picture's `[height, width]`, where the denoiser reads it)
+    let size = Channel::from_shaped([2], [height as f32, width as f32]);
+    for inputs in &mut made {
+        inputs.insert("image_size".into(), size);
+    }
 
     // Each reference picture's latent and its place, read in its own lane of
     // the `reference` stream: a picture a lane in every picture's group.
@@ -458,7 +501,7 @@ async fn generate(
         trace.timesteps.clone_from(&ts);
         trace.sigmas.clone_from(&sched.sigmas);
         trace.guidance = guidance;
-        trace.cfg = false;
+        trace.cfg = cfg;
         // (the inputs the prompt's and the latent's lanes bind)
         trace.denoise_inputs = (streams.iter())
             .filter(|s| s.given.is_empty())
@@ -476,8 +519,9 @@ async fn generate(
             sched: &sched,
             cells: n,
             guidance,
-            cfg: false,
+            cfg,
             constants: Vec::new(),
+            zeroed,
         },
     )
     .await?;
@@ -554,6 +598,8 @@ mod tests {
             temporal_compression: temporal,
             first_frames: 1,
             causal_context: false,
+            zero_negative: false,
+            guidance: model::Guidance::Cfg,
         };
         // Wan's clip; a joint model's clip with its sound; Stable Audio's
         // waveform (2048 samples a latent frame, no space); a picture.

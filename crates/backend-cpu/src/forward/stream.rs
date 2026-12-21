@@ -384,6 +384,29 @@ impl Forward {
                     v.resize(lanes + 1, packed);
                     ints(lanes + 1, 1, v)
                 }
+                // one group: every selected lane's clip at the grid `down` divides
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                    ..
+                } => {
+                    let mut packed = 0i32;
+                    for (l, lane) in step.lanes.iter().enumerate() {
+                        let Some(clip) = lane.clip.filter(|_| select.holds(rows.words[l])) else {
+                            continue;
+                        };
+                        if (0..3).any(|a| down[a] == 0 || clip[a] % down[a] != 0) {
+                            return Err(format!(
+                                "lane {l}'s clip of extent {clip:?} does not divide into the \
+                                 grid its model reads group bounds at, each extent divided by \
+                                 {down:?}"
+                            ));
+                        }
+                        packed += (0..3).map(|a| clip[a] / down[a]).product::<u32>() as i32;
+                    }
+                    let mut v = vec![0, packed];
+                    v.resize(lanes + 1, packed);
+                    ints(lanes + 1, 1, v)
+                }
                 // a group a selected lane: their rows packed in lane order
                 RuntimeInput::Geometry {
                     kind: GeomKind::LaneIndptr { select },

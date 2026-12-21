@@ -2,14 +2,18 @@
 # program its arguments name (`-a size=base`), `sd15(c)` the model of
 # dimensions `c`. The 860M UNet2DConditionModel, the CLIP-L text encoder and
 # the 4-channel AutoencoderKL VAE. Its readings: `text`, `denoise`,
-# `vae.decode` and `vae.encode`; it states no `schedule` reading (an
-# epsilon-prediction DDPM schedule, which no lane computes yet). Its UNet's
+# `vae.decode`, `vae.encode` and `schedule`, its epsilon-prediction DDPM
+# schedule (scaled-linear betas, timesteps spaced `leading`) as a flow the
+# guest steps (`epsilon_sigmas`; its `denoise` reads out the velocity of the
+# noise it predicts). A prompt is CLIP-L's final rows, padded to its 77
+# tokens (`meta["conditions"]`). Its UNet's
 # and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; its convolutions and the VAE state their own dtypes.
 # Read from a diffusers pipeline or a bare UNet.
 
-load("./lib/sizes.poem", "sized")
-load("./lib/text_encoders.poem", "clip_encoder")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
+load("./lib/sizes.poem", "sized", "published")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet")
 load("./lib/vae.poem", "vae")
@@ -25,19 +29,22 @@ def sd15(c, kv = None):
             fail("UNet CrossAttn channel {} not divisible by heads {}".format(ch, heads))
     if c.channels[-1] % c.unet_heads[-1] != 0:
         fail("UNet mid attention channel {} not divisible by heads {}".format(c.channels[-1], c.unet_heads[-1]))
+    betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth),
+        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas),
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
         vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
     def forward(s, inputs):
-        # Capture-unit ordering: Tokens (`text`, then UNet context K/V projection)
-        # run contiguously before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
+        # Capture-unit ordering: Tokens (`schedule`, `text`, then the UNet's
+        # context K/V projection and its lanes' embeddings) run contiguously
+        # before Voxels (UNet denoiser, `vae.decode`, `vae.encode`).
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te(reading("text"))
         s.unet(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -45,14 +52,20 @@ def sd15(c, kv = None):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
             },
-        },
+            "conditions": [
+                {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
+            ],
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -86,14 +99,25 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.18215,
+        # Its scheduler's: scaled-linear betas over 1000 steps, sampled
+        # `leading` from step 1.
+        beta_start = 0.00085,
+        beta_end = 0.012,
+        train_steps = 1000,
+        spacing = "leading",
+        steps_offset = 1,
     ),
 }
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"base": "plain"}
 
 def config(size = "base", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion 1.5", SIZES, size, overrides = overrides)
+    return sized("Stable Diffusion 1.5", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "base", kv_dtype = None, **overrides):
     """Stable Diffusion 1.5 of the size `size` names (`SIZES`), its text encoders' kv rows

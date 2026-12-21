@@ -141,7 +141,7 @@ pub struct FireBindings {
     pub mrope_positions: Option<Tensor>,
 
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, crate::inputs::PackingHandles)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
     pub group_masks: Vec<crate::inputs::GroupMaskHandles>,
 
     pub inputs: Vec<(u32, Tensor)>,
@@ -2030,15 +2030,19 @@ impl<'c> Run<'c> {
             })
     }
 
-    fn packing(&self, at: usize, select: poem_ir::Selection) -> Ran<crate::inputs::PackingHandles> {
+    fn packing(
+        &self,
+        at: usize,
+        key: poem_exec::fire::PackingKey,
+    ) -> Ran<crate::inputs::PackingHandles> {
         self.fire
             .packings
             .iter()
-            .find(|(have, _)| *have == select)
+            .find(|(have, _)| *have == key)
             .map(|(_, tables)| *tables)
             .ok_or_else(|| {
                 run_fault(format!(
-                    "value {at} reads a packing table keyed by {select:?}, and this load \
+                    "value {at} reads a packing table keyed by {key:?}, and this load \
                      carved {} selection(s)",
                     self.fire.packings.len()
                 ))
@@ -2398,7 +2402,8 @@ impl<'c> Run<'c> {
                 })?
             }
             Def::Input(RuntimeInput::RowPermutation { select }) => {
-                self.packing(at, *select)?.permutation
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .permutation
             }
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at)?.grid,
             Def::Input(RuntimeInput::TokenGrid { .. }) => {
@@ -2443,11 +2448,27 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupIndptr { select },
                 ..
-            }) => self.packing(at, *select)?.group_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .group_indptr
+            }
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { select, down },
+                ..
+            }) => {
+                let key = poem_exec::fire::PackingKey {
+                    select: *select,
+                    down: Some(*down),
+                };
+                self.packing(at, key)?.group_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::LaneIndptr { select },
                 ..
-            }) => self.packing(at, *select)?.lane_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .lane_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::RequestOfToken,
                 ..
@@ -2674,6 +2695,7 @@ impl<'c> Run<'c> {
             GeomKind::RequestOfToken
             | GeomKind::GroupOfLane
             | GeomKind::GroupIndptr { .. }
+            | GeomKind::GroupIndptrAt { .. }
             | GeomKind::LaneIndptr { .. } => None,
         };
         bound.ok_or_else(|| {

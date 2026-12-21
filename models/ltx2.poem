@@ -560,6 +560,14 @@ def ltx2(c, kv = None):
                 "spatial_compression": 32,
                 "temporal_compression": 8,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples unguided)
+                # The release guides beside the negative prompt (diffusers'
+                # `pipeline_ltx2.py`: `latent_model_input = torch.cat([latents] * 2)
+                # if self.do_classifier_free_guidance else latents`, at
+                # `guidance_scale: float = 3.0`); its transformer reads no guidance.
+                "guidance": "cfg",
             },
         },
     )

@@ -93,7 +93,7 @@ pub struct DitBindings {
     /// Each voxel input the fire is fed, by id.
     pub voxels: Vec<(u32, Tensor)>,
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, PackingBindings)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, PackingBindings)>,
     pub inputs: Vec<InputBinding>,
     pub group_masks: Vec<GroupMask>,
 }
@@ -881,6 +881,7 @@ impl<'c> Run<'c> {
                     kind:
                         GeomKind::GroupOfLane
                         | GeomKind::GroupIndptr { .. }
+                        | GeomKind::GroupIndptrAt { .. }
                         | GeomKind::LaneIndptr { .. },
                     ..
                 }),
@@ -909,6 +910,7 @@ impl<'c> Run<'c> {
                     GeomKind::WriteOffset { .. } => seat.write_offset,
                     GeomKind::GroupOfLane
                     | GeomKind::GroupIndptr { .. }
+                    | GeomKind::GroupIndptrAt { .. }
                     | GeomKind::LaneIndptr { .. } => None,
                 };
                 bound.unwrap_or_else(|| {
@@ -969,10 +971,10 @@ impl<'c> Run<'c> {
         let missing = |what: &str| -> ! {
             panic!("value {at} reads {which:?} ({what}), which this fire staged none of")
         };
-        let packing = |select: poem_ir::Selection| -> PackingBindings {
+        let packing = |key: poem_exec::fire::PackingKey| -> PackingBindings {
             dit.packings
                 .iter()
-                .find(|(have, _)| *have == select)
+                .find(|(have, _)| *have == key)
                 .map(|(_, tables)| *tables)
                 .unwrap_or_else(|| missing("the packing of its selection"))
         };
@@ -1014,13 +1016,26 @@ impl<'c> Run<'c> {
                 );
                 tensor
             }
-            RuntimeInput::RowPermutation { select } => packing(select).permutation,
+            RuntimeInput::RowPermutation { select } => {
+                packing(poem_exec::fire::PackingKey::of(select)).permutation
+            }
             RuntimeInput::Geometry { kind } => match kind {
                 GeomKind::GroupOfLane => dit
                     .group_of_lane
                     .unwrap_or_else(|| missing("the group table")),
-                GeomKind::GroupIndptr { select } => packing(select).group_indptr,
-                GeomKind::LaneIndptr { select } => packing(select).lane_indptr,
+                GeomKind::GroupIndptr { select } => {
+                    packing(poem_exec::fire::PackingKey::of(select)).group_indptr
+                }
+                GeomKind::GroupIndptrAt { select, down } => {
+                    let key = poem_exec::fire::PackingKey {
+                        select,
+                        down: Some(down),
+                    };
+                    packing(key).group_indptr
+                }
+                GeomKind::LaneIndptr { select } => {
+                    packing(poem_exec::fire::PackingKey::of(select)).lane_indptr
+                }
                 _ => missing("a geometry table"),
             },
             _ => missing("an input"),

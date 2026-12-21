@@ -525,10 +525,15 @@ pub(crate) struct ClipRules {
     checks: Vec<(Vec<poem_ir::GridRule>, ClipCheck)>,
 }
 
-/// A grid rule's own check of the extent its grid reaches, or a tiling's.
+/// A grid rule's own check of the extent its grid reaches, or a tiling's;
+/// or group bounds read at a grid each extent divided by `down` makes
+/// (`GeomKind::GroupIndptrAt`), which a clip `down` divides alone reaches
+/// (a fire's are refused at `Feeds::check_clips`; a load's synthetic clips
+/// are laid so).
 enum ClipCheck {
     Rule(poem_ir::GridRule),
     Tiling(poem_ir::Tiling),
+    Divides([u32; 3]),
 }
 
 impl ClipRules {
@@ -539,7 +544,7 @@ impl ClipRules {
     ) -> ClipRules {
         use poem_ir::{Conv, Operation};
 
-        let checks = (trace.nodes.iter().enumerate())
+        let mut checks: Vec<(Vec<poem_ir::GridRule>, ClipCheck)> = (trace.nodes.iter().enumerate())
             .filter(|&(at, _)| runs(at))
             .filter_map(|(_, node)| {
                 let (grid, check) = match &node.op {
@@ -555,6 +560,19 @@ impl ClipRules {
                 Some((chain(trace, makers, grid)?, check))
             })
             .collect();
+        let mut read = Vec::new();
+        for (_, node) in trace.nodes.iter().enumerate().filter(|&(at, _)| runs(at)) {
+            read.clear();
+            poem_ir::Operands::inputs(&node.op, &mut read);
+            for value in &read {
+                if let Some(poem_ir::Def::Input(poem_ir::RuntimeInput::Geometry {
+                    kind: poem_ir::GeomKind::GroupIndptrAt { down, .. },
+                })) = trace.values.get(value.0 as usize).map(|decl| &decl.def)
+                {
+                    checks.push((Vec::new(), ClipCheck::Divides(*down)));
+                }
+            }
+        }
         ClipRules { checks }
     }
 
@@ -575,6 +593,7 @@ impl ClipRules {
             match check {
                 ClipCheck::Tiling(tiling) => tiling.admits(extent),
                 ClipCheck::Rule(rule) => rule.out_extent(extent).is_some() && rule.admits(extent),
+                ClipCheck::Divides(down) => (0..3).all(|a| extent[a] % down[a].max(1) == 0),
             }
         })
     }

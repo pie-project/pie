@@ -51,6 +51,25 @@ pub struct LatentSpace {
     /// them, the latents every row of their group (`context = "causal"`);
     /// else every row attends its group.
     pub causal_context: bool,
+    /// What the denoiser reads unconditioned under guidance is zeros where
+    /// a prompt's inputs go (`negative = "zeros"`), not the empty prompt's.
+    pub zero_negative: bool,
+    /// How the denoiser is guided (`guidance`).
+    pub guidance: Guidance,
+}
+
+/// How a latent space's denoiser is guided (`latent.guidance`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guidance {
+    /// It reads the request's `guidance` as an input of its own
+    /// (`"embedded"`): one pass a step, never beside an unconditional.
+    Embedded,
+    /// Free of a classifier (`"cfg"`): where `guidance` is past 1, each
+    /// step denoises beside the unconditional and mixes the two.
+    Cfg,
+    /// Not at all (`"none"`): its release samples without guidance, distilled
+    /// free of it, and its denoiser reads no `guidance`.
+    Unguided,
 }
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
@@ -67,8 +86,6 @@ pub struct AudioSpace {
 pub enum ScheduleKind {
     /// Rectified flow: `x <- x + (sigma' - sigma) · v`.
     Flow,
-    /// Epsilon prediction.
-    Epsilon,
     /// v-prediction.
     V,
 }
@@ -89,9 +106,9 @@ pub struct StreamShift {
 /// `pinned_sigmas` a distilled model's fixed sigma list, descending, without
 /// the final 0 (empty when the guest builds its own), and `stream_shifts`
 /// the shift of each stream a family advances on a schedule of its own.
-/// `sigma_data` is the data's standard deviation an epsilon or
-/// v-prediction model's sigmas are preconditioned by (k-diffusion's
-/// `c_in`, `c_skip`, `c_out`), where it states one.
+/// `sigma_data` is the data's standard deviation a v-prediction model's
+/// sigmas are preconditioned by (k-diffusion's `c_in`, `c_skip`, `c_out`),
+/// where it states one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleFact {
     pub kind: ScheduleKind,
@@ -112,8 +129,8 @@ pub enum Solver {
     /// `FlowMatchEulerDiscreteScheduler`): `"euler"`, and what a model
     /// stating no solver steps with.
     Euler,
-    /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over an epsilon or
-    /// v model's sigmas: `"dpmpp_2m"`.
+    /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a v model's
+    /// sigmas: `"dpmpp_2m"`.
     Dpmpp2m,
     /// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a
     /// flow's sigmas: `{"kind": "unipc", "order", "variant",
@@ -244,17 +261,65 @@ impl BlockDrafter {
 impl LatentSpace {
     /// The latent space `meta` states (`latent`: `channels`,
     /// `spatial_compression`, `temporal_compression`, `first_frames`, and
-    /// `context` where it is `"causal"`), where it states one.
-    #[must_use]
-    pub fn of(meta: &Value) -> Option<LatentSpace> {
-        let latent = meta.get("latent")?;
-        Some(LatentSpace {
-            channels: int(latent.get("channels"))?,
-            spatial_compression: int(latent.get("spatial_compression"))?,
-            temporal_compression: int(latent.get("temporal_compression"))?,
-            first_frames: int(latent.get("first_frames"))?,
+    /// `context` where it is `"causal"`, `negative` where it is `"zeros"`,
+    /// and `guidance`, `"embedded"`, `"cfg"` or `"none"`), where it states one.
+    ///
+    /// # Errors
+    ///
+    /// A `negative` other than `"zeros"`; a `guidance` unstated, or neither
+    /// `"embedded"`, `"cfg"` nor `"none"`: the space states how its release
+    /// guides, never left to a default.
+    pub fn of(meta: &Value) -> Result<Option<LatentSpace>, String> {
+        let Some(latent) = meta.get("latent") else {
+            return Ok(None);
+        };
+        let (
+            Some(channels),
+            Some(spatial_compression),
+            Some(temporal_compression),
+            Some(first_frames),
+        ) = (
+            int(latent.get("channels")),
+            int(latent.get("spatial_compression")),
+            int(latent.get("temporal_compression")),
+            int(latent.get("first_frames")),
+        )
+        else {
+            return Ok(None);
+        };
+        let zero_negative = match latent.get("negative") {
+            None => false,
+            Some(Value::String(said)) if said == "zeros" => true,
+            Some(said) => {
+                return Err(format!(
+                    "the model's `latent.negative` is `zeros` where it states one, not {said}"
+                ));
+            }
+        };
+        let guidance = match latent.get("guidance") {
+            None => {
+                return Err("the model's latent space states no `latent.guidance` \
+                            (`embedded`, `cfg` or `none`, as its release guides)"
+                    .into());
+            }
+            Some(Value::String(said)) if said == "embedded" => Guidance::Embedded,
+            Some(Value::String(said)) if said == "cfg" => Guidance::Cfg,
+            Some(Value::String(said)) if said == "none" => Guidance::Unguided,
+            Some(said) => {
+                return Err(format!(
+                    "the model's `latent.guidance` is `embedded`, `cfg` or `none`, not {said}"
+                ));
+            }
+        };
+        Ok(Some(LatentSpace {
+            channels,
+            spatial_compression,
+            temporal_compression,
+            first_frames,
             causal_context: latent.get("context").and_then(Value::as_str) == Some("causal"),
-        })
+            zero_negative,
+            guidance,
+        }))
     }
 }
 
@@ -280,7 +345,6 @@ impl ScheduleFact {
         let schedule = meta.get("schedule")?;
         let kind = match schedule.get("kind")?.as_str()? {
             "flow" => ScheduleKind::Flow,
-            "epsilon" => ScheduleKind::Epsilon,
             "v" => ScheduleKind::V,
             _ => return None,
         };
@@ -413,9 +477,10 @@ pub fn draft_block() -> Result<Option<BlockDrafter>, String> {
 ///
 /// # Errors
 ///
-/// The model's meta does not read ([`meta_value`]).
+/// The model's meta does not read ([`meta_value`]), or its latent space
+/// states a fact this does not read ([`LatentSpace::of`]).
 pub fn latent() -> Result<Option<LatentSpace>, String> {
-    Ok(LatentSpace::of(&meta_value()?))
+    LatentSpace::of(&meta_value()?)
 }
 
 /// The waveform the bound model's latent decodes to, where it states one.
@@ -514,7 +579,30 @@ pub fn conditions() -> Result<Vec<Condition>, String> {
 
 #[cfg(test)]
 mod meta_tests {
-    use super::meta_of;
+    use super::{Guidance, LatentSpace, meta_of};
+
+    #[test]
+    fn a_latent_space_states_how_it_is_guided_or_is_refused() {
+        let space = |guidance: serde_json::Value| {
+            let mut latent = serde_json::json!({
+                "channels": 4, "spatial_compression": 8,
+                "temporal_compression": 1, "first_frames": 1,
+            });
+            if !guidance.is_null() {
+                latent["guidance"] = guidance;
+            }
+            LatentSpace::of(&serde_json::json!({ "latent": latent }))
+                .map(|space| space.map(|space| space.guidance))
+        };
+        assert_eq!(space("embedded".into()), Ok(Some(Guidance::Embedded)));
+        assert_eq!(space("cfg".into()), Ok(Some(Guidance::Cfg)));
+        assert_eq!(space("none".into()), Ok(Some(Guidance::Unguided)));
+        let why = space(serde_json::Value::Null).unwrap_err();
+        assert!(why.contains("states no `latent.guidance`"), "{why}");
+        let why = space("cfg-ish".into()).unwrap_err();
+        assert!(why.contains("not \"cfg-ish\""), "{why}");
+        assert_eq!(LatentSpace::of(&serde_json::json!({})), Ok(None));
+    }
 
     #[test]
     fn a_meta_that_does_not_read_is_refused_with_why() {

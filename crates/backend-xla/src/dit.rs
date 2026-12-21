@@ -427,8 +427,14 @@ impl Dit {
             groups.resize(lane_count as usize, -1);
             staged.bindings.group_of_lane = Some(inputs.i32s(handles, &groups, 1));
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
-                let packed = poem_exec::fire::pack(select, lanes, &groups, rows)
+            let boxes = |source: u32| {
+                (feeds.get(source as usize))
+                    .and_then(|feed| feed.clips)
+                    .map_or_else(Vec::new, |clips| clips.clips.to_vec())
+            };
+            (self.feeds.check_clips(lanes, &boxes)).map_err(poem_exec::Error::Fire)?;
+            for &packing in &self.feeds.selections {
+                let packed = poem_exec::fire::pack(packing, lanes, &groups, rows, &boxes)
                     .map_err(poem_exec::Error::Fire)?;
                 let lane_table = |table: &[i32]| -> Vec<i32> {
                     let mut out = table.to_vec();
@@ -446,7 +452,7 @@ impl Dit {
                     lane_indptr: inputs.i32s(handles, &lane_table(&packed.lane_indptr), 1),
                     permutation: inputs.i32s(handles, &row_table(&packed.permutation), 1),
                 };
-                staged.bindings.packings.push((select, bindings));
+                staged.bindings.packings.push((packing, bindings));
                 packings.push(packed);
             }
             key.push_str(&format!("pk{};", self.feeds.selections.len()));
@@ -535,7 +541,7 @@ impl Dit {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     program(format!(
                         "no packing of selection {select:?} was staged for this fire"

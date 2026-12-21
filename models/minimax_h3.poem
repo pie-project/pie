@@ -502,6 +502,18 @@ def minimax_h3(c):
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": c.temporal_compression,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples unguided)
+                # Both releases are distilled free of guidance, one pass a step
+                # with no guidance input or unconditional beside it (the
+                # release's `MiniMaxH3ModularPipeline`, diffusers@64e6f041
+                # src/diffusers/modular_pipelines/minimax_h3/denoise.py:124-133,
+                # FL2VA's one `transformer(...)` call a step;
+                # minimax_h3_image/denoise.py:103-110, Image's; and
+                # minimax_h3/modular_pipeline.py:166-167, "no guider, no
+                # `negative_prompt` and no `guidance_scale`").
+                "guidance": "none",
             } | ({
                 "first_frames": c.first_frames,
                 "first_latents": c.first_latents,
