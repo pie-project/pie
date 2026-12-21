@@ -25,8 +25,8 @@ def sr_block(c):
         q = linear(dim, dim, bias = True, group = "proj"),
         k = linear(dim, dim, bias = True, group = "proj"),
         v = linear(dim, dim, bias = True, group = "proj"),
-        q_norm = rmsnorm_head(hd, eps = c.eps),
-        k_norm = rmsnorm_head(hd, eps = c.eps),
+        q_norm = rmsnorm_head(hd, eps = c.qk_eps),
+        k_norm = rmsnorm_head(hd, eps = c.qk_eps),
         out = linear(dim, dim, bias = True, group = "proj"),
         ff_in = linear(dim, c.ff_dim, group = "proj"),
         ff_out = linear(c.ff_dim, dim, group = "proj"),
@@ -39,15 +39,15 @@ def sr_block(c):
         m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
         xb = ops.gather.embed(step_id, s.xattn_bias, c.n_baked).cast(x.dtype)
 
-        h = modulate(layernorm_no_scale(x, c.eps), a_ss, lanes, "scale_shift")
+        h = modulate(layernorm_no_scale(x, c.norm_eps), a_ss, lanes, "shift_scale")
         q = ops.elemwise.rope_axes(s.q_norm(s.q(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         k = ops.elemwise.rope_axes(s.k_norm(s.k(h)), positions, c.rope_dims, thetas, "interleaved", hd, hd)
         o = attention(q, k, s.v(h))
         x = gated_residual_add(x, a_gate, s.out(o), lanes)
         x = residual_add(x, ops.gather.rows(xb, lanes))
 
-        mh = modulate(layernorm_no_scale(x, c.eps), m_ss, lanes, "scale_shift")
-        ff = s.ff_out(ops.elemwise.gelu(s.ff_in(mh), True))
+        mh = modulate(layernorm_no_scale(x, c.norm_eps), m_ss, lanes, "shift_scale")
+        ff = s.ff_out(ops.elemwise.gelu(s.ff_in(mh), False))
         return gated_residual_add(x, m_gate, ff, lanes)
 
     return module(s, forward)
@@ -93,7 +93,7 @@ def denoiser(c):
             x = b(x, step_id, lanes, positions, attention)
         temb = ops.gather.embed(step_id, s.time_table, c.n_baked)
         mod_out = s.out_mod(ops.elemwise.silu(temb)).cast(x.dtype)
-        h = modulate(layernorm_no_scale(x, c.eps), mod_out, lanes, "scale_shift")
+        h = modulate(layernorm_no_scale(x, c.norm_eps), mod_out, lanes, "shift_scale")
         velocity = ops.conv.unpatchify(s.out_proj(h), tgrid, patch, grid)
         output("velocity", velocity)
         return velocity
@@ -106,7 +106,7 @@ def kandinsky_sr(c):
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
         dit = denoiser(c),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale),
     )
 
     def forward(s, inputs):
@@ -145,14 +145,19 @@ SIZES = {
         time_dim = 512,
         rope_dims = [32, 48, 48, 0],
         rope_theta = 10000.0,
+        # The VAE's GroupNorms; the DiT's LayerNorms take `norm_eps`, its query
+        # and key RMSNorms `qk_eps` (torch's unstated default, f32's epsilon).
         eps = 1e-6,
+        norm_eps = 1e-5,
+        qk_eps = 1.1920929e-07,
         # The flow schedule's static shift: none.
         shift = 1.0,
         vae_blocks = [128, 256, 512, 512],
         vae_layers_per_block = 2,
         vae_groups = 32,
+        # The release scales FLUX.1's latents by this alone: its pipeline reads
+        # no shift, though the VAE's config states one.
         vae_scale = 0.3611,
-        vae_shift = 0.1159,
     ),
 }
 

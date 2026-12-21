@@ -86,11 +86,14 @@ def ple_gate(key, query, value, streams):
     return (v_rep.cast(dtype.f32) * g).cast(value.dtype)
 
 def modulate(x, m, lane_of_row, form):
-    """AdaLN modulation (`"scale_shift"`, `"scale"`, or `"tanh_gate"`)."""
+    """AdaLN modulation (`"scale_shift"`, `"shift_scale"`, `"scale"`, or
+    `"tanh_gate"`): the two halved forms name the order `m` holds its halves in."""
     m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m
     xf = x.cast(dtype.f32)
-    if form == "scale_shift":
+    if form == "scale_shift" or form == "shift_scale":
         sc, sh = ops.gather.split_cols(m_rows, x.width)
+        if form == "shift_scale":
+            sc, sh = sh, sc
         scf, shf = sc.cast(dtype.f32), sh.cast(dtype.f32)
         out = xf * (scf + fill_like(xf, 1.0)) + shf
     elif form == "scale":
