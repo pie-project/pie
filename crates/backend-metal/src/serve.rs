@@ -726,11 +726,17 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        Self::prepare_shard(boot, false)
+    }
+
+    pub(crate) fn prepare_shard(boot: Boot<'_>, split: bool) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
             trace: crate::legs::a16(boot.trace),
             ..boot
         };
         poem_exec::admit(&boot.trace, SERVES)?;
+        let want_keepalive =
+            crate::keepalive::KeepAlive::wanted(split, &boot.residency, &boot.trace);
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -811,7 +817,7 @@ impl Shell {
         // What the device holds for this process before the load places
         // anything: the context, queues and libraries (`outside`).
         let outside = device.allocated();
-        let keepalive = if crate::keepalive::KeepAlive::wanted()
+        let keepalive = if want_keepalive
             && *chip.get::<crate::chip::KeepAliveSpin>() == crate::chip::KeepAliveSpin::Spin
         {
             Some(crate::keepalive::KeepAlive::start(&device)?)

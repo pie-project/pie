@@ -444,3 +444,33 @@ impl Shell {
         Ok(())
     }
 }
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn a_dense_load_spins_only_when_split() {
+    let trace = poem_compiler::testing::deployment("qwen3(size=0p6b)-bf16-kv-bf16-l1")
+        .trace(poem_ir::Platform::Metal);
+    let contract = ModelContract::default();
+    for (world, expected) in [(2, true), (1, false)] {
+        let prepared = Shell::prepare(Boot {
+            trace: trace.clone(),
+            contract: &contract,
+            checkpoint: std::path::Path::new("unused.zt"),
+            budget: poem_compiler::Budget::new(1, 16),
+            patches: None,
+            voxels: None,
+            profile: None,
+            page_size: 16,
+            context: 32,
+            context_fits: false,
+            slots: 1,
+            kv_budget: None,
+            allowance: engine::Allowance::WHOLE,
+            runahead: Runahead::F1,
+            residency: Plan::default().with_partition(0, world),
+            profiles: None,
+            top: Top::Ruled,
+            measure: engine::rates::Measuring::Skip,
+        });
+        assert_eq!(prepared.unwrap().keepalive.is_some(), expected);
+    }
+}

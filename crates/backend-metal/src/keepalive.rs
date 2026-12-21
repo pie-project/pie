@@ -69,8 +69,16 @@ const DEFAULT_ITERS: u32 = 20_000;
 
 impl KeepAlive {
     #[must_use]
-    pub fn wanted() -> bool {
+    pub fn wanted(split: bool, plan: &crate::experts::Plan, trace: &poem_ir::Trace) -> bool {
+        // The extra queue fills waits on peers or expert reads. For a
+        // standalone dense load it can compete with decode for GPU memory.
         crate::diag::on().keepalive
+            && (split
+                || plan.partition().1 > 1
+                || (!plan.whole_weights()
+                    && !plan.unclaimed_weights()
+                    && !plan.experts_in_place()
+                    && !crate::store::streamed::streamed_experts(trace).is_empty()))
     }
 
     pub fn touch(&self) {
