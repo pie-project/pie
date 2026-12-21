@@ -35,6 +35,25 @@ TOKENIZER = tokenizer.char_bpe(
     },
 )
 
+# The most codes a clip speaks: its release's `generate` stops at
+# `max_new_tokens=1000`.
+MAX_CODES = 1000
+
+# The mel frames a code makes (S3Gen's `token_mel_ratio`).
+FRAMES_PER_CODE = 2
+
+def flow_frames(c):
+    """The most mel frames a clip decodes to: its voice's prompt's codes and
+    the most it speaks, `FRAMES_PER_CODE` each."""
+    return FRAMES_PER_CODE * (c.gen_prompt + MAX_CODES)
+
+def frame_samples(c):
+    """The samples a mel frame makes: HiFT's upsamples and its iSTFT hop."""
+    n = c.istft_hop
+    for r in c.hift_rates:
+        n *= r
+    return n
+
 def leaky_relu(x, slope):
     xf = x.cast(dtype.f32)
     return xf.max(xf * slope).cast(x.dtype)
@@ -271,13 +290,13 @@ def s3gen_encoder(c):
         """The clip of `tokens`, the voice's prompt's first, to its mel's
         `mu`, two rows a token."""
         grid = arm.grid()
-        x = s.input_embed(arm.input("tokens", dtype.i32, "voxel", 1))
+        x = s.input_embed(arm.input("tokens", dtype.i32, "voxel", 1, rows = most(c.gen_prompt + MAX_CODES)))
         x = ops.elemwise.scale(xscale, s.embed_norm(s.embed_lin(x)))
         h = leaky_relu(s.pre_conv1(x, grid, conv1d(c.lookahead + 1, 0, c.lookahead))[0], 0.01)
         x = residual_add(s.pre_conv2(h, grid, conv1d(3, 2, 0))[0], x)
         for layer in s.encoders:
             x = layer(x, grid)
-        x, grid = ops.conv.upsample_nearest(x, grid, [2, 1, 1], False)
+        x, grid = ops.conv.upsample_nearest(x, grid, [FRAMES_PER_CODE, 1, 1], False)
         x = s.up_conv(x, grid, conv1d(5, 4, 0))[0]
         x = ops.elemwise.scale(xscale, s.up_norm(s.up_lin(x)))
         for layer in s.up_encoders:
@@ -383,7 +402,7 @@ def s3gen_cfm(c):
         the release's order."""
         grid = arm.grid()
         k3 = conv1d(3, 2, 0)
-        packed = arm.input("features", dtype.f32, "voxel", 4 * mel + 1)
+        packed = arm.input("features", dtype.f32, "voxel", 4 * mel + 1, rows = most(flow_frames(c)))
         x, t = ops.gather.split_cols(packed, 4 * mel)
         temb = timestep_embedding(t, c.cfm_time_in, 1000.0).cast(dtype.bf16)
         temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(temb)))
@@ -440,7 +459,7 @@ def hift_f0(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.f32, "voxel", c.mel_bins).cast(dtype.bf16)
+        x = arm.input("mel", dtype.f32, "voxel", c.mel_bins, rows = most(flow_frames(c))).cast(dtype.bf16)
         for cv in s.convs:
             h = cv(x, grid, conv1d(3, 1, 1))[0].cast(dtype.f32)
             x = h.max(fill_like(h, 0.0)) + (h.min(fill_like(h, 0.0)).exp() - 1.0)
@@ -456,7 +475,7 @@ def hift_source(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        output("excitation", s.m_source(arm.input("sines", dtype.f32, "voxel", c.hift_harmonics + 1).cast(dtype.bf16)), grid = grid)
+        output("excitation", s.m_source(arm.input("sines", dtype.f32, "voxel", c.hift_harmonics + 1, rows = most(flow_frames(c) * frame_samples(c))).cast(dtype.bf16)), grid = grid)
 
     return module(s, forward)
 
@@ -506,7 +525,7 @@ def hift_vocoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.f32, "voxel", c.mel_bins + src_frames * n_bins).cast(dtype.bf16)
+        packed = arm.input("features", dtype.f32, "voxel", c.mel_bins + src_frames * n_bins, rows = most(flow_frames(c))).cast(dtype.bf16)
         mel, har = ops.gather.split_cols(packed, c.mel_bins)
         har, har_grid = ops.conv.pixel_shuffle(har, grid, [src_frames, 1, 1])
         x = s.conv_pre(mel, grid, conv1d(7, 3, 3))[0]
@@ -615,7 +634,7 @@ def chatterbox(c, kv_dt = None):
             },
             "guidance": 0.5,
             "form": "push",
-            "max_codes": 1000,
+            "max_codes": MAX_CODES,
             "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
         },
         "voice": {
@@ -631,7 +650,7 @@ def chatterbox(c, kv_dt = None):
             "guidance": 0.7,
             "form": "blend",
             "dtype": "f32",
-            "frames_per_code": 2,
+            "frames_per_code": FRAMES_PER_CODE,
         },
         "vocoder": {
             "f0": "s3gen.f0",

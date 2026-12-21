@@ -163,6 +163,24 @@ pub async fn generate(
     let (hop, c) = (space.temporal_compression.max(1), space.channels);
     let wanted = (req.seconds * audio.sample_rate as f32).round().max(1.0) as u32;
     let frames = wanted.div_ceil(hop);
+    // A clip past the frames the decoder states it reads a lane is the
+    // request's to fix: a 400 naming both, before any pass.
+    let vae = lane("vae.decode", "latents")?;
+    for input in vae.inputs.iter().filter(|i| i.name == "latents") {
+        if let Some(inferlet::model::RowCount::Most(most)) = input.rows
+            && frames > most
+        {
+            return Err(invalid(
+                format!(
+                    "these `seconds` are {frames} latent frames; this model's `vae.decode` \
+                     reads at most {most}: ask for fewer `seconds`"
+                ),
+                "seconds",
+            )
+            .into());
+        }
+    }
+
     let sched = SamplingSchedule::of_model(steps, frames).await?;
 
     // The denoiser's lanes, one a stream it states: the one reading
@@ -212,7 +230,6 @@ pub async fn generate(
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;
 
     // The latent decoded: one clip of `frames` frames.
-    let vae = lane("vae.decode", "latents")?;
     let decode = ForwardPass::new();
     on(&decode, 0, "vae.decode", "latents")?;
     let ws = WorkingSet::new();
