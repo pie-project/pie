@@ -11,7 +11,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
-load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_no_scale")
 load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 
@@ -36,7 +36,8 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # Submodules: AttnRes blend, audio/speaker/condition embedder, fused-projection
-# GDN mixer, head-gated GQA padded 32->64 with per-head temperature scaling,
+# GDN mixer, head-gated GQA padded 32->64 whose queries and keys are
+# RMS-normalized per head, the queries then scaled by each head's |temperature|,
 # latent SwiGLU MoE, and hybrid decoder layer.
 
 def attn_res(history, query, eps):
@@ -121,16 +122,19 @@ def gated_gqa(c):
     )
 
     def forward(s, x, inputs, positions):
-        q_raw = s.q_proj(x)
-        q_scaled = (q_raw.cast(dtype.f32) * s.temp).cast(q_raw.dtype)
-        qkv = ops.gather.concat_cols([q_scaled, s.k_proj(x), s.v_proj(x)])
+        gate = s.gate(x)
+        temp = (fill_like(gate.cast(dtype.f32), 0.0) + s.temp).abs()
+        q_raw = rmsnorm_no_scale(s.q_proj(x), hd, c.qk_eps)
+        q_scaled = (q_raw.cast(dtype.f32) * temp).cast(q_raw.dtype)
+        k = rmsnorm_no_scale(s.k_proj(x), hd, c.qk_eps)
+        qkv = ops.gather.concat_cols([q_scaled, k, s.v_proj(x)])
         q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
         pages = inputs.kv(s.kv)
         ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
         o_pad = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
         o, _ = ops.gather.split_q_gate(o_pad, hd)
-        return s.o_proj(gate_sigmoid_mul_heads(o, s.gate(x), hd, 1.0))
+        return s.o_proj(gate_sigmoid_mul_heads(o, gate, hd, 1.0))
 
     return module(s, forward)
 
@@ -146,14 +150,13 @@ def latent_moe(c, n_experts, top_k):
         down = expert_bank(n_experts, c.moe_latent, c.moe_inter, group = "experts"),
     )
 
+    # The `top_k` are picked by their logit less the expert's balancing
+    # `bias`, and weighted by a softmax of their logits alone.
     def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(s.router_norm(x), s.router),
-            n_experts,
-            top_k,
-            routing.sigmoid(renormalize = True),
-            bias = s.bias,
-        )
+        logits = ops.linear.matmul_f32(s.router_norm(x), s.router)
+        routes, _ = ops.linear.moe_route(logits - s.bias, n_experts, top_k, routing.softmax())
+        picked = logits.gather_cols(routes.cast(dtype.f32)).exp()
+        scores = picked / picked.sum_row()
         z = s.latent_down(x)
         g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
         u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
@@ -215,7 +218,7 @@ def zonos3(c):
             s.audio_in(reading("audio.embed"))
         else:
             lm_in = inputs
-        history = [s.embed(lm_in.tokens())]
+        history = [rmsnorm_no_scale(s.embed(lm_in.tokens()), None, c.eps)]
         positions = lm_in.positions()
         for layer in s.layers:
             history = layer(history, lm_in, positions)
@@ -262,6 +265,7 @@ SIZES = {
         theta = 10000.0,
         softcap = 15.0,
         eps = 1e-5,
+        qk_eps = 1e-6,
         audio = struct(
             n_codebooks = 10,
             audio_vocab = 4098,
