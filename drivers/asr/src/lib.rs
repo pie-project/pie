@@ -4,8 +4,8 @@
 //! The request is read from its form where the body is ([`request`]); its
 //! file stays a slice of the body's blob, which the host decodes and hears
 //! as the model states (`audio.decode`). The model's program
-//! ([`transcriber`], found by its readings and its `meta`: a CTC head
-//! over the encoder's rows, [`ctc`], a
+//! ([`transcriber`], found by its readings and its `meta`: a CTC head,
+//! [`ctc`], or a transducer, [`transducer`], over the encoder's rows, a
 //! decoder over them, [`attended`], or a language model they are spoken
 //! into; each through the stem [`ear`] states) writes the transcript,
 //! answered in the request's
@@ -23,6 +23,7 @@ pub mod ear;
 pub mod format;
 pub mod request;
 pub mod transcriber;
+pub mod transducer;
 
 use compat::ApiError;
 use format::Transcript;

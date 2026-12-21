@@ -15,6 +15,7 @@
 load(
     "./lib/conformer.poem",
     "conformer_encoder",
+    "nemo_hearing",
     "subsampler",
     "transducer_decoder",
 )
@@ -36,7 +37,7 @@ def parakeet(c):
     s = struct(
         conv = subsampler(c),
         encoder = conformer_encoder(c, c.dec_dim),
-        decoder = transducer_decoder(c, c.vocab + c.durations),
+        decoder = transducer_decoder(c, c.vocab + len(c.durations)),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
 
@@ -50,7 +51,14 @@ def parakeet(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The release's log-mel, each band normalized; its greedy TDT reading of
+    # the joint: the blank, the durations scored past the tokens, and at
+    # most `max_symbols_per_step` tokens a frame.
+    meta = {
+        "audio": nemo_hearing(c.mels, normalized = True),
+        "transducer": {"blank": c.vocab - 1, "durations": c.durations, "max_symbols": 10},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -66,7 +74,8 @@ SIZES = {
         sub_bands = 16,
         dec_dim = 640,
         dec_layers = 2,
-        durations = 5,
+        durations = [0, 1, 2, 3, 4],
+        mels = 128,
         eps = 1e-5,
         tokenizer_vocab = 8193,
     ),

@@ -1,7 +1,8 @@
 //! The bound model's speech program, chosen by its meta and its readings:
 //! a CTC head over the encoder's rows (`meta.ctc`, [`crate::ctc`]), a
-//! decoder that attends them as its memory ([`crate::attended`]), or a
-//! language model they are spoken into ([`Spliced`]).
+//! transducer (`meta.transducer`, [`crate::transducer`]), a decoder that
+//! attends the encoder's rows as its memory ([`crate::attended`]), or a
+//! language model the encoder's rows are spoken into ([`Spliced`]).
 //!
 //! The latter is a speech model built on Whisper's encoder, as its program
 //! states it: a clip's log-mel (the host's, by `audio.decode`) through `audio.conv`, its
@@ -28,15 +29,19 @@ pub enum Transcriber {
     Spliced(Spliced),
     Attended(crate::attended::Attended),
     Ctc(crate::ctc::Ctc),
+    Transducer(crate::transducer::Transducer),
 }
 
 impl Transcriber {
-    /// The bound model's: a CTC head where its meta states one (`ctc`),
-    /// else a decoder over memory where its `decode` reading has a `memory`
-    /// stream, else the encoder's rows spoken into its `text` reading.
-    /// `chunks_a_pass` is the latter's.
+    /// The bound model's: a transducer or a CTC head where its meta states
+    /// one (`transducer`, `ctc`), else a decoder over memory where its
+    /// `decode` reading has a `memory` stream, else the encoder's rows
+    /// spoken into its `text` reading. `chunks_a_pass` is the latter's.
     pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
         let meta = model::meta_value();
+        if let Some(rules) = meta.get("transducer") {
+            return crate::transducer::Transducer::bind(rules.clone()).map(Transcriber::Transducer);
+        }
         if let Some(spelling) = meta.get("ctc") {
             return crate::ctc::Ctc::bind(spelling.clone()).map(Transcriber::Ctc);
         }
@@ -46,8 +51,8 @@ impl Transcriber {
         Spliced::bind(chunks_a_pass).map(Transcriber::Spliced)
     }
 
-    /// Whether the model is told a language: a CTC head hears what it
-    /// hears.
+    /// Whether the model is told a language: a CTC head or a transducer
+    /// hears what it hears.
     pub fn takes_language(&self) -> bool {
         matches!(self, Transcriber::Spliced(_) | Transcriber::Attended(_))
     }
@@ -56,7 +61,7 @@ impl Transcriber {
     /// model knows it.
     pub fn language(&self, code: &str) -> Option<String> {
         match self {
-            Transcriber::Ctc(_) => None,
+            Transcriber::Ctc(_) | Transcriber::Transducer(_) => None,
             Transcriber::Spliced(s) => s.meta.transcribe.language(code).map(str::to_string),
             Transcriber::Attended(a) => {
                 let spelling = &a.meta.transcribe;
@@ -67,8 +72,8 @@ impl Transcriber {
     }
 
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
-    /// decoder over memory reads no `context`, and a CTC head takes each
-    /// row's best.
+    /// decoder over memory reads no `context`, and a CTC head or a
+    /// transducer takes each step's best.
     pub async fn transcribe(
         &self,
         clip: &Audio,
@@ -84,6 +89,7 @@ impl Transcriber {
             }
             Transcriber::Attended(a) => a.transcribe(clip, language, sampling, on_text).await,
             Transcriber::Ctc(c) => c.transcribe(clip, on_text).await,
+            Transcriber::Transducer(t) => t.transcribe(clip, on_text).await,
         }
     }
 }
