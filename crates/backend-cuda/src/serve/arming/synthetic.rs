@@ -220,54 +220,24 @@ impl Shell {
             .map(|p| p.max(1))
     }
 
-    /// `patches` token patches as clips: laid along t over at most `clips`
-    /// clips, the first taking what the even split leaves; the boxes and
-    /// their voxels. `None` where there are none.
+    /// `patches` token patches as clips ([`lay_clips`]), in blocks every
+    /// grid rule `class` runs admits ([`voxel_block`]); a patch a plane
+    /// where fewer patches than one block are left and its rules admit one
+    /// (else `None`: the class arms at a larger bucket).
     pub(super) fn clips_of(
         &self,
         class: usize,
         patches: u32,
         clips: u32,
     ) -> Option<(Vec<[u32; 3]>, u32)> {
-        let [pt, ph, pw] = self.token_patch(class);
-        // A class without a token patch lays its clips in spatial blocks
-        // every grid rule of the trace admits ([`poem_ir::GridRule::admits`]),
-        // so a strided stem's planes, carved at their share, hold the
-        // synthetic fire's out rows.
-        let [_, bh, bw] = voxel_block(&self.trace);
-        if ph == 1 && pw == 1 && bh * bw > 1 {
-            let units = patches / (bh * bw);
-            let clips = clips.min(units);
-            if clips == 0 {
-                return None;
-            }
-            let each = units / clips;
-            let boxes = (0..clips)
-                .map(|at| {
-                    [
-                        (each + if at == 0 { units % clips } else { 0 }) * pt,
-                        bh,
-                        bw,
-                    ]
-                })
-                .collect();
-            return Some((boxes, units * pt * bh * bw));
-        }
-        let clips = clips.min(patches);
-        if clips == 0 {
-            return None;
-        }
-        let each = patches / clips;
-        let boxes = (0..clips)
-            .map(|at| {
-                [
-                    (each + if at == 0 { patches % clips } else { 0 }) * pt,
-                    ph,
-                    pw,
-                ]
-            })
-            .collect();
-        Some((boxes, patches * pt * ph * pw))
+        let classes = &self.compiled.classes;
+        let runs = |at: usize| crate::voxels::runs_over(&self.trace, classes, at, class);
+        let patch = self.token_patch(class);
+        lay_clips(voxel_block(&self.trace, &runs), patch, patches, clips).or_else(|| {
+            crate::voxels::maps_clip(&self.trace, &runs, patch)
+                .then(|| lay_clips([1, 1, 1], patch, patches, clips))
+                .flatten()
+        })
     }
 
     /// The class a lane of `class` lands in once it carries an adapter: the
@@ -414,7 +384,9 @@ impl Shell {
 /// axis's stride or factor where a rule divides that axis's rows; the most
 /// any chain needs. A tiling's windows count as such a factor at its own
 /// grid, so the block lands whole windows wherever the trace carves them.
-pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
+/// Only the nodes `runs` keeps (by index: those that run over a class's
+/// rows) count: a class never takes another reading's strides.
+pub(super) fn voxel_block(trace: &poem_ir::Trace, runs: &dyn Fn(usize) -> bool) -> [u32; 3] {
     use poem_ir::{Conv, Def, GridRule, Operation, RuntimeInput};
 
     let factor = |rule: GridRule| -> [u32; 2] {
@@ -444,7 +416,7 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
         })
     };
     let mut block = [1u32, 1, 1];
-    for node in &trace.nodes {
+    for (_, node) in trace.nodes.iter().enumerate().filter(|(at, _)| runs(*at)) {
         let (mut chain, mut at, tiled) = match &node.op {
             Operation::Conv(Conv::Grid { y, .. }) => ([1u32, 1], *y, false),
             Operation::Conv(
@@ -476,7 +448,7 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
     // does not divide (128 bands to 65, 33, 17), so strides and factors do
     // not multiply up to what a later unshuffle divides: the first longer
     // extent of one axis that every rule maps.
-    let maps = |block: &[u32; 3]| crate::voxels::maps_clip(trace, *block);
+    let maps = |block: &[u32; 3]| crate::voxels::maps_clip(trace, runs, *block);
     if maps(&block) {
         return block;
     }
@@ -486,6 +458,37 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
         .find(maps)
         .or_else(|| (w..=LONGEST_BLOCK).map(|w| [1, h, w]).find(maps))
         .unwrap_or(block)
+}
+
+/// `patches` token patches of `patch` as clips, laid along t over at most
+/// `clips` clips, the first taking what the even split leaves: each clip's
+/// plane a block of whole patches `block` divides, so a strided or windowed
+/// class's planes hold the synthetic fire's out rows. The boxes and their
+/// voxels; `None` where not one block is left.
+fn lay_clips(
+    block: [u32; 3],
+    patch: [u32; 3],
+    patches: u32,
+    clips: u32,
+) -> Option<(Vec<[u32; 3]>, u32)> {
+    let [pt, ph, pw] = patch;
+    let (bh, bw) = (lcm(block[1], ph), lcm(block[2], pw));
+    let units = patches / ((bh / ph) * (bw / pw));
+    let clips = clips.min(units);
+    if clips == 0 {
+        return None;
+    }
+    let each = units / clips;
+    let boxes = (0..clips)
+        .map(|at| {
+            [
+                (each + if at == 0 { units % clips } else { 0 }) * pt,
+                bh,
+                bw,
+            ]
+        })
+        .collect();
+    Some((boxes, units * pt * bh * bw))
 }
 
 /// The least common multiple of two axis factors.
@@ -520,8 +523,45 @@ mod tests {
                 .unwrap()
                 .trace(entry, poem::Platform::Cuda, &Knobs::default())
                 .unwrap();
-            assert_eq!(super::voxel_block(&trace), block, "{entry}");
-            assert!(crate::voxels::maps_clip(&trace, block), "{entry}");
+            assert_eq!(super::voxel_block(&trace, &|_| true), block, "{entry}");
+            assert!(
+                crate::voxels::maps_clip(&trace, &|_| true, block),
+                "{entry}"
+            );
         }
+    }
+
+    /// FLUX.2's denoise class, patched 2x2 beside the VAE encoder's stride
+    /// of 8, lays its clips in its own patches, not the encoder's blocks;
+    /// a seat short of a block lays none.
+    #[test]
+    fn a_patched_class_lays_its_own_blocks() {
+        use poem_ir::{Conv, Operation};
+
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let args = poem::Args::parse(["size=klein_4b"]).unwrap();
+        let mut trace = Program::open_with_args(&Source::dir(&models), "flux2.poem", &args)
+            .unwrap()
+            .trace("flux2.poem", poem::Platform::Cuda, &Knobs::default())
+            .unwrap();
+        poem_compiler::regime::desugar_with_defaults(&mut trace, &[]).unwrap();
+        let classes = poem_ir::check::classes::resolve_classes(&trace).unwrap();
+        let patchify = trace
+            .nodes
+            .iter()
+            .position(|node| matches!(node.op, Operation::Conv(Conv::Patchify { .. })))
+            .unwrap();
+        let whole = super::voxel_block(&trace, &|_| true);
+        assert!(whole[1] >= 8 && whole[2] >= 8, "{whole:?}");
+        for class in classes.node_mask[patchify].iter() {
+            let runs = |at: usize| crate::voxels::runs_over(&trace, &classes, at, class);
+            let block = super::voxel_block(&trace, &runs);
+            assert_eq!(
+                super::lay_clips(block, [1, 2, 2], 16, 4),
+                Some((vec![[4, 2, 2]; 4], 64)),
+                "class {class}: {block:?}"
+            );
+        }
+        assert_eq!(super::lay_clips([1, 8, 8], [1, 2, 2], 15, 4), None);
     }
 }

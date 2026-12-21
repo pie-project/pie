@@ -589,7 +589,19 @@ impl FireCtx<'_> {
             p.lengths.table_lanes(),
         )?;
         if !p.voxel_tables.grid.is_empty() {
-            crate::voxels::check_grid_rules(self.trace, &p.voxel_tables.grid)?;
+            let mut clip_classes = vec![u32::MAX; p.voxel_tables.grid.len() / 4];
+            for lane in p.composition.lanes() {
+                let at = lane.clip_offset as usize;
+                if let Some(clips) = clip_classes.get_mut(at..at + lane.clips as usize) {
+                    clips.fill(lane.class);
+                }
+            }
+            crate::voxels::check_grid_rules(
+                self.trace,
+                &self.compiled.classes,
+                &clip_classes,
+                &p.voxel_tables.grid,
+            )?;
         }
         let voxels = if p.voxel_tables.grid.is_empty() {
             None
