@@ -71,13 +71,19 @@ fn bf16_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 
 /// `model`'s answer to one clip of `x`, its weight `w` where it reads one;
 /// `None` with no device.
-fn fire(model: &impl ForwardHybrid, w: Option<&Weight>, clip: [u32; 3], x: &[f32]) -> Option<Vec<f32>> {
+fn fire(
+    model: &impl ForwardHybrid,
+    w: Option<&Weight>,
+    clip: [u32; 3],
+    x: &[f32],
+) -> Option<Vec<f32>> {
     let device = crate::gpu::device_boot();
     if Context::bind(&device, backend::ALLOWANCE).is_err() {
         eprintln!("not asked: no device");
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("pie-{}-pads-{}", backend::NAME, std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("pie-{}-pads-{}", backend::NAME, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let container = dir.join("w.zt");
