@@ -25,7 +25,7 @@
 
 pub mod encode;
 pub mod flow;
-pub mod lane;
+pub mod kv;
 pub mod request;
 pub mod speech;
 

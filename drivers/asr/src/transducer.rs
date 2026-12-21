@@ -19,9 +19,10 @@
 //! tag, say), which the prediction network still reads.
 
 use crate::ear::Ear;
-use crate::transcriber::{Heard, Lane};
+use crate::transcriber::Heard;
 use crate::{ctc::argmax, format::unsent};
 use inferlet::eta::prelude::*;
+use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
@@ -87,7 +88,7 @@ impl Transducer {
         let rules: Rules = serde_json::from_value(rules).map_err(|why| {
             format!("the model's `meta.transducer` is no rules (`blank`, `durations`, `max_symbols`): {why}")
         })?;
-        let decode = Lane::of("decode", None)?;
+        let decode = Lane::of("decode")?;
         let rows = decode
             .decl
             .inputs
@@ -116,8 +117,8 @@ impl Transducer {
             ear: Ear::bound()?,
             carries: carries.iter().map(|i| (i.name.clone(), i.width)).collect(),
             rules,
-            conv: Lane::of("audio.conv", None)?,
-            encode: Lane::of("audio.encode", None)?,
+            conv: Lane::of("audio.conv")?,
+            encode: Lane::of("audio.encode")?,
             decode,
             frame,
             specials: model::special_tokens().iter().map(|t| t.id).collect(),

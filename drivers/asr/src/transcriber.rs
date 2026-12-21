@@ -19,6 +19,7 @@
 
 use crate::format::unsent;
 use inferlet::eta::prelude::*;
+use inferlet::lane::{Lane, one};
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
@@ -221,69 +222,6 @@ fn position(at: usize, width: usize) -> Vec<f32> {
     row
 }
 
-/// A lane of reading `reading`, on `stream` if it has one.
-pub(crate) struct Lane {
-    pub(crate) reading: &'static str,
-    stream: Option<&'static str>,
-    pub(crate) decl: model::LaneDecl,
-}
-
-impl Lane {
-    pub(crate) fn of(reading: &'static str, stream: Option<&'static str>) -> Result<Lane> {
-        let mut switches = vec![("reading", reading)];
-        switches.extend(stream.map(|s| ("stream", s)));
-        let decl = model::lane_of(&switches)
-            .map_err(|why| format!("this model has no `{reading}` lane: {why}"))?;
-        Ok(Lane {
-            reading,
-            stream,
-            decl,
-        })
-    }
-
-    pub(crate) fn input(&self, axis: model::InputAxis) -> Result<&model::InputDecl> {
-        self.decl
-            .inputs
-            .iter()
-            .find(|i| i.axis == axis)
-            .ok_or_else(|| format!("the `{}` lane takes no {axis:?} input", self.reading))
-    }
-
-    pub(crate) fn width(&self, name: &str) -> Result<u32> {
-        self.decl
-            .outputs
-            .iter()
-            .find(|o| o.name == name)
-            .map(|o| o.width)
-            .ok_or_else(|| format!("the `{}` lane writes no `{name}`", self.reading))
-    }
-
-    pub(crate) fn pass(&self) -> Result<ForwardPass> {
-        let pass = ForwardPass::new();
-        pass.switch(0, "reading", self.reading)?;
-        if let Some(stream) = self.stream {
-            pass.switch(0, "stream", stream)?;
-        }
-        Ok(pass)
-    }
-
-    /// One pass over `x`, bound to the lane's `axis` input, `rows` rows of
-    /// `output` read out.
-    pub(crate) async fn run(
-        &self,
-        axis: model::InputAxis,
-        output: &'static str,
-        x: Channel,
-        rows: u32,
-        pipe: &Pipeline,
-    ) -> Result<Vec<f32>> {
-        let width = self.width(output)?;
-        let pass = self.pass()?;
-        pass.input(0, &self.input(axis)?.name, &x)?;
-        compat::seq2seq::encode(pass, output, rows, width, pipe).await
-    }
-}
-
 /// One pass of a voxel reading over the clip `x`, `rows` rows read out.
 async fn voxels(
     lane: &Lane,
@@ -292,16 +230,22 @@ async fn voxels(
     rows: u32,
     pipe: &Pipeline,
 ) -> Result<Vec<f32>> {
-    lane.run(model::InputAxis::Voxel, output, x, rows, pipe)
-        .await
+    encoded(lane, model::InputAxis::Voxel, output, x, rows, pipe).await
 }
 
-/// The one token `text`, a marker, encodes to.
-pub(crate) fn one(text: &str) -> Result<u32> {
-    match model::encode(text).as_slice() {
-        [id] => Ok(*id),
-        ids => Err(format!("`{text}` encodes to {ids:?}, not one marker")),
-    }
+/// One fire of `lane` over `x`, bound to its `axis` input, `rows` rows of
+/// `output` read out.
+pub(crate) async fn encoded(
+    lane: &Lane,
+    axis: model::InputAxis,
+    output: &str,
+    x: Channel,
+    rows: u32,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    let input = lane.input_on(axis)?.name.clone();
+    let mut out = lane.fire(&[(&input, &x)], &[(output, rows)], pipe).await?;
+    Ok(out.remove(0))
 }
 
 /// A transcriber speaking the encoder's rows into the text reading: its
@@ -334,10 +278,10 @@ impl Spliced {
         let meta = Meta::bound()?;
         let spelling = &meta.transcribe;
         Ok(Spliced {
-            conv: Lane::of("audio.conv", None)?,
-            encode: Lane::of("audio.encode", None)?,
-            text: Lane::of("text", Some("text"))?,
-            spoken: Lane::of("text", Some("audio"))?,
+            conv: Lane::of("audio.conv")?,
+            encode: Lane::of("audio.encode")?,
+            text: Lane::on("text", Some("text"))?,
+            spoken: Lane::on("text", Some("audio"))?,
             pad: one(&spelling.pad)?,
             stops: spelling
                 .stops
@@ -534,7 +478,7 @@ impl Kv<'_> {
             pass.embed(&toks, &indptr)?;
         }
         if let Some(rows) = audio {
-            let input = lane.input(model::InputAxis::Row)?;
+            let input = lane.input_on(model::InputAxis::Row)?;
             let x = Channel::from_shaped([tokens.len() as u32, input.width], rows);
             pass.input(0, &input.name, &x)?;
         }

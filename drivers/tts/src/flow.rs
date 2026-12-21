@@ -9,8 +9,9 @@
 //! voice's lengths, the codes' markers, the guidance and how each code is
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
-use crate::lane::{Kv, Lane, one};
+use crate::kv::Kv;
 use inferlet::eta::prelude::*;
+use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Pieces, encode_marked};
 use inferlet::vocoder::{SineSource, Stft};
 use serde::Deserialize;
