@@ -198,7 +198,6 @@ const SILENT: &[&str] = &[
     "ltx2",
     "mimi",
     "minimax_h3",
-    "nemotron_asr",
     "p_image",
     "qwen3_tts",
     "sd15",

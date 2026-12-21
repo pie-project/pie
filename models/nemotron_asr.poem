@@ -63,8 +63,8 @@ def nemotron_asr(c):
     `c.tokenizer_vocab` states the release's id count."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        conv = subsampler(c, names = NAMES, causal = True),
-        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c))),
+        conv = subsampler(c, names = NAMES, causal = True, seconds = c.largest),
+        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c)), seconds = c.largest),
         decoder = transducer_decoder(c, c.vocab),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
@@ -82,7 +82,7 @@ def nemotron_asr(c):
     # The release's log-mel, not normalized; its greedy RNN-T reading of the
     # joint: the blank and at most `max_symbols_per_step` tokens a frame.
     meta = {
-        "audio": nemo_hearing(c.mels, normalized = False, causal = True),
+        "audio": nemo_hearing(c.mels, normalized = False, causal = True, seconds = c.largest),
         "transducer": {"blank": c.vocab - 1, "max_symbols": 10},
     }
     return program(s, forward, precisions = precisions, meta = meta)
@@ -92,6 +92,15 @@ SIZES = {
     # Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`); its language prompt at `default_prompt_id`, the release's auto-detection.
     "0p6b": struct(
         vocab = 13088,
+        # The longest clip one pass hears, in whole seconds: Transformers'
+        # reading of the release (`Nemotron3_5AsrForRNNT`, whose encoder is
+        # `NemotronAsrStreamingForRNNT`'s) refuses an offline pass of more
+        # rows than its encoder config's `max_position_embeddings`, 5000
+        # (`modeling_nemotron_asr_streaming.py`,
+        # `NemotronAsrStreamingEncoderRelPositionalEncoding.forward`). 400 s
+        # are 40001 log-mel frames, 5001 rows past the subsampler's three
+        # stride-2 convolutions; 399 s make 4989.
+        largest = 399,
         enc_dim = 1024,
         enc_heads = 8,
         enc_ffn = 4096,
