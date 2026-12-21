@@ -954,8 +954,11 @@ impl Weights {
 
     #[must_use]
     pub fn bytes(&self) -> u64 {
+        self.private_bytes() + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+    }
+
+    pub(crate) fn private_bytes(&self) -> u64 {
         self.store.bytes()
-            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
             + self
                 .decoded
                 .iter()

@@ -2759,6 +2759,33 @@ impl Pools {
         &self.weight_caches
     }
 
+    /// A slot owns the backing of its whole chunk, shared with the other
+    /// slots there. Fixed ring slots occupy separate bytes in the tables run.
+    pub(crate) fn private_weight_bytes(&self) -> u64 {
+        let mut chunks = std::collections::HashSet::new();
+        let mut fixed = 0;
+        for cache in &self.weight_caches {
+            let shape = &cache.shape;
+            if cache.ringed() {
+                fixed += super::streamed::Cache::ring_bytes_for(shape);
+            }
+            if let Some(residency) = &self.last_residency {
+                let staging = residency.staging.iter().filter(|(id, _)| *id == shape.id);
+                let resident = residency
+                    .resident
+                    .iter()
+                    .filter(|entry| entry.atom.shape == shape.id);
+                chunks.extend(
+                    staging
+                        .flat_map(|(_, slots)| slots.iter().copied())
+                        .chain(resident.map(|entry| entry.slot))
+                        .map(|slot| slot / shape.per_chunk.max(1)),
+                );
+            }
+        }
+        fixed + chunks.len() as u64 * self.chunk_bytes()
+    }
+
     /// The byte offset in the pool of weight slot ref `slot` of a shape of
     /// `per_chunk` slots of `slot_bytes`: refused on the null chunk, past
     /// the pool, or on a chunk with no memory behind it.

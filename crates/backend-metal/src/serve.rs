@@ -2958,6 +2958,10 @@ impl Shell {
         Ok(())
     }
 
+    pub(crate) fn private_weight_bytes(&self) -> u64 {
+        self.weights.private_bytes() + self.pools.private_weight_bytes()
+    }
+
     /// Puts the weights' own copies in the queue's residency set wherever a
     /// fire may read one in place: a cache whose atoms are not all in slots
     /// under a held set, and the load did not seat them all. A cache a held
