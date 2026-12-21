@@ -4,7 +4,7 @@
 # bucket bias (layer 0's shared by every layer, or each layer its own where
 # `c.per_layer_bias`), gated-GELU FFNs, cross-attention over the encoder's
 # memory and an untied head. One program reads both halves: `switch("reading",
-# ["encoder", "decoder"])`, the decoder given the memory as its `"memory"`
+# ["encode", "decode"])`, the decoder given the memory as its `"memory"`
 # stream's input rows.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
@@ -72,6 +72,13 @@ def t5_encoder(c, n_layers):
 
     return module(s, forward)
 
+def causal(table, max_len):
+    """`table`, a decoder's relative bias `[heads, 2 * max_len - 1]` (a key
+    `d` rows past its query reads column `d + max_len - 1`), with every key
+    past its query masked out: the decoder attends only what it has written."""
+    past = iota_like(table, 2 * max_len - 1).gt(float(max_len - 1))
+    return past.select(-1e30, table)
+
 def t5_decoder_layer(c):
     inner = c.heads * c.d_kv
     s = struct(
@@ -94,7 +101,7 @@ def t5_decoder_layer(c):
 
     def forward(s, y, dec_arm, mem, dec_g, mem_g, shared_table):
         table = (
-            ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False)
+            causal(ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False), c.max_len)
             if s.rel_bias != None
             else shared_table
         )
@@ -149,7 +156,7 @@ def t5_decoder(c, n_layers):
         table = (
             None
             if s.rel_bias == None
-            else ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False)
+            else causal(ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False), c.max_len)
         )
 
         y = shared(dec_arm.tokens())
@@ -171,15 +178,16 @@ def t5(c, layers = None):
     )
 
     def forward(s, inputs):
-        switch("reading", ["encoder", "decoder"])
+        switch("reading", ["encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        s.encoder(inputs.on(fact.switch("reading", "encoder")), s.shared)
-        s.decoder(inputs.on(fact.switch("reading", "decoder")), s.shared)
+        s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
+        s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The decoder opens on `<pad>`, the release's `decoder_start_token_id`.
+    return program(s, forward, precisions = precisions, meta = {"decoder_start": [0]})
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

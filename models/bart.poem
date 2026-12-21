@@ -166,7 +166,9 @@ def bart(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The decoder opens on `</s>`, the release's `decoder_start_token_id`,
+    # then `<s>`, its `forced_bos_token_id`.
+    return program(s, forward, precisions = precisions, meta = {"decoder_start": [2, 0]})
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
