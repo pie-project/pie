@@ -1570,6 +1570,7 @@ impl PreparedLoad<'_> {
                 .max()
                 .unwrap_or(0)
                 .max(1),
+            inputs: (voxel_inputs.len() as u64).max(1),
             token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
                 poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
                 _ => None,

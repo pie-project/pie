@@ -90,7 +90,8 @@ pub struct InputBinding {
 pub struct DitBindings {
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire is fed, by id.
+    pub voxels: Vec<(u32, Tensor)>,
     pub group_of_lane: Option<Tensor>,
     pub packings: Vec<(poem_ir::Selection, PackingBindings)>,
     pub inputs: Vec<InputBinding>,
@@ -974,12 +975,15 @@ impl<'c> Run<'c> {
                 width,
                 dtype,
             } => {
-                let voxels = dit.voxels.unwrap_or_else(|| missing("the voxel input"));
+                let voxels = (dit.voxels.iter())
+                    .find(|(fed, _)| *fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| missing("the voxel input"));
                 assert_eq!(
                     (voxels.width, voxels.dtype),
                     (width, dtype),
-                    "value {at} reads a {width}-wide {dtype:?} voxel input (guest input {id}) \
-                     and this fire fed another: the clips ran in another class",
+                    "value {at} reads voxel input {id} as {width}-wide {dtype:?} and this fire \
+                     staged it otherwise",
                 );
                 voxels
             }

@@ -868,7 +868,7 @@ impl Shell {
         } = self.device_ports(lanes, &resolved, &envelope_of)?;
 
         let media_of = self.media_rows(media, &lane_rows)?;
-        let clips_of = self.clip_rows(clips, lanes.len())?;
+        let (clips_of, shots_of) = self.clip_rows(clips, lanes.len())?;
         let submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&lane_rows)
@@ -1640,6 +1640,14 @@ impl Shell {
                     continue;
                 }
                 let Some(feed) = seated.inputs.iter().find(|feed| feed.id == seat.id) else {
+                    // A voxel input the lane lays from the host.
+                    if seat.voxel()
+                        && shots_of[row.source as usize]
+                            .iter()
+                            .any(|tile| tile.input == seat.id && !tile.payload.is_empty())
+                    {
+                        continue;
+                    }
                     return Err(Fault::Program {
                         at: "serve::prepare",
                         why: format!(
@@ -1705,34 +1713,10 @@ impl Shell {
         let mut voxel_grid: Vec<i32> = Vec::new();
         let mut voxel_slots: Vec<i32> = Vec::new();
         let mut voxel_token_grid: Vec<i32> = Vec::new();
-        let mut voxel_payload: Vec<u8> = Vec::new();
+        let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
+        let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         if composition.clips() > 0 {
             let token_patch = self.voxel_seat.and_then(|seat| seat.token_patch);
-            // The fire stages one voxel payload, which every voxel input it
-            // reads is bound over: its host lanes feed one input, at its row.
-            let mut fed: Option<u32> = None;
-            for row in composition.lanes() {
-                let Some(tile) = clips_of[row.source as usize].filter(|t| !t.payload.is_empty())
-                else {
-                    continue;
-                };
-                if fed.is_some_and(|id| id != tile.input) {
-                    return Err(Fault::Program {
-                        at: "serve::prepare",
-                        why: format!(
-                            "lane {} feeds voxel input {} and an earlier lane of the fire \
-                             another; a fire stages one",
-                            row.source, tile.input
-                        ),
-                    });
-                }
-                fed = Some(tile.input);
-            }
-            let row_bytes = fed
-                .and_then(|id| self.voxel_inputs.iter().find(|input| input.id == id))
-                .map(poem_exec::feeds::Seat::row_bytes)
-                .unwrap_or_else(|| self.voxel_seat.map_or(1, |seat| seat.row_bytes));
-            voxel_payload = vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
@@ -1761,17 +1745,37 @@ impl Shell {
                 if token_patch.is_some() && token_row > row.row_offset + row.rows {
                     return Err(token_refusal(row.source));
                 }
-                if !tile.payload.is_empty() {
+                // Each voxel input a host record lays, in its own rows at
+                // its own width and element.
+                for shot in (shots_of[row.source as usize].iter()).filter(|t| !t.payload.is_empty())
+                {
+                    let Some(k) =
+                        (self.voxel_inputs.iter()).position(|input| input.id == shot.input)
+                    else {
+                        return Err(Fault::Program {
+                            at: "serve::prepare",
+                            why: format!(
+                                "lane {} lays voxel input {}, which the plan does not read",
+                                row.source, shot.input
+                            ),
+                        });
+                    };
+                    let row_bytes = self.voxel_inputs[k].row_bytes();
+                    let payload = &mut voxel_payloads[k];
+                    if payload.is_empty() {
+                        *payload =
+                            vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
+                    }
                     let at = u64::from(row.voxel_offset) * row_bytes;
-                    let end = at + tile.payload.len() as u64;
-                    if end > voxel_payload.len() as u64 {
+                    let end = at + shot.payload.len() as u64;
+                    if end > payload.len() as u64 {
                         return Err(Fault::Ceiling {
                             what: "voxel payload bytes",
                             need: end,
-                            have: voxel_payload.len() as u64,
+                            have: payload.len() as u64,
                         });
                     }
-                    voxel_payload[at as usize..end as usize].copy_from_slice(tile.payload);
+                    payload[at as usize..end as usize].copy_from_slice(shot.payload);
                 }
             }
         }
@@ -1884,7 +1888,8 @@ impl Shell {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots,
-                    payload: &voxel_payload,
+                    inputs: &voxel_ids,
+                    payloads: &voxel_payloads,
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 group_of_lane: &group_of_lane,
@@ -2308,8 +2313,9 @@ impl Shell {
         let mut casts: Vec<(u32, u32, u32)> = Vec::new();
         for feed in &p.input_feeds {
             let (store, at) = if feed.voxel {
-                self.inputs[self.arena.current()][p.arm]
-                    .voxel_payload()
+                (self.voxel_inputs.iter())
+                    .position(|input| input.id == feed.id)
+                    .and_then(|index| self.inputs[self.arena.current()][p.arm].voxel_payload(index))
                     .ok_or_else(|| Fault::Program {
                         at: "serve::feed_inputs",
                         why: format!(
@@ -3288,13 +3294,17 @@ impl Shell {
         Ok(media_of)
     }
 
-    /// Each lane's clip record, checked against the load's voxel seat.
+    /// Each lane's clips (its first record) and every record it submits:
+    /// one a voxel input it lays from the host, each over the same clips;
+    /// checked against the load's voxel seat.
+    #[allow(clippy::type_complexity)]
     fn clip_rows<'c>(
         &self,
         clips: &'c [Clips<'c>],
         lanes_len: usize,
-    ) -> Result<Vec<Option<&'c Clips<'c>>>> {
+    ) -> Result<(Vec<Option<&'c Clips<'c>>>, Vec<Vec<&'c Clips<'c>>>)> {
         let mut clips_of: Vec<Option<&'c Clips<'c>>> = vec![None; lanes_len];
+        let mut shots_of: Vec<Vec<&'c Clips<'c>>> = vec![Vec::new(); lanes_len];
         for tile in clips {
             if self.voxel_seat.is_none() {
                 return Err(Fault::Program {
@@ -3325,19 +3335,24 @@ impl Shell {
                     ),
                 });
             }
-            if clips_of[at].is_some() {
+            if clips_of[at].is_some_and(|first| {
+                first.boxes != tile.boxes
+                    || shots_of[at].iter().any(|held| held.input == tile.input)
+            }) {
                 return Err(Fault::Program {
                     at: "serve::prepare",
                     why: format!(
-                        "lane {} submits two clip records; a lane's clips are one \
-                         concatenation with one payload order",
+                        "lane {} submits two clip records of other clips, or two of one voxel \
+                         input; a lane's clips are one concatenation, each input laid once \
+                         over them",
                         tile.lane
                     ),
                 });
             }
-            clips_of[at] = Some(tile);
+            clips_of[at].get_or_insert(tile);
+            shots_of[at].push(tile);
         }
-        Ok(clips_of)
+        Ok((clips_of, shots_of))
     }
 
     /// One lane row of a fire, staged into the accumulators the fire builds
