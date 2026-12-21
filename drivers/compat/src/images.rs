@@ -261,12 +261,14 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
 
 /// A 400 for a size whose `voxels` latents a lane are past the `most` the
 /// model's `reading` reads a lane (its `latents` input's `most(n)`), naming
-/// both: a request too large for the model, not a server fault.
+/// both: a request too large for the model, not a server fault. `release`
+/// is the largest picture its release documents, where its meta states it:
+/// its latents, its pixels, and the source stating them.
 pub fn voxels_fit(
     reading: &str,
     voxels: u32,
     most: u32,
-    release: Option<(u32, &str)>,
+    release: Option<(u32, u64, &str)>,
 ) -> Result<(), ApiError> {
     if voxels <= most {
         return Ok(());
@@ -274,11 +276,13 @@ pub fn voxels_fit(
     let bound = match release {
         // The deployment seats less than the release documents: the room
         // its card leaves past the model's token top.
-        Some((documented, source)) if most < documented => format!(
+        Some((documented, pixels, source)) if most < documented => format!(
             "this deployment's `{reading}` seats at most {most}, what its card's room leaves \
-             past the model's token top (the release documents {documented}: {source})"
+             past the model's token top (the release documents {documented}, a picture of {}: \
+             {source})",
+            picture(pixels)
         ),
-        Some((_, source)) => format!(
+        Some((_, _, source)) => format!(
             "this model's `{reading}` reads at most {most} (its largest picture, as {source} \
              states it)"
         ),
@@ -288,6 +292,17 @@ pub fn voxels_fit(
         format!("this `size` is {voxels} latents a picture; {bound}: ask for a smaller `size`"),
         "size",
     ))
+}
+
+/// `pixels` as a picture's size: its side where it is a square's, else
+/// its megapixels.
+fn picture(pixels: u64) -> String {
+    let side = pixels.isqrt();
+    if side * side == pixels {
+        format!("{side}x{side} pixels")
+    } else {
+        format!("{:.1} megapixels", pixels as f64 / 1e6)
+    }
 }
 
 /// The reply: each PNG as `b64_json`, and the trace where one was asked for.
@@ -340,7 +355,7 @@ mod tests {
             "vae.decode",
             16641,
             16384,
-            Some((16384, "the card")),
+            Some((16384, 1048576, "the card")),
         ));
         assert!(
             [
@@ -360,13 +375,14 @@ mod tests {
             "vae.decode",
             9000,
             8192,
-            Some((16384, "the card")),
+            Some((16384, 1048576, "the card")),
         ));
         assert!(
             [
                 "9000",
                 "8192",
                 "16384",
+                "1024x1024 pixels",
                 "the card",
                 "this deployment",
                 "token top"

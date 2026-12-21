@@ -436,7 +436,11 @@ async fn generate(
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        (u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX), source)
+        (
+            u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX),
+            pixels,
+            source,
+        )
     });
     for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
         for input in decl.inputs.iter().filter(|i| i.name == "latents") {
