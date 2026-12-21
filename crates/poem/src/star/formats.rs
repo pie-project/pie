@@ -577,6 +577,12 @@ pub(crate) struct Snapshot {
     names: std::collections::HashSet<String>,
     tensors: std::collections::HashMap<String, (Vec<u64>, Result<Encoding, String>)>,
     attributes: Option<ztensor::format::cbor::Value>,
+    /// What each file states of itself, once each ([`Source::attributes_of`]),
+    /// and the one each tensor's file states, by its index there.
+    ///
+    /// [`Source::attributes_of`]: ztensor::Source::attributes_of
+    stated: Vec<ztensor::format::cbor::Value>,
+    stated_by: std::collections::HashMap<String, usize>,
 }
 
 impl Snapshot {
@@ -587,6 +593,8 @@ impl Snapshot {
             names: std::collections::HashSet::new(),
             tensors: std::collections::HashMap::new(),
             attributes: None,
+            stated: Vec::new(),
+            stated_by: std::collections::HashMap::new(),
         })
     }
 
@@ -611,10 +619,27 @@ impl Snapshot {
                 Some((name.to_string(), (tensor.shape().to_vec(), encoding)))
             })
             .collect();
+        let mut seen: Vec<*const ztensor::format::cbor::Value> = Vec::new();
+        let mut stated = Vec::new();
+        let mut stated_by = std::collections::HashMap::new();
+        for name in src.names() {
+            let Some(own) = src.attributes_of(name) else {
+                continue;
+            };
+            let at = seen.iter().position(|&p| std::ptr::eq(p, own));
+            let at = at.unwrap_or_else(|| {
+                seen.push(std::ptr::from_ref(own));
+                stated.push(own.clone());
+                stated.len() - 1
+            });
+            stated_by.insert(name.to_string(), at);
+        }
         Snapshot {
             names: src.names().map(str::to_string).collect(),
             tensors,
             attributes: src.attributes().cloned(),
+            stated,
+            stated_by,
         }
     }
 }
@@ -1475,12 +1500,19 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             .map_err(|why| anyhow::anyhow!("{why}"))
     }
 
-    /// The checkpoint's attribute `key`, as text, or `None`.
-    fn text_attribute(#[starlark(require = pos)] key: &str) -> anyhow::Result<NoneOr<String>> {
+    /// The checkpoint's attribute `key`, as text, or `None`; with `of`, the
+    /// one the file holding the tensor `of` states (a pipeline component's
+    /// own), `None` where it holds no such tensor.
+    fn text_attribute(
+        #[starlark(require = pos)] key: &str,
+        #[starlark(require = named, default = NoneOr::None)] of: NoneOr<String>,
+    ) -> anyhow::Result<NoneOr<String>> {
         source(|src| {
-            match src
-                .attributes
-                .as_ref()
+            let attributes = match &of {
+                NoneOr::None => src.attributes.as_ref(),
+                NoneOr::Other(name) => src.stated_by.get(name).map(|&at| &src.stated[at]),
+            };
+            match attributes
                 .and_then(|a| a.get(key))
                 .and_then(|v| v.as_text())
             {
