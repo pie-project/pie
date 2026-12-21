@@ -184,9 +184,29 @@ fn lane_count(
     Ok(count)
 }
 
+/// The rows a lane of `patches` patches carries under its voxel input's
+/// `stated` count, or what the input reads that the patches break.
+fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
+    use poem_ir::RowCount::{Exact, Multiple, PatchesPlus};
+    match stated {
+        None => Ok(patches),
+        Some(Exact(n)) if patches == n => Ok(n),
+        Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
+        Some(Multiple(n)) => patches
+            .checked_next_multiple_of(n)
+            .ok_or_else(|| format!("reads a multiple of {n} rows, past any count")),
+        Some(PatchesPlus {
+            patches: Some(n), ..
+        }) if patches != n => Err(format!("reads a clip of exactly {n} patches")),
+        Some(PatchesPlus { rows, .. }) => patches
+            .checked_add(rows)
+            .ok_or_else(|| format!("reads {rows} rows past them, past any count")),
+    }
+}
+
 /// One float lane's rows and clips, as `program` counts them against
 /// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
-/// clip padded to its voxel input's stated `rows`.
+/// clip as its voxel input states its `rows` ([`clip_rows`]).
 fn float_lane_rows(
     model: &crate::model::Model,
     at: usize,
@@ -198,7 +218,7 @@ fn float_lane_rows(
         .iter()
         .filter_map(|binding| binding.clip)
         .collect();
-    // One row per patch of each clip, padded to its input's `rows`.
+    // One row per patch of each clip.
     let tokens = |[pt, ph, pw]: [u32; 3]| {
         clips
             .iter()
@@ -214,20 +234,15 @@ fn float_lane_rows(
             decl.rows.map(|rows| (Some(rows), decl.name.as_str()))
         })
         .unwrap_or((None, ""));
-    let padded = |tokens: u32| match stated {
-        None => Some(tokens),
-        Some(poem_ir::RowCount::Exact(n)) => (tokens == n).then_some(n),
-        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
-    };
+    let padded = |patches: u32| clip_rows(stated, patches);
     let rows = match input_rows(&lane.inputs) {
         Ok(Some(rows)) => rows,
         Ok(None) if !clips.is_empty() => match decl.patch.map(tokens).map(padded) {
             None => 1,
-            Some(Some(rows)) => rows,
-            Some(None) => {
+            Some(Ok(rows)) => rows,
+            Some(Err(why)) => {
                 return Err(format!(
-                    "lane {at}'s clips hold {} patches; its voxel input `{name}` \
-                     reads {stated:?} rows",
+                    "lane {at}'s clips hold {} patches; its voxel input `{name}` {why}",
                     decl.patch.map_or(0, tokens)
                 ));
             }
@@ -2075,7 +2090,7 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 
 #[cfg(test)]
 mod tests {
-    use super::validate_input_channel;
+    use super::{clip_rows, validate_input_channel};
     use eta_ir::types::Dtype;
 
     fn input(
@@ -2155,6 +2170,27 @@ mod tests {
             validate_input_channel(&latent, &[2, 3, 4, 16], Dtype::F32),
             Ok((None, Some([2, 3, 4])))
         );
+    }
+
+    /// A voxel lane carries its clips' patches, padded or extended as its
+    /// input states: `patches_plus(k)` the patches and `k` rows after them,
+    /// and a clip of other patches than it states exactly is refused.
+    #[test]
+    fn a_clip_lane_carries_its_patches_and_the_rows_its_input_states() {
+        use poem_ir::RowCount::{Exact, Multiple, PatchesPlus};
+        assert_eq!(clip_rows(None, 256), Ok(256));
+        assert_eq!(clip_rows(Some(Exact(256)), 256), Ok(256));
+        assert!(clip_rows(Some(Exact(256)), 384).is_err());
+        assert_eq!(clip_rows(Some(Multiple(32)), 260), Ok(288));
+        let past = |rows, patches| Some(PatchesPlus { rows, patches });
+        assert_eq!(clip_rows(past(5, None), 384), Ok(389));
+        assert_eq!(clip_rows(past(1, Some(3600)), 3600), Ok(3601));
+        // A clip of other patches than a fixed table's is refused, by count.
+        assert_eq!(
+            clip_rows(past(1, Some(3600)), 900),
+            Err("reads a clip of exactly 3600 patches".to_string())
+        );
+        assert!(clip_rows(past(1, None), u32::MAX).is_err());
     }
 
     /// An asked checkpoint on a set that shares nothing is refused by name,
