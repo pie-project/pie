@@ -11,7 +11,6 @@ use engine::load::CheckFire;
 use engine::load::check::{Dissection, Fired, Run, Shell as CheckShell, Weighed};
 use poem_ir::{Platform, Request, Trace};
 
-use crate::api::ContractFor;
 use crate::serve::{Boot, CheckRungs, Lane, Seated, Serve, Shell};
 
 /// The widest fire a check's load is asked: [`engine::load::check::PAST_TOP`]
@@ -56,20 +55,17 @@ pub struct Bench<B: Serve> {
 }
 
 impl<B: Serve> Bench<B> {
-    /// The loads of `deployment` (a catalog row) from `artifact`, on the
-    /// device `device` opens, its trace for `platform`.
+    /// The loads of `deployment` from `artifact`, on the device `device`
+    /// opens, its trace for `platform`.
     pub fn new(
         artifact: &Path,
-        deployment: &str,
+        deployment: &poem_compiler::catalog::Deployment,
         platform: Platform,
-        contract_for: ContractFor,
         device: B::DeviceBoot,
         probe: Probe,
     ) -> Result<Bench<B>, String> {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
-        let trace = row.trace(platform);
-        let contract = contract_for(&trace, artifact)?;
+        let trace = deployment.trace(platform);
+        let contract = deployment.contract_at(artifact, platform)?;
         Ok(Bench {
             artifact: artifact.to_path_buf(),
             trace,

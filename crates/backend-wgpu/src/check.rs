@@ -12,14 +12,12 @@ use crate::device::{Api, Context};
 pub fn bench(
     profiles: &Path,
     artifact: &Path,
-    deployment: &str,
-    contract_for: backend_gpu::api::ContractFor,
+    deployment: &poem_compiler::catalog::Deployment,
 ) -> Result<backend_gpu::check::Bench<Api>, String> {
     backend_gpu::check::Bench::new(
         artifact,
         deployment,
         poem_ir::Platform::Wgpu,
-        contract_for,
         crate::api::DeviceBoot {
             profiles: Some(profiles.to_path_buf()),
             ..crate::api::DeviceBoot::default()
