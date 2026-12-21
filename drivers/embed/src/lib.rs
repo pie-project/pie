@@ -401,9 +401,11 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
     let mut vectors = Vec::with_capacity(frames.len());
     for batch in batches(&rows, max) {
         let group = &frames[batch];
-        // Every pipeline opens before a pass is submitted: a group's passes
-        // of one reading are one fire.
-        let pipes: Vec<Pipeline> = group.iter().map(|_| Pipeline::new()).collect();
+        // Every pipeline of a reading opens before its first pass is
+        // submitted: a group's passes of one reading are one fire. A fire
+        // waits on every pipeline open, so each closes once its pass is read,
+        // and the next reading's open after.
+        let open = || group.iter().map(|_| Pipeline::new()).collect::<Vec<_>>();
         // Seeded host-side: the pixels never enter the driver.
         let mut pixels = Vec::with_capacity(group.len());
         for f in group {
@@ -411,14 +413,18 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
             ch.set_frames(f)?;
             pixels.push(ch);
         }
+        let pipes;
         let read = match seeing {
-            Seeing::One(reading) => pixels
-                .iter()
-                .zip(&pipes)
-                .map(|(ch, pipe)| {
-                    embedding(reading, &[(reading.pixels().unwrap_or_default(), ch)], pipe)
-                })
-                .collect::<Result<Vec<_>>>()?,
+            Seeing::One(reading) => {
+                pipes = open();
+                pixels
+                    .iter()
+                    .zip(&pipes)
+                    .map(|(ch, pipe)| {
+                        embedding(reading, &[(reading.pixels().unwrap_or_default(), ch)], pipe)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
             Seeing::Two {
                 stem,
                 rows,
@@ -426,8 +432,9 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
                 then,
                 grid: reads_grid,
             } => {
+                let stems = open();
                 let mut cuts = Vec::with_capacity(group.len());
-                for ((f, ch), pipe) in group.iter().zip(&pixels).zip(&pipes) {
+                for ((f, ch), pipe) in group.iter().zip(&pixels).zip(&stems) {
                     let (h, w) = grid(f).unwrap_or((0, 0));
                     let count = h * w;
                     let pass = ForwardPass::new();
@@ -441,9 +448,11 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
                     cuts.push((pass, cut, count, (h, w)));
                 }
                 let mut inputs = Vec::with_capacity(group.len());
-                for (pass, cut, count, (h, w)) in cuts {
+                for ((pass, cut, count, (h, w)), pipe) in cuts.into_iter().zip(stems) {
                     let cut: Vec<f32> = cut.take_host().await?;
                     drop(pass);
+                    // Closed once read: a fire waits on the pipelines open.
+                    pipe.close();
                     // The rows it reads ahead of the stem's are its own: zeros here.
                     let lead = look.lead;
                     let mut all = vec![0.0f32; (lead * width) as usize];
@@ -452,6 +461,7 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
                     let grid = Channel::from_shaped([2], [h as f32, w as f32].as_slice());
                     inputs.push((patches, reads_grid.then_some(grid)));
                 }
+                pipes = open();
                 inputs
                     .iter()
                     .zip(&pipes)
@@ -465,13 +475,11 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
                     .collect::<Result<Vec<_>>>()?
             }
         };
-        for (pass, out) in read {
+        for ((pass, out), pipe) in read.into_iter().zip(pipes) {
             let v: Vec<f32> = out.take_host().await?;
             drop(pass);
-            vectors.push(v);
-        }
-        for pipe in pipes {
             pipe.close();
+            vectors.push(v);
         }
     }
     Ok(vectors)
