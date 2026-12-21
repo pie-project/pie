@@ -1324,8 +1324,10 @@ impl Shell {
                 tokens.len(),
                 "a lane's rows stand where the composition placed them"
             );
+            // A kv-less lane takes no seat: the slot it names is no record
+            // of its own, and holding no rows starts none.
             let begins = match seated.rs_reset {
-                RsReset::Inferred => have == 0,
+                RsReset::Inferred => !seated.kv_less && have == 0,
                 RsReset::Fresh => true,
                 RsReset::Held => false,
             };
@@ -1489,9 +1491,12 @@ impl Shell {
             let (verb, folded) = match &seated.rs {
                 RsVerb::Fold => {
                     // A lane that folds its rows itself leaves nothing ahead:
-                    // a working set new to this record starts so.
-                    let slot = seated.rs_slot.unwrap_or(lane.slot);
-                    fold_held(&mut self.rs_ahead, slot, None, false);
+                    // a working set new to this record starts so. A kv-less
+                    // lane names no record, and leaves its slot's as it is.
+                    if !seated.kv_less {
+                        let slot = seated.rs_slot.unwrap_or(lane.slot);
+                        fold_held(&mut self.rs_ahead, slot, None, false);
+                    }
                     (RsMove::None, row.rows)
                 }
                 RsVerb::Buffer {
