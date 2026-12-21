@@ -10,6 +10,7 @@
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
 use crate::kv::Kv;
+use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Pieces, encode_marked};
@@ -82,14 +83,15 @@ pub struct VoiceMeta {
     pub queries: u32,
 }
 
-/// The decoder: its encoder's and velocity's readings, its Euler steps and
-/// their guidance, and the mel frames a code makes.
+/// The decoder: its encoder's and velocity's readings, how it samples
+/// (its Euler steps and their guidance, [`Sampling`]), and the mel frames
+/// a code makes.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct FlowDecoder {
     pub encode: String,
     pub velocity: String,
-    pub steps: u32,
-    pub guidance: f32,
+    #[serde(flatten)]
+    pub sampling: Sampling,
     pub frames_per_code: u32,
 }
 
@@ -562,7 +564,7 @@ impl Flow {
             .remove(0);
         let mels = mu.len() / frames as usize;
 
-        let times = schedule(f.steps).await?;
+        let times = f.sampling.times(&Lane::of("schedule")?).await?;
         let n = frames as usize;
         let prompt = voice.prompt_mel.len() / mels;
         let width = self.velocity.input("features")?.width as usize;
@@ -596,10 +598,7 @@ impl Flow {
                 vu.take_host::<Vec<f32>>().await?,
             );
             drop((pg, pu));
-            let cfg = f.guidance;
-            for ((x, g), u) in x.iter_mut().zip(&vg).zip(&vu) {
-                *x += dt * ((1.0 + cfg) * g - cfg * u);
-            }
+            f.sampling.step(&mut x, dt, &vg, &vu);
         }
         Ok((x[prompt * mels..].to_vec(), n - prompt))
     }
@@ -765,32 +764,6 @@ impl Flow {
     }
 }
 
-/// The model's `schedule` for `steps` Euler steps: `steps + 1` times.
-async fn schedule(steps: u32) -> Result<Vec<f32>> {
-    let lane = Lane::of("schedule")?;
-    let width = lane.width("t")?;
-    if steps >= width {
-        return Err(format!(
-            "{steps} steps: the schedule holds at most {}",
-            width - 1
-        ));
-    }
-    let pass = lane.pass()?;
-    pass.release_on_drop();
-    pass.input(
-        0,
-        "steps",
-        &Channel::from_shaped([1, 1], [steps as f32].as_slice()),
-    )?;
-    let out = Channel::new([1, width], dtype::f32);
-    pass.epilogue(move || out.put(intrinsics::output_rows(0, "t", 1)));
-    let pipe = Pipeline::new();
-    pass.submit(&pipe)?;
-    let row = out.take_host::<Vec<f32>>().await?;
-    pipe.close();
-    Ok(row[..=steps as usize].to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,7 +781,7 @@ mod tests {
                 "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
             },
             "voice": {"reading": "voice", "prompt": 150, "flow_prompt": 157, "queries": 32},
-            "flow": {"encode": "enc", "velocity": "cfm", "steps": 10, "guidance": 0.7, "frames_per_code": 2},
+            "flow": {"encode": "enc", "velocity": "cfm", "steps": 10, "guidance": 0.7, "form": "blend", "frames_per_code": 2},
             "vocoder": {
                 "f0": "f0", "source": "src", "reading": "voc",
                 "sine": {"rate": 24000, "harmonics": 9, "sine_amp": 0.1, "noise_std": 0.003, "voiced_threshold": 10.0},
@@ -820,7 +793,7 @@ mod tests {
         let flow = FlowMeta::of(&meta).unwrap().unwrap();
         assert_eq!(
             (
-                flow.flow.steps,
+                flow.flow.sampling.steps,
                 flow.vocoder.istft.hop,
                 flow.vocoder.sine.integrate
             ),

@@ -33,6 +33,7 @@ pub mod encode;
 pub mod flow;
 pub mod kv;
 pub mod request;
+pub mod sampler;
 pub mod speech;
 
 use compat::ApiError;
