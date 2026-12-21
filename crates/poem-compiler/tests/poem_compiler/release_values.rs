@@ -33,7 +33,18 @@ impl Drop for Scratch {
 
 /// A safetensors file of `tensors` at `path`, each zero (its data a hole).
 pub fn write_sparse(path: &Path, tensors: &[Held]) {
+    write_sparse_stating(path, tensors, &[]);
+}
+
+/// [`write_sparse`], its header stating `metadata` (`__metadata__`).
+pub fn write_sparse_stating(path: &Path, tensors: &[Held], metadata: &[(&str, &str)]) {
     let mut header = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let stated: serde_json::Map<String, serde_json::Value> = (metadata.iter())
+            .map(|(k, v)| ((*k).to_string(), serde_json::Value::from(*v)))
+            .collect();
+        header.insert("__metadata__".into(), stated.into());
+    }
     let mut at = 0u64;
     for (name, shape, dtype) in tensors {
         let width = match *dtype {
@@ -156,11 +167,12 @@ pub fn e8m0(e: u8) -> f32 {
 
 /// The safetensors files in `dir`, indexed.
 fn source(dir: &Path) -> ztensor::Source {
-    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
         .map(|f| f.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
         .collect();
+    files.sort();
     ztensor_compat::index_all(&files).unwrap()
 }
 
@@ -288,7 +300,12 @@ fn landed(
 }
 
 /// [`imported`] with each group kept as the checkpoint stores it.
-pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path, planes: &[&str]) -> MemorySink {
+pub fn imported_as_stored(
+    entry: &str,
+    layers: impl Into<Option<u32>>,
+    dir: &Path,
+    planes: &[&str],
+) -> MemorySink {
     let contract = contract_as_stored(entry, layers, dir).unwrap_or_else(|e| panic!("{e}"));
     landed(&contract, dir, planes)
 }
