@@ -183,7 +183,8 @@ impl Shell {
     /// Seals the pipelines built ([`Shell::warm_pipelines`]), with every
     /// fixed pipeline beside them (`crate::kernels_metal::runtime::fixed_pipelines`:
     /// a beam group's head step and copies, and on a load buffering
-    /// recurrent rows its row copies and carried scans), which a fire names
+    /// recurrent rows its row copies, carried scans and the prompt scans
+    /// `crate::kernels_metal::ssm::prompt_pipelines` names), which a fire names
     /// by its lanes' shape and no walked rung keys. Refuses the load by name
     /// where one does not build, so a pipeline a fire can name is built
     /// before ready or the load fails: no fire builds one after ready, and
@@ -196,7 +197,16 @@ impl Shell {
     }
 
     pub fn seal_pipelines(&self) -> Result<()> {
-        for fire in crate::kernels_metal::runtime::fixed_pipelines(self.rs_layout.is_some()) {
+        let recurrent = self.rs_layout.is_some();
+        let prompts = if recurrent {
+            crate::kernels_metal::ssm::prompt_pipelines(&self.tuning)
+        } else {
+            Vec::new()
+        };
+        for fire in crate::kernels_metal::runtime::fixed_pipelines(recurrent)
+            .into_iter()
+            .chain(prompts)
+        {
             self.pipelines.warm(&self.device, fire).map_err(|fault| Fault::Device {
                 call: "building a fixed pipeline before ready",
                 why: format!(
@@ -704,6 +714,14 @@ impl Shell {
                 ) {
                     self.pipelines.warm(&self.device, fire)?;
                 }
+                // A product whose split does not land at these rows lands
+                // whole, and the split copies its halves.
+                if split_copies(&self.tuning, rows, columns, contraction, out) {
+                    self.pipelines.warm(
+                        &self.device,
+                        crate::kernels_metal::gather::split_rows_bf16_fire(),
+                    )?;
+                }
             }
         }
         shapes.extend(pictured);
@@ -737,6 +755,15 @@ impl Shell {
                     None => unbuilt.push(format!(
                         "no kernel lands {out:?} at {rows} x {columns} x {contraction}"
                     )),
+                }
+                let copy = crate::kernels_metal::gather::split_rows_bf16_fire();
+                if split_copies(tuning, rows, columns, contraction, out)
+                    && !built.contains(copy.entrypoint)
+                {
+                    unbuilt.push(format!(
+                        "{} after a product at {rows} x {columns} x {contraction}",
+                        copy.entrypoint
+                    ));
                 }
             }
         }
@@ -777,6 +804,22 @@ fn routing(tuning: &crate::kernels_metal::Tuning, family: u32) -> String {
         tuning.wide_range(),
         tuning.cores()
     )
+}
+
+/// Whether a product recorded as `out` at `rows` rows is landed whole and
+/// its split copies its halves: a split product
+/// ([`crate::kernels_metal::linear::gemm::Out::Split`]) where its halves do
+/// not fall on the tile it routes to
+/// ([`crate::kernels_metal::linear::gemm::split_lands`]).
+fn split_copies(
+    tuning: &crate::kernels_metal::Tuning,
+    rows: u32,
+    columns: u32,
+    contraction: u32,
+    out: crate::kernels_metal::linear::gemm::Out,
+) -> bool {
+    matches!(out, crate::kernels_metal::linear::gemm::Out::Split(cut)
+        if crate::kernels_metal::linear::gemm::split_lands(tuning, rows, columns, contraction, cut).is_none())
 }
 
 #[cfg(test)]

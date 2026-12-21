@@ -27,7 +27,9 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_catalog_load_times_no_dense_curve;
 mod a_grid_tap_answers_the_host_reference;
+mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
@@ -39,6 +41,7 @@ mod every_unit_compiles;
 mod mma_attention_matches_fp64;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
+mod the_chunked_gated_delta_scan_agrees;
 mod the_dense_attention_answers_its_host_reference;
 mod the_dense_routed_matmul_matches_its_dots;
 mod the_dense_tensor_op_matmuls_match_their_dots;
@@ -51,6 +54,7 @@ mod the_selector_reads_out_the_reference_walk;
 mod the_served_logits_answer_the_cpu_oracle;
 mod the_short_conv_answers_a_running_reference;
 mod the_softmax_router_picks_the_host_top_k;
+mod the_split_product_lands_its_halves;
 mod the_tower_reads_pixels_as_the_host_cut_them;
 
 /// The guest state places the runtime takes for instance `nth` of

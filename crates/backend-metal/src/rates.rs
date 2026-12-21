@@ -37,6 +37,7 @@
 
 use crate::kernels_metal::linear::gemm;
 use crate::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
+use crate::kernels_metal::tuning::{GdnPrompt, GdnShape};
 use crate::kernels_metal::{KvPool, PrefillPlan, StateMap, Tensor, Tuning, attn, ssm};
 use engine::rates::{AttnShape, SCAN_SHAPE, Touched};
 use poem_ir::Dtype;
@@ -232,6 +233,35 @@ impl Bench<'_> {
         Ok(median(times))
     }
 
+    /// [`Bench::timed`]'s frames, `rounds` of them, the fastest kept: noise
+    /// only slows a launch, so the fastest is the kernel's, and two
+    /// measuring boots agree on it where a median moves with the device's
+    /// state (the dense curves' rule, `tune::dense`).
+    fn fastest(
+        &self,
+        rounds: usize,
+        encode: &dyn Fn(&Sink<'_>, u32) -> Result<(), crate::kernels_metal::Error>,
+    ) -> Result<f64, String> {
+        let turn = engine::rates::Rotation::default();
+        engine::rates::touch_once(&Touched::default(), None, 1, &mut |k| {
+            self.frame_of(&turn, encode, k)
+        })?;
+        self.frame_of(&turn, encode, 1)?;
+        let k = engine::rates::warmed_frames(
+            None,
+            None,
+            |k| self.frame_of(&turn, encode, k).map(|s| s * 1e9),
+            |why| why,
+        )?
+        .fires;
+        self.frame_of(&turn, encode, k)?;
+        let mut best = f64::INFINITY;
+        for _ in 0..rounds.max(1) {
+            best = best.min(self.frame_of(&turn, encode, k)? / f64::from(k));
+        }
+        Ok(best)
+    }
+
     /// An `m × k × k` matmul's rate, each repeat over the next of `weights`
     /// (`k × k` each), `touched` held beside them.
     fn matmul_flops(
@@ -411,6 +441,56 @@ impl Bench<'_> {
             gap,
             engine::rates::attn_flops(shape),
         )
+    }
+
+    /// GPU seconds of `shape`'s prompt scan over `rows` rows of one request,
+    /// in the form the bench's tuning picks: the fastest of the dense
+    /// curves' rounds ([`Bench::fastest`]).
+    fn scan_alone(&self, shape: GdnShape, rows: u32) -> Result<f64, String> {
+        let (k_heads, v_heads, k_dim, v_dim) = shape;
+        let channels = 2 * k_heads * k_dim + v_heads * v_dim;
+        let bank = u64::from(v_heads * v_dim * k_dim);
+        let qkv = self.operand(u64::from(rows) * u64::from(channels) * 2)?;
+        let mut gates = Vec::with_capacity((rows * 2 * v_heads) as usize);
+        for t in 0..rows {
+            gates.extend((0..v_heads).map(|h| -0.05 - 0.001 * ((t + h) % 7) as f32));
+            gates.extend((0..v_heads).map(|h| 0.5 + 0.01 * ((t * 3 + h) % 11) as f32));
+        }
+        let gates = self.buffer(&words(&gates, f32::to_le_bytes))?;
+        let state = self.operand(bank * 4)?;
+        let y = self.zeroed(u64::from(rows) * u64::from(v_heads * v_dim) * 4)?;
+        let slot = self.buffer(&0u32.to_le_bytes())?;
+        let indptr = self.buffer(&words(&[0i32, rows as i32], i32::to_le_bytes))?;
+        let map = self.buffer(&StateMap::whole(bank).bytes())?;
+        let state_t = self.tensor(&state, v_heads * v_dim, k_dim, Dtype::F32)?;
+        let pool = RecurrentPool {
+            state: state_t,
+            slots: self.tensor(&slot, 1, 1, Dtype::U32)?,
+            conv_state: state_t,
+            new_conv_state: state_t,
+            segments: self.tensor(&map, 1, (StateMap::HEAD + 1) as u32, Dtype::U64)?,
+        };
+        let qkv = RaggedTensor {
+            data: self.tensor(&qkv, rows, channels, Dtype::Bf16)?,
+            indptr: self.tensor(&indptr, 2, 1, Dtype::I32)?,
+        };
+        let gates = self.tensor(&gates, rows, 2 * v_heads, Dtype::F32)?;
+        let y = self.tensor(&y, rows, v_heads * v_dim, Dtype::F32)?;
+        self.fastest(crate::tune::dense::ROUNDS, &|sink, _| {
+            ssm::gated_delta_chunked(
+                sink,
+                self.tuning,
+                qkv,
+                qkv.data,
+                gates,
+                &pool,
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+                y,
+            )
+        })
     }
 
     fn scan_elements(&self, tokens: u32, gap: f64) -> Result<f64, String> {
@@ -630,6 +710,31 @@ pub fn measure(
     say: &mut dyn FnMut(&str),
 ) -> Result<Rates, String> {
     measure_keys(device, profile, &KEYS, say)
+}
+
+/// GPU seconds of `shape`'s prompt scan in `form` over `rows` rows of one
+/// request, back to back as serving runs it, the fastest of its rounds
+/// ([`Bench::fastest`]), on the operand pattern; and the kernel files it
+/// fired.
+pub(crate) fn gdn_scan_seconds(
+    device: &Context,
+    tuning: &Tuning,
+    shape: GdnShape,
+    form: GdnPrompt,
+    rows: u32,
+) -> Result<(f64, Vec<&'static str>), String> {
+    let tuning = tuning.with_gdn_prompt(form);
+    let bench = Bench {
+        device,
+        handles: Handles::new(),
+        pipelines: Pipelines::new(),
+        tuning: &tuning,
+        pattern: engine::rates::operand_pattern(),
+    };
+    let _ = crate::encode::record_fired(true);
+    let seconds = bench.scan_alone(shape, rows);
+    let fired = crate::encode::record_fired(false);
+    Ok((seconds?, fired))
 }
 
 /// [`measure`] of the keys `wanted` alone (each phase timing none of them

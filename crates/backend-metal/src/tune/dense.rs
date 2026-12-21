@@ -212,7 +212,7 @@ impl Measured {
 
 /// The timed rounds a curve's point takes, and a point slower than both its
 /// neighbours takes again.
-const ROUNDS: usize = 7;
+pub(crate) const ROUNDS: usize = 7;
 
 /// A point's relative range over [`ROUNDS`] rounds as its median's relative
 /// error: `ROUNDS` normal draws span 2.704 standard deviations on average
