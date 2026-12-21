@@ -57,6 +57,8 @@ pub fn decode_values(bytes: &[u8], dtype: DType) -> Result<Vec<f64>, Error> {
                 | DType::Mxfp4
                 | DType::U4g64
                 | DType::U4g32
+                | DType::I4g32
+                | DType::I8g32
                 | DType::U4g64tiled
                 | DType::U2g32
                 | DType::U2g64
@@ -118,6 +120,8 @@ pub fn encode_values(values: &[f64], dtype: DType) -> Result<Vec<u8>, Error> {
             | DType::Mxfp4
             | DType::U4g64
             | DType::U4g32
+            | DType::I4g32
+            | DType::I8g32
             | DType::U4g64tiled
             | DType::U2g32
             | DType::U2g64

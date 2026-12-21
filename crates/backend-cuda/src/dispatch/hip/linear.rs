@@ -1,6 +1,5 @@
 use crate::kernels_cuda::Tensor;
 use crate::kernels_cuda::linear;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Dtype, Linear, Operands, ValueId};
 
@@ -1129,14 +1128,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::matmul
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                 )
             }
@@ -1164,14 +1164,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::lm_head
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                 )
             }

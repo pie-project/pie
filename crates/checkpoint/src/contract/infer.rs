@@ -1064,6 +1064,17 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
                 )));
             }
         }
+        (Encoding::Quant(from), Encoding::Quant(into)) if from.scheme.splits_to(into.scheme) => {
+            let group = i64::from(into.normalized_group_size());
+            let width = ty.shape.last().copied().unwrap_or(0);
+            if group <= 0 || width % group != 0 {
+                return Err(Error::Contract(format!(
+                    "Cast splits {:?} as {:?} along rows of {width}, which is not a \
+                     whole number of {group}-weight blocks",
+                    from.scheme, into.scheme
+                )));
+            }
+        }
         (Encoding::Quant(from), Encoding::Quant(into)) => {
             return Err(Error::Contract(format!(
                 "Cast re-encodes {:?} as {:?}; no kernel does that in one step, \

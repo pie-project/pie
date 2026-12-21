@@ -3105,7 +3105,7 @@ def _linear_moe_select_quant(call, dev):
             return None
         return launch(
             source = "cuda/linear/moe/select.cu",
-            entry = "::pie::linear::moe_matmul_select_mlxu4<{}, ::pie::i32({}), ::pie::i32({}), ::pie::i32(4)>".format(
+            entry = "::pie::linear::moe_matmul_select_mlxu4<{}, ::pie::i32({}), ::pie::i32({}), ::pie::i32(4), ::pie::linear::kOffPost, ::pie::bf16>".format(
                 t,
                 bits,
                 group,

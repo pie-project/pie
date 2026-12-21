@@ -641,6 +641,12 @@ impl Builder<'_> {
                     },
                 )?
             }
+            (Encoding::Quant(source), Encoding::Quant(target))
+                if source.scheme.splits_to(target.scheme) =>
+            {
+                let metadata = self.quant_metadata_outputs(&out)?;
+                self.split(value, &out, source.scheme, target.scheme, &metadata)?
+            }
             (Encoding::Quant(_), Encoding::Quant(_)) => {
                 return Err(Error::Internal(
                     "Cast between quantized schemes should have been rejected by infer".to_string(),
@@ -810,6 +816,59 @@ impl Builder<'_> {
             if decl.visibility == Visibility::Public {
                 self.finalize(*buffer, &decl.name)?;
             }
+        }
+        Ok(Value::Buffer(out))
+    }
+
+    /// `value`'s blocks of `from` landed as the codes of `to` (`decl`) and
+    /// their gains (`metadata`), as an encode lands its codes and scales.
+    fn split(
+        &mut self,
+        value: Value,
+        decl: &TensorDecl,
+        from: QuantScheme,
+        to: QuantScheme,
+        metadata: &[TensorDecl],
+    ) -> Result<Value> {
+        let [gains] = metadata else {
+            return Err(Error::Internal(format!(
+                "a split to {to:?} lands one gains plane beside its codes, not {}",
+                metadata.len()
+            )));
+        };
+        let out = self.allocate(decl, false)?;
+        let mut inputs = Vec::new();
+        let source = match value {
+            Value::Source(source) => Some(self.source_extent(&source)?),
+            Value::Buffer(buffer) => {
+                inputs.push(buffer);
+                None
+            }
+        };
+        let gains_out = self.allocate(gains, false)?;
+        self.tile_map(
+            TileMapKind::Split,
+            source,
+            None,
+            inputs,
+            vec![out, gains_out],
+            TransformSpec {
+                from: Some(from),
+                to: Some(to),
+                ..TransformSpec::default()
+            },
+        );
+        self.resolver.publish(
+            &gains.name,
+            TensorType {
+                shape: gains.shape.clone(),
+                encoding: gains.encoding.clone(),
+            },
+        );
+        self.values
+            .insert(gains.name.clone(), Value::Buffer(gains_out));
+        if gains.visibility == Visibility::Public {
+            self.finalize(gains_out, &gains.name)?;
         }
         Ok(Value::Buffer(out))
     }
@@ -1384,6 +1443,26 @@ impl ScaleLayout {
                     group_size: 16,
                     channel_axis: axis(lead.len()),
                     scale_form: ScaleForm::E4m3TensorScaled,
+                })
+            }
+            QuantScheme::Int4B8 | QuantScheme::Int8B128 => {
+                let group = spec.normalized_group_size();
+                if group == 0 || cols % i64::from(group) != 0 {
+                    return Err(Error::Contract(format!(
+                        "{scheme:?} groups {group} columns under one gain, but the \
+                         output has {cols}"
+                    )));
+                }
+                Ok(Self {
+                    suffix: dtype::SCALES,
+                    zero_point: None,
+                    naming: MetaNaming::Extend,
+                    shape: crate::types::grouped_shape(lead, cols / i64::from(group)),
+                    encoding: Encoding::Raw(DType::F16),
+                    granularity: QuantGranularity::PerGroup,
+                    group_size: group,
+                    channel_axis: axis(lead.len()),
+                    scale_form: ScaleForm::F16Gains,
                 })
             }
             QuantScheme::MlxAffineU4 => {

@@ -6,6 +6,7 @@ use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
 };
+use crate::kernels_cuda::linear::affine::OffsetKind;
 use crate::kernels_cuda::linear::dequant::{Planes, planes};
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -1064,7 +1065,9 @@ pub(super) fn matmul_select_mlxu4(
     x: Tensor,
     codes: Tensor,
     scales: Tensor,
-    biases: Tensor,
+    offset: OffsetKind,
+    biases: Option<Tensor>,
+    factor: Dtype,
     routes: Tensor,
     y: &mut Tensor,
     seat: GroupSeat,
@@ -1075,25 +1078,32 @@ pub(super) fn matmul_select_mlxu4(
     const DECODE_BLOCK: u32 = 128;
 
     let t = dtype_dispatch!(op, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
-    debug_assert_eq!(
-        codes.dtype,
-        Dtype::U8,
-        "a packed bank's planes bind as bytes"
-    );
+    let f = dtype_dispatch!(op, factor, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     debug_assert_eq!(
         scales.dtype,
         Dtype::U8,
         "a packed bank's planes bind as bytes"
     );
-    debug_assert_eq!(
-        biases.dtype,
-        Dtype::U8,
-        "a packed bank's planes bind as bytes"
-    );
+    let biases = match (offset, biases) {
+        (OffsetKind::Post, Some(biases)) => Some(biases),
+        (OffsetKind::PreConst, None) => None,
+        (offset, biases) => {
+            return Err(refuse(
+                op,
+                format!(
+                    "a routed affine select reads a post offset beside its factors or the \
+                     codes' midpoint, and this bank states {offset:?} with {} offset plane",
+                    if biases.is_some() { "an" } else { "no" }
+                ),
+            ));
+        }
+    };
     let fan = selected(op, x, routes, y)?;
-    // A 4-bit bank of bf16 factors on the grouped tcgen05 GEMM.
+    // A 4-bit bank of bf16 factor pairs on the grouped tcgen05 GEMM.
     #[cfg(feature = "cuda")]
-    if let Some(group) = affine_u4_group(x, codes, scales, y.width)
+    if let Some(biases) = biases
+        && factor == Dtype::Bf16
+        && let Some(group) = affine_u4_group(x, codes, scales, y.width)
         && !seat.streams()
         && !table.tabled()
         && tc5_worth(
@@ -1172,8 +1182,12 @@ pub(super) fn matmul_select_mlxu4(
         // The WMMA kernel widens a quad of code words (four u32s) under one
         // factor: a group of fewer codes (2-bit codes in groups of 32) takes
         // the CUDA-core kernel.
-        let wmma =
-            x.dtype == Dtype::Bf16 && tuning.affine_wmma() && group.is_multiple_of(128 / bits);
+        // It reads bf16 factor pairs, the post-offset form.
+        let wmma = x.dtype == Dtype::Bf16
+            && offset == OffsetKind::Post
+            && factor == Dtype::Bf16
+            && tuning.affine_wmma()
+            && group.is_multiple_of(128 / bits);
         let entry = if wmma {
             format!(
                 "::pie::linear::moe_matmul_select_mlxu4_wmma<::pie::i32({bits}), ::pie::i32({group})>"
@@ -1181,7 +1195,8 @@ pub(super) fn matmul_select_mlxu4(
         } else {
             format!(
                 "::pie::linear::moe_matmul_select_mlxu4_grouped<{t}, ::pie::i32({bits}), \
-                 ::pie::i32({group})>"
+                 ::pie::i32({group}), {}, {f}>",
+                offset.axis()
             )
         };
         let mut args = vec![x.arg(), ArgValue::Ptr(order), ArgValue::Ptr(offsets)];
@@ -1191,7 +1206,7 @@ pub(super) fn matmul_select_mlxu4(
         args.extend([
             codes.arg(),
             scales.arg(),
-            biases.arg(),
+            biases.map_or(ArgValue::Ptr(0), |b| b.arg()),
             y.arg(),
             act_div.arg(),
             n.arg(),
@@ -1218,7 +1233,8 @@ pub(super) fn matmul_select_mlxu4(
         op,
         Fire::at(kernel(SELECT, &format!(
                 "::pie::linear::moe_matmul_select_mlxu4<{t}, ::pie::i32({bits}), ::pie::i32({group}), \
-                 ::pie::i32({ROWS_PER_WARP})>"
+                 ::pie::i32({ROWS_PER_WARP}), {}, {f}>",
+                offset.axis()
             )))
         .apply(Launch::grid(
             [fan.route_count, y.width.div_ceil(tile), 1],
@@ -1229,7 +1245,7 @@ pub(super) fn matmul_select_mlxu4(
             routes.arg(),
             codes.arg(),
             scales.arg(),
-            biases.arg(),
+            biases.map_or(ArgValue::Ptr(0), |b| b.arg()),
             y.arg(),
             fan.top_k.arg(),
             act_div.arg(),

@@ -35,6 +35,8 @@ pub enum Dtype {
     U4g64,
     U8g64,
     U4g32,
+    I4g32,
+    I8g32,
     U2g32,
     U2g64,
     U2g128,
@@ -56,7 +58,7 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 41] = [
         Self::F32,
         Self::F16,
         Self::Bf16,
@@ -78,6 +80,8 @@ impl Dtype {
         Self::U4g64,
         Self::U8g64,
         Self::U4g32,
+        Self::I4g32,
+        Self::I8g32,
         Self::U2g32,
         Self::U2g64,
         Self::U2g128,
@@ -170,6 +174,20 @@ impl Dtype {
                 elem: Elem::U(4),
                 gain: &BF16,
                 offset: Some(Off::Post(&BF16)),
+            },
+            // Signed codes under one f16 gain a 32, no offset: GGUF's Q4_0
+            // and Q8_0 blocks, their codes and gains planes of their own.
+            Self::I4g32 => &Fmt::Q {
+                g: Group::N(32),
+                elem: Elem::I(4),
+                gain: &F16,
+                offset: None,
+            },
+            Self::I8g32 => &Fmt::Q {
+                g: Group::N(32),
+                elem: Elem::I(8),
+                gain: &F16,
+                offset: None,
             },
             Self::U2g32 => &Fmt::Q {
                 g: Group::N(32),
@@ -339,6 +357,8 @@ impl Dtype {
             Self::U4g64 => "g64_u4_bf16_b_bf16",
             Self::U8g64 => "g64_u8_bf16_b_bf16",
             Self::U4g32 => "g32_u4_bf16_b_bf16",
+            Self::I4g32 => "g32_i4_f16_n",
+            Self::I8g32 => "g32_i8_f16_n",
             Self::U2g32 => "g32_u2_bf16_b_bf16",
             Self::U2g64 => "g64_u2_bf16_b_bf16",
             Self::U2g128 => "g128_u2_bf16_b_bf16",

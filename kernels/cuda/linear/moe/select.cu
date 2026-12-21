@@ -430,7 +430,7 @@ __global__ void moe_matmul_select_mxfp4(
     }
 }
 
-template <class T, int kBits, int kGroup>
+template <class T, int kBits, int kGroup, int kOffset, class F>
 __global__ void moe_matmul_select_mlxu4_grouped(
     const T* __restrict__ act,
     const i32* __restrict__ order,
@@ -486,10 +486,12 @@ __global__ void moe_matmul_select_mlxu4_grouped(
     }
     const unsigned* w32 = reinterpret_cast<const unsigned*>(
         expert_plane(codes_at, 1LL * n * words_per_row * 4, expert_table, 3, 0, expert));
-    const bf16* s16 = reinterpret_cast<const bf16*>(
+    const F* s16 = reinterpret_cast<const F*>(
         expert_plane(scales_at, 1LL * n * groups_per_row * 2, expert_table, 3, 1, expert));
-    const bf16* b16 = reinterpret_cast<const bf16*>(
-        expert_plane(biases_at, 1LL * n * groups_per_row * 2, expert_table, 3, 2, expert));
+    const F* b16 = kOffset == kOffPost
+        ? reinterpret_cast<const F*>(
+              expert_plane(biases_at, 1LL * n * groups_per_row * 2, expert_table, 3, 2, expert))
+        : nullptr;
 
     __shared__ float w_tile[kTileN][kTileK + 1];
     __shared__ float x_tile[kBatch][kTileK];
@@ -516,8 +518,8 @@ __global__ void moe_matmul_select_mlxu4_grouped(
                     const int rr = min(row0 + r, n - 1);
                     const int g = kk / kGroup;
                     const long long fx = static_cast<long long>(rr) * groups_per_row + g;
-                    const float sv = Elem<bf16>::to_f32(s16[fx]);
-                    const float bv = Elem<bf16>::to_f32(b16[fx]);
+                    const float sv = Elem<F>::to_f32(s16[fx]);
+                    const float bv = affine_offset<kOffset, kBits>(sv, b16, fx);
                     const unsigned word =
                         w32[static_cast<long long>(rr) * words_per_row + kk / kPerWord];
 #pragma unroll
@@ -724,7 +726,7 @@ __device__ __forceinline__ CodeChunk<kW> load_code_chunk(const unsigned* at) {
     return c;
 }
 
-template <class T, int kBits, int kGroup, int kRowsT>
+template <class T, int kBits, int kGroup, int kRowsT, int kOffset, class F>
 __global__ void moe_matmul_select_mlxu4(
     const T* __restrict__ act,
     const i32* __restrict__ routes,
@@ -781,10 +783,12 @@ __global__ void moe_matmul_select_mlxu4(
 
     const unsigned* w32 = reinterpret_cast<const unsigned*>(
         expert_plane(codes_at, 1LL * n * words_per_row * 4, expert_table, 3, 0, expert));
-    const bf16* s16 = reinterpret_cast<const bf16*>(
+    const F* s16 = reinterpret_cast<const F*>(
         expert_plane(scales_at, 1LL * n * groups_per_row * 2, expert_table, 3, 1, expert));
-    const bf16* b16 = reinterpret_cast<const bf16*>(
-        expert_plane(biases_at, 1LL * n * groups_per_row * 2, expert_table, 3, 2, expert));
+    const F* b16 = kOffset == kOffPost
+        ? reinterpret_cast<const F*>(
+              expert_plane(biases_at, 1LL * n * groups_per_row * 2, expert_table, 3, 2, expert))
+        : nullptr;
 
     const T* x = act + static_cast<long long>(plane_route / act_div) * k;
     const uint4* x4 = reinterpret_cast<const uint4*>(x);
@@ -799,8 +803,8 @@ __global__ void moe_matmul_select_mlxu4(
 
     for (int c0 = lane_id; c0 < chunks; c0 += 32 * kU) {
         CodeChunk<kW> ww[kU][kRows];
-        bf16 sv[kU][kRows];
-        bf16 bv[kU][kRows];
+        float sv[kU][kRows];
+        float bv[kU][kRows];
 #pragma unroll
         for (int u = 0; u < kU; ++u) {
             const int c = min(c0 + 32 * u, chunks - 1);
@@ -810,8 +814,8 @@ __global__ void moe_matmul_select_mlxu4(
                 ww[u][r] = load_code_chunk<kW>(
                     w32 + static_cast<long long>(row_of[r]) * words_per_row + c * kW);
                 const long long fx = static_cast<long long>(row_of[r]) * groups_per_row + g;
-                sv[u][r] = s16[fx];
-                bv[u][r] = b16[fx];
+                sv[u][r] = Elem<F>::to_f32(s16[fx]);
+                bv[u][r] = affine_offset<kOffset, kBits>(sv[u][r], b16, fx);
             }
         }
 #pragma unroll
@@ -846,8 +850,8 @@ __global__ void moe_matmul_select_mlxu4(
             }
 #pragma unroll
             for (int r = 0; r < kRows; ++r) {
-                acc[r] = fmaf(part[r], Elem<bf16>::to_f32(sv[u][r]), acc[r]);
-                acc[r] = fmaf(xsum, Elem<bf16>::to_f32(bv[u][r]), acc[r]);
+                acc[r] = fmaf(part[r], sv[u][r], acc[r]);
+                acc[r] = fmaf(xsum, bv[u][r], acc[r]);
             }
         }
     }
