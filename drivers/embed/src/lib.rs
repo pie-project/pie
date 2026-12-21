@@ -14,10 +14,9 @@
 //! The model's readings are told apart by their lanes ([`look::Reading`]):
 //! texts and ids go to the one that reads tokens and writes `embeddings`, a
 //! picture (an `image_url` part) to the one whose only input is three
-//! channels of pixels, or through it to the one that reads the rows it
-//! writes ([`look::Seeing`]). A picture is decoded, resampled and cropped by
-//! the host as the model's `meta` states ([`look::Look`]), and its vector
-//! is its last lane's first row.
+//! channels of pixels and that writes `embeddings` ([`Reading::sees`]). A
+//! picture is decoded, resampled and cropped by the host as the model's
+//! `meta` states ([`look::Look`]), and its vector is its lane's row.
 
 mod look;
 
@@ -26,7 +25,7 @@ use compat::image::Picture;
 use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
 use inferlet::media;
-use look::{Look, Reading, Seeing};
+use look::{Look, Reading};
 use serde_json::Value;
 
 #[inferlet::driver]
@@ -56,7 +55,7 @@ async fn serve(
         Cut::default()
     };
     let text = readings.iter().find(|r| r.embeds() && r.width().is_some());
-    let seeing = Seeing::of(&readings);
+    let seeing = readings.iter().find(|r| r.sees());
     let text = match text {
         Some(text) => Some(text),
         None if texts => {
@@ -79,7 +78,7 @@ async fn serve(
         }
         _ => None,
     };
-    for reading in text.into_iter().chain(seeing.as_ref().map(Seeing::last)) {
+    for reading in text.into_iter().chain(seeing) {
         let width = reading.width().unwrap_or(0);
         embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
     }
@@ -141,7 +140,7 @@ async fn serve(
                 .map_err(|why| ApiError::openai(format!("input {i}: {why}"), Some("input")))?,
         );
     }
-    let mut seen = match (&seeing, &look) {
+    let mut seen = match (seeing, &look) {
         (Some(seeing), Some(look)) if !frames.is_empty() => see(seeing, look, &frames)
             .await
             .map_err(ApiError::openai_server)?,
@@ -376,36 +375,27 @@ fn pass(
 }
 
 /// The vectors of the pictures `frames`, each sized as the model reads
-/// it: its pixels seen by `seeing`, through its stem where it has one, and
-/// the last lane's first row. The pictures go in groups as texts do
-/// ([`batches`]), one lane each, each reading of a group one fire.
-async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Result<Vec<Vec<f32>>> {
-    let patch = match seeing {
-        Seeing::Two { .. } => Some(look.patch.ok_or(
-            "this model sees a picture in two readings and its `image` states no `patch`: the \
-             rows its stem cuts",
-        )?),
-        Seeing::One(_) => look.patch,
-    };
+/// it: its pixels seen by `seeing`, its lane's row. The pictures go in
+/// groups as texts do ([`batches`]), one lane each, a group one fire.
+async fn see(seeing: &Reading, look: &Look, frames: &[media::Frames]) -> Result<Vec<Vec<f32>>> {
     let max = model::max_pass_rows().max(1);
-    // A picture's rows: its patches and the rows read ahead of them; where
-    // the model states no patch, a fire's whole.
-    let grid = |f: &media::Frames| patch.map(|p| (f.height() / p, f.width() / p));
+    // A picture's rows: its patches and the rows the model makes past them;
+    // where the model states no patch, a fire's whole.
     let rows: Vec<usize> = frames
         .iter()
-        .map(|f| match grid(f) {
-            Some((h, w)) => (look.lead + h * w) as usize,
+        .map(|f| match look.patch {
+            Some(p) => (look.plus + (f.height() / p) * (f.width() / p)) as usize,
             None => max as usize,
         })
         .collect();
+    let input = seeing.pixels().unwrap_or_default();
     let mut vectors = Vec::with_capacity(frames.len());
     for batch in batches(&rows, max) {
         let group = &frames[batch];
-        // Every pipeline of a reading opens before its first pass is
-        // submitted: a group's passes of one reading are one fire. A fire
-        // waits on every pipeline open, so each closes once its pass is read,
-        // and the next reading's open after.
-        let open = || group.iter().map(|_| Pipeline::new()).collect::<Vec<_>>();
+        // Every pipeline opens before the first pass is submitted: a
+        // group's passes are one fire. A fire waits on every pipeline open,
+        // so each closes once its pass is read.
+        let pipes: Vec<Pipeline> = group.iter().map(|_| Pipeline::new()).collect();
         // Seeded host-side: the pixels never enter the driver.
         let mut pixels = Vec::with_capacity(group.len());
         for f in group {
@@ -413,68 +403,11 @@ async fn see(seeing: &Seeing<'_>, look: &Look, frames: &[media::Frames]) -> Resu
             ch.set_frames(f)?;
             pixels.push(ch);
         }
-        let pipes;
-        let read = match seeing {
-            Seeing::One(reading) => {
-                pipes = open();
-                pixels
-                    .iter()
-                    .zip(&pipes)
-                    .map(|(ch, pipe)| {
-                        embedding(reading, &[(reading.pixels().unwrap_or_default(), ch)], pipe)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            }
-            Seeing::Two {
-                stem,
-                rows,
-                width,
-                then,
-                grid: reads_grid,
-            } => {
-                let stems = open();
-                let mut cuts = Vec::with_capacity(group.len());
-                for ((f, ch), pipe) in group.iter().zip(&pixels).zip(&stems) {
-                    let (h, w) = grid(f).unwrap_or((0, 0));
-                    let count = h * w;
-                    let pass = ForwardPass::new();
-                    pass.release_on_drop();
-                    switch(&pass, stem)?;
-                    pass.input(0, stem.pixels().unwrap_or_default(), ch)?;
-                    let cut = Channel::new([count, *width], dtype::f32);
-                    let name = rows.clone();
-                    pass.epilogue(move || cut.put(intrinsics::output_rows(0, &name, count)));
-                    pass.submit(pipe)?;
-                    cuts.push((pass, cut, count, (h, w)));
-                }
-                let mut inputs = Vec::with_capacity(group.len());
-                for ((pass, cut, count, (h, w)), pipe) in cuts.into_iter().zip(stems) {
-                    let cut: Vec<f32> = cut.take_host().await?;
-                    drop(pass);
-                    // Closed once read: a fire waits on the pipelines open.
-                    pipe.close();
-                    // The rows it reads ahead of the stem's are its own: zeros here.
-                    let lead = look.lead;
-                    let mut all = vec![0.0f32; (lead * width) as usize];
-                    all.extend(cut);
-                    let patches = Channel::from_shaped([lead + count, *width], all.as_slice());
-                    let grid = Channel::from_shaped([2], [h as f32, w as f32].as_slice());
-                    inputs.push((patches, reads_grid.then_some(grid)));
-                }
-                pipes = open();
-                inputs
-                    .iter()
-                    .zip(&pipes)
-                    .map(|((patches, grid), pipe)| {
-                        let mut bound = vec![(rows.as_str(), patches)];
-                        if let Some(grid) = grid {
-                            bound.push((look::GRID, grid));
-                        }
-                        embedding(then, &bound, pipe)
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            }
-        };
+        let read = pixels
+            .iter()
+            .zip(&pipes)
+            .map(|(ch, pipe)| embedding(seeing, &[(input, ch)], pipe))
+            .collect::<Result<Vec<_>>>()?;
         for ((pass, out), pipe) in read.into_iter().zip(pipes) {
             let v: Vec<f32> = out.take_host().await?;
             drop(pass);

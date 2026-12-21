@@ -15,14 +15,13 @@
 //! ...). The host decodes, resizes and crops; the pixels it hands the model
 //! are in [-1, 1], and any normalization past that is the model's own.
 //!
-//! A model may read a picture in two readings ([`Seeing::Two`]): one cuts
-//! the pixels into rows, one a `patch`-pixel square, which the other reads
-//! after `lead` rows of its own (a class token's); `image` then states
-//! `patch` and `lead`. Where that reading also takes a `grid`, one
-//! `[rows, columns]` a lane, it is given the patches' grid.
+//! The reading that sees a picture takes its pixels alone and writes its
+//! `embeddings` ([`Reading::sees`]); the rows it makes of them, a
+//! `patch`-pixel square each and `plus` rows of its own past them (a class
+//! token's, registers), are its to make.
 //!
-//! Pictures go to the device in groups, as texts do; `patch`, where a
-//! model of one reading states it, counts a picture's rows for its group
+//! Pictures go to the device in groups, as texts do; `patch` and `plus`,
+//! where `image` states them, count a picture's rows for its group
 //! (unstated, a picture is a fire's own).
 
 use inferlet::media;
@@ -86,82 +85,11 @@ impl Reading {
             _ => None,
         }
     }
-}
 
-/// The input a reading after a stem takes the patches' grid by: one
-/// `[rows, columns]` a lane.
-pub const GRID: &str = "grid";
-
-/// The readings a picture is seen by.
-pub enum Seeing<'a> {
-    /// One reading takes its pixels and writes `embeddings`.
-    One(&'a Reading),
-    /// `stem` takes its pixels and writes them as the rows `rows` names,
-    /// `width` wide, which `then` reads by an input of that name (and the
-    /// patches' grid by `grid`, where it reads one) and writes
+    /// Whether it sees a picture: it takes the pixels and writes
     /// `embeddings`.
-    Two {
-        stem: &'a Reading,
-        rows: String,
-        width: u32,
-        then: &'a Reading,
-        grid: bool,
-    },
-}
-
-impl<'a> Seeing<'a> {
-    /// How `readings` see a picture, where one of them takes pixels.
-    pub fn of(readings: &'a [Reading]) -> Option<Seeing<'a>> {
-        let stems = readings.iter().filter(|r| r.pixels().is_some());
-        for stem in stems {
-            if stem.width().is_some() {
-                return Some(Seeing::One(stem));
-            }
-            for out in &stem.lane.outputs {
-                let reads = |r: &Reading| {
-                    let mut rows = false;
-                    let mut grid = false;
-                    for input in &r.lane.inputs {
-                        if input.name == out.name
-                            && input.axis == InputAxis::Row
-                            && input.width == out.width
-                        {
-                            rows = true;
-                        } else if input.name == GRID
-                            && input.axis == InputAxis::Lane
-                            && input.width == 2
-                        {
-                            grid = true;
-                        } else {
-                            return None;
-                        }
-                    }
-                    rows.then_some(grid)
-                };
-                let then = readings
-                    .iter()
-                    .filter(|r| r.width().is_some())
-                    .find_map(|r| reads(r).map(|grid| (r, grid)));
-                if let Some((then, grid)) = then {
-                    return Some(Seeing::Two {
-                        stem,
-                        rows: out.name.clone(),
-                        width: out.width,
-                        then,
-                        grid,
-                    });
-                }
-            }
-        }
-        None
-    }
-
-    /// The reading that writes the picture's `embeddings`.
-    pub fn last(&self) -> &'a Reading {
-        match self {
-            Seeing::One(reading) => reading,
-            Seeing::Two { then, .. } => then,
-        }
+    pub fn sees(&self) -> bool {
+        self.pixels().is_some() && self.width().is_some()
     }
 }
 
@@ -181,10 +109,10 @@ pub struct Look {
     /// `(height, width)` cut from the center after the resize.
     pub crop: Option<(u32, u32)>,
     pub filter: media::Filter,
-    /// The side of the square a stem cuts the pixels into, one row each.
+    /// The side of the square the model cuts the pixels into, one row each.
     pub patch: Option<u32>,
-    /// The rows the reading after a stem reads ahead of its rows.
-    pub lead: u32,
+    /// The rows the model makes past a picture's patches.
+    pub plus: u32,
 }
 
 fn side(v: Option<&Value>, what: &str) -> Result<u32, String> {
@@ -244,19 +172,19 @@ impl Look {
             .get("patch")
             .map(|p| side(Some(p), "patch"))
             .transpose()?;
-        let lead = match image.get("lead") {
+        let plus = match image.get("plus") {
             None => 0,
             Some(v) => v
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
-                .ok_or("the model's `image.lead` is a count of rows")?,
+                .ok_or("the model's `image.plus` is a count of rows")?,
         };
         Ok(Look {
             resize,
             crop,
             filter,
             patch,
-            lead,
+            plus,
         })
     }
 
@@ -323,7 +251,7 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(look.filter, media::Filter::Bicubic);
-        assert_eq!((look.patch, look.lead), (None, 0));
+        assert_eq!((look.patch, look.plus), (None, 0));
         // 640 * 224 / 480 = 298.67, floored.
         assert_eq!(look.resized(480, 640), (224, 298));
         assert_eq!(look.resized(641, 480), (299, 224));
