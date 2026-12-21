@@ -68,18 +68,22 @@ pub fn padded_work_items(rows: u32, groups: u32, group_size: u32, head_dim: u32)
         .max(1)
 }
 
-/// The work items the schedule tables are laid for over `rows` query rows:
-/// the most any split of them into groups pads to (a group a row).
-fn schedule_items(rows: u32, group_size: u32, head_dim: u32) -> u64 {
-    padded_work_items(rows, rows.max(1), group_size, head_dim)
+/// The work items the schedule tables are laid for over `rows` query rows
+/// split into at most `groups` groups: the most any split of them pads to,
+/// a group a row or as many as the tables spell, whichever is more (a
+/// tiling's table spells empty groups past its windows, each of which pads
+/// a tile all the same).
+fn schedule_items(rows: u32, groups: u32, group_size: u32, head_dim: u32) -> u64 {
+    padded_work_items(rows, rows.max(groups).max(1), group_size, head_dim)
 }
 
 /// The bytes of the schedule slab ([`SCHEDULE`]) a ragged attention over
-/// `rows` query rows asks, `group_size` query heads to a key head of
-/// `head_dim`: what its dispatch states, so what a voxel fit counts.
+/// `rows` query rows asks, its tables spelling at most `groups` groups,
+/// `group_size` query heads to a key head of `head_dim`: what its dispatch
+/// lays, so what its dispatch states and a voxel fit counts.
 #[must_use]
-pub(crate) fn schedule_bytes(rows: u32, group_size: u32, head_dim: u32) -> u64 {
-    Tables::lay(schedule_items(rows, group_size, head_dim)).bytes
+pub(crate) fn schedule_bytes(rows: u32, groups: u32, group_size: u32, head_dim: u32) -> u64 {
+    Tables::lay(schedule_items(rows, groups, group_size, head_dim)).bytes
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -220,11 +224,18 @@ pub fn ragged(
             )
         })?;
     // The schedule slab is laid ahead by a size-only walk of the fires it
-    // serves, which knows a fire's rows but not how they split into groups;
-    // each group pads its last tile, so the tables are laid for the most
-    // groups those rows can hold (one a row), a bound of the rows alone.
-    // The kernel still schedules `padded` items.
-    let tables = Tables::lay(schedule_items(q.rows, group_size, head_dim).max(padded));
+    // serves, which knows a fire's rows and its tables' length but not how
+    // the rows split into groups; each group pads its last tile, so the
+    // tables are laid for the most groups either bound allows: one a row,
+    // or each group the tables spell. The kernel still schedules `padded`
+    // items.
+    let tables = Tables::lay(schedule_items(
+        q.rows,
+        groups.unsigned_abs(),
+        group_size,
+        head_dim,
+    ));
+    debug_assert!(tables.bytes >= Tables::lay(padded).bytes);
     let bytes = usize::try_from(tables.bytes).map_err(|_| {
         refuse(
             OP,

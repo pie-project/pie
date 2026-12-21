@@ -86,12 +86,27 @@ pub(crate) fn stated_scratch(
                 .to_vec(),
             Laid::Stream,
         ),
-        poem_ir::Operation::Attn(poem_ir::Attn::Ragged { q, k, head_dim, .. }) => {
+        poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+            q,
+            k,
+            q_indptr,
+            kv_indptr,
+            head_dim,
+            ..
+        }) => {
             let heads = |value| width(value) / (*head_dim).max(1);
             let group_size = heads(*q) / heads(*k).max(1);
+            // The groups its tables spell: the shorter table's entries less
+            // one, as the dispatch reads them.
+            let groups = rows(*q_indptr).min(rows(*kv_indptr)).saturating_sub(1);
             vec![(
                 crate::kernels_cuda::attn::ragged::SCHEDULE,
-                crate::kernels_cuda::attn::ragged::schedule_bytes(rows(*q), group_size, *head_dim),
+                crate::kernels_cuda::attn::ragged::schedule_bytes(
+                    rows(*q),
+                    groups,
+                    group_size,
+                    *head_dim,
+                ),
                 Laid::Region,
             )]
         }
@@ -155,5 +170,51 @@ mod stated_tests {
             y,
         });
         assert!(super::stated_scratch(&bf16, &rows, &width, 1).is_empty());
+    }
+
+    /// A ragged attention whose tables spell more groups than it has query
+    /// rows (a tiling's table, its last bound repeated to its carve's end)
+    /// states the schedule its dispatch lays for each of those groups, not
+    /// one a row: wan2's tiled decode at a 940-row top laid 1116672 bytes
+    /// of the 1028160 its fit counted.
+    #[test]
+    fn a_ragged_attention_states_the_schedule_of_every_group_its_tables_spell() {
+        use crate::kernels_cuda::attn::ragged::{SCHEDULE, padded_work_items, schedule_bytes};
+        let (q, k, v, q_indptr, kv_indptr, o) = (
+            ValueId(0),
+            ValueId(1),
+            ValueId(2),
+            ValueId(3),
+            ValueId(4),
+            ValueId(5),
+        );
+        let op = Operation::Attn(poem_ir::Attn::Ragged {
+            q,
+            k,
+            v,
+            q_indptr,
+            kv_indptr,
+            mask: poem_ir::RaggedMask::None,
+            head_dim: 128,
+            kv_heads: 12,
+            sm_scale: 1.0,
+            o,
+        });
+        let (rows_q, groups) = (940u32, 6000u32);
+        let rows = |value: ValueId| match value {
+            v if v == q_indptr => groups + 1,
+            v if v == kv_indptr => groups + 9,
+            _ => rows_q,
+        };
+        let width = |_: ValueId| 12 * 128;
+        let stated = super::stated_scratch(&op, &rows, &width, 1);
+        let bytes = schedule_bytes(rows_q, groups, 1, 128);
+        assert_eq!(stated, [(SCHEDULE, bytes, super::Laid::Region)]);
+        // Each group the tables spell pads its last tile: the tables hold
+        // the items the kernel schedules, past one group a row.
+        let padded = padded_work_items(rows_q, groups, 1, 128);
+        assert!(padded > padded_work_items(rows_q, rows_q, 1, 128));
+        assert!(bytes > schedule_bytes(rows_q, rows_q, 1, 128));
+        assert!(bytes >= 3 * padded * 4 + padded);
     }
 }
