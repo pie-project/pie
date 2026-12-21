@@ -43,6 +43,45 @@ fn frame_every_case() {
     another_process_s_missing_lane_still_holds_a_waiting_one();
     a_read_among_joined_passes_holds_the_step_for_its_siblings();
     a_process_waiting_on_two_passes_holds_its_lanes_until_both_land();
+    a_guest_every_task_of_which_waits_lets_its_idle_lanes_wait();
+}
+
+/// A guest reads one lane's pass from a task (its read marks only that
+/// lane) while another task of it may yet submit on its siblings: the
+/// frame holds for them. Once every task of it waits, its fires are told
+/// as its whole guest's, and the frame goes; run again, its siblings are
+/// held for again.
+fn a_guest_every_task_of_which_waits_lets_its_idle_lanes_wait() {
+    let mut policy = FramePolicy::new(4, 64, 4096, None);
+    let owner = pid();
+    let lanes: Vec<ProcessId> = (0..3).map(|_| pid()).collect();
+    for &lane in &lanes {
+        policy.on_lane_open(lane, owner);
+    }
+    policy.on_fire_enqueued(stamp(lanes[0], 0, 0, 1), Some(owner), 1, 1, 1);
+    let read = crate::engine::WorkItemCompletion::new(1, 0);
+    policy.on_lane_waits(lanes[0], read.clone(), false);
+    let t0 = Instant::now();
+    let queued: QueuedFireIds = [1].into_iter().collect();
+    assert!(
+        matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
+        "a task still runnable may submit on its siblings"
+    );
+    policy.on_lane_waits(lanes[0], read.clone(), true);
+    assert_eq!(
+        fires(&plan(&mut policy, &queued, t0)),
+        vec![1],
+        "every task waits: no sibling submits before the pass lands"
+    );
+    policy.on_fire_enqueued(stamp(lanes[0], 1, 0, 1), Some(owner), 2, 1, 1);
+    let next = crate::engine::WorkItemCompletion::new(2, 0);
+    policy.on_lane_waits(lanes[0], next.clone(), true);
+    policy.on_guest_runs(owner);
+    let queued: QueuedFireIds = [2].into_iter().collect();
+    assert!(
+        matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
+        "run again, it may submit on its siblings"
+    );
 }
 
 /// One lane's read while the guest's other tasks run on (a step's passes
@@ -92,7 +131,7 @@ fn a_process_waiting_on_two_passes_holds_its_lanes_until_both_land() {
     policy.on_lane_waits(second, b.clone(), true);
     policy.on_lane_waits(second, b, true);
     assert_eq!(
-        policy.lanes[&idle].waits_on.len(),
+        policy.guest_waits[&owner].len(),
         2,
         "a fire told twice is held once"
     );

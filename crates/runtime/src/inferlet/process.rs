@@ -1,5 +1,6 @@
 mod ctx;
 pub(crate) mod gate;
+mod idle;
 pub(crate) mod ordered;
 #[cfg(not(target_arch = "wasm32"))]
 mod outbound;
@@ -10,6 +11,7 @@ pub(crate) mod teardown;
 pub(crate) use ctx::Keying;
 pub(crate) use ctx::OutputMode;
 pub use ctx::ProcessCtx;
+pub(crate) use idle::GuestWaits;
 pub(crate) use residency::ProcessResidency;
 
 use crate::rt::Instant;
@@ -79,7 +81,9 @@ async fn call_run(
         Some(script) => script.envelope(&input),
         None => input,
     };
-    match run_func.call_async(&mut *store, (&input,)).await {
+    let (pid, waits) = (store.data().id(), store.data().guest_waits());
+    let call = run_func.call_async(&mut *store, (&input,));
+    match idle::idling(pid, waits, call).await {
         Ok((result,)) => result,
         Err(call_err) => Err(trap_text(&call_err, store.data().stderr_said())),
     }
@@ -154,7 +158,9 @@ async fn call_serve(
         headers: request.headers,
         body,
     };
-    match serve.call_async(&mut *store, (request, &args)).await {
+    let (pid, waits) = (store.data().id(), store.data().guest_waits());
+    let call = serve.call_async(&mut *store, (request, &args));
+    match idle::idling(pid, waits, call).await {
         Ok((response,)) => match store.data_mut().ctx().table.delete(response) {
             Ok(Response::Whole { .. }) if store.data().serve_opened() => {
                 let why = "the driver opened a body stream and returned a whole response";

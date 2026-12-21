@@ -332,7 +332,7 @@ impl FramePolicy {
                     !members.contains(lane_id)
                         && lane.awaited
                         && lane.frames.is_empty()
-                        && lane.waits()
+                        && (super::unsettled(&lane.waits_on) || self.guest_waits(lane))
                 })
             {
                 stats
@@ -524,7 +524,7 @@ impl FramePolicy {
                         .owner
                         .is_some_and(|owner| !self.slotted.contains(&owner));
                 let blocking = !unseated
-                    && match lane.gate_verdict() {
+                    && match lane.gate_verdict(self.guest_waits(lane)) {
                         GateVerdict::Blocking => true,
                         GateVerdict::Waits | GateVerdict::Satisfied => false,
                     };
