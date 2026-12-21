@@ -171,6 +171,7 @@ impl Shell {
             tapping: tapping.as_ref(),
             device: &self.device,
             trace: &self.trace,
+            grid_makers: &self.grid_makers,
             compiled: &self.compiled,
             regions: &self.regions,
             packs: &self.packs,
@@ -287,6 +288,8 @@ struct FireCtx<'a> {
     tapping: Option<&'a crate::tap::Tapping>,
     device: &'a Context,
     trace: &'a Trace,
+    /// The trace's grid makers ([`crate::voxels::GridMakers`]).
+    grid_makers: &'a crate::voxels::GridMakers,
     compiled: &'a CompiledModel,
     regions: &'a crate::synth::Regions,
     packs: &'a crate::plugins::LoadedPacks,
@@ -598,6 +601,7 @@ impl FireCtx<'_> {
             }
             crate::voxels::check_grid_rules(
                 self.trace,
+                self.grid_makers,
                 &self.compiled.classes,
                 &clip_classes,
                 &p.voxel_tables.grid,
@@ -1371,7 +1375,12 @@ impl FireCtx<'_> {
             .iter()
             .map(|out| {
                 out.grid.and_then(|grid| {
-                    crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
+                    crate::voxels::host_grid(
+                        self.trace,
+                        self.grid_makers,
+                        &p.voxel_tables.grid,
+                        grid,
+                    )
                 })
             })
             .collect();
@@ -1408,8 +1417,13 @@ impl FireCtx<'_> {
                         grid: match plane_of(grid, &out.decl.name) {
                             Ok(written) => super::settle::ClipGrid::Device(written),
                             Err(unbound) => super::settle::ClipGrid::Host(
-                                crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
-                                    .ok_or(unbound)?,
+                                crate::voxels::host_grid(
+                                    self.trace,
+                                    self.grid_makers,
+                                    &p.voxel_tables.grid,
+                                    grid,
+                                )
+                                .ok_or(unbound)?,
                             ),
                         },
                         lane_clips: lane_clips.clone(),

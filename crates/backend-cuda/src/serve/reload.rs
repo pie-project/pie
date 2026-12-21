@@ -186,6 +186,11 @@ impl Shell {
         let old_specs = std::mem::replace(&mut self.specs, proposed_specs);
         let old_packs = std::mem::replace(&mut self.packs, next_packs);
         let old_trace = std::mem::replace(&mut self.trace, proposed_trace);
+        let old_voxel_blocks = std::mem::take(&mut self.voxel_blocks);
+        let old_grid_makers = std::mem::replace(
+            &mut self.grid_makers,
+            crate::voxels::grid_makers(&self.trace),
+        );
         let old_compiled = std::mem::replace(&mut self.compiled, proposed_compiled);
         let old_regions = std::mem::replace(&mut self.regions, proposed_regions);
         let old_exports = std::mem::replace(&mut self.exports, exports);
@@ -210,6 +215,8 @@ impl Shell {
                 self.specs = old_specs;
                 self.packs = old_packs;
                 self.trace = old_trace;
+                self.voxel_blocks = old_voxel_blocks;
+                self.grid_makers = old_grid_makers;
                 self.compiled = old_compiled;
                 self.regions = old_regions;
                 self.exports = old_exports;

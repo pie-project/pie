@@ -131,6 +131,12 @@ pub struct Shell {
     towered: bool,
     patch_fold: u32,
     voxels: Option<crate::voxels::Store>,
+    /// Each class's synthetic clip block, found once a trace
+    /// ([`crate::voxels::Blocks`]).
+    voxel_blocks: crate::voxels::Blocks,
+    /// The trace's grid makers, found once a trace
+    /// ([`crate::voxels::GridMakers`]): every fire's chains read them.
+    grid_makers: crate::voxels::GridMakers,
     budgets: Budgets,
     weights: Weights,
     arena: Arena,

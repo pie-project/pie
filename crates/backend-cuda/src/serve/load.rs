@@ -1806,6 +1806,7 @@ impl Shell {
             );
         }
         let readout_rowed = crate::run::readout_rowed(&boot.trace, &compiled.arena);
+        let grid_makers = crate::voxels::grid_makers(&boot.trace);
         let mut shell = Shell {
             ring_runs,
             ring_seen: crate::serve::RingSeen::default(),
@@ -1837,6 +1838,8 @@ impl Shell {
             patch_fold,
             runahead: boot.runahead,
             voxels,
+            voxel_blocks: crate::voxels::Blocks::default(),
+            grid_makers,
             weights,
             arena,
             pools,

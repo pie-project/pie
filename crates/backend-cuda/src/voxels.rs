@@ -352,10 +352,34 @@ impl Store {
     }
 }
 
-/// The grid rules `grid` is made by from the fire's grid, in order; none
-/// where another op made it.
-fn chain(trace: &poem_ir::Trace, grid: poem_ir::ValueId) -> Option<Vec<poem_ir::GridRule>> {
-    use poem_ir::{Conv, Def, Operation, RuntimeInput};
+/// Each grid a grid rule of a trace makes, to the grid it reads and the
+/// rule ([`grid_makers`]): found once a trace, a fire's chains read it.
+pub(crate) type GridMakers =
+    std::collections::HashMap<poem_ir::ValueId, (poem_ir::ValueId, poem_ir::GridRule)>;
+
+/// The [`GridMakers`] of `trace`: each grid's first maker.
+pub(crate) fn grid_makers(trace: &poem_ir::Trace) -> GridMakers {
+    use poem_ir::{Conv, Operation};
+
+    trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            Operation::Conv(Conv::Grid { grid, rule, y }) => Some((*y, (*grid, *rule))),
+            _ => None,
+        })
+        .rev()
+        .collect()
+}
+
+/// The grid rules `grid` is made by from the fire's grid, in order (over
+/// its trace's `makers`); none where another op made it.
+fn chain(
+    trace: &poem_ir::Trace,
+    makers: &GridMakers,
+    grid: poem_ir::ValueId,
+) -> Option<Vec<poem_ir::GridRule>> {
+    use poem_ir::{Def, RuntimeInput};
 
     let mut rules = Vec::new();
     let mut at = grid;
@@ -366,10 +390,7 @@ fn chain(trace: &poem_ir::Trace, grid: poem_ir::ValueId) -> Option<Vec<poem_ir::
         ) {
             break;
         }
-        let step = trace.nodes.iter().find_map(|node| match &node.op {
-            Operation::Conv(Conv::Grid { grid, rule, y }) if *y == at => Some((*grid, *rule)),
-            _ => None,
-        })?;
+        let step = *makers.get(&at)?;
         rules.push(step.1);
         at = step.0;
         if rules.len() > trace.values.len() {
@@ -383,11 +404,12 @@ fn chain(trace: &poem_ir::Trace, grid: poem_ir::ValueId) -> Option<Vec<poem_ir::
 #[must_use]
 pub(crate) fn host_grid(
     trace: &poem_ir::Trace,
+    makers: &GridMakers,
     fire_grid: &[i32],
     grid: poem_ir::ValueId,
 ) -> Option<Vec<i32>> {
     let mut table = fire_grid.to_vec();
-    for rule in chain(trace, grid)? {
+    for rule in chain(trace, makers, grid)? {
         table = rule.apply(&table)?;
     }
     Some(table)
@@ -400,6 +422,7 @@ pub(crate) fn host_grid(
 /// its fire, that row is the one the carve rounds up to.
 fn fits_alone(
     trace: &poem_ir::Trace,
+    makers: &GridMakers,
     fire_grid: &[i32],
     grid: poem_ir::ValueId,
     rule: poem_ir::GridRule,
@@ -408,7 +431,7 @@ fn fits_alone(
     let [clip] = fire_grid.as_chunks::<4>().0 else {
         return false;
     };
-    let (Some(rules), Some(out)) = (chain(trace, grid), rule.out_extent(extent)) else {
+    let (Some(rules), Some(out)) = (chain(trace, makers, grid), rule.out_extent(extent)) else {
         return false;
     };
     let vol = |e: [u64; 3]| e[0] * e[1] * e[2];
@@ -443,36 +466,88 @@ pub(crate) fn runs_over(
 /// index) are rules: a class's own, where a block is a class's.
 pub(crate) fn maps_clip(
     trace: &poem_ir::Trace,
+    makers: &GridMakers,
     runs: &dyn Fn(usize) -> bool,
     extent: [u32; 3],
 ) -> bool {
-    use poem_ir::{Conv, Operation};
+    ClipRules::of(trace, makers, runs).maps(extent)
+}
 
-    let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-    trace.nodes.iter().enumerate().all(|(at, node)| {
-        if !runs(at) {
-            return true;
-        }
-        if let Operation::Conv(
-            Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
-        ) = &node.op
-        {
-            let Some(table) = host_grid(trace, &[t, h, w, 0], *grid) else {
-                return true;
-            };
+/// The spatial block each class's synthetic clips are laid in, found once a
+/// class of a trace: what a load's walk, sizing and arming lay every
+/// synthetic fire of the class in, which only the trace decides.
+#[derive(Default)]
+pub(crate) struct Blocks(std::sync::Mutex<std::collections::BTreeMap<usize, [u32; 3]>>);
+
+impl Blocks {
+    /// `class`'s block, `find` finding it the first time it is asked.
+    pub(crate) fn of(&self, class: usize, find: impl FnOnce() -> [u32; 3]) -> [u32; 3] {
+        let mut found = self.0.lock().expect("the voxel blocks' lock poisoned");
+        *found.entry(class).or_insert_with(find)
+    }
+}
+
+/// What a clip meets of a trace ([`maps_clip`]): each grid rule and tiling
+/// the nodes `runs` keeps hold, beside the chain of rules its grid is made
+/// by from the fire's. Found once, a search over extents asks each one
+/// arithmetic alone.
+pub(crate) struct ClipRules {
+    checks: Vec<(Vec<poem_ir::GridRule>, ClipCheck)>,
+}
+
+/// A grid rule's own check of the extent its grid reaches, or a tiling's.
+enum ClipCheck {
+    Rule(poem_ir::GridRule),
+    Tiling(poem_ir::Tiling),
+}
+
+impl ClipRules {
+    pub(crate) fn of(
+        trace: &poem_ir::Trace,
+        makers: &GridMakers,
+        runs: &dyn Fn(usize) -> bool,
+    ) -> ClipRules {
+        use poem_ir::{Conv, Operation};
+
+        let checks = (trace.nodes.iter().enumerate())
+            .filter(|&(at, _)| runs(at))
+            .filter_map(|(_, node)| {
+                let (grid, check) = match &node.op {
+                    Operation::Conv(
+                        Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+                    ) => (*grid, ClipCheck::Tiling(*tiling)),
+                    Operation::Conv(Conv::Grid { grid, rule, .. }) => {
+                        (*grid, ClipCheck::Rule(*rule))
+                    }
+                    _ => return None,
+                };
+                // A grid another op made: no rule of the fire's reaches it.
+                Some((chain(trace, makers, grid)?, check))
+            })
+            .collect();
+        ClipRules { checks }
+    }
+
+    /// Whether every rule maps a clip of `extent` and every tiling pads it
+    /// within its share.
+    pub(crate) fn maps(&self, extent: [u32; 3]) -> bool {
+        let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        self.checks.iter().all(|(chain, check)| {
+            let mut table = vec![t, h, w, 0];
+            for rule in chain {
+                // A box an earlier rule (checked itself) refuses.
+                let Some(next) = rule.apply(&table) else {
+                    return true;
+                };
+                table = next;
+            }
             let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
-            return tiling.admits(extent);
-        }
-        let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
-            return true;
-        };
-        // An unreached grid, or one an earlier rule (checked itself) refuses.
-        let Some(table) = host_grid(trace, &[t, h, w, 0], *grid) else {
-            return true;
-        };
-        let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
-        rule.out_extent(extent).is_some() && rule.admits(extent)
-    })
+            match check {
+                ClipCheck::Tiling(tiling) => tiling.admits(extent),
+                ClipCheck::Rule(rule) => rule.out_extent(extent).is_some() && rule.admits(extent),
+            }
+        })
+    }
 }
 
 /// Refuses a fire whose clips some grid rule of the trace does not admit
@@ -483,6 +558,7 @@ pub(crate) fn maps_clip(
 /// grid.
 pub(crate) fn check_grid_rules(
     trace: &poem_ir::Trace,
+    makers: &GridMakers,
     classes: &poem_ir::ClassTable,
     clip_classes: &[u32],
     fire_grid: &[i32],
@@ -504,7 +580,7 @@ pub(crate) fn check_grid_rules(
             Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
         ) = &node.op
         {
-            let Some(table) = host_grid(trace, fire_grid, *grid) else {
+            let Some(table) = host_grid(trace, makers, fire_grid, *grid) else {
                 continue;
             };
             for (_, clip) in table
@@ -537,7 +613,7 @@ pub(crate) fn check_grid_rules(
         // A grid this rule's chain does not reach from the fire's (another
         // op made it) or a box an earlier rule maps to nothing writes no out
         // rows of this rule's to check.
-        let Some(table) = host_grid(trace, fire_grid, *grid) else {
+        let Some(table) = host_grid(trace, makers, fire_grid, *grid) else {
             continue;
         };
         for (_, clip) in table
@@ -548,7 +624,7 @@ pub(crate) fn check_grid_rules(
             .filter(|(k, _)| meets(*k))
         {
             let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
-            if !rule.admits(extent) && !fits_alone(trace, fire_grid, *grid, *rule, extent) {
+            if !rule.admits(extent) && !fits_alone(trace, makers, fire_grid, *grid, *rule, extent) {
                 return Err(Fault::Program {
                     at: "voxel grid",
                     why: format!(
