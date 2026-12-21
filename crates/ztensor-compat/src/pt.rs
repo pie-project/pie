@@ -54,6 +54,12 @@ enum Val {
         dtype: Leaf,
     },
     Tensor(Box<TensorRef>),
+    /// What a global this reader does not rebuild made (`module.name`): left
+    /// be, unless a tensor is read through it.
+    Foreign(String),
+    /// A container read again from the memo: this reader keeps no reference
+    /// to fill it through, so a tensor read through it is refused.
+    Shared,
     Mark,
     Opaque,
 }
@@ -306,11 +312,16 @@ impl<'a> Vm<'a> {
                 0x62 => {
                     let state = self.pop();
                     let obj = self.pop();
+                    let merged = matches!((&obj, &state), (Val::Dict(_), Val::Dict(_)));
+                    if !merged && holds_tensor(&state, 0) {
+                        return Err(set_into(&obj));
+                    }
                     self.stack.push(build(obj, state));
                 }
                 0x73 => {
                     let value = self.pop();
                     let key = self.pop();
+                    self.sets_into(|v| matches!(v, Val::Dict(_)), &[&key, &value])?;
                     if let Some(Val::Dict(entries)) = self.stack.last_mut() {
                         if entries.len() >= MAX_ITEMS {
                             return Err(bad("dict size limit exceeded"));
@@ -320,6 +331,10 @@ impl<'a> Vm<'a> {
                 }
                 0x75 => {
                     let items = self.pop_to_mark();
+                    self.sets_into(
+                        |v| matches!(v, Val::Dict(_)),
+                        &items.iter().collect::<Vec<_>>(),
+                    )?;
                     if let Some(Val::Dict(entries)) = self.stack.last_mut() {
                         if entries.len() + items.len() / 2 > MAX_ITEMS {
                             return Err(bad("dict size limit exceeded"));
@@ -329,6 +344,7 @@ impl<'a> Vm<'a> {
                 }
                 0x61 => {
                     let value = self.pop();
+                    self.sets_into(|v| matches!(v, Val::List(_)), &[&value])?;
                     if let Some(Val::List(list)) = self.stack.last_mut() {
                         if list.len() >= MAX_ITEMS {
                             return Err(bad("list size limit exceeded"));
@@ -338,6 +354,10 @@ impl<'a> Vm<'a> {
                 }
                 0x65 => {
                     let items = self.pop_to_mark();
+                    self.sets_into(
+                        |v| matches!(v, Val::List(_)),
+                        &items.iter().collect::<Vec<_>>(),
+                    )?;
                     if let Some(Val::List(list)) = self.stack.last_mut() {
                         if list.len() + items.len() > MAX_ITEMS {
                             return Err(bad("list size limit exceeded"));
@@ -406,9 +426,26 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Refuses a tensor among `items` set into the value atop the stack
+    /// where that value is no container `into` keeps them in: it would be
+    /// dropped, or kept by code this reader does not run.
+    fn sets_into(&self, into: impl Fn(&Val) -> bool, items: &[&Val]) -> Result<()> {
+        match self.stack.last() {
+            Some(target) if !into(target) && items.iter().any(|v| holds_tensor(v, 0)) => {
+                Err(set_into(target))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn memoize(&mut self, idx: u32) {
         if let Some(v) = self.stack.last() {
             let stored = match v {
+                // a tensor read again where it is shared (a tied weight)
+                Val::Tensor(t) => Val::Tensor(t.clone()),
+                // a container is kept by reference, filled after it is
+                // memoized: a copy now would read nothing of it later
+                Val::Dict(_) | Val::List(_) | Val::Tuple(_) => Val::Shared,
                 Val::Int(n) => Val::Int(*n),
                 Val::Bool(b) => Val::Bool(*b),
                 Val::Float(f) => Val::Float(*f),
@@ -422,6 +459,7 @@ impl<'a> Vm<'a> {
                     key: key.clone(),
                     dtype: *dtype,
                 },
+                Val::Foreign(global) => Val::Foreign(global.clone()),
                 _ => Val::Opaque,
             };
             self.memo.insert(idx, stored);
@@ -445,7 +483,22 @@ impl<'a> Vm<'a> {
                 return self.rebuild_tensor(items);
             }
         }
-        Ok(Val::Opaque)
+        // a parameter is its tensor
+        if module == "torch._utils" && name == "_rebuild_parameter" {
+            if let Some(tensor @ Val::Tensor(_)) = match &args {
+                Val::Tuple(items) => items.first(),
+                _ => None,
+            } {
+                return Ok(tensor.clone());
+            }
+        }
+        let global = format!("{module}.{name}");
+        // Any other global is code this reader does not run: what it would
+        // make of a tensor is unknown, so a tensor read through it is refused.
+        if holds_tensor(&args, 0) {
+            return Err(foreign(&global));
+        }
+        Ok(Val::Foreign(global))
     }
 
     fn rebuild_tensor(&mut self, args: &[Val]) -> Result<Val> {
@@ -543,6 +596,44 @@ fn dims(v: &Val) -> Option<Vec<u64>> {
             })
             .collect(),
         _ => None,
+    }
+}
+
+/// The refusal of a tensor read through `global`, a global this reader does
+/// not rebuild.
+fn foreign(global: &str) -> Error {
+    Error::Unsupported(format!(
+        "pt: a tensor is read through `{global}`, a global this reader does not \
+         rebuild (it rebuilds tensors, their storages and plain containers); \
+         refusing it"
+    ))
+}
+
+/// Whether a tensor lies anywhere in `v`.
+fn holds_tensor(v: &Val, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match v {
+        Val::Tensor(_) => true,
+        Val::Tuple(items) | Val::List(items) => items.iter().any(|v| holds_tensor(v, depth + 1)),
+        Val::Dict(entries) => {
+            (entries.iter()).any(|(k, v)| holds_tensor(k, depth + 1) || holds_tensor(v, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// The refusal of a tensor set into `target`, no container this reader keeps
+/// tensors in.
+fn set_into(target: &Val) -> Error {
+    match target {
+        Val::Foreign(global) => foreign(global),
+        _ => Error::Unsupported(
+            "pt: a tensor is set into a value this reader does not rebuild as a \
+             container; refusing it"
+                .into(),
+        ),
     }
 }
 
