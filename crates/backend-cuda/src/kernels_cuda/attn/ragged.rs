@@ -18,7 +18,7 @@ const RAGGED: &str = "attn/ragged.cu";
 const OP: &str = "attn.ragged";
 
 /// The slab a ragged attention lays its work schedule in.
-const SCHEDULE: &str = "attn.ragged.schedule";
+pub(crate) const SCHEDULE: &str = "attn.ragged.schedule";
 
 const SCHEDULE_BLOCK: u32 = 1024;
 
@@ -72,6 +72,14 @@ pub fn padded_work_items(rows: u32, groups: u32, group_size: u32, head_dim: u32)
 /// the most any split of them into groups pads to (a group a row).
 fn schedule_items(rows: u32, group_size: u32, head_dim: u32) -> u64 {
     padded_work_items(rows, rows.max(1), group_size, head_dim)
+}
+
+/// The bytes of the schedule slab ([`SCHEDULE`]) a ragged attention over
+/// `rows` query rows asks, `group_size` query heads to a key head of
+/// `head_dim`: what its dispatch states, so what a voxel fit counts.
+#[must_use]
+pub(crate) fn schedule_bytes(rows: u32, group_size: u32, head_dim: u32) -> u64 {
+    Tables::lay(schedule_items(rows, group_size, head_dim)).bytes
 }
 
 #[derive(Clone, Copy, Debug)]
