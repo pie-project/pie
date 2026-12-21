@@ -479,6 +479,8 @@ mod tests {
             refused.to_string().contains("1x63x63 clip does not divide"),
             "{refused}"
         );
+        // (the lane's own: it alone is refused, the request's to resize)
+        assert_eq!(refused.lane(), Some(1));
         let (even, boxes) = lane(IMAGE, 64);
         assert_eq!(feeds.check_clips(&[even], &boxes), Ok(()));
         let (unread, boxes) = lane(TEXT, 63);

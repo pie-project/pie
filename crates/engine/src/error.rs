@@ -1,5 +1,11 @@
 use std::fmt;
 
+/// The code a refusal leads with (`[invalid_request] ...`) whose cause is
+/// what the request states (a clip of a size the model cannot read, rows
+/// past an input's most): no retry lands it; the client reads it, however
+/// the text is wrapped on the way, as its own to change.
+pub const REQUEST_REFUSED: &str = "invalid_request";
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -144,12 +150,14 @@ impl Error {
         Error::Load(why.to_string())
     }
 
-    /// Lane `lane` of its step refused, for `why`, with no other lane named.
+    /// Lane `lane` of its step refused, for `why`, with no other lane named:
+    /// what the lane states is what this load cannot take, the request's
+    /// own to change, so its reason leads with [`REQUEST_REFUSED`].
     pub fn lane(lane: u32, why: impl fmt::Display) -> Error {
         Error::Lanes(vec![crate::LaneFault {
             lane,
             instance: None,
-            reason: why.to_string(),
+            reason: format!("[{REQUEST_REFUSED}] {why}"),
         }])
     }
 
