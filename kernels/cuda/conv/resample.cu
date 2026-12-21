@@ -124,7 +124,7 @@ __global__ __launch_bounds__(256) void pixel_shuffle(
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
     if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
+        y[e] = Elem<T>::from_f32(0.0f);
         return;
     }
     const Lane ig = lane_at(grid, l);
@@ -160,7 +160,7 @@ __global__ __launch_bounds__(256) void pixel_unshuffle(
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
     if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
+        y[e] = Elem<T>::from_f32(0.0f);
         return;
     }
     const Lane ig = lane_at(grid, l);
