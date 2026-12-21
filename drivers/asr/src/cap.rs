@@ -26,6 +26,23 @@ impl Cap {
             Cap::ASecond(rate) => ((seconds * rate).floor() as usize).saturating_sub(prompt),
         }
     }
+
+    /// The whole seconds of audio one pass may hear for its sequence to
+    /// fit `room` tokens, where the audio is `per_second` rows of the
+    /// sequence a second beside `fixed` tokens of prompt, and the
+    /// transcript writes as this cap lets it.
+    #[must_use]
+    pub fn seconds_within(self, room: usize, fixed: usize, per_second: usize) -> usize {
+        let per_second = per_second.max(1);
+        match self {
+            Cap::Most(n) => room.saturating_sub(fixed + n) / per_second,
+            // The cap counts the whole sequence: it is past the prompt
+            // only where `seconds` × the rate is.
+            Cap::ASecond(rate) => {
+                (room.saturating_sub(fixed) / per_second).min((room as f64 / rate) as usize)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -44,6 +61,16 @@ mod tests {
     fn a_fixed_cap_is_the_tokens_past_the_prompt() {
         let cap: Cap = serde_json::from_str(r#"{"most": 224}"#).unwrap();
         assert_eq!(cap.tokens(30.0, 4), 224);
+    }
+
+    #[test]
+    fn a_pass_within_its_context_leaves_room_for_its_transcript() {
+        // qwen3_asr: 4096 tokens, 13 audio rows a second, 512 to write and
+        // 40 of prompt: (4096 - 552) / 13.
+        assert_eq!(Cap::Most(512).seconds_within(4096, 40, 13), 272);
+        // A cap a second counts the prompt: 4096 / 6.5 bounds it first.
+        assert_eq!(Cap::ASecond(6.5).seconds_within(4096, 1, 1), 630);
+        assert_eq!(Cap::Most(512).seconds_within(500, 40, 13), 0);
     }
 
     #[test]
