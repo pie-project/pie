@@ -468,9 +468,33 @@ impl Input {
         width: u32,
         rows: Option<poem_ir::RowCount>,
     ) -> Value {
+        self.input_passed(name, dtype, axis, width, rows, None)
+    }
+
+    /// [`Self::input`], where one pass that is never cut carries `lanes`
+    /// lanes of it (a guided pair), stated where given.
+    #[must_use]
+    pub fn input_passed(
+        &self,
+        name: &str,
+        dtype: Dtype,
+        axis: InputAxis,
+        width: u32,
+        rows: Option<poem_ir::RowCount>,
+        lanes: Option<u32>,
+    ) -> Value {
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
+        );
+        assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
+        assert!(
+            lanes.is_none()
+                || matches!(
+                    rows,
+                    Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::Exact(_))
+                ),
+            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
         );
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
@@ -483,7 +507,7 @@ impl Input {
             "input `{name}` reads one row a lane, and states no most"
         );
         self.rec
-            .guest(name, dtype, axis, width, rows)
+            .guest(name, dtype, axis, width, rows, lanes)
             .refined(self.over.clone())
     }
 

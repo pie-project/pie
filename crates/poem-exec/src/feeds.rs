@@ -810,8 +810,9 @@ pub enum VoxelNeed {
     /// makes, what such a class reads.
     PerToken(u32, u32),
     /// At most this many voxels in a lane: its voxel input states them
-    /// (`rows = n`, `rows = most(n)`), or it reads, or makes, what such a
-    /// class reads.
+    /// (`rows = n`, `rows = most(n)`; that many times over where a pass
+    /// that is never cut carries `lanes` lanes of it), or it reads, or
+    /// makes, what such a class reads.
     PerLane(u64),
 }
 
@@ -879,7 +880,7 @@ impl VoxelNeed {
 pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
     let classes = compiled.classes.classes.len();
     // Each voxel input: its name, width, stated rows and readers.
-    let mut inputs: Vec<(String, u32, Option<poem_ir::RowCount>, ClassSet)> = Vec::new();
+    let mut inputs: Vec<(String, u32, Option<poem_ir::RowCount>, u32, ClassSet)> = Vec::new();
     let mut patched: Vec<(u32, ClassSet)> = Vec::new();
     for (at, decl) in trace.values.iter().enumerate() {
         match decl.def {
@@ -893,7 +894,13 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                     continue;
                 };
                 let readers = reader_classes(trace, compiled, ValueId(at as u32));
-                inputs.push((named.name.clone(), width, named.rows, readers));
+                inputs.push((
+                    named.name.clone(),
+                    width,
+                    named.rows,
+                    named.lanes.unwrap_or(1),
+                    readers,
+                ));
             }
             Def::Input(RuntimeInput::TokenGrid { p }) => {
                 let readers = reader_classes(trace, compiled, ValueId(at as u32));
@@ -933,9 +940,15 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
         // An exact count is the rows the clip's tokens are: its patches,
         // each its grid's volume of voxels, where it reads a token grid.
         let volume = patches.map_or(1, |(volume, _)| u64::from(*volume));
-        let stated = read.and_then(|(_, _, rows, _)| match rows {
-            Some(poem_ir::RowCount::Exact(n)) => Some(VoxelNeed::PerLane(u64::from(*n) * volume)),
-            Some(poem_ir::RowCount::Most(n)) => Some(VoxelNeed::PerLane(u64::from(*n))),
+        // (a pass that is never cut carries `lanes` lanes of it together:
+        // a fire of it reads them all)
+        let stated = read.and_then(|(_, _, rows, lanes, _)| match rows {
+            Some(poem_ir::RowCount::Exact(n)) => Some(VoxelNeed::PerLane(
+                u64::from(*n) * volume * u64::from(*lanes),
+            )),
+            Some(poem_ir::RowCount::Most(n)) => {
+                Some(VoxelNeed::PerLane(u64::from(*n) * u64::from(*lanes)))
+            }
             _ => None,
         });
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));

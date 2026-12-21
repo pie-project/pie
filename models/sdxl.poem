@@ -31,7 +31,7 @@ def sdxl(c, kv = dtype.bf16):
     latents = (c.largest // 8) * (c.largest // 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents),
+        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents, context = c.te1_max_pos, pair = True),
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,

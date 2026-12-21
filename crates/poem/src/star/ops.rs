@@ -41,7 +41,7 @@ pub(crate) const MODULES: &[&str] = &[
 ];
 
 #[cfg(test)]
-pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition"];
+pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition", "input_passed"];
 
 pub(crate) static OPS: &[Op] = &[
     Op {
@@ -2701,25 +2701,6 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.grid", || inputs.grid())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "input",
-        params: &["inputs", "name", "dtype", "axis", "width", "rows"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let name: String = a.next()?;
-            let dtype: Dtype = a.next()?;
-            let axis: poem_ir::InputAxis = a.next()?;
-            let width: u32 = a.next()?;
-            let rows: Option<poem_ir::RowCount> = a.next()?;
-            result(
-                heap,
-                dsl("inputs.input", || {
-                    inputs.input(&name, dtype, axis, width, rows)
-                })?,
-            )
         },
     },
     Op {

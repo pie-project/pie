@@ -50,7 +50,9 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
 }
 
 /// A model whose voxel inputs state the most a lane reads (`most(n)`) reads
-/// that many a lane, its encode as many pixels as the decode makes.
+/// that many a lane, its encode as many pixels as the decode makes; its
+/// denoiser, whose guided pair is one pass that is never cut (`lanes = 2`),
+/// a fire of both.
 #[test]
 fn a_stated_most_is_what_a_lane_reads() {
     let sdxl = needs("sdxl-bf16-kv-bf16");
@@ -60,9 +62,9 @@ fn a_stated_most_is_what_a_lane_reads() {
     );
     let latents: Vec<u64> = (sdxl.iter())
         .filter(|(input, _)| input == "latents")
-        .map(|(_, need)| need.unwrap().voxels(4096, 2))
+        .map(|(_, need)| need.unwrap().voxels(4096, 1))
         .collect();
-    assert_eq!(latents, [2 * 16384, 2 * 16384], "{sdxl:?}");
+    assert_eq!(latents, [2 * 16384, 16384], "{sdxl:?}");
     let pixels: Vec<u64> = (sdxl.iter())
         .filter(|(input, _)| input == "pixels")
         .map(|(_, need)| need.unwrap().voxels(4096, 1))

@@ -910,8 +910,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|c| c.lane_scaled(k, LANE_SCALE))
             .collect()
     };
-    let passes = row_passes(&boot.trace);
-    let lane_tokens = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, &passes, k);
+    let lane_tokens = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
     let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
         let at = ladder.clone().with_class_rows(rows.to_vec());
         let seat = crate::voxels::Seat::of(&boot.trace, &at);
@@ -1039,6 +1038,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         .map(|c| c.lane_scaled(lane_share, LANE_SCALE))
         .collect();
     let seated = seated_inputs(&boot.trace.inputs, lane_share);
+    if per_lane {
+        tracing::info!(
+            "voxel fit: a lane seated at s = {lane_share}/{LANE_SCALE} ({:.1}%) of what its \
+             program states, beside a {tokens}-token top; one lane of it fires {} tokens",
+            lane_share as f64 * 100.0 / LANE_SCALE as f64,
+            lane_tokens(lane_share),
+        );
+    }
     for &(id, n, seated) in &seated {
         tracing::info!(
             "voxel input `{}`: this deployment seats {seated} voxels a lane of the {n} its \
@@ -2738,24 +2745,13 @@ fn widest_lane_share(holds: impl Fn(u64) -> bool) -> u64 {
     lo
 }
 
-/// The tokens one lane seated at `share / LANE_SCALE` of its stated needs
-/// fires in one pass: each class attending patches of an input
+/// The tokens one fire must hold of a lane seated at `share / LANE_SCALE`
+/// of its stated needs: each class attending patches of an input
 /// (`PerToken(n, d)`, `n / d` voxels a token) over the most of that input's
-/// name a lane states, and each row input stating the most rows a lane's
-/// pass of it carries (`passes`, a pass that cannot be cut: a clip's audio
-/// rows), at the share; 0 where none is stated.
-fn lane_tokens(
-    classes: &[VoxelClass],
-    inputs: &[poem_ir::GuestInput],
-    passes: &[u32],
-    share: u64,
-) -> u64 {
+/// name a lane states, at the share; and the pass that is never cut
+/// ([`uncut_pass`]), if more; 0 where none is stated.
+fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
     use poem_exec::feeds::VoxelNeed;
-    let at_share = |most: u64| {
-        u64::try_from((u128::from(most) * u128::from(share)).div_ceil(u128::from(LANE_SCALE)))
-            .unwrap_or(u64::MAX)
-    };
-    let passed = (passes.iter()).map(|&most| at_share(u64::from(most)));
     (classes.iter())
         .filter_map(|c| match c.need {
             Some(VoxelNeed::PerToken(n, d)) => {
@@ -2766,34 +2762,40 @@ fn lane_tokens(
                         _ => None,
                     })
                     .max()?;
-                let voxels =
-                    (u128::from(most) * u128::from(share)).div_ceil(u128::from(LANE_SCALE));
-                let tokens = (voxels * u128::from(d)).div_ceil(u128::from(n.max(1)));
+                let tokens = (u128::from(at_share(most, share)) * u128::from(d))
+                    .div_ceil(u128::from(n.max(1)));
                 Some(u64::try_from(tokens).unwrap_or(u64::MAX))
             }
             _ => None,
         })
-        .chain(passed)
+        .chain([uncut_pass(inputs, share)])
         .max()
         .unwrap_or(0)
 }
 
-/// The most rows a lane's pass of each row input carries, where its program
-/// states one (`rows = most(n)` on the row axis).
-fn row_passes(trace: &poem_ir::Trace) -> Vec<u32> {
-    (trace.values.iter())
-        .filter_map(|decl| match decl.def {
-            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
-                id,
-                axis: poem_ir::InputAxis::Row,
-                ..
-            }) => match trace.inputs.get(id as usize)?.rows {
-                Some(poem_ir::RowCount::Most(n)) => Some(n),
-                _ => None,
-            },
-            _ => None,
+/// `most` at `share / LANE_SCALE` of it, rounded up.
+fn at_share(most: u64, share: u64) -> u64 {
+    u64::try_from((u128::from(most) * u128::from(share)).div_ceil(u128::from(LANE_SCALE)))
+        .unwrap_or(u64::MAX)
+}
+
+/// The rows of the pass its program states is never cut, at `share /
+/// LANE_SCALE` of a lane's stated needs: each input stating the lanes that
+/// pass carries of it (`lanes = k`: a guided pair, a clip's audio rows),
+/// its rows a lane (`most(n)` at the share, an exact count whole) that
+/// many times over, all together; 0 where none states it.
+fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
+    (inputs.iter())
+        .filter_map(|input| {
+            let lanes = u64::from(input.lanes?);
+            let rows = match input.rows? {
+                poem_ir::RowCount::Most(n) => at_share(u64::from(n), share),
+                poem_ir::RowCount::Exact(n) => u64::from(n),
+                _ => return None,
+            };
+            Some(rows.saturating_mul(lanes))
         })
-        .collect()
+        .fold(0, u64::saturating_add)
 }
 
 /// Each voxel input stating `most(n)` voxels a lane, by id, with what a
@@ -2991,6 +2993,7 @@ mod lane_share_tests {
         let inputs = [poem_ir::GuestInput {
             name: "latents".into(),
             rows: Some(poem_ir::RowCount::Most(65536)),
+            lanes: None,
         }];
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         // a token costs 1000 bytes, a decoded voxel 100
@@ -3000,7 +3003,7 @@ mod lane_share_tests {
         };
         let fit = |room: u64| {
             let share = widest_lane_share(|k| {
-                let wanted = lane_tokens(&classes, &inputs, &[], k);
+                let wanted = lane_tokens(&classes, &inputs, k);
                 (rungs.iter())
                     .find(|&&rung| u64::from(rung) >= wanted)
                     .is_some_and(|&rung| bytes(rung, k) <= room)
@@ -3012,7 +3015,7 @@ mod lane_share_tests {
                 .lane_scaled(share, LANE_SCALE)
                 .rows_needed(top, 1)
                 .unwrap();
-            assert!(lane_tokens(&classes, &inputs, &[], share) <= u64::from(top));
+            assert!(lane_tokens(&classes, &inputs, share) <= u64::from(top));
             (share, top, decode)
         };
         let whole = fit(65536 * 1000 + 65536 * 100);
@@ -3032,27 +3035,52 @@ mod lane_share_tests {
             "{least:?} {less:?} {whole:?}"
         );
         // a load stating no lane's own is fitted as before: no share, no tokens
-        assert_eq!(lane_tokens(&classes[..1], &[], &[], LANE_SCALE), 0);
+        assert_eq!(lane_tokens(&classes[..1], &[], LANE_SCALE), 0);
+    }
+
+    /// The pass a release states is never cut, from its catalog traces:
+    /// `pick` the traces by name, each answering its `uncut_pass` whole and
+    /// at half a share.
+    fn uncut_passes(pick: &str) -> Vec<(u64, u64)> {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let passes = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with(pick)),
+            poem_ir::Platform::Cuda,
+            |_, trace| {
+                (
+                    lane_tokens(&[], &trace.inputs, LANE_SCALE),
+                    lane_tokens(&[], &trace.inputs, LANE_SCALE / 2),
+                )
+            },
+        );
+        assert!(!passes.is_empty(), "no `{pick}` in the catalog");
+        passes
     }
 
     /// A clip's audio rows go to its transcriber in one pass: qwen3_asr's
-    /// row input states the most its longest clip makes (1200 s, 13 rows a
-    /// second), so a lane of the whole needs a top of that many tokens, and
-    /// a smaller share of it, a smaller top.
+    /// audio input states the most its longest clip makes (1200 s, 13 rows
+    /// a second), one lane a pass, so a lane of the whole needs a top of
+    /// that many tokens, and a smaller share of it, a smaller top.
     #[test]
     fn a_transcribers_pass_of_its_longest_clip_floors_the_top() {
-        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-        let passes = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::targets(&formats)
-                .filter(|row| row.name.starts_with("qwen3_asr")),
-            poem_ir::Platform::Cuda,
-            |_, trace| super::row_passes(&trace),
-        );
-        assert!(!passes.is_empty());
-        for passes in passes {
-            assert_eq!(passes, [15600]);
-            assert_eq!(lane_tokens(&[], &[], &passes, LANE_SCALE), 15600);
-            assert_eq!(lane_tokens(&[], &[], &passes, LANE_SCALE / 2), 7800);
+        for pass in uncut_passes("qwen3_asr") {
+            assert_eq!(pass, (15600, 7800));
+        }
+    }
+
+    /// A guided picture is denoised beside its unconditional in one pass:
+    /// sdxl's at its largest, 1024 pixels a side, is two lanes each of
+    /// 128 x 128 latents and the 77 rows of its prompt, so the top holds
+    /// 2 x (16384 + 77); a smaller share of the picture, a smaller top, the
+    /// prompt whole.
+    #[test]
+    fn a_guided_pair_at_the_largest_picture_floors_the_top() {
+        for pass in uncut_passes("sdxl") {
+            assert_eq!(pass, (2 * (16384 + 77), 2 * (8192 + 77)));
+        }
+        // (sd15 states 1024 pixels a side its largest, as sdxl does)
+        for pass in uncut_passes("sd15") {
+            assert_eq!(pass, (2 * (16384 + 77), 2 * (8192 + 77)));
         }
     }
 
@@ -3077,10 +3105,12 @@ mod lane_share_tests {
             poem_ir::GuestInput {
                 name: "latents".into(),
                 rows: Some(poem_ir::RowCount::Most(65536)),
+                lanes: None,
             },
             poem_ir::GuestInput {
                 name: "context".into(),
                 rows: Some(poem_ir::RowCount::Multiple(16)),
+                lanes: None,
             },
         ];
         assert!(seated_inputs(&inputs, LANE_SCALE).is_empty());

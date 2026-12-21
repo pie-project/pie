@@ -654,6 +654,7 @@ mod tests {
             self.trace.inputs.push(crate::GuestInput {
                 name: format!("in{}", self.inputs - 1),
                 rows: None,
+                lanes: None,
             });
             self.value(Def::Input(which))
         }

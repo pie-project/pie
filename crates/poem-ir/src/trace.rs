@@ -485,6 +485,12 @@ pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
+    /// The lanes of it one pass carries that is never cut (a guided pair:
+    /// the conditional and the unconditional, read together), where the
+    /// program states them: each such input's rows, as `rows` states them,
+    /// that many times over, are what one fire must hold together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
 }
 
 /// The rows a lane binding an input carries; the guest pads its rows on device to them.
