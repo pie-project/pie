@@ -347,6 +347,12 @@ impl VmTracker {
         }
     }
 
+    /// Whether the device holds KV page `id` pinned: unpinned, it may be
+    /// discarded.
+    pub fn pinned_kv(&self, id: u32) -> bool {
+        !self.state.lock().unwrap().idle_unpinned_kv.contains(id)
+    }
+
     pub fn note_alloc(&self, kind: PageKind, ids: &[u32]) {
         if ids.is_empty() {
             return;
@@ -1435,6 +1441,40 @@ mod tests {
             pages: vec![record_page],
             mode: UnpinMode::Droppable,
         }));
+    }
+
+    /// A loaded snapshot shares a kept page only while the shard holds it
+    /// pinned: the shard may drop an unpinned one from under the set.
+    #[test]
+    fn a_loaded_snapshot_never_shares_a_page_the_shard_may_drop() {
+        use crate::inferlet::process::ProcessId;
+        use crate::store::kv::page_table::KvPageBacking::Resident;
+        let mut store = KvStore::new(16, [7; 32]);
+        let tracker = Arc::new(VmTracker::new(64));
+        store.attach_vm_tracker(Arc::clone(&tracker));
+        store.set_keeps(true);
+        let ws = store.create_shared_working_set();
+        store.reserve(ws, 1).unwrap();
+        let mut granted = store.reserve_device_pages(1).unwrap();
+        let write = store.prepare_write_reserved(ws, &[0], &mut granted);
+        let commit = PageCommit {
+            token_hashes: Vec::new(),
+            page_hash: None,
+        };
+        let seq = store.publish_prepared(write.unwrap(), &[commit]).unwrap();
+        store.settle(seq);
+        store.log_rows(ws, 0, &[100; 16]).unwrap();
+        let slots = store.slot_hashes(ws, 0, &[100; 16], 16).unwrap().unwrap();
+        store.seal_rows(ws, 0, &slots, 16).unwrap();
+        let (pin, set) = store.export(ws).unwrap();
+        store.release_reader(pin);
+        store.release_working_set(ws, 1);
+
+        let fresh = vec![Resident(store.reserve_device_pages(1).unwrap()[0])];
+        let loaded = store.import(set, fresh, "test", ProcessId::from_u128(64));
+        let page = store.lookup(loaded.unwrap(), 0).unwrap();
+        let idle = &tracker.state.lock().unwrap().idle_unpinned_kv;
+        assert!(!idle.contains(page.0), "the shard may drop {page:?}");
     }
 
     mod guest_take;

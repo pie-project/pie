@@ -2919,6 +2919,24 @@ impl KvStore {
         ))
     }
 
+    /// Pins on the device the kept pages [`Self::import`] would share with
+    /// `set`: it shares only pages the device may not discard. The pins
+    /// returned must be applied before it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_pins(&self, set: &page_table::ExportedSet) -> Vec<::engine::wire::ShardMutation> {
+        let Some(tracker) = self.pool.vm_tracker() else {
+            return Vec::new();
+        };
+        let keys: Vec<Hash256> = set.pages.iter().map_while(|page| page.key).collect();
+        let pages: Vec<u32> = (self.table.sealed_run(&keys, true).iter())
+            .filter_map(|at| match self.table.backing_at(at) {
+                Ok(KvPageBacking::Resident(id)) => Some(id.0),
+                _ => None,
+            })
+            .collect();
+        tracker.try_repin_local_or_build_ops(::engine::wire::PageKind::Kv, &pages)
+    }
+
     /// A working set of its own on `backings` (host slots a snapshot was
     /// written into, or device pages its shards wrote), for `holder` of
     /// `tenant`. Rows keyed under the tenant's scope stay so: the set shares
@@ -2946,7 +2964,9 @@ impl KvStore {
             let first = set.pages.first().and_then(|page| page.token_hashes.first());
             first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
         });
-        let (ws, given) = self.table.imported(set, backings, tenants)?;
+        let tracker = self.pool.vm_tracker().cloned();
+        let pinned = |id: PhysicalKvPageId| tracker.as_ref().is_none_or(|vm| vm.pinned_kv(id.0));
+        let (ws, given) = self.table.imported(set, backings, tenants, pinned)?;
         self.release_backings(given);
         self.refresh_flat(ws);
         if tenants {

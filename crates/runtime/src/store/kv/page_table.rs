@@ -2384,14 +2384,16 @@ impl KvPageTable {
 
     /// A set taken back in on `backings`. `indexed`: its first page's key
     /// finds it as a lookup finds a prefix kept here, and the pages of it an
-    /// equal path holds on the device are that path's: their `backings` come
-    /// back, to be given up. The rest are a node of its own after them.
+    /// equal path holds on device pages `shared` allows are that path's:
+    /// their `backings` come back, to be given up. The rest are a node of
+    /// its own after them.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn imported(
         &mut self,
         set: ExportedSet,
         mut backings: Vec<KvPageBacking>,
         indexed: bool,
+        shared: impl Fn(PhysicalKvPageId) -> bool,
     ) -> Result<(WorkingSetId, Vec<KvPageBacking>), KvTableError> {
         self.rev += 1;
         let mapped_len = backings.len() as u64;
@@ -2401,11 +2403,15 @@ impl KvPageTable {
             .map(|page| (page.token_hashes, page.key))
             .unzip();
         let keys: Vec<Hash256> = page_hashes.iter().map_while(|key| *key).collect();
-        let held = if indexed {
+        let mut held = if indexed {
             self.sealed_run(&keys, true)
         } else {
             Vec::new()
         };
+        let shares = held.iter().take_while(
+            |at| matches!(self.backing_at(at), Ok(KvPageBacking::Resident(id)) if shared(id)),
+        );
+        held.truncate(shares.count());
         let given: Vec<_> = backings.drain(..held.len()).collect();
         token_hashes.drain(..held.len());
         page_hashes.drain(..held.len());

@@ -1301,6 +1301,7 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         .into_iter()
         .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
         .collect();
+    pin_kept(&stores, engine, &exported).await;
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
         kv.import(exported, backings, tenant, holder)
     })
@@ -1308,6 +1309,16 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
     let kv = KvWorkingSet::new(0, engine, id, stores.kv_page_size);
     touch(&dir).await;
     Ok(Held::park(holder, kv, rs, restored(cursor)))
+}
+
+/// Pins the kept pages a load of `set` would share, so the device keeps them.
+async fn pin_kept(stores: &store_registry::Stores, engine: usize, set: &ExportedSet) {
+    let pins = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| kv.import_pins(set));
+    if !pins.is_empty()
+        && let Err(error) = scheduler::pin_vm(engine, pins).await
+    {
+        tracing::debug!(%error, "snapshot load: kept pages the device let go are not shared");
+    }
 }
 
 fn restored(cursor: SavedCursor) -> Cursor {
@@ -1465,6 +1476,7 @@ async fn load_on_shards(
         logged,
     };
     let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
+    pin_kept(stores, engine, &exported).await;
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
         kv.import(exported, backings, tenant, holder)
     })
