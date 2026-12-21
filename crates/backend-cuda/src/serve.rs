@@ -955,6 +955,13 @@ impl Shell {
     /// its snapshots itself (`serve::ring`); one of recurrent state too, as
     /// its state lands them. Both the caps and the arm walk's step facts
     /// read it here.
+    /// Whether the load holds kv page tables: none where its program states
+    /// no kv layers.
+    #[must_use]
+    pub fn pages_kv(&self) -> bool {
+        self.page_tables > 0
+    }
+
     #[must_use]
     pub fn rs_snapshots(&self) -> u32 {
         let state_rows = self

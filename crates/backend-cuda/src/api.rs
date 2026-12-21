@@ -2257,6 +2257,7 @@ impl Cuda {
         // A lane's list kind says what its list table holds: its pages, or
         // the working set's mapped pages its program's page indexes address
         // (a device-geometry instance's lane).
+        let pages_kv = shell.pages_kv();
         let placed: Vec<bool> = submission
             .lanes
             .iter()
@@ -2279,9 +2280,12 @@ impl Cuda {
                     } else {
                         table(lane, LIST).unwrap_or(&[])
                     },
-                    held: table(lane, LIST)
-                        .filter(|_| !placed[at])
-                        .map(|_| lane.kv.held),
+                    // Where the host places its rows it states where they
+                    // start: with the lane's page list, or, on a load that
+                    // holds no pages, by its ledger alone.
+                    held: (table(lane, LIST).is_some() || !pages_kv)
+                        .then_some(lane.kv.held)
+                        .filter(|_| !placed[at]),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,

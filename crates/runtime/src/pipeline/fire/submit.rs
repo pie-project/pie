@@ -487,9 +487,8 @@ pub(super) fn written_groups<W>(piece_groups: &[(W, Vec<usize>)]) -> Vec<usize> 
 pub(super) fn written_span_of(
     req: &crate::engine::FireRequest,
     lanes: &[usize],
-    page: u32,
+    page: Option<u32>,
 ) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
-    let page = u64::from(page.max(1));
     let rows = lanes
         .iter()
         .filter_map(|&lane| req.lanes.get(lane))
@@ -503,7 +502,14 @@ pub(super) fn written_span_of(
         .map(|lane| u64::from(lane.kv.held) + lane.tokens.len() as u64)
         .max()
         .unwrap_or(start);
-    (start..end, start / page..end.div_ceil(page))
+    let pages = match page {
+        Some(page) => {
+            let page = u64::from(page.max(1));
+            start / page..end.div_ceil(page)
+        }
+        None => 0..0,
+    };
+    (start..end, pages)
 }
 
 pub(super) async fn open_pipeline<C: FireContext>(
@@ -925,7 +931,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let ws = pass_lanes.kv[0].clone();
         let stores = crate::store::registry::get(ws.model, ws.engine);
         let page_size = stores.kv_page_size;
-        let (lanes, landings) = match geometry.lanes(&pass_lanes.places, page_size) {
+        let (lanes, landings) = match geometry.lanes(&pass_lanes.places, stores.page_rows()) {
             Ok(placed) => placed,
             Err(error) => return Ok(Err(format!("pipeline: {error}"))),
         };
@@ -1728,7 +1734,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .collect();
             let spans: Vec<(std::ops::Range<u64>, std::ops::Range<u64>)> = piece_groups
                 .iter()
-                .map(|(_, lanes)| written_span_of(&req, lanes, page_size))
+                .map(|(_, lanes)| written_span_of(&req, lanes, stores.page_rows()))
                 .collect();
             let (slots, _) = spans[0].clone();
             let at_row = |rs, row: u64, snapshot| {
