@@ -47,7 +47,9 @@ fn a_fire_reads_two_voxel_inputs_of_two_elements() {
     let trace = trace_hybrid("ids-and-spans", &IdsAndSpans, backend::PLATFORM);
     let contract = {
         let source = ztensor::Source::open(&container).expect("the container opens");
-        poem::import::Builder::new(&source, 1, backend::PLATFORM).build()
+        poem::import::Builder::new(&source, 1, backend::PLATFORM)
+            .build()
+            .expect("the contract builds")
     };
     let mut shell = Shell::load(Boot {
         trace,
