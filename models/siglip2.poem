@@ -11,8 +11,12 @@
 # encoders' projections are the group `proj`, or `dense` where their width
 # is no multiple of 64; the patch embedding, the pooling head and the text
 # head are `dense` and the token table `table`, both held at the compute
-# dtype whatever the import's target. It is given pixels; it states
-# no media.
+# dtype whatever the import's target.
+#
+# Its vision reading is given a picture's pixels in [-1, 1], which is the
+# release's normalization exactly (mean and std 0.5 each channel); its
+# `meta` states the size a picture is read at and the filter it is
+# resampled by, as the release's processor sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
@@ -108,7 +112,9 @@ def map_head(dim, inter, hd, eps):
     def forward(s, y, segs):
         probe_rows = (fill_like(y, 0.0) + s.probe).cast(y.dtype)
         a = ops.attn.dense(s.q(probe_rows), s.k(y), s.v(y), segs, hd, sm_scale)
-        h = residual_add(s.o(a), probe_rows)
+        # The release's residual is the attention's output, the probe not
+        # added back.
+        h = s.o(a)
         return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln(h)))), h)
 
     return module(s, forward)
@@ -193,11 +199,20 @@ def siglip2(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
+    # How a picture is sized: stretched to the release's square.
+    meta = {
+        "image": {
+            "resize": {"height": c.image_size, "width": c.image_size},
+            "filter": c.resample,
+            "patch": c.patch,
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = published(c),
+        meta = published(c, meta),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -213,6 +228,7 @@ SIZES = {
         v_layers = 12,
         patch = 16,
         image_size = 224,
+        resample = "bilinear",
         grid_side = 14,
         t_hidden = 768,
         t_inter = 3072,
@@ -234,6 +250,7 @@ SIZES = {
         v_layers = 27,
         patch = 14,
         image_size = 384,
+        resample = "bilinear",
         grid_side = 27,
         t_hidden = 1152,
         t_inter = 4304,
@@ -255,6 +272,7 @@ SIZES = {
         v_layers = 27,
         patch = 14,
         image_size = 384,
+        resample = "bicubic",
         grid_side = 27,
         t_hidden = 1152,
         t_inter = 4304,

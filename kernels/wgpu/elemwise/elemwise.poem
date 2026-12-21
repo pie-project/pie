@@ -609,6 +609,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
     if axis_size <= 0 or w % axis_size != 0 or axis_size % 2 != 0:
         return None
     heads = w // axis_size
+    # Routed rows (`TokensTimes(k)`): a bucket row holds `call.fan` rows.
     eps = call.attr("eps", 1e-5)
     plus_one = 1 if call.attr("plus_one", False) else 0
     if not call.has("weight"):
@@ -617,10 +618,10 @@ def _wgpu_rmsnorm_bf16(call, dev):
         return launch(
             source = "elemwise/norm.slang",
             entry = "elemwise_norm_rms_unscaled_bf16",
-            grid = [call.bucket_rows * heads, 1, 1],
+            grid = [call.bucket_rows * call.fan * heads, 1, 1],
             block = [256, 1, 1],
             smem = 1024,
-            args = [IN("x"), OUT("y"), eps, axis_size, WINDOW],
+            args = [IN("x"), OUT("y"), eps, axis_size, heads, WINDOW],
         )
     if not _wgpu_ok(dev, 3, 1024) or call.dtype("weight") != dtype.bf16:
         return None
@@ -628,7 +629,7 @@ def _wgpu_rmsnorm_bf16(call, dev):
         return launch(
             source = "elemwise/norm.slang",
             entry = "elemwise_norm_rms_grouped_bf16",
-            grid = [call.bucket_rows * heads, 1, 1],
+            grid = [call.bucket_rows * call.fan * heads, 1, 1],
             block = [256, 1, 1],
             smem = 1024,
             args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
@@ -636,10 +637,10 @@ def _wgpu_rmsnorm_bf16(call, dev):
     return launch(
         source = "elemwise/norm.slang",
         entry = "elemwise_norm_rms_bf16",
-        grid = [call.bucket_rows * heads, 1, 1],
+        grid = [call.bucket_rows * call.fan * heads, 1, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, WINDOW],
+        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
     )
 
 kernel(
@@ -897,7 +898,7 @@ def _wgpu_rmsnorm_gated_bf16(call, dev):
         grid = [call.bucket_rows * heads, 1, 1],
         block = [256, 1, 1],
         smem = 1024,
-        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, WINDOW],
+        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, heads, WINDOW],
     )
 
 kernel(

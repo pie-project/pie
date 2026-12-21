@@ -140,14 +140,23 @@ pub struct Logprob {
 
 /// What a prompt is: its tokens, the pictures its spans hold (in the order
 /// they sit in `tokens`), the row of `tokens` each one's run starts at, and
-/// where its messages end (each a checkpoint).
-#[derive(Clone, Copy)]
+/// where its messages end (each a checkpoint), and what binds the inputs
+/// its lane reads ([`LaneInputs`]).
+#[derive(Clone)]
 pub struct Prompt<'a> {
     pub tokens: &'a [u32],
     pub images: &'a [media::Image],
     pub at: &'a [u32],
     pub ends: &'a [u32],
+    pub inputs: Option<LaneInputs>,
 }
+
+/// What binds a lane's own inputs (those its program reads besides tokens)
+/// on each pass a run builds: `(pass, lane, start, rows)`, the lane's rows
+/// from row `start` of the sequence. A decode pass is built once and
+/// fired again, so it is bound once, for its first row. None binds nothing:
+/// a program whose lane reads an input is then refused by the host.
+pub type LaneInputs = std::rc::Rc<dyn Fn(&ForwardPass, u32, u32, u32) -> Result<()>>;
 
 /// The channels a pass's knobs are seeded in: the temperature as its
 /// reciprocal (`sampler::inverse_temperature`).
@@ -283,6 +292,7 @@ async fn score_prompt(
     top: u32,
     mode: LogprobsMode,
     ends: &[u32],
+    inputs: Option<&LaneInputs>,
 ) -> Result<Vec<Logprob>> {
     let vocab = model::output_vocab_size();
     let rows = prompt.len().saturating_sub(1) as u32;
@@ -312,6 +322,9 @@ async fn score_prompt(
         fwd.release_on_drop();
         fwd.embed(&toks, &embed_indptr)?;
         fwd.state(&[ws], StateGeometry::folding())?;
+        if let Some(bind) = inputs {
+            bind(&fwd, 0, base as u32, len)?;
+        }
         fwd.readout(&readout)?;
         fwd.epilogue(move || {
             let logits = reshape(intrinsics::output(0, "logits"), [len, vocab]);
@@ -420,6 +433,9 @@ pub struct Run {
     sampling: Sampling,
     present: Vec<f32>,
     guided: bool,
+    inputs: Option<LaneInputs>,
+    /// The prompt's rows: where the decode's first row sits.
+    prompt_rows: u32,
     /// Tokens this run may still sample past the prompt's, as decode fires.
     budget: usize,
     first: First,
@@ -482,6 +498,7 @@ pub async fn prefill(
     max_tokens: usize,
     mask: Option<&[u32]>,
 ) -> Result<Run> {
+    let inputs = prompt.inputs.clone();
     let (images, at, ends, prompt) = (prompt.images, prompt.at, prompt.ends, prompt.tokens);
     if max_tokens == 0 {
         return Err("a generation samples at least one token".into());
@@ -523,7 +540,16 @@ pub async fn prefill(
     // passes, and only the last token is left to sample after.
     let prompt_logprobs = match sampling.prompt_logprobs {
         Some(top) => {
-            score_prompt(&ws, &pipe, &prompt_i32, top, sampling.logprobs_mode, ends).await?
+            score_prompt(
+                &ws,
+                &pipe,
+                &prompt_i32,
+                top,
+                sampling.logprobs_mode,
+                ends,
+                inputs.as_ref(),
+            )
+            .await?
         }
         None => Vec::new(),
     };
@@ -571,6 +597,9 @@ pub async fn prefill(
         fwd.media(0, &spans)?;
     }
     fwd.state(&[&ws], StateGeometry::folding())?;
+    if let Some(bind) = &inputs {
+        bind(&fwd, 0, base as u32, n - base as u32)?;
+    }
     fwd.epilogue(move || {
         let carried_on = carried_on
             .map(|(tok_in, hist)| (tok_in.traced(), hist.map(|(c, p)| (c.traced(), p.traced()))));
@@ -616,6 +645,8 @@ pub async fn prefill(
         sampling,
         present,
         guided,
+        inputs,
+        prompt_rows: n,
         budget: max_tokens - 1,
         first,
         decode: None,
@@ -677,6 +708,9 @@ fn build_decode(run: &mut Run) -> Result<()> {
     fwd.release_on_drop();
     fwd.embed(&tok_in, &lane1)?;
     fwd.state(&[&run.ws], StateGeometry::folding())?;
+    if let Some(bind) = &run.inputs {
+        bind(&fwd, 0, run.prompt_rows, 1)?;
+    }
     fwd.epilogue(move || {
         sampler::decode_with(
             vocab,

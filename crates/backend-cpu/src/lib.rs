@@ -948,6 +948,8 @@ pub fn fit_budgets(
             trace.name
         )
     })?;
+    // why the room is what it is: the host, and a memory cgroup capping it
+    let told = engine::host_memory::available().map_or_else(|why| why, |host| host.to_string());
     let context = budgets.max_context.max(1);
     let sequence = crate::forward::sequence_bytes(trace, context, budgets.page_size);
     let profile = poem_compiler::DeviceProfile::default();
@@ -990,8 +992,9 @@ pub fn fit_budgets(
                     });
             format!(
                 "the host's room ({} MiB past `{}`'s weights) holds no fire of one row{voxels} \
-                 beside one sequence of {context} rows; allow the engine more \
-                 (`[engine.memory] budget_device`) or state a shorter context",
+                 beside one sequence of {context} rows (the host: {told}); allow the engine \
+                 more (`[engine.memory] budget_device`, a cgroup's limit) or state a shorter \
+                 context",
                 room >> 20,
                 trace.name
             )
@@ -1007,7 +1010,7 @@ pub fn fit_budgets(
     budgets.slots = lanes;
     tracing::info!(
         "the cpu engine's fires fit {} MiB of the host: {tokens} tokens, {lanes} lanes, a \
-         sequence of {context} rows a lane",
+         sequence of {context} rows a lane (the host: {told})",
         room >> 20
     );
     if let Some(ladder) = compile_axes_of(trace, budgets, host)?.voxels {

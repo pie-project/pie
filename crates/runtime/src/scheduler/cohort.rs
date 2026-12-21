@@ -544,9 +544,14 @@ impl CohortScheduler {
         self.cohorts[idx].on_lane_park(lane, seq);
     }
 
-    pub(crate) fn on_lane_waits(&mut self, lane: ProcessId, completion: WorkItemCompletion) {
+    pub(crate) fn on_lane_waits(
+        &mut self,
+        lane: ProcessId,
+        completion: WorkItemCompletion,
+        suspended: bool,
+    ) {
         let idx = self.cohort_index_for_lane(lane);
-        self.cohorts[idx].on_lane_waits(lane, completion);
+        self.cohorts[idx].on_lane_waits(lane, completion, suspended);
     }
 
     pub(crate) fn on_frame_truncated(&mut self, lane: ProcessId, seq: u64, submitted: u32) {

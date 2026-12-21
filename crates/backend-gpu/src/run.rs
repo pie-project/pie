@@ -1292,8 +1292,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             &self.window().gathered,
             &self.values[ids_value.0 as usize].ty,
         ) {
+            // A window counts tokens; routed ids hold `k` routes a token.
             (None, Ty::Tensor { shape, .. }) if shape.first() == Some(&Dim::Tokens) => {
-                self.window().span.row_offset
+                self.window().span.row_offset * ids.width.max(1)
             }
             _ => 0,
         };
