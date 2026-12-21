@@ -54,6 +54,7 @@ mod a_host_function_runs_off_the_drivers_thread;
 mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
+mod a_lane_past_another_classs_rows_reads_out_its_own;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_load_that_seats_no_weights_ahead_walks_its_streamed_experts;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;

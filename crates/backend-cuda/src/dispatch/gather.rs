@@ -1309,7 +1309,9 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     );
                 }
-                let wide_x = self.lane_shaped(*x);
+                // The rows name the fire's rows (a lane's, its readouts'),
+                // whichever window gathers them.
+                let wide_x = self.lane_shaped(*x) || self.indexed_fire_wide(*x);
                 let wide = if wide_x {
                     self.fire_wide(*x)
                 } else {
