@@ -1,9 +1,47 @@
 # How a release of ZONOS3 is read onto the program `models/zonos3.poem`
 # makes: a GGUF (`general.architecture=zonos3`), its attention-residual
-# queries one tensor of rows. Each weight is read under its canonical name,
-# the path of its field in the model's state.
+# queries one tensor of rows; or the release's safetensors as Transformers
+# names it (`Zonos3MiniForConditionalGeneration`), its audio codebooks one
+# table and its condition tables rows past the text's in the token table.
+# Each weight is read under its canonical name, the path of its field in the
+# model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
+
+def turned(heads, hd):
+    """The rows of a projection to `heads` heads of `hd` channels, each
+    head's put in halves (its even channels, then its odd): the release
+    turns adjacent pairs, the program halves. Under the per-head norm with
+    no gain the queries and keys take, q.k is the same in either order."""
+    order = list(range(0, hd, 2)) + list(range(1, hd, 2))
+    return [h * hd + i for h in range(heads) for i in order]
+
+def gdn_rows(mx):
+    """The rows of the GDN's input projection with its last two blocks, the
+    release's `a` then `b`, swapped: the gates are read `b` then `a`."""
+    heads = mx.dt_bias.shape[0]
+    rest = mx.gdn_in.shape[0] - 2 * heads
+    return list(range(rest)) + list(range(rest + heads, rest + 2 * heads)) + list(range(rest, rest + heads))
+
+def read_rows(b, w, name, idx):
+    read_expr(b, w, name, lambda: src(name).gather(0, idx))
+
+def read_mixer(b, mx, names):
+    """The mixer `mx` of the release's tensors `names` (by field), each
+    projection's rows in the program's order."""
+    t = lambda w, name: read_tensor(b, w, name)
+    if hasattr(mx, "q_proj"):
+        heads = mx.temp.shape[0]
+        hd = mx.q_proj.shape[0] // heads
+        read_rows(b, mx.q_proj, names.q_proj, turned(heads, hd))
+        read_rows(b, mx.k_proj, names.k_proj, turned(mx.k_proj.shape[0] // hd, hd))
+        for f in ["v_proj", "temp", "gate", "o_proj"]:
+            t(getattr(mx, f), getattr(names, f))
+    else:
+        read_expr(b, mx.gdn_in, names.gdn_in, lambda: names.gdn_in_expr().gather(0, gdn_rows(mx)))
+        read_expr(b, mx.conv.w, names.conv, names.conv_expr)
+        for f in ["dt_bias", "a_log", "norm", "out_proj"]:
+            t(getattr(mx, f), getattr(names, f))
 
 def read_q(b, w, row):
     read_expr(b, w, "attnres_q.weight", lambda: src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
@@ -19,21 +57,23 @@ def read_gguf(b, s):
         read_q(b, w.mlp_q, 2 * l + 1)
         t(w.attn_norm.w, n("attn_norm.weight"))
         t(w.mlp_norm.w, n("ffn_norm.weight"))
-        mx = w.mixer
-        if hasattr(mx, "q_proj"):
-            t(mx.q_proj, n("attn_q.weight"))
-            t(mx.k_proj, n("attn_k.weight"))
-            t(mx.v_proj, n("attn_v.weight"))
-            t(mx.temp, n("attn_temp"))
-            t(mx.gate, n("attn_gate.weight"))
-            t(mx.o_proj, n("attn_output.weight"))
-        else:
-            t(mx.gdn_in, n("gdn_in.weight"))
-            t(mx.conv.w, n("gdn_conv.weight"))
-            t(mx.dt_bias, n("gdn_dt_bias"))
-            t(mx.a_log, n("gdn_A_log"))
-            t(mx.norm, n("gdn_norm.weight"))
-            t(mx.out_proj, n("attn_output.weight"))
+        gdn_in = n("gdn_in.weight")
+        read_mixer(b, w.mixer, struct(
+            q_proj = n("attn_q.weight"),
+            k_proj = n("attn_k.weight"),
+            v_proj = n("attn_v.weight"),
+            temp = n("attn_temp"),
+            gate = n("attn_gate.weight"),
+            o_proj = n("attn_output.weight"),
+            gdn_in = gdn_in,
+            gdn_in_expr = (lambda name: lambda: src(name))(gdn_in),
+            conv = n("gdn_conv.weight"),
+            conv_expr = (lambda name: lambda: src(name))(n("gdn_conv.weight")),
+            dt_bias = n("gdn_dt_bias"),
+            a_log = n("gdn_A_log"),
+            norm = n("gdn_norm.weight"),
+            out_proj = n("attn_output.weight"),
+        ))
         f = w.mlp
         if not hasattr(f, "router"):
             t(f.gate, n("ffn_gate.weight"))
@@ -59,14 +99,89 @@ def read_gguf(b, s):
         for i, ce in enumerate(ai.cond_embd):
             a(ce, "cond_embd.{}.weight".format(i))
 
+# The token table's rows past the text's: the speaker token's, then each
+# condition's buckets.
+SPEAKER_ROWS = 1
+
+def read_hf(b, s):
+    t = lambda w, name: read_tensor(b, w, name)
+    rows = lambda w, name, at, n: read_expr(b, w, name, lambda: src(name).slice(0, at, n))
+    m = lambda leaf: "model." + leaf
+    text = s.embed.shape[0]
+    rows(s.embed, m("embed_tokens.weight"), 0, text)
+    t(s.final_norm.w, m("norm.weight"))
+    t(s.head, "lm_head.weight")
+    q = m("depth_queries")
+    query = lambda w, row: read_expr(b, w, q, lambda: src(q).slice(0, row, 1).transmute(w.shape, stored(q)))
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: m("layers.{}.{}".format(l, leaf))
+        query(w.attn_q, 2 * l)
+        query(w.mlp_q, 2 * l + 1)
+        t(w.attn_norm.w, n("input_layernorm.weight"))
+        t(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        legs = [n("linear_attn.in_proj_{}.weight".format(leg)) for leg in ["qkv", "z", "a", "b"]]
+        read_mixer(b, w.mixer, struct(
+            q_proj = n("self_attn.q_proj.weight"),
+            k_proj = n("self_attn.k_proj.weight"),
+            v_proj = n("self_attn.v_proj.weight"),
+            temp = n("self_attn.temperature"),
+            gate = n("self_attn.g_proj.weight"),
+            o_proj = n("self_attn.o_proj.weight"),
+            gdn_in = legs,
+            gdn_in_expr = (lambda legs: lambda: concat(0, [src(leg) for leg in legs]))(legs),
+            conv = n("linear_attn.conv1d.weight"),
+            conv_expr = (lambda name: lambda: squeezed(name))(n("linear_attn.conv1d.weight")),
+            dt_bias = n("linear_attn.dt_bias"),
+            a_log = n("linear_attn.A_log"),
+            norm = n("linear_attn.norm.weight"),
+            out_proj = n("linear_attn.out_proj.weight"),
+        ))
+        f = w.mlp
+        if not hasattr(f, "router"):
+            t(f.gate, n("mlp.gate_proj.weight"))
+            t(f.up, n("mlp.up_proj.weight"))
+            t(f.down, n("mlp.down_proj.weight"))
+        else:
+            t(f.router_norm.w, n("mlp.gate.norm.weight"))
+            t(f.router, n("mlp.gate.weight"))
+            t(f.bias, n("mlp.gate.balancing_biases"))
+            t(f.latent_down, n("mlp.fc1_latent_proj.weight"))
+            t(f.latent_up, n("mlp.fc2_latent_proj.weight"))
+            gu = n("mlp.experts.gate_up_proj")
+            inter = f.gate.shape[1]
+            read_expr(b, f.gate, gu, lambda: src(gu).slice(1, 0, inter))
+            read_expr(b, f.up, gu, lambda: src(gu).slice(1, inter, inter))
+            t(f.down, n("mlp.experts.down_proj"))
+    query(s.final_q, 2 * len(s.layers))
+    ai = s.audio_in
+    if ai != None:
+        a = lambda w, name: read_tensor(b, w, name, part = "audio")
+        audio = m("embed_audio_tokens.embed_audio_tokens.weight")
+        for i, ae in enumerate(ai.audio_embd):
+            size = ae.shape[0]
+            read_expr(b, ae, audio, (lambda at, size: lambda: src(audio).slice(0, at, size))(i * size, size), part = "audio")
+        a(ai.speaker_proj.w, m("speaker_proj.weight"))
+        a(ai.speaker_proj.bias, m("speaker_proj.bias"))
+        tokens = m("embed_tokens.weight")
+        at = text + SPEAKER_ROWS
+        for ce in ai.cond_embd:
+            read_expr(b, ce, tokens, (lambda at, size: lambda: src(tokens).slice(0, at, size))(at, ce.shape[0]), part = "audio")
+            at += ce.shape[0]
+
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json", "lm/zonos3_mini/tokenizer/superbpe8192.json"])
     return [
         checkpoint(
             "gguf",
             told = told,
             recognizes = lambda ckpt: has("text_embd.weight") and has("attnres_q.weight"),
             extra = read_gguf,
+        ),
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("model.depth_queries") and has("model.embed_audio_tokens.embed_audio_tokens.weight"),
+            extra = read_hf,
         ),
     ]
