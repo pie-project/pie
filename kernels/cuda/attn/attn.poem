@@ -1730,8 +1730,12 @@ kernel(
 
 # 3. attn.voxel (voxel / clip segmented dense attention)
 def _voxel_attn(call, dev):
-    if call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+    # bf16 rows, or f16 (torch's half attention): q, k, v and o all one
+    dt = call.dtype("q")
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
+    elem = "::pie::f16" if dt == dtype.f16 else "::pie::bf16"
+
     if not call.attr("aligned16", False):
         return None
     # A row a warp, each lane its `width / 32` columns in registers: a VAE
@@ -1762,7 +1766,7 @@ def _voxel_attn(call, dev):
     blocks = _cdiv(q_rows, 4 * qpw)
     return launch(
         source = "cuda/attn/dense.cu",
-        entry = "::pie::attn::voxel::attention<{}, {}>".format(width, qpw),
+        entry = "::pie::attn::voxel::attention<{}, {}, {}>".format(elem, width, qpw),
         grid = [blocks, 1, 1],
         block = [128, 1, 1],
         args = [
@@ -1788,6 +1792,7 @@ kernel(
     attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _voxel_attn),
+        variant(when = {"q.dtype": dtype.f16}, configure = _voxel_attn),
     ],
 )
 

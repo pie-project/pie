@@ -333,10 +333,17 @@ pub fn act_x_wt(
     w: Tensor,
     y: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    // The product reads both operands bf16 (`cublas::act_x_wt`): a weight
-    // held at another width is refused by name, never read at this one.
-    dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    // The product reads both operands at the activation's width, bf16
+    // (`cublas::act_x_wt`) or f16 (`cublas::act_x_wt_f16`), and lands the
+    // result at it: a weight or result held at another is refused by name,
+    // never read at this one.
+    let half = dtype_dispatch!(op, act.dtype, { Bf16 => false, F16 => true });
+    if half {
+        dtype_dispatch!(op, w.dtype, { F16 => () });
+        dtype_dispatch!(op, y.dtype, { F16 => () });
+    } else {
+        dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    }
     debug_assert_eq!(
         act.rows, y.rows,
         "the activation's rows are the rows the result lands"
@@ -350,11 +357,14 @@ pub fn act_x_wt(
 
     #[cfg(feature = "cuda")]
     {
+        if half {
+            return cublas::act_x_wt_f16(ctx, op, act.ptr, w.ptr, y.ptr, m, n, k);
+        }
         cublas::act_x_wt(ctx, op, act.ptr, w.ptr, y.ptr, m, n, k)
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (ctx, w, m, n, k);
+        let _ = (ctx, w, m, n, k, half);
         Err(crate::kernels_cuda::jit::runtimeless(op))
     }
 }

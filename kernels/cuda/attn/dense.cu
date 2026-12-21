@@ -766,24 +766,26 @@ using namespace ::pie::voxels;
 
 namespace detail {
 
+// Eight 2-byte elements of `T` (bf16 or f16), widened.
+template <class T>
 __device__ __forceinline__ void unpack8(uint4 word, float out[8]) {
-    const unsigned int u[4] = {word.x, word.y, word.z, word.w};
+    const T* e = reinterpret_cast<const T*>(&word);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        out[2 * i] = __uint_as_float(u[i] << 16);
-        out[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
-    }
+    for (int i = 0; i < 8; ++i) out[i] = Elem<T>::to_f32(e[i]);
 }
 
 }
 
-template <int C, int QPW>
+// Rows of `T` (bf16, or f16 as torch's half attention reads them): the
+// scores, their softmax and the weighted sum all held in f32, each result
+// rounded to `T` once.
+template <class T, int C, int QPW>
 __global__ __launch_bounds__(128) void attention(
-    const bf16* __restrict__ q,
-    const bf16* __restrict__ k,
-    const bf16* __restrict__ v,
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
     const int* __restrict__ grid,
-    bf16* __restrict__ y,
+    T* __restrict__ y,
     int lanes,
     int rows,
     int seg_frames,
@@ -795,20 +797,21 @@ __global__ __launch_bounds__(128) void attention(
     constexpr int WORDS = CPL / 8;
     static_assert(C % 32 == 0, "every lane holds a whole slice of the row");
 
-    auto read_slice = [](const bf16* __restrict__ base, int row, int col, float (&out)[CPL]) {
-        const bf16* at = base + static_cast<size_t>(row) * C + col;
+    auto read_slice = [](const T* __restrict__ base, int row, int col, float (&out)[CPL]) {
+        const T* at = base + static_cast<size_t>(row) * C + col;
         if constexpr (VEC) {
             const uint4* src = reinterpret_cast<const uint4*>(at);
 #pragma unroll
             for (int w = 0; w < WORDS; ++w) {
                 float tmp[8];
-                detail::unpack8(__ldg(src + w), tmp);
+                detail::unpack8<T>(__ldg(src + w), tmp);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) out[w * 8 + e] = tmp[e];
             }
         } else {
+            const unsigned short* bits = reinterpret_cast<const unsigned short*>(at);
 #pragma unroll
-            for (int e = 0; e < CPL; ++e) out[e] = bf16_to_f32(ldg(at + e));
+            for (int e = 0; e < CPL; ++e) out[e] = Elem<T>::to_f32(T{__ldg(bits + e)});
         }
     };
 
@@ -910,21 +913,20 @@ __global__ __launch_bounds__(128) void attention(
         const int r = first + i;
         if (r >= rows) continue;
         const float inv = owner[i] >= 0 && l[i] > 0.f ? 1.f / l[i] : 0.f;
-        bf16* at = y + static_cast<size_t>(r) * C + col;
+        T* at = y + static_cast<size_t>(r) * C + col;
         if constexpr (VEC) {
             uint4* dst = reinterpret_cast<uint4*>(at);
 #pragma unroll
             for (int w = 0; w < WORDS; ++w) {
                 uint4 word;
-                word.x = pack_bf16x2(acc[i][w * 8 + 0] * inv, acc[i][w * 8 + 1] * inv);
-                word.y = pack_bf16x2(acc[i][w * 8 + 2] * inv, acc[i][w * 8 + 3] * inv);
-                word.z = pack_bf16x2(acc[i][w * 8 + 4] * inv, acc[i][w * 8 + 5] * inv);
-                word.w = pack_bf16x2(acc[i][w * 8 + 6] * inv, acc[i][w * 8 + 7] * inv);
+                T* e = reinterpret_cast<T*>(&word);
+#pragma unroll
+                for (int x = 0; x < 8; ++x) e[x] = Elem<T>::from_f32(acc[i][w * 8 + x] * inv);
                 dst[w] = word;
             }
         } else {
 #pragma unroll
-            for (int e = 0; e < CPL; ++e) at[e] = f32_to_bf16(acc[i][e] * inv);
+            for (int e = 0; e < CPL; ++e) at[e] = Elem<T>::from_f32(acc[i][e] * inv);
         }
     }
 }
