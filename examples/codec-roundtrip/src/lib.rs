@@ -280,7 +280,7 @@ async fn lookup(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
-    let meta: Meta = serde_json::from_value(inferlet::meta::meta_value())
+    let meta: Meta = serde_json::from_value(inferlet::meta::meta_value()?)
         .map_err(|why| format!("this model's meta states no codec: {why}"))?;
     let cb = &meta.codebooks;
     let total: usize = cb.groups.iter().sum();
