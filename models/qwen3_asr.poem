@@ -243,7 +243,7 @@ def thinker(c):
         y = s.embed(arm.on(~audio).tokens())
         # A clip's audio rows go in one pass (they read one another): at
         # most the longest clip's, as the encoder states them.
-        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out, rows = most(audio_rows(c))), y])
+        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out, rows = most(audio_rows(c)), lanes = 1), y])
         for layer in s.layers:
             y = layer(y, arm, positions)
         x = s.norm(y)
