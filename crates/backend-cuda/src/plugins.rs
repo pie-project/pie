@@ -678,6 +678,20 @@ impl LoadedPacks {
             });
     }
 
+    /// The packs `specs` state on a device `device` describes, indexed as a
+    /// load indexes them and loading nothing: what a test asks their
+    /// `configure` the scratch of, with no device bound.
+    #[cfg(all(test, feature = "device"))]
+    pub(crate) fn stating(specs: &[KernelSpec], device: DeviceMeta) -> Self {
+        let mut packs = Self {
+            specs: specs.to_vec(),
+            device,
+            ..Self::default()
+        };
+        packs.index_specs(&[]);
+        packs
+    }
+
     /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
     /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
     /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
@@ -1474,6 +1488,34 @@ impl LoadedPacks {
         let Some(&idx) = self.primitive_specs.get(call.symbol.as_str()) else {
             return StatedScratch::default();
         };
+        self.stated_spec_scratch(idx, trace, call, rows)
+    }
+
+    /// [`Self::stated_scratch`] of a cover's realization (`cand`) where it
+    /// binds a pack whose `configure` takes its call: what a fire of the
+    /// cover at `rows` asks of the same two slabs. 0 where it binds none.
+    #[cfg(feature = "device")]
+    pub(crate) fn stated_cover_scratch(
+        &self,
+        trace: &Trace,
+        cand: &poem_ir::Realization,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
+        let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+            return StatedScratch::default();
+        };
+        self.stated_spec_scratch(bid.0 as usize, trace, call, rows)
+    }
+
+    /// What spec `idx`'s `configure` states `call` asks at `rows`.
+    #[cfg(feature = "device")]
+    fn stated_spec_scratch(
+        &self,
+        idx: usize,
+        trace: &Trace,
+        call: &BoundCall,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
         let Some(KernelImpl::PoemConfigure(cfg)) = self.specs.get(idx).map(|spec| &spec.impl_)
         else {
             return StatedScratch::default();

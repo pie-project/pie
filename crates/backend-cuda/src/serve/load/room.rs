@@ -806,18 +806,52 @@ pub(super) fn voxel_ledger(
                 lay(name, Laid::Stream, stream, bytes);
             }
         }
-        let stated_packs: Vec<crate::plugins::StatedScratch> =
+        // A pack's slabs are one a stream, each the most any launch asks: of
+        // every op's pack call, every cover's pack-bound realization and
+        // every plain paged attention (prefill or decode), at the ceilings
+        // and at each token rung the lattice fires (a split's partials are
+        // widest at a narrow fire, not the top).
+        let ceilings = poem_compiler::arena::FireRows::ceilings(budgets);
+        let fires = std::iter::once(ceilings).chain(
+            (budgets.tokens.buckets.iter())
+                .filter(|&&bucket| bucket <= budgets.tokens.max_tokens)
+                .map(|&bucket| poem_compiler::arena::FireRows {
+                    tokens: u64::from(bucket),
+                    lanes: u64::from(bucket.min(budgets.tokens.max_lanes)),
+                    ..ceilings
+                }),
+        );
+        let mut stated_packs = Vec::<crate::plugins::StatedScratch>::new();
+        for fire in fires {
+            let rows = |value: poem_ir::ValueId| {
+                carved
+                    .get(value.0 as usize)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |rows| u32::try_from(rows.at(fire)).unwrap_or(u32::MAX))
+            };
+            let lanes = u32::try_from(fire.lanes).unwrap_or(u32::MAX);
             poem::star::pattern::configure_scope(|| {
-                trace
-                    .nodes
-                    .iter()
-                    .filter_map(|node| crate::dispatch::pack_call::pack_call(&node.op, &rows))
-                    .map(|call| packs.stated_scratch(trace, &call, &rows))
-                    .collect()
+                for node in &trace.nodes {
+                    if let Some(call) = crate::dispatch::pack_call::pack_call(&node.op, &rows) {
+                        stated_packs.push(packs.stated_scratch(trace, &call, &rows));
+                    }
+                    if let poem_ir::Operation::Attn(op) = &node.op {
+                        stated_packs.extend(
+                            paged_calls(op, &width, lanes)
+                                .map(|call| packs.stated_scratch(trace, &call, &rows)),
+                        );
+                    }
+                }
+                for cover in &trace.covers {
+                    for cand in &cover.candidates {
+                        stated_packs.push(packs.stated_cover_scratch(trace, cand, &rows));
+                    }
+                }
             });
+        }
         let packed = stated_packs.iter().map(|s| s.scratch).max().unwrap_or(0);
-        let pool = stated_packs
-            .iter()
+        let pool = (stated_packs.iter())
             .map(|s| s.step_plan_pool)
             .max()
             .unwrap_or(0);
@@ -843,6 +877,44 @@ pub(super) fn voxel_ledger(
         let _ = (trace, compiled, packs, workspace_mb);
         std::collections::BTreeMap::new()
     }
+}
+
+/// The `attn.paged` calls a plain paged attention `op` binds, its prefill
+/// and its decode, at `lanes` a fire: its strides equal, as a pool's are
+/// (their figure enters no slab a `configure` states).
+#[cfg(feature = "device")]
+fn paged_calls(
+    op: &poem_ir::Attn,
+    width: &dyn Fn(poem_ir::ValueId) -> u32,
+    lanes: u32,
+) -> impl Iterator<Item = poem_ir::BoundCall> {
+    let (q, head_dim, kv_heads, masked) = match op {
+        poem_ir::Attn::Paged {
+            q,
+            head_dim,
+            kv_heads,
+            mask,
+            ..
+        } => (*q, *head_dim, *kv_heads, mask.is_some()),
+        _ => (poem_ir::ValueId(0), 0, 0, false),
+    };
+    let stride = head_dim.saturating_mul(kv_heads);
+    [false, true].into_iter().filter_map(move |is_decode| {
+        (head_dim > 0).then_some(())?;
+        crate::dispatch::pack_call::paged_call(
+            op,
+            crate::dispatch::pack_call::Paged {
+                q_heads: width(q) / head_dim,
+                max_lanes: lanes.max(1),
+                k_stride: stride,
+                v_stride: stride,
+                is_decode,
+                hnd_layout: false,
+                has_mask: masked,
+                chunk_floor_tokens: 0,
+            },
+        )
+    })
 }
 
 /// [`voxel_ledger`]'s bytes, all its slabs together.
@@ -973,11 +1045,27 @@ mod slab_tests {
     /// recorded: a model whose voxels are a part of it.
     const PARTS: &[&str] = &["haru-audio-bf16-kv-bf16"];
 
-    /// The families the ledger test seats: a token model, a video model
-    /// whose causal convolutions keep frame caches, a speech model's
-    /// codec beside its gated-delta trunk, and a picture model.
+    /// Families the ledger test must seat among every target it sweeps: a
+    /// token model, a video model whose causal convolutions keep frame
+    /// caches, a speech model's codec beside its gated-delta trunk, a
+    /// picture model, and a picture model whose text encoder attends paged.
     #[cfg(feature = "device")]
-    const LEDGERED: &[&str] = &["qwen3", "wan2", "haru", "sd15"];
+    const LEDGERED: &[&str] = &["qwen3", "wan2", "haru", "sd15", "krea2"];
+
+    /// The card the packs' `configure` states scratch for: an L40S's.
+    #[cfg(feature = "device")]
+    fn l40s() -> crate::plugins::DeviceMeta {
+        crate::plugins::DeviceMeta {
+            sm_count: 142,
+            sm_arch: 89,
+            sm_major: 8,
+            sm_minor: 9,
+            max_smem: 100 * 1024,
+            max_smem_optin: 99 * 1024,
+            max_cluster: 1,
+            ..Default::default()
+        }
+    }
 
     // The voxel fit charges each family exactly the ledger the boot holds
     // its walk to: the scratch the fit counts is the ledger's bytes, a walk
@@ -990,15 +1078,20 @@ mod slab_tests {
     fn the_voxel_fit_charges_the_ledger_the_walk_is_held_to() {
         use super::{voxel_ledger, voxel_scratch, walk_past_ledger};
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-        let packs = crate::plugins::LoadedPacks::default();
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let packs = crate::plugins::LoadedPacks::stating(&specs, l40s());
         let checked = poem_compiler::testing::sweep_over(
             poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
             poem_ir::Platform::Cuda,
             |row, trace| {
                 let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
-                if !LEDGERED.contains(&entry.as_str()) {
-                    return None;
-                }
                 let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
                 if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
                     budgets = budgets.with_voxels(ladder);
@@ -1017,6 +1110,27 @@ mod slab_tests {
                         return Err(format!(
                             "{entry}: the fit charges {scratch}, its ledger {total}"
                         ));
+                    }
+                    // A paged text encoder beside the voxels lays its
+                    // split partials and step plans in the packs' slabs.
+                    let paged = trace.nodes.iter().any(|node| {
+                        matches!(
+                            node.op,
+                            poem_ir::Operation::Attn(poem_ir::Attn::Paged { .. })
+                        )
+                    });
+                    if budgets.voxels.is_some()
+                        && paged
+                        && [super::PACK_SCRATCH, crate::plugins::STEP_PLAN_POOL]
+                            .iter()
+                            .any(|slab| ledger.get(slab).is_none_or(|&bytes| bytes == 0))
+                    {
+                        return Err(format!(
+                            "{entry}: its paged attention's pack slabs: {ledger:?}"
+                        ));
+                    }
+                    if entry == "krea2" {
+                        eprintln!("krea2 ledger: {ledger:?}");
                     }
                     if budgets.voxels.is_none() {
                         return if ledger.is_empty() {
