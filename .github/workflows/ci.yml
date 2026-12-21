@@ -45,6 +45,8 @@ jobs:
         run: cargo clippy --no-deps --all-targets $(bash scripts/ci/members.sh pie-server-node pie-server-py) -- -D warnings
       - name: cargo clippy (CUDA crate, cuda feature)
         run: cargo clippy --no-deps --all-targets -p backend-cuda --features cuda -- -D warnings
+      - name: cargo clippy (CUDA crate, rocm feature)
+        run: cargo clippy --no-deps --all-targets -p backend-cuda --no-default-features --features rocm -- -D warnings
       - name: cargo clippy (servers, no engine)
         run: cargo clippy --no-deps --all-targets -p pie-server-node -p pie-server-py --no-default-features -- -D warnings
       # The server an app embeds: no gateway or controller links.
