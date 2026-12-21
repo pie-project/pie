@@ -123,7 +123,7 @@ pub fn load(
         context,
     } = shape(&trace);
     let shell = crate::Shell::load(crate::Boot {
-        voxels: None,
+        voxels: voxels(&trace, slots),
         trace: trace.clone(),
         contract: &contract,
         checkpoint: artifact,
@@ -299,14 +299,21 @@ fn plan_of(row: &poem_compiler::catalog::Deployment, chip: &Profile, sms: u32) -
 }
 
 pub fn patches(trace: &poem_ir::Trace, slots: u32) -> Option<poem_compiler::PatchLadder> {
-    crate::api::patch_ladder(
-        trace,
-        &engine::load::Budgets {
-            max_lanes: slots,
-            max_tokens: CONTEXT,
-            ..engine::load::Budgets::default()
-        },
-    )
+    crate::api::patch_ladder(trace, &budgets(slots))
+}
+
+/// The voxel ladder a check's load seats, as a served load's
+/// ([`crate::api::voxel_ladder`]): a trace reading a voxel axis seats one.
+pub fn voxels(trace: &poem_ir::Trace, slots: u32) -> Option<poem_compiler::VoxelLadder> {
+    crate::api::voxel_ladder(trace, &budgets(slots))
+}
+
+fn budgets(slots: u32) -> engine::load::Budgets {
+    engine::load::Budgets {
+        max_lanes: slots,
+        max_tokens: CONTEXT,
+        ..engine::load::Budgets::default()
+    }
 }
 
 struct Cuda<'a> {
@@ -623,5 +630,23 @@ mod tests {
             takes(1234, 8.5, "a rates step"),
             "the tuned decision stands"
         );
+    }
+}
+
+#[cfg(test)]
+mod a_check_seats_the_voxel_axis_a_served_load_does {
+    use poem::star::{Knobs, Program, Source};
+
+    /// A check of a trace reading a voxel axis (Haru's codec) seats a
+    /// voxel ladder, as a served load does: none, no fire's plan compiles.
+    #[test]
+    fn a_check_seats_the_voxel_axis_a_served_load_does() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let args = poem::Args::parse(["size=4b"]).unwrap();
+        let trace = Program::open_with_args(&Source::dir(&models), "haru.poem", &args)
+            .unwrap()
+            .trace("haru.poem", poem::Platform::Cuda, &Knobs::default())
+            .unwrap();
+        assert!(super::voxels(&trace, 1).is_some());
     }
 }

@@ -101,6 +101,13 @@ pub fn resolve(weights: &str, arch: Option<&runtime::arch::Arch>) -> Result<Mode
     }
     let path = expand_tilde(trimmed);
     if is_file(&path) && is_artifact_path(&path) {
+        // Absolute: a load reads the artifact's files beside its directory,
+        // and a relative name would be taken from there a second time.
+        let path = if path.is_file() {
+            std::path::absolute(&path)?
+        } else {
+            path
+        };
         return Ok(Model::artifact(path));
     }
     if !is_file(&path) && !path.is_dir() {
@@ -172,6 +179,21 @@ pub(crate) fn model_artifact_digest(path: &Path) -> Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_artifact_resolves_absolute() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        std::fs::write(dir.path().join("m.zt"), b"").unwrap();
+        let model = resolve(&format!("{name}/m.zt"), None).unwrap();
+        assert!(model.path().is_absolute());
+        assert!(model.path().ends_with(format!("{name}/m.zt")));
+    }
     use tokenizer::canonical::CanonicalTokenizer;
 
     use checkpoint::file::write::Writer;
