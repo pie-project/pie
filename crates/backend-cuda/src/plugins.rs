@@ -424,6 +424,19 @@ impl ParamPack {
     }
 }
 
+/// The slab a pack's step plans are pooled in, one a stream.
+pub(crate) const STEP_PLAN_POOL: &str = "poem.step_plan.pool";
+
+/// What a pack's `configure` states a call asks
+/// ([`LoadedPacks::stated_scratch`]): its scratch slab's bytes and its step
+/// plans' pool's.
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatedScratch {
+    pub(crate) scratch: u64,
+    pub(crate) step_plan_pool: u64,
+}
+
 /// Number of concurrent per-stream `step_prepare` plan slots carved inside
 /// `ctx.scratch_stream("poem.step_plan.pool")` so multi-window / alternating
 /// layers reuse prepared plans while unseen serving keys never decline on late
@@ -1448,20 +1461,22 @@ impl LoadedPacks {
     /// The scratch the pack's `configure` states for `call` (an op's
     /// [`crate::dispatch::pack_call::pack_call`]) where each of its values
     /// holds the rows `rows` names: what a fire at those rows asks of the
-    /// pack's scratch slab. 0 where no pack's configure takes the call.
+    /// pack's scratch slab, and of its step plans' pool (`STEP_PLAN_SLOTS`
+    /// of its plan's bytes, aligned, where it prepares one). 0 where no
+    /// pack's configure takes the call.
     #[cfg(feature = "device")]
     pub(crate) fn stated_scratch(
         &self,
         trace: &Trace,
         call: &BoundCall,
         rows: &dyn Fn(ValueId) -> u32,
-    ) -> u64 {
+    ) -> StatedScratch {
         let Some(&idx) = self.primitive_specs.get(call.symbol.as_str()) else {
-            return 0;
+            return StatedScratch::default();
         };
         let Some(KernelImpl::PoemConfigure(cfg)) = self.specs.get(idx).map(|spec| &spec.impl_)
         else {
-            return 0;
+            return StatedScratch::default();
         };
         let bucket = call.outs.iter().flatten().next().map_or(1, |&v| rows(v));
         let mut snap = snapshot_of_trace(
@@ -1475,7 +1490,15 @@ impl LoadedPacks {
         poem::star::pattern::eval_configure_variants(cfg, &snap, &dev_snapshot(&self.device))
             .ok()
             .flatten()
-            .map_or(0, |plan| plan.scratch_bytes)
+            .map_or_else(StatedScratch::default, |plan| StatedScratch {
+                scratch: plan.scratch_bytes,
+                step_plan_pool: plan.step_prepare.as_ref().map_or(0, |prep| {
+                    prep.plan_bytes
+                        .max(64)
+                        .next_multiple_of(256)
+                        .saturating_mul(STEP_PLAN_SLOTS as u64)
+                }),
+            })
     }
 
     #[must_use]
@@ -2774,7 +2797,7 @@ impl LoadedPacks {
             let pool_bytes = stride.saturating_mul(STEP_PLAN_SLOTS);
             if stride >= aligned
                 && pool_bytes > 0
-                && let Ok(base) = ctx.scratch_stream(op, "poem.step_plan.pool", pool_bytes)
+                && let Ok(base) = ctx.scratch_stream(op, STEP_PLAN_POOL, pool_bytes)
                 && !base.is_null()
             {
                 let slot = {
