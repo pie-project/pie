@@ -1197,7 +1197,7 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            // A float lane reading a recurrent state binds `state` and states no geometry.
+            // A lane reading a recurrent state and no kv cache binds `state` too.
             let reads_state = !reads_kv && decls[0].reads_state;
             if let Some(at) = decls
                 .iter()
@@ -1230,24 +1230,6 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            if reads_state
-                && let Some(state) = &state
-                && [
-                    state.positions,
-                    state.slots,
-                    state.kv_len,
-                    state.fold,
-                    state.parents,
-                ]
-                .iter()
-                .any(Option::is_some)
-            {
-                return Ok(Err(
-                    "this pass's lanes read no kv cache: each fire folds one slot of their \
-                     recurrent state, so their `state` binds no geometry"
-                        .to_string(),
-                ));
-            }
             for (at, (lane, decl)) in lanes.iter().zip(&decls).enumerate() {
                 let reads = &decl.inputs;
                 if let Some(&missing) = reads
@@ -1268,7 +1250,10 @@ impl ProcessCtx {
                 }
             }
             let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-            let float = if reads_kv {
+            // A lane that carries state across fires (a kv cache or a
+            // recurrent state) is a sequence lane, fired by its stated sets;
+            // the float fire is a stateless lane's.
+            let float = if reads_kv || reads_state {
                 None
             } else if embeds {
                 let Some(ids) = embed_ids else {
