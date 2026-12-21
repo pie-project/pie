@@ -179,12 +179,12 @@ def audio_decoder(c):
 
     def forward(s, arm):
         # A row per trunk row: its final hidden, the next frame's codes each
-        # layer embeds (`code0` the shared layers', `code{k}` layer k's of
-        # the rest), weighted 1 where that frame is speech and 0 where not,
-        # and the codes 2.. of the row's own frame (their rows of the
-        # codebook table), weighted alike.
+        # layer embeds (`next_codes`, a column a layer: the shared layers'
+        # column 0, layer k's of the rest column k), weighted 1 where that
+        # frame is speech and 0 where not, and the codes 2.. of the row's own
+        # frame (their rows of the codebook table), weighted alike.
         h = arm.input("lm_hidden", dtype.bf16, "row", c.hidden)
-        codes = [arm.input("code{}".format(k), dtype.i32, "row", 1) for k in range(a.mtp_layers)]
+        codes = ops.gather.split_cols(arm.input("next_codes", dtype.i32, "row", a.mtp_layers), [1] * a.mtp_layers)
         weight = arm.input("code_weight", dtype.f32, "row", 1)
         extra = ops.gather.embed_weighted(
             arm.input("frame_codes", dtype.i32, "row", a.codebooks - 2),
