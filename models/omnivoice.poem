@@ -3,12 +3,13 @@
 # over 8 parallel audio codebooks, and the HiggsAudioV2 DAC audio tokenizer's
 # quantizer and decoder, together the part `audio`, which a deployment may
 # serve without. Its unmasking schedule (how many codes a step commits) is its
-# caller's.
+# caller's, by the release's settings its `meta` states.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/vocoder.poem", "conv_transpose1d")
 
 # OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
 # 151643 merges' vocabulary then 33 added tokens.
@@ -62,17 +63,21 @@ def dac_res_unit(ch, dilation):
 
     return module(s, forward)
 
+def dac_up(rate):
+    """The kernel, stride, padding and output padding of a DAC block's
+    `ConvTranspose1d`."""
+    return (2 * rate, rate, (rate + 1) // 2, rate % 2)
+
 def dac_block(c_in, c_out, rate):
-    k_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    kernel, stride, pad, extra = dac_up(rate)
     s = struct(
         snake = snake1d(c_in),
-        up = conv3d(c_in, rate * c_out, 2, dtype.bf16, bias = dtype.f32),
+        up = conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype.bf16, bias = dtype.f32, output_padding = extra),
         units = [dac_res_unit(c_out, d) for d in [1, 3, 9]],
     )
 
     def forward(s, x, grid):
-        x = s.up(s.snake(x), grid, k_up)[0]
-        x, grid = ops.conv.pixel_shuffle(x, grid, [rate, 1, 1])
+        x, grid = s.up(s.snake(x), grid)
         for u in s.units:
             x = u(x, grid)
         return (x, grid)
@@ -188,17 +193,110 @@ def omnivoice(c):
         aud_y = ops.gather.embed_weighted(codes, weights, s.audio_embed, audio_total)
         y = merge([txt_y, aud_y])
 
-        positions = lm_arm.positions()
+        # Each row's position as the caller states it: a step reads the
+        # turn and the clip beside the clip alone, each from 0.
+        positions = lm_arm.input("positions", dtype.i32, "row", 1)
         g = struct(perm = lm_arm.row_permutation(), csr = lm_arm.group_indptr())
         for layer in s.layers:
             y = layer(y, positions, g)
-        x = ops.gather.rows(s.norm(y), lm_arm.readout_rows())
-        output("audio_logits", ops.linear.lm_head(x, s.audio_heads))
+        # Every row's logits: a step reads each masked code of the clip.
+        output("audio_logits", ops.linear.lm_head(s.norm(y), s.audio_heads))
 
+    # What the guest that speaks through it reads (the release's
+    # `OmniVoiceGenerationConfig` and `RuleDurationEstimator`): the audio's
+    # rate and a frame's samples; the frames the codec's decoder reads past
+    # a frame on each side (a clip decoded in pieces reads that many more
+    # each side of its own); the unmasking (the code that masks a
+    # frame's book, the steps, the guidance scale and the form the release
+    # combines the log-probabilities in, `c + w * (c - u)`, the schedule's time shift,
+    # the penalty a later book's score takes, the temperatures a position and
+    # a code are drawn at, and the share of codes a drawn code is among); the
+    # frames a text speaks for (its characters' weights against a reference
+    # text's, a short one's stretched up to `floor`); the turn the model
+    # reads (its language, its voice's description and its text, each
+    # between its markers, `unsaid` where none is told); the voices it
+    # speaks in, each a description of one (none: the model's own pick); its
+    # languages by the release's ids; and the peak its audio is scaled to.
+    meta = {
+        "rate": 24000,
+        "frame_samples": 960,
+        "decode_context": 16,
+        "unmask": {
+            "mask": 1024,
+            "steps": 32,
+            "guidance": 2.0,
+            "form": "push",
+            "t_shift": 0.1,
+            "book_penalty": 5.0,
+            "position_temperature": 5.0,
+            "temperature": 0.0,
+            "top_share": 0.1,
+        },
+        "duration": {
+            "reference": {"text": "Nice to meet you.", "frames": 25},
+            "floor": 50,
+            "boost": 3,
+            "weights": {
+                "letter": 1.0,
+                "space": 0.2,
+                "punctuation": 0.5,
+                "digit": 3.5,
+                "mark": 0.0,
+                "other": 1.0,
+            },
+            "scripts": [
+                [0x0590, 0x05FF, 1.5],
+                [0x0600, 0x08FF, 1.5],
+                [0x0900, 0x0DFF, 1.8],
+                [0x0E00, 0x0EFF, 1.5],
+                [0x1000, 0x109F, 1.8],
+                [0x1100, 0x11FF, 2.5],
+                [0x1200, 0x139F, 3.0],
+                [0x1780, 0x17FF, 1.8],
+                [0x3040, 0x30FF, 2.2],
+                [0x3100, 0x312F, 3.0],
+                [0x3130, 0x318F, 2.5],
+                [0x3400, 0x9FFF, 3.0],
+                [0xA000, 0xA4CF, 3.0],
+                [0xAC00, 0xD7AF, 2.5],
+                [0xF900, 0xFAFF, 3.0],
+                [0x20000, 0x3FFFF, 3.0],
+            ],
+        },
+        "turn": {
+            "language": ["<|lang_start|>", "<|lang_end|>"],
+            "voice": ["<|instruct_start|>", "<|instruct_end|>"],
+            "text": ["<|text_start|>", "<|text_end|>"],
+            "unsaid": "None",
+        },
+        "speakers": {
+            "auto": {},
+            "female": {"voice": "female"},
+            "male": {"voice": "male"},
+            "british_female": {"voice": "female, british accent"},
+            "american_male": {"voice": "male, american accent"},
+            "whisper": {"voice": "whisper"},
+        },
+        "default_speaker": "auto",
+        "languages": {
+            "zh": {"name": "chinese"},
+            "en": {"name": "english"},
+            "de": {"name": "german"},
+            "it": {"name": "italian"},
+            "pt": {"name": "portuguese"},
+            "es": {"name": "spanish"},
+            "ja": {"name": "japanese"},
+            "ko": {"name": "korean"},
+            "fr": {"name": "french"},
+            "ru": {"name": "russian"},
+        },
+        "peak": 0.5,
+    }
     return program(
         s,
         forward,
         parts = {"audio": ["codec_dec", "codec_q"]},
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

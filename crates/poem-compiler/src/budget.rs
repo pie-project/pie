@@ -9,6 +9,13 @@ pub struct Budget {
     /// reads more is refused. [`crate::arena::readouts_per_lane`] sizes it
     /// to what a trace's drafting asks.
     pub readouts_per_lane: u32,
+    /// The most rows one lane reads out by itself: a float lane (an
+    /// encoder's) reads out every row it carries, as many as the program
+    /// states a lane binding its input carries. The readout planes are
+    /// carved for at least these, so the load serves the largest lane its
+    /// program states alone. [`crate::arena::lane_readouts`] sizes it; 0
+    /// where the program states none.
+    pub lane_readouts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +198,7 @@ impl Budget {
             buckets: Vec::new(),
             max_adapters: 0,
             readouts_per_lane: crate::arena::READOUTS_PER_LANE,
+            lane_readouts: 0,
         }
     }
 }

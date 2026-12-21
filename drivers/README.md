@@ -42,7 +42,8 @@ async fn serve(
 ## Other drivers
 
 - `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
-- `latent`: `/v1/images/generations` (diffusion models),
+- `latent`: `/v1/images/generations` (diffusion models) and
+  `/v1/images/edits` (its pictures read in the model's `reference` stream),
   `/v1/audio/generations` for one whose latent decodes to audio, and
   `/v1/videos/generations` for one whose latent is a clip
 - `florence`: Florence-2 tasks over the chat API

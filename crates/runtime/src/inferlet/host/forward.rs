@@ -86,6 +86,12 @@ pub(crate) fn validate_input_channel(
                 input.rows
             ))
         }
+        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Most(n)) if *rows > n) => {
+            Err(format!(
+                "input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                input.rows
+            ))
+        }
         (poem_ir::InputAxis::Row, [rows, w]) if *w == width && *rows > 0 => Ok((Some(*rows), None)),
         (poem_ir::InputAxis::Row, _) => Err(format!(
             "input `{name}` reads `[rows, {width}]`; this channel is {shape:?}"
@@ -1191,7 +1197,7 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            // A float lane reading a recurrent state binds `state` and states no geometry.
+            // A lane reading a recurrent state and no kv cache binds `state` too.
             let reads_state = !reads_kv && decls[0].reads_state;
             if let Some(at) = decls
                 .iter()
@@ -1224,24 +1230,6 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            if reads_state
-                && let Some(state) = &state
-                && [
-                    state.positions,
-                    state.slots,
-                    state.kv_len,
-                    state.fold,
-                    state.parents,
-                ]
-                .iter()
-                .any(Option::is_some)
-            {
-                return Ok(Err(
-                    "this pass's lanes read no kv cache: each fire folds one slot of their \
-                     recurrent state, so their `state` binds no geometry"
-                        .to_string(),
-                ));
-            }
             for (at, (lane, decl)) in lanes.iter().zip(&decls).enumerate() {
                 let reads = &decl.inputs;
                 if let Some(&missing) = reads
@@ -1262,7 +1250,10 @@ impl ProcessCtx {
                 }
             }
             let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-            let float = if reads_kv {
+            // A lane that carries state across fires (a kv cache or a
+            // recurrent state) is a sequence lane, fired by its stated sets;
+            // the float fire is a stateless lane's.
+            let float = if reads_kv || reads_state {
                 None
             } else if embeds {
                 let Some(ids) = embed_ids else {
@@ -2209,6 +2200,17 @@ mod tests {
         let refused = validate_input_channel(&latents, &[5, 5, 16], Dtype::F32)
             .expect_err("25 voxels is past the most the input serves");
         assert!(refused.contains("`latents`"), "{refused}");
+
+        // A row input's `most(n)`: up to `n` rows a lane.
+        let mut rows = input("rows", poem_ir::InputAxis::Row, 16, poem_ir::Dtype::Bf16);
+        rows.rows = Some(poem_ir::RowCount::Most(24));
+        assert_eq!(
+            validate_input_channel(&rows, &[24, 16], Dtype::F32),
+            Ok((Some(24), None))
+        );
+        let refused = validate_input_channel(&rows, &[25, 16], Dtype::F32)
+            .expect_err("25 rows is past the most the input serves");
+        assert!(refused.contains("`rows`"), "{refused}");
     }
 
     /// A voxel lane carries its clips' patches, padded or extended as its

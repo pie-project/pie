@@ -1791,9 +1791,15 @@ impl Shell {
                 .collect();
             let group_of_lane = poem_exec::fire::group_of_lane(composition.lanes(), &facts);
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
+            let boxes = |source: u32| {
+                (clips_of.get(source as usize).copied().flatten())
+                    .map_or_else(Vec::new, |clips| clips.boxes.to_vec())
+            };
+            (self.feeds.check_clips(composition.lanes(), &boxes))
+                .map_err(|fault| Fault::from(poem_exec::Error::Fire(fault)))?;
+            for &key in &self.feeds.selections {
                 packings.push(
-                    poem_exec::fire::pack(select, composition.lanes(), &group_of_lane, rows)
+                    poem_exec::fire::pack(key, composition.lanes(), &group_of_lane, rows, &boxes)
                         .map_err(|fault| Fault::from(poem_exec::Error::Fire(fault)))?,
                 );
             }

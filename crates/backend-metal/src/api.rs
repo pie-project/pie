@@ -412,6 +412,7 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 
@@ -2497,6 +2498,7 @@ mod told {
             buckets: asked.buckets.clone(),
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         for top in [1024, 512, 64] {
             let served = crate::top::bounded(&baked, top);

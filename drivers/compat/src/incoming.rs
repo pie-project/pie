@@ -98,6 +98,16 @@ impl Incoming {
             serde_json::from_slice(&bytes)
                 .map_err(|e| ApiError::openai(format!("the request body is not JSON: {e}"), None))?
         };
+        Ok(Self {
+            body,
+            ..Self::of_head(req)
+        })
+    }
+
+    /// A route's request whose body is not JSON (a form), arriving now: its
+    /// body left where it is, as `null`, for the API to read as it reads one.
+    #[must_use]
+    pub fn of_head(req: &inferlet::Request) -> Self {
         use inferlet::serve::Method;
         let method = match req.method {
             Method::Get => "GET",
@@ -124,14 +134,14 @@ impl Incoming {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
-        Ok(Self {
+        Self {
             method,
             path: req.path.clone(),
             query,
             headers,
-            body,
+            body: Value::Null,
             time: now(),
-        })
+        }
     }
 
     /// A request written out as JSON.

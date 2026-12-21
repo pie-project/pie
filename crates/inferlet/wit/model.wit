@@ -36,9 +36,9 @@ interface model {
     // multiple of `n` holding the guest's own; the guest zero-pads to them.
     // `patches-plus`: a voxel input's clips' patches and `rows` rows after
     // them, which the program makes; the guest binds the clip alone, of
-    // exactly `patches` patches where the model states them. `most`: a
-    // voxel input's clips of at most `n` voxels a lane, the most the model
-    // serves; a clip past them is refused by the input's name.
+    // exactly `patches` patches where the model states them. `most`: at
+    // most `n` a lane, the most the model serves (a voxel input's clips'
+    // voxels, a row input's rows); more are refused by the input's name.
     variant row-count {
         exact(u32),
         multiple(u32),

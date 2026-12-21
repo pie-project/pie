@@ -219,11 +219,27 @@ pub enum GeomKind {
     KvLen,
     RowValid,
     RequestOfToken,
-    WritePage { window: Option<u32> },
-    WriteOffset { window: Option<u32> },
+    WritePage {
+        window: Option<u32>,
+    },
+    WriteOffset {
+        window: Option<u32>,
+    },
     GroupOfLane,
-    GroupIndptr { select: Selection },
-    LaneIndptr { select: Selection },
+    GroupIndptr {
+        select: Selection,
+    },
+    /// A selection's group bounds over the voxel rows of a grid its clips
+    /// reach by dividing each extent by `down` (a UNet's stage below its
+    /// first): each group's clips' rows there, a clip whose extent `down`
+    /// does not divide refused by name.
+    GroupIndptrAt {
+        select: Selection,
+        down: [u32; 3],
+    },
+    LaneIndptr {
+        select: Selection,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

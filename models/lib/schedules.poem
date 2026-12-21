@@ -175,3 +175,73 @@ def stream_flow_sigmas(arm, width, train_steps, shift = None, pinned = None, str
         own = i.lt(n).select(_shifted(n, i, at), 0.0 * i)
         output(stream + ".sigmas", own)
         output(stream + ".timesteps", own * float(max(train_steps, 1)))
+
+# An epsilon-prediction (DDPM) model's schedule, sampled as a flow: its
+# denoiser predicts the noise `eps` of `x_t = sqrt(ᾱ_t) · x0 + sqrt(1 - ᾱ_t)
+# · eps`, whose sigma is `σ_t = sqrt((1 - ᾱ_t) / ᾱ_t)` (`x_t / sqrt(ᾱ_t) =
+# x0 + σ_t · eps`, k-diffusion's and diffusers' Euler's). Divided by `1 + σ`,
+# that is the flow's `z = (1 - s) · x0 + s · eps` at `s = σ / (1 + σ)`, whose
+# velocity `eps - x0` is `(1 + σ) · (eps - z)`: a flow's Euler step over the
+# `s` grid takes DDIM's deterministic step, the step onto 0 lands on `x0`, and
+# the start is the noise at `s_0` (`s_0 · eps`, diffusers' `init_noise_sigma`
+# over `1 + σ_0`). The model's `schedule` reading reads out the `s` grid
+# (`epsilon_sigmas`), its denoiser the velocity of its `eps`
+# (`epsilon_velocity`), each over the same betas.
+
+def scaled_linear_betas(start, end, train_steps = TRAIN_STEPS):
+    """diffusers' `scaled_linear` betas: `linspace(sqrt(start), sqrt(end),
+    train_steps)²`."""
+    if not (0.0 < start and start < end and end < 1.0) or train_steps < 2:
+        fail("scaled-linear betas run from 0 < start < end < 1 over 2 steps at least")
+    return struct(start = start, end = end, train_steps = train_steps)
+
+def epsilon_sigma(t, width, betas):
+    """`σ_t` of the timesteps `t` (f32 whole numbers, `width` a row) under
+    `betas`: `ᾱ_t = Π_{i ≤ t} (1 - β_i)` exactly, its log the sum of
+    `log(1 - β_i)` over the `train_steps` betas each column masks to
+    `i ≤ t` (`β_i = (sqrt(start) + i · d)²`), and `σ_t² = 1/ᾱ_t - 1`
+    (`expm1(-log ᾱ_t)`, its series where `-log ᾱ_t` is small)."""
+    steps = betas.train_steps
+    a = sqrt(betas.start)
+    d = (sqrt(betas.end) - a) / float(steps - 1)
+    # Column `j` of `t` widened to `steps` columns, the `i`-th each.
+    k = iota_like(t, width * steps)
+    j = ((k + 0.5) * (1.0 / float(steps))).floor()
+    i = k + j * (-float(steps))
+    u = i * d + a
+    keep = ((u * u) * -1.0 + 1.0).log()
+    masked = i.le(t.gather_cols(j)).select(keep, 0.0 * i)
+    x = ops.elemwise.reduce_sum_head(masked, steps) * -1.0
+    sigma_sq = x.lt(1e-2).select(x * (x * (x * (1.0 / 6.0) + 0.5) + 1.0), x.exp() - 1.0)
+    return sigma_sq.max(0.0).sqrt()
+
+def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
+    """An epsilon model's schedule of `n` steps (`steps`) over `betas`: its
+    timesteps as diffusers spaces them, `leading` (`floor(train_steps / n)
+    · (n - 1 - i) + offset`) or `trailing` (`round(train_steps · (1 -
+    i/n)) - 1`, no offset), read out as `timesteps`, and the flow's `s =
+    σ_t / (1 + σ_t)` of each as `sigmas`, each 0 past the first `n`."""
+    n, i = _columns(arm, width)
+    steps = float(betas.train_steps)
+    if spacing == "leading":
+        ratio = (n.recip() * steps + 1e-3).floor()
+        t = ((i * -1.0 + n - 1.0) * ratio) + float(offset)
+    elif spacing == "trailing":
+        t = (((i / n) * -1.0 + 1.0) * steps + 0.5).floor() - 1.0
+    else:
+        fail("an epsilon schedule's timesteps are spaced `leading` or `trailing`, not {}".format(spacing))
+    zero = 0.0 * i
+    t = i.lt(n).select(t.max(0.0).min(steps - 1.0), zero)
+    sigma = epsilon_sigma(t, width, betas)
+    output("sigmas", i.lt(n).select(sigma / (sigma + 1.0), zero))
+    output("timesteps", t)
+
+def epsilon_velocity(z, t, betas, denoise):
+    """The flow velocity of an epsilon denoiser over the flow's `z` (f32
+    rows) at the timesteps `t` (f32, a row's each): `denoise` reads
+    `x_t = z · (1 + σ) / sqrt(1 + σ²)` and predicts `eps`, whose velocity is
+    `(1 + σ) · (eps - z)`."""
+    sigma = epsilon_sigma(t, 1, betas)
+    grow = sigma + 1.0
+    eps = denoise(z * (grow * ((sigma * sigma) + 1.0).rsqrt()))
+    return (eps.cast(dtype.f32) - z) * grow

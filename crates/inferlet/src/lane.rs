@@ -2,7 +2,7 @@
 //! a pass switched to it, one fire of it over bound inputs, and the one
 //! token a marker encodes to.
 
-use eta_dsl::IntoConst;
+use eta_dsl::{IntoConst, Shape};
 
 use crate::eta::{Channel, ForwardPass, Pipeline, dtype, intrinsics};
 use crate::model::{self, InputAxis, InputDecl, LaneDecl};
@@ -117,7 +117,8 @@ impl Lane {
 
     /// One fire of this lane over a clip of `frames` frames, its `inputs`
     /// each a row a frame at the element its input reads (features as f32,
-    /// codes as i32), answering `outputs` (`(name, rows)`) in order.
+    /// codes as i32), shaped as its axis reads them ([`Lane::clip_shape`]),
+    /// answering `outputs` (`(name, rows)`) in order.
     pub async fn clip<'a, T>(
         &self,
         frames: u32,
@@ -130,23 +131,35 @@ impl Lane {
     {
         let mut bound = Vec::with_capacity(inputs.len());
         for &(name, data) in inputs {
-            let width = self.clip_width(frames, name, data.len())?;
-            bound.push((name, Channel::from_shaped([frames, 1, 1, width], data)));
+            let shape = self.clip_shape(frames, name, data.len())?;
+            bound.push((name, Channel::from_shaped(shape, data)));
         }
         let inputs: Vec<(&str, &Channel)> = bound.iter().map(|(n, c)| (*n, c)).collect();
         self.fire(&inputs, outputs, pipe).await
     }
 
-    /// The width of input `name`, where `len` values make `frames` frames of it.
-    fn clip_width(&self, frames: u32, name: &str, len: usize) -> Result<u32> {
-        let width = self.input(name)?.width;
+    /// The shape `frames` frames of input `name` (`len` values) are fired
+    /// in: a voxel input's frames as voxels (`[frames, 1, 1, width]`), any
+    /// other's as rows (`[frames, width]`).
+    fn clip_shape(&self, frames: u32, name: &str, len: usize) -> Result<Shape> {
+        let input = self.input(name)?;
+        let width = input.width;
         if len != (frames * width) as usize {
             return Err(format!(
                 "the `{}` lane's `{name}` is {width} wide: {len} values do not make {frames} frames",
                 self.reading
             ));
         }
-        Ok(width)
+        let dims: &[u32] = match input.axis {
+            InputAxis::Voxel => &[frames, 1, 1, width],
+            _ => &[frames, width],
+        };
+        Shape::new(dims).ok_or_else(|| {
+            format!(
+                "the `{}` lane's `{name}`: {frames} frames make no shape",
+                self.reading
+            )
+        })
     }
 }
 
@@ -209,10 +222,19 @@ mod tests {
             lane.width("logits").err().as_deref(),
             Some("the `flow` lane writes no `logits`")
         );
-        assert_eq!(lane.clip_width(3, "mel", 12), Ok(4));
         assert_eq!(
-            lane.clip_width(3, "mel", 10).err().as_deref(),
+            lane.clip_shape(3, "mel", 10).err().as_deref(),
             Some("the `flow` lane's `mel` is 4 wide: 10 values do not make 3 frames")
         );
+    }
+
+    /// A clip fires each input in the shape its axis reads: a voxel input's
+    /// frames as voxels, a row input's as rows.
+    #[test]
+    fn a_clip_shapes_each_input_by_its_axis() {
+        let lane = lane();
+        let dims = |name| lane.clip_shape(3, name, 12).map(|s| s.dims().to_vec());
+        assert_eq!(dims("mel"), Ok(vec![3, 1, 1, 4]));
+        assert_eq!(dims("x"), Ok(vec![3, 4]));
     }
 }

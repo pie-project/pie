@@ -122,6 +122,47 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
     }
 }
 
+/// The code width of a scheme of offset-binary codes under f16 gains.
+fn offset_binary_bits(scheme: checkpoint::types::QuantScheme) -> Option<u32> {
+    match scheme {
+        checkpoint::types::QuantScheme::Int4B8 => Some(4),
+        checkpoint::types::QuantScheme::Int8B128 => Some(8),
+        _ => None,
+    }
+}
+
+/// `expected` weights `g·(c − 2^(bits−1))`: `codes` packed low nibble first
+/// at four bits, one f16 gain in `gains` a `group` of them.
+fn offset_binary_f32(
+    bits: u32,
+    group: u32,
+    codes: &[u8],
+    gains: &[u8],
+    expected: usize,
+) -> std::result::Result<Vec<f32>, String> {
+    let group = group as usize;
+    let per_byte = (8 / bits) as usize;
+    if group == 0 || codes.len() * per_byte != expected || gains.len() * group != expected * 2 {
+        return Err(format!(
+            "{} code bytes and {} gain bytes are not {expected} {bits}-bit codes under one \
+             f16 gain a {group}",
+            codes.len(),
+            gains.len()
+        ));
+    }
+    let mid = (1i32 << (bits - 1)) as f32;
+    let mask = (1u16 << bits) - 1;
+    Ok((0..expected)
+        .map(|i| {
+            let byte = u16::from(codes[i / per_byte]);
+            let code = (byte >> ((i % per_byte) as u32 * bits)) & mask;
+            let at = i / group * 2;
+            let gain = f16_to_f32(u16::from_le_bytes([gains[at], gains[at + 1]]));
+            gain * (f32::from(code) - mid)
+        })
+        .collect())
+}
+
 /// The contract a load reads a checkpoint onto a trace's params by (the
 /// runtime's `contract_for`): how a canonical artifact, its weights by their
 /// canonical names, lands as the planes the trace reads.
@@ -180,6 +221,24 @@ fn weights_by_contract(
             .tensors
             .get(&param.name)
             .ok_or_else(|| said(&format!("`{}`", param.name), &"not landed"))?;
+        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
+        if let checkpoint::types::Encoding::Quant(spec) = &decl.encoding
+            && let Some(bits) = offset_binary_bits(spec.scheme)
+        {
+            let gains = plan
+                .attachments
+                .iter()
+                .find(|a| a.tensor == decl.id)
+                .and_then(|a| plan.tensors.iter().find(|d| d.id == a.scale_tensor))
+                .and_then(|d| host.tensors.get(&d.name))
+                .ok_or_else(|| said(&format!("`{}`", param.name), &"lands no gains"))?;
+            let vals =
+                offset_binary_f32(bits, spec.normalized_group_size(), bytes, gains, expected)
+                    .map_err(|why| said(&format!("`{}`", param.name), &why))?;
+            weight_bytes = weight_bytes.saturating_add((bytes.len() + gains.len()) as u64);
+            decoded.insert(param.name.clone(), Arc::new(vals));
+            continue;
+        }
         let leaf = match decl.encoding {
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16) => ztensor::Leaf::BF16,
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::F16) => ztensor::Leaf::F16,
@@ -191,7 +250,6 @@ fn weights_by_contract(
                 ));
             }
         };
-        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
         let vals = decode_zt_leaf_f32(leaf, bytes, expected)?;
         weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
         decoded.insert(param.name.clone(), Arc::new(vals));
@@ -831,6 +889,7 @@ pub fn compile_axes_of(
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };
     if b.buckets.is_empty() {
         b.buckets = rungs_to(max_tokens);

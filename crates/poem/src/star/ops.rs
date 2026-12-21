@@ -2662,6 +2662,19 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "group_indptr_at",
+        params: &["inputs", "grid"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let grid: Value = a.next()?;
+            result(
+                heap,
+                dsl("inputs.group_indptr_at", || inputs.group_indptr_at(&grid))?,
+            )
+        },
+    },
+    Op {
+        module: "inputs",
         name: "lane_indptr",
         params: &["inputs"],
         call: |a, heap| {

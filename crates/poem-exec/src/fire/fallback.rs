@@ -205,6 +205,7 @@ mod tests {
             buckets: vec![64, 4096],
             max_adapters: 0,
             readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+            lane_readouts: 0,
         };
         let compiled =
             compile(&b.trace, &wide, &DeviceProfile::default()).expect("the fixture bakes");

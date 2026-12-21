@@ -2,7 +2,6 @@ use crate::kernels_cuda::Tensor;
 use crate::kernels_cuda::linear;
 #[cfg(feature = "cuda")]
 use crate::kernels_cuda::linear::act_quant;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 #[cfg(feature = "cuda")]
 use crate::kernels_cuda::linear::gemv_fp8;
 use crate::kernels_cuda::linear::moe::GroupSeat;
@@ -2489,14 +2488,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::matmul
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act_t,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
@@ -2579,14 +2579,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::lm_head
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act_t,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )

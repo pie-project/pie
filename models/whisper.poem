@@ -227,7 +227,7 @@ def whisper_encoder(c):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("rows", dtype.bf16, "row", c.d_model)
+        y = arm.input("rows", dtype.bf16, "row", c.d_model, rows = most(c.max_src))
         y = residual_add(y, ops.gather.embed(arm.positions(), s.pos_embed, c.max_src))
         for layer in s.layers:
             y = layer(y, g)

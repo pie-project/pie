@@ -10,8 +10,8 @@
 //!
 //! Input: `{"tokens": [u32, ...], "max_tokens": n, "temperature": t,
 //! "top_p": p}`. It decodes `max_tokens` tokens whatever they are (an end of
-//! sequence among them stops nothing). Output: `{"tokens": n}`, how many it
-//! decoded.
+//! sequence among them stops nothing). Output: `{"tokens": [u32, ...]}`,
+//! the ids it decoded.
 
 use inferlet::eta::prelude::*;
 use inferlet::model::{InputAxis, RowCount};
@@ -90,13 +90,13 @@ async fn main(input: String) -> std::result::Result<String, String> {
         inputs: Some(std::rc::Rc::new(zeros)),
     };
     let mut run = step::prefill(Pipeline::new(), prompt, sampling, input.max_tokens, None).await?;
-    let mut decoded = 0usize;
+    let mut decoded: Vec<u32> = Vec::new();
     loop {
         while step::wants_fire(&run) {
             step::fire(&mut run, None)?;
         }
         match step::take(&mut run).await? {
-            Some(_) => decoded += 1,
+            Some((token, _)) => decoded.push(token),
             None => break,
         }
     }

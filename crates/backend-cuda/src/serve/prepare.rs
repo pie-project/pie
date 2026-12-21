@@ -973,10 +973,21 @@ impl Shell {
         } else {
             let groups = poem_exec::fire::group_of_lane(composition.lanes(), &lane_facts);
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
-                let packed =
-                    poem_exec::fire::pack(select, composition.lanes(), &groups, composition.rows())
-                        .map_err(poem_exec::Error::Fire)?;
+            let boxes = |source: u32| {
+                (clips_of.get(source as usize).copied().flatten())
+                    .map_or_else(Vec::new, |shot| shot.clips.to_vec())
+            };
+            (self.feeds.check_clips(composition.lanes(), &boxes))
+                .map_err(poem_exec::Error::Fire)?;
+            for &key in &self.feeds.selections {
+                let packed = poem_exec::fire::pack(
+                    key,
+                    composition.lanes(),
+                    &groups,
+                    composition.rows(),
+                    &boxes,
+                )
+                .map_err(poem_exec::Error::Fire)?;
                 packings.push(packed);
             }
             (groups, packings)
@@ -1142,13 +1153,6 @@ impl Shell {
                     what: "this load seats no voxel axis",
                 });
             };
-            if composition.voxel_classes().present_in_order().count() > 1 {
-                return Err(Fault::VoxelPayload {
-                    lane: clips_of.iter().position(Option::is_some).unwrap_or(0) as u32,
-                    what: "the clips of one fire fall in two classes, and a spatial launch \
-                           runs over the whole voxel rectangle (M0: one voxel class per fire)",
-                });
-            }
             // A clip's conv caches are State rows, read as every recurrent
             // row is: through the fire's lane table, which names each
             // lane's record. A clip names its lane.
@@ -2997,7 +3001,7 @@ impl Shell {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     Fault::program(
                         "serve::mask",

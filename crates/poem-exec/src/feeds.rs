@@ -41,12 +41,19 @@ pub struct MergedInput {
 #[derive(Debug, Clone, Default)]
 pub struct Feeds {
     pub inputs: Vec<(Seat, ClassSet)>,
-    pub selections: Vec<Selection>,
+    /// Each selection a value reads packing tables of, and where its group
+    /// bounds are read at a grid, at that grid too.
+    pub selections: Vec<crate::fire::PackingKey>,
     /// The (query, key) packings a stated attention mask is staged for.
     pub ragged: Vec<(Selection, Selection)>,
     pub merged: Vec<MergedInput>,
     /// Merges over a runtime input no fire can land.
     pub unlanded: Vec<ValueId>,
+    /// Each division of the voxel grid's extents a node reads group bounds
+    /// at (`GeomKind::GroupIndptrAt`), beside the guard of a node reading
+    /// them: the lanes that node runs over carry clips it divides alone
+    /// ([`Feeds::check_clips`]).
+    pub bounds_at: Vec<([u32; 3], poem_ir::Guard)>,
 }
 
 impl Feeds {
@@ -77,7 +84,23 @@ impl Feeds {
                 | RuntimeInput::Geometry {
                     kind: GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select },
                     ..
-                } if !feeds.selections.contains(&select) => feeds.selections.push(select),
+                } if !feeds
+                    .selections
+                    .contains(&crate::fire::PackingKey::of(select)) =>
+                {
+                    feeds.selections.push(crate::fire::PackingKey::of(select));
+                }
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                } => {
+                    let key = crate::fire::PackingKey {
+                        select,
+                        down: Some(down),
+                    };
+                    if !feeds.selections.contains(&key) {
+                        feeds.selections.push(key);
+                    }
+                }
                 _ => {}
             }
         }
@@ -132,8 +155,55 @@ impl Feeds {
             {
                 feeds.ragged.push((q, kv));
             }
+            let mut read = Vec::new();
+            node.op.inputs(&mut read);
+            for value in read {
+                if let Some(Def::Input(RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { down, .. },
+                })) = trace.values.get(value.0 as usize).map(|decl| &decl.def)
+                {
+                    let read = (*down, node.guard.clone());
+                    if !feeds.bounds_at.contains(&read) {
+                        feeds.bounds_at.push(read);
+                    }
+                }
+            }
         }
         feeds
+    }
+
+    /// Refuses a fire a clip of which a grid its lane's nodes read group
+    /// bounds at does not divide (each extent divided by its `down`): their
+    /// rows there are exact only on a clip `down` divides. A lane no such
+    /// node runs over (another reading's under the same selection) packs
+    /// them unread. `boxes` gives each lane's clips by its source.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::fire::Fault::IndivisibleClip`], naming the lane, its clip
+    /// and the division.
+    pub fn check_clips(
+        &self,
+        lanes: &[crate::fire::LaneRow],
+        boxes: &dyn Fn(u32) -> Vec<[u32; 3]>,
+    ) -> Result<(), crate::fire::Fault> {
+        for row in lanes.iter().filter(|row| row.voxels > 0) {
+            for (down, guard) in &self.bounds_at {
+                if !guard.holds(row.word) {
+                    continue;
+                }
+                for extent in boxes(row.source) {
+                    if (0..3).any(|a| extent[a] % down[a].max(1) != 0) {
+                        return Err(crate::fire::Fault::IndivisibleClip {
+                            lane: row.source,
+                            extent,
+                            down: *down,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]

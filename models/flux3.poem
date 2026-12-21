@@ -230,7 +230,7 @@ def qwen3_layer(c, kv):
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.te_theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale, mask = arm.whole_mask())
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -344,8 +344,6 @@ def flux3(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    # The release's denoiser (diffusers' `Flux3Transformer2DModel`) reads its
-    # prompt's padding (to a multiple of 80 rows); this one does not yet.
     return program(
         s,
         forward,
@@ -355,7 +353,25 @@ def flux3(c, kv = dtype.bf16):
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
             },
+            # A reference picture of several is read under a megapixel,
+            # Lanczos-shrunk with its sides floored, its centre cut to the 16
+            # pixels a token covers. A lone one is fitted under 4 MiB pixels
+            # and a 4096-pixel side, set on the canvas of its sides rounded
+            # up to 16 (64 to 4096 each), reflected past its edges; an edit
+            # of no size answers its window. As the release lays them out.
+            "reference": {
+                "max_pixels": 1048576,
+                "multiple": 16,
+                "alone": {"max_pixels": 4194304, "min_side": 64, "max_side": 4096, "mirror": "reflect"},
+            },
+            # Its release reads a prompt padded out to a multiple of 80 rows
+            # (right-padded, the pads' keys masked, every pad read at
+            # position 1) under 4096, and denoises over every row.
+            "text": {"max_tokens": 4096, "pad": {"multiple": 80, "position": 1}},
         }),
     )
 

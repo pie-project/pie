@@ -427,8 +427,14 @@ impl Dit {
             groups.resize(lane_count as usize, -1);
             staged.bindings.group_of_lane = Some(inputs.i32s(handles, &groups, 1));
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
-                let packed = poem_exec::fire::pack(select, lanes, &groups, rows)
+            let boxes = |source: u32| {
+                (feeds.get(source as usize))
+                    .and_then(|feed| feed.clips)
+                    .map_or_else(Vec::new, |clips| clips.clips.to_vec())
+            };
+            (self.feeds.check_clips(lanes, &boxes)).map_err(poem_exec::Error::Fire)?;
+            for &packing in &self.feeds.selections {
+                let packed = poem_exec::fire::pack(packing, lanes, &groups, rows, &boxes)
                     .map_err(poem_exec::Error::Fire)?;
                 let lane_table = |table: &[i32]| -> Vec<i32> {
                     let mut out = table.to_vec();
@@ -446,7 +452,7 @@ impl Dit {
                     lane_indptr: inputs.i32s(handles, &lane_table(&packed.lane_indptr), 1),
                     permutation: inputs.i32s(handles, &row_table(&packed.permutation), 1),
                 };
-                staged.bindings.packings.push((select, bindings));
+                staged.bindings.packings.push((packing, bindings));
                 packings.push(packed);
             }
             key.push_str(&format!("pk{};", self.feeds.selections.len()));
@@ -535,7 +541,7 @@ impl Dit {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     program(format!(
                         "no packing of selection {select:?} was staged for this fire"
@@ -571,13 +577,6 @@ impl Dit {
                 "a lane carries clips and this plan declares no voxel axis".to_string(),
             ));
         };
-        if composition.voxel_classes().present_in_order().count() > 1 {
-            return Err(program(
-                "the clips of one fire fall in two classes, and a spatial launch runs over the \
-                 whole voxel rectangle (one voxel class per fire)"
-                    .to_string(),
-            ));
-        }
         let lanes = composition.lanes();
         let clips_total = composition.clips() as usize;
         let voxels_total = composition.voxel_rows() as usize;
@@ -692,17 +691,33 @@ impl Dit {
             }
         }
 
-        let voxel_class = composition
-            .voxel_classes()
-            .present_in_order()
-            .next()
-            .map(|class| class as usize);
-        let export = voxel_class
-            .and_then(|class| self.pixels.iter().find(|p| p.classes.contains(class)))
-            .or_else(|| (self.pixels.len() == 1).then(|| &self.pixels[0]));
-        let pixels = export.map(|export| {
+        // Each lane's pixels come back from its own class's export: the one
+        // its class reads out (a lone export serves every class). A fire
+        // whose classes read out two exports is refused: one plane a fire.
+        let export_of = |class: u32| {
+            self.pixels
+                .iter()
+                .position(|p| p.classes.contains(class as usize))
+                .or_else(|| (self.pixels.len() == 1).then_some(0))
+        };
+        let mut export: Option<usize> = None;
+        for row in lanes.iter().filter(|row| row.clips > 0) {
+            match (export, export_of(row.class)) {
+                (Some(have), Some(own)) if have != own => {
+                    return Err(program(format!(
+                        "lane {}'s class reads its pixels out of another plane than an earlier \
+                         lane of the fire's (one pixels plane a fire)",
+                        row.source
+                    )));
+                }
+                (None, own) => export = own,
+                _ => {}
+            }
+        }
+        let pixels = export.map(|at| {
+            let export = &self.pixels[at];
             let mut lane_clips = vec![(0u32, 0u32); feeds.len()];
-            for row in lanes {
+            for row in lanes.iter().filter(|row| export_of(row.class) == Some(at)) {
                 if let Some(slot) = lane_clips.get_mut(row.source as usize) {
                     *slot = (row.clip_offset, row.clips);
                 }

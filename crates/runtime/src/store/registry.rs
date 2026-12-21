@@ -44,6 +44,11 @@ pub struct Stores {
     pub seats: Arc<Mutex<Seats>>,
     pub kv_page_size: u32,
     pub context_pages: u64,
+    /// Whether a row takes kv pages: not in a pool whose program states no
+    /// kv layers, which holds its rows at none. A set's ledger (its slots,
+    /// its fold) is kept all the same; its checkpoints are keyed by its
+    /// pages, so such a pool keeps none.
+    pub rows_take_pages: bool,
     /// The engine's shared chunk pool, where it states one: the stores
     /// draw their ids from it, and lanes name their slots by its shapes.
     pub shared: Option<Shared>,
@@ -53,6 +58,13 @@ pub struct Stores {
     /// The instance and channel slots, where the shared pool states their
     /// shapes ([`super::roles`]).
     pub roles: Option<super::roles::RolesHandle>,
+}
+
+impl Stores {
+    /// The rows of a kv page: none where rows take no pages.
+    pub fn page_rows(&self) -> Option<u32> {
+        self.rows_take_pages.then_some(self.kv_page_size)
+    }
 }
 
 fn context_pages(max_context: usize, kv_page_size: u32) -> u64 {
@@ -179,6 +191,7 @@ pub fn register_model_with_chunks(kv_page_size: u32, engines: &[EngineStores]) -
                 seats: Arc::new(Mutex::new(Seats::new(slots))),
                 kv_page_size,
                 context_pages: context_pages(max_context, kv_page_size),
+                rows_take_pages: pools.kv.device > 0,
                 shared: None,
                 host: None,
                 roles: None,
@@ -289,6 +302,7 @@ pub fn shared_stores(
         seats: Arc::new(Mutex::new(Seats::new(records))),
         kv_page_size,
         context_pages: context_pages(max_context, kv_page_size),
+        rows_take_pages: list.is_some_and(|list| list.slot_bytes > 0),
         shared: Some(Arc::clone(shared)),
         host: tiers.host.clone(),
         roles: super::roles::Roles::new(shared, tiers.host.as_ref()).map(|mut roles| {

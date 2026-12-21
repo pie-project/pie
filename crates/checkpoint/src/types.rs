@@ -66,6 +66,9 @@ pub enum QuantScheme {
     GgufQ5K,
     GgufQ8_0,
     Int4B8,
+    /// Int4B8's 8-bit sibling: offset-binary byte codes `c` (`w = s·(c − 128)`)
+    /// under one f16 gain a group, no offset plane.
+    Int8B128,
     GgufQ6K,
     GgufQ4_1,
     GgufQ5_1,
@@ -102,6 +105,15 @@ pub struct Transcode {
     pub block: fn(&[u8], &mut [u8]),
 }
 
+/// A block of one scheme landed as the codes of another and their gain:
+/// `in_bytes` read, `code_bytes` codes and one f16 gain written by `block`.
+#[derive(Clone, Copy)]
+pub struct Split {
+    pub in_bytes: usize,
+    pub code_bytes: usize,
+    pub block: fn(&[u8], &mut [u8], &mut [u8; 2]),
+}
+
 impl QuantScheme {
     pub fn default_bits(self) -> u8 {
         match self {
@@ -129,6 +141,7 @@ impl QuantScheme {
             | Self::Int8Symmetric
             | Self::Int8Asymmetric
             | Self::GgufQ8_0
+            | Self::Int8B128
             | Self::None => 8,
         }
     }
@@ -164,9 +177,37 @@ impl QuantScheme {
         }
     }
 
+    /// How a block of `self` lands as the codes of `to` and their gains,
+    /// every weight kept: the one place each split pair is named.
+    #[must_use]
+    pub fn split_to(self, to: QuantScheme) -> Option<Split> {
+        match (self, to) {
+            (Self::GgufQ4_0, Self::Int4B8) => Some(Split {
+                in_bytes: crate::codec::gguf_split::Q4_0_BYTES,
+                code_bytes: crate::codec::gguf_split::GROUP / 2,
+                block: crate::codec::gguf_split::q4_0,
+            }),
+            (Self::GgufQ8_0, Self::Int8B128) => Some(Split {
+                in_bytes: crate::codec::gguf_split::Q8_0_BYTES,
+                code_bytes: crate::codec::gguf_split::GROUP,
+                block: crate::codec::gguf_split::q8_0,
+            }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn splits_to(self, to: QuantScheme) -> bool {
+        self.split_to(to).is_some()
+    }
+
     pub fn default_group_size(self) -> u32 {
         match self {
-            Self::AwqInt4 | Self::GptqInt4 | Self::Mxfp4E2M1E8M0 | Self::Int4B8 => 32,
+            Self::AwqInt4
+            | Self::GptqInt4
+            | Self::Mxfp4E2M1E8M0
+            | Self::Int4B8
+            | Self::Int8B128 => 32,
             Self::MlxAffineU4 => 64,
             Self::GgufQ4_0
             | Self::GgufQ4_1
@@ -439,4 +480,7 @@ pub enum ScaleForm {
     E4m3TensorScaled,
     /// One f32 scale for the whole tensor, a scalar plane.
     F32Tensor,
+    /// One f16 gain per group of offset-binary codes, no offset plane
+    /// (`w = s·(c − 2^(bits−1))`).
+    F16Gains,
 }

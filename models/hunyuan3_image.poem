@@ -261,6 +261,14 @@ def hunyuan3_image(c, kv = None):
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples unguided)
+                # The release guides beside the unconditional
+                # (`hunyuan_image_3_pipeline.py`: `pred = self.cfg_operator(pred_cond,
+                # pred_uncond, self.guidance_scale, step=i)`), at its
+                # `generation_config.json`'s `"diff_guidance_scale": 5.0`.
+                "guidance": "cfg",
             },
         },
     )

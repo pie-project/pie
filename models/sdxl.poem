@@ -2,14 +2,19 @@
 # its arguments name (`-a size=base_1p0`), `sdxl(c)` the model of dimensions
 # `c`. The 2.6B UNet2DConditionModel, the CLIP-L and OpenCLIP bigG text
 # encoders and the 4-channel AutoencoderKL VAE. Its readings: `text`,
-# `text_2`, `denoise`, `vae.decode` and `vae.encode`; it states no `schedule`
-# reading (an epsilon-prediction DDPM schedule, which no lane computes yet).
-# Its UNet's and text encoders' projections and tables are the group `proj`,
+# `text_2`, `denoise`, `vae.decode`, `vae.encode` and `schedule`, its
+# epsilon-prediction DDPM schedule (scaled-linear betas, timesteps spaced
+# `leading`) as a flow the guest steps (`epsilon_sigmas`; its `denoise` reads
+# out the velocity of the noise it predicts). A prompt is both encoders'
+# penultimate rows side by side, padded to 77 tokens, and bigG's projected
+# end of text pooled (`meta["conditions"]`); its denoiser reads the picture's
+# `image_size` for its time ids. Its UNet's and text encoders' projections and tables are the group `proj`,
 # held at the deployment's precision; its convolutions and the VAE state their
 # own dtypes. Read from a diffusers pipeline or a bare UNet.
 
-load("./lib/sizes.poem", "sized")
-load("./lib/text_encoders.poem", "clip_encoder")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
+load("./lib/sizes.poem", "sized", "published")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet")
 load("./lib/vae.poem", "vae")
@@ -21,8 +26,9 @@ def sdxl(c, kv = dtype.bf16):
     for ch, depth in zip(c.channels, c.transformer_depths):
         if depth > 0 and ch % c.head_dim != 0:
             fail("UNet CrossAttn channel {} not divisible by head_dim {}".format(ch, c.head_dim))
+    betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], add_embed_in = c.add_embed_in),
+        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in),
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -33,7 +39,7 @@ def sdxl(c, kv = dtype.bf16):
             c.te1_max_pos,
             c.te1_eps,
             kv,
-            readout = "joined",
+            readout = "split",
         ),
         te2 = clip_encoder(
             c.te2_vocab,
@@ -47,7 +53,7 @@ def sdxl(c, kv = dtype.bf16):
             kv,
             quick = False,
             with_proj = True,
-            readout = "joined",
+            readout = "split",
         ),
         vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True),
         tokenizer = CLIP_L_TOKENIZER,
@@ -55,9 +61,10 @@ def sdxl(c, kv = dtype.bf16):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "text_2", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        epsilon_sigmas(reading("schedule"), SCHEDULE_WIDTH, betas, c.spacing, c.steps_offset)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.unet(reading("denoise"))
@@ -66,14 +73,26 @@ def sdxl(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
+                # (diffusers' `force_zeros_for_empty_prompt`)
+                "negative": "zeros",
             },
-        },
+            "conditions": [
+                {"input": "context", "blocks": [[
+                    encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate"),
+                    encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "penultimate"),
+                ]]},
+                {"input": "pooled", "blocks": [[encoding("text_2", "tokenizer_2", c.te2_max_pos, output = "projected", rows = "end")]]},
+            ],
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -116,14 +135,25 @@ SIZES = {
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_scale = 0.13025,
+        # Its scheduler's: scaled-linear betas over 1000 steps, sampled
+        # `leading` from step 1.
+        beta_start = 0.00085,
+        beta_end = 0.012,
+        train_steps = 1000,
+        spacing = "leading",
+        steps_offset = 1,
     ),
 }
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"base_1p0": "plain"}
 
 def config(size = "base_1p0", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion XL", SIZES, size, overrides = overrides)
+    return sized("Stable Diffusion XL", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "base_1p0", kv_dtype = None, **overrides):
     """Stable Diffusion XL of the size `size` names (`SIZES`), its text encoders' kv rows

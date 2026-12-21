@@ -2337,30 +2337,36 @@ impl Run<'_> {
                 )
             }
             #[cfg(not(feature = "rocm"))]
-            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
-                self.ctx(),
-                op,
-                codes,
-                scales,
-                crate::kernels_cuda::linear::affine::OffsetKind::Post,
-                biases,
-                poem_ir::Dtype::Bf16,
-                n,
-                k,
-                crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
-            ),
+            Some((codes, scales, biases)) => {
+                let (offset, factor) = crate::kernels_cuda::linear::affine::form_of(op, codes)?;
+                crate::kernels_cuda::linear::dequant::decoded_plane(
+                    self.ctx(),
+                    op,
+                    codes,
+                    scales,
+                    offset,
+                    biases,
+                    factor,
+                    n,
+                    k,
+                    crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                )
+            }
             #[cfg(feature = "rocm")]
-            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
-                self.ctx(),
-                op,
-                codes,
-                scales,
-                crate::kernels_cuda::linear::affine::OffsetKind::Post,
-                biases,
-                poem_ir::Dtype::Bf16,
-                n,
-                k,
-            ),
+            Some((codes, scales, biases)) => {
+                let (offset, factor) = crate::kernels_cuda::linear::affine::form_of(op, codes)?;
+                crate::kernels_cuda::linear::dequant::decoded_plane(
+                    self.ctx(),
+                    op,
+                    codes,
+                    scales,
+                    offset,
+                    biases,
+                    factor,
+                    n,
+                    k,
+                )
+            }
             None => Ok(self.tensor(w)),
         }
     }

@@ -1069,6 +1069,37 @@ fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, E
     ))
 }
 
+/// `bytes`, whole blocks of `transform.from`, landed as the codes of
+/// `transform.to` and their f16 gains, one a block.
+fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (Some(from), Some(to)) = (transform.from, transform.to) else {
+        return Err(invalid("host Split names no source and target scheme"));
+    };
+    let Some(split) = from.split_to(to) else {
+        return Err(invalid(format!(
+            "host Split lands no {from:?} block as {to:?}"
+        )));
+    };
+    if !bytes.len().is_multiple_of(split.in_bytes) {
+        return Err(invalid(format!(
+            "host Split read {} bytes, not whole {}-byte {from:?} blocks",
+            bytes.len(),
+            split.in_bytes
+        )));
+    }
+    let blocks = bytes.len() / split.in_bytes;
+    let mut codes = vec![0u8; blocks * split.code_bytes];
+    let mut gains = vec![0u8; blocks * 2];
+    for ((block, code), gain) in bytes
+        .chunks_exact(split.in_bytes)
+        .zip(codes.chunks_exact_mut(split.code_bytes))
+        .zip(gains.as_chunks_mut::<2>().0)
+    {
+        (split.block)(block, code, gain);
+    }
+    Ok((codes, gains))
+}
+
 impl Walk<'_, '_> {
     fn execute(&mut self) -> Result<(), Error> {
         for (position, id) in self.plan.schedule.iter().enumerate() {
@@ -1476,6 +1507,19 @@ impl Walk<'_, '_> {
                     self.decode_bytes(outputs.first().copied(), &input, &transform)?
                 }
                 TileMapKind::Transcode => transcode_bytes(&input, &transform)?,
+                TileMapKind::Split => {
+                    let [codes, gains] = outputs[..] else {
+                        return Err(invalid(format!(
+                            "a Split TileMap lands codes and gains, not {} outputs",
+                            outputs.len()
+                        )));
+                    };
+                    let (code_bytes, gain_bytes) = split_bytes(&input, &transform)?;
+                    drop(input);
+                    self.write_buffer(codes, 0, &code_bytes)?;
+                    self.write_buffer(gains, 0, &gain_bytes)?;
+                    return Ok(());
+                }
                 TileMapKind::Repack => {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?

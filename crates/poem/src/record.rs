@@ -446,6 +446,68 @@ impl Recorder {
         }
     }
 
+    /// What grid `id` divides each extent of the fire's voxel grid by: the
+    /// input grid's `[1, 1, 1]`, a derived grid its source's times each
+    /// rule's stride, where every rule on the way divides any extent its
+    /// stride divides exactly (a strided conv that pads so, an unshuffle).
+    /// Any other grid, or rule, is refused by name.
+    pub(crate) fn grid_divisor(&self, id: ValueId) -> Result<[u32; 3], String> {
+        let t = self.inner.borrow();
+        match &t.values.get(id.0 as usize).map(|decl| &decl.def) {
+            Some(poem_ir::Def::Input(RuntimeInput::Grid)) => Ok([1, 1, 1]),
+            Some(poem_ir::Def::Merge(arms)) => {
+                let arms: Vec<ValueId> = arms.iter().map(|(v, _)| *v).collect();
+                drop(t);
+                let first = self.grid_divisor(*arms.first().ok_or("a merge of no grids")?)?;
+                for arm in &arms[1..] {
+                    if self.grid_divisor(*arm)? != first {
+                        return Err("a merge of grids divided apart".to_string());
+                    }
+                }
+                Ok(first)
+            }
+            Some(poem_ir::Def::Op(n)) => match t.nodes.get(*n as usize).map(|node| &node.op) {
+                Some(poem_ir::Operation::Conv(poem_ir::Conv::Grid { grid, rule, .. })) => {
+                    let (grid, rule) = (*grid, *rule);
+                    let step = match rule {
+                        poem_ir::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        } => {
+                            let back = [
+                                if causal_t { 0 } else { pad_back[0] },
+                                pad_back[1],
+                                pad_back[2],
+                            ];
+                            // `(n + pad + back - k) / s + 1` is `n / s` for every `n`
+                            // `s` divides where `0 <= pad + back + s - k < s`.
+                            let exact = (0..3).all(|a| {
+                                let span =
+                                    i64::from(pad[a]) + i64::from(back[a]) + i64::from(stride[a])
+                                        - i64::from(k[a]);
+                                stride[a] > 0 && (0..i64::from(stride[a])).contains(&span)
+                            });
+                            exact.then_some(stride)
+                        }
+                        poem_ir::GridRule::Unshuffle { r } => (!r.contains(&0)).then_some(r),
+                        _ => None,
+                    };
+                    let step = step.ok_or_else(|| {
+                        format!("a grid made by {rule:?}, which divides no extent exactly")
+                    })?;
+                    drop(t);
+                    let below = self.grid_divisor(grid)?;
+                    Ok([below[0] * step[0], below[1] * step[1], below[2] * step[2]])
+                }
+                _ => Err(format!("value {} is no grid", id.0)),
+            },
+            _ => Err(format!("value {} is no grid", id.0)),
+        }
+    }
+
     /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
     /// `select`, ...) can read weight rows `[W]` or scalars `[1]` directly.
     pub fn weight_value(&self, w: &Weight) -> Value {
