@@ -181,11 +181,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     let mut guide = constraint(req)?;
     let stop_tokens = chat::stop_tokens();
     let callable = !req.callable_tools().is_empty();
-    let mut demux = Demux::new(
-        &chat::cue_thinking(prompt::thinks(req)),
-        req.choice,
-        callable,
-    );
+    let mut demux = Demux::new(&prompt.cue, req.choice, callable);
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }

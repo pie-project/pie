@@ -13,8 +13,10 @@
 //! by holding back the tool-call marker text (`<tool_call>` on every
 //! tool-capable template the host has) so it never streams out as content.
 
-use inferlet::chat;
+use std::sync::OnceLock;
+
 use inferlet::pie::inferlet::{reasoning, tools};
+use inferlet::{chat, model};
 
 use crate::holdback::HoldBack;
 use crate::request::ToolCall;
@@ -53,6 +55,7 @@ pub(crate) struct Demux {
     /// a streamed answer should read as the whole one does, trimmed.
     reasoning_held: String,
     in_tool_call: bool,
+    thought_calls: Vec<tools::ToolCall>,
     tools_on: bool,
     verbatim: bool,
     content_filter: HoldBack,
@@ -73,7 +76,7 @@ impl Demux {
         let reasoning = reasoning::Decoder::for_cue(cue);
         let in_reasoning = reasoning.starts_inside();
         let markers = if tools {
-            vec!["<tool_call>".to_string()]
+            call_markers().to_vec()
         } else {
             Vec::new()
         };
@@ -85,6 +88,7 @@ impl Demux {
             reasoning_strip_leading: true,
             reasoning_held: String::new(),
             in_tool_call: false,
+            thought_calls: Vec::new(),
             tools_on: tools,
             verbatim: false,
             content_filter: HoldBack::new(markers),
@@ -129,12 +133,22 @@ impl Demux {
             }
             reasoning::Event::Complete(_) => {
                 self.in_reasoning = false;
+                self.thought_calls.clear();
+                self.tools.reset();
                 self.reasoning_held.clear();
                 self.strip_leading = true;
                 events.push(Event::ReasoningEnd);
                 return Ok(events);
             }
             reasoning::Event::Delta(delta) if self.in_reasoning => {
+                if self.tools_on
+                    && let tools::Event::Call(call) = self
+                        .tools
+                        .feed(&[token])
+                        .map_err(|e| format!("tools decoder: {e:?}"))?
+                {
+                    self.thought_calls.push(call);
+                }
                 let delta = if self.reasoning_strip_leading {
                     delta.trim_start().to_string()
                 } else {
@@ -200,6 +214,17 @@ impl Demux {
     /// The stream ended: release held content.
     pub fn finish(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
+        if self.in_reasoning && self.tool_calls.is_empty() {
+            for call in std::mem::take(&mut self.thought_calls) {
+                let call = ToolCall {
+                    id: crate::call_id(self.choice, self.tool_calls.len()),
+                    name: call.name,
+                    arguments: call.arguments_json,
+                };
+                self.tool_calls.push(call.clone());
+                events.push(Event::ToolCall(call));
+            }
+        }
         if !self.in_tool_call {
             let rest = self.content_filter.flush();
             self.emit_text(&rest, &mut events);
@@ -220,4 +245,29 @@ impl Demux {
         };
         events.push(Event::Text(text.to_string()));
     }
+}
+
+fn call_markers() -> &'static [String] {
+    static MARKERS: OnceLock<Vec<String>> = OnceLock::new();
+    MARKERS.get_or_init(|| {
+        let mut markers = vec!["<tool_call>".to_string()];
+        let probe = tools::ToolCall {
+            name: "f".into(),
+            arguments_json: "{}".into(),
+        };
+        let call = tools::assistant_calls("", &[probe], false);
+        let plain = chat::assistant("");
+        let specials = model::special_tokens();
+        let open = call
+            .iter()
+            .filter(|token| !plain.contains(token))
+            .find_map(|token| specials.iter().find(|s| s.id == *token));
+        if let Some(open) = open {
+            let open = String::from_utf8_lossy(&open.bytes).into_owned();
+            if !markers.contains(&open) {
+                markers.push(open);
+            }
+        }
+        markers
+    })
 }
