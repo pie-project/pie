@@ -18,7 +18,12 @@
 //! A model may read a picture in two readings ([`Seeing::Two`]): one cuts
 //! the pixels into rows, one a `patch`-pixel square, which the other reads
 //! after `lead` rows of its own (a class token's); `image` then states
-//! `patch` and `lead`.
+//! `patch` and `lead`. Where that reading also takes a `grid`, one
+//! `[rows, columns]` a lane, it is given the patches' grid.
+//!
+//! Pictures go to the device in groups, as texts do; `patch`, where a
+//! model of one reading states it, counts a picture's rows for its group
+//! (unstated, a picture is a fire's own).
 
 use inferlet::media;
 use inferlet::model::{self, InputAxis, LaneDecl};
@@ -83,18 +88,24 @@ impl Reading {
     }
 }
 
+/// The input a reading after a stem takes the patches' grid by: one
+/// `[rows, columns]` a lane.
+pub const GRID: &str = "grid";
+
 /// The readings a picture is seen by.
 pub enum Seeing<'a> {
     /// One reading takes its pixels and writes `embeddings`.
     One(&'a Reading),
     /// `stem` takes its pixels and writes them as the rows `rows` names,
-    /// `width` wide, which `then` reads by an input of that name and
-    /// writes `embeddings`.
+    /// `width` wide, which `then` reads by an input of that name (and the
+    /// patches' grid by `grid`, where it reads one) and writes
+    /// `embeddings`.
     Two {
         stem: &'a Reading,
         rows: String,
         width: u32,
         then: &'a Reading,
+        grid: bool,
     },
 }
 
@@ -107,19 +118,37 @@ impl<'a> Seeing<'a> {
                 return Some(Seeing::One(stem));
             }
             for out in &stem.lane.outputs {
-                let then = readings.iter().find(|r| {
-                    r.width().is_some()
-                        && matches!(r.lane.inputs.as_slice(), [input]
-                            if input.name == out.name
-                                && input.axis == InputAxis::Row
-                                && input.width == out.width)
-                });
-                if let Some(then) = then {
+                let reads = |r: &Reading| {
+                    let mut rows = false;
+                    let mut grid = false;
+                    for input in &r.lane.inputs {
+                        if input.name == out.name
+                            && input.axis == InputAxis::Row
+                            && input.width == out.width
+                        {
+                            rows = true;
+                        } else if input.name == GRID
+                            && input.axis == InputAxis::Lane
+                            && input.width == 2
+                        {
+                            grid = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    rows.then_some(grid)
+                };
+                let then = readings
+                    .iter()
+                    .filter(|r| r.width().is_some())
+                    .find_map(|r| reads(r).map(|grid| (r, grid)));
+                if let Some((then, grid)) = then {
                     return Some(Seeing::Two {
                         stem,
                         rows: out.name.clone(),
                         width: out.width,
                         then,
+                        grid,
                     });
                 }
             }
