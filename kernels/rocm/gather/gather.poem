@@ -641,7 +641,6 @@ def _group_first(call, dev):
         return None
     width = call.cols("y")
     rows = call.rows("y")
-    x_rows = call.rows("x")
     csr_rows = call.rows("csr")
     lane_count = call.rows("groups")
     if rows <= 0 or width <= 0 or call.cols("x") != width or csr_rows <= 0 or call.rows("lanes") < rows:
@@ -652,13 +651,12 @@ def _group_first(call, dev):
         grid = [(rows + 255) // 256, 1, 1],
         block = [256, 1, 1],
         args = [
-            IN("x", offset = False),
+            IN_WIDE("x"),
             IN("csr", offset = False),
             IN("groups", offset = False),
             IN("lanes", offset = False),
             OUT("y", offset = False),
             width,
-            x_rows,
             lane_count,
             csr_rows - 1,
             rows,

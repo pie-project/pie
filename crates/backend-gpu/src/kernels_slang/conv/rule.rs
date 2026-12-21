@@ -214,7 +214,6 @@ pub fn group_first(
             lanes.arg(),
             y.arg_mut(),
             y.width.arg(),
-            x.rows.arg(),
             groups.rows.arg(),
             (csr.rows - 1).arg(),
             y.rows.arg(),

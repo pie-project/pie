@@ -611,7 +611,7 @@ def _wgpu_group_first(call, dev):
         entry = "conv_cells_group_first",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
-        args = [IN("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("x"), call.rows("groups"), csr_rows - 1, y_rows],
+        args = [IN_WIDE("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("groups"), csr_rows - 1, y_rows],
     )
 
 kernel(

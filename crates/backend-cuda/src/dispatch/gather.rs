@@ -1066,7 +1066,7 @@ impl Run<'_> {
                 {
                     crate::kernels_cuda::elemwise::posenc::group_first(
                         self.ctx(),
-                        self.tensor(*x),
+                        self.fire_wide(*x),
                         self.tensor(*csr),
                         self.tensor(*groups),
                         self.tensor(*lanes),

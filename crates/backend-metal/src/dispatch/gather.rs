@@ -526,7 +526,7 @@ impl Run<'_> {
                 }
                 crate::kernels_metal::conv::rule::group_first(
                     self.ctx(),
-                    self.tensor(*x)?,
+                    self.uncut(*x)?,
                     self.tensor(*csr)?,
                     self.tensor(*groups)?,
                     self.tensor(*lanes)?,
