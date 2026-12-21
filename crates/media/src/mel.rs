@@ -3,9 +3,14 @@
 //! every `hop`, reflected at the edges, `log10` floored 8 below the clip's
 //! peak and mapped by `(x + 4) / 4`) or NeMo's (`FilterbankFeatures`: a
 //! pre-emphasis, a symmetric Hann window shorter than `n_fft`, zeros past
-//! the edges, `ln(x + 2^-24)` and each band to zero mean and unit
-//! deviation). Either sums a Slaney-normalized bank of `mels` over 0 to
-//! half the rate. The figures are the model's, as its program states them.
+//! the edges, `ln(x + 2^-24)` and, where the model normalizes it, each
+//! band to zero mean and unit deviation, as its release does
+//! ([`Normalization`])). Either sums a Slaney-normalized
+//! bank of `mels` over 0 to half the rate. The figures are the model's, as
+//! its program states them.
+//!
+//! A model that hears the samples themselves may take them normalized over
+//! the clip, as its release does ([`normalize_bands`]).
 
 /// A model's log-mel, as it states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -40,13 +45,62 @@ pub enum Edge {
 }
 
 /// How a band's power becomes its log-mel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scale {
     /// `log10`, floored 8 below the clip's peak, mapped by `(x + 4) / 4`.
     Peak,
-    /// `ln(x + 2^-24)`, then each band to zero mean and unit deviation
-    /// over the clip's frames (the deviation unbiased, 1e-5 added).
-    Normalized,
+    /// `ln(x + 2^-24)`.
+    Ln,
+    /// `ln(x + 2^-24)`, then each band normalized over the clip's frames.
+    Normalized(Normalization),
+}
+
+/// How a band is brought to zero mean and unit deviation over its frames:
+/// `(x - mean) / sqrt(var + eps)` or `(x - mean) / (sqrt(var) + eps)`, the
+/// variance over the frames or (`unbiased`) one fewer. A release's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Normalization {
+    pub eps: f64,
+    /// What `eps` is added to.
+    pub eps_on: EpsOn,
+    pub unbiased: bool,
+}
+
+/// What a normalization's `eps` is added to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpsOn {
+    /// The variance, inside the root (`Wav2Vec2FeatureExtractor`'s).
+    Variance,
+    /// The deviation, past the root (NeMo's `normalize_batch`).
+    Deviation,
+}
+
+/// Each band of `values` (`[bands][frames]` row-major) to zero mean and
+/// unit deviation over its frames, as `norm` states: a log-mel's
+/// [`Scale::Normalized`], and how a model normalizing the samples
+/// themselves (one band) hears them.
+pub fn normalize_bands(values: &mut [f32], frames: usize, norm: Normalization) {
+    let count = if norm.unbiased {
+        frames as f64 - 1.0
+    } else {
+        frames as f64
+    };
+    for band in values.chunks_exact_mut(frames.max(1)) {
+        let mean = band.iter().map(|&v| f64::from(v)).sum::<f64>() / frames as f64;
+        let var = band
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / count;
+        let var = if var.is_finite() { var } else { 0.0 };
+        let std = match norm.eps_on {
+            EpsOn::Variance => (var + norm.eps).sqrt(),
+            EpsOn::Deviation => var.sqrt() + norm.eps,
+        };
+        for v in band {
+            *v = ((f64::from(*v) - mean) / std) as f32;
+        }
+    }
 }
 
 fn hz_to_mel(f: f64) -> f64 {
@@ -188,31 +242,19 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
                 .sum();
             out[m * frames + t] = match spec.scale {
                 Scale::Peak => e.max(1e-10).log10() as f32,
-                Scale::Normalized => (e + 2f64.powi(-24)).ln() as f32,
+                Scale::Ln | Scale::Normalized(_) => (e + 2f64.powi(-24)).ln() as f32,
             };
         }
     }
     match spec.scale {
+        Scale::Ln => {}
         Scale::Peak => {
             let peak = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for v in &mut out {
                 *v = (v.max(peak - 8.0) + 4.0) / 4.0;
             }
         }
-        Scale::Normalized => {
-            for band in out.chunks_exact_mut(frames) {
-                let mean = band.iter().map(|&v| f64::from(v)).sum::<f64>() / frames as f64;
-                let var = band
-                    .iter()
-                    .map(|&v| (f64::from(v) - mean).powi(2))
-                    .sum::<f64>()
-                    / (frames as f64 - 1.0);
-                let std = if var.is_finite() { var.sqrt() } else { 0.0 } + 1e-5;
-                for v in band {
-                    *v = ((f64::from(*v) - mean) / std) as f32;
-                }
-            }
-        }
+        Scale::Normalized(norm) => normalize_bands(&mut out, frames, norm),
     }
     (out, frames)
 }
@@ -238,8 +280,75 @@ mod tests {
     fn mel_every_case() {
         a_tone_is_loudest_in_the_band_holding_its_pitch();
         a_normalized_band_has_zero_mean_and_unit_deviation();
+        a_nemo_log_mel_is_the_parakeet_extractors();
+        a_clip_of_samples_is_normalized_as_wav2vec2s_extractor();
     }
 
+    /// `ParakeetFeatureExtractor`'s figures (torch's STFT, 8 bands) of a
+    /// tenth of a second, two tones: by `ln`, and normalized.
+    #[test]
+    fn a_nemo_log_mel_is_the_parakeet_extractors() {
+        let clip: Vec<f32> = (0..1600)
+            .map(|i| (i as f32 * 0.3).sin() * 0.5 + 0.1 * (i as f32 * 0.013).sin())
+            .collect();
+        for (scale, want) in [
+            (Scale::Ln, [-5.2207, -15.5517, -14.482, -7.2314]),
+            (Scale::Normalized(NEMO), [2.7563, -0.5744, 0.2768, 2.3914]),
+        ] {
+            let spec = Spec {
+                mels: 8,
+                n_fft: 512,
+                window: 400,
+                symmetric: true,
+                preemphasis: Some(0.97),
+                edge: Edge::Zeros,
+                scale,
+                ..WHISPER
+            };
+            let (mel, frames) = log_mel(&clip, spec);
+            assert_eq!(frames, 10);
+            let got = [mel[0], mel[3 * 10 + 5], mel[7 * 10 + 9], mel[5 * 10]];
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 2e-3, "{scale:?}: {got:?} is not {want:?}");
+            }
+        }
+    }
+
+    /// NeMo's per-band normalization (`normalize_batch`).
+    const NEMO: Normalization = Normalization {
+        eps: 1e-5,
+        eps_on: EpsOn::Deviation,
+        unbiased: true,
+    };
+
+    /// `Wav2Vec2FeatureExtractor.zero_mean_unit_var_norm`'s figures,
+    /// `(x - mean) / sqrt(var + 1e-7)`: of a loud clip, and of one so quiet
+    /// that the 1e-7 holds it down.
+    // -0.707107 is the extractor's figure, not 1/√2 spelled short.
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn a_clip_of_samples_is_normalized_as_wav2vec2s_extractor() {
+        let wav2vec2 = Normalization {
+            eps: 1e-7,
+            eps_on: EpsOn::Variance,
+            unbiased: false,
+        };
+        for (clip, want) in [
+            (
+                &[0.1, -0.4, 0.25, 0.0, -0.05][..],
+                &[0.555889, -1.760314, 1.250749, 0.092648, -0.138972][..],
+            ),
+            (&[1e-4, -2e-4, 3e-4], &[0.088388, -0.707107, 0.618719]),
+        ] {
+            let mut x = clip.to_vec();
+            normalize_bands(&mut x, clip.len(), wav2vec2);
+            for (g, w) in x.iter().zip(want) {
+                assert!((g - w).abs() < 1e-5, "{x:?} is not {want:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_normalized_band_has_zero_mean_and_unit_deviation() {
         let spec = Spec {
             n_fft: 512,
@@ -247,7 +356,7 @@ mod tests {
             symmetric: true,
             preemphasis: Some(0.97),
             edge: Edge::Zeros,
-            scale: Scale::Normalized,
+            scale: Scale::Normalized(NEMO),
             mels: 128,
             ..WHISPER
         };
@@ -264,6 +373,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn a_tone_is_loudest_in_the_band_holding_its_pitch() {
         let tone: Vec<f32> = (0..WHISPER.rate as usize / 4)
             .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / WHISPER.rate as f32).sin())

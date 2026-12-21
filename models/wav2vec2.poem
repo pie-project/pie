@@ -160,7 +160,8 @@ def speech_encoder(c):
 
 def wav2vec2(c):
     """The Wav2Vec2 / WavLM model of dimensions `c`. A CTC head's character
-    vocabulary (`vocab.json`) is no tokenizer kind a spec states yet."""
+    vocabulary (`vocab.json`) is no tokenizer kind a spec states: its
+    spelling is the program's `meta.ctc`."""
     s = struct(
         frontend = feature_frontend(c),
         encoder = speech_encoder(c),
@@ -175,7 +176,28 @@ def wav2vec2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The clip's samples, normalized over it as Wav2Vec2FeatureExtractor
+    # does (`(x - mean) / sqrt(var + 1e-7)`), along the grid's depth, and
+    # the feature encoder's convolutions over them (unpadded); where it has
+    # a CTC head, the head's classes spelled by `c.spell`.
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "features": "samples",
+            "scale": "normalized",
+            "normalize": {"eps": 1e-7, "eps_on": "variance", "unbiased": False},
+            "grid": "depth",
+            "convs": [[k, st, 0] for k, st in zip(c.conv_kernels, c.conv_strides)],
+        },
+    }
+    if c.has_ctc_head:
+        meta["ctc"] = {"blank": c.blank, "spell": c.spell}
+    return program(s, forward, precisions = precisions, meta = meta)
+
+# The character vocabulary (`vocab.json`) of the English CTC heads, by id:
+# `<pad>` the blank, `<s>`, `</s>` and `<unk>` spelling nothing, `|` the word
+# break.
+LETTERS = ["", "", "", "", " ", "E", "T", "A", "O", "N", "I", "H", "S", "R", "D", "L", "U", "M", "W", "C", "F", "G", "Y", "P", "B", "V", "K", "'", "X", "J", "Q", "Z"]
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -199,6 +221,8 @@ SIZES = {
         max_rel_dist = 0.0,
         max_rel_pos = 0,
         has_ctc_head = True,
+        blank = 0,
+        spell = LETTERS,
         eps = 1e-5,
     ),
     # Wav2Vec2 large XLSR-53 (`facebook/wav2vec2-large-xlsr-53`): pre-LN, no CTC head.

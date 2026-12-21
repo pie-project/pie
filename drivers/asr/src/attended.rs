@@ -8,8 +8,9 @@
 //! prompt, its stops and languages — is the model's `meta`: `audio` and
 //! `transcribe`.
 
+use crate::ear::Ear;
 use crate::format::unsent;
-use crate::transcriber::{Heard, Lane, Sampling, after_convs, one};
+use crate::transcriber::{Heard, Lane, Sampling, one};
 use compat::seq2seq::{Attending, Pick, Readout};
 use inferlet::eta::prelude::*;
 use inferlet::media::Audio;
@@ -22,50 +23,6 @@ use std::collections::BTreeMap;
 pub struct Meta {
     pub audio: Ear,
     pub transcribe: Prompting,
-}
-
-/// How a clip reaches the encoder.
-#[derive(Clone, Debug, Deserialize)]
-pub struct Ear {
-    /// How a run of the clip lies in the stem's grid.
-    #[serde(default)]
-    pub grid: Grid,
-    /// The stem's convolutions over the frames, each `[kernel, stride,
-    /// padding]`.
-    pub convs: Vec<[usize; 3]>,
-    /// The frames one encoder pass hears, each window transcribed on its
-    /// own; the whole clip where unstated.
-    #[serde(default)]
-    pub chunk: Option<usize>,
-}
-
-/// How a run of `len` frames of `mels` bands lies in the stem's grid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Grid {
-    /// A picture of bands by frames, one channel: `[mels, len, 1]`.
-    #[default]
-    Bands,
-    /// A row of frames, the bands its channels: `[1, len, mels]`.
-    Channels,
-    /// The frames along the grid's depth, the bands its channels:
-    /// `[len, 1, 1, mels]`.
-    Depth,
-}
-
-impl Grid {
-    /// Whether a run lies frame by frame, each frame's bands together.
-    fn by_frame(self) -> bool {
-        self != Grid::Bands
-    }
-
-    fn shape(self, mels: u32, len: u32) -> Vec<u32> {
-        match self {
-            Grid::Bands => vec![mels, len, 1],
-            Grid::Channels => vec![1, len, mels],
-            Grid::Depth => vec![len, 1, 1, mels],
-        }
-    }
 }
 
 /// The decoder's prompt, and how it answers.
@@ -194,44 +151,10 @@ impl Attended {
         len: u32,
         pipe: &Pipeline,
     ) -> Result<(Vec<f32>, u32)> {
-        let ear = &self.meta.audio;
-        let x = match ear.grid.shape(clip.mels(), len)[..] {
-            [a, b, c] => Channel::seeded([a, b, c], dtype::f32),
-            [a, b, c, d] => Channel::seeded([a, b, c, d], dtype::f32),
-            _ => unreachable!("a grid is three or four axes"),
-        };
-        x.set_audio(clip, start, len, 1, ear.grid.by_frame())?;
-        let steps = after_convs(&ear.convs, len as usize) as u32;
-        if steps == 0 {
-            return Err(format!(
-                "the clip's {len} frames are fewer than the model's convolutions read"
-            ));
-        }
-        let features = self
-            .conv
-            .run(model::InputAxis::Voxel, "features", x, steps, pipe)
-            .await?;
-
-        let input = self
-            .encode
-            .input(model::InputAxis::Row)
-            .or_else(|_| self.encode.input(model::InputAxis::Voxel))?;
-        let width = input.width;
-        if features.len() != (steps * width) as usize {
-            return Err(format!(
-                "the stem writes {} values for {steps} rows the encoder reads {width} wide",
-                features.len()
-            ));
-        }
-        let x = match input.axis {
-            model::InputAxis::Voxel => Channel::from_shaped([1, steps, width], features.as_slice()),
-            _ => Channel::from_shaped([steps, width], features.as_slice()),
-        };
-        let hidden = self
-            .encode
-            .run(input.axis, "hidden", x, steps, pipe)
-            .await?;
-        Ok((hidden, steps))
+        self.meta
+            .audio
+            .hear(&self.conv, &self.encode, clip, start, len, pipe)
+            .await
     }
 
     /// The transcript of `clip`, its language by English name, in the
@@ -412,15 +335,9 @@ mod tests {
     #[test]
     fn a_window_of_thirty_seconds_is_heard_as_1500_rows() {
         let ear = whisper().audio;
-        assert_eq!(ear.grid, Grid::Channels);
+        assert_eq!(ear.grid, crate::ear::Grid::Channels);
         assert_eq!(ear.grid.shape(80, 3000), [1, 3000, 80]);
-        assert_eq!(after_convs(&ear.convs, 3000), 1500);
-        // Moonshine's stem over a second of samples.
-        assert_eq!(
-            after_convs(&[[127, 64, 0], [7, 3, 0], [3, 2, 0]], 16000),
-            40
-        );
-        assert_eq!(after_convs(&[[127, 64, 0]], 100), 0);
+        assert_eq!(crate::ear::after_convs(&ear.convs, 3000), 1500);
     }
 
     #[test]

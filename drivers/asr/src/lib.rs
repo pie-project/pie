@@ -4,9 +4,11 @@
 //! The request is read from its form where the body is ([`request`]); its
 //! file stays a slice of the body's blob, which the host decodes and hears
 //! as the model states (`audio.decode`). The model's program
-//! ([`transcriber`], found by its readings and its `meta`: a decoder over
-//! the encoder's rows, [`attended`], or a language model they are spoken
-//! into) writes the transcript, answered in the request's
+//! ([`transcriber`], found by its readings and its `meta`: a CTC head
+//! over the encoder's rows, [`ctc`], a
+//! decoder over them, [`attended`], or a language model they are spoken
+//! into; each through the stem [`ear`] states) writes the transcript,
+//! answered in the request's
 //! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
 //! only moves these between the request and the response.
 //!
@@ -16,6 +18,8 @@
 //! them).
 
 pub mod attended;
+pub mod ctc;
+pub mod ear;
 pub mod format;
 pub mod request;
 pub mod transcriber;
@@ -99,6 +103,8 @@ async fn answer(
         ));
     }
     let language = match &ask.language {
+        // A model told no language hears what it hears.
+        Some(_) if !program.takes_language() => None,
         None => None,
         Some(code) => Some(program.language(code).ok_or_else(|| {
             ApiError::openai(
