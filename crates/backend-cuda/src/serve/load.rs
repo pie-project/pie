@@ -2396,6 +2396,13 @@ impl Shell {
                      counted (name, laid, counted): {past:?}"
                 )));
             }
+            for (name, laid, counted) in walk_short_of_ledger(&walked.slabs, &ledger) {
+                tracing::info!(
+                    "slab `{name}`: the size-only walk laid {laid} bytes of the {counted} the \
+                     voxel fit's ledger counts at the fit's ceilings ({:.3}x)",
+                    laid as f64 / counted.max(1) as f64,
+                );
+            }
             tracing::info!(
                 "the voxel fit's ledger counts {} MiB of scratch; the walk laid {} MiB of it",
                 ledger.values().sum::<u64>() >> 20,

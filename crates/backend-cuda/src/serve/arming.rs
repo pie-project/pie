@@ -446,9 +446,31 @@ impl Shell {
     }
 
     fn size_arming_walk(&mut self, both: bool) -> Result<Option<crate::sizing::Footprint>> {
-        let targets = self
-            .lattice_targets()
-            .map_or_else(Vec::new, |lattice| lattice.targets);
+        let lattice = self.lattice_targets();
+        if self.voxels.is_some()
+            && let Some(lattice) = &lattice
+        {
+            // A voxel load's slabs are laid at the rows of the fires walked
+            // here: what a fire past the widest asks, no walk sized.
+            tracing::info!(
+                "size-only walk: {} fire(s), the widest {} rows, of a lattice whose top is {:?}; \
+                 {} key(s) no synthetic fire reaches{}",
+                lattice.targets.len(),
+                lattice
+                    .targets
+                    .iter()
+                    .map(|&(bucket, ..)| bucket)
+                    .max()
+                    .unwrap_or(0),
+                lattice.top,
+                lattice.unfireable.len(),
+                lattice
+                    .unfireable
+                    .first()
+                    .map_or_else(String::new, |first| format!(", e.g. {first}")),
+            );
+        }
+        let targets = lattice.map_or_else(Vec::new, |lattice| lattice.targets);
         if targets.is_empty() && self.voxels.is_none() {
             return Ok(None);
         }
