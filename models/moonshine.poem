@@ -226,6 +226,10 @@ def moonshine(c):
         "transcribe": {
             "prompt": ["<s>"],
             "stops": ["</s>"],
+            # Its release's generate, as its model card writes it:
+            # `token_limit_factor = 6.5 / sampling_rate`, `max_length =
+            # int(seq_lens * token_limit_factor)`, the prompt counted.
+            "cap": {"a_second": 6.5},
             "languages": {"en": {"token": "", "name": "English"}},
             "default_language": "en",
         },

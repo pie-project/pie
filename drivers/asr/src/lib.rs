@@ -13,12 +13,13 @@
 //! only moves these between the request and the response. A clip past the
 //! longest the model hears is heard a piece at a time ([`cut`]).
 //!
-//! The route's args: `max_tokens`, the most a transcript of a piece writes
-//! (by default 32, and 16 a second of audio); `chunks_a_pass`, the log-mel
+//! The route's args: `max_tokens`, the most a pass of a transcript writes
+//! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
 //! chunks one convolution pass takes (by default the model's
 //! `meta.audio.chunks_a_pass`, else 1).
 
 pub mod attended;
+pub mod cap;
 pub mod ctc;
 pub mod cut;
 pub mod ear;
@@ -59,12 +60,6 @@ pub fn task_of(path: &str) -> Result<Task, ApiError> {
                 "`{path}` is not served here: the asr driver serves /v1/audio/transcriptions and /v1/audio/translations"
             ), None).with_status(404))
     }
-}
-
-/// The most tokens a transcript of `seconds` of audio writes.
-pub fn max_tokens(args: &Args, seconds: f64) -> usize {
-    args.max_tokens
-        .unwrap_or(32 + (seconds * 16.0).ceil() as usize)
 }
 
 #[inferlet::driver]
@@ -143,7 +138,7 @@ async fn answer(
         if pieces.len() == 1 {
             let sampling = transcriber::Sampling {
                 temperature: ask.temperature,
-                max_tokens: max_tokens(args, duration),
+                max_tokens: args.max_tokens,
                 seed,
             };
             return program
@@ -159,7 +154,7 @@ async fn answer(
             let piece = clip.piece(span.start as u32, span.len() as u32)?;
             let sampling = transcriber::Sampling {
                 temperature: ask.temperature,
-                max_tokens: max_tokens(args, piece.seconds()),
+                max_tokens: args.max_tokens,
                 seed,
             };
             // A piece's transcript follows the last's past a space.
@@ -216,10 +211,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_transcript_writes_by_the_clip_unless_the_route_says() {
-        assert_eq!(max_tokens(&Args::default(), 10.0), 192);
+    fn a_route_states_its_args_by_name() {
+        assert_eq!(Args::default().max_tokens, None);
         let args: Args = serde_json::from_str(r#"{"max_tokens": 50}"#).unwrap();
-        assert_eq!(max_tokens(&args, 10.0), 50);
+        assert_eq!(args.max_tokens, Some(50));
         assert!(serde_json::from_str::<Args>(r#"{"max_token": 50}"#).is_err());
     }
 }
