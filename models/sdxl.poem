@@ -79,6 +79,9 @@ def sdxl(c, kv = dtype.bf16):
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
                 # (diffusers' `force_zeros_for_empty_prompt`)
                 "negative": "zeros",
             },

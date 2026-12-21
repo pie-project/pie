@@ -454,6 +454,9 @@ def flux2(c):
             "spatial_compression": 8,
             "temporal_compression": 1,
             "first_frames": 1,
+            # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+            # beside the unconditional where `guidance` is past 1)
+            "guidance": "embedded" if c.guidance_embeds else "cfg",
         },
         # A reference picture is read under a megapixel, Lanczos-shrunk
         # with its sides floored, its centre cut to the 16 pixels a

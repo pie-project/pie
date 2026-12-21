@@ -54,6 +54,19 @@ pub struct LatentSpace {
     /// What the denoiser reads unconditioned under guidance is zeros where
     /// a prompt's inputs go (`negative = "zeros"`), not the empty prompt's.
     pub zero_negative: bool,
+    /// How the denoiser is guided (`guidance`), where the space states it.
+    pub guidance: Option<Guidance>,
+}
+
+/// How a latent space's denoiser is guided (`latent.guidance`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guidance {
+    /// It reads the request's `guidance` as an input of its own
+    /// (`"embedded"`): one pass a step, never beside an unconditional.
+    Embedded,
+    /// Free of a classifier (`"cfg"`): where `guidance` is past 1, each
+    /// step denoises beside the unconditional and mixes the two.
+    Cfg,
 }
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
@@ -247,12 +260,13 @@ impl BlockDrafter {
 impl LatentSpace {
     /// The latent space `meta` states (`latent`: `channels`,
     /// `spatial_compression`, `temporal_compression`, `first_frames`, and
-    /// `context` where it is `"causal"`, `negative` where it is `"zeros"`),
-    /// where it states one.
+    /// `context` where it is `"causal"`, `negative` where it is `"zeros"`,
+    /// and `guidance`, `"embedded"` or `"cfg"`), where it states one.
     ///
     /// # Errors
     ///
-    /// A `negative` other than `"zeros"`.
+    /// A `negative` other than `"zeros"`; a `guidance` neither `"embedded"`
+    /// nor `"cfg"`.
     pub fn of(meta: &Value) -> Result<Option<LatentSpace>, String> {
         let Some(latent) = meta.get("latent") else {
             return Ok(None);
@@ -280,6 +294,17 @@ impl LatentSpace {
                 ));
             }
         };
+        let guidance = match latent.get("guidance") {
+            None => None,
+            Some(Value::String(said)) if said == "embedded" => Some(Guidance::Embedded),
+            Some(Value::String(said)) if said == "cfg" => Some(Guidance::Cfg),
+            Some(said) => {
+                return Err(format!(
+                    "the model's `latent.guidance` is `embedded` or `cfg` where it states one, \
+                     not {said}"
+                ));
+            }
+        };
         Ok(Some(LatentSpace {
             channels,
             spatial_compression,
@@ -287,6 +312,7 @@ impl LatentSpace {
             first_frames,
             causal_context: latent.get("context").and_then(Value::as_str) == Some("causal"),
             zero_negative,
+            guidance,
         }))
     }
 }

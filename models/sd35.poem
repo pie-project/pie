@@ -15,7 +15,7 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -299,6 +299,9 @@ def sd35(c, kv = dtype.bf16):
             "spatial_compression": 8,
             "temporal_compression": 1,
             "first_frames": 1,
+            # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+            # beside the unconditional where `guidance` is past 1)
+            "guidance": "cfg",
         },
     }
     if reads_text:
@@ -319,7 +322,7 @@ def sd35(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = meta,
+        meta = published(c, meta),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -430,11 +433,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"large": "plain", "medium": "plain"}
+
 def config(size = "large", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides)
+    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "large", kv_dtype = None, **overrides):
     """Stable Diffusion 3.5 of the size `size` names (`SIZES`), its text encoders' kv rows

@@ -515,6 +515,9 @@ def wan2(c):
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": 4,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
                 # What the release's pipeline exports a clip at.
                 "fps": 16,
             },

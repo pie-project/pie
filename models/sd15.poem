@@ -58,6 +58,9 @@ def sd15(c, kv = None):
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
             },
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},

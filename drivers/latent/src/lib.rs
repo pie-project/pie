@@ -16,13 +16,14 @@
 //! `i` seeded `seed + i`; its group the prompt's lane, the latent's, and a
 //! `reference` lane a picture), the VAE's decode, and each picture back as
 //! a PNG. An edit that names no `size` is the size of its first picture as
-//! the model reads it. A denoiser that reads no `guidance` is guided free of
-//! a classifier where the request's `guidance` is past 1: each picture
-//! denoised beside the empty prompt (zeros where a prompt's inputs go, where
-//! its latent space says `negative = "zeros"`). A denoiser reading
-//! `image_size` reads the picture's `[height, width]` in pixels. With
-//! `trace: true` the reply carries what was handed the host ([`Trace`]),
-//! recorded as text-to-media records it.
+//! the model reads it. A denoiser whose latent space states
+//! `guidance = "cfg"` is guided free of a classifier where the request's
+//! `guidance` is past 1 (one that states `"embedded"` reads `guidance`
+//! itself): each picture denoised beside the empty prompt (zeros where a
+//! prompt's inputs go, where its latent space says `negative = "zeros"`).
+//! A denoiser reading `image_size` reads the picture's `[height, width]`
+//! in pixels. With `trace: true` the reply carries what was handed the
+//! host ([`Trace`]), recorded as text-to-media records it.
 
 use std::collections::BTreeMap;
 
@@ -414,10 +415,11 @@ async fn generate(
         return Err("`denoise` reads no `context`".into());
     }
     let guidance = req.guidance.unwrap_or(1.0);
-    let distilled = [&context, &latents]
-        .iter()
-        .any(|lane| lane.inputs.iter().any(|i| i.name == "guidance"));
-    let cfg = !distilled && guidance > 1.0;
+    let cfg = match space.guidance {
+        Some(model::Guidance::Embedded) => false,
+        Some(model::Guidance::Cfg) => guidance > 1.0,
+        None => return Err("this model states no `latent.guidance` (`embedded` or `cfg`)".into()),
+    };
     let mut streams = vec![
         sampler::Stream {
             name: "context".into(),
@@ -590,6 +592,7 @@ mod tests {
             first_frames: 1,
             causal_context: false,
             zero_negative: false,
+            guidance: None,
         };
         // Wan's clip; a joint model's clip with its sound; Stable Audio's
         // waveform (2048 samples a latent frame, no space); a picture.

@@ -500,7 +500,11 @@ pub async fn generate(
         .or(stated_steps)
         .ok_or_else(images::steps_required)?;
     let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
-    let cfg = guidance != 1.0;
+    let cfg = match space.guidance {
+        Some(model::Guidance::Embedded) => false,
+        Some(model::Guidance::Cfg) => guidance != 1.0,
+        None => return Err("this model states no `latent.guidance` (`embedded` or `cfg`)".into()),
+    };
     let sched = SamplingSchedule::of_model(steps, cells).await?;
 
     // The denoiser's streams that bind inputs, those it conditions on first;

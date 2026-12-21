@@ -104,9 +104,9 @@ pub mod vocoder;
 
 pub mod model {
     pub use crate::meta::{
-        AudioSpace, BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind,
-        Solver, StreamShift, TextPad, audio, conditions, draft_block, draft_depth, latent,
-        meta_value, schedule, solver, text_max_tokens, text_pad,
+        AudioSpace, BlockDrafter, Condition, Encoding, Guidance, LatentSpace, ScheduleFact,
+        ScheduleKind, Solver, StreamShift, TextPad, audio, conditions, draft_block, draft_depth,
+        latent, meta_value, schedule, solver, text_max_tokens, text_pad,
     };
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,
