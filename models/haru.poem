@@ -237,6 +237,10 @@ def convnext_block(dim, eps):
 def audio_codec(c):
     a = c.audio
     shape7 = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    # The samples a latent frame spans: its strides' product.
+    hop = 1
+    for st in a.strides:
+        hop *= st
     dec_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
     dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, dtype.bf16, bias = dtype.f32, causal = True) for i, st in enumerate(a.strides)]
     enc_dims = list(reversed(a.codec_dims))
@@ -256,7 +260,8 @@ def audio_codec(c):
 
     def forward(s, dec_arm, enc_arm):
         dgrid = dec_arm.grid()
-        h = s.dec_stem(dec_arm.input("latents", dtype.bf16, "voxel", a.latent_dim), dgrid, shape7)[0]
+        # A lane's fire is one frame: a latent, `hop` samples.
+        h = s.dec_stem(dec_arm.input("latents", dtype.bf16, "voxel", a.latent_dim, rows = most(1)), dgrid, shape7)[0]
         for i, stage in enumerate(s.dec_stages):
             for blk in stage:
                 h = blk(h, dgrid)
@@ -265,7 +270,7 @@ def audio_codec(c):
         output("waveform", s.dec_head(h, dgrid, shape7)[0], grid = dgrid)
 
         egrid = enc_arm.grid()
-        eh = s.enc_stem(enc_arm.input("waveform", dtype.bf16, "voxel", 1), egrid, shape7)[0]
+        eh = s.enc_stem(enc_arm.input("waveform", dtype.bf16, "voxel", 1, rows = most(hop)), egrid, shape7)[0]
         for i, stage in enumerate(s.enc_stages):
             for blk in stage:
                 eh = blk(eh, egrid)

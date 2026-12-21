@@ -26,9 +26,12 @@ def sdxl(c, kv = dtype.bf16):
     for ch, depth in zip(c.channels, c.transformer_depths):
         if depth > 0 and ch % c.head_dim != 0:
             fail("UNet CrossAttn channel {} not divisible by head_dim {}".format(ch, c.head_dim))
+    # A lane's fire reads one picture's latents, its side at most `largest`
+    # pixels, 8 to a latent.
+    latents = (c.largest // 8) * (c.largest // 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in),
+        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents),
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -55,7 +58,7 @@ def sdxl(c, kv = dtype.bf16):
             with_proj = True,
             readout = "split",
         ),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
@@ -101,6 +104,8 @@ SIZES = {
     # with the 4-channel AutoencoderKL VAE.
     "base_1p0": struct(
         layers = 32,
+        # The widest picture's side it serves, in pixels.
+        largest = 1024,
         vocab = 49408,
         dim = 1280,
         heads = 20,
