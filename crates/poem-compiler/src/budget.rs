@@ -394,6 +394,12 @@ pub fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64) -> f64 {
 /// tokens' working set hides, it grows about linearly in the ceiling: two
 /// probes aim, and a few steps settle.
 pub fn voxels_within(room: u64, floor: u32, bytes_at: impl Fn(u32) -> u64) -> u32 {
+    // The rows `left` bytes hold at `slope` bytes a `probe` rows, the
+    // fraction kept: a slope past what is left still aims part of a probe.
+    let aimed = |left: u64, slope: u64, probe: u32| -> u64 {
+        u64::try_from(u128::from(left) * u128::from(probe) / u128::from(slope.max(1)))
+            .unwrap_or(u64::MAX)
+    };
     let floor = floor.max(1);
     let mut probe = floor.max(1 << 12);
     let mut voxels = loop {
@@ -401,14 +407,14 @@ pub fn voxels_within(room: u64, floor: u32, bytes_at: impl Fn(u32) -> u64) -> u3
         if high > room || probe >= 1 << 30 {
             break match high.checked_sub(low) {
                 Some(slope) if slope > 0 && room > low => {
-                    let more = ((room - low) / slope).saturating_mul(u64::from(probe));
-                    u32::try_from(u64::from(probe).saturating_add(more)).unwrap_or(u32::MAX)
+                    u32::try_from(u64::from(probe).saturating_add(aimed(room - low, slope, probe)))
+                        .unwrap_or(u32::MAX)
                 }
                 _ => probe,
             };
         }
         if high > low {
-            let more = ((room - high) / (high - low)).saturating_mul(u64::from(probe));
+            let more = aimed(room - high, high - low, probe);
             break u32::try_from((u64::from(probe) * 2).saturating_add(more)).unwrap_or(u32::MAX);
         }
         probe *= 2;
