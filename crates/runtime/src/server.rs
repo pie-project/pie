@@ -279,6 +279,9 @@ struct Session {
     /// processes merely attached to are another session's and only detach.
     pub(super) launched_processes: HashSet<ProcessId>,
     pub(super) file_waiters: HashMap<ProcessId, tokio::sync::oneshot::Sender<Bytes>>,
+    /// Files the client sent a process before it asked for one, in order:
+    /// a client streaming to a process cannot know when it next listens.
+    pub(super) pending_files: HashMap<ProcessId, VecDeque<Bytes>>,
     pub(super) handles: crate::handle::Table,
     /// Frames naming a lent handle, or a handle an earlier frame here names,
     /// in order: each handle's frames run as sent, once it lands.
@@ -308,6 +311,7 @@ impl Session {
             attached_processes: Vec::new(),
             launched_processes: HashSet::new(),
             file_waiters: HashMap::new(),
+            pending_files: HashMap::new(),
             handles,
             waiting: VecDeque::new(),
             serving: Arc::default(),
@@ -395,6 +399,11 @@ impl ServiceHandler for Session {
                 event,
                 value,
             } => {
+                // Its end: no file it was sent will be asked for.
+                if event == "return" || event == "error" {
+                    self.pending_files.remove(&process_id);
+                    self.file_waiters.remove(&process_id);
+                }
                 self.send_process_event(process_id, &event, value).await;
             }
             SessionMessage::File {
@@ -405,7 +414,18 @@ impl ServiceHandler for Session {
                 self.send_file_download(process_id, data, name).await;
             }
             SessionMessage::ReceiveFile { process_id, sender } => {
-                self.file_waiters.insert(process_id, sender);
+                match self
+                    .pending_files
+                    .get_mut(&process_id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    Some(file) => {
+                        let _ = sender.send(file);
+                    }
+                    None => {
+                        self.file_waiters.insert(process_id, sender);
+                    }
+                }
             }
         }
     }
@@ -701,6 +721,44 @@ mod tests {
             .unwrap();
         std::mem::forget(lease);
         (session, rx)
+    }
+
+    /// A client streaming files to a process cannot know when it next
+    /// listens: what comes before it asks waits, in order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_sent_before_the_process_listens_waits_for_it() {
+        let (tx, _rx) = mpsc::channel(8);
+        let state = Arc::new(ServerState {
+            next_client_id: AtomicU32::new(1),
+            max_upload_bytes: 1024,
+            allow_upload: true,
+            allow_weight_reload: false,
+        });
+        let mut session = Session::new_inproc(9, state, tx, "acme".into(), "al".into());
+        let process = uuid::Uuid::new_v4();
+        session.attached_processes.push(process);
+        for data in [b"one".to_vec(), b"two".to_vec()] {
+            session
+                .handle(SessionMessage::ClientRequest(ClientMessage::TransferFile {
+                    process_id: process.to_string(),
+                    file_hash: blake3::hash(&data).to_hex().to_string(),
+                    chunk_index: 0,
+                    total_chunks: 1,
+                    chunk_data: data,
+                }))
+                .await;
+        }
+        for want in [&b"one"[..], b"two"] {
+            let (sender, got) = tokio::sync::oneshot::channel();
+            session
+                .handle(SessionMessage::ReceiveFile {
+                    process_id: process,
+                    sender,
+                })
+                .await;
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), got).await;
+            assert_eq!(&got.expect("the file waited").unwrap()[..], want);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
