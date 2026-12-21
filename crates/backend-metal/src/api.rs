@@ -107,6 +107,8 @@ pub struct Metal {
     /// This rank of its tensor-parallel group and the group's ranks: the
     /// share of each cut weight the load lands.
     tp: (u32, u32),
+    /// This model's work crosses shards within a replica.
+    split: bool,
     /// This shard reads rows out to the lanes' guests: the last pipeline
     /// stage's (or the only one's) first tensor-parallel rank. A stage ahead
     /// hands its hidden state on, and the other ranks of a TP group compute
@@ -168,6 +170,7 @@ impl Metal {
             #[cfg(target_vendor = "apple")]
             tp_boot: None,
             tp: (0, 1),
+            split: false,
             reads_out: true,
         }
     }
@@ -831,6 +834,7 @@ impl Engine for Metal {
         self.overlay_root = overlay_root;
         self.reads_out = coord.pp_stage + 1 >= coord.pp_size.max(1) && coord.tp_rank == 0;
         self.tp = (coord.tp_rank, coord.tp_size.max(1));
+        self.split = coord.pp_size > 1 || coord.tp_size > 1 || coord.ep_size > 1;
         if let Some(shell) = self.shell.as_mut() {
             shell.set_overlay_root(overlay_root);
         }
@@ -1062,7 +1066,8 @@ impl Engine for Metal {
                     top: self.boot.top(),
                     measure: self.boot.measure,
                 };
-                let prepared = Shell::prepare_with(boot, Some(load_memory)).map_err(fault)?;
+                let prepared =
+                    Shell::prepare_with(boot, Some(load_memory), self.split).map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
