@@ -750,6 +750,10 @@ pub struct Run<'c> {
     /// seated `Dim::Readouts` probe value whose row count sets the readout span.
     readout_rowed: (&'c [bool], Option<ValueId>),
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a class window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -849,6 +853,7 @@ impl<'c> Run<'c> {
             tapping: None,
             expert: &[],
             readout_rowed: (&[], None),
+            packing_rowed: &[],
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -948,6 +953,12 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn readout_rowed(mut self, held: (&'c [bool], Option<ValueId>)) -> Self {
         self.readout_rowed = held;
+        self
+    }
+
+    #[must_use]
+    pub fn packing_rowed(mut self, held: &'c [bool]) -> Self {
+        self.packing_rowed = held;
         self
     }
 
@@ -2100,18 +2111,11 @@ impl<'c> Run<'c> {
         // A selection's packing tables are indexed by group, or by the
         // selection's own lanes in packing order, never by the fire's lanes:
         // a class window's lane offset does not slice them (as the kv
-        // indptr it shares a shape with is sliced).
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices
-                        | GeomKind::GroupOfLane
-                        | GeomKind::GroupIndptr { .. }
-                        | GeomKind::LaneIndptr { .. },
-                    ..
-                })
-        ) {
+        // indptr it shares a shape with is sliced), nor what is made of them
+        // alone, row for row (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return handle;
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {

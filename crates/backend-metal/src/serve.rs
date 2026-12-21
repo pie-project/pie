@@ -343,6 +343,9 @@ pub struct Shell {
     trace: Trace,
     /// Per value of `trace`, the nodes that read it.
     readers: crate::run::Readers,
+    /// Per value of `trace`: a selection's packing table, or made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     compiled: CompiledModel,
     budgets: Budgets,
     /// The Neural Engine's share of the dense MLPs, when this load has one.
@@ -2531,6 +2534,7 @@ impl PreparedLoad<'_> {
             },
             handles,
             readers: crate::run::Readers::new(&boot.trace.values, &boot.trace.nodes),
+            packing_rowed: poem_ir::packing_rowed(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,

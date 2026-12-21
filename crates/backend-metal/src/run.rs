@@ -412,6 +412,10 @@ pub struct Run<'c> {
     /// Per value, the nodes that read it.
     readers: &'c Readers,
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The register tile's input table the precast room holds, if one does.
     table: std::cell::Cell<Option<Laid>>,
 
@@ -640,6 +644,7 @@ impl<'c> Run<'c> {
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
             readers,
+            packing_rowed: &[],
             table: std::cell::Cell::new(None),
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
@@ -1882,6 +1887,14 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// The packing tables of the trace, and what is made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub(crate) fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.packing_rowed = rowed;
+        self
+    }
+
     /// The compiled regions the walk's place indexes.
     #[must_use]
     pub(crate) fn with_regions(mut self, regions: &'c [poem_compiler::Region]) -> Self {
@@ -2167,14 +2180,13 @@ impl<'c> Run<'c> {
         if self.window()?.gathered.is_some() {
             return self.compacted(id, handle);
         }
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return Ok(handle);
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {

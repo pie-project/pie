@@ -220,6 +220,10 @@ pub struct Run<'c> {
     /// rows (`crate::rows`), and a readout-rowed value telling them.
     readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: std::sync::Arc<Vec<bool>>,
+
     /// Index selections that list every key their rows see, and the ratio
     /// they were ranked at: the index pool's page bound holds no more keys
     /// than the budget, so `attn.index_topk` answers each row all of them,
@@ -299,6 +303,7 @@ impl<'c> Run<'c> {
             probed: std::cell::RefCell::new(Vec::new()),
             head_norms: Vec::new(),
             readout_rowed: (std::sync::Arc::new(Vec::new()), None),
+            packing_rowed: std::sync::Arc::new(Vec::new()),
             full_selections: Vec::new(),
             appended: Vec::new(),
             group_routes: Vec::new(),
@@ -537,6 +542,14 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// Leaves whole a selection's packing tables, and what is made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub fn with_packing_rowed(mut self, rowed: &std::sync::Arc<Vec<bool>>) -> Self {
+        self.packing_rowed = std::sync::Arc::clone(rowed);
+        self
+    }
+
     /// Hands the walk this fire's recurrent seat, when a lane buffers.
     #[must_use]
     pub fn with_rs(mut self, rs: Option<std::rc::Rc<crate::rs::Seat>>) -> Self {
@@ -696,14 +709,13 @@ impl<'c> Run<'c> {
 
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
         let at = id.0 as usize;
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return handle;
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
