@@ -553,6 +553,7 @@ pub async fn generate(
             guidance,
             cfg,
             constants: Vec::new(),
+            zeroed: Vec::new(),
         },
     )
     .await?;

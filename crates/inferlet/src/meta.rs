@@ -51,6 +51,9 @@ pub struct LatentSpace {
     /// them, the latents every row of their group (`context = "causal"`);
     /// else every row attends its group.
     pub causal_context: bool,
+    /// What the denoiser reads unconditioned under guidance is zeros where
+    /// a prompt's inputs go (`negative = "zeros"`), not the empty prompt's.
+    pub zero_negative: bool,
 }
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
@@ -244,17 +247,47 @@ impl BlockDrafter {
 impl LatentSpace {
     /// The latent space `meta` states (`latent`: `channels`,
     /// `spatial_compression`, `temporal_compression`, `first_frames`, and
-    /// `context` where it is `"causal"`), where it states one.
-    #[must_use]
-    pub fn of(meta: &Value) -> Option<LatentSpace> {
-        let latent = meta.get("latent")?;
-        Some(LatentSpace {
-            channels: int(latent.get("channels"))?,
-            spatial_compression: int(latent.get("spatial_compression"))?,
-            temporal_compression: int(latent.get("temporal_compression"))?,
-            first_frames: int(latent.get("first_frames"))?,
+    /// `context` where it is `"causal"`, `negative` where it is `"zeros"`),
+    /// where it states one.
+    ///
+    /// # Errors
+    ///
+    /// A `negative` other than `"zeros"`.
+    pub fn of(meta: &Value) -> Result<Option<LatentSpace>, String> {
+        let Some(latent) = meta.get("latent") else {
+            return Ok(None);
+        };
+        let (
+            Some(channels),
+            Some(spatial_compression),
+            Some(temporal_compression),
+            Some(first_frames),
+        ) = (
+            int(latent.get("channels")),
+            int(latent.get("spatial_compression")),
+            int(latent.get("temporal_compression")),
+            int(latent.get("first_frames")),
+        )
+        else {
+            return Ok(None);
+        };
+        let zero_negative = match latent.get("negative") {
+            None => false,
+            Some(Value::String(said)) if said == "zeros" => true,
+            Some(said) => {
+                return Err(format!(
+                    "the model's `latent.negative` is `zeros` where it states one, not {said}"
+                ));
+            }
+        };
+        Ok(Some(LatentSpace {
+            channels,
+            spatial_compression,
+            temporal_compression,
+            first_frames,
             causal_context: latent.get("context").and_then(Value::as_str) == Some("causal"),
-        })
+            zero_negative,
+        }))
     }
 }
 
@@ -413,9 +446,10 @@ pub fn draft_block() -> Result<Option<BlockDrafter>, String> {
 ///
 /// # Errors
 ///
-/// The model's meta does not read ([`meta_value`]).
+/// The model's meta does not read ([`meta_value`]), or its latent space
+/// states a fact this does not read ([`LatentSpace::of`]).
 pub fn latent() -> Result<Option<LatentSpace>, String> {
-    Ok(LatentSpace::of(&meta_value()?))
+    LatentSpace::of(&meta_value()?)
 }
 
 /// The waveform the bound model's latent decodes to, where it states one.

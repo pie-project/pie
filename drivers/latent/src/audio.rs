@@ -194,6 +194,7 @@ pub async fn generate(
                 ("seconds_start", req.seconds_start),
                 ("seconds_total", req.seconds_start + req.seconds),
             ],
+            zeroed: Vec::new(),
         },
     )
     .await?;

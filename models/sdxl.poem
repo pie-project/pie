@@ -79,6 +79,8 @@ def sdxl(c, kv = dtype.bf16):
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (diffusers' `force_zeros_for_empty_prompt`)
+                "negative": "zeros",
             },
             "conditions": [
                 {"input": "context", "blocks": [[

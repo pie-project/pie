@@ -18,10 +18,13 @@
 //! a PNG. An edit that names no `size` is the size of its first picture as
 //! the model reads it. A denoiser that reads no `guidance` is guided free of
 //! a classifier where the request's `guidance` is past 1: each picture
-//! denoised beside the empty prompt. A denoiser reading `image_size` reads
-//! the picture's `[height, width]` in pixels. With `trace: true` the reply
-//! carries what was handed the host ([`Trace`]), recorded as text-to-media
-//! records it.
+//! denoised beside the empty prompt (zeros where a prompt's inputs go, where
+//! its latent space says `negative = "zeros"`). A denoiser reading
+//! `image_size` reads the picture's `[height, width]` in pixels. With
+//! `trace: true` the reply carries what was handed the host ([`Trace`]),
+//! recorded as text-to-media records it.
+
+use std::collections::BTreeMap;
 
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
@@ -437,11 +440,25 @@ async fn generate(
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
     // (each picture's prompt, and the empty prompt, its unconditional,
-    // beside it under guidance)
+    // beside it under guidance where the model reads it so; zeros where it
+    // reads those, in the shape of what the prompt makes)
+    let zeros = cfg && space.zero_negative;
     let texts: Vec<&str> = (0..images)
-        .flat_map(|_| std::iter::once(req.prompt.as_str()).chain(cfg.then_some("")))
+        .flat_map(|_| std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some("")))
         .collect();
     let mut made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let mut zeroed = Vec::new();
+    if zeros {
+        made = (made.into_iter())
+            .flat_map(|cond| {
+                let uncond: BTreeMap<String, Channel> = (cond.iter())
+                    .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
+                    .collect();
+                zeroed.extend(uncond.values().copied());
+                [cond, uncond]
+            })
+            .collect();
+    }
     // (the picture's `[height, width]`, where the denoiser reads it)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
     for inputs in &mut made {
@@ -495,6 +512,7 @@ async fn generate(
             guidance,
             cfg,
             constants: Vec::new(),
+            zeroed,
         },
     )
     .await?;
@@ -571,6 +589,7 @@ mod tests {
             temporal_compression: temporal,
             first_frames: 1,
             causal_context: false,
+            zero_negative: false,
         };
         // Wan's clip; a joint model's clip with its sound; Stable Audio's
         // waveform (2048 samples a latent frame, no space); a picture.

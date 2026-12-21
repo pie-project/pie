@@ -216,6 +216,9 @@ pub struct Denoise<'a> {
     pub guidance: f32,
     pub cfg: bool,
     pub constants: Vec<(&'static str, f32)>,
+    /// Channels of `made` the loop's prologue fills with zeros (a negative
+    /// a model reads as zeros where a prompt's inputs go).
+    pub zeroed: Vec<Channel>,
 }
 
 /// What a loop leaves: each item's samples, a stream's latent at its index
@@ -457,9 +460,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         .collect();
     let model_ts = grids[0].ts;
 
-    let (seeded, grids_pro) = (samples.clone(), grids.clone());
+    let (seeded, grids_pro, zeroed) = (samples.clone(), grids.clone(), d.zeroed.clone());
     let prologue = move || {
         let zero = Tensor::constant([0u32]);
+        for ch in &zeroed {
+            ch.put(broadcast(Tensor::constant([0f32]), ch.shape()));
+        }
         for sample in &seeded {
             let key = scatter_set(
                 seeds[sample.item as usize].read(),
