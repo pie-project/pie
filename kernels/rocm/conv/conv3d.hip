@@ -78,21 +78,29 @@ __device__ __forceinline__ OutRow out_row(const ConvGeom& g, const int* __restri
 __device__ __forceinline__ int tap_row(const ConvGeom& g, const OutRow& r, int it, int ih, int iw, bool has_cache,
                                        bool& from_cache) {
     from_cache = false;
-    const int hi = r.o.h * g.sh - g.ph + ih;
-    const int wi = r.o.w * g.sw - g.pw + iw;
-    if (hi < 0 || hi >= r.in.h || wi < 0 || wi >= r.in.w) return -1;
+    int hi = r.o.h * g.sh - g.ph + ih;
+    int wi = r.o.w * g.sw - g.pw + iw;
+    // Past a spatial edge: the edge voxel where the axis replicates.
+    if (hi < 0 || hi >= r.in.h) {
+        if (!(g.replicate & 2)) return -1;
+        hi = min(max(hi, 0), r.in.h - 1);
+    }
+    if (wi < 0 || wi >= r.in.w) {
+        if (!(g.replicate & 4)) return -1;
+        wi = min(max(wi, 0), r.in.w - 1);
+    }
     int ti = r.o.t * g.st - g.pt + it;
     if (ti < 0) {
         if (g.causal && has_cache) {
             from_cache = true;
             return r.cache_base + ((ti + g.pt) * r.in.h + hi) * r.in.w + wi;
         }
-        if (!g.replicate) return -1;
+        if (!(g.replicate & 1)) return -1;
         ti = 0;
     }
     if (ti >= r.in.t) {
         // A causal convolution reads no frame past the clip's last.
-        if (g.causal || !g.replicate) return -1;
+        if (g.causal || !(g.replicate & 1)) return -1;
         ti = r.in.t - 1;
     }
     return ravel(r.in, ti, hi, wi);

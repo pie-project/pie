@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, Tiling, TimePad};
+use poem_ir::{Conv, GridRule, PadMode, ParamLayout, RowAxis, Tiling};
 
 fn grid_ty() -> Ty {
     Ty::Tensor {
@@ -53,7 +53,7 @@ pub struct ConvShape {
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [PadMode; 3],
     pub dilation: [u32; 3],
     pub depthwise: bool,
 }
@@ -67,7 +67,7 @@ impl ConvShape {
             pad: [0, pad[0], pad[1]],
             pad_back: [0, pad[0], pad[1]],
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [PadMode::Zero; 3],
             dilation: [1, 1, 1],
             depthwise: false,
         }
@@ -81,7 +81,7 @@ impl ConvShape {
             pad,
             pad_back: pad,
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [PadMode::Zero; 3],
             dilation: [1, 1, 1],
             depthwise: false,
         }
@@ -126,11 +126,19 @@ impl ConvShape {
     }
 
     #[must_use]
-    pub const fn causal(mut self, time_pad: TimePad) -> ConvShape {
+    pub const fn causal(mut self, time_pad: PadMode) -> ConvShape {
         self.causal_t = true;
         self.pad[0] = (self.k[0] - 1) * self.dilation[0];
         self.pad_back[0] = 0;
-        self.time_pad = time_pad;
+        self.pad_mode[0] = time_pad;
+        self
+    }
+
+    /// Height and width read `mode` past their edges.
+    #[must_use]
+    pub const fn space_pad(mut self, mode: PadMode) -> ConvShape {
+        self.pad_mode[1] = mode;
+        self.pad_mode[2] = mode;
         self
     }
 
@@ -138,11 +146,11 @@ impl ConvShape {
     /// strided SEANet/Mimi downsampling convs), keeping `causal_t = true` so
     /// cross-fire frame caches remain active.
     #[must_use]
-    pub const fn causal_pad(mut self, front: u32, time_pad: TimePad) -> ConvShape {
+    pub const fn causal_pad(mut self, front: u32, time_pad: PadMode) -> ConvShape {
         self.causal_t = true;
         self.pad[0] = front;
         self.pad_back[0] = 0;
-        self.time_pad = time_pad;
+        self.pad_mode[0] = time_pad;
         self
     }
 
@@ -254,7 +262,7 @@ pub fn conv3d(
             pad: conv.pad,
             pad_back: conv.pad_back,
             causal_t: conv.causal_t,
-            time_pad: conv.time_pad,
+            pad_mode: conv.pad_mode,
             dilation: conv.dilation,
             depthwise: conv.depthwise,
             cache,

@@ -1,7 +1,7 @@
 use crate::kernels_cuda::conv;
 use crate::kernels_cuda::tensor::Tensor;
 use poem_exec::{DispatchConv, KernelError};
-use poem_ir::{Conv, GridRule, TimePad};
+use poem_ir::{Conv, GridRule};
 
 use crate::run::Run;
 
@@ -181,7 +181,7 @@ impl Run<'_> {
                 pad,
                 pad_back,
                 causal_t,
-                time_pad,
+                pad_mode,
                 dilation,
                 depthwise,
                 cache,
@@ -222,7 +222,7 @@ impl Run<'_> {
                             poem_ir::BoundAttr::U32(pad[1]),
                             poem_ir::BoundAttr::U32(pad[2]),
                             poem_ir::BoundAttr::Bool(*causal_t),
-                            poem_ir::BoundAttr::Bool(matches!(time_pad, TimePad::Replicate)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
                             poem_ir::BoundAttr::U32(dilation[0]),
                             poem_ir::BoundAttr::U32(dilation[1]),
                             poem_ir::BoundAttr::U32(dilation[2]),
@@ -256,10 +256,7 @@ impl Run<'_> {
                     pad: *pad,
                     pad_back: *pad_back,
                     causal_t: *causal_t,
-                    time_pad: match time_pad {
-                        TimePad::Zero => conv::TimePad::Zero,
-                        TimePad::Replicate => conv::TimePad::Replicate,
-                    },
+                    pad_mode: *pad_mode,
                     #[cfg(not(feature = "rocm"))]
                     dilation: *dilation,
                     #[cfg(not(feature = "rocm"))]

@@ -9,19 +9,9 @@ use crate::kernels_cuda::attn::fa2;
 use crate::kernels_cuda::attn::paged;
 use crate::kernels_cuda::attn::{self, index, mla, plan, selected};
 use poem_exec::{DispatchAttn, KernelError};
-#[cfg(feature = "device")]
-use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operation, StructKind};
 
 use crate::run::{Run, StructSlot};
-
-#[cfg(feature = "rocm")]
-fn segment(segment: VoxelSegment) -> voxel::Segment {
-    match segment {
-        VoxelSegment::Clip => voxel::Segment::Lane,
-        VoxelSegment::Frames(n) => voxel::Segment::Frames(n),
-    }
-}
 
 impl DispatchAttn for Run<'_> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
@@ -149,15 +139,11 @@ impl Run<'_> {
                     let v_t = self.tensor(*v);
                     let o_t = self.tensor(*o);
                     let g_t = self.tensor(*grid);
-                    let seg_frames: i32 = match *how {
-                        VoxelSegment::Clip => 0,
-                        VoxelSegment::Frames(0) => -1,
-                        VoxelSegment::Frames(n) => i32::try_from(n).unwrap_or(-1),
-                    };
+                    let seg_frames = how.code();
                     let aligned16 = [q_t.ptr, k_t.ptr, v_t.ptr, o_t.ptr]
                         .iter()
                         .all(|p| p.is_multiple_of(16));
-                    if seg_frames >= 0
+                    if let Some(seg_frames) = seg_frames
                         && g_t.dtype == dtype::Dtype::I32
                         && g_t.width == 4
                         && g_t.rows > 0
@@ -191,7 +177,7 @@ impl Run<'_> {
                         self.tensor(*k),
                         self.tensor(*v),
                         self.tensor(*grid),
-                        segment(*how),
+                        *how,
                         *sm_scale,
                         &mut self.tensor(*o),
                         self.grid_base(*grid, *q),

@@ -433,7 +433,8 @@ def _vk_conv3d(call, dev):
     ph = call.attr("ph", 0)
     pw = call.attr("pw", 0)
     causal = 1 if call.attr("causal", False) else 0
-    replicate = 1 if call.attr("replicate", False) else 0
+    # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
+    replicate = call.attr("replicate", 0)
     dt = call.attr("dt", 1)
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)

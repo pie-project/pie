@@ -15,7 +15,7 @@ pub mod ssm;
 
 pub use attn::{Attn, Blocks, Chunks, IndexScore, RaggedMask, Relative};
 pub use collective::{Collective, CommId};
-pub use conv::{Conv, GridRule, Tiling, TimePad, VoxelSegment};
+pub use conv::{Conv, GridRule, PadMode, Tiling, VoxelSegment};
 pub use elemwise::{
     BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
     RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,

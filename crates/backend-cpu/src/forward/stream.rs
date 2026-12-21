@@ -1580,7 +1580,7 @@ impl Run<'_> {
                 pad,
                 dilation,
                 depthwise,
-                time_pad: poem_ir::TimePad::Zero,
+                pad_mode,
                 cache: None,
                 y_grid,
                 y,
@@ -1630,21 +1630,25 @@ impl Run<'_> {
                         let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
                             (o * s as usize + kk * d as usize) as i64 - i64::from(p)
                         };
-                        let (it, ih, iw) = (
-                            at(t, stride[0], kt, dilation[0], pad[0]),
-                            at(h, stride[1], kh, dilation[1], pad[1]),
-                            at(wd, stride[2], kw, dilation[2], pad[2]),
-                        );
-                        if it < 0
-                            || ih < 0
-                            || iw < 0
-                            || it >= i.t as i64
-                            || ih >= i.h as i64
-                            || iw >= i.w as i64
-                        {
+                        // Past an edge: the edge voxel where its axis
+                        // replicates, else nothing (a zero).
+                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| {
+                            if (0..n as i64).contains(&at) {
+                                Some(at as usize)
+                            } else if mode == poem_ir::PadMode::Replicate && n > 0 {
+                                Some(at.clamp(0, n as i64 - 1) as usize)
+                            } else {
+                                None
+                            }
+                        };
+                        let (Some(it), Some(ih), Some(iw)) = (
+                            inside(at(t, stride[0], kt, dilation[0], pad[0]), i.t, pad_mode[0]),
+                            inside(at(h, stride[1], kh, dilation[1], pad[1]), i.h, pad_mode[1]),
+                            inside(at(wd, stride[2], kw, dilation[2], pad[2]), i.w, pad_mode[2]),
+                        ) else {
                             continue;
-                        }
-                        let src = i.ravel(it as usize, ih as usize, iw as usize);
+                        };
+                        let src = i.ravel(it, ih, iw);
                         patch[tap * cin..(tap + 1) * cin].copy_from_slice(xs.row(src));
                     }
                     for (nn, d) in dst.iter_mut().enumerate() {
