@@ -780,19 +780,31 @@ fn eta_value(out: &crate::forward::Output) -> EtaValue {
     }
 }
 
-fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
+/// The rows of `out` a lane's program reads: those its readout names (a
+/// text encoder's every row, read out), else its last.
+fn read_out_eta_value(out: &crate::forward::Output, readout: &Readout) -> EtaValue {
     let w = out.width;
-    let s = out.rows.saturating_sub(1).saturating_mul(w);
-    let slice = |len: usize| {
-        if w > 0 && s + w <= len {
-            s..s + w
-        } else {
-            0..len
-        }
+    let rows: Vec<usize> = match readout {
+        Readout::Rows(rows) => rows
+            .iter()
+            .map(|&row| row as usize)
+            .filter(|&row| row < out.rows)
+            .collect(),
+        Readout::Last | Readout::None => vec![out.rows.saturating_sub(1)],
     };
+    fn pick<T: Copy>(values: &[T], w: usize, rows: &[usize]) -> Vec<T> {
+        if w == 0 {
+            return values.to_vec();
+        }
+        (rows.iter())
+            .filter_map(|&row| values.get(row * w..(row + 1) * w))
+            .flatten()
+            .copied()
+            .collect()
+    }
     match &out.values {
-        Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
-        Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
+        Values::F32(v) => EtaValue::F32(pick(v, w, &rows)),
+        Values::I32(v) => EtaValue::I32(pick(v, w, &rows)),
     }
 }
 
@@ -922,8 +934,9 @@ fn rungs_to(top: u32) -> Vec<u32> {
 ///
 /// # Errors
 ///
-/// Where the host's room cannot be read, or holds no fire of one row
-/// beside one sequence.
+/// Where the host's room cannot be read, or holds no fire of one row (and,
+/// for a voxel model, its voxel ceiling as stated, else its least rung)
+/// beside one sequence, by name.
 pub fn fit_budgets(
     trace: &Trace,
     budgets: &mut engine::load::Budgets,
@@ -966,9 +979,19 @@ pub fn fit_budgets(
         .rev()
         .find(|&tokens| price(tokens, 1) <= room)
         .ok_or_else(|| {
+            // a voxel model's least fire carries its voxels too: name them
+            let voxels =
+                poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, 1)
+                    .map_or(String::new(), |ladder| match budgets.max_voxels {
+                        Some(rows) => {
+                            format!(" and its {rows} voxel rows as stated (`max_voxels`)")
+                        }
+                        None => format!(" and its least voxel rung ({} rows)", ladder.max_clips),
+                    });
             format!(
-                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row beside \
-                 one sequence of {context} rows",
+                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row{voxels} \
+                 beside one sequence of {context} rows; allow the engine more \
+                 (`[engine.memory] budget_device`) or state a shorter context",
                 room >> 20,
                 trace.name
             )
@@ -2104,7 +2127,7 @@ impl CpuBackend {
                             let value = if streamed[abs_lane] {
                                 eta_value(out)
                             } else {
-                                last_row_eta_value(out)
+                                read_out_eta_value(out, &step_pkt.step.lanes[abs_lane].readout)
                             };
                             pass_outputs.push((name, rel_lane, value));
                         }
@@ -2353,6 +2376,22 @@ mod tests {
             width: 1,
             values: Values::F32((0..rows).map(|r| r as f32).collect()),
         }
+    }
+
+    /// A lane's program reads the rows its readout names (a text encoder's
+    /// hidden rows, every one read out), not its last row alone.
+    #[test]
+    fn a_lane_s_program_reads_the_rows_its_readout_names() {
+        let rows = |value: EtaValue| match value {
+            EtaValue::F32(values) => values,
+            other => panic!("the output is f32: {other:?}"),
+        };
+        let hidden = out("hidden", 3);
+        assert_eq!(
+            rows(read_out_eta_value(&hidden, &Readout::Rows(vec![0, 1, 2]))),
+            [0.0, 1.0, 2.0]
+        );
+        assert_eq!(rows(read_out_eta_value(&hidden, &Readout::Last)), [2.0]);
     }
 
     /// A stream unit's output splits by the row axis it declares, not by

@@ -102,14 +102,13 @@ def read_hf(b, s, c):
     a = s.aggregator
     pw = "aggregator.patch_embed.patch_embed.proj.weight"
     b.read_expr(
-        a.patch_proj.w,
+        s.stem.patch_proj.w,
         # Patchify lays a patch out channel-major, as the conv stores it.
         src(pw).transmute([c.embed_dim, 3 * c.patch_size * c.patch_size], stored(pw)),
     )
-    b.read(a.patch_proj.bias, "aggregator.patch_embed.patch_embed.proj.bias")
+    b.read(s.stem.patch_proj.bias, "aggregator.patch_embed.patch_embed.proj.bias")
     b.read_expr(a.cls_token, flattened("aggregator.patch_embed.cls_token", [c.embed_dim]))
-    b.read_expr(a.mask_token, flattened("aggregator.patch_embed.mask_token", [c.embed_dim]))
-    b.read_expr(a.patch_reg_tokens, flattened("aggregator.patch_embed.register_tokens", [4, c.embed_dim]))
+    b.read_expr(a.patch_reg_tokens, flattened("aggregator.patch_embed.register_tokens", [c.registers, c.embed_dim]))
     pos_w = "aggregator.patch_embed.pos_embed"
     n_patches = c.grid_side * c.grid_side
     b.read_expr(a.cls_pos_embed, src(pos_w).slice(1, 0, 1).transmute([c.embed_dim], stored(pos_w)))
@@ -118,7 +117,7 @@ def read_hf(b, s, c):
         read_agg_block(b, blk, "aggregator.patch_embed.blocks.{}".format(l))
     read_wb(b, a.patch_norm, "aggregator.patch_embed.norm")
     b.read_expr(a.camera_token, flattened("aggregator.camera_token", [2, c.embed_dim]))
-    b.read_expr(a.register_token, flattened("aggregator.register_token", [8, c.embed_dim]))
+    b.read_expr(a.register_token, flattened("aggregator.register_token", [2 * c.registers, c.embed_dim]))
     for l, blk in enumerate(a.frame_blocks):
         read_agg_block(b, blk, "aggregator.frame_blocks.{}".format(l))
     for l, blk in enumerate(a.global_blocks):

@@ -454,6 +454,11 @@ impl Input {
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
         );
         assert!(width > 0, "input `{name}` is zero wide");
+        assert!(
+            axis == InputAxis::Voxel
+                || !matches!(rows, Some(poem_ir::RowCount::PatchesPlus { .. })),
+            "input `{name}` counts rows past its patches, and reads no clip"
+        );
         self.rec
             .guest(name, dtype, axis, width, rows)
             .refined(self.over.clone())

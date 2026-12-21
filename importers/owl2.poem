@@ -29,15 +29,13 @@ def read_hf(b, s, c):
     read_expr(b, t.logit_scale, "owlv2.logit_scale", lambda: flattened("owlv2.logit_scale", [1]))
 
     v = s.vision
-    # `patchify` lays a patch's columns channel-major, as the conv's
+    # The stem convolution reads a patch channel-major, as the conv's
     # `[out, c, p, p]` weight is stored: read flattened as it is.
     pw = "owlv2.vision_model.embeddings.patch_embedding.weight"
-    read_expr(b, v.patch_embed, pw, lambda: flattened(pw, v.patch_embed.shape))
+    st = s.vision.stem
+    read_expr(b, st.proj.w, pw, lambda: flattened(pw, st.proj.w.shape))
     read_weight(b, v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
-    pos_w = "owlv2.vision_model.embeddings.position_embedding.weight"
-    n_patches = c.grid_side * c.grid_side
-    read_expr(b, v.cls_pos_embed, pos_w, lambda: src(pos_w).slice(0, 0, 1).transmute([c.v_hidden], stored(pos_w)))
-    read_expr(b, v.pos_embed, pos_w, lambda: src(pos_w).slice(0, 1, n_patches))
+    read_weight(b, v.pos_embed, "owlv2.vision_model.embeddings.position_embedding.weight")
     read_wb(b, v.pre_ln, "owlv2.vision_model.pre_layernorm", quantized = "refuse")
     for l, blk in enumerate(v.layers):
         read_enc_layer(b, blk, "owlv2.vision_model.encoder.layers.{}".format(l))

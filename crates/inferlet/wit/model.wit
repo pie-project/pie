@@ -34,9 +34,18 @@ interface model {
 
     // The rows a lane binding an input carries: exactly `n`, or the fewest
     // multiple of `n` holding the guest's own; the guest zero-pads to them.
+    // `patches-plus`: a voxel input's clips' patches and `rows` rows after
+    // them, which the program makes; the guest binds the clip alone, of
+    // exactly `patches` patches where the model states them.
     variant row-count {
         exact(u32),
         multiple(u32),
+        patches-plus(rows-past-patches),
+    }
+
+    record rows-past-patches {
+        rows: u32,
+        patches: option<u32>,
     }
 
     // One input the model reads from its guest: `width` values of `dtype`
