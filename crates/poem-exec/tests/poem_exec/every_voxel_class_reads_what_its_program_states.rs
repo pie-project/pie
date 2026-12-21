@@ -37,6 +37,16 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
             .max()
     };
     assert_eq!(read("latents"), Some(4096), "{wan2:?}");
+    // its decode reads one latent frame a fire, of the 44x80 its frame
+    // caches hold, whatever the fire's tokens
+    let decoded = |tokens| {
+        (wan2.iter())
+            .filter(|(input, _)| input == "latents")
+            .map(|(_, need)| need.unwrap().voxels(tokens, 1))
+            .min()
+    };
+    assert_eq!(decoded(1024), Some(44 * 80), "{wan2:?}");
+    assert_eq!(decoded(8192), Some(44 * 80), "{wan2:?}");
 }
 
 /// A model whose voxel inputs state the most a lane reads (`most(n)`) reads
