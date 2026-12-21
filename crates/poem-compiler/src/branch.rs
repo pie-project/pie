@@ -3,8 +3,9 @@
 //! pass can run them at once: [`split`] makes each one contiguous run just
 //! ahead of its join.
 //!
-//! Order is kept: data dependencies, per-cache op order, writes into a buffer
-//! after its earlier readers, capture-unit (`RowAxis`) boundaries, and nothing
+//! Order is kept: data dependencies, a merge arm written over rows past its
+//! own ahead of its siblings, per-cache op order, writes into a buffer after
+//! its earlier readers, capture-unit (`RowAxis`) boundaries, and nothing
 //! crosses a collective.
 
 use std::collections::BTreeSet;
@@ -15,67 +16,16 @@ use poem_ir::{Def, Operands, Operation, RowAxis, Trace, ValueId};
 const WINDOW: usize = 256;
 
 /// The ops each op must follow (its direct predecessors), over the whole
-/// trace: producers of what it reads (through merges), earlier ops touching
-/// a cache it touches, earlier readers of a buffer it writes into, and the
-/// last collective.
+/// trace: [`poem_ir::deps::predecessors`] within the window, and every op
+/// of a capture unit after the ops before its row axis opened it.
 fn predecessors(trace: &Trace) -> Vec<Vec<u32>> {
-    let n = trace.nodes.len();
-    let mut producer: Vec<Vec<u32>> = vec![Vec::new(); trace.values.len()];
-    for (v, decl) in trace.values.iter().enumerate() {
-        if let Def::Op(i) = decl.def
-            && (i as usize) < n
-        {
-            producer[v].push(i);
-        }
-    }
-    // A merge reads every arm's producer.
-    for v in 0..trace.values.len() {
-        if let Def::Merge(arms) = &trace.values[v].def {
-            let mut all = Vec::new();
-            for (arm, _) in arms {
-                all.extend(producer[arm.0 as usize].iter().copied());
-            }
-            producer[v] = all;
-        }
-    }
-    let is_cache = |v: ValueId| matches!(trace.values[v.0 as usize].def, Def::Cache(_));
-
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut cache_touch: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
-    let mut readers: Vec<Vec<u32>> = vec![Vec::new(); trace.values.len()];
-    let mut last_collective: Option<u32> = None;
+    let mut preds = poem_ir::deps::predecessors(trace, Some(WINDOW as u32));
     let mut current_axis: Option<RowAxis> = None;
     let mut last_axis_change: Option<u32> = None;
-    let (mut ins, mut outs, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
+    let mut outs: Vec<ValueId> = Vec::new();
     for (j, node) in trace.nodes.iter().enumerate() {
         let j = j as u32;
         let p = &mut preds[j as usize];
-        ins.clear();
-        node.op.inputs(&mut ins);
-        for &v in &ins {
-            if is_cache(v) {
-                let touched = cache_touch.entry(v.0).or_default();
-                p.extend(touched.iter().copied());
-                touched.push(j);
-            } else {
-                p.extend(producer[v.0 as usize].iter().copied().filter(|&i| i < j));
-                readers[v.0 as usize].push(j);
-            }
-        }
-        aliases.clear();
-        node.op.aliases(&mut aliases);
-        for &(_, into) in &aliases {
-            p.extend(readers[into.0 as usize].iter().copied().filter(|&i| i < j));
-            p.extend(producer[into.0 as usize].iter().copied().filter(|&i| i < j));
-        }
-        if let Some(c) = last_collective {
-            p.push(c);
-        }
-        if matches!(node.op, Operation::Collective(_)) {
-            // A collective follows everything before it.
-            p.extend(j.saturating_sub(WINDOW as u32)..j);
-            last_collective = Some(j);
-        }
         if let Some(b) = last_axis_change {
             p.push(b);
         }
@@ -376,5 +326,40 @@ mod tests {
         });
         compile_axes(&after, &budgets, &DeviceProfile::default())
             .expect("branch::split must not interleave Patches and Tokens capture units");
+    }
+
+    /// A merge arm written over rows past its own (its op runs under a guard
+    /// wider than the arm's, and it was not copied, being written first) may
+    /// not be laid after a sibling's write: it would overwrite the sibling's
+    /// rows. Arms that keep to their rows are laid in any order.
+    #[test]
+    fn a_merge_s_wide_arm_is_not_laid_after_its_sibling() {
+        use crate::fixture::fact;
+        use poem_ir::Guard;
+        let mut b = Build::new();
+        let x = b.input(8);
+        let wide = b.op(x, 8, Guard::Always);
+        let wide = b.op(wide, 8, Guard::Always);
+        let sibling = b.op(x, 8, fact(1));
+        let merged = b.merge(&[(wide, fact(0)), (sibling, fact(1))], 8);
+        b.out(merged);
+        let preds = poem_ir::deps::predecessors(&b.trace, None);
+        assert_eq!(
+            preds[2],
+            vec![1],
+            "the sibling's write follows the wide arm's"
+        );
+
+        let mut b = Build::new();
+        let x = b.input(8);
+        let first = b.op(x, 8, fact(0));
+        let second = b.op(x, 8, fact(1));
+        let merged = b.merge(&[(first, fact(0)), (second, fact(1))], 8);
+        b.out(merged);
+        let preds = poem_ir::deps::predecessors(&b.trace, None);
+        assert!(
+            preds[1].is_empty(),
+            "arms that keep to their rows are written in any order"
+        );
     }
 }

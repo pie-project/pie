@@ -4,6 +4,7 @@ pub mod canon;
 pub mod check;
 pub mod cover;
 pub mod decode;
+pub mod deps;
 pub mod distributed;
 pub mod fact;
 pub mod guard;
@@ -16,6 +17,7 @@ pub mod request;
 pub mod residency;
 pub mod trace;
 pub mod tree;
+pub mod units;
 pub mod value;
 
 pub use check::classes::{

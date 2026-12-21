@@ -89,9 +89,9 @@ pub enum Error {
     )]
     Unsized { axis: poem_ir::RowAxis },
     #[error(
-        "the {} capture unit (unit {unit}) resumes at nodes {}..{} after another unit has run. A \
-         unit is one exec and an exec is one contiguous stretch of the script; the model text \
-         states the tower before the trunk that reads it",
+        "the {} capture unit (unit {unit}) resumes at nodes {}..{} after another unit has run, \
+         and no order of the ops runs it in one stretch: {cycle}. A unit is one exec and an exec \
+         is one contiguous stretch of the script",
         .axis.name(),
         .nodes.start,
         .nodes.end
@@ -100,6 +100,9 @@ pub enum Error {
         axis: poem_ir::RowAxis,
         unit: u32,
         nodes: core::ops::Range<u32>,
+        /// The dependency cycle across the axes that keeps the unit from
+        /// one stretch: the axes, and the ops that close it.
+        cycle: String,
     },
     #[error(
         "cover {cover} spans node {node} whose execution phase or guard class mask differs from \
