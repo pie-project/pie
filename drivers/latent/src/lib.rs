@@ -1,7 +1,9 @@
 //! The latent driver: OpenAI's `/v1/images/generations` over a model that
 //! states a latent space and its schedule: its `schedule` reading, or the
-//! fact where it has none; and `/v1/audio/generations` ([`audio`]) over one
-//! whose latent decodes to a waveform (its meta's `audio`). Its text encoder
+//! fact where it has none; `/v1/audio/generations` ([`audio`]) over one
+//! whose latent decodes to a waveform (its meta's `audio`); and
+//! `/v1/videos/generations` ([`video`]) over one whose latent compresses
+//! time (its `latent`'s `temporal_compression`). Its text encoder
 //! reads a prompt as the route's `args` write it ([`template`]).
 //!
 //! `main` reads the request ([`compat::images`]) and runs one flat
@@ -20,6 +22,7 @@ use inferlet::latent::prelude::*;
 use compat::formats::latent as template;
 
 mod audio;
+mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
@@ -120,6 +123,19 @@ fn encode(
     Ok(out)
 }
 
+/// The release's sampler defaults the model's meta states (`sampling`:
+/// `steps`, `guidance`), each where it states it.
+fn sampling() -> std::result::Result<(Option<u32>, Option<f32>), String> {
+    let meta = inferlet::model::meta_value()?;
+    let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
+    Ok((
+        at("steps")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
+    ))
+}
+
 /// What the model's latent decodes to, read from its facts in this one
 /// place: the route it is served at and the sampler that answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,21 +144,35 @@ enum Modality {
     Image,
     /// A waveform: a latent whose meta states the `audio` it decodes to.
     Audio,
+    /// A clip: a latent that compresses time (`temporal_compression`),
+    /// whatever else the model decodes beside it.
+    Video,
 }
 
 impl Modality {
     fn of_model() -> std::result::Result<Modality, String> {
-        Ok(if model::audio()?.is_some() {
-            Modality::Audio
-        } else {
-            Modality::Image
-        })
+        Ok(Modality::of(model::latent()?, model::audio()?.is_some()))
+    }
+
+    /// A latent of pictures over time (compressing both space and time) is
+    /// a clip's, whatever it decodes beside it; else one whose model states
+    /// the `audio` it decodes to is a waveform's (its time compressed, no
+    /// space); else a picture's.
+    fn of(latent: Option<model::LatentSpace>, audio: bool) -> Modality {
+        match latent {
+            Some(space) if space.temporal_compression > 1 && space.spatial_compression > 1 => {
+                Modality::Video
+            }
+            _ if audio => Modality::Audio,
+            _ => Modality::Image,
+        }
     }
 
     fn route(self) -> &'static str {
         match self {
             Modality::Image => "/v1/images/generations",
             Modality::Audio => "/v1/audio/generations",
+            Modality::Video => "/v1/videos/generations",
         }
     }
 }
@@ -205,6 +235,7 @@ async fn serve(
     match modality {
         Modality::Image => serve_image(&incoming, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
+        Modality::Video => serve_video(&incoming, &template).await,
     }
 }
 
@@ -240,6 +271,24 @@ async fn serve_audio(
         .await
         .map_err(Failed::into_error)?;
     let (bytes, content_type) = clip.encoded(req.raw).map_err(ApiError::openai_server)?;
+    Ok(inferlet::Response::bytes(
+        200,
+        &[("content-type".to_string(), content_type.to_string())],
+        &bytes,
+    ))
+}
+
+async fn serve_video(
+    incoming: &Incoming,
+    template: &PromptTemplate,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let req = video::parse(&incoming.body)?;
+    let clip = video::generate(&req, template)
+        .await
+        .map_err(Failed::into_error)?;
+    let (bytes, content_type) = clip
+        .encoded(incoming.time)
+        .map_err(ApiError::openai_server)?;
     Ok(inferlet::Response::bytes(
         200,
         &[("content-type".to_string(), content_type.to_string())],
@@ -569,5 +618,22 @@ mod tests {
                 "1...", "11..", "1111", "1111",
             ]
         );
+    }
+
+    #[test]
+    fn a_latent_is_a_clips_a_waveforms_or_a_pictures() {
+        let space = |spatial, temporal| model::LatentSpace {
+            channels: 16,
+            spatial_compression: spatial,
+            temporal_compression: temporal,
+            first_frames: 1,
+            causal_context: false,
+        };
+        // Wan's clip; a joint model's clip with its sound; Stable Audio's
+        // waveform (2048 samples a latent frame, no space); a picture.
+        assert_eq!(Modality::of(Some(space(8, 4)), false), Modality::Video);
+        assert_eq!(Modality::of(Some(space(32, 8)), true), Modality::Video);
+        assert_eq!(Modality::of(Some(space(1, 2048)), true), Modality::Audio);
+        assert_eq!(Modality::of(Some(space(8, 1)), false), Modality::Image);
     }
 }

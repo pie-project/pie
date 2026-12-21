@@ -322,16 +322,43 @@ pub struct ReadSchedule {
 /// column `steps` its terminal 0. A count of steps the row cannot hold is
 /// refused, naming that width.
 pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, None).await
+}
+
+/// The grid of its own a stream of the denoiser steps on, where the
+/// model's `schedule` reading reads one out for it (`<stream>.sigmas`, and
+/// `<stream>.timesteps` where stated: a joint model's audio at a shift of
+/// its own), as [`schedule_sigmas`] reads the model's; `None` where it
+/// reads none, the stream stepping on the model's grid.
+pub async fn stream_schedule_sigmas(
+    stream: &str,
+    steps: u32,
+    cells: u32,
+) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, Some(stream)).await
+}
+
+async fn read_schedule(
+    steps: u32,
+    cells: u32,
+    stream: Option<&str>,
+) -> Result<Option<ReadSchedule>, String> {
     let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
         return Ok(None);
     };
+    let named = |name: &str| stream.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let width_of = |name: &str| {
+        let name = named(name);
         lane.outputs
             .iter()
             .find(|o| o.name == name)
             .map(|o| o.width)
     };
-    let width = width_of("sigmas").ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let width = match (width_of("sigmas"), stream) {
+        (Some(width), _) => width,
+        (None, Some(_)) => return Ok(None),
+        (None, None) => return Err("the `schedule` reading reads out no `sigmas`".into()),
+    };
     let stated = |name: &str| match width_of(name) {
         None => Ok(false),
         Some(w) if w == width => Ok(true),
@@ -339,7 +366,9 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
             "the `schedule` reading's `{name}` is {w} wide and its `sigmas` {width}"
         )),
     };
-    let (timesteps, experts) = (stated("timesteps")?, stated("expert")?);
+    let timesteps = stated("timesteps")?;
+    // The experts a step fires are the model's, not a stream's.
+    let experts = stream.is_none() && stated("expert")?;
     let steps = steps.max(1);
     if steps >= width {
         return Err(format!(
@@ -363,10 +392,11 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
     let sig = Channel::new([1, width], crate::eta::dtype::f32);
     let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
     let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    let (sigmas_at, timesteps_at) = (named("sigmas"), named("timesteps"));
     pass.epilogue(move || {
-        sig.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1));
+        sig.put(crate::eta::intrinsics::output_rows(0, &sigmas_at, 1));
         if let Some(ts) = ts {
-            ts.put(crate::eta::intrinsics::output_rows(0, "timesteps", 1));
+            ts.put(crate::eta::intrinsics::output_rows(0, &timesteps_at, 1));
         }
         if let Some(ex) = ex {
             ex.put(crate::eta::intrinsics::output_rows(0, "expert", 1));

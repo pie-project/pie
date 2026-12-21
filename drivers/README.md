@@ -42,8 +42,9 @@ async fn serve(
 ## Other drivers
 
 - `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
-- `latent`: `/v1/images/generations` (diffusion models), and
-  `/v1/audio/generations` for one whose latent decodes to audio
+- `latent`: `/v1/images/generations` (diffusion models),
+  `/v1/audio/generations` for one whose latent decodes to audio, and
+  `/v1/videos/generations` for one whose latent is a clip
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
@@ -200,6 +201,7 @@ template of its own.
 | `stable_audio(size=open_1p0)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | |
 | `t5` | `driver = "seq2seq.wasm"` | |
 | `unlimited_ocr` | `driver = "turns.wasm"` | |
+| `wan2(size=t2v_1p3b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | |

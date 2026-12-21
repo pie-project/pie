@@ -1,0 +1,1086 @@
+//! `/v1/videos/generations`: a prompt in, a clip out, over a model whose
+//! latent is a clip (its meta's `latent` compresses time:
+//! `temporal_compression` frames a latent frame after its `first_frames`).
+//!
+//! The request (JSON): `prompt`; `negative_prompt` (by default the empty
+//! one, under guidance); `frames`, the clip's length, snapped up to the
+//! latent's frame grid ([`FrameGrid`]: `first_frames`, then whole periods of
+//! `frame_period`, by default `temporal_compression`; by default four latent
+//! frames' worth); `width` and `height`, or `size` (`WIDTHxHEIGHT`), each
+//! rounded down to the latent's grid (by default 832x480), a clip past what
+//! the decode states it makes at once (`decode_frames` latent frames,
+//! `decode_pixels` a side) refused ([`within_decode`]); `fps`, what the
+//! clip is played at (by default the latent's `fps`, else 24); `steps` and
+//! `guidance` (by default the model's `sampling`); `seed` (0); and
+//! `response_format`: `mp4` (H.264, the default), `y4m`, or `png`, every
+//! frame a base64 PNG as `/v1/images/generations` replies.
+//!
+//! The `denoise` reading is fired over every stream it states that binds
+//! inputs, a lane each, the lanes of the prompt (and of its negative, under
+//! guidance) a group. A lane that reads a latent of its own is a sample,
+//! denoised beside the others from noise of its own ([`sample_of`]): a
+//! stream reading `latents` of voxels is the clip's latent, `[frames, h, w,
+//! channels]`; one reading rows (as `latents`, or as its stream's name with
+//! a `<stream>.velocity` of its own: a joint model's audio) is a latent of
+//! the rows the clip's duration takes at the model's `fps`: its rows a second
+//! a channel (`latent.stream_rates`) times its channels
+//! (`latent.stream_channels`, by default one) ([`crate::audio::stream_rows`]). A stream
+//! that conditions on a value of its own name that the request makes
+//! nothing of (reference frames, to a clip asked of a prompt alone) is left
+//! out ([`left_out`]). Each lane binds its other inputs by name:
+//! `timestep` its sample's own (on the stream's own grid where the
+//! `schedule` reading reads out `<stream>.sigmas`, else the model's),
+//! `guidance`, and what the prompt makes (`context`). Each sample steps by
+//! its own lane's velocity, rectified-flow Euler, under the same guidance.
+//! The `vae.decode` reading of the clip's stream turns it into pixels: one
+//! latent frame a pass, its state carried from pass to pass, where its lane
+//! declares state (a causal VAE), else the whole clip in one pass
+//! ([`decode_passes`]), of at least the latent frames the model states
+//! (`latent.decode_frames`), its last frame repeated to them. A decoder
+//! that appends rows of its own (`latent.decode_streams`, a stream's name
+//! to its row count) is handed each stream's ids `0..n` in a lane of that
+//! stream, grouped with the clip's ([`decode_streams`]); `pixels` is read
+//! from the clip's lane. A sample beside the clip is denoised and not yet
+//! decoded: the clip is returned silent.
+
+use std::collections::BTreeMap;
+
+use compat::{ApiError, images};
+use inferlet::frames::{Frames, ImageFormat};
+use inferlet::latent::prelude::*;
+use inferlet::model::InputAxis;
+use serde_json::{Map, Value};
+
+use crate::{Failed, encode, lane, on, sampling};
+
+/// The size a request that names none gets: Wan's and LTX's 480p.
+pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
+/// The latent frames past the first a request that names no `frames` gets.
+pub const DEFAULT_LATENT_FRAMES: u32 = 4;
+/// What a clip is played at where neither the request nor the model says.
+pub const DEFAULT_FPS: f32 = 24.0;
+
+/// How the clip is sent back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Mp4,
+    Y4m,
+    /// Each frame a PNG, as `/v1/images/generations` replies.
+    Png,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub frames: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f32>,
+    pub steps: Option<u32>,
+    pub guidance: Option<f32>,
+    pub seed: u32,
+    pub reply: Reply,
+}
+
+fn invalid(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::openai(message, Some(param))
+}
+
+fn number(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<f32>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(|x| Some(x as f32))
+            .ok_or_else(|| invalid(format!("`{key}` must be a number"), key)),
+    }
+}
+
+fn uint(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<u32>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer"), key)),
+    }
+}
+
+pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
+    let Some(body) = body.as_object() else {
+        return Err(ApiError::openai("the body must be a JSON object", None));
+    };
+    let text = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(format!("`{key}` must be a string"), key)),
+    };
+    let prompt = text("prompt")?
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
+    let (mut width, mut height) = match text("size")? {
+        None => DEFAULT_SIZE,
+        Some(size) => size
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .filter(|&(w, h): &(u32, u32)| w > 0 && h > 0)
+            .ok_or_else(|| invalid(format!("`size` is `WIDTHxHEIGHT`, not `{size}`"), "size"))?,
+    };
+    width = uint(body, "width")?.unwrap_or(width);
+    height = uint(body, "height")?.unwrap_or(height);
+    if width == 0 || height == 0 {
+        return Err(invalid("`width` and `height` must be more than 0", "size"));
+    }
+    let fps = number(body, "fps")?;
+    if fps.is_some_and(|fps| fps <= 0.0) {
+        return Err(invalid("`fps` must be more than 0", "fps"));
+    }
+    let reply = match text("response_format")?.as_deref() {
+        None | Some("mp4") => Reply::Mp4,
+        Some("y4m") => Reply::Y4m,
+        Some("png" | "b64_json") => Reply::Png,
+        Some(other) => {
+            return Err(invalid(
+                format!("`response_format` is `mp4`, `y4m` or `png`, not `{other}`"),
+                "response_format",
+            ));
+        }
+    };
+    Ok(VideoRequest {
+        prompt,
+        negative_prompt: text("negative_prompt")?,
+        frames: uint(body, "frames")?,
+        width,
+        height,
+        fps,
+        steps: uint(body, "steps")?,
+        guidance: number(body, "guidance")?,
+        seed: uint(body, "seed")?.unwrap_or(0),
+        reply,
+    })
+}
+
+/// How a clip's pixel frames map to its latent frames: its first
+/// `first_frames` to `first_latents`, then each `frame_period` more to
+/// `latent_period` more. A clip is `first_frames + k·frame_period` frames,
+/// `first_latents + k·latent_period` latent frames, `k ≥ 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameGrid {
+    pub first_frames: u32,
+    pub first_latents: u32,
+    pub frame_period: u32,
+    pub latent_period: u32,
+}
+
+impl FrameGrid {
+    /// The grid as the model's latent states it (`first_frames`,
+    /// `first_latents`, `frame_period`, `latent_period`): by default a
+    /// latent frame its first `first_frames`, then one each
+    /// `temporal_compression` frames.
+    #[must_use]
+    pub fn of(latent: Option<&Value>, first_frames: u32, temporal_compression: u32) -> FrameGrid {
+        let stated = |key: &str| {
+            latent
+                .and_then(|l| l.get(key))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+        FrameGrid {
+            first_frames: first_frames.max(1),
+            first_latents: stated("first_latents").unwrap_or(1),
+            frame_period: stated("frame_period").unwrap_or(temporal_compression.max(1)),
+            latent_period: stated("latent_period").unwrap_or(1),
+        }
+    }
+
+    /// The clip's pixel frames and latent frames: `frames` where the request
+    /// names it, snapped up to the grid, else [`DEFAULT_LATENT_FRAMES`]
+    /// latent frames past the first's (in whole periods).
+    pub fn clip(&self, frames: Option<u32>) -> std::result::Result<(u32, u32), ApiError> {
+        let periods = match frames {
+            Some(0) => {
+                return Err(invalid(
+                    String::from("a clip is at least one frame"),
+                    "frames",
+                ));
+            }
+            Some(frames) => frames
+                .saturating_sub(self.first_frames)
+                .div_ceil(self.frame_period),
+            None => DEFAULT_LATENT_FRAMES.div_ceil(self.latent_period),
+        };
+        Ok((
+            self.first_frames + periods * self.frame_period,
+            self.first_latents + periods * self.latent_period,
+        ))
+    }
+}
+
+/// The streams of rows the decode appends, as the model's latent states
+/// (`decode_streams`: a stream's name to its row count), in its order:
+/// learned rows each block of its decoder updates, which the program
+/// embeds by id.
+fn stated_decode_streams() -> std::result::Result<Vec<(String, u32)>, String> {
+    let meta = inferlet::model::meta_value()?;
+    let Some(Value::Object(streams)) = meta.get("latent").and_then(|l| l.get("decode_streams"))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(streams
+        .iter()
+        .map(|(name, n)| {
+            let n = n.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+            (name.clone(), n)
+        })
+        .collect())
+}
+
+/// The lanes a decode pass adds beside the clip's, a stream's name and the
+/// ids `0..n` it carries each, in the order `stated` names them: none for
+/// a stream of no rows, and refused for one `vae.decode` does not declare.
+pub fn decode_streams(
+    stated: Vec<(String, u32)>,
+    declared: impl Fn(&str) -> bool,
+) -> std::result::Result<Vec<(String, u32)>, String> {
+    let mut lanes = Vec::with_capacity(stated.len());
+    for (name, n) in stated {
+        if n == 0 {
+            continue;
+        }
+        if !declared(&name) {
+            return Err(format!(
+                "this model's decode appends {n} rows of `{name}` (`latent.decode_streams`) \
+                 and `vae.decode` declares no `{name}` stream to carry them"
+            ));
+        }
+        lanes.push((name, n));
+    }
+    Ok(lanes)
+}
+
+/// A count the model's latent states under `key` (`None` where it states
+/// none).
+fn stated_count(key: &str) -> std::result::Result<Option<u32>, String> {
+    let meta = inferlet::model::meta_value()?;
+    Ok(meta
+        .get("latent")
+        .and_then(|l| l.get(key))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok()))
+}
+
+/// Refuses a clip of `latents` latent frames, `width` x `height`, that the
+/// model's decode is not stated to make as one: more latent frames than it
+/// decodes at once (`decode_frames`), or a side past its `decode_pixels`
+/// (beyond them a decode tiles and blends, which it does not). Neither
+/// stated, no limit.
+pub fn within_decode(
+    latents: u32,
+    width: u32,
+    height: u32,
+    decode_frames: Option<u32>,
+    decode_pixels: Option<u32>,
+) -> std::result::Result<(), ApiError> {
+    if let Some(most) = decode_frames.filter(|&most| latents > most) {
+        return Err(invalid(
+            format!(
+                "this model decodes a clip of at most {most} latent frames at once \
+                 (`latent.decode_frames`); this one is {latents}"
+            ),
+            "frames",
+        ));
+    }
+    if let Some(most) = decode_pixels.filter(|&most| width > most || height > most) {
+        return Err(invalid(
+            format!(
+                "this model decodes at most {most} pixels a side (`latent.decode_pixels`); \
+                 this clip is {width}x{height}"
+            ),
+            "size",
+        ));
+    }
+    Ok(())
+}
+
+/// What the clip is played at, as the model's latent states (`fps`).
+fn stated_fps() -> std::result::Result<Option<f32>, String> {
+    let meta = inferlet::model::meta_value()?;
+    let fps = meta
+        .get("latent")
+        .and_then(|l| l.get("fps"))
+        .and_then(Value::as_f64);
+    Ok(fps.map(|fps| fps as f32).filter(|fps| *fps > 0.0))
+}
+
+/// How the clip's `lt` latent frames (`frames` pixel frames on `grid`) are
+/// decoded, `(latent frames, pixel frames)` a pass: a VAE that carries
+/// state (a causal one's frame caches) a period a pass, the first its
+/// `first_latents` to `first_frames` and each after `latent_period` to
+/// `frame_period`; one that carries none (attending across the clip) the
+/// whole clip in one pass, of at least `least` latent frames (the last
+/// repeated past `lt`), reading out the clip's own pixel frames.
+pub fn decode_passes(
+    state: bool,
+    lt: u32,
+    frames: u32,
+    grid: FrameGrid,
+    least: u32,
+) -> Vec<(u32, u32)> {
+    if state {
+        let periods = lt.saturating_sub(grid.first_latents) / grid.latent_period;
+        std::iter::once((grid.first_latents, grid.first_frames))
+            .chain((0..periods).map(|_| (grid.latent_period, grid.frame_period)))
+            .collect()
+    } else {
+        vec![(lt.max(least), frames)]
+    }
+}
+
+/// The finished clip: its frames, and how the request asked them sent.
+pub struct Clip {
+    pub frames: Frames,
+    pub reply: Reply,
+}
+
+impl Clip {
+    /// The clip as the request asked it encoded, and its content type; the
+    /// PNG frames as `/v1/images/generations`' body.
+    pub fn encoded(&self, created: u64) -> Result<(Vec<u8>, &'static str)> {
+        Ok(match self.reply {
+            Reply::Mp4 => (
+                self.frames.encode(ImageFormat::Mp4H264)?.bytes(),
+                "video/mp4",
+            ),
+            Reply::Y4m => (
+                self.frames.encode(ImageFormat::Y4m)?.bytes(),
+                "video/x-yuv4mpeg",
+            ),
+            Reply::Png => {
+                let pngs = (0..self.frames.count())
+                    .map(|i| Ok(self.frames.frame(i)?.encode(ImageFormat::Png)?.bytes()))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    images::body(created, &pngs, None).into_bytes(),
+                    "application/json",
+                )
+            }
+        })
+    }
+}
+
+/// One stream of the denoiser: its lane, and the sample it denoises where
+/// it reads one ([`sample_of`]).
+struct Stream {
+    name: String,
+    decl: model::LaneDecl,
+    sample: Option<Sample>,
+}
+
+/// The shape of a sample a stream denoises: the clip's latent voxels
+/// `[frames, h, w, channels]`, or rows `[rows, channels]` beside it (a joint
+/// model's audio).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Clip([u32; 4]),
+    Rows([u32; 2]),
+}
+
+impl Shape {
+    /// Its rows as its velocity reads out, and its channels.
+    #[must_use]
+    pub fn rows_and_width(self) -> (u32, u32) {
+        match self {
+            Shape::Clip([t, h, w, c]) => (t * h * w, c),
+            Shape::Rows([rows, c]) => (rows, c),
+        }
+    }
+
+    fn channel(self) -> Channel {
+        match self {
+            Shape::Clip(shape) => Channel::new(shape, dtype::f32),
+            Shape::Rows(shape) => Channel::new(shape, dtype::f32),
+        }
+    }
+
+    fn noise(self, key: Tensor) -> Tensor {
+        match self {
+            Shape::Clip(shape) => normal(key, shape),
+            Shape::Rows(shape) => normal(key, shape),
+        }
+    }
+
+    fn reshaped(self, x: Tensor) -> Tensor {
+        match self {
+            Shape::Clip(shape) => reshape(x, shape),
+            Shape::Rows(shape) => reshape(x, shape),
+        }
+    }
+}
+
+/// A sample a stream denoises: the input it binds it as, its shape, and the
+/// output its velocity reads out as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub input: String,
+    pub shape: Shape,
+    pub velocity: String,
+}
+
+/// The sample `stream` of the denoiser denoises, from the inputs it reads
+/// (`(name, axis, width)`) and the outputs it reads out: the clip's latent
+/// where it reads `latents` of voxels, `clip` (`[frames, h, w]`) its shape;
+/// else rows of a latent of its own, read as `latents` or as the stream's
+/// own name with a velocity of its own (`<stream>.velocity`), `rows` (the
+/// rows the model states a stream of the clip's duration takes) its rows.
+/// A stream reading neither conditions the samples (`None`). A sample's
+/// velocity is `<stream>.velocity` where the lane reads one out, else
+/// `velocity`.
+pub fn sample_of(
+    stream: &str,
+    inputs: &[(&str, InputAxis, u32)],
+    outputs: &[&str],
+    clip: [u32; 3],
+    rows: Option<u32>,
+) -> std::result::Result<Option<Sample>, String> {
+    let own = format!("{stream}.velocity");
+    let reads_own = outputs.contains(&own.as_str());
+    let Some(&(input, axis, width)) =
+        inputs
+            .iter()
+            .find(|(name, ..)| *name == "latents")
+            .or_else(|| {
+                inputs
+                    .iter()
+                    .find(|(name, ..)| reads_own && *name == stream)
+            })
+    else {
+        return Ok(None);
+    };
+    let shape = match axis {
+        InputAxis::Voxel => Shape::Clip([clip[0], clip[1], clip[2], width]),
+        InputAxis::Row => {
+            let rows = rows.filter(|&r| r > 0).ok_or_else(|| {
+                format!(
+                    "`denoise` stream `{stream}` denoises rows of `{input}` beside the clip, \
+                     and the model states no rows a second for it (`latent.stream_rates`)"
+                )
+            })?;
+            Shape::Rows([rows, width])
+        }
+        InputAxis::Lane => {
+            return Err(format!(
+                "`denoise` stream `{stream}` reads its latent `{input}` a lane, not as rows"
+            ));
+        }
+    };
+    Ok(Some(Sample {
+        input: input.to_string(),
+        shape,
+        velocity: if reads_own { own } else { "velocity".into() },
+    }))
+}
+
+/// Whether the sampler leaves `stream` out: a stream that conditions (no
+/// sample of its own) on a value of its own name that nothing the request
+/// makes binds (`made`), as a reference frames' stream is to a clip asked
+/// of a prompt alone. Its lane would carry nothing.
+#[must_use]
+pub fn left_out(stream: &str, sample: bool, inputs: &[&str], made: impl Fn(&str) -> bool) -> bool {
+    !sample && inputs.contains(&stream) && !made(stream)
+}
+
+pub async fn generate(
+    req: &VideoRequest,
+    template: &PromptTemplate,
+) -> std::result::Result<Clip, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let sc = space.spatial_compression.max(1);
+    let grid = FrameGrid::of(
+        inferlet::model::meta_value()?.get("latent"),
+        space.first_frames,
+        space.temporal_compression,
+    );
+    let (frames, lt) = grid.clip(req.frames)?;
+    let model_fps = stated_fps()?;
+    let fps = req.fps.or(model_fps).unwrap_or(DEFAULT_FPS);
+    let width = (req.width / sc).max(1) * sc;
+    let height = (req.height / sc).max(1) * sc;
+    within_decode(
+        lt,
+        width,
+        height,
+        stated_count("decode_frames")?,
+        stated_count("decode_pixels")?,
+    )?;
+    let (lh, lw) = (height / sc, width / sc);
+    let cells = lt * lh * lw;
+
+    let (stated_steps, stated_guidance) = sampling()?;
+    let steps = req
+        .steps
+        .or(stated_steps)
+        .ok_or_else(images::steps_required)?;
+    let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
+    let cfg = guidance != 1.0;
+    let sched = SamplingSchedule::of_model(steps, cells).await?;
+    let num_steps = sched.steps();
+    let mut ts = sched.timesteps();
+    ts.push(0.0); // where the last step lands
+
+    // The denoiser's streams that bind inputs, those it conditions on first;
+    // a stream that reads a latent of its own is a sample ([`sample_of`]).
+    // A stream beside the clip is as long as the clip at the model's rate.
+    let model_fps = model_fps.unwrap_or(DEFAULT_FPS);
+    let mut streams: Vec<Stream> = Vec::new();
+    for name in model::switch("stream").map_or_else(|| vec!["latents".into()], |s| s.values) {
+        let Ok(decl) = lane("denoise", &name) else {
+            continue;
+        };
+        if decl.inputs.is_empty() {
+            continue;
+        }
+        let inputs: Vec<(&str, InputAxis, u32)> = decl
+            .inputs
+            .iter()
+            .map(|i| (i.name.as_str(), i.axis, i.width))
+            .collect();
+        let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
+        let sample = sample_of(
+            &name,
+            &inputs,
+            &outputs,
+            [lt, lh, lw],
+            crate::audio::stated_stream_rows(&name, frames, model_fps)?,
+        )?;
+        streams.push(Stream { name, decl, sample });
+    }
+    // The prompt's inputs, and its negative's under guidance: as the model
+    // states (`conditions`), else its `text` reading's rows as `context`.
+    let pipe = Pipeline::new();
+    let mut texts = vec![req.prompt.as_str()];
+    if cfg {
+        texts.push(req.negative_prompt.as_deref().unwrap_or(""));
+    }
+    let stated = model::conditions()?;
+    let made: Vec<BTreeMap<String, Channel>> = if stated.is_empty() {
+        match streams
+            .iter()
+            .find_map(|s| s.decl.inputs.iter().find(|i| i.name == "context"))
+        {
+            Some(context) => {
+                let read = |prompt: &str| {
+                    let roles = (model::role("bos"), model::role("eos"));
+                    template.tokens(prompt, roles, inferlet::pieces::encode_marked)
+                };
+                (encode(&pipe, context, &texts, read, template.drop, &mut None)?.into_iter())
+                    .map(|(ctx, len)| {
+                        BTreeMap::from([("context".into(), ctx), ("length".into(), len)])
+                    })
+                    .collect()
+            }
+            None => texts.iter().map(|_| BTreeMap::new()).collect(),
+        }
+    } else {
+        let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
+        conditioned(&pipe, &stated, &inputs, template, &texts, &mut None)?
+    };
+    // A stream conditioning on a value nothing here makes is left out.
+    streams.retain(|stream| {
+        let inputs: Vec<&str> = stream.decl.inputs.iter().map(|i| i.name.as_str()).collect();
+        let made = |name: &str| made.first().is_some_and(|m| m.contains_key(name));
+        !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
+    });
+    streams.sort_by_key(|s| s.sample.is_some());
+    let clip_at = streams
+        .iter()
+        .position(|s| {
+            matches!(
+                s.sample,
+                Some(Sample {
+                    shape: Shape::Clip(_),
+                    ..
+                })
+            )
+        })
+        .ok_or("`denoise` reads no `latents` of voxels")?;
+    let per = streams.len() as u32;
+    // Each sample steps on its stream's own grid where the schedule reads
+    // one out for it, else on the model's.
+    let mut grids: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(streams.len());
+    for stream in &streams {
+        let own = match &stream.sample {
+            Some(_) => {
+                inferlet::latent::stream_schedule_sigmas(&stream.name, num_steps, cells).await?
+            }
+            None => None,
+        };
+        grids.push(own.map(|read| {
+            let mut ts = read.timesteps[..num_steps as usize].to_vec();
+            ts.push(0.0);
+            (read.sigmas, ts)
+        }));
+    }
+
+    // Each sample, seeded from noise of its own: stream `s` keyed
+    // `[seed, s]`; each steps on its grid, with a timestep of its own.
+    struct Seeded {
+        s: usize,
+        x: Channel,
+        shape: Shape,
+        velocity: String,
+        t: Channel,
+        ts: Channel,
+        sigmas: Channel,
+        own: bool,
+    }
+    let k = Channel::new([1], dtype::u32).queued();
+    let t = Channel::new([1], dtype::f32).queued();
+    let ts_ch = Channel::from(ts);
+    let sigmas = Channel::from(sched.sigmas.clone());
+    let samples: Vec<Seeded> = streams
+        .iter()
+        .enumerate()
+        .filter_map(|(s, stream)| Some((s, stream.sample.clone()?)))
+        .map(|(s, sample)| {
+            let (t, ts, sigmas, own) = match &grids[s] {
+                Some((own_sigmas, own_ts)) => (
+                    Channel::new([1], dtype::f32).queued(),
+                    Channel::from(own_ts.clone()),
+                    Channel::from(own_sigmas.clone()),
+                    true,
+                ),
+                None => (t, ts_ch, sigmas, false),
+            };
+            Seeded {
+                s,
+                x: sample.shape.channel().queued(),
+                shape: sample.shape,
+                velocity: sample.velocity,
+                t,
+                ts,
+                sigmas,
+                own,
+            }
+        })
+        .collect();
+    let guidance_ch = Channel::from([guidance]);
+    let seed = Channel::from([req.seed, 0u32]);
+    // What a pass's prologue and epilogue reach of each sample: its stream,
+    // its latent, its shape, its velocity's name, its sigmas, and its own
+    // timestep and timesteps where it steps on a grid of its own.
+    #[derive(Clone)]
+    struct Stepped {
+        s: usize,
+        x: Channel,
+        shape: Shape,
+        velocity: String,
+        sigmas: Channel,
+        own: Option<(Channel, Channel)>,
+    }
+    let stepped: Vec<Stepped> = samples
+        .iter()
+        .map(|x| Stepped {
+            s: x.s,
+            x: x.x,
+            shape: x.shape,
+            velocity: x.velocity.clone(),
+            sigmas: x.sigmas,
+            own: x.own.then_some((x.t, x.ts)),
+        })
+        .collect();
+    let seeded = stepped.clone();
+    let prologue = move || {
+        let zero = Tensor::constant([0u32]);
+        for &Stepped { s, x, shape, .. } in &seeded {
+            let key = scatter_set(
+                seed.read(),
+                Tensor::constant([1u32]),
+                Tensor::constant([s as u32]),
+            );
+            x.put(shape.noise(key));
+        }
+        k.put(&zero);
+        t.put(at(&ts_ch.read(), &zero));
+        // A sample on a grid of its own reads its own first timestep.
+        for sample in &seeded {
+            if let Some((own, own_ts)) = sample.own {
+                own.put(at(&own_ts.read(), &zero));
+            }
+        }
+    };
+    let epilogue = move || {
+        let step = k.take();
+        let next = &step + 1u32;
+        for Stepped {
+            s,
+            x,
+            shape,
+            velocity,
+            sigmas: grid,
+            own,
+        } in &stepped
+        {
+            let sig = grid.read();
+            let dt = &at(&sig, &next) - &at(&sig, &step);
+            let (rows, ch) = shape.rows_and_width();
+            let v = intrinsics::output_rows(*s as u32, velocity, rows);
+            let v = if cfg {
+                let uncond = intrinsics::output_rows(per + *s as u32, velocity, rows);
+                cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
+            } else {
+                v
+            };
+            let x1 = euler_step(&reshape(x.take(), [rows, ch]), &v, &dt);
+            x.put(shape.reshaped(x1));
+            if let Some((own, own_ts)) = own {
+                own.take();
+                own.put(at(&own_ts.read(), &next));
+            }
+        }
+        t.take();
+        t.put(at(&ts_ch.read(), &next));
+        k.put(&next);
+    };
+    let sample_of: Vec<Option<(Channel, Channel)>> = (0..streams.len())
+        .map(|s| samples.iter().find(|x| x.s == s).map(|x| (x.x, x.t)))
+        .collect();
+    // A pass for each expert's reading and for the first step, which seeds
+    // the samples: each prompt (and its negative) a group, a lane a stream.
+    let denoise = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
+        let pass = ForwardPass::new();
+        for (g, made) in made.iter().enumerate() {
+            for (s, stream) in streams.iter().enumerate() {
+                let at = g as u32 * per + s as u32;
+                on(&pass, at, reading, &stream.name)?;
+                pass.group(at, g as u32)?;
+                let sample = stream.sample.as_ref().zip(sample_of[s].as_ref());
+                for input in &stream.decl.inputs {
+                    let ch = match (input.name.as_str(), sample) {
+                        (name, Some((plan, (x, _)))) if name == plan.input => x,
+                        ("latents", _) => {
+                            return Err("a stream reads `latents` and holds no sample".into());
+                        }
+                        ("timestep", Some((_, (_, own)))) => own,
+                        ("timestep", None) => &t,
+                        ("guidance", _) => &guidance_ch,
+                        (other, _) if made.contains_key(other) => &made[other],
+                        (other, _) => {
+                            return Err(format!(
+                                "`denoise` reads `{other}`, which this sampler does not bind"
+                            )
+                            .into());
+                        }
+                    };
+                    pass.input(at, &input.name, ch)?;
+                }
+            }
+        }
+        let rows = pass.rows()?;
+        images::rows_fit(
+            rows.total,
+            rows.widest_lane.unwrap_or(0),
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        )?;
+        if first {
+            pass.prologue(prologue.clone());
+        }
+        pass.epilogue(epilogue.clone());
+        Ok(pass)
+    };
+    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
+    for step in 0..num_steps {
+        let key = (sched.reading(step), step == 0);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                passes.push((key.clone(), denoise(&key.0, key.1)?));
+                passes.len() - 1
+            }
+        };
+        passes[i].1.submit(&pipe)?;
+    }
+
+    // The clip decoded as its VAE reads it (`decode_passes`).
+    let clip = &streams[clip_at];
+    let (x, c) = samples
+        .iter()
+        .find(|x| x.s == clip_at)
+        .map(|x| (x.x, x.shape.rows_and_width().1))
+        .ok_or("the clip's stream holds no sample")?;
+    let vae = lane("vae.decode", &clip.name)?;
+    let ws = WorkingSet::new();
+    // The rows the decode appends that the program embeds by id, a lane a
+    // stream beside the clip's in its group; where any lane carries state,
+    // each binds a set of its own.
+    let appended = decode_streams(stated_decode_streams()?, |name| {
+        lane("vae.decode", name).is_ok()
+    })?;
+    let mut stateful = vae.state;
+    for (name, _) in &appended {
+        stateful |= lane("vae.decode", name)?.state;
+    }
+    let sets: Vec<WorkingSet> = (0..appended.len()).map(|_| WorkingSet::new()).collect();
+    let (ids, indptr) = appended.iter().fold(
+        (Vec::new(), vec![0u32, 0]),
+        |(mut ids, mut indptr), (_, n)| {
+            ids.extend(0..*n as i32);
+            indptr.push(indptr[indptr.len() - 1] + n);
+            (ids, indptr)
+        },
+    );
+    let j = Channel::new([1], dtype::u32).queued();
+    // A pass of `latent` latent frames from the one `j` holds (the first:
+    // from 0), reading out `pixel` frames.
+    let decode = |head: bool,
+                  (latent, pixel): (u32, u32)|
+     -> std::result::Result<(ForwardPass, Channel), Failed> {
+        let pass = ForwardPass::new();
+        on(&pass, 0, "vae.decode", &clip.name)?;
+        if !appended.is_empty() {
+            pass.group(0, 0)?;
+            for (i, (name, _)) in appended.iter().enumerate() {
+                let at = 1 + i as u32;
+                on(&pass, at, "vae.decode", name)?;
+                pass.group(at, 0)?;
+            }
+            pass.embed(&Channel::from(ids.clone()), &Channel::from(indptr.clone()))?;
+        }
+        if stateful {
+            let lanes: Vec<&WorkingSet> = std::iter::once(&ws).chain(&sets).collect();
+            pass.state(&lanes, StateGeometry::default())?;
+        }
+        let part = Channel::new([latent, lh, lw, c], dtype::f32).queued();
+        pass.input(0, "latents", &part)?;
+        pass.prologue(move || {
+            let from = if head {
+                Tensor::constant([0u32])
+            } else {
+                j.take()
+            };
+            // A pass past the clip's last frame repeats it.
+            let rows = gather(
+                reshape(x.read(), [lt, lh * lw * c]),
+                min_elem(
+                    &iota(latent) + &broadcast(&from, [latent]),
+                    broadcast(Tensor::constant([lt - 1]), [latent]),
+                ),
+            );
+            part.put(reshape(rows, [latent, lh, lw, c]));
+            j.put(&from + latent);
+        });
+        let rows = pixel * height * width;
+        let pixels = Channel::new([rows, 3], dtype::f32);
+        pass.epilogue(move || {
+            part.take();
+            pixels.put(intrinsics::output_rows(0, "pixels", rows));
+        });
+        Ok((pass, pixels))
+    };
+    let plan = decode_passes(
+        vae.state,
+        lt,
+        frames,
+        grid,
+        stated_count("decode_frames")?.unwrap_or(0),
+    );
+    let head = decode(true, plan[0])?;
+    let rest = plan.get(1).map(|&p| decode(false, p)).transpose()?;
+    let mut parts = Vec::with_capacity(plan.len());
+    for (i, &(_, pixel)) in plan.iter().enumerate() {
+        let (pass, pixels) = match &rest {
+            Some(rest) if i > 0 => rest,
+            _ => &head,
+        };
+        pass.submit(&pipe)?;
+        parts.push(pixels.take_frames(width, height, pixel, fps)?);
+    }
+    pipe.close();
+    j.release();
+    let frames = Frames::concat(&parts.iter().collect::<Vec<_>>())?;
+    Ok(Clip {
+        frames,
+        reply: req.reply,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_request_names_its_prompt_and_may_name_its_clip() {
+        let req = parse(&json!({"prompt": "an apple", "size": "512x320", "frames": 17})).unwrap();
+        assert_eq!((req.width, req.height, req.frames), (512, 320, Some(17)));
+        assert_eq!(req.reply, Reply::Mp4);
+        let req =
+            parse(&json!({"prompt": "an apple", "width": 640, "response_format": "png"})).unwrap();
+        assert_eq!((req.width, req.height), (640, DEFAULT_SIZE.1));
+        assert_eq!(req.reply, Reply::Png);
+        for (body, param) in [
+            (json!({}), "prompt"),
+            (json!({"prompt": "a", "size": "big"}), "size"),
+            (json!({"prompt": "a", "fps": 0}), "fps"),
+            (
+                json!({"prompt": "a", "response_format": "gif"}),
+                "response_format",
+            ),
+        ] {
+            let why = format!("{:?}", parse(&body).unwrap_err());
+            assert!(why.contains(param), "{body}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_a_latent_of_its_own_is_a_sample_beside_the_clip() {
+        use InputAxis::{Lane, Row, Voxel};
+        let clip = [3, 16, 16];
+        // The clip: `latents` of voxels, its velocity the model's.
+        let video = sample_of(
+            "latents",
+            &[("latents", Voxel, 24), ("timestep", Lane, 1)],
+            &["velocity"],
+            clip,
+            None,
+        );
+        assert_eq!(
+            video,
+            Ok(Some(Sample {
+                input: "latents".into(),
+                shape: Shape::Clip([3, 16, 16, 24]),
+                velocity: "velocity".into(),
+            }))
+        );
+        // A joint model's audio: rows of its own latent, named for its
+        // stream, its velocity its own, as many rows as the model states
+        // the clip's duration takes.
+        let inputs = [("audio", Row, 32), ("timestep", Lane, 1)];
+        let audio = sample_of("audio", &inputs, &["audio.velocity"], clip, Some(90));
+        assert_eq!(
+            audio,
+            Ok(Some(Sample {
+                input: "audio".into(),
+                shape: Shape::Rows([90, 32]),
+                velocity: "audio.velocity".into(),
+            }))
+        );
+        assert_eq!(Shape::Rows([90, 32]).rows_and_width(), (90, 32));
+        assert_eq!(Shape::Clip([3, 16, 16, 24]).rows_and_width(), (768, 24));
+        let unstated = sample_of("audio", &inputs, &["audio.velocity"], clip, None);
+        assert!(unstated.is_err_and(|e| e.contains("latent.stream_rates")));
+        // A stream reading a value of its own name and stepping none of it
+        // conditions the samples; so does the prompt's.
+        let reference = sample_of(
+            "reference",
+            &[("reference", Voxel, 24), ("timestep", Lane, 1)],
+            &[],
+            clip,
+            None,
+        );
+        assert_eq!(reference, Ok(None));
+        let context = sample_of("context", &[("context", Row, 5120)], &[], clip, None);
+        assert_eq!(context, Ok(None));
+    }
+
+    #[test]
+    fn a_stream_conditioning_on_what_nothing_makes_is_left_out() {
+        let made = |name: &str| name == "context";
+        // A clip asked of a prompt alone: no reference frames.
+        assert!(left_out(
+            "reference",
+            false,
+            &["reference", "timestep"],
+            made
+        ));
+        // The prompt's stream, and the samples, are kept.
+        assert!(!left_out("context", false, &["context"], made));
+        assert!(!left_out("audio", true, &["audio", "timestep"], made));
+        assert!(!left_out("latents", true, &["latents", "timestep"], made));
+        // A stream reading another value nothing makes is not left out: the
+        // sampler refuses it by name.
+        assert!(!left_out("extra", false, &["mask", "timestep"], made));
+    }
+
+    /// wan2's grid: a latent frame its first frame, then one each 4.
+    const WAN: FrameGrid = FrameGrid {
+        first_frames: 1,
+        first_latents: 1,
+        frame_period: 4,
+        latent_period: 1,
+    };
+
+    #[test]
+    fn a_stateful_vae_decodes_a_period_a_pass_a_stateless_one_the_clip() {
+        assert_eq!(
+            decode_passes(true, 5, 17, WAN, 0),
+            [(1, 1), (1, 4), (1, 4), (1, 4), (1, 4)]
+        );
+        assert_eq!(decode_passes(false, 5, 17, WAN, 0), [(5, 17)]);
+        assert_eq!(decode_passes(true, 1, 1, WAN, 0), [(1, 1)]);
+        // A decode stating 7 latent frames is handed 7 of a clip of 3 (its
+        // last repeated) and reads the clip's own 9 pixel frames; a clip of
+        // 7 or more is handed as it is, and a stateful decode ignores it.
+        assert_eq!(decode_passes(false, 3, 9, WAN, 7), [(7, 9)]);
+        assert_eq!(decode_passes(false, 8, 29, WAN, 7), [(8, 29)]);
+        assert_eq!(decode_passes(true, 3, 9, WAN, 7), [(1, 1), (1, 4), (1, 4)]);
+    }
+
+    #[test]
+    fn a_decode_past_its_stated_limits_is_refused_by_the_fact() {
+        assert!(within_decode(99, 4096, 4096, None, None).is_ok());
+        assert!(within_decode(7, 256, 256, Some(7), Some(256)).is_ok());
+        let why = format!(
+            "{:?}",
+            within_decode(8, 256, 256, Some(7), Some(256)).unwrap_err()
+        );
+        assert!(why.contains("latent.decode_frames"), "{why}");
+        let why = format!(
+            "{:?}",
+            within_decode(7, 320, 256, Some(7), Some(256)).unwrap_err()
+        );
+        assert!(why.contains("latent.decode_pixels"), "{why}");
+    }
+
+    #[test]
+    fn a_decode_carries_the_rows_its_model_states_in_their_own_streams() {
+        let named = |pairs: &[(&str, u32)]| -> Vec<(String, u32)> {
+            pairs.iter().map(|&(s, n)| (s.to_string(), n)).collect()
+        };
+        assert_eq!(decode_streams(Vec::new(), |_| false), Ok(Vec::new()));
+        assert_eq!(
+            decode_streams(named(&[("registers", 5), ("none", 0)]), |s| s
+                == "registers"),
+            Ok(named(&[("registers", 5)]))
+        );
+        let why = decode_streams(named(&[("registers", 5)]), |_| false).unwrap_err();
+        assert!(why.contains("`registers`"), "{why}");
+    }
+
+    #[test]
+    fn a_clip_is_snapped_up_to_its_models_frame_grid() {
+        // No grid stated: wan2's, from its first frames and compression.
+        let latent = json!({"first_frames": 1, "temporal_compression": 4});
+        assert_eq!(FrameGrid::of(Some(&latent), 1, 4), WAN);
+        assert_eq!(WAN.clip(Some(17)).unwrap(), (17, 5));
+        assert_eq!(WAN.clip(None).unwrap(), (17, 5));
+        assert_eq!(WAN.clip(Some(16)).unwrap(), (17, 5));
+        assert_eq!(WAN.clip(Some(1)).unwrap(), (1, 1));
+        assert!(WAN.clip(Some(0)).is_err());
+        // A grid of 17n+5 frames to 5n+2 latent frames.
+        let latent = json!({"first_frames": 5, "first_latents": 2, "frame_period": 17,
+                            "latent_period": 5});
+        let grid = FrameGrid::of(Some(&latent), 5, 4);
+        assert_eq!(grid.clip(Some(22)).unwrap(), (22, 7));
+        assert_eq!(grid.clip(Some(20)).unwrap(), (22, 7));
+        assert_eq!(grid.clip(Some(5)).unwrap(), (5, 2));
+        assert_eq!(grid.clip(None).unwrap(), (22, 7));
+        assert_eq!(decode_passes(false, 7, 22, grid, 7), [(7, 22)]);
+        assert_eq!(decode_passes(true, 7, 22, grid, 0), [(2, 5), (5, 17)]);
+    }
+}

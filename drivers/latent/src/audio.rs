@@ -30,7 +30,7 @@ use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind};
 use serde_json::{Map, Value};
 
-use crate::{Failed, encode, lane, on};
+use crate::{Failed, encode, lane, on, sampling};
 
 /// The clip length a request that names none gets, in seconds.
 pub const DEFAULT_SECONDS: f32 = 10.0;
@@ -116,19 +116,6 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
         seed: uint(body, "seed")?.unwrap_or(0),
         raw,
     })
-}
-
-/// The release's sampler defaults the model's meta states (`sampling`:
-/// `steps`, `guidance`), each where it states it.
-fn sampling() -> std::result::Result<(Option<u32>, Option<f32>), String> {
-    let meta = inferlet::model::meta_value()?;
-    let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
-    Ok((
-        at("steps")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
-        at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
-    ))
 }
 
 /// The request's clip: its samples, interleaved, and the rate and channels
@@ -428,6 +415,40 @@ pub async fn generate(
     })
 }
 
+/// The rows a stream's latent of a clip of `frames` frames at `fps` takes,
+/// a sound denoised beside a picture (a joint model's audio, [`crate::video`]):
+/// `channels` packed one after another, each `rate` rows a second of the
+/// clip, rounded to the nearest (a stereo latent's two channels each of as
+/// many rows).
+#[must_use]
+pub fn stream_rows(rate: f64, channels: u32, frames: u32, fps: f32) -> u32 {
+    channels.max(1) * (rate * f64::from(frames) / f64::from(fps)).round() as u32
+}
+
+/// [`stream_rows`] as the model's latent states them for `stream`: its
+/// rows a second a channel (`stream_rates`) and its channels
+/// (`stream_channels`, by default one).
+pub(crate) fn stated_stream_rows(
+    stream: &str,
+    frames: u32,
+    fps: f32,
+) -> std::result::Result<Option<u32>, String> {
+    let meta = inferlet::model::meta_value()?;
+    Ok(stream_rows_of(&meta, stream, frames, fps))
+}
+
+fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u32> {
+    let latent = meta.get("latent")?;
+    let rate = latent.get("stream_rates")?.get(stream)?.as_f64()?;
+    let channels = latent
+        .get("stream_channels")
+        .and_then(|c| c.get(stream))
+        .and_then(Value::as_u64)
+        .and_then(|c| u32::try_from(c).ok())
+        .unwrap_or(1);
+    Some(stream_rows(rate, channels, frames, fps))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -461,5 +482,14 @@ mod tests {
             let why = format!("{:?}", parse(&body).unwrap_err());
             assert!(why.contains(param), "{body}: {why}");
         }
+    }
+
+    #[test]
+    fn a_stereo_stream_takes_whole_rows_a_channel_for_the_clips_duration() {
+        // H3: 40 latents a second a channel at 24 fps, two channels packed
+        // one after the other; 56 frames are 93.3 latents, 93 a channel.
+        assert_eq!(stream_rows(40.0, 2, 56, 24.0), 186);
+        assert_eq!(stream_rows(40.0, 0, 56, 24.0), 93, "one channel by default");
+        assert_eq!(stream_rows(40.0, 2, 9, 24.0), 30);
     }
 }
