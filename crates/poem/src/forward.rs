@@ -456,8 +456,11 @@ impl Input {
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
             axis == InputAxis::Voxel
-                || !matches!(rows, Some(poem_ir::RowCount::PatchesPlus { .. })),
-            "input `{name}` counts rows past its patches, and reads no clip"
+                || !matches!(
+                    rows,
+                    Some(poem_ir::RowCount::PatchesPlus { .. } | poem_ir::RowCount::Most(_))
+                ),
+            "input `{name}` counts its clips' patches or voxels, and reads no clip"
         );
         self.rec
             .guest(name, dtype, axis, width, rows)
