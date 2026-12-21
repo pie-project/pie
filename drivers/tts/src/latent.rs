@@ -10,6 +10,7 @@
 //! reads out are its lanes': an output of one reading feeds the input of
 //! the same name of the next.
 
+use crate::sample::Rng;
 use crate::sampler::Sampling;
 use crate::speech::Pacing;
 use inferlet::eta::prelude::*;
@@ -46,6 +47,8 @@ pub struct Latent {
     /// The most patches a text token's, and beside them.
     pub patches_per_token: usize,
     pub patches_plus: usize,
+    /// The most patches a clip speaks, as the release's `max_len`.
+    pub max_patches: usize,
     /// The token that opens the speech after the text, as the vocabulary
     /// spells it.
     pub open: String,
@@ -318,29 +321,6 @@ async fn fire_groups(
     Ok(rows)
 }
 
-/// Gaussian draws, seeded.
-struct Noise {
-    state: u64,
-}
-
-impl Noise {
-    fn uniform(&mut self) -> f64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        ((self.state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    fn normal(&mut self, n: usize) -> Vec<f32> {
-        (0..n)
-            .map(|_| {
-                let (u, v) = (self.uniform(), self.uniform());
-                ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
-            })
-            .collect()
-    }
-}
-
 /// The text a model reads, as its ids: the text, then the marker that opens
 /// the speech.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -558,9 +538,7 @@ impl Voice {
         let pipe = Pipeline::new();
         let l = &self.meta.latent;
         let (p, w) = (l.patch, self.width as usize);
-        let mut noise = Noise {
-            state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
-        };
+        let mut noise = Rng::new(seed);
         let times = l.sampling.times(&self.schedule).await?;
         let mut kvs: Vec<Kv> = (0..=self.rest.len()).map(|_| Kv::new()).collect();
         let n = prompt.tokens.len() as u32;
@@ -579,7 +557,13 @@ impl Voice {
         let mut spoken = 0;
         for i in 0..most {
             let patch = self
-                .draw(&mus, &cond, &times, noise.normal(p * w), &pipe)
+                .draw(
+                    &mus,
+                    &cond,
+                    &times,
+                    (0..p * w).map(|_| noise.normal()).collect(),
+                    &pipe,
+                )
                 .await?;
             frames.latents.extend_from_slice(&patch);
             spoken += 1;
@@ -694,6 +678,7 @@ mod tests {
             "patch": 4, "sampling": {"steps": 10, "schedule": {"sway": 1.0}, "guidance": 2.0,
             "form": "from_uncond",
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
+            "max_patches": 2000,
             "open": "<|audio_start|>"},
         "pacing": {"context": 24, "first": 16, "least": 32},
         "rate": 48000,
@@ -714,17 +699,5 @@ mod tests {
         empty["latent"]["stack"] = serde_json::json!([]);
         assert!(Meta::of(&empty).unwrap_err().contains("no stack"));
         assert!(!Meta::states(&serde_json::json!({"codec": {}})));
-    }
-
-    #[test]
-    fn noise_is_standard_normal() {
-        let mut n = Noise { state: 7 };
-        let v = n.normal(20_000);
-        let mean = v.iter().sum::<f32>() / v.len() as f32;
-        let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32;
-        assert!(
-            mean.abs() < 0.03 && (var - 1.0).abs() < 0.05,
-            "{mean} {var}"
-        );
     }
 }

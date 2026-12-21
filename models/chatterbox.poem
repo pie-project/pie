@@ -562,8 +562,12 @@ def chatterbox(c, kv_dt = None):
 
     # What the guest that speaks through it reads. `speech`: the readings of
     # the speech LM and its conditioning, its start and stop codes (those
-    # past `codes` are no speech), the text's markers, the guidance and how
-    # each code is drawn, as the release's `generate` defaults; `voice`: the
+    # past `codes` are no speech), the text's markers, the guidance and the
+    # form the release combines the logits in (`cond + cfg * (cond -
+    # uncond)`), how
+    # each code is drawn and the most codes it says (`max_codes`, the
+    # `max_new_tokens=1000` its `generate` passes), as the release's
+    # `generate` defaults; `voice`: the
     # reading the voice is read out of, its prompts' lengths and the
     # Perceiver's queries; `flow`: the readings of the mel's mean and of its
     # velocity, the Euler steps over `schedule`, their guidance and the form
@@ -608,6 +612,7 @@ def chatterbox(c, kv_dt = None):
                 },
             },
             "guidance": 0.5,
+            "form": "push",
             "max_codes": 1000,
             "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
         },

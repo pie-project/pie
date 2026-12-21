@@ -1,8 +1,10 @@
 //! OpenAI's speech request, `/v1/audio/speech`'s JSON body: `model`,
 //! `input`, `voice`, `response_format`, `speed`, `instructions` and
 //! `stream_format`, and `language` (not OpenAI's: the language spoken,
-//! where the model is told one). A field OpenAI documents and this driver
-//! cannot honour is refused by name, never ignored.
+//! where the model is told one) and `seed` (not OpenAI's: the seed of its
+//! draws, as a response's `x-seed` answered it, to speak it again). A field
+//! OpenAI documents and this driver cannot honour is refused by name, never
+//! ignored.
 
 use compat::ApiError;
 use serde::Deserialize;
@@ -27,6 +29,7 @@ pub struct SpeechRequest {
     /// How much faster than as the model speaks, from 0.25 to 4 (1 unless
     /// the request says): a model that cannot honour it refuses it.
     pub speed: f64,
+    pub seed: Option<u64>,
 }
 
 /// The most characters `input` holds, as OpenAI's.
@@ -42,6 +45,7 @@ struct Wire {
     instructions: Option<String>,
     stream_format: Option<String>,
     language: Option<String>,
+    seed: Option<u64>,
 }
 
 /// The request in `body`.
@@ -132,6 +136,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         encoding,
         language: wire.language.filter(|l| !l.trim().is_empty()),
         speed,
+        seed: wire.seed,
     })
 }
 
@@ -179,5 +184,21 @@ mod tests {
         );
         assert_eq!(param(&long), "input");
         assert_eq!(parsed("not json").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn a_seed_is_read_to_speak_a_request_again() {
+        let ask = parsed(r#"{"input": "Hi", "voice": "ryan", "seed": 18446744073709551615}"#);
+        assert_eq!(ask.unwrap().seed, Some(u64::MAX));
+        assert_eq!(
+            parsed(r#"{"input": "Hi", "voice": "ryan"}"#).unwrap().seed,
+            None
+        );
+        assert_eq!(
+            parsed(r#"{"input": "Hi", "voice": "ryan", "seed": -1}"#)
+                .unwrap_err()
+                .status,
+            400
+        );
     }
 }

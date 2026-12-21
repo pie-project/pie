@@ -5,8 +5,8 @@
 //! host. A model is spoken this way where its meta states a `reference`
 //! ([`Meta`]).
 
-use crate::flow::Rng;
 use crate::reference::{Reference, ReferenceMeta};
+use crate::sample::Rng;
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;

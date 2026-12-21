@@ -10,6 +10,7 @@
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
 use crate::kv::Kv;
+use crate::sample::{Draw, Form, Rng, draw, guide};
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
@@ -59,7 +60,8 @@ pub struct SentenceEnd {
 
 /// The speech LM: its reading and its conditioning's, its start and stop
 /// codes (those from `codes` on are no speech), the text's markers, the
-/// guidance weight, the most codes it says and how each is drawn.
+/// guidance weight and the form its release combines the logits in, the
+/// most codes it says and how each is drawn.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct SpeechLm {
     pub lm: String,
@@ -69,6 +71,7 @@ pub struct SpeechLm {
     pub codes: u32,
     pub text: SpeechText,
     pub guidance: f32,
+    pub form: Form,
     pub max_codes: usize,
     pub sampling: CodeSampling,
 }
@@ -150,46 +153,18 @@ struct Voice {
     speaker: Vec<f32>,
 }
 
-/// A deterministic stream of draws.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn new(seed: u64) -> Rng {
-        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn unit(&mut self) -> f64 {
-        ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64
-    }
-
-    pub(crate) fn normal(&mut self) -> f32 {
-        let (a, b) = (self.unit(), self.unit());
-        ((-2.0 * a.ln()).sqrt() * (std::f64::consts::TAU * b).cos()) as f32
-    }
-}
-
 /// The code drawn off `cond` and `uncond`, guided by `weight`, `said` the
 /// codes before it.
 pub fn draw_code(
     cond: &[f32],
     uncond: &[f32],
+    form: Form,
     weight: f32,
     said: &[u32],
     by: CodeSampling,
     unit: f64,
 ) -> u32 {
-    let mut logits: Vec<f32> = cond
-        .iter()
-        .zip(uncond)
-        .map(|(&c, &u)| c + weight * (c - u))
-        .collect();
+    let mut logits = guide(form, cond, uncond, weight);
     let mut seen = vec![false; logits.len()];
     for &code in said {
         if let Some(s) = seen.get_mut(code as usize) {
@@ -200,54 +175,12 @@ pub fn draw_code(
     for (l, _) in logits.iter_mut().zip(&seen).filter(|(_, s)| **s) {
         *l = if *l < 0.0 { *l * penalty } else { *l / penalty };
     }
-    if by.temperature == 0.0 {
-        return argmax(&logits);
-    }
-    for l in logits.iter_mut() {
-        *l /= by.temperature;
-    }
-    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<f64> = logits.iter().map(|&l| f64::from(l - top).exp()).collect();
-    // min-p: codes less likely than `min_p` of the likeliest are dropped.
-    let floor = f64::from(by.min_p) * probs.iter().copied().fold(0.0, f64::max);
-    for p in probs.iter_mut() {
-        if *p < floor {
-            *p = 0.0;
-        }
-    }
-    // top-p: the likeliest codes holding `top_p` of the mass are kept.
-    if by.top_p < 1.0 {
-        let total: f64 = probs.iter().sum();
-        let mut order: Vec<usize> = (0..probs.len()).collect();
-        order.sort_by(|&a, &b| probs[a].total_cmp(&probs[b]));
-        let mut below = 0.0;
-        for &i in &order {
-            below += probs[i] / total;
-            if below <= 1.0 - f64::from(by.top_p) {
-                probs[i] = 0.0;
-            } else {
-                break;
-            }
-        }
-    }
-    let total: f64 = probs.iter().sum();
-    let mut at = unit * total;
-    for (i, &p) in probs.iter().enumerate() {
-        if at < p {
-            return i as u32;
-        }
-        at -= p;
-    }
-    argmax(&logits)
-}
-
-fn argmax(x: &[f32]) -> u32 {
-    x.iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
-            if v > bv { (i, v) } else { (bi, bv) }
-        })
-        .0 as u32
+    let by = Draw {
+        min_p: by.min_p,
+        top_p: by.top_p,
+        ..Draw::at(by.temperature)
+    };
+    draw(&logits, by, unit)
 }
 
 /// `text` cleaned as `clean` states: its runs of space one, each of its
@@ -519,7 +452,7 @@ impl Flow {
                 .expect("two sequences")
                 .take_host::<Vec<f32>>()
                 .await?;
-            let code = draw_code(&cond, &uncond, s.guidance, &said, by, rng.unit());
+            let code = draw_code(&cond, &uncond, s.form, s.guidance, &said, by, rng.unit());
             if code == s.stop {
                 break;
             }
@@ -682,7 +615,7 @@ impl Flow {
             .iter()
             .flat_map(|&x| std::iter::repeat_n(x, per))
             .collect();
-        let sines = v.sine.sines(&held, rng.next());
+        let sines = v.sine.sines(&held, rng.bits());
         let excitation = self
             .source
             .clip(
@@ -777,7 +710,7 @@ mod tests {
         let meta = serde_json::json!({
             "speech": {
                 "lm": "t3", "cond": "t3.cond", "start": 6561, "stop": 6562, "codes": 6561,
-                "text": {"start": "[START]", "stop": "[STOP]"}, "guidance": 0.5, "max_codes": 1000,
+                "text": {"start": "[START]", "stop": "[STOP]"}, "guidance": 0.5, "form": "push", "max_codes": 1000,
                 "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
             },
             "voice": {"reading": "voice", "prompt": 150, "flow_prompt": 157, "queries": 32},
@@ -829,15 +762,18 @@ mod tests {
         // Guided, code 1 leads; said before, it is halved below code 2.
         let cond = [0.0, 4.0, 3.0, -10.0];
         let uncond = [0.0, 2.0, 3.0, -10.0];
-        assert_eq!(draw_code(&cond, &uncond, 0.5, &[], by, 0.0), 1);
+        assert_eq!(draw_code(&cond, &uncond, Form::Push, 0.5, &[], by, 0.0), 1);
         let greedy = CodeSampling {
             temperature: 0.0,
             ..by
         };
-        assert_eq!(draw_code(&cond, &uncond, 0.5, &[1], greedy, 0.0), 2);
+        assert_eq!(
+            draw_code(&cond, &uncond, Form::Push, 0.5, &[1], greedy, 0.0),
+            2
+        );
         // min-p leaves only the codes near the likeliest.
         for u in [0.0, 0.5, 0.999] {
-            assert!(draw_code(&cond, &uncond, 0.5, &[], by, u) == 1);
+            assert!(draw_code(&cond, &uncond, Form::Push, 0.5, &[], by, u) == 1);
         }
     }
 }

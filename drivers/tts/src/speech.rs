@@ -9,6 +9,7 @@
 //! ([`Meta`]).
 
 use crate::kv::{Kv, embed};
+use crate::sample::Rng;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
@@ -82,14 +83,20 @@ pub struct Sampling {
     pub temperature: f32,
     /// The likeliest codes a draw is among.
     pub top_k: u32,
-    /// The talker's penalty on a first code said before (1: none).
+    /// The likeliest codes holding this share of the mass a draw is among:
+    /// 1, since a draw here is among the `top_k` alone.
+    pub top_p: f32,
+    /// The penalty on a code said before in the frames so far (1: none).
     pub repetition_penalty: f32,
 }
 
 /// What the model states of its speech ([`model::meta`]): its codec's
 /// control codes, the audio's `rate` and a frame's samples, the pacing, its
 /// speakers and languages by meta key, the speaker an unnamed voice speaks
-/// in, its turn, and its own sampling.
+/// in, its turn, the most frames a clip speaks (the release's
+/// `max_new_tokens`), how the talker draws a frame's first code
+/// (`sampling`) and how the code predictor draws its later books
+/// (`book_sampling`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub codec: Codec,
@@ -100,10 +107,13 @@ pub struct Meta {
     pub default_speaker: String,
     pub languages: BTreeMap<String, Language>,
     pub prompt: Prompt,
+    pub max_frames: usize,
     pub sampling: Sampling,
+    pub book_sampling: Sampling,
 }
 
-fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
+/// The key `key` of `meta`, refused by name where it is missing or unreadable.
+pub(crate) fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
     let v = meta
         .get(key)
         .ok_or_else(|| format!("this model's meta states no `{key}`"))?;
@@ -115,9 +125,11 @@ impl Meta {
     ///
     /// # Errors
     ///
-    /// A key `meta` does not state, or states unreadably.
+    /// A key `meta` does not state, or states unreadably; a sampling this
+    /// program does not draw by (a top-p below 1, a penalty on the later
+    /// books).
     pub fn of(meta: &Value) -> Result<Meta> {
-        Ok(Meta {
+        let meta = Meta {
             codec: stated(meta, "codec")?,
             rate: stated(meta, "rate")?,
             frame_samples: stated(meta, "frame_samples")?,
@@ -126,8 +138,33 @@ impl Meta {
             default_speaker: stated(meta, "default_speaker")?,
             languages: stated(meta, "languages")?,
             prompt: stated(meta, "prompt")?,
+            max_frames: stated(meta, "max_frames")?,
             sampling: stated(meta, "sampling")?,
-        })
+            book_sampling: stated(meta, "book_sampling")?,
+        };
+        for (key, by) in [
+            ("sampling", meta.sampling),
+            ("book_sampling", meta.book_sampling),
+        ] {
+            if by.top_p != 1.0 {
+                return Err(format!(
+                    "this model's meta `{key}` draws by top-p {}: a code is drawn among its \
+                     top_k alone",
+                    by.top_p
+                ));
+            }
+        }
+        if meta.book_sampling.repetition_penalty != 1.0 {
+            return Err(format!(
+                "this model's meta `book_sampling` penalizes by {}: the later books are drawn \
+                 unpenalized",
+                meta.book_sampling.repetition_penalty
+            ));
+        }
+        if meta.max_frames == 0 {
+            return Err("this model's meta `max_frames` is 0".into());
+        }
+        Ok(meta)
     }
 
     /// The bound model's.
@@ -147,16 +184,13 @@ impl Meta {
             .map(|(_, s)| s)
     }
 
-    /// The meta key of language `name` (a key or an English name);
-    /// `Some(None)` for `auto`, none for a language the model is not told.
-    pub fn language(&self, name: &str) -> Option<Option<&str>> {
-        if name.eq_ignore_ascii_case("auto") {
-            return Some(None);
-        }
+    /// The meta key of language `name` (a key or an English name), none
+    /// for a language the model is not told.
+    pub fn language(&self, name: &str) -> Option<&str> {
         self.languages
             .iter()
             .find(|(key, l)| key.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name))
-            .map(|(key, _)| Some(key.as_str()))
+            .map(|(key, _)| key.as_str())
     }
 
     /// The language id `speaker` speaks `language` (a meta key, none for
@@ -599,20 +633,6 @@ fn draw_books(
     Ok((first, pass))
 }
 
-/// The seeds of the device's draws.
-struct Sampler {
-    state: u64,
-}
-
-impl Sampler {
-    fn next(&mut self) -> f64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        (self.state >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// What to say, and how.
 pub struct Speech<'a> {
     /// The text's turn, as [`Talker::turn`] encodes it.
@@ -623,7 +643,10 @@ pub struct Speech<'a> {
     pub language: Option<u32>,
     pub max_frames: usize,
     pub seed: u64,
+    /// How the talker draws a frame's first code.
     pub sampling: Sampling,
+    /// How the code predictor draws a frame's later books.
+    pub book_sampling: Sampling,
 }
 
 /// A turn's tokens: the role's that open it, and the text's.
@@ -809,9 +832,8 @@ impl Talker {
         let mut talk = Kv::new(self.talker.clone(), n)?;
         let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
         let mut pace = Pace::new(self.pacing, self.rate, 0.0);
-        let mut sampler = Sampler {
-            state: speech.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
-        };
+        // The seeds of the device's draws.
+        let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
         let mut frames: Vec<u32> = Vec::new();
 
@@ -848,7 +870,7 @@ impl Talker {
             n,
             0,
             &links,
-            Some(sampler.next().to_bits() as u32),
+            Some(sampler.unit().to_bits() as u32),
         );
         prefill.submit(&pipe).context("the talker's prefill")?;
         let mut inflight: std::collections::VecDeque<Links> = std::collections::VecDeque::new();
@@ -859,8 +881,8 @@ impl Talker {
                 &predict,
                 &links,
                 g,
-                speech.sampling,
-                sampler.next().to_bits() as u32,
+                speech.book_sampling,
+                sampler.unit().to_bits() as u32,
             )?;
             let next = Links::new(talk_out.hidden, books);
             talk.grow(at + 1)?;
@@ -943,7 +965,10 @@ pub(crate) mod tests {
             "fr": {"name": "french", "id": 2061}, "ru": {"name": "russian", "id": 2069}},
         "prompt": {"open": "<|im_start|>assistant\n", "close": "<|im_end|>\n<|im_start|>assistant\n",
             "pad": "<tts_pad>", "text_bos": "<tts_text_bos>", "text_eos": "<tts_text_eod>"},
-        "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05}
+        "max_frames": 8192,
+        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
+        "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0,
+            "repetition_penalty": 1.0}
     }"#;
 
     pub(crate) fn qwen3_tts() -> Meta {
@@ -963,13 +988,44 @@ pub(crate) mod tests {
         assert!(why.contains("`codec`") && why.contains("bos"), "{why}");
     }
 
+    /// The release's generation config, as the meta states it: the talker
+    /// draws at 0.9 among its 50 likeliest, penalizing a first code said
+    /// before by 1.05; the code predictor the same, unpenalized; a sampling
+    /// this program does not draw by is refused, not drawn otherwise.
+    #[test]
+    fn a_meta_states_the_releases_sampling_or_is_refused() {
+        let meta = qwen3_tts();
+        let talker = Sampling {
+            temperature: 0.9,
+            top_k: 50,
+            top_p: 1.0,
+            repetition_penalty: 1.05,
+        };
+        assert_eq!(meta.sampling, talker);
+        assert_eq!(
+            meta.book_sampling,
+            Sampling {
+                repetition_penalty: 1.0,
+                ..talker
+            }
+        );
+        let refused = |key: &str, field: &str, value: f64| {
+            let mut stated: Value = serde_json::from_str(QWEN3_TTS).unwrap();
+            stated[key][field] = serde_json::json!(value);
+            Meta::of(&stated).unwrap_err()
+        };
+        assert!(refused("sampling", "top_p", 0.9).contains("top-p"));
+        assert!(refused("book_sampling", "top_p", 0.9).contains("`book_sampling`"));
+        assert!(refused("book_sampling", "repetition_penalty", 1.05).contains("penalizes"));
+    }
+
     #[test]
     fn a_speaker_speaks_its_dialect_in_its_language_or_when_left_to_the_model() {
         let meta = qwen3_tts();
         let eric = meta.speaker("Eric").unwrap();
         let ryan = meta.speaker("ryan").unwrap();
-        assert_eq!(meta.language("Chinese"), Some(Some("zh")));
-        assert_eq!(meta.language("auto"), Some(None));
+        assert_eq!(meta.language("Chinese"), Some("zh"));
+        assert_eq!(meta.language("auto"), None);
         assert_eq!(meta.language("xx"), None);
         assert_eq!(meta.spoken(eric, None), Some(2062));
         assert_eq!(meta.spoken(eric, Some("zh")), Some(2062));
