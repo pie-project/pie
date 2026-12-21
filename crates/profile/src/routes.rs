@@ -7,6 +7,9 @@
 //! A product takes its stated kernel (the first candidate) unless another
 //! candidate is measured faster than it by more than the two measurements'
 //! spread: equal within that noise, or unmeasured, the stated kernel serves.
+//! Only candidates that sum in the stated kernel's own order compete
+//! ([`Reduction`]): a time, measured or saved, never changes a product's
+//! bits, so two loads land the same numbers whatever their clocks read.
 //! The choice is a bank's at its rows and K, whatever the product does
 //! around it: a plain projection and its fused epilogue take the same
 //! kernel, so they land the same bits; the time is the kind a body serves
@@ -54,13 +57,42 @@ pub struct Shape {
     pub m: u32,
 }
 
+/// The order a kernel sums a product's K in: two kernels that state the
+/// same order land the same bits, so time alone may choose between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Reduction {
+    /// The order the kernel's own code states, named.
+    Stated(&'static str),
+    /// An order the kernel does not state (a library's algorithm): it
+    /// equals no other kernel's.
+    Opaque,
+}
+
+/// A kernel that can serve a product: its code in `[rates] product_ns` and
+/// the order it sums in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Candidate {
+    pub code: u32,
+    pub reduction: Reduction,
+}
+
+impl Candidate {
+    /// Whether `self` sums in `stated`'s order: may be timed against it.
+    #[must_use]
+    pub fn rivals(&self, stated: &Candidate) -> bool {
+        self.code == stated.code
+            || (self.reduction == stated.reduction && self.reduction != Reduction::Opaque)
+    }
+}
+
 /// A shape no measurement answered: the weights it met, in the order it met
-/// them (a body's layers), and the kernel codes that can serve it, the
-/// stated one first: what a load measures it over and under.
+/// them (a body's layers), and the candidates that compete to serve it (the
+/// stated one first, then those of its order): what a load measures it
+/// over and under.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Wanted {
     pub weights: Vec<u64>,
-    pub candidates: Vec<u32>,
+    pub candidates: Vec<Candidate>,
 }
 
 /// A bank: a product's `(rows, k, m)` as the table keys it.
@@ -150,15 +182,17 @@ impl Routes {
     }
 
     /// The kernel for `shape` among `candidates` (the stated kernel first):
-    /// the candidate measured fastest where it beats the stated kernel by
-    /// more than either measurement's spread, else the stated kernel. Where
+    /// of those that sum in the stated kernel's order ([`Candidate::rivals`]),
+    /// the one measured fastest where it beats the stated kernel by more
+    /// than either measurement's spread, else the stated kernel; a shape
+    /// the stated kernel alone can serve in its order is noted nowhere. Where
     /// a candidate is unmeasured, `weight` is noted for [`Routes::wanted`]
     /// and the stated kernel serves; unless the bank holds an estimate
     /// ([`Routes::estimating`]): then the candidates stated serve by the
     /// same rule, and `weight` is noted for [`Routes::behind`]. A forced or
     /// test table answers its
     /// kernel where it is a candidate.
-    pub fn pick(&self, shape: Shape, weight: u64, candidates: &[u32]) -> u32 {
+    pub fn pick(&self, shape: Shape, weight: u64, candidates: &[Candidate]) -> u32 {
         let kernel = self.choose(shape, weight, candidates);
         let bank = (shape.rows, shape.k, shape.m);
         self.picked
@@ -191,37 +225,54 @@ impl Routes {
     /// `picked`, `wanted`, or `behind`: used for read-only inspection and
     /// logging so diagnostics never perturb [`Routes::fingerprint`].
     #[must_use]
-    pub fn peek(&self, shape: Shape, candidates: &[u32]) -> u32 {
+    pub fn peek(&self, shape: Shape, candidates: &[Candidate]) -> u32 {
         self.choose_inner(shape, 0, candidates, false)
     }
 
-    fn choose(&self, shape: Shape, weight: u64, candidates: &[u32]) -> u32 {
+    fn choose(&self, shape: Shape, weight: u64, candidates: &[Candidate]) -> u32 {
         self.choose_inner(shape, weight, candidates, true)
     }
 
-    fn choose_inner(&self, shape: Shape, weight: u64, candidates: &[u32], record: bool) -> u32 {
-        let Some(&stated) = candidates.first() else {
+    fn choose_inner(
+        &self,
+        shape: Shape,
+        weight: u64,
+        candidates: &[Candidate],
+        record: bool,
+    ) -> u32 {
+        let Some(first) = candidates.first() else {
             return 0;
         };
-        if let Some(kernel) = self.all.filter(|k| candidates.contains(k)) {
+        let stated = first.code;
+        let serves = |k: &u32| candidates.iter().any(|c| c.code == *k);
+        if let Some(kernel) = self.all.filter(serves) {
             return kernel;
         }
         if let Some(&kernel) = self
             .forced
             .get(&(shape.rows, shape.k, shape.m))
-            .filter(|k| candidates.contains(k))
+            .filter(|k| serves(k))
         {
             return kernel;
         }
+        let rivals: Vec<Candidate> = candidates
+            .iter()
+            .filter(|c| c.rivals(first))
+            .copied()
+            .collect();
+        if rivals.len() < 2 {
+            return stated;
+        }
+        let candidates = &rivals[..];
         let bank = (shape.rows, shape.k, shape.m);
         let time = |kernel| self.times.get(&(bank, kernel)).copied();
         let known: Vec<(u32, f64, f64)> = candidates
             .iter()
-            .filter_map(|&kernel| time(kernel).map(|(_, ns, spread)| (kernel, ns, spread)))
+            .filter_map(|c| time(c.code).map(|(_, ns, spread)| (c.code, ns, spread)))
             .collect();
         let estimated = candidates
             .iter()
-            .any(|&kernel| self.estimated.contains(&(bank, kernel)));
+            .any(|c| self.estimated.contains(&(bank, c.code)));
         if known.len() < candidates.len() && !estimated {
             if record {
                 note(&self.wanted, shape, weight, candidates);
@@ -310,7 +361,12 @@ impl Routes {
 
 /// `shape` met with `weight` under `candidates`, noted in `notes` once a
 /// bank shape, under the kind first met.
-fn note(notes: &Mutex<BTreeMap<Shape, Wanted>>, shape: Shape, weight: u64, candidates: &[u32]) {
+fn note(
+    notes: &Mutex<BTreeMap<Shape, Wanted>>,
+    shape: Shape,
+    weight: u64,
+    candidates: &[Candidate],
+) {
     let mut notes = notes.lock().expect("routes lock poisoned");
     let at = notes
         .keys()
@@ -347,6 +403,24 @@ pub fn product_times(measured: &[(Shape, u32, f64, f64)]) -> Vec<crate::rates::P
 mod tests {
     use super::*;
 
+    fn named(code: u32, order: &'static str) -> Candidate {
+        Candidate {
+            code,
+            reduction: Reduction::Stated(order),
+        }
+    }
+
+    const PAIR: [Candidate; 2] = [
+        Candidate {
+            code: 10,
+            reduction: Reduction::Stated("rows"),
+        },
+        Candidate {
+            code: 20,
+            reduction: Reduction::Stated("rows"),
+        },
+    ];
+
     #[test]
     fn met_holds_the_banks_picked_since_meet_only() {
         let shape = |rows, m| Shape {
@@ -356,17 +430,56 @@ mod tests {
             m,
         };
         let routes = Routes::default();
-        routes.pick(shape(768, 64), 0, &[10, 20]);
+        routes.pick(shape(768, 64), 0, &PAIR);
         assert!(routes.met().is_empty(), "nothing is noted before `meet`");
         routes.meet();
         let laid = routes.with(&[]);
-        laid.pick(shape(3584, 64), 0, &[10, 20]);
+        laid.pick(shape(3584, 64), 0, &PAIR);
         assert_eq!(
             routes.met().into_iter().collect::<Vec<_>>(),
             vec![(3584, 1024, 64)],
             "a table laid over this one notes into the same `met`"
         );
-        routes.pick(shape(1024, 64), 0, &[10, 20]);
+        routes.pick(shape(1024, 64), 0, &PAIR);
         assert!(routes.met().is_empty(), "`met` closes the note");
+    }
+
+    #[test]
+    fn a_time_never_chooses_a_kernel_of_another_order() {
+        let shape = Shape {
+            kind: Kind::Plain,
+            rows: 2560,
+            k: 9728,
+            m: 32,
+        };
+        let opaque = |code| Candidate {
+            code,
+            reduction: Reduction::Opaque,
+        };
+        let stated = named(1, "skinny");
+        let candidates = [stated, opaque(2), named(3, "tiles"), opaque(4)];
+        let routes = Routes::default();
+        assert_eq!(routes.pick(shape, 0, &candidates), 1);
+        assert!(
+            routes.wanted().is_empty(),
+            "a stated kernel with no rival of its order wants no time"
+        );
+        // Every other candidate measured far faster: the stated kernel serves.
+        let timed = routes.with(&[
+            (shape, 1, 9000.0, 1.0),
+            (shape, 2, 10.0, 1.0),
+            (shape, 3, 10.0, 1.0),
+            (shape, 4, 10.0, 1.0),
+        ]);
+        assert_eq!(timed.pick(shape, 0, &candidates), 1);
+        // An opaque stated kernel is never displaced, not even by another opaque one.
+        let library = [opaque(2), opaque(4), stated];
+        assert_eq!(timed.pick(shape, 0, &library), 2);
+        // A rival of the same stated order still wins on time.
+        let rival = [stated, named(5, "skinny")];
+        let raced = routes.with(&[(shape, 1, 9000.0, 1.0), (shape, 5, 10.0, 1.0)]);
+        assert_eq!(raced.pick(shape, 0, &rival), 5);
+        assert_eq!(routes.pick(shape, 0, &rival), 1);
+        assert_eq!(routes.wanted()[&shape].candidates, rival.to_vec());
     }
 }

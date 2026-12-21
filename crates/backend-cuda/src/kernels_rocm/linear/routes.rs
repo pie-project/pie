@@ -2,12 +2,11 @@
 //! times measured in place (`[rates] product_ns`): the shared table
 //! ([`profile::routes`]), with this backend's two candidates.
 //!
-//! A product the turned kernel and the skinny kernel both cover takes the
-//! turned kernel only where the table measures it faster by more than the
-//! two measurements' spread; equal within that noise, or unmeasured, it
-//! takes the skinny kernel, by stated rule.
+//! The two sum a product's K in different orders (a wavefront's lanes; the
+//! matrix core's 16-row tiles), so a time never chooses between them: a
+//! product both cover takes the skinny kernel, by stated rule.
 
-pub use profile::routes::{Kind, Routes, Shape, Wanted, product_times};
+pub use profile::routes::{Candidate, Kind, Reduction, Routes, Shape, Wanted, product_times};
 
 /// A kernel that can serve a product: its code in `[rates] product_ns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,7 +19,16 @@ pub enum Kernel {
 
 impl Kernel {
     /// The candidates of a product both cover, the stated one first.
-    pub const CANDIDATES: [u32; 2] = [Kernel::Skinny as u32, Kernel::Turned as u32];
+    pub const CANDIDATES: [Candidate; 2] = [
+        Candidate {
+            code: Kernel::Skinny as u32,
+            reduction: Reduction::Stated("wavefront"),
+        },
+        Candidate {
+            code: Kernel::Turned as u32,
+            reduction: Reduction::Stated("matrix core"),
+        },
+    ];
 
     /// The kernel coded `code`, where it is one of this backend's.
     #[must_use]
