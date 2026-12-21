@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 use crate::common::bf16_bits;
 use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
+use poem::ops;
 use poem::ops::conv::{self, ConvShape};
-use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
+use poem::{
+    Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Value, Weight, fact, trace_hybrid,
+};
 use poem_compiler::{Budget, VoxelLadder};
 use poem_ir::InputAxis;
 
@@ -59,6 +62,35 @@ impl ForwardHybrid for Decoder {
         StateRows::new()
     }
     fn forward(&self, inputs: Input) {
+        let (y, g) = self.decode(&inputs);
+        poem::output("pixels", &y, Some(&g));
+    }
+}
+
+/// The decoder in two voxel classes: a `reference` lane's pixels pass a
+/// SiLU the `image` lane's do not, so one fire carries clips of both.
+struct TwoClasses(Decoder);
+
+impl ForwardHybrid for TwoClasses {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+    fn forward(&self, inputs: Input) {
+        inputs
+            .recorder()
+            .declare_switch("stream", &["image", "reference"]);
+        let (y, g) = self.0.decode(&inputs);
+        let image = fact::switch_is("stream", "image");
+        let y = Value::merge(vec![
+            y.on(image.clone()),
+            ops::elemwise::silu(&y.on(!image)),
+        ]);
+        poem::output("pixels", &y, Some(&g));
+    }
+}
+
+impl Decoder {
+    fn decode(&self, inputs: &Input) -> (Value, Value) {
         let g = inputs.grid();
         let x = inputs.input("voxels", Dtype::Bf16, InputAxis::Voxel, C_IN as u32, None);
         let (h, g1) = conv::conv3d(
@@ -79,8 +111,7 @@ impl ForwardHybrid for Decoder {
             ConvShape::same3(),
             None,
         );
-        let (y, g4) = conv::pixel_shuffle(&h, &g3, [1, 2, 2]);
-        poem::output("pixels", &y, Some(&g4));
+        conv::pixel_shuffle(&h, &g3, [1, 2, 2])
     }
 }
 
@@ -354,10 +385,13 @@ fn scratch() -> PathBuf {
 
 #[test]
 fn a_conv_decoder_fires_over_a_voxel_input_every_case() {
-    the_decoder_answers_the_reference_for_two_clips_of_different_boxes();
+    the_decoder_answers_the_reference_for_two_clips_of_different_boxes(false);
+    the_decoder_answers_the_reference_for_two_clips_of_different_boxes(true);
 }
 
-fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
+/// With `classes`, the two clips' lanes fall in two voxel classes of one
+/// fire (`image`, `reference`), each laid out and answered by its own.
+fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes(classes: bool) {
     if !crate::common::require_device() {
         return;
     }
@@ -366,7 +400,24 @@ fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
     let planes = write_checkpoint(&container);
 
     let decoder = Decoder::new();
-    let trace = trace_hybrid("d8-decoder", &decoder, Platform::Cuda);
+    let trace = if classes {
+        trace_hybrid(
+            "d8-decoder-classes",
+            &TwoClasses(Decoder::new()),
+            Platform::Cuda,
+        )
+    } else {
+        trace_hybrid("d8-decoder", &decoder, Platform::Cuda)
+    };
+    let streams = if classes {
+        ["image", "reference"].map(|stream| {
+            trace
+                .facts
+                .word(&Request::new(1, false).switched("stream", stream))
+        })
+    } else {
+        [0, 0]
+    };
     let source = ztensor::Source::open(&container).expect("the container opens");
     let contract = {
         let mut b = poem::import::Builder::new(&source, 1, Platform::Cuda);
@@ -400,12 +451,12 @@ fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
     let lanes = [
         Seated::of(Lane {
             slot: 0,
-            word: 0,
+            word: streams[0],
             tokens: &tokens,
         }),
         Seated::of(Lane {
             slot: 1,
-            word: 0,
+            word: streams[1],
             tokens: &tokens,
         }),
     ];
@@ -431,6 +482,13 @@ fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
     let mut worst = 0f32;
     for (lane, (got, boxes)) in answered.iter().enumerate() {
         let (want, want_box) = decode_ref(&inputs[lane].0, BOXES[lane], &planes);
+        let want: Vec<f32> = if classes && lane == 1 {
+            want.into_iter()
+                .map(|v| bf16_round(v / (1.0 + (-v).exp())))
+                .collect()
+        } else {
+            want
+        };
         assert_eq!(
             boxes,
             &vec![[want_box[0] as u32, want_box[1] as u32, want_box[2] as u32]],

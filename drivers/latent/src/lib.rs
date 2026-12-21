@@ -1,17 +1,22 @@
-//! The latent driver: OpenAI's `/v1/images/generations` over a model that
-//! states a latent space and its schedule: its `schedule` reading, or the
-//! fact where it has none; `/v1/audio/generations` ([`audio`]) over one
+//! The latent driver: `/v1/images/generations` and
+//! `/v1/images/edits` over a model that states a latent space and its
+//! schedule: its `schedule` reading, or the fact where it has none; an
+//! edit's pictures are read in its `reference` stream ([`reference`]);
+//! `/v1/audio/generations` ([`audio`]) over one
 //! whose latent decodes to a waveform (its meta's `audio`); and
 //! `/v1/videos/generations` ([`video`]) over one whose latent compresses
 //! time (its `latent`'s `temporal_compression`). Its text encoder
 //! reads a prompt as the route's `args` write it ([`template`]).
 //!
-//! `main` reads the request ([`compat::images`]) and runs one flat
-//! sampler, the text-to-image path of `examples/text-to-media`: one text
-//! pass for every picture's prompt rows, the one denoise loop
+//! `main` reads the request ([`compat::images`]: JSON, or an edit's form)
+//! and runs one flat sampler, the text-to-image path of
+//! `examples/text-to-media`: one text pass for every picture's prompt rows,
+//! a `vae.encode` pass for each reference picture, the one denoise loop
 //! ([`sampler`]) over each picture's latent, a clip of one frame (picture
-//! `i` seeded `seed + i`), the VAE's decode, and
-//! each picture back as a PNG. With `trace: true` the reply carries what
+//! `i` seeded `seed + i`; its group the prompt's lane, the latent's, and a
+//! `reference` lane a picture), the VAE's decode, and each picture back as
+//! a PNG. An edit that names no `size` is the size of its first picture as
+//! the model reads it. With `trace: true` the reply carries what
 //! was handed the host ([`Trace`]), recorded as text-to-media records it.
 
 use compat::{ApiError, Incoming, images};
@@ -21,6 +26,7 @@ use inferlet::latent::prelude::*;
 use compat::formats::latent as template;
 
 mod audio;
+mod reference;
 mod sampler;
 mod video;
 
@@ -36,7 +42,9 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
 
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
 /// their count: one text pass, a lane and group a prompt. The first `drop`
-/// rows of each, its template's own, are left out.
+/// rows of each, its template's own, are left out. Where the model states
+/// its text padding ([`model::TextPad`]), each prompt is read padded, no row
+/// attending a pad, and its pads' rows are the prompt's too.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
@@ -58,16 +66,28 @@ fn encode(
             context.width
         ));
     }
+    let pad = model::text_pad()?;
+    let max = model::text_max_tokens()?;
     let pass = ForwardPass::new();
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
+    // Each prompt's ids before its padding.
+    let mut owns = Vec::with_capacity(prompts.len());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
         // Cut where the model's text encoder stops reading, as its
         // release's tokenizer does.
-        let ids = match model::text_max_tokens()? {
+        let mut ids = match max {
             Some(max) => cut(read(prompt)?, max, model::role("eos")),
             None => read(prompt)?,
         };
+        let own = ids.len() as u32;
+        if let Some(pad) = pad {
+            ids.resize(
+                pad.rows(own, max) as usize,
+                inferlet::tokenizer::role("pad")?,
+            );
+        }
+        owns.push(own);
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -100,9 +120,39 @@ fn encode(
     let all = indptr[prompts.len()];
     pass.embed(&Channel::from(tokens), &Channel::from(indptr))?;
     pass.readout(&Channel::from_iter(0..all))?;
+    // Padded, a row attends its prompt's own ids at or before it, and a pad
+    // reads where the model states.
+    let positions = match pad {
+        Some(pad) => {
+            let keys = lens.iter().map(|&(total, ..)| total).max().unwrap_or(0);
+            let mut mask = Vec::with_capacity((all * keys) as usize);
+            let mut at = Vec::with_capacity(all as usize);
+            for (&(total, ..), &own) in lens.iter().zip(&owns) {
+                for row in 0..total {
+                    mask.extend((0..keys).map(|key| key <= row && key < own));
+                    at.push(match pad.position {
+                        Some(position) if row >= own => position,
+                        _ => row,
+                    });
+                }
+            }
+            pass.mask(&Channel::from_shaped([all, keys], mask))?;
+            pad.position.map(|_| Channel::from(at))
+        }
+        None => None,
+    };
     if text.state {
         let sets: Vec<WorkingSet> = prompts.iter().map(|_| WorkingSet::new()).collect();
-        pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+        let geometry = StateGeometry {
+            positions: positions.as_ref(),
+            ..StateGeometry::default()
+        };
+        pass.state(&sets.iter().collect::<Vec<_>>(), geometry)?;
+    } else if positions.is_some() {
+        return Err(
+            "`text.pad.position` places a pad, and this text encoder holds no state to place it in"
+                .into(),
+        );
     }
     let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
     pass.epilogue(move || {
@@ -168,13 +218,23 @@ impl Modality {
         }
     }
 
-    fn route(self) -> &'static str {
+    /// The routes it is served at, the first its own.
+    fn routes(self) -> &'static [&'static str] {
         match self {
-            Modality::Image => "/v1/images/generations",
-            Modality::Audio => "/v1/audio/generations",
-            Modality::Video => "/v1/videos/generations",
+            Modality::Image => &["/v1/images/generations", "/v1/images/edits"],
+            Modality::Audio => &["/v1/audio/generations"],
+            Modality::Video => &["/v1/videos/generations"],
         }
     }
+}
+
+/// Whether a request's body is a form (an edit's files), not JSON.
+fn is_form(req: &inferlet::Request) -> bool {
+    req.content_type().is_some_and(|t| {
+        t.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("multipart/form-data")
+    })
 }
 
 #[inferlet::driver]
@@ -182,14 +242,20 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let incoming = Incoming::of(&req)?;
+    let incoming = if is_form(&req) {
+        Incoming::of_head(&req)
+    } else {
+        Incoming::of(&req)?
+    };
     let template = inferlet::meta::meta_value()
         .and_then(|meta| template::stated(&meta, &args))
         .map_err(ApiError::openai_server)?;
     let modality = Modality::of_model().map_err(ApiError::openai_server)?;
-    incoming.asks_for(modality.route())?;
+    let routes = modality.routes();
+    let asked = incoming.path.trim_end_matches('/');
+    incoming.asks_for(routes.iter().find(|r| **r == asked).unwrap_or(&routes[0]))?;
     match modality {
-        Modality::Image => serve_image(&incoming, &template).await,
+        Modality::Image => serve_image(&incoming, &req, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
         Modality::Video => serve_video(&incoming, &template).await,
     }
@@ -197,9 +263,26 @@ async fn serve(
 
 async fn serve_image(
     incoming: &Incoming,
+    http: &inferlet::Request,
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let req = images::parse(&incoming.body)?;
+    let req = if is_form(http) {
+        images::parse_form(http.header("content-type").unwrap_or_default(), &http.body)?
+    } else {
+        images::parse(&incoming.body)?
+    };
+    // Each picture the request edits, laid out as the model reads it.
+    let pictures = if req.references.is_empty() {
+        reference::Pictures {
+            frames: Vec::new(),
+            window: None,
+        }
+    } else {
+        reference::lane_of_model()?;
+        reference::pictures(&req, &http.body)
+            .await
+            .map_err(Failed::into_error)?
+    };
     // A model whose schedule is a reading states no fact, and no step count.
     let pinned = model::schedule()
         .map_err(ApiError::openai_server)?
@@ -209,7 +292,7 @@ async fn serve_image(
         None if pinned > 0 => pinned,
         None => return Err(images::steps_required().into()),
     };
-    let (pngs, trace) = generate(&req, template, steps)
+    let (pngs, trace) = generate(&req, &pictures, template, steps)
         .await
         .map_err(Failed::into_error)?;
     let trace = trace
@@ -288,17 +371,27 @@ impl From<&str> for Failed {
 
 async fn generate(
     req: &images::ImageRequest,
+    pictures: &reference::Pictures,
     template: &PromptTemplate,
     steps: u32,
 ) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
+    // An edit that names no size makes its lone picture's canvas and
+    // answers the picture's window of it.
+    let window = pictures.window.filter(|_| !req.sized);
+    let pictures = &pictures.frames;
     let images = req.n as usize;
     let space = model::latent()?.ok_or("this model states no latent space")?;
     if space.temporal_compression > 1 {
         return Err("this model makes video; images/generations makes pictures".into());
     }
     let (sc, c) = (space.spatial_compression, space.channels);
-    let width = (req.width / sc).max(1) * sc;
-    let height = (req.height / sc).max(1) * sc;
+    // An edit that names no size is its first picture's.
+    let (width, height) = match pictures.first() {
+        Some(first) if !req.sized => (first.width(), first.height()),
+        _ => (req.width, req.height),
+    };
+    let width = (width / sc).max(1) * sc;
+    let height = (height / sc).max(1) * sc;
     let (lh, lw) = (height / sc, width / sc);
     let lat = [1, lh, lw, c];
     let n = lh * lw;
@@ -314,11 +407,12 @@ async fn generate(
         return Err("`denoise` reads no `context`".into());
     }
     let guidance = req.guidance.unwrap_or(1.0);
-    let streams = [
+    let mut streams = vec![
         sampler::Stream {
             name: "context".into(),
             decl: context,
             sample: None,
+            given: Vec::new(),
         },
         sampler::Stream {
             name: "latents".into(),
@@ -328,6 +422,7 @@ async fn generate(
                 shape: sampler::Shape::Clip(lat),
                 velocity: "velocity".into(),
             }),
+            given: Vec::new(),
         },
     ];
 
@@ -335,6 +430,28 @@ async fn generate(
     let pipe = Pipeline::new();
     let texts: Vec<&str> = vec![req.prompt.as_str(); images];
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+
+    // Each reference picture's latent and its place, read in its own lane of
+    // the `reference` stream: a picture a lane in every picture's group.
+    if !pictures.is_empty() {
+        let ref_lane = reference::lane_of_model()?;
+        for (k, picture) in pictures.iter().enumerate() {
+            streams.push(sampler::Stream {
+                name: reference::STREAM.into(),
+                decl: ref_lane.clone(),
+                sample: None,
+                given: vec![
+                    ("latents".into(), reference::encode(&pipe, picture)?),
+                    (reference::STREAM.into(), Channel::from([k as f32])),
+                ],
+            });
+        }
+        if let Some(trace) = &mut trace {
+            trace
+                .passes
+                .extend(pictures.iter().map(|_| "vae.encode".into()));
+        }
+    }
     if let Some(trace) = &mut trace {
         trace.latent = lat.to_vec();
         trace.seeds = (0..req.n).map(|i| req.seed + i).collect();
@@ -342,7 +459,9 @@ async fn generate(
         trace.sigmas.clone_from(&sched.sigmas);
         trace.guidance = guidance;
         trace.cfg = false;
+        // (the inputs the prompt's and the latent's lanes bind)
         trace.denoise_inputs = (streams.iter())
+            .filter(|s| s.given.is_empty())
             .flat_map(|s| &s.decl.inputs)
             .map(|i| i.name.clone())
             .collect();
@@ -412,7 +531,10 @@ async fn generate(
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
-        let picture = pixels.take_frames(width, height, 1, 24.0)?;
+        let mut picture = pixels.take_frames(width, height, 1, 24.0)?;
+        if let Some((left, top, w, h)) = window {
+            picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
+        }
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
         pngs.push(picture.encode(ImageFormat::Png)?.bytes());
     }

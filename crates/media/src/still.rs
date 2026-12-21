@@ -306,6 +306,68 @@ pub fn crop(
     Ok(out)
 }
 
+/// How [`mirror`] reads a picture past its edge: `Reflect` mirrors about
+/// the edge pixel (`d c b | a b c d | c b a`), `Symmetric` about the edge
+/// (`c b a | a b c d | d c b`), as numpy's `pad` modes of those names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mirror {
+    Reflect,
+    Symmetric,
+}
+
+/// The source index along a side of `n` pixels that index `i` (any
+/// integer) reads, the side mirrored past its ends by `mirror`, again and
+/// again (numpy's pad does the same for a pad past one side's length).
+fn mirrored(i: i64, n: i64, mirror: Mirror) -> i64 {
+    match mirror {
+        Mirror::Reflect if n == 1 => 0,
+        Mirror::Reflect => {
+            let period = 2 * (n - 1);
+            let at = i.rem_euclid(period);
+            if at < n { at } else { period - at }
+        }
+        Mirror::Symmetric => {
+            let at = i.rem_euclid(2 * n);
+            if at < n { at } else { 2 * n - 1 - at }
+        }
+    }
+}
+
+/// `rgb`, `width` × `height`, set at `(left, top)` of a `target_width` ×
+/// `target_height` canvas, the canvas past it the picture mirrored about
+/// its edges by `mirror`.
+#[allow(clippy::too_many_arguments)]
+pub fn mirror(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    left: u32,
+    top: u32,
+    target_width: u32,
+    target_height: u32,
+    mirror: Mirror,
+) -> Result<Vec<u8>, String> {
+    let owed = width as usize * height as usize * 3;
+    if rgb.len() != owed || owed == 0 {
+        return Err(format!(
+            "a {height} x {width} RGB picture is {owed} bytes and {} arrived",
+            rgb.len()
+        ));
+    }
+    let cols: Vec<usize> = (0..i64::from(target_width))
+        .map(|x| mirrored(x - i64::from(left), i64::from(width), mirror) as usize)
+        .collect();
+    let mut out = Vec::with_capacity(target_width as usize * target_height as usize * 3);
+    for y in 0..i64::from(target_height) {
+        let row = mirrored(y - i64::from(top), i64::from(height), mirror) as usize;
+        let row = &rgb[row * width as usize * 3..(row + 1) * width as usize * 3];
+        for &x in &cols {
+            out.extend_from_slice(&row[x * 3..x * 3 + 3]);
+        }
+    }
+    Ok(out)
+}
+
 /// For each of `to` pixels along a side, the two of `from` about its center
 /// and how far it lies from the first to the second.
 fn nearest(from: u32, to: u32) -> Vec<(usize, usize, f32)> {
@@ -339,6 +401,7 @@ mod tests {
         a_png_decodes_back_to_the_pixels_it_encoded();
         a_covering_resize_is_pillow_s_to_the_byte();
         a_crop_cuts_within_and_pads_past_the_picture();
+        a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
         jpeg_and_webp_carry_the_same_picture();
     }
 
@@ -400,6 +463,31 @@ mod tests {
         let away = crop(&rgb, w, h, 10, 0, 2, 1, [7; 3]).expect("all fill");
         assert_eq!(away, vec![7; 6]);
         assert!(crop(&rgb[1..], w, h, 0, 0, 1, 1, [0; 3]).is_err());
+    }
+
+    /// A picture set on a larger canvas reads itself mirrored past its
+    /// edges: about the edge pixel (reflect) or the edge (symmetric).
+    fn a_mirrored_canvas_reads_the_picture_as_numpy_pads_it() {
+        // One row `a b c` (the red channel 1, 2, 3), padded 4 left, 2 right.
+        let rgb: Vec<u8> = [1u8, 2, 3].iter().flat_map(|&v| [v, 0, 0]).collect();
+        let red = |out: Vec<u8>| out.chunks(3).map(|p| p[0]).collect::<Vec<_>>();
+        let reflect = mirror(&rgb, 3, 1, 4, 0, 9, 1, Mirror::Reflect).expect("reflects");
+        // numpy.pad([1, 2, 3], (4, 2), "reflect")
+        assert_eq!(red(reflect), [1, 2, 3, 2, 1, 2, 3, 2, 1]);
+        let symmetric = mirror(&rgb, 3, 1, 4, 0, 9, 1, Mirror::Symmetric).expect("mirrors");
+        // numpy.pad([1, 2, 3], (4, 2), "symmetric")
+        assert_eq!(red(symmetric), [3, 3, 2, 1, 1, 2, 3, 3, 2]);
+        // Down a column as across a row; the picture itself is where it is set.
+        let (w, h) = (4u32, 3u32);
+        let grid = gradient(w, h);
+        let px = |x: usize, y: usize| grid[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3].to_vec();
+        let set = mirror(&grid, w, h, 1, 2, 6, 6, Mirror::Reflect).expect("reflects");
+        let at = |x: usize, y: usize| set[(y * 6 + x) * 3..(y * 6 + x) * 3 + 3].to_vec();
+        assert_eq!(at(1, 2), px(0, 0));
+        assert_eq!(at(4, 4), px(3, 2));
+        assert_eq!(at(0, 0), px(1, 2));
+        assert_eq!(at(5, 5), px(2, 1));
+        assert!(mirror(&grid[1..], w, h, 0, 0, 1, 1, Mirror::Reflect).is_err());
     }
 
     fn gradient(w: u32, h: u32) -> Vec<u8> {

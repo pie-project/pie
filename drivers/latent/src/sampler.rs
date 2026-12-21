@@ -83,12 +83,15 @@ pub struct Sample {
     pub velocity: String,
 }
 
-/// One stream of the denoiser: its lane, and the sample it denoises where
-/// it reads one.
+/// One lane of a stream of the denoiser: its lane, the sample it denoises
+/// where it reads one, and the inputs the caller gives it alone, by name (a
+/// reference picture's latent and place); a stream that holds no sample and
+/// is given nothing conditions its group on what the prompt makes.
 pub struct Stream {
     pub name: String,
     pub decl: model::LaneDecl,
     pub sample: Option<Sample>,
+    pub given: Vec<(String, Channel)>,
 }
 
 /// The denoiser's streams that bind inputs, as the model states them (its
@@ -106,7 +109,12 @@ pub fn streams(
             continue;
         }
         let sample = sample(&name, &decl)?;
-        streams.push(Stream { name, decl, sample });
+        streams.push(Stream {
+            name,
+            decl,
+            sample,
+            given: Vec::new(),
+        });
     }
     Ok(streams)
 }
@@ -582,12 +590,23 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     let at = g * per + s as u32;
                     on(&pass, at, reading, &stream.name)?;
                     pass.group(at, g)?;
-                    // A stream holding no sample conditions its group: the
-                    // context rows the prompt made.
-                    let context = stream.sample.is_none();
-                    let rows = match &stream.sample {
-                        Some(plan) => plan.shape.rows_and_width().0,
-                        None => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
+                    // A stream holding no sample and given nothing conditions
+                    // its group: the context rows the prompt made. A given
+                    // latent's rows are its cells.
+                    let given = |name: &str| {
+                        (stream.given.iter())
+                            .find(|(n, _)| n == name)
+                            .map(|(_, ch)| ch)
+                    };
+                    let context = stream.sample.is_none() && stream.given.is_empty();
+                    let rows = match (&stream.sample, given("latents")) {
+                        (Some(plan), _) => plan.shape.rows_and_width().0,
+                        (None, Some(latent)) => {
+                            let shape = latent.shape();
+                            let dims = shape.dims();
+                            dims[..dims.len().saturating_sub(1)].iter().product()
+                        }
+                        (None, None) => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
                     };
                     placed.push(Placed {
                         lane: at,
@@ -598,6 +617,10 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     let sample = samples.iter().find(|x| x.item == item && x.s == s as u32);
                     let plan = stream.sample.as_ref().zip(sample);
                     for input in &stream.decl.inputs {
+                        if let Some(ch) = given(&input.name) {
+                            pass.input(at, &input.name, ch)?;
+                            continue;
+                        }
                         let ch = match (input.name.as_str(), plan) {
                             (name, Some((plan, x))) if name == plan.input => {
                                 x.x_in.as_ref().unwrap_or(&x.x)

@@ -1,15 +1,20 @@
-//! OpenAI's `/v1/images/generations`: a prompt in, `n` pictures out as
-//! base64 PNGs (`b64_json`).
+//! `/v1/images/generations` and `/v1/images/edits`: a prompt in,
+//! and the pictures it edits, `n` pictures out as base64 PNGs (`b64_json`).
 //!
-//! Beyond OpenAI's fields a request may name the sampler's `seed` (0 by
-//! default; picture `i` is seeded `seed + i`), its `steps` and `guidance`,
-//! and `trace: true`, which returns what the sampler handed the host.
-//! `response_format: "url"` is refused: nothing here hosts a file.
+//! An edit's pictures are its references: the files of its form (`image[]`,
+//! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
+//! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
+//! refused: nothing here repaints a region. Beyond the API's own fields a request
+//! may name the sampler's `seed` (0 by default; picture `i` is seeded
+//! `seed + i`), its `steps` and `guidance`, and `trace: true`, which returns
+//! what the sampler handed the host. `response_format: "url"` is refused:
+//! nothing here hosts a file.
 
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
-use crate::image::to_base64;
+use crate::image::{Picture, to_base64};
+use crate::multipart::{Form, Part, Source};
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
@@ -26,6 +31,19 @@ pub struct ImageRequest {
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
     pub trace: bool,
+    /// Whether the request names its `size` (`auto` names none).
+    pub sized: bool,
+    /// The pictures it edits, in order.
+    pub references: Vec<Reference>,
+}
+
+/// A picture a request edits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reference {
+    /// Named in its JSON: bytes, or a URL to fetch.
+    Picture(Picture),
+    /// A file of its form, where its bytes sit in the body.
+    Part(Part),
 }
 
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
@@ -66,11 +84,42 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     if !(1..=MAX_IMAGES).contains(&n) {
         return Err(invalid(format!("`n` must be 1 to {MAX_IMAGES}"), "n"));
     }
+    let sized = !matches!(body.get("size"), None | Some(Value::Null))
+        && body.get("size").and_then(Value::as_str) != Some("auto");
     let (width, height) = match body.get("size") {
         None | Some(Value::Null) => DEFAULT_SIZE,
         Some(Value::String(s)) => size(s)
             .ok_or_else(|| invalid(format!("`size` is `WIDTHxHEIGHT`, not `{s}`"), "size"))?,
         Some(_) => return Err(invalid("`size` must be a string", "size")),
+    };
+    if !matches!(body.get("mask"), None | Some(Value::Null)) {
+        return Err(invalid(
+            "a `mask` is not served: the pictures are references the prompt edits",
+            "mask",
+        ));
+    }
+    let references = match body.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(images)) => images
+            .iter()
+            .map(|image| {
+                let url = match image.get("image_url") {
+                    Some(Value::String(url)) => Some(url.as_str()),
+                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+                    _ => None,
+                };
+                let url = url.ok_or_else(|| {
+                    invalid(
+                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
+                        "images",
+                    )
+                })?;
+                crate::image::url(url)
+                    .map(Reference::Picture)
+                    .map_err(|why| invalid(why, "images"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
     match body.get("response_format").and_then(Value::as_str) {
         None | Some("b64_json") => {}
@@ -118,7 +167,59 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         steps: uint(body, "steps")?,
         guidance,
         trace,
+        sized,
+        references,
     })
+}
+
+/// The form fields read as numbers, as a JSON body states them.
+const NUMBERS: [&str; 4] = ["n", "seed", "steps", "guidance"];
+
+/// An edit sent as `multipart/form-data` of `content_type`: its text fields
+/// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
+/// boolean), its files `image[]` (or `image`) its references, in order.
+pub fn parse_form<S: Source + ?Sized>(
+    content_type: &str,
+    body: &S,
+) -> Result<ImageRequest, ApiError> {
+    let form = Form::parse(content_type, body)?;
+    let mut fields = Map::new();
+    let mut references = Vec::new();
+    for part in &form.parts {
+        match part.name.as_str() {
+            "image" | "image[]" => {
+                if part.len == 0 {
+                    return Err(invalid("an `image` of the form is empty", "image"));
+                }
+                references.push(Reference::Part(part.clone()));
+            }
+            "mask" => {
+                return Err(invalid(
+                    "a `mask` is not served: the pictures are references the prompt edits",
+                    "mask",
+                ));
+            }
+            name => {
+                let text = form.text_of(part)?;
+                let text = text.trim();
+                let value = match name {
+                    _ if NUMBERS.contains(&name) => text
+                        .parse::<serde_json::Number>()
+                        .map_or_else(|_| Value::String(text.into()), Value::Number),
+                    "trace" => match text {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        other => Value::String(other.into()),
+                    },
+                    _ => Value::String(text.into()),
+                };
+                fields.insert(name.into(), value);
+            }
+        }
+    }
+    let mut req = parse(&Value::Object(fields))?;
+    req.references = references;
+    Ok(req)
 }
 
 /// A 400 for a request that names no `steps`, of a model that states no count
@@ -207,5 +308,61 @@ mod tests {
             "output_format"
         );
         assert_eq!(param(json!({"prompt": "x", "trace": 1})), "trace");
+        assert_eq!(
+            param(json!({"prompt": "x", "images": [{"file_id": "f"}]})),
+            "images"
+        );
+        assert_eq!(
+            param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
+            "mask"
+        );
+    }
+
+    #[test]
+    fn an_edit_reads_its_pictures_from_json_or_its_form() {
+        let req = parse(&json!({
+            "prompt": "make it red",
+            "images": [{"image_url": "data:image/png;base64,AAEC"}, {"image_url": "https://x/y.png"}],
+        }))
+        .unwrap();
+        assert!(!req.sized);
+        assert_eq!(
+            req.references,
+            [
+                Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+                Reference::Picture(Picture::Remote("https://x/y.png".into())),
+            ]
+        );
+
+        let form = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmake it red\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n512x384\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"seed\"\r\n\r\n7\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n",
+            "Content-Type: image/png\r\n\r\nPNG1\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"b.png\"\r\n\r\nPNG22\r\n",
+            "--b--\r\n",
+        );
+        let req = parse_form("multipart/form-data; boundary=b", form.as_bytes()).unwrap();
+        assert_eq!(
+            (req.prompt.as_str(), req.width, req.height, req.seed),
+            ("make it red", 512, 384, 7)
+        );
+        assert!(req.sized);
+        let lens: Vec<u64> = (req.references.iter())
+            .map(|r| match r {
+                Reference::Part(part) => part.len,
+                Reference::Picture(_) => 0,
+            })
+            .collect();
+        assert_eq!(lens, [4, 5]);
+
+        let masked = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",
+            "--b--\r\n",
+        );
+        let refused = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap_err();
+        assert_eq!(refused.body["error"]["param"], "mask");
     }
 }
