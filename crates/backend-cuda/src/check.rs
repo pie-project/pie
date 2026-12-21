@@ -29,17 +29,21 @@ const PAGE: u32 = engine::load::CUDA_PAGE_SIZE;
 /// with the user's profiles.
 pub struct Check {
     artifact: PathBuf,
-    deployment: String,
+    deployment: poem_compiler::catalog::Deployment,
     profiles: Option<PathBuf>,
 }
 
-/// The check bench of `artifact` (its deployment named), the user's
+/// The check bench of `artifact` served as `deployment`, the user's
 /// profiles under `profiles`.
 #[must_use]
-pub fn bench(artifact: &Path, deployment: &str, profiles: Option<&Path>) -> Check {
+pub fn bench(
+    artifact: &Path,
+    deployment: &poem_compiler::catalog::Deployment,
+    profiles: Option<&Path>,
+) -> Check {
     Check {
         artifact: artifact.to_path_buf(),
-        deployment: deployment.to_owned(),
+        deployment: deployment.clone(),
         profiles: profiles.map(Path::to_path_buf),
     }
 }
@@ -284,18 +288,8 @@ pub fn teacher_forced_logits(
     let prefill = prefill.clamp(1, tokens.len());
     let trace = row.trace(poem::Platform::Cuda);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    // Read as serving reads a canonical artifact: lowered for the platform,
-    // so a joined param resolves to the legs the file stores.
-    let served = row.program();
-    let contract = served
-        .program
-        .import_own(
-            &source,
-            poem::Platform::Cuda,
-            &served.knobs,
-            &row.lowering(poem::Platform::Cuda),
-            row.deploy.tp,
-        )
+    let contract = row
+        .contract(&source, poem::Platform::Cuda)
         .map_err(|e| e.to_string())?;
     drop(source);
     let target =

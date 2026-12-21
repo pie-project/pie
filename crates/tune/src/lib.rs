@@ -39,7 +39,7 @@ pub type Rates =
 pub type BenchOf = for<'a> fn(
     &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String>;
 
 /// `pie tune` for one backend.
@@ -119,24 +119,12 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The deployment `backend`'s loads of `artifact` read it by: the
-/// architecture `arch` serving it as stored on that backend, spelled
-/// `<entry>-<deploy>`, as the compiler's catalog reads a target.
+/// The deployment `arch` serves `artifact` as on `backend`: as a load
+/// composes it, whatever precisions the artifact's groups hold.
 ///
 /// # Errors
 ///
 /// An artifact the architecture does not serve.
-pub fn served_as(
-    artifact: &Path,
-    arch: &runtime::arch::Arch,
-    backend: &str,
-) -> Result<String, String> {
-    let served = served(artifact, arch, backend)?;
-    Ok(format!("{}-{}", served.name, served.deploy))
-}
-
-/// The deployment `arch` serves `artifact` as on `backend`: as a load
-/// composes it, whatever precisions the artifact's groups hold.
 pub fn served(
     artifact: &Path,
     arch: &runtime::arch::Arch,
@@ -164,12 +152,12 @@ fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String>
 }
 
 /// The check models laid out for `backend`, each with the deployment it
-/// serves as ([`served_as`]): explicit `.zt` paths or directories in
+/// serves as ([`served`]): explicit `.zt` paths or directories in
 /// `req.check`, or matching artifacts under `req.artifacts`.
 fn pick_models(
     backend: &str,
     req: &TuneRequest<'_>,
-) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+) -> Result<Vec<(std::path::PathBuf, runtime::catalog::Deployment)>, String> {
     if req.no_check {
         return Ok(Vec::new());
     }
@@ -194,10 +182,7 @@ fn pick_models(
                      `--arch <family>.poem` and its `-a` arguments"
                 )
             })?;
-            picked.push((
-                candidate.to_path_buf(),
-                served_as(candidate, arch, backend)?,
-            ));
+            picked.push((candidate.to_path_buf(), served(candidate, arch, backend)?));
             continue;
         }
         if candidate.is_dir() {
@@ -213,7 +198,8 @@ fn pick_models(
         let hit = found
             .iter()
             .find(|(path, d)| {
-                d == name
+                let d = d.to_string();
+                d == *name
                     || d.contains(name.as_str())
                     || path.to_string_lossy().contains(name.as_str())
             })
@@ -235,8 +221,8 @@ fn artifacts(
     store: &Path,
     arch: Option<&runtime::arch::Arch>,
     backend: &str,
-) -> Vec<(std::path::PathBuf, String)> {
-    let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+) -> Vec<(std::path::PathBuf, runtime::catalog::Deployment)> {
+    let mut out: Vec<(u64, std::path::PathBuf, runtime::catalog::Deployment)> = Vec::new();
     let Some(arch) = arch else {
         return Vec::new();
     };
@@ -247,7 +233,7 @@ fn artifacts(
         if path.extension().is_none_or(|e| e != "zt") {
             return;
         }
-        let Ok(deployment) = served_as(&path, arch, backend) else {
+        let Ok(deployment) = served(&path, arch, backend) else {
             return;
         };
         let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
@@ -371,14 +357,9 @@ tune_grid!(tune_metal, backend_metal, "metal");
 fn bench_vulkan<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = backend_vulkan::check::bench(
-        req.profiles,
-        artifact,
-        deployment,
-        runtime::engine::load::contract_for,
-    )?;
+    let bench = backend_vulkan::check::bench(req.profiles, artifact, deployment)?;
     Ok(Box::new(bench))
 }
 
@@ -386,14 +367,9 @@ fn bench_vulkan<'a>(
 fn bench_wgpu<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = backend_wgpu::check::bench(
-        req.profiles,
-        artifact,
-        deployment,
-        runtime::engine::load::contract_for,
-    )?;
+    let bench = backend_wgpu::check::bench(req.profiles, artifact, deployment)?;
     Ok(Box::new(bench))
 }
 
@@ -412,7 +388,7 @@ fn rates_metal(
 fn bench_metal<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
     Ok(Box::new(backend_metal::tune::check_bench(
         Some(req.profiles),
@@ -433,7 +409,7 @@ fn tune_cuda(req: &TuneRequest<'_>, say: &mut dyn FnMut(&str)) -> Result<Tuned, 
 fn bench_cuda<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
     Ok(Box::new(backend_cuda::check::bench(
         artifact,

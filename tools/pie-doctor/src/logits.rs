@@ -132,7 +132,7 @@ pub fn run(
 
     let (artifact, deployment) =
         resolve_artifact_and_deployment(&args.weights, args.arch.as_deref(), &args.args)?;
-    let named = format!("{}-{}", deployment.name, deployment.deploy);
+    let named = deployment.to_string();
 
     let cfg_profile = cfg_doc
         .as_ref()

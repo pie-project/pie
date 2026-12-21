@@ -100,27 +100,14 @@ pub struct Shape {
 /// Load `artifact` under `knobs` shaped by `shape` (from the trace).
 pub fn load(
     artifact: &Path,
-    deployment: &str,
+    row: &poem_compiler::catalog::Deployment,
     knobs: crate::Knobs,
     shape: impl FnOnce(&poem_ir::Trace) -> Shape,
 ) -> Result<(crate::Shell, poem_ir::Trace), String> {
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(poem::Platform::Cuda);
-    load_traced(artifact, trace, row.deploy.tp, knobs, shape)
-}
-
-/// [`load`] of `trace`, cut `tp` ways, where no catalog row names it.
-pub fn load_traced(
-    artifact: &Path,
-    trace: poem_ir::Trace,
-    tp: u32,
-    knobs: crate::Knobs,
-    shape: impl FnOnce(&poem_ir::Trace) -> Shape,
-) -> Result<(crate::Shell, poem_ir::Trace), String> {
-    use poem::Platform;
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    let contract = poem::import::own_contract(&source, &trace.params, tp, Platform::Cuda)
+    let contract = row
+        .contract(&source, poem::Platform::Cuda)
         .map_err(|e| e.to_string())?;
     drop(source);
     let target =
@@ -165,7 +152,7 @@ pub fn load_traced(
 /// Serve `artifact` under `chip`: a prompt, then steps at each lane count.
 fn serve(
     artifact: &Path,
-    deployment: &str,
+    deployment: &poem_compiler::catalog::Deployment,
     chip: Profile,
     profiles: Option<&Path>,
 ) -> Result<Serving, String> {
@@ -250,9 +237,8 @@ fn serve(
 
 /// A fingerprint of the fused trace and compiled plan a load under `chip`
 /// runs, built as `serve/load.rs` builds them.
-fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
+fn plan_of(row: &poem_compiler::catalog::Deployment, chip: &Profile, sms: u32) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let row = poem_compiler::catalog::deployment(deployment)?;
     let engine = crate::chip::Engine::of(chip);
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let profile = poem_compiler::DeviceProfile::of(chip, sms, &crate::EXCLUSIVE, grouped);
@@ -324,7 +310,7 @@ pub fn patches(trace: &poem_ir::Trace, slots: u32) -> Option<poem_compiler::Patc
 }
 
 struct Cuda<'a> {
-    models: &'a [(PathBuf, String)],
+    models: &'a [(PathBuf, poem_compiler::catalog::Deployment)],
     device: &'a str,
     base: &'a Profile,
     facts: &'a Facts,
@@ -351,7 +337,7 @@ impl Bench for Cuda<'_> {
     }
 
     fn models(&self) -> Vec<String> {
-        self.models.iter().map(|(_, d)| d.clone()).collect()
+        self.models.iter().map(|(_, d)| d.to_string()).collect()
     }
 
     fn file(&self, entries: &[(String, String)]) -> Result<String, String> {
@@ -384,7 +370,7 @@ impl Bench for Cuda<'_> {
 /// progress.
 pub fn run(
     profiles: Option<&Path>,
-    models: &[(PathBuf, String)],
+    models: &[(PathBuf, poem_compiler::catalog::Deployment)],
     mix: search::Mix,
     say: &mut dyn FnMut(&str),
 ) -> Result<Outcome, String> {
@@ -417,7 +403,7 @@ pub fn run(
             });
         }
     } else {
-        let names: Vec<&str> = models.iter().map(|(_, d)| d.as_str()).collect();
+        let names = bench.models();
         say(&format!(
             "searching {} decisions end to end on {}",
             knobs.len(),
