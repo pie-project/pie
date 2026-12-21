@@ -2321,6 +2321,10 @@ fn pick_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
         .map(|i| i as u32)
 }
 
+/// A kept frame's descriptor that binds a pool segment: the set, the
+/// binding, the segment, and the view's offset and bytes in it.
+pub(crate) type Rebind = (vk::DescriptorSet, u32, u32, u64, u64);
+
 pub(crate) struct Inner {
     pub(crate) core: Arc<Core>,
     /// Submitted once (not kept): its descriptor pools go back once its
@@ -2375,7 +2379,7 @@ pub(crate) struct Inner {
     /// A kept frame's descriptors that bind a pool segment: the set, the
     /// binding, the segment, and the view's offset and bytes in it
     /// ([`Context::rebind_segments`]).
-    pub(crate) rebinds: Mutex<Vec<(vk::DescriptorSet, u32, u32, u64, u64)>>,
+    pub(crate) rebinds: Mutex<Vec<Rebind>>,
     /// A kept frame binds a pool segment where no rebind can write it (a
     /// binding its layout does not lay update-after-bind, or a copy's
     /// command): it stands only while the segments do, the name of what
@@ -4302,8 +4306,7 @@ impl Kept {
         *core.last.lock().expect("last lock poisoned") = Last::Replay(Arc::downgrade(&submission));
         Ok(Pending::watched(
             submission,
-            on_done
-                .map(|f| -> backend_gpu::backend::OnDone { Box::new(move |refused| f(refused)) }),
+            on_done.map(|f| -> backend_gpu::backend::OnDone { Box::new(f) }),
         ))
     }
 }
