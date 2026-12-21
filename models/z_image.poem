@@ -443,6 +443,11 @@ def z_image(c, tap = "", kv = dtype.bf16):
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
         meta = published(c, {
+            # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
+            # pipelines/z_image/pipeline_z_image.py:207, :229-235) and pads
+            # it, but masks the pads in its encoder (:240-244) and keeps only
+            # the prompt's own rows (:249): read as unpadded.
+            "text": {"max_tokens": 512, "pad": "none"},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,

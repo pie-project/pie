@@ -325,6 +325,83 @@ fn each_latent_program_states_how_its_release_guides_it() {
     );
 }
 
+/// Every latent program reading its prompt through `text` (not through `conditions`, whose
+/// encodings each state their own `tokens`) states how its release reads one, never left to a
+/// default the driver would refuse when it reads the meta: `text.max_tokens` a count or `none`,
+/// `text.pad` a `multiple` or `none`.
+#[test]
+fn each_latent_program_states_how_its_release_reads_a_prompt() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .map(|name| (name, true))
+        .chain(
+            (SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO))
+            .map(|e| (e.to_string(), false)),
+        )
+        .chain([("minimax_h3(size=image)".to_string(), false)]);
+    for (entry, file) in entries {
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            assert!(file, "`{entry}` opens");
+            continue;
+        };
+        let meta = meta(&program);
+        if meta["latent"]["channels"].is_null() || !conditions(&program).is_empty() {
+            continue;
+        }
+        let trace = program
+            .trace(&entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        if trace.facts.check("reading", "text").is_err() {
+            continue;
+        }
+        let text = &meta["text"];
+        let max = &text["max_tokens"];
+        assert!(
+            max.as_u64().is_some_and(|n| n > 0) || max.as_str() == Some("none"),
+            "{entry}: its `text.max_tokens` is a count or `none`, not {max}"
+        );
+        let pad = &text["pad"];
+        assert!(
+            pad.as_str() == Some("none") || pad["multiple"].as_u64().is_some_and(|n| n > 0),
+            "{entry}: its `text.pad` is a `multiple` or `none`, not {pad}"
+        );
+        if file {
+            stating.push(entry);
+        }
+    }
+    stating.sort();
+    assert_eq!(
+        stating,
+        [
+            "flux2.poem",
+            "flux3.poem",
+            "hunyuan3_image.poem",
+            "hunyuan_video.poem",
+            "krea2.poem",
+            "ltx2.poem",
+            "minimax_h3.poem",
+            "p_image.poem",
+            "qwen_image.poem",
+            "stable_audio.poem",
+            "wan2.poem",
+            "z_image.poem",
+        ]
+    );
+}
+
 #[test]
 fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {

@@ -403,6 +403,13 @@ def hunyuan_video(c, kv = dtype.bf16):
         s,
         forward,
         meta = {
+            # Its release cuts the templated prompt at 256 tokens past the
+            # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
+            # pipeline_hunyuan_video.py:80, :206, :231-241) and pads it out,
+            # but masks the pads in its encoder (:247) and as keys in the
+            # denoiser's attention (transformer_hunyuan_video.py:1054-1062):
+            # read as unpadded.
+            "text": {"max_tokens": 351, "pad": "none"},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,

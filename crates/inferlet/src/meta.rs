@@ -492,23 +492,38 @@ pub fn audio() -> Result<Option<AudioSpace>, String> {
     Ok(AudioSpace::of(&meta_value()?))
 }
 
-/// The most tokens the model's text encoder reads of a prompt, where it
-/// states a limit (`meta.text.max_tokens`): a release's tokenizer cuts a
-/// longer prompt there.
+/// The most tokens the model's text encoder reads of a prompt
+/// (`meta.text.max_tokens`): a release's tokenizer cuts a longer prompt
+/// there, or `"none"` where its release cuts nowhere.
 ///
 /// # Errors
 ///
-/// The model's meta does not read ([`meta_value`]).
+/// The model's meta does not read ([`meta_value`]); it states no
+/// `text.max_tokens`, or one neither a count nor `"none"`: a model reading
+/// its prompt through `text` states where its release cuts, never left to
+/// a default.
 pub fn text_max_tokens() -> Result<Option<u32>, String> {
-    Ok(max_tokens_of(&meta_value()?))
+    max_tokens_of(&meta_value()?)
 }
 
-fn max_tokens_of(meta: &Value) -> Option<u32> {
-    int(meta.get("text")?.get("max_tokens")).filter(|&n| n > 0)
+fn max_tokens_of(meta: &Value) -> Result<Option<u32>, String> {
+    match at(meta, &["text", "max_tokens"]) {
+        None => Err(
+            "the model states no `text.max_tokens` (a count, or `none` where its \
+                     release cuts nowhere)"
+                .into(),
+        ),
+        Some(Value::String(said)) if said == "none" => Ok(None),
+        Some(said) => int(Some(said))
+            .filter(|&n| n > 0)
+            .map(Some)
+            .ok_or_else(|| format!("`text.max_tokens` is a count of tokens or `none`, not {said}")),
+    }
 }
 
 /// How the model's text encoder pads a prompt, where its release reads the
-/// padding (`meta.text.pad`): out to the next multiple of `multiple` rows
+/// padding (`meta.text.pad`; `"none"` where it reads none, or masks its pads
+/// out of both its text encoder and its denoiser): out to the next multiple of `multiple` rows
 /// (no further than `text.max_tokens`), each pad the tokenizer's `pad`
 /// token. No row attends a pad; a pad reads at its own index, or at
 /// `position` where stated. Every row, the pads too, is the prompt's.
@@ -519,10 +534,19 @@ pub struct TextPad {
 }
 
 impl TextPad {
-    /// The padding `meta` states, if any; one stated unreadably is refused.
+    /// The padding `meta` states: none where it states `"none"`; one
+    /// unstated, or stated unreadably, is refused.
     pub fn of(meta: &Value) -> Result<Option<TextPad>, String> {
-        let Some(pad) = at(meta, &["text", "pad"]) else {
-            return Ok(None);
+        let pad = match at(meta, &["text", "pad"]) {
+            None => {
+                return Err(
+                    "the model states no `text.pad` (a `multiple`, or `none` where its \
+                            release reads its prompt unpadded)"
+                        .into(),
+                );
+            }
+            Some(Value::String(said)) if said == "none" => return Ok(None),
+            Some(pad) => pad,
         };
         let multiple = int(pad.get("multiple"))
             .filter(|&n| n > 0)
@@ -627,7 +651,9 @@ mod tests {
     #[test]
     fn a_stated_pad_pads_to_its_multiple_and_no_further_than_the_most_tokens() {
         let of = |meta: Value| TextPad::of(&meta);
-        assert_eq!(of(json!({"text": {"max_tokens": 512}})), Ok(None));
+        assert_eq!(of(json!({"text": {"pad": "none"}})), Ok(None));
+        let why = of(json!({"text": {"max_tokens": 512}})).unwrap_err();
+        assert!(why.contains("states no `text.pad`"), "{why}");
         let to_512 = of(json!({"text": {"pad": {"multiple": 512}}}))
             .unwrap()
             .unwrap();
@@ -651,6 +677,29 @@ mod tests {
         ] {
             let why = of(json!({"text": {"pad": pad}})).unwrap_err();
             assert!(why.contains(named), "{pad}: {why}");
+        }
+    }
+
+    #[test]
+    fn the_most_tokens_are_stated_a_count_or_none() {
+        assert_eq!(
+            max_tokens_of(&json!({"text": {"max_tokens": 77}})),
+            Ok(Some(77))
+        );
+        assert_eq!(
+            max_tokens_of(&json!({"text": {"max_tokens": "none"}})),
+            Ok(None)
+        );
+        for (meta, named) in [
+            (json!({}), "states no `text.max_tokens`"),
+            (
+                json!({"text": {"pad": "none"}}),
+                "states no `text.max_tokens`",
+            ),
+            (json!({"text": {"max_tokens": 0}}), "not 0"),
+        ] {
+            let why = max_tokens_of(&meta).unwrap_err();
+            assert!(why.contains(named), "{meta}: {why}");
         }
     }
 }
