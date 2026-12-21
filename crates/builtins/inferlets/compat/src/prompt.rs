@@ -7,9 +7,11 @@
 //! generation cue. A user turn's pictures go just ahead of its text,
 //! each as the span its handle spells.
 
+use std::sync::OnceLock;
+
 use crate::request::{Effort, Message, Request, Role, Thinking};
 use inferlet::eta::prelude::ForwardPass;
-use inferlet::pie::inferlet::tools;
+use inferlet::pie::inferlet::{reasoning, tools};
 use inferlet::{chat, media, model};
 
 pub struct Prompt {
@@ -17,6 +19,7 @@ pub struct Prompt {
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<media::Image>,
     pub ends: Vec<u32>,
+    pub cue: Vec<u32>,
 }
 
 pub(crate) fn attach_images(fwd: &ForwardPass, images: &[media::Image]) -> Result<(), String> {
@@ -31,6 +34,7 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
+    let mut cue = Vec::new();
     if let Some(ids) = &req.prompt_tokens {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
@@ -101,7 +105,16 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
                         })
                         .collect();
                     let current = last_query.is_some_and(|q| at > q);
-                    tokens.extend(tools::assistant_calls(&assistant_body(m), &calls, current));
+                    let mut turn = tools::assistant_calls(&assistant_body(m), &calls, current);
+                    let header = chat::cue();
+                    if at > 0
+                        && messages[at - 1].role == Role::Tool
+                        && results_go_on()
+                        && turn.starts_with(&header)
+                    {
+                        turn.drain(..header.len());
+                    }
+                    tokens.extend(turn);
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.
@@ -118,7 +131,10 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
             at += 1;
         }
 
-        tokens.extend(chat::cue_thinking(thinks(req)));
+        if !(messages.last().is_some_and(|m| m.role == Role::Tool) && results_go_on()) {
+            cue = chat::cue_thinking(thinks(req));
+        }
+        tokens.extend(&cue);
     }
     // The prefill needs at least one token.
     if tokens.is_empty() {
@@ -128,6 +144,7 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
         tokens,
         images,
         ends,
+        cue,
     })
 }
 
@@ -169,9 +186,36 @@ fn effort(req: &Request) -> Option<chat::ReasoningEffort> {
 /// An assistant turn's text with the reasoning it carried in front, inside
 /// the thinking block the host's template splits it back out of.
 fn assistant_body(m: &Message) -> String {
-    if m.reasoning.trim().is_empty() {
+    if m.reasoning.trim().is_empty() || !thinks_in_think_tags() {
         m.content.clone()
     } else {
         format!("<think>\n{}\n</think>\n\n{}", m.reasoning.trim(), m.content)
     }
+}
+
+fn thinks_in_think_tags() -> bool {
+    static THINKS: OnceLock<bool> = OnceLock::new();
+    *THINKS.get_or_init(|| {
+        let decoder = reasoning::Decoder::for_cue(&[]);
+        model::encode("<think>r</think>")
+            .iter()
+            .any(|&token| matches!(decoder.feed(&[token]), Ok(reasoning::Event::Start)))
+    })
+}
+
+fn results_go_on() -> bool {
+    static GOES_ON: OnceLock<bool> = OnceLock::new();
+    *GOES_ON.get_or_init(|| {
+        let probe = tools::ToolCall {
+            name: "f".into(),
+            arguments_json: "{}".into(),
+        };
+        let call = tools::assistant_calls("", &[probe], false);
+        let stops = chat::stop_tokens();
+        let results = tools::answers(&[("f".into(), "x".into())]);
+        let cue = chat::cue();
+        call.last()
+            .is_some_and(|token| stops.contains(token) && Some(token) != stops.first())
+            && !(!cue.is_empty() && results.first() == cue.first())
+    })
 }

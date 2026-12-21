@@ -5,7 +5,8 @@ use tokenizer::{Specials, Tokenizer, TokenizerDecoder};
 
 use crate::decode::{GenericChatDecoder, ThinkingDecoder};
 use crate::{
-    ChatDecoder, Effort, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, special, specials,
+    ChatDecoder, Effort, Instruct, ReasoningDecoder, ReasoningEvent, ToolDecoder, ToolEvent,
+    special, specials,
 };
 
 /// A turn ends at `<turn|>`; a reply that calls tools ends at
@@ -234,11 +235,14 @@ impl Instruct for Gemma {
     }
 
     fn reasoning_decoder(&self) -> Box<dyn ReasoningDecoder> {
-        Box::new(ThinkingDecoder::new(
-            self.tokenizer.clone(),
-            vec![self.channel_open],
-            self.channel_close,
-        ))
+        Box::new(Thought {
+            inner: ThinkingDecoder::new(
+                self.tokenizer.clone(),
+                vec![self.channel_open],
+                self.channel_close,
+            ),
+            held: None,
+        })
     }
 
     fn tool_decoder(&self) -> Box<dyn ToolDecoder> {
@@ -246,6 +250,57 @@ impl Instruct for Gemma {
             decoder: self.tokenizer.decoder(Specials::Keep),
             accumulated: String::new(),
         })
+    }
+}
+
+const THOUGHT: &str = "thought\n";
+
+struct Thought {
+    inner: ThinkingDecoder,
+    held: Option<String>,
+}
+
+impl ReasoningDecoder for Thought {
+    fn feed(&mut self, tokens: &[u32]) -> Vec<ReasoningEvent> {
+        let mut events = Vec::new();
+        for event in self.inner.feed(tokens) {
+            events.push(match event {
+                ReasoningEvent::Start => {
+                    self.held = Some(String::new());
+                    ReasoningEvent::Start
+                }
+                ReasoningEvent::Delta(delta) => match self.held.as_mut() {
+                    None => ReasoningEvent::Delta(delta),
+                    Some(held) => {
+                        held.push_str(&delta);
+                        if THOUGHT.starts_with(held.as_str()) {
+                            ReasoningEvent::Delta(String::new())
+                        } else {
+                            let held = self.held.take().unwrap_or_default();
+                            let text = held.strip_prefix(THOUGHT).unwrap_or(&held);
+                            ReasoningEvent::Delta(text.to_string())
+                        }
+                    }
+                },
+                ReasoningEvent::Complete(text) => {
+                    self.held = None;
+                    let text = text
+                        .strip_prefix(THOUGHT)
+                        .map_or(text.clone(), str::to_string);
+                    ReasoningEvent::Complete(text)
+                }
+            });
+        }
+        events
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.held = None;
+    }
+
+    fn starts_inside(&self) -> bool {
+        self.inner.starts_inside()
     }
 }
 
