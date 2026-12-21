@@ -32,19 +32,19 @@ def _normed(norm, x, grid, groups, silu):
     h = norm(x)
     return ops.elemwise.silu(h) if silu else h
 
-def _shapes(causal):
+def _shapes(causal, space_pad):
     """A block's 3x3 and 1x1 convolution shapes and the 3x3's tap count: 2D,
     or 3x3x3 causal in time padded as `causal` names (`"zero"`,
-    `"replicate"`)."""
+    `"replicate"`), its height and width as `space_pad` names."""
     if causal == None:
-        return conv([3, 3], [1, 1], [1, 1]), conv([1, 1], [1, 1], [0, 0]), 9
-    return conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = causal), conv([1, 1, 1], [1, 1, 1], [0, 0, 0]), 27
+        return conv([3, 3], [1, 1], [1, 1], space_pad = space_pad), conv([1, 1], [1, 1], [0, 0]), 9
+    return conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = causal, space_pad = space_pad), conv([1, 1, 1], [1, 1, 1], [0, 0, 0]), 27
 
-def vae_resnet(c_in, c_out, eps, groups = None, causal = None):
+def vae_resnet(c_in, c_out, eps, groups = None, causal = None, space_pad = "zero"):
     """Norm-SiLU-Conv residual block (`s.norm1`, `s.conv1`, `s.norm2`,
     `s.conv2`, `s.shortcut` where `c_in != c_out`), 2D or causal 3D as
-    `causal` says (`_shapes`)."""
-    shape3, shape1, taps = _shapes(causal)
+    `causal` says, padded in space as `space_pad` says (`_shapes`)."""
+    shape3, shape1, taps = _shapes(causal, space_pad)
     s = struct(
         norm1 = _norm(c_in, eps, groups),
         conv1 = conv3d(c_in, c_out, taps, dtype.bf16, bias = dtype.f32),
@@ -78,45 +78,46 @@ def _attention_fields(ch, eps, groups):
         proj = linear(ch, ch, dtype.bf16, bias = True),
     )
 
-def _attended(s, x, grid, ch, groups, per_frame):
+def _attended(s, x, grid, ch, groups, frames):
     """`x` plus its single-head voxel self-attention (`_attention_fields`
-    `s`), over the whole grid or each frame alone where `per_frame`."""
+    `s`), over the whole grid, or over the voxel segment `frames` where
+    given (`segment(frames = 1)`, `segment(causal = True)`)."""
     sm_scale = f32(1.0 / f32(sqrt(ch)))
     if groups == None:
         q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(x)), ch, ch)
         return ops.elemwise.add(x, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
     n = s.norm(x, grid, False)
-    if per_frame:
-        o = ops.attn.voxel_over(s.q(n), s.k(n), s.v(n), grid, segment(frames = 1), sm_scale)
+    if frames != None:
+        o = ops.attn.voxel_over(s.q(n), s.k(n), s.v(n), grid, frames, sm_scale)
     else:
         o = ops.attn.voxel(s.q(n), s.k(n), s.v(n), grid, sm_scale)
     return ops.elemwise.add(x, s.out(o))
 
-def vae_attention(ch, eps, groups = None, per_frame = False):
+def vae_attention(ch, eps, groups = None, frames = None):
     """Single-head voxel self-attention with its residual
     (`_attention_fields`)."""
     s = struct(**_attention_fields(ch, eps, groups))
 
     def forward(s, x, grid):
-        return _attended(s, x, grid, ch, groups, per_frame)
+        return _attended(s, x, grid, ch, groups, frames)
 
     return module(s, forward)
 
-def vae_mid(ch, eps, groups = None, causal = None, per_frame = False, nested = False):
-    """Mid block: ResNet (`s.res0`), voxel self-attention, ResNet
-    (`s.res1`). The attention's fields are the block's own, or its `s.attn`'s
-    where `nested`."""
-    fields = dict(res0 = vae_resnet(ch, ch, eps, groups, causal))
+def vae_mid(ch, eps, groups = None, causal = None, space_pad = "zero", frames = None, nested = False):
+    """Mid block: ResNet (`s.res0`), voxel self-attention over the segment
+    `frames` where given, ResNet (`s.res1`). The attention's fields are the
+    block's own, or its `s.attn`'s where `nested`."""
+    fields = dict(res0 = vae_resnet(ch, ch, eps, groups, causal, space_pad))
     if nested:
-        fields["attn"] = vae_attention(ch, eps, groups, per_frame)
+        fields["attn"] = vae_attention(ch, eps, groups, frames)
     else:
         fields.update(_attention_fields(ch, eps, groups))
-    fields["res1"] = vae_resnet(ch, ch, eps, groups, causal)
+    fields["res1"] = vae_resnet(ch, ch, eps, groups, causal, space_pad)
     s = struct(**fields)
 
     def forward(s, x, grid):
         h = s.res0(x, grid)
-        h = s.attn(h, grid) if nested else _attended(s, h, grid, ch, groups, per_frame)
+        h = s.attn(h, grid) if nested else _attended(s, h, grid, ch, groups, frames)
         return s.res1(h, grid)
 
     return module(s, forward)

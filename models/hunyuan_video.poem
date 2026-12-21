@@ -276,12 +276,16 @@ def llama_encoder(c, kv):
 def vae(c):
     """AutoencoderKLHunyuanVideo 16-channel causal 3D VAE (4x temporal, 8x spatial)."""
     top = c.vae_blocks[-1]
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate")
+    # Every 3x3x3 conv pads time causally and height and width on both sides,
+    # each by repeating its edge.
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate", space_pad = "replicate")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], causal = "replicate")
-    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], causal = "replicate")
+    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
 
-    up_temporal = [True, True, False, False]
+    # The decoder doubles time on its second and third stages, the encoder
+    # halves it on its second and third.
+    up_temporal = [False, True, True, False]
     dn_temporal = [False, True, True, False]
 
     up_res, up_conv = [], []
@@ -289,7 +293,7 @@ def vae(c):
     for i, ch in enumerate(reversed(c.vae_blocks)):
         stage = []
         for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         up_res.append(stage)
         up_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -299,7 +303,7 @@ def vae(c):
     for i, ch in enumerate(c.vae_blocks):
         stage = []
         for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -308,7 +312,7 @@ def vae(c):
         quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.latent_ch, top, 27, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
+        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
         dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
@@ -316,7 +320,7 @@ def vae(c):
         enc_in = conv3d(3, c.vae_blocks[0], 27, dtype.bf16, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
+        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         enc_norm = group_norm(top, c.vae_groups, c.eps),
         enc_out = conv3d(top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
     )
