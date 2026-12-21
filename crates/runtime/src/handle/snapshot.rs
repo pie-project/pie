@@ -1301,7 +1301,7 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
         .into_iter()
         .map(|slot| KvPageBacking::Swapped(HostKvSlotId(slot)))
         .collect();
-    pin_kept(&stores, engine, &exported).await;
+    let _kept = pin_kept(&stores, engine, &exported).await;
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
         kv.import(exported, backings, tenant, holder)
     })
@@ -1311,13 +1311,30 @@ pub(super) async fn load(holder: ProcessId, tenant: &str, name: &str) -> Result<
     Ok(Held::park(holder, kv, rs, restored(cursor)))
 }
 
-/// Pins the kept pages a load of `set` would share, so the device keeps them.
-async fn pin_kept(stores: &store_registry::Stores, engine: usize, set: &ExportedSet) {
-    let pins = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| kv.import_pins(set));
+/// Pins the kept pages a load of `set` would share till the load ends.
+async fn pin_kept<'a>(
+    stores: &'a store_registry::Stores,
+    engine: usize,
+    set: &ExportedSet,
+) -> KeptPins<'a> {
+    let keys = set.pages.iter().map_while(|page| page.key).collect();
+    let kept = KeptPins(stores, keys);
+    let pins =
+        store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| kv.repin_kept(&kept.1));
     if !pins.is_empty()
         && let Err(error) = scheduler::pin_vm(engine, pins).await
     {
-        tracing::debug!(%error, "snapshot load: kept pages the device let go are not shared");
+        tracing::warn!(%error, "snapshot load: kept pages the device let go are not shared");
+    }
+    kept
+}
+
+/// Dropped, lets go of the pinned pages the load did not share.
+struct KeptPins<'a>(&'a store_registry::Stores, Vec<Hash256>);
+
+impl Drop for KeptPins<'_> {
+    fn drop(&mut self) {
+        store_registry::with_kv_lock(&self.0.kv, "snapshot-load", |kv| kv.unpin_kept(&self.1));
     }
 }
 
@@ -1444,7 +1461,6 @@ async fn load_on_shards(
     .await
     .map_err(|error| failed("waiting for the snapshot load", error))?
     .map_err(|error| failed("writing the snapshot from its shards", error))?;
-    let pages = std::mem::take(load.0.lend_kv());
     let rs = state.map(|set| {
         let geom = geom.expect("a state's geometry, checked above");
         let id = stores.rs.lock().unwrap().import(geom, set);
@@ -1475,8 +1491,10 @@ async fn load_on_shards(
         prompt_pages,
         logged,
     };
+    // Dropped while it waits, `load` still gives its pages back.
+    let _kept = pin_kept(stores, engine, &exported).await;
+    let pages = std::mem::take(load.0.lend_kv());
     let backings = pages.into_iter().map(KvPageBacking::Resident).collect();
-    pin_kept(stores, engine, &exported).await;
     let id = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
         kv.import(exported, backings, tenant, holder)
     })

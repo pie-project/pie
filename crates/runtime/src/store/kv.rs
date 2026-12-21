@@ -2919,22 +2919,27 @@ impl KvStore {
         ))
     }
 
-    /// Pins on the device the kept pages [`Self::import`] would share with
-    /// `set`: it shares only pages the device may not discard. The pins
-    /// returned must be applied before it.
+    /// Pins the kept pages along `keys` [`Self::import`] would share, as it
+    /// shares only pinned ones: apply before it, [`Self::unpin_kept`] after.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn import_pins(&self, set: &page_table::ExportedSet) -> Vec<::engine::wire::ShardMutation> {
+    pub fn repin_kept(&self, keys: &[Hash256]) -> Vec<::engine::wire::ShardMutation> {
         let Some(tracker) = self.pool.vm_tracker() else {
             return Vec::new();
         };
-        let keys: Vec<Hash256> = set.pages.iter().map_while(|page| page.key).collect();
-        let pages: Vec<u32> = (self.table.sealed_run(&keys, true).iter())
+        let pages: Vec<u32> = (self.table.sealed_run(keys, true).iter())
             .filter_map(|at| match self.table.backing_at(at) {
                 Ok(KvPageBacking::Resident(id)) => Some(id.0),
                 _ => None,
             })
             .collect();
         tracker.try_repin_local_or_build_ops(::engine::wire::PageKind::Kv, &pages)
+    }
+
+    /// Lets go of the pins [`Self::repin_kept`] took on pages no set reads.
+    pub fn unpin_kept(&self, keys: &[Hash256]) {
+        if let Some(last) = self.table.sealed_run(keys, true).pop() {
+            self.unpin_unread(&self.table.ancestor_chain(last.node));
+        }
     }
 
     /// A working set of its own on `backings` (host slots a snapshot was
@@ -3202,8 +3207,17 @@ impl KvStore {
         self.recycle_backings(freed, epoch);
         // What no fire in flight reads is free now, not at a next fire.
         self.retire_idle();
+        self.unpin_unread(&ancestors);
+        self.flat.remove(&ws);
+        self.vm_suspended.remove(&ws);
+        self.scopes.remove(&ws);
+        self.note_cached();
+    }
+
+    /// Lets the device discard the kept pages along `ancestors` no set reads.
+    fn unpin_unread(&self, ancestors: &[NodeId]) {
         if let Some(tracker) = self.pool.vm_tracker().cloned() {
-            let idle = self.table.unused_cache_device_page_ids_along(&ancestors);
+            let idle = self.table.unused_cache_device_page_ids_along(ancestors);
             if !idle.is_empty() {
                 tracker.note_unpin(
                     ::engine::wire::PageKind::Kv,
@@ -3212,10 +3226,6 @@ impl KvStore {
                 );
             }
         }
-        self.flat.remove(&ws);
-        self.vm_suspended.remove(&ws);
-        self.scopes.remove(&ws);
-        self.note_cached();
     }
 
     fn keep_sealed_prefix(&mut self, ws: WorkingSetId) {

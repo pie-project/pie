@@ -83,3 +83,31 @@ fn a_fork_kept_at_the_same_save_point_again_keeps_one_copy() {
     }
     assert_eq!(each, [33; 4], "the base's 32 pages and one kept save point");
 }
+
+#[test]
+fn a_load_holds_kept_pages_pinned_only_while_a_set_reads_them() {
+    let mut store = KvStore::new(CAPACITY, h(62));
+    let tracker = std::sync::Arc::new(crate::store::vm::VmTracker::new(64));
+    store.attach_vm_tracker(tracker.clone());
+    store.set_keeps(true);
+    let ws = store.create_shared_working_set();
+    write_after(&mut store, ws, 0, &prompt(8, 1));
+    let kept = store.lookup(ws, 0).unwrap();
+    let (pin, set) = store.export(ws).unwrap();
+    store.release_reader(pin);
+    closed(&mut store, ws);
+    let keys: Vec<_> = set.pages.iter().map_while(|page| page.key).collect();
+    for (tenant, pin) in [("other", true), ("test", true), ("test", false)] {
+        let shares = tenant == "test" && pin; // nor another tenant's nor one not pinned
+        assert!(!pin || store.repin_kept(&keys).is_empty());
+        let fresh = store.reserve_device_pages(1).unwrap();
+        let backings = vec![KvPageBacking::Resident(fresh[0])];
+        let loaded = store.import(set.clone(), backings, tenant, ProcessId::from_u128(62));
+        store.unpin_kept(&keys);
+        let loaded = loaded.unwrap();
+        assert_eq!(store.lookup(loaded, 0).unwrap() == kept, shares);
+        assert_eq!(tracker.pinned_kv(kept.0), shares, "pinned while read");
+        closed(&mut store, loaded);
+        assert!(!tracker.pinned_kv(kept.0), "closed, it may be discarded");
+    }
+}
