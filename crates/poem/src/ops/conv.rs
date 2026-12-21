@@ -235,15 +235,21 @@ pub fn conv3d(
         c_in,
         c_in
     );
+    // An f32 bias adds into the sums before they land; one held at the
+    // rows' own width adds after the convolution lands, as torch adds a half
+    // model's (the product rounded, then the bias added and rounded again).
+    let after = bias.filter(|b| b.dtype != Dtype::F32);
     if let Some(b) = bias {
         assert!(
-            b.shape == vec![w.dim(0)] && b.dtype == Dtype::F32,
-            "`{}` is {:?} {:?}; a conv bias is `[C_out]` f32",
+            b.shape == vec![w.dim(0)] && (b.dtype == Dtype::F32 || b.dtype == x.dtype()),
+            "`{}` is {:?} {:?}; a conv bias is `[C_out]` f32 or the rows' {:?}",
             b.name,
             b.shape,
-            b.dtype
+            b.dtype,
+            x.dtype()
         );
     }
+    let bias = bias.filter(|b| b.dtype == Dtype::F32);
     assert!(
         cache.is_none() || (conv.causal_t && conv.pad[0] > 0),
         "a frame cache is read only under `causal_t` with a front pad"
@@ -275,7 +281,10 @@ pub fn conv3d(
         },
         &[x, grid, &y_grid],
     );
-    (y, y_grid)
+    match after {
+        Some(b) => (crate::ops::elemwise::add_bias(b, &y), y_grid),
+        None => (y, y_grid),
+    }
 }
 
 #[must_use]
