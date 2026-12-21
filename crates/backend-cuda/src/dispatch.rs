@@ -24,10 +24,21 @@ mod region;
 mod sampling;
 pub(crate) mod ssm;
 
+/// How many of a stated slab a fire lays: one for each region that asks
+/// it (`Ctx::scratch`, keyed by the region), or one for each stream its
+/// regions run on (`Ctx::scratch_stream` and `Ctx::scratch_shared`, keyed by
+/// the stream or the lane's stream).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Laid {
+    Region,
+    Stream,
+}
+
 /// The named scratch slabs `op`'s dispatch asks of the kernels it runs
 /// itself (not a pack's), each slab's bytes, at the rows (`rows`) and
 /// widths (`width`) of its values and a fire of at most `lanes` lanes: what
-/// a size-only walk lays of them, so what a voxel fit counts before any
+/// a size-only walk lays of them (each
+/// [`Laid`] as its take keys it), so what a voxel fit counts before any
 /// walk.
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(crate) fn stated_scratch(
@@ -35,7 +46,13 @@ pub(crate) fn stated_scratch(
     rows: &dyn Fn(poem_ir::ValueId) -> u32,
     width: &dyn Fn(poem_ir::ValueId) -> u32,
     lanes: u32,
-) -> Vec<(&'static str, u64)> {
+) -> Vec<(&'static str, u64, Laid)> {
+    let laid = |slabs: Vec<(&'static str, u64)>, laid| {
+        slabs
+            .into_iter()
+            .map(|(name, bytes)| (name, bytes, laid))
+            .collect()
+    };
     match op {
         poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta {
             qkv,
@@ -44,21 +61,25 @@ pub(crate) fn stated_scratch(
             k_dim,
             v_dim,
             ..
-        }) => crate::kernels_cuda::ssm::gdn_stated_scratch(
-            rows(*qkv),
-            lanes.min(rows(*qkv)).max(1),
-            *k_heads,
-            *v_heads,
-            *k_dim,
-            *v_dim,
+        }) => laid(
+            crate::kernels_cuda::ssm::gdn_stated_scratch(
+                rows(*qkv),
+                lanes.min(rows(*qkv)).max(1),
+                *k_heads,
+                *v_heads,
+                *k_dim,
+                *v_dim,
+            ),
+            Laid::Stream,
         ),
-        poem_ir::Operation::Conv(op) => conv::stated_scratch(op, rows, width),
+        poem_ir::Operation::Conv(op) => laid(conv::stated_scratch(op, rows, width), Laid::Stream),
         poem_ir::Operation::Attn(poem_ir::Attn::Ragged { q, k, head_dim, .. }) => {
             let heads = |value| width(value) / (*head_dim).max(1);
             let group_size = heads(*q) / heads(*k).max(1);
             vec![(
                 crate::kernels_cuda::attn::ragged::SCHEDULE,
                 crate::kernels_cuda::attn::ragged::schedule_bytes(rows(*q), group_size, *head_dim),
+                Laid::Region,
             )]
         }
         _ => Vec::new(),

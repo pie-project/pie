@@ -326,7 +326,9 @@ impl Run<'_> {
                         })?;
                 let rows = x.rows.saturating_mul(frames);
                 let bytes = frame_cache_bytes(x.rows, frames, x.width);
-                let scratch = self.ctx().scratch(
+                // Gathered, read and stored back within this launch: one
+                // tile a stream serves every causal convolution in turn.
+                let scratch = self.ctx().scratch_stream(
                     "conv.conv3d",
                     FRAME_CACHE,
                     usize::try_from(bytes).unwrap_or(usize::MAX),

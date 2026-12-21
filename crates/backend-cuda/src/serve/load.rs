@@ -2298,6 +2298,33 @@ impl Shell {
                      (`crate::dispatch::stated_scratch`)"
                 )));
             }
+            // The walk lays no more of a slab than the fit's ledger
+            // counted of it: what the fit seated its classes beside is what
+            // the card holds.
+            let ledger = voxel_ledger(
+                &shell.trace,
+                &shell.compiled,
+                &shell.budgets,
+                &shell.packs,
+                shell.device.ctx().tuning().gemm_workspace_mb(),
+            );
+            let past = walk_past_ledger(&walked.slabs, &ledger);
+            if !past.is_empty() {
+                return Err(Fault::Residency(format!(
+                    "the size-only walk laid more of slab(s) than the voxel fit's ledger \
+                     counted (name, laid, counted): {past:?}"
+                )));
+            }
+            tracing::info!(
+                "the voxel fit's ledger counts {} MiB of scratch; the walk laid {} MiB of it",
+                ledger.values().sum::<u64>() >> 20,
+                walked
+                    .slabs
+                    .iter()
+                    .map(|(_, bytes)| *bytes as u64)
+                    .sum::<u64>()
+                    >> 20,
+            );
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
         let workspace = placed.as_ref().map_or(0, |placed| {
