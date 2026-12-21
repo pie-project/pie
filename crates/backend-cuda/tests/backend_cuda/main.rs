@@ -69,6 +69,7 @@ mod a_module_that_spills_past_the_device_is_refused_by_name;
 mod a_muse_glimmer_miniature_decodes_as_it_prefills;
 mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_padded_row_writes_nothing;
+mod a_patch_over_f32_columns_moves_them_exactly;
 #[cfg(feature = "cuda")]
 mod a_peft_cover_and_many_adapters_match_cpu;
 mod a_pixel_shuffle_past_two_to_the_31_elements_still_binds;
