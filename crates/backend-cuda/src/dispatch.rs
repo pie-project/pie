@@ -24,6 +24,22 @@ mod region;
 mod sampling;
 pub(crate) mod ssm;
 
+/// The named scratch slabs `op`'s dispatch asks of the kernels it runs
+/// itself (not a pack's), each slab's bytes, at the rows (`rows`) and
+/// widths (`width`) of its values: what a size-only walk lays of them, so
+/// what a voxel fit counts before any walk.
+#[cfg_attr(not(feature = "device"), allow(dead_code))]
+pub(crate) fn stated_scratch(
+    op: &poem_ir::Operation,
+    rows: &dyn Fn(poem_ir::ValueId) -> u32,
+    width: &dyn Fn(poem_ir::ValueId) -> u32,
+) -> Vec<(&'static str, u64)> {
+    match op {
+        poem_ir::Operation::Conv(op) => conv::stated_scratch(op, rows, width),
+        _ => Vec::new(),
+    }
+}
+
 /// Dispatches an uncovered `Gather::Rows` over a 1D `Def::Bank(Adapter)`
 /// (IA3 / DoRA per-channel scale vector) on either CUDA or ROCm.
 pub(crate) fn linear_bank_gather(
