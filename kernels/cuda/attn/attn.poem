@@ -781,6 +781,10 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     sink_arg = IN(sink_slot, offset = False) if has_sinks else NULL_PTR
 
     fa2_hd_ok = (hd in [64, 128, 256, 512]) and (kv_bf16 or kv_fp8) and (k_stride == v_stride)
+    # `[engine] batch_invariant`: every row on the FA2 prefill below, one CTA
+    # tile and its keys unsplit, so a row walks the same key tiles in the
+    # same order whatever shares its pass (the host plans no decode then).
+    invariant = call.tuning("batch_invariant", False)
 
     # -----------------------------------------------------------------------
     # 1. DECODE PATH: `decode_gqa_sm80` (with cluster + PDL), then FA2 decode
@@ -991,7 +995,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # Matches `w=1` `pie_decode_gqa_paged` MMA orientation, cluster fold & tile
     # geometry so speculative verify (`w=2..8`) reproduces greedy `w=1` attention.
     # -----------------------------------------------------------------------
-    if (not is_decode) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
+    if (not is_decode) and (not invariant) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
         gqa_on = call.tuning("decode_gqa", False)
         gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
         gqa_from_64 = call.tuning("decode_gqa_from_64", 0)
@@ -1109,7 +1113,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     if fa2_hd_ok:
         # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
-        if not is_decode and ahead < 0:
+        if not is_decode and ahead < 0 and not invariant:
             tc5_pass = _try_prefill_sm100(
                 call, dev, kv_slot, out_slot, sink_slot, lse_slot,
                 hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
@@ -1158,9 +1162,11 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             cta_tile_q = 64
         else:
             cta_tile_q = 16
+        if invariant:
+            cta_tile_q = 32 if dqk >= 512 else 64
 
         geom = _fa2_prefill_geometry(hd, dqk, dvo, cta_tile_q, kv_bytes, dev)
-        if geom == None and cta_tile_q != 16:
+        if geom == None and cta_tile_q != 16 and not invariant:
             cta_tile_q = 16
             geom = _fa2_prefill_geometry(hd, dqk, dvo, cta_tile_q, kv_bytes, dev)
 
@@ -1178,6 +1184,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             total_tiles_q = _cdiv(call.bucket_rows * group, cta_tile_q) + eff_batch - 1
             split_worthwhile = _cdiv(call.bucket_rows * group, cta_tile_q) * 2 <= max_batch_if_split
             need_f32_sink_merge = has_sinks and sink_is_f32
+            if invariant:
+                split_worthwhile = False
             allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
             force_split = 1 if need_f32_sink_merge else 0
             if ahead >= 0:
@@ -3639,7 +3647,11 @@ def _qkv_fused_write(call, dev):
         and packed_width * 2 + 16 <= 48 * 1024
     )
 
-    if head_dim in (64, 128, 256, 512) and rows >= call.tuning("qkv_rows_from", 64):
+    # `[engine] batch_invariant` keeps a warp a head at every row count: a
+    # block a row sums a head's norm in another order, and a pass's rows
+    # would choose a row's bits.
+    by_rows = rows >= call.tuning("qkv_rows_from", 64) and not call.tuning("batch_invariant", False)
+    if head_dim in (64, 128, 256, 512) and by_rows:
         e = 8 if word else (head_dim // 32)
         if stage:
             kv_ty = "__nv_fp8_e4m3" if kv_fp8 else "::pie::bf16"

@@ -258,6 +258,10 @@ pub struct Toggles {
     pub prefill_ctas_per_sm: u32,
 
     pub decode_gqa: crate::kernels_cuda::attn::decode_gqa::Gate,
+    /// Each request's keys walked in one fixed tile, unsplit
+    /// (`[engine] batch_invariant`): a row's attention its own, whatever
+    /// shares its pass.
+    pub invariant: bool,
 }
 
 impl Toggles {
@@ -266,6 +270,7 @@ impl Toggles {
         Self {
             prefill_ctas_per_sm: tuning.prefill_ctas_per_sm(),
             decode_gqa: crate::kernels_cuda::attn::decode_gqa::Gate::of(tuning),
+            invariant: tuning.batch_invariant,
         }
     }
 }
@@ -440,6 +445,7 @@ pub fn plan_prefill(
         enable_cuda_graph,
         window_left: window.map(|w| w - 1),
         ctas_per_sm: toggles.prefill_ctas_per_sm,
+        invariant: toggles.invariant,
     };
 
     let built = prefill::plan(OP, &req, device, workspace.int_bytes, workspace.float_bytes)?;
@@ -517,6 +523,7 @@ pub fn prefill_graph_float_bytes(
         enable_cuda_graph: true,
         window_left: window.map(|w| w - 1),
         ctas_per_sm: toggles.prefill_ctas_per_sm,
+        invariant: toggles.invariant,
     };
     Ok(prefill::plan(OP, &req, device, usize::MAX, usize::MAX)?.float_bytes)
 }

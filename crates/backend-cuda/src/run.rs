@@ -3791,6 +3791,11 @@ impl<'c> Run<'c> {
     /// wide-GQA rewrite in-place at dispatch time.
     pub(crate) fn plan_as_decode(&self, plan: ValueId, shape: Shape, window: Option<u32>) -> bool {
         use poem_ir::{Attn, Operation};
+        // A batch-invariant load attends every row on the prefill plan, its
+        // one tile: a decode row lands what it would in a mixed pass.
+        if self.ctx().tuning().batch_invariant {
+            return false;
+        }
         let mut any_reader = false;
         let mut all_readout_rows = true;
         let mut has_lse = false;

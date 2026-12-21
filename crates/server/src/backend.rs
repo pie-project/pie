@@ -200,6 +200,7 @@ fn device_boot(
     knobs.expert_rebalance_moves = opts.expert_rebalance_moves;
     knobs.expert_rebalance_gain = opts.expert_rebalance_gain;
     knobs.spill_per_thread = opts.spill_per_thread;
+    knobs.batch_invariant = opts.batch_invariant;
     // The count CUDA read once, at its first call, from the environment the
     // binary started it with: the shell reads no environment of its own.
     knobs.work_queues = std::env::var("CUDA_DEVICE_MAX_CONNECTIONS")

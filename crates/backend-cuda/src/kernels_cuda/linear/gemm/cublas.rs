@@ -38,6 +38,13 @@ use crate::kernels_cuda::linear::skeleton::{
 /// every activation row; past them the skinny skeleton where it covers the
 /// product and tiles its rows tighter than cuBLASLt would ([`skinny_rows`]).
 /// `None` where none does: the product runs on cuBLASLt.
+///
+/// A batch-invariant load (`[engine] batch_invariant`) takes no CUDA-core
+/// skeleton: they sum K in an order of their own, and a row would land other
+/// bits alone than beside a pass's worth of others on the tensor cores. To
+/// its 64 rows the skinny skeleton serves wherever it covers the product,
+/// its epilogue fused, whatever a time would pick; past them cuBLASLt's
+/// first algorithm of its order.
 fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option<Skeleton> {
     note_order_shape(
         m,
@@ -45,6 +52,19 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
         k,
     );
     let tuning = ctx.tuning();
+    if tuning.batch_invariant {
+        note_invariant(
+            w,
+            m,
+            n.saturating_mul(i32::try_from(epi.parts()).unwrap_or(1)),
+            k,
+        );
+        if m <= crate::kernels_cuda::linear::skinny::ROWS as i32
+            && Skeleton::Skinny.covers(epi, m, n, k, &tuning)
+        {
+            return Some(Skeleton::Skinny);
+        }
+    }
     // At 12..=16 rows a 16-row `mma.sync` tile (`Skeleton::Skinny`) is >=75%
     // full; once the bank has enough 64-column tiles to occupy at least half
     // the device's SMs (e.g. wide QKV projections and `lm_head`), tensor-core
@@ -62,7 +82,8 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
     }
     // Past `kernel.gemm.streamed_until` rows the CUDA-core streaming
     // skeletons' FMAs outrun the weight's bytes: the tensor cores take them.
-    let streams = u32::try_from(m).is_ok_and(|rows| rows <= tuning.gemm_streamed_until());
+    let streams = !tuning.batch_invariant
+        && u32::try_from(m).is_ok_and(|rows| rows <= tuning.gemm_streamed_until());
     [Skeleton::Gemv, Skeleton::Rows]
         .into_iter()
         .filter(|_| streams)
@@ -268,7 +289,7 @@ pub(crate) fn act_x_wt(
         return Ok(());
     }
     let (plan, lt_handle, want) = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(&tuning));
         (
             device.plan_for(call),
             device.lt.handle,
@@ -337,11 +358,23 @@ fn size_lt_leg(ctx: &Ctx, op: &'static str, skeleton: Skeleton) -> Result<(), Er
     }
     let tuning = ctx.tuning();
     let want = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(&tuning));
         device.lt.workspace_bytes
     });
     ctx.scratch_stream(op, LT_WORKSPACE, want)?;
     Ok(())
+}
+
+/// The workspace cuBLASLt plans a product within under `tuning`
+/// (`kernel.gemm.workspace_mb`). A batch-invariant load lays none: an
+/// algorithm that splits K sums its partials in an order of its own, and
+/// without a workspace cuBLASLt ranks only unsplit ones.
+fn lt_workspace_bytes(tuning: &crate::kernels_cuda::tuning::Tuning) -> usize {
+    if tuning.batch_invariant {
+        0
+    } else {
+        (tuning.gemm_workspace_mb() as usize) << 20
+    }
 }
 
 /// The cuBLASLt workspace a product runs with: the stream's slab of `want`
@@ -429,7 +462,7 @@ pub(crate) fn on_lt(
         k,
     };
     let (plan, lt_handle, want) = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(&tuning));
         (
             device.plan_for(call),
             device.lt.handle,
@@ -591,7 +624,7 @@ fn biased_on_lt(
         .addr() as u64;
     let bias = ins[bias_at].base();
     let (lt_handle, want) = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(&tuning));
         (device.lt.handle, device.lt.workspace_bytes)
     });
     if lt_handle.is_null() {
@@ -747,7 +780,7 @@ fn biased_row_bytes(epi: &Epilogue, n: i32) -> Option<usize> {
 /// [`sizing::rows_upto`]: crate::kernels_cuda::sizing::rows_upto
 fn unfused_rows(ctx: &Ctx, epi: &Epilogue, outs: usize, m: i32, n: i32, k: i32) -> Option<i32> {
     let lt_shape = outs == 1 && epi.parts() == 1 && epi.lt().is_some();
-    let workspace = (ctx.tuning().gemm_workspace_mb() as usize) << 20;
+    let workspace = lt_workspace_bytes(&ctx.tuning());
     let upto = u32::try_from(m).unwrap_or(0);
     crate::kernels_cuda::sizing::rows_upto(upto)
         .into_iter()
@@ -1226,7 +1259,7 @@ pub(crate) fn order_check_over(
     let at = current_device();
     let tuning = ctx.tuning();
     let bound = with_device(|device| {
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(&tuning));
         device
             .lt
             .ensure()
@@ -1690,6 +1723,9 @@ struct Device {
     /// Whether cuBLASLt plans a product of the shape (`plans`): a walk
     /// asks it of the row counts its fires may launch at.
     planned: HashMap<(i32, i32, i32), bool>,
+    /// The dense products a batch-invariant load fired, by their columns
+    /// and depth, with a weight of each ([`note_invariant`]).
+    invariant: HashMap<(i32, i32), u64>,
     /// The dense products a size-only walk fired, by their columns, depth
     /// and rows, for [`order_check`] ([`note_order_shape`]).
     fired: BTreeSet<(i32, i32, i32)>,
@@ -1719,6 +1755,7 @@ fn with_device<R>(f: impl FnOnce(&mut Device) -> R) -> R {
                 tiles: HashMap::new(),
                 listed: HashMap::new(),
                 planned: HashMap::new(),
+                invariant: HashMap::new(),
                 fired: BTreeSet::new(),
             }))
         }))
@@ -1779,6 +1816,91 @@ impl Device {
     }
 }
 
+/// Notes a dense bf16 product a batch-invariant load fires (`streamed`):
+/// [`invariance_check`] runs each over its own weight before the load is
+/// ready. A size-only walk's fires are not noted: they launch nothing.
+fn note_invariant(w: u64, m: i32, n: i32, k: i32) {
+    if m > 0 && n > 0 && k > 0 && w != 0 && !crate::kernels_cuda::sizing::active() {
+        with_device(|device| {
+            device.invariant.entry((n, k)).or_insert(w);
+        });
+    }
+}
+
+/// The row counts [`invariance_check`] fires each product at: each side of
+/// the CUDA-core skeletons' and the skinny skeleton's bounds, and passes
+/// cuBLASLt serves on wider tiles.
+const INVARIANCE_ROWS: [i32; 12] = [2, 3, 8, 12, 16, 17, 31, 64, 65, 128, 300, 1024];
+
+/// A batch-invariant load's check (`[engine] batch_invariant`): each dense
+/// bf16 product its bodies fire ([`note_invariant`]), over its own weight,
+/// lands its first and last rows' bits the same at every row count of
+/// [`INVARIANCE_ROWS`] as alone. A kernel serving it (a cuBLASLt algorithm
+/// [`tensor_order`] names on a device or library it was not measured on)
+/// that sums in another order is refused by name: the load would not be
+/// what it states.
+///
+/// # Errors
+///
+/// A product whose rows land other bits beside others than alone; a
+/// buffer the check cannot lay, or a product that does not run. Else the
+/// products checked.
+pub(crate) fn invariance_check(ctx: &Ctx) -> Result<usize, Error> {
+    const OP: &str = "linear.batch_invariant";
+    let noted: Vec<((i32, i32), u64)> = with_device(|device| device.invariant.drain().collect());
+    let most = INVARIANCE_ROWS.iter().copied().max().unwrap_or(1);
+    let fault = |what: &str, e: crate::error::Fault| refuse(OP, format!("{what}: {e}"));
+    let checked = noted.len();
+    for ((n, k), w) in noted {
+        let (nu, ku, mu) = (n as usize, k as usize, most as usize);
+        let mut act = crate::device::Buffer::zeroed_apart(mu * ku * 2)
+            .map_err(|e| fault("the activation", e))?;
+        // A fixed draw, a few units wide: each row its own.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ ((nu as u64) << 20 | ku as u64);
+        let mut drawn = Vec::with_capacity(mu * ku * 2);
+        for _ in 0..mu * ku {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+            drawn.extend_from_slice(&(((unit * 4.0).to_bits() >> 16) as u16).to_le_bytes());
+        }
+        act.write(0, &drawn)
+            .map_err(|e| fault("the activation", e))?;
+        let y = crate::device::Buffer::zeroed_apart(mu * nu * 2)
+            .map_err(|e| fault("the product", e))?;
+        let alone =
+            crate::device::Buffer::zeroed_apart(nu * 2).map_err(|e| fault("the product", e))?;
+        let row_bytes = |b: &crate::device::Buffer, row: usize| -> Result<Vec<u8>, Error> {
+            crate::device::ctx::sync(ctx.stream()).map_err(|e| fault("the product", e))?;
+            let mut held = vec![0u8; nu * 2];
+            b.read((row * nu * 2) as u64, &mut held)
+                .map_err(|e| fault("the product", e))?;
+            Ok(held)
+        };
+        for &m in &INVARIANCE_ROWS {
+            act_x_wt(ctx, OP, act.ptr(), w, y.ptr(), m, n, k)?;
+            let beside = [row_bytes(&y, 0)?, row_bytes(&y, m as usize - 1)?];
+            for (at, row) in [0, m as usize - 1].into_iter().enumerate() {
+                let one = act.ptr() + (row * ku * 2) as u64;
+                act_x_wt(ctx, OP, one, w, alone.ptr(), 1, n, k)?;
+                if row_bytes(&alone, 0)? != beside[at] {
+                    return Err(refuse(
+                        OP,
+                        format!(
+                            "a {n} x {k} product lands row {row} of {m} other than that row \
+                             alone: its kernel at {m} rows sums in another order, and this \
+                             load states every row's numbers its own (`[engine] \
+                             batch_invariant`)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(checked)
+}
+
 /// The rows of the tile a dense bf16 product of `m x n x k` (`act . w^T`)
 /// runs on this device under `tuning`'s workspace: cuBLASLt's first
 /// heuristic algorithm's ([`tile`]). `None` where cuBLASLt offers none, or
@@ -1820,9 +1942,8 @@ pub fn tile(tuning: &crate::kernels_cuda::tuning::Tuning, m: u32, n: u32, k: u32
         i32::try_from(n).ok()?,
         i32::try_from(k).ok()?,
     );
-    let workspace_bytes = (tuning.gemm_workspace_mb() as usize) << 20;
     with_device(|device| {
-        device.configure(workspace_bytes);
+        device.configure(lt_workspace_bytes(tuning));
         if let Some(&cached) = device.tiles.get(&(mi, ni, ki)) {
             return cached;
         }
@@ -1986,7 +2107,7 @@ fn candidates(
         if let Some(listed) = device.listed.get(&(m, n, k, skinny_first)) {
             return Arc::clone(listed);
         }
-        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device.configure(lt_workspace_bytes(tuning));
         let mut lts = Vec::new();
         if device.lt.ensure()
             && let (Ok(mi), Ok(ni), Ok(ki)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k))
@@ -2233,6 +2354,49 @@ mod tests {
         );
         assert_eq!(kept[&down], vec![6]);
         assert!(kept_ids(&[]).is_empty());
+    }
+
+    /// A batch-invariant load lands each row of a product the same bits
+    /// alone as beside others, at every row count a pass may bring
+    /// ([`invariance_check`]): on the CUDA-core skeletons a row alone would
+    /// land other bits than among the tensor cores' tiles.
+    #[test]
+    fn a_batch_invariant_product_lands_a_row_alone_as_beside_others() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let mut device = crate::device::Context::bind(0, None).expect("bind cuda device 0");
+        device.set_tuning(crate::kernels_cuda::tuning::Tuning {
+            batch_invariant: true,
+            ..crate::kernels_cuda::tuning::Tuning::DEFAULT
+        });
+        let ctx = device.ctx();
+        // A small model's projections and head, and a 7B one's down.
+        let shapes = [(2048, 1024), (1024, 3072), (151_936, 1024), (4096, 14_336)];
+        let fired: Vec<(i32, i32, i32)> = shapes
+            .iter()
+            .flat_map(|&(n, k)| INVARIANCE_ROWS.map(|m| (n, k, m)))
+            .collect();
+        order_check_over(ctx, &fired).expect("the order check runs");
+        let mut kept = Vec::new();
+        for (n, k) in shapes {
+            let (nu, ku) = (n as usize, k as usize);
+            let mut w = crate::device::Buffer::zeroed_apart(nu * ku * 2).expect("weight");
+            let drawn: Vec<u8> = (0..nu * ku)
+                .flat_map(|at| {
+                    let unit = ((at.wrapping_mul(2_654_435_761) >> 7) % 2001) as f32 / 1000.0 - 1.0;
+                    (((unit * 0.05).to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect();
+            w.write(0, &drawn).expect("weight");
+            let act = crate::device::Buffer::zeroed_apart(ku * 2).expect("activation");
+            let y = crate::device::Buffer::zeroed_apart(nu * 2).expect("product");
+            act_x_wt(ctx, "test", act.ptr(), w.ptr(), y.ptr(), 1, n, k).expect("product");
+            kept.push(w);
+        }
+        let checked = invariance_check(ctx).expect("every row lands alike alone and beside others");
+        assert_eq!(checked, shapes.len(), "every product fired is checked");
     }
 
     /// A walk lays the unfused leg's products where a fire of fewer rows

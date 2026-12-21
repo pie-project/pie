@@ -21,7 +21,16 @@ pub struct Request<'a> {
     pub enable_cuda_graph: bool,
     pub window_left: Option<u32>,
     pub ctas_per_sm: u32,
+    /// One CTA tile ([`INVARIANT_TILE_Q`]) and no split, whatever the rows
+    /// and lanes: each request's keys walked in the same tiles in the same
+    /// order, so a row lands the same numbers in any pass.
+    pub invariant: bool,
 }
+
+/// The CTA tile a batch-invariant plan packs every request's query rows
+/// in: the kernel's warps and its key tile follow from the CTA tile, so a
+/// row's sums follow it, and one tile serves every pass.
+pub const INVARIANT_TILE_Q: u32 = 64;
 
 impl Request<'_> {
     fn check(&self, op: &'static str) -> Result<(), Error> {
@@ -140,7 +149,24 @@ pub fn schedule(op: &'static str, req: &Request<'_>, device: &Device) -> Result<
     let packed_qo_lens: Vec<u64> = qo_lens.iter().map(|&q| u64::from(q) * group).collect();
     let min_kv_chunk_size = u64::from((128 / req.page_size).max(1));
 
-    let (cta_tile_q, total_num_tiles_q) = if req.enable_cuda_graph {
+    let (cta_tile_q, total_num_tiles_q) = if req.invariant {
+        let tile = if req.head_dim >= 512 {
+            32
+        } else {
+            INVARIANT_TILE_Q
+        };
+        let tiles = if req.enable_cuda_graph {
+            (u64::from(req.total_num_rows) * group).div_ceil(u64::from(tile))
+                + u64::from(req.batch_size)
+                - 1
+        } else {
+            packed_qo_lens
+                .iter()
+                .map(|&packed| packed.div_ceil(u64::from(tile)))
+                .sum()
+        };
+        (tile, tiles)
+    } else if req.enable_cuda_graph {
         graph_tiles(req.total_num_rows, req.batch_size, group, req.head_dim)
     } else {
         let sum: u64 = packed_qo_lens.iter().sum();
@@ -165,16 +191,18 @@ pub fn schedule(op: &'static str, req: &Request<'_>, device: &Device) -> Result<
         })
         .collect();
 
-    // A captured layout splits only where a replay could cut each of the
-    // rows' query tiles' prefixes in two at least: past half the grid in
-    // tiles, one long request's replay takes one chunk a tile (as its eager
-    // plan does, unsplit), and the split layout would only add the partials
-    // and their fold.
-    let (split_kv, kv_chunk_size_in_pages) = if req.enable_cuda_graph
-        && (u64::from(req.total_num_rows) * group)
-            .div_ceil(u64::from(cta_tile_q))
-            .saturating_mul(2)
-            > u64::from(max_batch_size_if_split)
+    // A batch-invariant plan never splits: a split's chunks follow the
+    // lanes and rows, and a row's fold with them. A captured layout splits
+    // only where a replay could cut each of the rows' query tiles' prefixes
+    // in two at least: past half the grid in tiles, one long request's
+    // replay takes one chunk a tile (as its eager plan does, unsplit), and
+    // the split layout would only add the partials and their fold.
+    let (split_kv, kv_chunk_size_in_pages) = if req.invariant
+        || req.enable_cuda_graph
+            && (u64::from(req.total_num_rows) * group)
+                .div_ceil(u64::from(cta_tile_q))
+                .saturating_mul(2)
+                > u64::from(max_batch_size_if_split)
     {
         (
             false,
@@ -483,6 +511,7 @@ mod tests {
                         enable_cuda_graph: graph,
                         window_left: None,
                         ctas_per_sm: 2,
+                        invariant: false,
                     };
                     let sched = schedule("test", &req, &Device::L40S).unwrap();
                     let laid = layout("test", &req, &sched, usize::MAX, usize::MAX).unwrap();
@@ -495,6 +524,55 @@ mod tests {
                         * 4;
                     assert!(written <= u64::from(s - v), "{q_heads}/{kv_heads} {qo:?}");
                 }
+            }
+        }
+    }
+
+    /// A batch-invariant plan walks a request's keys in one tile, unsplit,
+    /// whatever shares its pass and however many rows it brings: alone, a
+    /// decode row beside long prefills, or a cached prefix's tail.
+    #[test]
+    fn an_invariant_plan_tiles_every_pass_alike() {
+        for qo in [
+            vec![1u32],
+            vec![1; 64],
+            vec![12, 1, 1, 300],
+            vec![2],
+            vec![18, 3],
+        ] {
+            for graph in [true, false] {
+                let qo_indptr: Vec<i32> = std::iter::once(0)
+                    .chain(qo.iter().scan(0, |at, len| {
+                        *at += *len as i32;
+                        Some(*at)
+                    }))
+                    .collect();
+                let kv_indptr: Vec<i32> = (0..=qo.len() as i32).map(|lane| lane * 384).collect();
+                let rows = *qo_indptr.last().unwrap() as u32;
+                let req = Request {
+                    qo_indptr: &qo_indptr,
+                    kv_indptr: &kv_indptr,
+                    total_num_rows: rows,
+                    batch_size: qo.len() as u32,
+                    lane_offset: 0,
+                    live: Live {
+                        requests: qo.len() as u32,
+                        lane_offset: 0,
+                        row_offset: 0,
+                        rows,
+                    },
+                    num_qo_heads: 16,
+                    num_kv_heads: 8,
+                    head_dim: 128,
+                    page_size: 16,
+                    enable_cuda_graph: graph,
+                    window_left: None,
+                    ctas_per_sm: 2,
+                    invariant: true,
+                };
+                let sched = schedule("test", &req, &Device::L40S).unwrap();
+                assert_eq!(sched.cta_tile_q, INVARIANT_TILE_Q, "{qo:?} graph {graph}");
+                assert!(!sched.split_kv, "{qo:?} graph {graph}");
             }
         }
     }

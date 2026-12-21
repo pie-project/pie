@@ -1122,6 +1122,11 @@ macro_rules! tuning {
             /// The device's roofline, which a kernel with several legs
             /// prices them by: [`Roof::UNSTATED`] for values built by hand.
             pub roof: Roof,
+            /// Every row's numbers its own, whatever shares its pass
+            /// (`[engine] batch_invariant`, no profile's decision): products
+            /// on the tensor cores' order at every row count, attention in
+            /// one tile, unsplit.
+            pub batch_invariant: bool,
         }
 
         #[allow(non_camel_case_types)]
@@ -1129,7 +1134,7 @@ macro_rules! tuning {
 
         impl Tuning {
             /// The registry defaults; a test holds the two equal.
-            pub const DEFAULT: Tuning = Tuning { $($field: $default,)* reads: Reads(None), roof: Roof::UNSTATED };
+            pub const DEFAULT: Tuning = Tuning { $($field: $default,)* reads: Reads(None), roof: Roof::UNSTATED, batch_invariant: false };
 
             /// `profile`'s values, unread until a dispatch consults one.
             #[must_use]
@@ -1139,6 +1144,7 @@ macro_rules! tuning {
                     $($field: tuning!(@peek profile, $how $($decision)::+),)*
                     reads: Reads(Some(Box::leak(marks.into_boxed_slice()))),
                     roof: Roof::of(&profile.rates()),
+                    batch_invariant: false,
                 }
             }
 

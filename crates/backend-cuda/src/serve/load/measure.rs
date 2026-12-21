@@ -130,6 +130,36 @@ impl Shell {
         Ok(())
     }
 
+    /// A batch-invariant load's check, once its bodies have fired every
+    /// composition (`[engine] batch_invariant`): each dense product they
+    /// fired lands a row's bits the same beside others as alone, or the
+    /// load is refused by name before ready.
+    pub(crate) fn invariance_checked(&self) -> Result<()> {
+        if !self.device.ctx().tuning().batch_invariant {
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let started = std::time::Instant::now();
+            let checked =
+                crate::kernels_cuda::linear::gemm::cublas::invariance_check(self.device.ctx())?;
+            tracing::info!(
+                "batch invariant: each of the {checked} dense products the bodies fire lands \
+                 a row's bits alone and beside others alike (checked in {:.1} s)",
+                started.elapsed().as_secs_f64()
+            );
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(Fault::Unbound {
+                what: "`[engine] batch_invariant`: this build's products have no \
+                       batch-invariant path (only the CUDA products do)"
+                    .to_string(),
+            })
+        }
+    }
+
     /// took `bodies_took`; they are forgotten, the range is fitted to what
     /// the card has past that hold, and the lattice armed again over it.
     /// Its record holds the figure, so a later boot fits once.

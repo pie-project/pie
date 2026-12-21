@@ -38,6 +38,12 @@ pub struct CudaEngineOptions {
     /// as it loads, the reservation grown to the most any of them spills
     /// where the device has room and refused by name where it has none.
     pub spill_per_thread: Option<u64>,
+    /// Every row's numbers its own, whatever shares its pass: a request's
+    /// tokens are the same alone, batched with others, or after a cached
+    /// prefix. Each dense product sums in one order at every row count and
+    /// attention walks each request's keys in one fixed tile; decode at a
+    /// few rows is slower. Off by default.
+    pub batch_invariant: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

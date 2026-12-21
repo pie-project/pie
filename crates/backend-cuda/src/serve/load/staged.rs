@@ -88,6 +88,7 @@ impl Staged {
                 .map(|routes| routes.behind())
                 .unwrap_or_default();
             shell.routes_measured(profiles.as_deref())?;
+            shell.invariance_checked()?;
             say_stale_banks(&noted);
             if shell.measuring {
                 shell.measured_refit(device_total, free_before)?;

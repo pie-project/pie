@@ -473,6 +473,7 @@ impl Shell {
             self.device.synchronize()?;
             self.pools.stand_in(false)?;
             armed?;
+            self.invariance_checked()?;
             // Every composition has fired and the bodies hold what they
             // take: the fit the load left unsettled settles, once, and the
             // answer below says what it still holds back.

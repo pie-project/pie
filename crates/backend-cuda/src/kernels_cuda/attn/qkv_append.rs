@@ -152,7 +152,11 @@ pub fn qkv_fused_qknorm_rope_vnorm_write(
     } else {
         ROW_BLOCK
     };
-    if let Some(instantiation) = by_row.filter(|_| packed.rows >= ctx.tuning().qkv_rows_from()) {
+    // A batch-invariant load (`[engine] batch_invariant`) keeps the warp a
+    // head at every row count: the block a row sums a head's norm in another
+    // order, and a pass's rows would choose a row's bits.
+    let by_rows = !ctx.tuning().batch_invariant && packed.rows >= ctx.tuning().qkv_rows_from();
+    if let Some(instantiation) = by_row.filter(|_| by_rows) {
         return ctx.fire(
             OP,
             Fire::at(kernel(FILE, &instantiation))

@@ -5122,6 +5122,7 @@ fn populate_tuning_snapshot(
             ("norm_emit", t.norm_emit),
             ("attn_res_fused_norm", t.attn_res_fused_norm),
             ("fa2_live", t.fa2_live),
+            ("batch_invariant", t.batch_invariant),
             ("selected_mma", t.selected_mma),
             ("index_mma", t.index_mma),
             ("index_tc5", t.index_tc5),

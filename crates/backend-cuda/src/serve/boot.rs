@@ -132,6 +132,11 @@ pub struct Knobs {
     /// Disable all custom kernel covers (`--no-kernels` Reference Floor, N6.2):
     /// execute every primitive op directly on the Reference Floor + `poem-loop`.
     pub no_kernels: bool,
+    /// Every row's numbers its own, whatever shares its pass
+    /// (`[engine] batch_invariant`): each dense product sums K in the
+    /// tensor cores' order at every row count, and attention walks each
+    /// request's keys in one fixed tile, unsplit.
+    pub batch_invariant: bool,
     /// Disable `poem-loop` `SynthRegion` chain fusion, so the Reference Floor
     /// runs every primitive unfused.
     pub disable_synth_regions: bool,

@@ -115,7 +115,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     .map_err(Fault::Card)?;
     // What the rates step timed (none where every rate was stated).
     let timed_at_open = chip.tuned().timed.clone();
-    device.set_tuning(crate::kernels_cuda::tuning::Tuning::of(&chip));
+    device.set_tuning(crate::kernels_cuda::tuning::Tuning {
+        batch_invariant: boot.knobs.batch_invariant,
+        ..crate::kernels_cuda::tuning::Tuning::of(&chip)
+    });
     // The product times the device's profile holds choose between the
     // kernels that can serve a decode product; arming notes the shapes it
     // lacks, measured once it has armed (`Staged::finish`).
