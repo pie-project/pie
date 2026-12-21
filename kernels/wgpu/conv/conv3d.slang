@@ -69,18 +69,28 @@ groupshared int flat_l[STRIPS];
 int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
     int hi = v.h * params.sh - params.ph + ih * params.dh;
     int wi = v.w * params.sw - params.pw + iw * params.dw;
-    if (hi < 0 || hi >= in_.h || wi < 0 || wi >= in_.w) {
-        return -1;
+    // Past a spatial edge: the edge voxel where the axis replicates.
+    if (hi < 0 || hi >= in_.h) {
+        if ((params.replicate & 2) == 0) {
+            return -1;
+        }
+        hi = clamp(hi, 0, in_.h - 1);
+    }
+    if (wi < 0 || wi >= in_.w) {
+        if ((params.replicate & 4) == 0) {
+            return -1;
+        }
+        wi = clamp(wi, 0, in_.w - 1);
     }
     int ti = v.t * params.st - params.pt + it * params.dt;
     if (ti < 0) {
-        if (params.replicate == 0) {
+        if ((params.replicate & 1) == 0) {
             return -1;
         }
         ti = 0;
     }
     if (ti >= in_.t) {
-        if (params.causal != 0 || params.replicate == 0) {
+        if (params.causal != 0 || (params.replicate & 1) == 0) {
             return -1;
         }
         ti = in_.t - 1;

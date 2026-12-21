@@ -13,19 +13,13 @@ const THREADS: u32 = 128;
 const SIMDS: u32 = THREADS / 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimePad {
-    Zero,
-    Replicate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv3d {
     pub k: [u32; 3],
     pub stride: [u32; 3],
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [poem_ir::PadMode; 3],
     pub dilation: [u32; 3],
     pub depthwise: bool,
 }
@@ -154,7 +148,9 @@ pub fn conv3d(
             stated(OP, conv.pad[1])?.arg(),
             stated(OP, conv.pad[2])?.arg(),
             i32::from(conv.causal_t).arg(),
-            i32::from(conv.time_pad == TimePad::Replicate).arg(),
+            poem_ir::PadMode::replicating(conv.pad_mode)
+                .cast_signed()
+                .arg(),
             stated(OP, clips)?.arg(),
             stated(OP, rows_out)?.arg(),
             i32::from(cache.is_some()).arg(),

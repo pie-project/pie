@@ -859,15 +859,15 @@ __global__ __launch_bounds__(128) void attention(
 #pragma unroll
         for (int i = 0; i < QPW; ++i) if (pick < 0 && !done[i]) pick = i;
         if (pick < 0) break;
-        const int who = seg_begin[pick];
+        // One pass a segment: the rows whose keys are the same rows.
+        const int begin = seg_begin[pick];
+        const int end = seg_end[pick];
         bool active[QPW];
 #pragma unroll
         for (int i = 0; i < QPW; ++i) {
-            active[i] = !done[i] && seg_begin[i] == who;
+            active[i] = !done[i] && seg_begin[i] == begin && seg_end[i] == end;
             if (active[i]) done[i] = true;
         }
-        const int begin = who;
-        const int end = seg_end[pick];
         for (int j = begin; j < end; ++j) {
             float kk[CPL];
             read_slice(k, j, col, kk);

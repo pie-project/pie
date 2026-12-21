@@ -83,6 +83,7 @@ mod a_prologue_that_does_not_commit_folds_no_state;
 mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;
+mod a_replicate_pad_and_a_frame_causal_segment_answer_what_torch_answers;
 mod a_ring_page_id_reaches_its_address;
 #[cfg(feature = "cuda")]
 mod a_route_limited_to_its_best_groups_answers_the_host;

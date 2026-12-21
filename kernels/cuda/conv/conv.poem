@@ -693,7 +693,8 @@ def _conv3d(call, dev):
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)
     causal = 1 if call.attr("causal", False) else 0
-    replicate = 1 if call.attr("replicate", False) else 0
+    # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
+    replicate = call.attr("replicate", 0)
     depthwise = call.attr("depthwise", False)
     aligned16 = call.attr("aligned16", False)
     if c_in <= 0 or c_out <= 0 or rows_out <= 0:

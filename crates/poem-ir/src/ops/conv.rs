@@ -7,24 +7,54 @@ fn undilated() -> [u32; 3] {
     [1, 1, 1]
 }
 
+/// What a conv reads past an axis's edge: zeros, or the edge voxel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TimePad {
+pub enum PadMode {
     Zero,
     Replicate,
 }
 
+impl PadMode {
+    /// The axes (t, h, w) padded with their edge voxel, as bits 0, 1, 2: a
+    /// conv kernel's `replicate` argument.
+    #[must_use]
+    pub fn replicating(modes: [PadMode; 3]) -> u32 {
+        modes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m == PadMode::Replicate)
+            .fold(0, |bits, (at, _)| bits | 1 << at)
+    }
+}
+
+/// The voxels each voxel row attends: its whole clip, its block of `n`
+/// frames, or (`Causal`) its clip's frames up to and through its own.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VoxelSegment {
     #[default]
     Clip,
     Frames(u32),
+    Causal,
 }
 
 impl VoxelSegment {
+    /// A voxel kernel's `seg_frames` argument: 0 the clip, `n > 0` blocks of
+    /// `n` frames, -1 frame-causal; none for a block of no frames.
+    #[must_use]
+    pub fn code(self) -> Option<i32> {
+        match self {
+            VoxelSegment::Clip => Some(0),
+            VoxelSegment::Frames(0) => None,
+            VoxelSegment::Frames(n) => i32::try_from(n).ok(),
+            VoxelSegment::Causal => Some(-1),
+        }
+    }
+
     #[must_use]
     pub fn frames(self, t: u32, frame: u32) -> (u32, u32) {
         match self {
             VoxelSegment::Clip => (0, t),
+            VoxelSegment::Causal => (0, (frame + 1).min(t)),
             VoxelSegment::Frames(0) => (frame, frame),
             VoxelSegment::Frames(per) => {
                 let begin = frame / per * per;
@@ -285,7 +315,8 @@ pub enum Conv {
         pad: [u32; 3],
         pad_back: [u32; 3],
         causal_t: bool,
-        time_pad: TimePad,
+        /// What each axis (t, h, w) reads past its edges.
+        pad_mode: [PadMode; 3],
         /// The taps' spacing along each axis; `k` is the spread kernel's
         /// extent `(taps - 1) · dilation + 1`.
         #[serde(default = "undilated")]

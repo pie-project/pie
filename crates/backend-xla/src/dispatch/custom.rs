@@ -1,9 +1,7 @@
 use crate::lower::stablehlo::conv;
 use crate::lower::stablehlo::linear::moe::ExpertGlu;
 use poem_exec::{DispatchConv, DispatchFused, DispatchProbe, KernelError};
-use poem_ir::{
-    BoundCall, Conv, GateActivation, GluAct, GridRule, NormAxis, NormWeight, Operands, TimePad,
-};
+use poem_ir::{BoundCall, Conv, GateActivation, GluAct, GridRule, NormAxis, NormWeight, Operands};
 
 use crate::run::Run;
 
@@ -1049,7 +1047,7 @@ impl Run<'_> {
                 pad,
                 pad_back,
                 causal_t,
-                time_pad,
+                pad_mode,
                 dilation,
                 depthwise,
                 cache,
@@ -1067,10 +1065,7 @@ impl Run<'_> {
                     pad: *pad,
                     pad_back: *pad_back,
                     causal_t: *causal_t,
-                    time_pad: match time_pad {
-                        TimePad::Zero => conv::TimePad::Zero,
-                        TimePad::Replicate => conv::TimePad::Replicate,
-                    },
+                    pad_mode: *pad_mode,
                 };
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
                 let x = self.tensor(*x);

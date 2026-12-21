@@ -115,12 +115,7 @@ impl Run<'_> {
                 o,
             } => {
                 let base = self.grid_base(*grid, *q)?;
-                let seg_frames = match segment {
-                    poem_ir::VoxelSegment::Clip => Some(0i32),
-                    poem_ir::VoxelSegment::Frames(0) => None,
-                    poem_ir::VoxelSegment::Frames(n) => Some(i32::try_from(*n).unwrap_or(i32::MAX)),
-                };
-                if let Some(seg_frames) = seg_frames
+                if let Some(seg_frames) = segment.code()
                     && self.try_attn_primitive(
                         "attn.voxel",
                         vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
@@ -146,10 +141,7 @@ impl Run<'_> {
                     self.tensor(*k)?,
                     self.tensor(*v)?,
                     self.tensor(*grid)?,
-                    match segment {
-                        poem_ir::VoxelSegment::Clip => attn::voxel::Segment::Clip,
-                        poem_ir::VoxelSegment::Frames(n) => attn::voxel::Segment::Frames(*n),
-                    },
+                    *segment,
                     *sm_scale,
                     self.tensor(*o)?,
                     base,

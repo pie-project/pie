@@ -58,13 +58,19 @@ inline int ravel(SpatialClip g, int t, int h, int w) {
 
 inline void segment_of(
     SpatialClip g, int local, int seg_frames, thread int& begin, thread int& end) {
-  if (seg_frames <= 0) {
+  if (seg_frames == 0) {
     begin = g.off;
     end = g.off + clip_voxels(g);
     return;
   }
   const int plane = clip_plane(g);
   const int frame = plane > 0 ? local / plane : 0;
+  // Frame-causal (`seg_frames < 0`): the clip's frames through its own.
+  if (seg_frames < 0) {
+    begin = g.off;
+    end = g.off + min(frame + 1, g.t) * plane;
+    return;
+  }
   const int first = frame / seg_frames * seg_frames;
   const int last = min(first + seg_frames, g.t);
   begin = g.off + first * plane;

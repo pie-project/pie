@@ -1,16 +1,8 @@
 use crate::lower::stablehlo::attn;
 use poem_exec::{DispatchAttn, KernelError};
-use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operands, StructKind};
 
 use crate::run::{Run, StructSlot};
-
-fn segment(segment: VoxelSegment) -> crate::lower::stablehlo::attn::voxel::Segment {
-    match segment {
-        VoxelSegment::Clip => crate::lower::stablehlo::attn::voxel::Segment::Lane,
-        VoxelSegment::Frames(n) => crate::lower::stablehlo::attn::voxel::Segment::Frames(n),
-    }
-}
 
 impl DispatchAttn for Run<'_> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
@@ -105,7 +97,7 @@ impl Run<'_> {
                     k_v,
                     v_v,
                     grid_v,
-                    segment(*how),
+                    *how,
                     *sm_scale,
                     o_y.landing(),
                     self.grid_base(*grid, *q),
