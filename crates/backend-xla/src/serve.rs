@@ -501,6 +501,9 @@ pub struct Shell {
     /// Token-declared values on a readout-rowed path (`crate::rows`), and
     /// a readout-rowed value that tells their rows.
     readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
+    /// Per value of the trace: a selection's packing table, or made of
+    /// them alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: std::sync::Arc<Vec<bool>>,
     /// Each readout output a lane may read every row of: the values its
     /// readout program reads (the final hidden rows), which a fire with
     /// prompt rows returns beside its planes (`crate::rows::readout_slice`).
@@ -1289,6 +1292,7 @@ impl Shell {
             std::sync::Arc::new(crate::rows::readout_rowed(&boot.trace)),
             crate::rows::readout_probe(&boot.trace),
         );
+        let packing_rowed = std::sync::Arc::new(poem_ir::packing_rowed(&boot.trace));
         // the classes whose lanes read kv: a lane of another (a float lane,
         // an encoder's or a DiT's) reads its every row out through the
         // readout planes, with no final hidden rows to read again
@@ -1375,6 +1379,7 @@ impl Shell {
             gather_shapes: std::collections::BTreeSet::new(),
             readout_specs: readout_specs.clone(),
             readout_rowed,
+            packing_rowed,
             readout_entries,
             readout_slice,
             readout_programs: std::collections::HashMap::new(),
@@ -4660,6 +4665,7 @@ impl Shell {
                 &place,
             )
             .with_readout_rowed(&self.readout_rowed)
+            .with_packing_rowed(&self.packing_rowed)
             .with_streamed(self.fire_streamed.clone())
             .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
             for &node in &self.readout_slice.0 {
@@ -4937,6 +4943,7 @@ impl Shell {
             .with_compressor(self.pools.compressors())
             .with_rs(rs)
             .with_readout_rowed(&self.readout_rowed)
+            .with_packing_rowed(&self.packing_rowed)
             .with_probes(self.probes.clone())
             .with_head_norms(Self::head_norms(&self.trace))
             .with_streamed(self.fire_streamed.clone())

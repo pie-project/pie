@@ -263,6 +263,10 @@ pub struct Run<'c, B: GpuApi> {
 
     values: &'c [ValueDecl],
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: &'c [bool],
+
     nodes: &'c [Node],
 
     weights: &'c WeightTable,
@@ -367,6 +371,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             ctx,
             handles,
             values,
+            packing_rowed: &[],
             nodes,
             weights,
             rows,
@@ -703,14 +708,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
         if self.window().gathered.is_some() {
             return self.compacted(id, handle);
         }
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if self.packing_rowed.get(at).copied().unwrap_or(false) {
             return handle;
         }
         match self.span_of(id) {
@@ -1178,6 +1180,14 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 panic!("value {at} is not a weight, and split-plane banks live in the weight table")
             }
         }
+    }
+
+    /// The packing tables of the trace, and what is made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.packing_rowed = rowed;
+        self
     }
 
     /// This run with the weight cache's row tables and routed experts:

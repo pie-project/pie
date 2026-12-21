@@ -12,6 +12,7 @@ pub mod kernel;
 pub mod lane;
 pub mod operands;
 pub mod ops;
+pub mod packing;
 pub mod regime;
 pub mod request;
 pub mod residency;
@@ -55,6 +56,7 @@ pub use ops::{
     RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, TimePad, Turn,
     UnaryOp, VoxelSegment, Yarn,
 };
+pub use packing::packing_rowed;
 pub use poem_ir_macros::Op;
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,

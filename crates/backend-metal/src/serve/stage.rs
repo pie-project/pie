@@ -2939,7 +2939,9 @@ impl Shell {
             #[cfg(target_vendor = "apple")]
             let run = run.with_tp(self.tp.as_ref().filter(|_| !dry));
             let run = run.with_tp_rank(self.tp_rank);
-            let mut run = run.with_regions(self.compiled.template());
+            let mut run = run
+                .with_regions(self.compiled.template())
+                .with_packing_rowed(&self.packing_rowed);
             // Every configure the walk misses (each shape a fire meets
             // first) shares one evaluator, made at the first.
             poem::star::pattern::configure_scope(|| {

@@ -205,6 +205,9 @@ pub struct Shell {
     readout_rows: crate::device::Buffer,
     /// Token-declared values on a purely readout-rowed path (e.g. MoE inside MTP).
     readout_rowed: (Vec<bool>, Option<poem_ir::ValueId>),
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     /// Where a fire's capturing lanes write their readers' rows: `None`
     /// where the trace captures none (`crate::scores`).
     capture: Option<crate::scores::CaptureLayout>,

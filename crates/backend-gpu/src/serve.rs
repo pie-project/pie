@@ -1453,6 +1453,9 @@ pub struct Shell<B: Serve> {
 
     pub handles: Handles<B>,
     trace: Trace,
+    /// Per value of `trace`: a selection's packing table, or made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     compiled: CompiledModel,
 
     budgets: Budgets,
@@ -3373,6 +3376,7 @@ impl<B: Serve> Shell<B> {
             pipelines,
             asks,
             handles,
+            packing_rowed: poem_ir::packing_rowed(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,
@@ -9415,6 +9419,7 @@ impl<B: Serve> Shell<B> {
                 self.weights.gathered(),
                 self.weights.host(),
             )
+            .with_packing_rowed(&self.packing_rowed)
             .with_cache(
                 &self.row_caches,
                 &self.expert_caches,

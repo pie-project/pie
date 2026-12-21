@@ -211,6 +211,7 @@ impl Shell {
             predicate: &mut self.predicate,
             readout_rows: &mut self.readout_rows,
             readout_rowed: (&self.readout_rowed.0, self.readout_rowed.1),
+            packing_rowed: &self.packing_rowed,
             capture: self.capture.as_mut(),
             budget: &self.budget,
             owed: &mut self.owed,
@@ -318,6 +319,7 @@ struct FireCtx<'a> {
     predicate: &'a mut Predicate,
     readout_rows: &'a mut Buffer,
     readout_rowed: (&'a [bool], Option<poem_ir::ValueId>),
+    packing_rowed: &'a [bool],
     /// Where the fire's capturing lanes write their readers' rows.
     capture: Option<&'a mut crate::scores::CaptureLayout>,
     budget: &'a Budget,
@@ -1076,6 +1078,7 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
+        .packing_rowed(self.packing_rowed)
         .regions(self.regions)
         .packs(self.packs)
         .resolving_builtins(self.size_bypass_packs)
