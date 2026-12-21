@@ -719,13 +719,15 @@ pub(super) fn decoded_weight_planes(
     planes
 }
 
-/// The scratch a fire of `compiled` at `budgets`' ceilings asks of the
-/// kernel packs over its voxel clips: each op's pack call
-/// ([`crate::dispatch::pack_call::pack_call`]) at the rows the arena carves
-/// its values, as the pack's `configure` states it
-/// ([`crate::plugins::LoadedPacks::stated_scratch`]). One slab holds every
-/// launch's scratch in turn, so a fire asks the most one launch does. 0
-/// where `budgets` seat no voxel axis.
+/// The scratch a fire of `compiled` at `budgets`' ceilings asks over its
+/// voxel clips, at the rows the arena carves its values: of the kernel
+/// packs, each op's pack call ([`crate::dispatch::pack_call::pack_call`])
+/// as the pack's `configure` states it
+/// ([`crate::plugins::LoadedPacks::stated_scratch`]), one slab holding every
+/// launch's in turn, so the most one launch asks; and of the kernels a
+/// dispatch runs itself, each slab it names
+/// ([`crate::dispatch::stated_scratch`]) at the most any op asks of it, the
+/// slabs side by side. 0 where `budgets` seat no voxel axis.
 pub(super) fn voxel_scratch(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
@@ -748,7 +750,21 @@ pub(super) fn voxel_scratch(
                     u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
                 })
         };
-        poem::star::pattern::configure_scope(|| {
+        let width = |value: poem_ir::ValueId| {
+            trace
+                .values
+                .get(value.0 as usize)
+                .and_then(|decl| decl.ty.row_shape())
+                .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
+        };
+        let mut slabs = std::collections::BTreeMap::<&'static str, u64>::new();
+        for node in &trace.nodes {
+            for (name, bytes) in crate::dispatch::stated_scratch(&node.op, &rows, &width) {
+                let most = slabs.entry(name).or_insert(0);
+                *most = (*most).max(bytes);
+            }
+        }
+        let packed = poem::star::pattern::configure_scope(|| {
             trace
                 .nodes
                 .iter()
@@ -756,7 +772,10 @@ pub(super) fn voxel_scratch(
                 .map(|call| packs.stated_scratch(trace, &call, &rows))
                 .max()
                 .unwrap_or(0)
-        })
+        });
+        slabs
+            .values()
+            .fold(packed, |sum, &bytes| sum.saturating_add(bytes))
     }
     #[cfg(not(feature = "device"))]
     {
