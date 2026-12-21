@@ -219,6 +219,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
         lane: l,
         clips: &boxes[l as usize],
         payload: &payloads[l as usize],
+        input: 0,
     });
     let answered = shell
         .fire_voxels(&lanes, &clips)

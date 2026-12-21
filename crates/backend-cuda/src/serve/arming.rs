@@ -94,6 +94,7 @@ pub(super) fn synthetic_verify_readout(
 struct SyntheticVoxels {
     clips: Vec<[u32; 3]>,
     payload: Vec<u8>,
+    input: u32,
 }
 
 #[derive(Clone)]
@@ -864,9 +865,10 @@ impl Shell {
                 continue;
             }
             // Each class feeds the voxel input it reads, at that input's width.
-            let Some(row_bytes) = self.voxel_row_bytes(class) else {
+            let Some(input) = self.voxel_input(class) else {
                 continue;
             };
+            let row_bytes = input.row_bytes();
             let Some((boxes, rows)) = self
                 .seat_patches(class)
                 .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
@@ -880,6 +882,7 @@ impl Shell {
                 lane: 0,
                 clips: &boxes,
                 payload: &payload,
+                input: input.id,
             }];
             self.arming = true;
             let fired = self

@@ -1085,6 +1085,7 @@ impl Shell {
                         first: row.voxel_offset,
                         rows,
                         width: seat.width,
+                        input: seat.id,
                         cast,
                         bytes,
                         channel: feed.channel,
@@ -1107,12 +1108,13 @@ impl Shell {
                 });
             }
         }
-        let fed_width = voxel_feeds.first().map_or(0, |feed| feed.width);
-        if voxel_feeds.iter().any(|feed| feed.width != fed_width) {
+        // The fire stages one voxel payload, which every voxel input it
+        // reads is bound over: its lanes feed one input.
+        let fed = voxel_feeds.first().map(|feed| feed.input);
+        if voxel_feeds.iter().any(|feed| Some(feed.input) != fed) {
             return Err(Fault::VoxelPayload {
                 lane: voxel_feeds[0].lane,
-                what: "two lanes feed voxel inputs of two widths in one fire (M0: one voxel \
-                       class per fire)",
+                what: "two lanes feed two voxel inputs in one fire, which stages one",
             });
         }
         let voxel_tables = if composition.voxel_rows() == 0 {
@@ -1144,13 +1146,7 @@ impl Shell {
             // row is: through the fire's lane table, which names each
             // lane's record. A clip names its lane.
             let lane_of: Vec<u32> = (0..lanes.len() as u32).collect();
-            crate::voxels::Tables::of(
-                &store.seat(),
-                composition.lanes(),
-                &clips_of,
-                &lane_of,
-                fed_width,
-            )?
+            crate::voxels::Tables::of(&store.seat(), composition.lanes(), &clips_of, &lane_of, fed)?
         };
 
         // The patch rows the fire launches over, the padded ones inert.

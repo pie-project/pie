@@ -133,6 +133,7 @@ fn a_channel_attention_answers_the_host_reference() {
             lane: 0,
             clips: std::slice::from_ref(clip),
             payload,
+            input: 0,
         }];
         let answered = shell.fire_voxels(&lanes, &fired).expect("the step fires");
         got.extend(answered.iter().flat_map(|(o, _)| o.clone()));

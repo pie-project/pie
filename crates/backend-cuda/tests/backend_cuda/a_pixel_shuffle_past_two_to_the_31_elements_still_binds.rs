@@ -84,6 +84,7 @@ fn a_pixel_shuffle_past_two_to_the_31_elements_still_binds() {
         lane: 0,
         clips: &[[BOX[0] as u32, BOX[1] as u32, BOX[2] as u32]],
         payload: &payload,
+        input: 0,
     }];
     let answered = shell
         .fire_voxels(&lanes, &clips)

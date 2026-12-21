@@ -414,11 +414,13 @@ fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
             lane: 0,
             clips: &[[BOXES[0][0] as u32, BOXES[0][1] as u32, BOXES[0][2] as u32]],
             payload: &inputs[0].1,
+            input: 0,
         },
         Clips {
             lane: 1,
             clips: &[[BOXES[1][0] as u32, BOXES[1][1] as u32, BOXES[1][2] as u32]],
             payload: &inputs[1].1,
+            input: 0,
         },
     ];
     let answered = shell

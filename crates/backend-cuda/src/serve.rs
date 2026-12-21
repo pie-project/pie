@@ -2076,6 +2076,8 @@ pub(crate) struct VoxelFeedPlan {
     pub(crate) first: u32,
     pub(crate) rows: u32,
     pub(crate) width: u32,
+    /// The voxel input it feeds.
+    pub(crate) input: u32,
     pub(crate) cast: bool,
     pub(crate) bytes: u64,
     pub(crate) channel: engine::ChannelId,
