@@ -83,8 +83,6 @@ pub struct AudioSpace {
 pub enum ScheduleKind {
     /// Rectified flow: `x <- x + (sigma' - sigma) · v`.
     Flow,
-    /// Epsilon prediction.
-    Epsilon,
     /// v-prediction.
     V,
 }
@@ -105,9 +103,9 @@ pub struct StreamShift {
 /// `pinned_sigmas` a distilled model's fixed sigma list, descending, without
 /// the final 0 (empty when the guest builds its own), and `stream_shifts`
 /// the shift of each stream a family advances on a schedule of its own.
-/// `sigma_data` is the data's standard deviation an epsilon or
-/// v-prediction model's sigmas are preconditioned by (k-diffusion's
-/// `c_in`, `c_skip`, `c_out`), where it states one.
+/// `sigma_data` is the data's standard deviation a v-prediction model's
+/// sigmas are preconditioned by (k-diffusion's `c_in`, `c_skip`, `c_out`),
+/// where it states one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduleFact {
     pub kind: ScheduleKind,
@@ -128,8 +126,8 @@ pub enum Solver {
     /// `FlowMatchEulerDiscreteScheduler`): `"euler"`, and what a model
     /// stating no solver steps with.
     Euler,
-    /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over an epsilon or
-    /// v model's sigmas: `"dpmpp_2m"`.
+    /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a v model's
+    /// sigmas: `"dpmpp_2m"`.
     Dpmpp2m,
     /// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a
     /// flow's sigmas: `{"kind": "unipc", "order", "variant",
@@ -339,7 +337,6 @@ impl ScheduleFact {
         let schedule = meta.get("schedule")?;
         let kind = match schedule.get("kind")?.as_str()? {
             "flow" => ScheduleKind::Flow,
-            "epsilon" => ScheduleKind::Epsilon,
             "v" => ScheduleKind::V,
             _ => return None,
         };

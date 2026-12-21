@@ -14,7 +14,7 @@
 //! prompt makes. Each sample steps by its lane's velocity, under
 //! classifier-free guidance where asked, with the solver its release's
 //! scheduler states ([`model::solver`]): Euler over a flow, DPM-Solver++ 2M
-//! over an epsilon or v model's sigmas ([`KDpm2m`]), or UniPC over a flow
+//! over a v model's sigmas ([`KDpm2m`]), or UniPC over a flow
 //! ([`UniPc`]).
 
 use std::collections::BTreeMap;
