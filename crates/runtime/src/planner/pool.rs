@@ -1,6 +1,7 @@
 use super::ProcessId;
 use std::collections::HashSet;
 
+use crate::store::kv::KvCensus;
 use crate::store::rs::{RsStore, RsUnits};
 
 /// The device's chunks by slot shape, each free and in all. In the
@@ -692,6 +693,63 @@ pub struct CapacityCensus {
     /// Of `held`, the second slots moves under way hold: room taken until
     /// they land, though no state was added.
     pub moving: u64,
+}
+
+/// What [`census_of`] counts: every tier's chunks and what they hold, in
+/// kv pages of `per_chunk` a chunk (1 where the kv list holds no bytes: a
+/// chunk is then the unit and `kv` is empty).
+pub(crate) struct CensusParts {
+    pub state_chunks: u32,
+    pub host_chunks: u32,
+    pub per_chunk: u64,
+    pub chunk_bytes: u64,
+    pub kv: KvCensus,
+    /// Guest state and tables, their bytes; of them, what lies on disk;
+    /// and the room their shapes hold open past them.
+    pub footprint: u64,
+    pub on_disk: u64,
+    pub slack: u64,
+    /// Recurrent state, in the census's unit.
+    pub rs: u64,
+    pub vm_swap_pages: u32,
+}
+
+/// The capacity census of `parts` ([`PoolPort::capacity_census`]): bytes
+/// become its unit through the chunk they fill, counted wide so a large
+/// footprint at many pages a chunk does not wrap.
+pub(crate) fn census_of(parts: &CensusParts) -> Option<CapacityCensus> {
+    let per_chunk = parts.per_chunk;
+    if per_chunk == 0 {
+        return None;
+    }
+    let chunk_bytes = parts.chunk_bytes.max(1);
+    let kv = &parts.kv;
+    let disk_chunks = u64::from(kv.disk_slots) / per_chunk;
+    let as_units = |bytes: u64| -> u64 {
+        let units = u128::from(bytes) * u128::from(per_chunk);
+        u64::try_from(units.div_ceil(u128::from(chunk_bytes))).unwrap_or(u64::MAX)
+    };
+    // The disk chunks parked parts take, past their bytes.
+    let disk_slack =
+        u64::try_from(u128::from(kv.guest_disk) * u128::from(chunk_bytes) / u128::from(per_chunk))
+            .unwrap_or(u64::MAX)
+            .saturating_sub(parts.on_disk);
+    Some(CapacityCensus {
+        whole: (u64::from(parts.state_chunks) + u64::from(parts.host_chunks) + disk_chunks)
+            .saturating_mul(per_chunk)
+            .saturating_add(u64::from(parts.vm_swap_pages)),
+        held: kv
+            .held
+            .saturating_add(as_units(parts.footprint))
+            .saturating_add(parts.rs),
+        slack: u64::try_from(
+            u128::from(parts.slack.saturating_add(disk_slack)) * u128::from(per_chunk)
+                / u128::from(chunk_bytes),
+        )
+        .unwrap_or(u64::MAX),
+        idle: kv.idle,
+        moving: kv.moving,
+    })
 }
 
 pub trait PoolPort: Send + Sync + 'static {
@@ -1763,40 +1821,55 @@ impl PoolPort for RegistryPool {
 
     fn capacity_census(&self) -> Option<CapacityCensus> {
         let stores = crate::store::registry::try_get(self.model, self.engine)?;
-        let (state_chunks, per_chunk, chunk_bytes) = {
+        let (state_chunks, list, chunk_bytes) = {
             let shared = stores.shared.as_ref()?.lock().unwrap();
             (
                 shared.state_chunks_now(),
-                shared.list_slots_for_chunks(1),
+                shared.list()?,
                 shared.pool().chunk_bytes(),
             )
         };
-        if per_chunk == 0 {
-            return None;
-        }
         let host_chunks = stores.host.as_ref().map_or(0, |host| {
             let host = host.lock().unwrap();
             host.pool()
                 .total_chunks()
                 .saturating_sub(host.pool().reserved_chunks())
         });
-        let kv = self.with_kv_tagged("planner-capacity-census", |kv| kv.census());
-        let disk_chunks = u64::from(kv.disk_slots) / per_chunk;
         let (footprint, on_disk, slack) = stores.roles.as_ref().map_or((0, 0, 0), |roles| {
             let roles = roles.lock().unwrap();
             (roles.footprint(), roles.footprint_on_disk(), roles.slack())
         });
-        let pages = |bytes: u64| (bytes * per_chunk).div_ceil(chunk_bytes.max(1));
-        // The disk chunks parked parts take, past their bytes.
-        let disk_slack = (kv.guest_disk * chunk_bytes / per_chunk).saturating_sub(on_disk);
-        let rs = self.rs_as_pages(self.with_rs(|rs| rs.census_units()));
-        Some(CapacityCensus {
-            whole: (u64::from(state_chunks) + u64::from(host_chunks) + disk_chunks) * per_chunk
-                + u64::from(self.vm_swap_pages),
-            held: kv.held + pages(footprint) + u64::from(rs),
-            slack: (slack + disk_slack) * per_chunk / chunk_bytes.max(1),
-            idle: kv.idle,
-            moving: kv.moving,
+        let units = self.with_rs(|rs| rs.census_units());
+        // A kv list of no bytes holds nothing: the census counts chunks and
+        // leaves its pages out.
+        let (kv, per_chunk, rs) = if list.slot_bytes == 0 {
+            let chunks = stores
+                .shared
+                .as_ref()
+                .map_or(0, |shared| shared.lock().unwrap().chunks_for(units));
+            (KvCensus::default(), 1, chunks)
+        } else {
+            (
+                self.with_kv_tagged("planner-capacity-census", |kv| kv.census()),
+                u64::from(list.slots_per_chunk),
+                u64::from(self.rs_as_pages(units)),
+            )
+        };
+        census_of(&CensusParts {
+            state_chunks,
+            host_chunks,
+            per_chunk,
+            chunk_bytes,
+            kv,
+            footprint,
+            on_disk,
+            slack,
+            rs,
+            vm_swap_pages: if list.slot_bytes == 0 {
+                0
+            } else {
+                self.vm_swap_pages
+            },
         })
     }
 

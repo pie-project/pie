@@ -646,3 +646,28 @@ fn one_lane_fire(shape: EngineShape, refs: Vec<u32>) -> crate::engine::FrameFire
         wave_slot: 0,
     }
 }
+
+// A load windowed in every kv row states a kv list of no bytes, every
+// lane's pages at the context a chunk: counted in its slots, a host or a
+// disk tier of a few thousand chunks passed a u32 slot ref, and its pages
+// would have been moved below the device for nothing.
+#[test]
+fn a_kv_list_of_no_bytes_takes_no_tier_below_the_device() {
+    let mut facts = facts();
+    facts.shapes[0].slot_bytes = 0;
+    facts.shapes[0].slots_per_chunk = 1 << 26;
+    facts.host_chunks = 4096;
+    facts.disk_chunks = 4096;
+    facts.validate().unwrap();
+    let tiers = Tiers::of(&facts).expect("the tiers count past a u32 of list slots");
+    assert_eq!((tiers.disk_slots, tiers.disk_chunk_slots), (0, 0));
+    let host = tiers
+        .host
+        .as_ref()
+        .expect("the host tier holds the records");
+    assert!(host.lock().unwrap().list().is_some());
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let stores = crate::store::registry::shared_stores(&shared, &tiers, 16, 4096);
+    let kv = stores.kv.lock();
+    assert_eq!((kv.host_swap_capacity(), kv.disk_free_slots()), (0, 0));
+}
