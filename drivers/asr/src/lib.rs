@@ -110,11 +110,6 @@ async fn answer(
             )
         })?),
     };
-    // A clip past what one pass of this deployment hears is the request's
-    // to shorten: a 400 naming both bounds, before any of it is heard.
-    if let Some(why) = program.past(&clip) {
-        return Err(ApiError::openai(why, Some("file")));
-    }
     let duration = clip.seconds();
     let seed = seed();
     let context = ask.prompt.as_deref().unwrap_or_default();
@@ -129,7 +124,7 @@ async fn answer(
     };
     // Each piece of the clip heard on its own, the whole where it is one.
     let hear = async |on_text: &mut dyn FnMut(&str)| -> Result<transcriber::Heard, String> {
-        let pieces = match cut::Span::bound()? {
+        let pieces = match cut::Span::bound(program.seated_seconds())? {
             Some(span) => span.pieces(clip.length() as usize, |start, len| {
                 clip.samples(start as u32, len as u32)
             })?,
