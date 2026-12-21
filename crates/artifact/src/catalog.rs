@@ -469,11 +469,14 @@ fn importers() -> Vec<PathBuf> {
 /// is a container of tensors the program binds by name, each laid out for
 /// `platform` at load: arguments that read fewer of them (fewer layers)
 /// serve, and a tensor the program reads and the file lacks is refused by
-/// name. A release is read through the program's own import.
+/// name; a weight stored at a format in `unread`, which the serving engine
+/// has no kernel for as stored, is held widened. A release is read through
+/// the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
+    unread: &[poem::Dtype],
 ) -> Result<Deployment, Refused> {
     let kv = arch.kv()?;
     let program = arch.open()?;
@@ -494,7 +497,9 @@ pub fn serve_program(
                  the boot names none"
             ))
         })?;
-        Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+        Deployment::of_canonical(
+            program, &name, &src, &formats, None, kv, 1, 1, platform, unread,
+        )?
     } else {
         Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };

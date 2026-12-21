@@ -2503,7 +2503,8 @@ impl Run<'_> {
             }
             None => match self.maybe_stored(*w) {
                 Some(block) => {
-                    if self.tensor(*y).rows > 0
+                    if block.dtype == Dtype::U8
+                        && self.tensor(*y).rows > 0
                         && self.try_linear_primitive(
                             "linear.matmul_kquant",
                             vec![Some(*act), Some(*w)],
@@ -2514,12 +2515,19 @@ impl Run<'_> {
                     {
                         return Ok(());
                     }
-                    linear::kquant::matmul(
-                        self.ctx(),
-                        self.tensor(*act),
-                        block,
-                        &mut self.tensor(*y),
-                    )
+                    let act_t = self.tensor(*act);
+                    if block.dtype == Dtype::Ptq1_0
+                        && act_t.rows >= self.ctx().tuning().qmm_gemm_from()
+                        && self.decoded_tile_holds(2 * block.rows, block.width)
+                    {
+                        return linear::kquant::ptq1_0_via_dense(
+                            self.ctx(),
+                            act_t,
+                            block,
+                            &mut self.tensor(*y),
+                        );
+                    }
+                    linear::kquant::matmul(self.ctx(), act_t, block, &mut self.tensor(*y))
                 }
                 None => linear::gemm::matmul(
                     self.ctx(),
@@ -2585,7 +2593,8 @@ impl Run<'_> {
             }
             None => match self.maybe_stored(*w) {
                 Some(block) => {
-                    if self.tensor(*y).rows > 0
+                    if block.dtype == Dtype::U8
+                        && self.tensor(*y).rows > 0
                         && self.try_linear_primitive(
                             "linear.matmul_kquant",
                             vec![Some(*act), Some(*w)],

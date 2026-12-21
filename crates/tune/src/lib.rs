@@ -131,8 +131,17 @@ pub fn served(
     backend: &str,
 ) -> Result<runtime::catalog::Deployment, String> {
     let platform = platform_of(backend)?;
+    // The stored formats the CUDA engine of this build reads only widened.
+    #[cfg(feature = "backend-cuda")]
+    let unread = if backend == "cuda" {
+        backend_cuda::UNREAD_STORED
+    } else {
+        &[]
+    };
+    #[cfg(not(feature = "backend-cuda"))]
+    let unread = &[];
     runtime::catalog::clear_program();
-    runtime::catalog::serve_program(arch, artifact, Some(platform)).map_err(|why| why.0)
+    runtime::catalog::serve_program(arch, artifact, Some(platform), unread).map_err(|why| why.0)
 }
 
 /// The platform `backend` (`cuda`, `metal`, ...) compiles for.

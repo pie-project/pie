@@ -106,8 +106,8 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let why = load(&Overrides::default(), &weights).unwrap_err();
     assert!(format!("{why:#}").contains("no `.zt` artifact"), "{why:#}");
 
-    let served =
-        runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
+    let served = runtime::catalog::serve_program(&spec, &weights, None, &[])
+        .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
     assert_eq!(served.origin_name(), "tiny_lm.poem");
     assert_eq!(served.model.layers, 3);
@@ -142,12 +142,12 @@ fn a_program_serves_the_checkpoint_it_is_given() {
             .unwrap();
     }
     writer.finish().unwrap();
-    runtime::catalog::serve_program(&spec, &plain, Some(Platform::Cuda))
+    runtime::catalog::serve_program(&spec, &plain, Some(Platform::Cuda), &[])
         .unwrap_or_else(|e| panic!("{e}"));
     // One lacking a tensor the program reads is refused by its name.
     let short = home.path().join("short.zt");
     write_artifact(&short, &["embed"]);
-    let Err(why) = runtime::catalog::serve_program(&spec, &short, Some(Platform::Cuda)) else {
+    let Err(why) = runtime::catalog::serve_program(&spec, &short, Some(Platform::Cuda), &[]) else {
         panic!("an artifact lacking a weight is refused");
     };
     assert!(why.0.contains("head"), "{}", why.0);
@@ -155,7 +155,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     // An artifact a target of it was imported to serves as stored.
     let imported = home.path().join("imported.zt");
     write_artifact(&imported, &["embed", "head"]);
-    let served = runtime::catalog::serve_program(&spec, &imported, Some(Platform::Cuda))
+    let served = runtime::catalog::serve_program(&spec, &imported, Some(Platform::Cuda), &[])
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
     assert_eq!(
@@ -182,13 +182,13 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     );
     // An artifact is laid out for the platform it is served on, which the
     // boot names.
-    let Err(why) = runtime::catalog::serve_program(&spec, &imported, None) else {
+    let Err(why) = runtime::catalog::serve_program(&spec, &imported, None, &[]) else {
         panic!("an artifact served on no platform is refused");
     };
     assert!(why.0.contains("the boot names none"), "{}", why.0);
     // It registers with no template: a driver assembles its turns, and the
     // host's chat, tools and grammars refuse it by name.
-    runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
+    runtime::catalog::serve_program(&spec, &weights, None, &[]).unwrap_or_else(|e| panic!("{e}"));
     runtime::model::register(
         "tiny_lm".to_string(),
         "tiny_lm",
@@ -236,7 +236,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
 
     // An architecture naming no model is refused.
     let none = runtime::arch::Arch::new("no_such_model.poem", poem::Args::new());
-    let Err(why) = runtime::catalog::serve_program(&none, &weights, None) else {
+    let Err(why) = runtime::catalog::serve_program(&none, &weights, None, &[]) else {
         panic!("an architecture naming no model is refused");
     };
     assert!(

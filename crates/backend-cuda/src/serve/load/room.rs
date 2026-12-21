@@ -574,20 +574,18 @@ pub(super) fn decoded_weight_planes(
         let poem_ir::Ty::Tensor { shape, .. } = &decl.ty else {
             return None;
         };
-        table
-            .0
-            .get(*w as usize)
-            .and_then(Option::as_ref)
-            .filter(|row| {
-                matches!(
-                    row,
-                    crate::run::WeightRow::Planes {
-                        repacked: false,
-                        lanes: false,
-                        ..
-                    }
-                )
-            })?;
+        let row = table.0.get(*w as usize).and_then(Option::as_ref)?;
+        // A ternary bank decodes to two bf16 tiles stacked by row (its
+        // weights' leading bf16 and the rest of their fp16 scale).
+        let element = match row {
+            crate::run::WeightRow::Planes {
+                repacked: false,
+                lanes: false,
+                ..
+            } => 2u64,
+            crate::run::WeightRow::Dense(t) if t.dtype == poem_ir::Dtype::Ptq1_0 => 4,
+            _ => return None,
+        };
         Some(
             shape
                 .iter()
@@ -595,7 +593,7 @@ pub(super) fn decoded_weight_planes(
                     poem_ir::Dim::Const(n) => *n,
                     _ => 1,
                 })
-                .fold(2u64, u64::saturating_mul),
+                .fold(element, u64::saturating_mul),
         )
     };
     let token_rows = |id: poem_ir::ValueId| -> bool {

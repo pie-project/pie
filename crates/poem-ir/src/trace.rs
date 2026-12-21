@@ -38,6 +38,17 @@ impl Platform {
         }
     }
 
+    /// Whether this platform's kernels read a weight stored at `dtype` as
+    /// stored: a PTQ1_0 ternary bank only CUDA and Metal decode in the dot;
+    /// elsewhere it lands widened.
+    #[must_use]
+    pub fn reads_stored(self, dtype: Dtype) -> bool {
+        match dtype {
+            Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
+            _ => true,
+        }
+    }
+
     #[must_use]
     pub fn placement(self, dtype: Dtype) -> Dtype {
         if self.reads_placement(dtype) {
@@ -567,4 +578,32 @@ pub struct BlockDrafter {
 
 fn one() -> u32 {
     1
+}
+
+#[cfg(test)]
+mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
+    use super::Platform;
+    use crate::value::Dtype;
+
+    /// A PTQ1_0 artifact lands as stored on CUDA and Metal, and widened
+    /// (its weights at the model's own precision) on every other platform.
+    #[test]
+    fn a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot() {
+        for platform in [
+            Platform::Cuda,
+            Platform::Metal,
+            Platform::Wgpu,
+            Platform::Vulkan,
+            Platform::Xla,
+            Platform::Cerebras,
+        ] {
+            let decodes = matches!(platform, Platform::Cuda | Platform::Metal);
+            assert_eq!(
+                platform.reads_stored(Dtype::Ptq1_0),
+                decodes,
+                "{platform:?}"
+            );
+            assert!(platform.reads_stored(Dtype::Bf16), "{platform:?}");
+        }
+    }
 }

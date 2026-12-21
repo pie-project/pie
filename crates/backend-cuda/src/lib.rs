@@ -89,6 +89,15 @@ pub const KERNEL_TARGET: &str = "cuda";
 #[cfg(feature = "rocm")]
 pub const KERNEL_TARGET: &str = "rocm";
 
+/// The stored formats this build's kernels read only widened, though CUDA's
+/// platform, which it lowers for, reads them as stored: ROCm has no PTQ1_0
+/// ternary products. A deployment for this engine holds such a weight at
+/// the model's own precision.
+#[cfg(not(feature = "rocm"))]
+pub const UNREAD_STORED: &[poem_ir::Dtype] = &[];
+#[cfg(feature = "rocm")]
+pub const UNREAD_STORED: &[poem_ir::Dtype] = &[poem_ir::Dtype::Ptq1_0];
+
 /// Built-in [`poem_ir::KernelSpec`]s compiled from `kernels/{cuda,rocm}/optim.star`.
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {

@@ -122,7 +122,8 @@ impl Deployment {
     /// The program `program` serving the canonical artifact `src` (each
     /// weight by its canonical name, at the format `formats` states it), as
     /// its weights laid out for `platform`, each of its `tp` tensor and `ep` expert ranks cutting
-    /// its share at load.
+    /// its share at load. A weight stored at a format in `unread`, which the
+    /// engine serving it has no kernel for as stored, is held widened.
     #[allow(clippy::too_many_arguments)]
     pub fn of_canonical(
         program: Program,
@@ -134,6 +135,7 @@ impl Deployment {
         tp: u32,
         ep: u32,
         platform: Platform,
+        unread: &[Dtype],
     ) -> Result<Deployment, Refused> {
         let program = Arc::new(program);
         let entry = program.entry().to_string();
@@ -184,7 +186,15 @@ impl Deployment {
                 tried.push(format!("{candidate:?}: {why:#}"));
                 continue;
             }
-            let precisions = program.artifact_precisions(formats, &[]);
+            // A weight stored at a format the platform (or, `unread`, the
+            // engine serving it) reads only widened lands at the model's own
+            // precision.
+            let read: BTreeMap<String, Dtype> = formats
+                .iter()
+                .filter(|(_, dtype)| platform.reads_stored(**dtype) && !unread.contains(dtype))
+                .map(|(name, dtype)| (name.clone(), *dtype))
+                .collect();
+            let precisions = program.artifact_precisions(&read, &[]);
             let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
             let knobs = Knobs {
                 kv: Some(kv),

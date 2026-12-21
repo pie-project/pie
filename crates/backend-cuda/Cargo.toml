@@ -103,6 +103,7 @@ poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 ztensor = { workspace = true }
 ztensor-compat = { workspace = true }
 tempfile = "3"
+half = "2"
 backend-cpu = { path = "../backend-cpu" }
 
 [lints]

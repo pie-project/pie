@@ -1130,6 +1130,7 @@ fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) ->
             target.deploy.tp,
             target.deploy.ep,
             platform,
+            &[],
         )
         .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
         let contract = stored
@@ -2744,6 +2745,7 @@ def model():
                 &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
                 Some(Platform::Cuda),
+                &[],
             )
             .unwrap_or_else(|why| panic!("{}", why.0));
             assert_eq!(
@@ -2882,6 +2884,7 @@ def model():
                 &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
                 Some(Platform::Cuda),
+                &[],
             )
             .unwrap_or_else(|why| panic!("{format:?}: {}", why.0));
             let trace = served.trace(Platform::Cuda);
