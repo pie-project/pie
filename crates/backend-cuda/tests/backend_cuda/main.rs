@@ -54,6 +54,7 @@ mod a_host_function_runs_off_the_drivers_thread;
 mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
+mod a_lane_embeds_tokens_beside_its_clip;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_load_that_seats_no_weights_ahead_walks_its_streamed_experts;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
@@ -102,6 +103,7 @@ mod a_two_sided_window_bounds_the_keys_ahead;
 mod a_verify_lands_what_the_point_rule_reads;
 mod a_walk_lays_the_side_streams_a_fire_of_its_bucket_forks_onto;
 mod a_weight_wider_than_the_compute_dtype_is_refused_by_name;
+mod a_weighted_gather_answers_the_host;
 mod a_wide_class_attends_every_key_without_a_mask;
 #[cfg(feature = "cuda")]
 mod a_window_of_tokens_holds_their_routed_rows;

@@ -540,11 +540,11 @@ def vggt(c, layers = None):
         switch("stream", ["points", "virtual"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.stem(reading("patch"))
+        s.aggregator(reading("encode"))
+        s.camera(reading("camera"))
         s.depth(reading("depth"))
         s.point(reading("point"))
         s.track_feat(reading("track_feat"))
-        s.aggregator(reading("encode"))
-        s.camera(reading("camera"))
         s.tracker(reading("track"))
 
     def precisions(target):
