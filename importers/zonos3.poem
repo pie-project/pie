@@ -7,6 +7,7 @@
 # model's state.
 
 load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
+load("../models/zonos3.poem", "config")
 
 def turned(heads, hd):
     """The rows of a projection to `heads` heads of `hd` channels, each
@@ -46,7 +47,7 @@ def read_mixer(b, mx, names):
 def read_q(b, w, row):
     read_expr(b, w, "attnres_q.weight", lambda: src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
 
-def read_gguf(b, s):
+def read_gguf(b, s, dims):
     t = lambda w, name: read_tensor(b, w, name)
     t(s.embed, "text_embd.weight")
     t(s.final_norm.w, "output_norm.weight")
@@ -92,18 +93,17 @@ def read_gguf(b, s):
     ai = s.audio_in
     if ai != None:
         a = lambda w, name: read_tensor(b, w, name, part = "audio")
-        for i, ae in enumerate(ai.audio_embd):
-            a(ae, "audio_embd.{}.weight".format(i))
+        legs = ["audio_embd.{}.weight".format(i) for i in range(dims.n_codebooks)]
+        legs += ["cond_embd.{}.weight".format(i) for i in range(len(dims.cond_buckets))]
+        read_expr(b, ai.table, legs, lambda: concat(0, [src(leg) for leg in legs]), part = "audio")
         a(ai.speaker_proj.w, "speaker_proj.weight")
         a(ai.speaker_proj.bias, "speaker_proj.bias")
-        for i, ce in enumerate(ai.cond_embd):
-            a(ce, "cond_embd.{}.weight".format(i))
 
 # The token table's rows past the text's: the speaker token's, then each
 # condition's buckets.
 SPEAKER_ROWS = 1
 
-def read_hf(b, s):
+def read_hf(b, s, dims):
     t = lambda w, name: read_tensor(b, w, name)
     rows = lambda w, name, at, n: read_expr(b, w, name, lambda: src(name).slice(0, at, n))
     m = lambda leaf: "model." + leaf
@@ -157,31 +157,30 @@ def read_hf(b, s):
     if ai != None:
         a = lambda w, name: read_tensor(b, w, name, part = "audio")
         audio = m("embed_audio_tokens.embed_audio_tokens.weight")
-        for i, ae in enumerate(ai.audio_embd):
-            size = ae.shape[0]
-            read_expr(b, ae, audio, (lambda at, size: lambda: src(audio).slice(0, at, size))(i * size, size), part = "audio")
+        tokens = m("embed_tokens.weight")
+        conds = 0
+        for n in dims.cond_buckets:
+            conds += n
+        read_expr(b, ai.table, [audio, tokens], lambda: concat(0, [src(audio), src(tokens).slice(0, text + SPEAKER_ROWS, conds)]), part = "audio")
         a(ai.speaker_proj.w, m("speaker_proj.weight"))
         a(ai.speaker_proj.bias, m("speaker_proj.bias"))
-        tokens = m("embed_tokens.weight")
-        at = text + SPEAKER_ROWS
-        for ce in ai.cond_embd:
-            read_expr(b, ce, tokens, (lambda at, size: lambda: src(tokens).slice(0, at, size))(at, ce.shape[0]), part = "audio")
-            at += ce.shape[0]
 
 def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    a = config(**m.args).audio
     b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json", "lm/zonos3_mini/tokenizer/superbpe8192.json"])
     return [
         checkpoint(
             "gguf",
             told = told,
             recognizes = lambda ckpt: has("text_embd.weight") and has("attnres_q.weight"),
-            extra = read_gguf,
+            extra = lambda b, s: read_gguf(b, s, a),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.depth_queries") and has("model.embed_audio_tokens.embed_audio_tokens.weight"),
-            extra = read_hf,
+            extra = lambda b, s: read_hf(b, s, a),
         ),
     ]

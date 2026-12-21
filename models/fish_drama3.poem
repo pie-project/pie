@@ -204,12 +204,12 @@ def audio_decoder(c):
 def backbone_in(ad, c, arm, y):
     """The trunk's input rows `y` (its token embeddings) over a speech
     frame: scaled by `embed_scale`, plus the frame's second code's row of
-    the codebook table (`code`, its offset in), weighted `code_weight`
+    the codebook table (`codes`, its offset in), weighted `code_weights`
     (`1/sqrt(2)` each for a speech frame; 1 and 0 for text)."""
     a = c.audio
     scale = arm.input("embed_scale", dtype.f32, "row", 1)
-    code = arm.input("code", dtype.i32, "row", 1)
-    weight = arm.input("code_weight", dtype.f32, "row", 1)
+    code = arm.input("codes", dtype.i32, "row", 1)
+    weight = arm.input("code_weights", dtype.f32, "row", 1)
     y = (y.cast(dtype.f32) * scale).cast(y.dtype)
     return residual_add(y, ops.gather.embed_weighted(code, weight, ad.codebook_embeddings, a.codebooks * a.cb_vocab))
 

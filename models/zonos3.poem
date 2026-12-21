@@ -63,21 +63,30 @@ def attn_res(history, query, eps):
     return blend.cast(last.dtype)
 
 def audio_frontend(c):
+    """A row's audio part, which the release sums with its text token's
+    embedding: the rows of one table its codes state (`codes`, each
+    codebook's code at `k * audio_vocab + code`, then each condition
+    table's buckets after them), weighted (`code_weights`), plus the
+    speaker's projection (`speaker`) weighted `speaker_weight`. A speaker
+    or condition row replaces its sum: its text is scaled out
+    (`embed_scale` 0)."""
     a = c.audio
+    rows = a.n_codebooks * a.audio_vocab
+    for n in a.cond_buckets:
+        rows += n
     s = struct(
-        audio_embd = [embed(a.audio_vocab, c.hidden, dtype.bf16) for _ in range(a.n_codebooks)],
+        table = embed(rows, c.hidden, dtype.bf16),
         speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True),
-        cond_embd = [embed(b, c.hidden, dtype.bf16) for b in a.cond_buckets],
     )
 
-    def forward(s, arm):
-        sp = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
-        total = sp
-        for i, ce in enumerate(s.cond_embd):
-            total = residual_add(total, ce(arm.input("cond{}".format(i), dtype.i32, "row", 1)))
-        for i, ae in enumerate(s.audio_embd):
-            total = residual_add(total, ae(arm.input("cb{}".format(i), dtype.i32, "row", 1)))
-        output("audio_embed", total)
+    def forward(s, arm, y):
+        scale = arm.input("embed_scale", dtype.f32, "row", 1)
+        codes = arm.input("codes", dtype.i32, "row", a.n_codebooks)
+        weights = arm.input("code_weights", dtype.f32, "row", a.n_codebooks)
+        speaker = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
+        spoken = arm.input("speaker_weight", dtype.f32, "row", 1)
+        y = (y.cast(dtype.f32) * scale + speaker.cast(dtype.f32) * spoken).cast(y.dtype)
+        return residual_add(y, ops.gather.embed_weighted(codes, weights, s.table, rows))
 
     return module(s, forward)
 
@@ -211,14 +220,11 @@ def zonos3(c):
     )
 
     def forward(s, inputs):
+        lm_in = inputs
+        y = s.embed(lm_in.tokens())
         if s.audio_in != None:
-            switch("reading", ["lm", "audio.embed"])
-            reading = lambda name: inputs.on(fact.switch("reading", name))
-            lm_in = reading("lm")
-            s.audio_in(reading("audio.embed"))
-        else:
-            lm_in = inputs
-        history = [rmsnorm_no_scale(s.embed(lm_in.tokens()), None, c.eps)]
+            y = s.audio_in(lm_in, y)
+        history = [rmsnorm_no_scale(y, None, c.eps)]
         positions = lm_in.positions()
         for layer in s.layers:
             history = layer(history, lm_in, positions)
