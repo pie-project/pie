@@ -198,6 +198,7 @@ impl Options {
             return Ok(Source {
                 stores: vec![root],
                 catalog: Catalog::new(),
+                stated: Vec::new(),
                 manifest: None,
                 data_shard: true,
                 vocab,
@@ -240,6 +241,7 @@ impl Options {
         Ok(Source {
             stores,
             catalog,
+            stated: Vec::new(),
             manifest: Some(manifest),
             data_shard: false,
             vocab,
@@ -273,6 +275,7 @@ impl Options {
         Ok(Source {
             stores,
             catalog,
+            stated: Vec::new(),
             manifest: None,
             data_shard: false,
             vocab: self.vocabulary_arc(),
@@ -326,6 +329,10 @@ fn resolve_manifest(manifest: &Manifest, store_of: &BTreeMap<&str, StoreId>) -> 
 pub struct Source {
     stores: Vec<Store>,
     catalog: Catalog,
+    /// What each store states of itself, by its id, where the source joins
+    /// several that state apart (a pipeline's components, each its own
+    /// file's attributes); empty where every store states the catalog's.
+    stated: Vec<Option<Value>>,
     manifest: Option<Manifest>,
     data_shard: bool,
     vocab: Arc<Vocabulary>,
@@ -372,6 +379,7 @@ impl Source {
         let Source {
             stores,
             catalog,
+            stated,
             data_shard,
             vocab,
             ..
@@ -379,6 +387,7 @@ impl Source {
         Ok(Source {
             stores,
             catalog: catalog.renamed(|name| format!("{prefix}{name}"))?,
+            stated,
             manifest: None,
             data_shard,
             vocab,
@@ -393,14 +402,24 @@ impl Source {
         let mut stores: Vec<Store> = Vec::new();
         let mut merged = Catalog::new();
         let mut attributes: Option<Value> = None;
+        let mut stated: Vec<Option<Value>> = Vec::new();
 
         for source in sources {
             let base = stores.len() as u32;
             let Source {
                 stores: mut part_stores,
                 mut catalog,
+                stated: part_stated,
                 ..
             } = source;
+            if part_stated.is_empty() {
+                stated.extend(std::iter::repeat_n(
+                    catalog.attributes().cloned(),
+                    part_stores.len(),
+                ));
+            } else {
+                stated.extend(part_stated);
+            }
             catalog.rebase(|id| StoreId(id.0 + base));
             if attributes.is_none() {
                 attributes = catalog.attributes().cloned();
@@ -426,6 +445,7 @@ impl Source {
         Ok(Source {
             stores,
             catalog: merged,
+            stated,
             manifest: None,
             data_shard: false,
             vocab,
@@ -482,6 +502,18 @@ impl Source {
 
     pub fn attributes(&self) -> Option<&Value> {
         self.catalog.attributes()
+    }
+
+    /// The attributes the file holding the tensor `name` states of itself:
+    /// its component's own, where the source joins several (two stating one
+    /// key apart each keep theirs); `None` where it holds no such tensor or
+    /// its file states none.
+    pub fn attributes_of(&self, name: &str) -> Option<&Value> {
+        let store = self.catalog.get(name)?.store();
+        if self.stated.is_empty() {
+            return self.catalog.attributes();
+        }
+        self.stated.get(store.0 as usize)?.as_ref()
     }
 
     pub fn provenance(&self) -> Provenance<'_> {
