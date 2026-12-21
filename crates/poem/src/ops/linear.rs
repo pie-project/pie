@@ -13,6 +13,7 @@ pub fn matmul(act: &Value, w: &Weight) -> Value {
     );
     let act = &turned(act, w);
     let r = act.rec();
+    r.computes_in(w, act.dtype());
     let y = r.fresh(tensor(act.rows(), w.dim(0), act.dtype()));
     match w.act {
         None => r.push(
@@ -121,6 +122,7 @@ pub fn lm_head(act: &Value, w: &Weight) -> Value {
     unquantized(w, "a head");
     let act = &turned(act, w);
     let r = act.rec();
+    r.computes_in(w, act.dtype());
     let y = r.fresh(tensor(act.rows(), w.dim(0), act.dtype()));
     r.push(
         Linear::Matmul {

@@ -438,6 +438,34 @@ impl Trace {
         })
     }
 
+    /// The first product whose compute dtype (its activations') over its
+    /// weight's stored dtype `serves` refuses: the weight's name, the
+    /// compute dtype and the stored one. A product computes in its
+    /// activations' dtype and reads its weight dequantized to it, so an
+    /// engine names each pair it has a kernel for.
+    #[must_use]
+    pub fn unserved_product(
+        &self,
+        serves: impl Fn(Dtype, Dtype) -> bool,
+    ) -> Option<(&str, Dtype, Dtype)> {
+        use crate::ops::Linear;
+        let dtype = |v: ValueId| match self.values.get(v.0 as usize).map(|d| &d.ty) {
+            Some(crate::Ty::Tensor { dtype, .. }) => Some(*dtype),
+            _ => None,
+        };
+        self.nodes.iter().find_map(|node| {
+            let Operation::Linear(Linear::Matmul { act, w, .. }) = &node.op else {
+                return None;
+            };
+            let crate::Def::Weight(at) = self.values.get(w.0 as usize)?.def else {
+                return None;
+            };
+            let param = self.params.get(at as usize)?;
+            let compute = dtype(*act)?;
+            (!serves(compute, param.dtype)).then_some((param.name.as_str(), compute, param.dtype))
+        })
+    }
+
     /// How many patch rows fold into one row a tower hands the trunk: the
     /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
     /// after another on a path, each `side * side`. Merges side by side

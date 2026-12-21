@@ -4,9 +4,11 @@
 # flow-matching transformer (`transformer_blocks.*`) with 1D RoPE and
 # bidirectional self-attention predicting mel velocity, and its Vocos mel
 # vocoder (`models/lib/vocos.poem`), each its own reading.
-# The text embedder and the DiT compute in f16 (`COMPUTE`), weights and
-# biases too, as the release's `load_checkpoint` casts the whole CFM to fp16
-# on CUDA (`f5_tts/infer/utils_infer.py`); the vocoder is its own reading.
+# The text embedder and the DiT compute in f16 (`COMPUTE`, the program's
+# `compute`), as the release's `load_checkpoint` casts the whole CFM to fp16
+# on CUDA (`f5_tts/infer/utils_infer.py`): its weights and biases are held
+# at f16 where the deployment states no target, and at the target's dtype
+# where it states one. The vocoder is its own reading.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -74,12 +76,12 @@ def clip_mean(x, grid, part):
 def convnext_v2_block(dim, ffn, kernel, eps):
     shape_dw = conv([kernel, 1, 1], [1, 1, 1], [kernel // 2, 0, 0], depthwise = True)
     s = struct(
-        dwconv = conv3d(1, dim, kernel, COMPUTE, bias = COMPUTE),
-        norm = layernorm(dim, COMPUTE, eps = eps),
-        pwconv1 = linear(dim, ffn, COMPUTE, bias = COMPUTE),
+        dwconv = conv3d(1, dim, kernel, bias = True),
+        norm = layernorm(dim, eps = eps),
+        pwconv1 = linear(dim, ffn, bias = True),
         grn_gamma = weight([ffn], dtype.f32),
         grn_beta = weight([ffn], dtype.f32),
-        pwconv2 = linear(ffn, dim, COMPUTE, bias = COMPUTE),
+        pwconv2 = linear(ffn, dim, bias = True),
     )
 
     def forward(s, x, grid):
@@ -98,7 +100,7 @@ def convnext_v2_block(dim, ffn, kernel, eps):
 
 def text_embedder(c):
     s = struct(
-        embed = embed(c.vocab, c.text_dim, COMPUTE),
+        embed = embed(c.vocab, c.text_dim),
         blocks = [convnext_v2_block(c.text_dim, c.text_ffn, c.text_kernel, c.eps) for _ in range(c.text_layers)],
     )
 
@@ -125,7 +127,7 @@ def grouped_conv1d(dim, groups, kernel):
     g_ch = dim // groups
     shape_c = conv([kernel, 1, 1], [1, 1, 1], [kernel // 2, 0, 0])
     s = struct(
-        convs = [conv3d(g_ch, g_ch, kernel, COMPUTE, bias = COMPUTE) for _ in range(groups)],
+        convs = [conv3d(g_ch, g_ch, kernel, bias = True) for _ in range(groups)],
     )
 
     def forward(s, x, grid):
@@ -142,7 +144,7 @@ def grouped_conv1d(dim, groups, kernel):
 def input_embedder(c):
     in_dim = 2 * c.mel_dim + c.text_dim
     s = struct(
-        proj = linear(in_dim, c.dim, COMPUTE, bias = COMPUTE),
+        proj = linear(in_dim, c.dim, bias = True),
         pos_conv0 = grouped_conv1d(c.dim, c.conv_pos_groups, c.conv_pos_kernel),
         pos_conv1 = grouped_conv1d(c.dim, c.conv_pos_groups, c.conv_pos_kernel),
     )
@@ -162,13 +164,13 @@ def dit_block(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ada = linear(dim, 6 * dim, COMPUTE, bias = COMPUTE),
-        q = linear(dim, c.heads * hd, COMPUTE, bias = COMPUTE),
-        k = linear(dim, c.heads * hd, COMPUTE, bias = COMPUTE),
-        v = linear(dim, c.heads * hd, COMPUTE, bias = COMPUTE),
-        out = linear(c.heads * hd, dim, COMPUTE, bias = COMPUTE),
-        ff1 = linear(dim, c.ffn, COMPUTE, bias = COMPUTE),
-        ff2 = linear(c.ffn, dim, COMPUTE, bias = COMPUTE),
+        ada = linear(dim, 6 * dim, bias = True),
+        q = linear(dim, c.heads * hd, bias = True),
+        k = linear(dim, c.heads * hd, bias = True),
+        v = linear(dim, c.heads * hd, bias = True),
+        out = linear(c.heads * hd, dim, bias = True),
+        ff1 = linear(dim, c.ffn, bias = True),
+        ff2 = linear(c.ffn, dim, bias = True),
     )
 
     def forward(s, x, temb, lanes, positions, g):
@@ -202,11 +204,11 @@ def dit_block(c):
 def dit_backbone(c):
     dim = c.dim
     s = struct(
-        time_fc1 = linear(c.time_in, dim, COMPUTE, bias = COMPUTE),
-        time_fc2 = linear(dim, dim, COMPUTE, bias = COMPUTE),
+        time_fc1 = linear(c.time_in, dim, bias = True),
+        time_fc2 = linear(dim, dim, bias = True),
         blocks = [dit_block(c) for _ in range(c.layers)],
-        norm_out = linear(dim, 2 * dim, COMPUTE, bias = COMPUTE),
-        proj_out = linear(dim, c.mel_dim, COMPUTE, bias = COMPUTE),
+        norm_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, c.mel_dim, bias = True),
     )
 
     def forward(s, x, t, arm):
@@ -319,7 +321,7 @@ def f5_tts(c):
         "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
         "vocoder": {"reading": "vocoder", "istft": {"n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop}},
     }
-    return program(s, forward, meta = meta)
+    return program(s, forward, compute = COMPUTE, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

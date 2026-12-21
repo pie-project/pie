@@ -52,6 +52,10 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
+    /// The dtype its release computes in where it states one
+    /// (`dtype.f16`): a weight stating no dtype, under no target, is held
+    /// at it.
+    pub(crate) compute: V,
     /// The model's parts: each part's name and the field (or fields) of
     /// its state it is, which a deployment may serve without.
     pub(crate) parts: V,
@@ -92,6 +96,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             forward: self.forward.freeze(freezer)?,
             checkpoints: self.checkpoints.freeze(freezer)?,
             kv: self.kv.freeze(freezer)?,
+            compute: self.compute.freeze(freezer)?,
             parts: self.parts.freeze(freezer)?,
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
@@ -117,6 +122,7 @@ where
             "forward" => Some(self.forward.to_value()),
             "checkpoints" => Some(self.checkpoints.to_value()),
             "kv" => Some(self.kv.to_value()),
+            "compute" => Some(self.compute.to_value()),
             "parts" => Some(self.parts.to_value()),
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
@@ -134,6 +140,7 @@ where
             "acts".into(),
             "args".into(),
             "checkpoints".into(),
+            "compute".into(),
             "drafting".into(),
             "exclusive".into(),
             "forward".into(),
@@ -172,6 +179,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] compute: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
@@ -229,6 +237,17 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 kv.get_type()
             );
         }
+        let compute = compute.into_option().unwrap_or_else(Value::new_none);
+        if !compute.is_none()
+            && !compute
+                .downcast_ref::<DtypeValue>()
+                .is_some_and(|d| crate::compute_dtype(d.0) == Some(d.0))
+        {
+            anyhow::bail!(
+                "`program(..., compute = ...)`: `compute` is a dtype a product computes in \
+                 (`dtype.bf16`, `dtype.f16`, `dtype.f32`), not {compute}"
+            );
+        }
         let callable =
             |v: Value<'v>| v.get_type() == "function" || v.get_type() == "builtin_function";
         if !callable(forward) {
@@ -265,6 +284,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             forward,
             checkpoints,
             kv,
+            compute,
             parts,
             media,
             exclusive,
@@ -1341,6 +1361,17 @@ impl Program {
     pub fn kv(&self) -> Option<Dtype> {
         self.frozen_model()
             .kv
+            .to_value()
+            .downcast_ref::<DtypeValue>()
+            .map(|d| d.0)
+    }
+
+    /// The dtype the model's release computes in (`program(..., compute =
+    /// ...)`), if it states one.
+    #[must_use]
+    pub fn compute(&self) -> Option<Dtype> {
+        self.frozen_model()
+            .compute
             .to_value()
             .downcast_ref::<DtypeValue>()
             .map(|d| d.0)
@@ -2488,6 +2519,7 @@ impl Program {
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
             kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
+            compute: knobs.compute.or_else(|| self.compute()),
             ..knobs.clone()
         }
     }
@@ -3552,6 +3584,7 @@ fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
         forward: m.forward.to_value(),
         checkpoints: m.checkpoints.to_value(),
         kv: m.kv.to_value(),
+        compute: m.compute.to_value(),
         parts: m.parts.to_value(),
         media: m.media.to_value(),
         exclusive: m.exclusive.to_value(),
