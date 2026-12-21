@@ -437,7 +437,8 @@ pub struct FireBindings {
     pub image_marks: Option<Tensor>,
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire feeds, by id.
+    pub voxels: Vec<(u32, Tensor)>,
     pub clip_lanes: Option<Tensor>,
 
     pub lane_of_row: Tensor,
@@ -2496,9 +2497,10 @@ impl<'c> Run<'c> {
                 RuntimeInput::Grid => self.fire.grid.is_some(),
                 RuntimeInput::TokenGrid { .. } => self.fire.token_grid.is_some(),
                 RuntimeInput::Guest {
+                    id,
                     axis: poem_ir::InputAxis::Voxel,
                     ..
-                } => self.fire.voxels.is_some(),
+                } => self.fire.voxels.iter().any(|(fed, _)| fed == id),
                 RuntimeInput::RowPermutation { select } => {
                     self.fire.packings.iter().any(|(have, _)| *have == *select)
                 }
@@ -2644,19 +2646,25 @@ impl<'c> Run<'c> {
                 })
             }
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
                 dtype,
-                ..
             }) => {
-                let fed = self.fire.voxels.unwrap_or_else(|| {
-                    panic!("value {at} reads this fire's voxel input, which no lane of it fed")
-                });
+                let fed = (self.fire.voxels.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "value {at} reads this fire's voxel input {id}, which no lane of it \
+                             fed"
+                        )
+                    });
                 assert_eq!(
                     (fed.width, fed.dtype),
                     (*width, *dtype),
-                    "value {at} reads a {width}-wide {dtype:?} voxel input and this fire fed \
-                     another: the clips ran in another class",
+                    "value {at} reads voxel input {id} as {width}-wide {dtype:?} and this fire \
+                     staged it otherwise",
                 );
                 fed
             }

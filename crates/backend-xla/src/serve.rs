@@ -2703,7 +2703,7 @@ impl Shell {
         let lanes: &[Seated<'_>] = &cut;
         let token_feeds = std::mem::take(&mut self.token_feeds);
         self.check_media(lanes)?;
-        let clips_of = clips_by_lane(clips, lanes)?;
+        let (clips_of, shots_of) = clips_by_lane(clips, lanes)?;
         let mut submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&clips_of)
@@ -3550,6 +3550,7 @@ impl Shell {
                 group: s.group,
                 inputs: s.inputs,
                 clips: *shot,
+                shots: &shots_of[at],
                 mask: s.mask.filter(|_| s.kv_less),
             })
             .collect();
@@ -5373,8 +5374,15 @@ fn readout_table(
 
 /// Each submitted lane's clips, checked: one submission per lane, no box
 /// with a zero side, never beside an image tower's rows.
-fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Option<Clips<'a>>>> {
+/// A lane may submit a record a voxel input it lays, each over the same
+/// clips: each lane's first, and every one.
+#[allow(clippy::type_complexity)]
+fn clips_by_lane<'a>(
+    clips: &[Clips<'a>],
+    lanes: &[Seated<'_>],
+) -> Result<(Vec<Option<Clips<'a>>>, Vec<Vec<Clips<'a>>>)> {
     let mut of: Vec<Option<Clips<'a>>> = vec![None; lanes.len()];
+    let mut shots: Vec<Vec<Clips<'a>>> = vec![Vec::new(); lanes.len()];
     for shot in clips {
         let at = shot.lane as usize;
         let refuse = |why: &str| Fault::Program {
@@ -5384,8 +5392,13 @@ fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Op
         let Some(slot) = of.get_mut(at) else {
             return Err(refuse("the lane index is past the submission"));
         };
-        if slot.is_some() {
-            return Err(refuse("a lane's clips are one submission"));
+        if slot.is_some_and(|first| {
+            first.clips != shot.clips || shots[at].iter().any(|held| held.input == shot.input)
+        }) {
+            return Err(refuse(
+                "a lane's clips are one submission, and each voxel input it lays one payload \
+                 over them",
+            ));
         }
         if shot.clips.is_empty() {
             return Err(refuse("a lane with no clip carries no voxel row at all"));
@@ -5396,9 +5409,10 @@ fn clips_by_lane<'a>(clips: &[Clips<'a>], lanes: &[Seated<'_>]) -> Result<Vec<Op
         if lanes[at].media.is_some() {
             return Err(refuse("a lane carries either images or clips, not both"));
         }
-        *slot = Some(*shot);
+        slot.get_or_insert(*shot);
+        shots[at].push(*shot);
     }
-    Ok(of)
+    Ok((of, shots))
 }
 
 fn narrow(n: u64) -> i32 {

@@ -1996,8 +1996,8 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
-    fn voxel_seat(&self, at: usize) -> Ran<crate::inputs::VoxelHandles> {
-        self.fire.voxels.ok_or_else(|| {
+    fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
+        self.fire.voxels.as_ref().ok_or_else(|| {
             run_fault(format!(
                 "value {at} reads the voxel axis, and no lane of this fire submitted a clip"
             ))
@@ -2269,7 +2269,7 @@ impl<'c> Run<'c> {
 
     /// The fire's clip slots cut to this window's clips, indexed as its grids index lanes.
     pub(crate) fn clip_slots(&self) -> Ran<Option<Tensor>> {
-        let Some(slots) = self.fire.voxels.map(|voxels| voxels.slots) else {
+        let Some(slots) = self.fire.voxels.as_ref().map(|voxels| voxels.slots) else {
             return Ok(None);
         };
         let seated = self.window()?;
@@ -2397,18 +2397,28 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            // The seat is as wide as the widest voxel input row; each is fed
-            // at its own width and element.
+            // Each voxel input its own rectangle, as wide as the widest
+            // voxel input row; each read at its own width and element.
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
                 dtype,
-                ..
-            }) => Tensor {
-                width: *width,
-                dtype: *dtype,
-                ..self.voxel_seat(at)?.payload
-            },
+            }) => {
+                let rows = (self.voxel_seat(at)?.payloads.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .ok_or_else(|| {
+                        run_fault(format!(
+                            "value {at} reads voxel input {id}, which this fire seats none of"
+                        ))
+                    })?;
+                Tensor {
+                    width: *width,
+                    dtype: *dtype,
+                    ..rows
+                }
+            }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id)?,
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupOfLane,
