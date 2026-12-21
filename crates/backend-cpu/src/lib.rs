@@ -1255,6 +1255,7 @@ impl Backend for CpuBackend {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: frames_in_flight,
                 max_images: 0,

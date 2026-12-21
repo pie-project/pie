@@ -1029,6 +1029,11 @@ impl Engine for Cuda {
                 prefill_lanes: shell.prefill_lanes(),
                 max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
                     .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    shell.trace(),
+                    shell.budget(),
+                ))
+                .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 // A lane's replayed rows are spans of its buffer and a beam's
                 // resolve through its group's list (`crate::kernels_cuda::ssm::Carry`):

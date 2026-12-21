@@ -2,6 +2,7 @@
 
 mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;
+mod a_float_lane_reads_out_through_a_plane_only_where_its_program_carves_one;
 mod a_fold_and_the_next_pre_mix_land_as_one_op;
 mod a_fused_kernel_replaces_what_its_pattern_matches;
 mod a_grouped_norm_binds_each_groups_own_gain;

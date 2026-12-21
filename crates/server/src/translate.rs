@@ -334,6 +334,7 @@ fn build_model(
                     prefill_rows: g.caps.limits.prefill_rows as usize,
                     prefill_lanes: g.caps.limits.prefill_lanes as usize,
                     max_readouts: g.caps.limits.max_readouts as usize,
+                    max_plane_readouts: g.caps.limits.max_plane_readouts as usize,
                     max_replayed_rows: g.caps.limits.replayed_rows as usize,
                     max_images: g.caps.limits.max_images as usize,
                     max_patch_rows: g.caps.limits.max_patch_rows as usize,

@@ -532,6 +532,7 @@ impl Engine for CerebrasEngine {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: budgets.max_tokens,
+                max_plane_readouts: 0,
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth,

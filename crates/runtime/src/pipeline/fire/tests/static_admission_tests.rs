@@ -72,6 +72,7 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
         prefill_lanes: 0,
         max_readouts: 0,
         readout_store: 0,
+        max_plane_readouts: 0,
         max_replayed_rows: 0,
         max_images: 0,
         max_patch_rows: 0,
