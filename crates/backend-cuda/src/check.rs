@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use engine::load::CheckFire;
 use engine::load::check::{Bench, Dissection, Fired, Loaded, Run, Shell, Weighed};
 
-use crate::tune::{Shape, load, patches};
+use crate::tune::{Shape, load, patches, voxels};
 
 /// The lanes a served CUDA load is asked (`pie serve`'s); its tokens are
 /// left to the engine (its fire top on the card).
@@ -307,7 +307,7 @@ pub fn teacher_forced_logits(
         ..crate::Knobs::default()
     };
     let mut shell = crate::Shell::load(crate::Boot {
-        voxels: None,
+        voxels: voxels(&trace, 1),
         trace: trace.clone(),
         contract: &contract,
         checkpoint: artifact,

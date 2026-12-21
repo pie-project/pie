@@ -480,6 +480,18 @@ pub(crate) fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
     }
 }
 
+/// The voxel ladder a load of `trace` under `budgets` seats, where the
+/// trace reads a voxel axis: its rung derived from the load's room where no
+/// budget states one. Every load of a trace seats it so, served or checked.
+pub fn voxel_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<poem_compiler::VoxelLadder> {
+    poem_compiler::VoxelLadder::of(
+        trace,
+        budgets.max_voxels,
+        budgets.max_clips,
+        budgets.max_lanes,
+    )
+}
+
 pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder> {
     const DERIVED_PATCH_CEILING: u32 = 4096;
 
@@ -856,12 +868,7 @@ impl Engine for Cuda {
         // A declared context is cut to the load's room where the load reads
         // it, past this process's context and modules (`Shell::stage`).
         let patches = patch_ladder(&trace, &budgets);
-        let voxels = poem_compiler::VoxelLadder::of(
-            &trace,
-            budgets.max_voxels,
-            budgets.max_clips,
-            budgets.max_lanes,
-        );
+        let voxels = voxel_ladder(&trace, &budgets);
         let budget = bake_budgets(&budgets, &trace);
         let mut staged = Shell::stage(Boot {
             trace,
