@@ -7,12 +7,60 @@
 #
 # Its weights state no dtype but the stem's and the LayerScales': the
 # deployment's precisions hold them, the encoder's projections the group
-# `proj`. It is given pixels; it states no media.
+# `proj`.
+#
+# A picture is seen in two readings: `patch` cuts its pixels, handed in
+# [-1, 1] and normalized as the release's processor normalizes them, into
+# patch rows, which `encode` reads after the CLS and register rows, with the
+# lane's grid of patches (`grid`, its rows and columns). The position table,
+# learned over `grid_side` square, is resized to that grid as the release
+# resizes it (bicubic, its corners unaligned). Its `meta` states how a
+# picture is sized, as the release's processor sizes it, and the patches
+# and the rows the readings take.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/norm.poem", "pixels_normalized")
 load("./lib/sizes.poem", "sized")
+
+# The release's normalization of a picture's channels, each in [0, 1].
+MEAN = [0.485, 0.456, 0.406]
+STD = [0.229, 0.224, 0.225]
+
+# The cubic convolution's coefficient bicubic resampling uses.
+CUBIC_A = -0.75
+
+def cubic_weights(t):
+    """The weights of the four taps about a point `t` past the second."""
+    a = CUBIC_A
+    near = lambda x: (x * (a + 2.0) - (a + 3.0)) * x * x + 1.0
+    far = lambda x: ((x * a - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+    less = lambda n: t * -1.0 + n
+    return [far(t + 1.0), near(t), near(less(1.0)), far(less(2.0))]
+
+def resized_table_rows(table, side, at, cell, grid_h, grid_w):
+    """The rows of `table`'s `side` x `side` grid of positions (after its
+    first `at` rows) resized bicubically to the `grid_h` x `grid_w` grid,
+    at each row's patch `cell` (row-major over the grid): the four by four
+    taps about the cell's centre, each clamped to the table's edge, as
+    bicubic resampling with its corners unaligned reads them."""
+    row = (cell / grid_w).floor()
+    col = cell - row * grid_w
+    taps = []
+    for coord, n in [(row, grid_h), (col, grid_w)]:
+        src = (coord + 0.5) * float(side) / n - 0.5
+        lo = src.floor()
+        idx = [(lo + float(d - 1)).max(0.0).min(float(side - 1)) for d in range(4)]
+        taps.append((idx, cubic_weights(src - lo)))
+    (ys, wy), (xs, wx) = taps
+    out = None
+    for i in range(4):
+        for j in range(4):
+            idx = (ys[i] * float(side) + xs[j] + float(at)).cast(dtype.i32)
+            term = ops.gather.embed(idx, table, at + side * side).cast(dtype.f32) * (wy[i] * wx[j])
+            out = term if out == None else out + term
+    return out
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -22,8 +70,8 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y, grid = s.proj(x, grid, shape_p)
+        x = pixels_normalized(arm.input("pixels", dtype.f32, "voxel", 3), MEAN, STD)
+        y, grid = s.proj(x.cast(dtype.bf16), grid, shape_p)
         output("patches", y, grid = grid)
         return y
 
@@ -105,8 +153,12 @@ def dinov2_encoder(c, n_layers):
         is_cls_1d = posf.eq(0.0)
         is_cls = ops.gather.reshape(is_cls_1d, [1])
         r = c.num_register_tokens
-        patch_pos = is_cls_1d.select(fill_like(posf, 0.0), (posf - float(r)).max(0.0)).cast(dtype.i32)
-        pos_row = ops.gather.embed(patch_pos, s.pos_embed, max_pos)
+        grid_hw = ops.gather.rows(arm.input("grid", dtype.f32, "lane", 2), arm.request_of_token())
+        gh, gw = ops.gather.split_cols(grid_hw, [1, 1])
+        cell = ops.gather.reshape((posf - float(1 + r)).max(0.0), [1])
+        patch_row = resized_table_rows(s.pos_embed, c.grid_side, 1, cell, gh, gw)
+        cls_pos = ops.gather.embed(fill_like(posf, 0.0).cast(dtype.i32), s.pos_embed, max_pos)
+        pos_row = is_cls.select(cls_pos.cast(dtype.f32), patch_row).cast(y.dtype)
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
         y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
         if s.register_tokens != None:
@@ -138,9 +190,24 @@ def dino2(c, layers = None):
         s.stem(reading("patch"))
         s.encoder(reading("encode"))
 
+    # How a picture is sized: scaled, aspect kept, to the release's shorter
+    # side, then its square cut from the center (bicubic, as the processor
+    # resamples); `encode` reads the CLS and register rows ahead of its
+    # patches.
+    meta = {
+        "image": {
+            "resize": {"shortest_edge": 256},
+            "crop": {"height": 224, "width": 224},
+            "filter": "bicubic",
+            "patch": c.patch,
+            "lead": 1 + c.num_register_tokens,
+        },
+    }
+
     return program(
         s,
         forward,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
