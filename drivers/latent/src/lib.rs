@@ -416,9 +416,16 @@ async fn generate(
     }
     let guidance = req.guidance.unwrap_or(1.0);
     let cfg = match space.guidance {
-        Some(model::Guidance::Embedded) => false,
-        Some(model::Guidance::Cfg) => guidance > 1.0,
-        None => return Err("this model states no `latent.guidance` (`embedded` or `cfg`)".into()),
+        model::Guidance::Embedded => false,
+        model::Guidance::Cfg => guidance > 1.0,
+        model::Guidance::Unguided if guidance == 1.0 => false,
+        model::Guidance::Unguided => {
+            return Err(format!(
+                "this model's release samples without guidance (`latent.guidance` `none`); \
+                 guidance {guidance} asks for it"
+            )
+            .into());
+        }
     };
     let mut streams = vec![
         sampler::Stream {
@@ -592,7 +599,7 @@ mod tests {
             first_frames: 1,
             causal_context: false,
             zero_negative: false,
-            guidance: None,
+            guidance: model::Guidance::Cfg,
         };
         // Wan's clip; a joint model's clip with its sound; Stable Audio's
         // waveform (2048 samples a latent frame, no space); a picture.

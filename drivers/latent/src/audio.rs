@@ -148,9 +148,16 @@ pub async fn generate(
         .ok_or_else(compat::images::steps_required)?;
     let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
     let cfg = match space.guidance {
-        Some(inferlet::model::Guidance::Embedded) => false,
-        Some(inferlet::model::Guidance::Cfg) => guidance != 1.0,
-        None => return Err("this model states no `latent.guidance` (`embedded` or `cfg`)".into()),
+        inferlet::model::Guidance::Embedded => false,
+        inferlet::model::Guidance::Cfg => guidance != 1.0,
+        inferlet::model::Guidance::Unguided if guidance == 1.0 => false,
+        inferlet::model::Guidance::Unguided => {
+            return Err(format!(
+                "this model's release samples without guidance (`latent.guidance` `none`); \
+                 guidance {guidance} asks for it"
+            )
+            .into());
+        }
     };
 
     let (hop, c) = (space.temporal_compression.max(1), space.channels);

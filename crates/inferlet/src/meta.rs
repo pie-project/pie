@@ -54,8 +54,8 @@ pub struct LatentSpace {
     /// What the denoiser reads unconditioned under guidance is zeros where
     /// a prompt's inputs go (`negative = "zeros"`), not the empty prompt's.
     pub zero_negative: bool,
-    /// How the denoiser is guided (`guidance`), where the space states it.
-    pub guidance: Option<Guidance>,
+    /// How the denoiser is guided (`guidance`).
+    pub guidance: Guidance,
 }
 
 /// How a latent space's denoiser is guided (`latent.guidance`).
@@ -67,6 +67,9 @@ pub enum Guidance {
     /// Free of a classifier (`"cfg"`): where `guidance` is past 1, each
     /// step denoises beside the unconditional and mixes the two.
     Cfg,
+    /// Not at all (`"none"`): its release samples without guidance, distilled
+    /// free of it, and its denoiser reads no `guidance`.
+    Unguided,
 }
 
 /// The waveform a latent decodes to, where the model's VAE decodes audio:
@@ -259,12 +262,13 @@ impl LatentSpace {
     /// The latent space `meta` states (`latent`: `channels`,
     /// `spatial_compression`, `temporal_compression`, `first_frames`, and
     /// `context` where it is `"causal"`, `negative` where it is `"zeros"`,
-    /// and `guidance`, `"embedded"` or `"cfg"`), where it states one.
+    /// and `guidance`, `"embedded"`, `"cfg"` or `"none"`), where it states one.
     ///
     /// # Errors
     ///
-    /// A `negative` other than `"zeros"`; a `guidance` neither `"embedded"`
-    /// nor `"cfg"`.
+    /// A `negative` other than `"zeros"`; a `guidance` unstated, or neither
+    /// `"embedded"`, `"cfg"` nor `"none"`: the space states how its release
+    /// guides, never left to a default.
     pub fn of(meta: &Value) -> Result<Option<LatentSpace>, String> {
         let Some(latent) = meta.get("latent") else {
             return Ok(None);
@@ -293,13 +297,17 @@ impl LatentSpace {
             }
         };
         let guidance = match latent.get("guidance") {
-            None => None,
-            Some(Value::String(said)) if said == "embedded" => Some(Guidance::Embedded),
-            Some(Value::String(said)) if said == "cfg" => Some(Guidance::Cfg),
+            None => {
+                return Err("the model's latent space states no `latent.guidance` \
+                            (`embedded`, `cfg` or `none`, as its release guides)"
+                    .into());
+            }
+            Some(Value::String(said)) if said == "embedded" => Guidance::Embedded,
+            Some(Value::String(said)) if said == "cfg" => Guidance::Cfg,
+            Some(Value::String(said)) if said == "none" => Guidance::Unguided,
             Some(said) => {
                 return Err(format!(
-                    "the model's `latent.guidance` is `embedded` or `cfg` where it states one, \
-                     not {said}"
+                    "the model's `latent.guidance` is `embedded`, `cfg` or `none`, not {said}"
                 ));
             }
         };
@@ -571,7 +579,30 @@ pub fn conditions() -> Result<Vec<Condition>, String> {
 
 #[cfg(test)]
 mod meta_tests {
-    use super::meta_of;
+    use super::{Guidance, LatentSpace, meta_of};
+
+    #[test]
+    fn a_latent_space_states_how_it_is_guided_or_is_refused() {
+        let space = |guidance: serde_json::Value| {
+            let mut latent = serde_json::json!({
+                "channels": 4, "spatial_compression": 8,
+                "temporal_compression": 1, "first_frames": 1,
+            });
+            if !guidance.is_null() {
+                latent["guidance"] = guidance;
+            }
+            LatentSpace::of(&serde_json::json!({ "latent": latent }))
+                .map(|space| space.map(|space| space.guidance))
+        };
+        assert_eq!(space("embedded".into()), Ok(Some(Guidance::Embedded)));
+        assert_eq!(space("cfg".into()), Ok(Some(Guidance::Cfg)));
+        assert_eq!(space("none".into()), Ok(Some(Guidance::Unguided)));
+        let why = space(serde_json::Value::Null).unwrap_err();
+        assert!(why.contains("states no `latent.guidance`"), "{why}");
+        let why = space("cfg-ish".into()).unwrap_err();
+        assert!(why.contains("not \"cfg-ish\""), "{why}");
+        assert_eq!(LatentSpace::of(&serde_json::json!({})), Ok(None));
+    }
 
     #[test]
     fn a_meta_that_does_not_read_is_refused_with_why() {

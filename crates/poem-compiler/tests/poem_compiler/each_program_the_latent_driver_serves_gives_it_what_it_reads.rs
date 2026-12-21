@@ -244,6 +244,87 @@ fn each_program_stating_conditions_names_what_it_has() {
     );
 }
 
+/// Every program stating a latent space states how its release guides it (`latent.guidance`),
+/// never left to a default the driver would refuse at load: `embedded` exactly where its
+/// denoiser reads `guidance`, else `cfg` or `none`.
+#[test]
+fn each_latent_program_states_how_its_release_guides_it() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .map(|name| (name, true))
+        .chain(
+            SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO)
+                .map(|e| (e.to_string(), false)),
+        )
+        .chain([("minimax_h3(size=image)".to_string(), false)]);
+    for (entry, file) in entries {
+        // (a file that opens to no program at its defaults is no latent program's)
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            assert!(file, "`{entry}` opens");
+            continue;
+        };
+        // (a `latent` that is no latent space, as speech's flow states
+        // one, states its guidance where its own sampling does)
+        let latent = meta(&program)["latent"].clone();
+        if latent["channels"].is_null() {
+            continue;
+        }
+        let trace = program
+            .trace(&entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let embedded = trace.inputs.iter().any(|i| i.name == "guidance");
+        let guidance = latent["guidance"].as_str();
+        assert!(
+            if embedded {
+                guidance == Some("embedded")
+            } else {
+                matches!(guidance, Some("cfg" | "none"))
+            },
+            "{entry}: its `latent.guidance` is `embedded` where its denoiser reads `guidance`, \
+             else `cfg` or `none`; it states {guidance:?}"
+        );
+        if file {
+            stating.push(entry);
+        }
+    }
+    stating.sort();
+    assert_eq!(
+        stating,
+        [
+            "flux.poem",
+            "flux2.poem",
+            "flux3.poem",
+            "hunyuan3_image.poem",
+            "hunyuan_video.poem",
+            "kandinsky_sr.poem",
+            "krea2.poem",
+            "ltx2.poem",
+            "minimax_h3.poem",
+            "p_image.poem",
+            "qwen_image.poem",
+            "sd15.poem",
+            "sd35.poem",
+            "sdxl.poem",
+            "stable_audio.poem",
+            "wan2.poem",
+            "z_image.poem",
+        ]
+    );
+}
+
 #[test]
 fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {

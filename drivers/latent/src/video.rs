@@ -501,9 +501,16 @@ pub async fn generate(
         .ok_or_else(images::steps_required)?;
     let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
     let cfg = match space.guidance {
-        Some(model::Guidance::Embedded) => false,
-        Some(model::Guidance::Cfg) => guidance != 1.0,
-        None => return Err("this model states no `latent.guidance` (`embedded` or `cfg`)".into()),
+        model::Guidance::Embedded => false,
+        model::Guidance::Cfg => guidance != 1.0,
+        model::Guidance::Unguided if guidance == 1.0 => false,
+        model::Guidance::Unguided => {
+            return Err(format!(
+                "this model's release samples without guidance (`latent.guidance` `none`); \
+                 guidance {guidance} asks for it"
+            )
+            .into());
+        }
     };
     let sched = SamplingSchedule::of_model(steps, cells).await?;
 

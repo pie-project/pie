@@ -125,6 +125,16 @@ def kandinsky_sr(c):
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples unguided)
+                # The release is one unguided step at a baked timestep
+                # (kandinskylab/kandinsky-image-sr@f8119222,
+                # src/kandinsky_image_sr/pipeline.py:228, one `self.transformer(...)`
+                # call a tile with no guidance input or unconditional beside it;
+                # :244, `return lq - timestep * prediction`; its `__call__`,
+                # :293-306, takes no guidance).
+                "guidance": "none",
             },
         },
     )
