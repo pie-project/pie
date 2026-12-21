@@ -2324,6 +2324,7 @@ mod rung_tests {
             buckets: vec![8192],
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         let paging = Paging::of(16, 262_144, 512, 1 << 20).expect("paging");
         let inputs = Inputs::reserve(
@@ -2388,6 +2389,7 @@ mod rung_tests {
             buckets: vec![4],
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         let paging = Paging::of(16, 64, 4, 1).expect("paging");
         let mut inputs = Inputs::reserve(

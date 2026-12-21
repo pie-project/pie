@@ -64,6 +64,7 @@ impl Bench for Check {
         let (shell, trace) = load(&self.artifact, &self.deployment, knobs, |trace| {
             let mut budget = poem_compiler::Budget::new(SERVED_LANES, 0);
             budget.readouts_per_lane = poem_compiler::arena::readouts_per_lane(trace);
+            budget.lane_readouts = poem_compiler::arena::lane_readouts(trace);
             Shape {
                 // A slot a lane: a decode-shaped rung's check fires a lane
                 // a slot.
@@ -301,6 +302,7 @@ pub fn teacher_forced_logits(
     let context = (tokens.len() as u32).next_multiple_of(PAGE).max(256);
     let mut budget = poem_compiler::Budget::new(1, (prefill as u32).max(64));
     budget.readouts_per_lane = poem_compiler::arena::readouts_per_lane(&trace);
+    budget.lane_readouts = poem_compiler::arena::lane_readouts(&trace);
     let knobs = crate::Knobs {
         profiles: profiles.map(Path::to_path_buf),
         measuring: engine::rates::Measuring::of(measure),

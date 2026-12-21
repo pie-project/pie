@@ -767,12 +767,12 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         Ok(Whole(Held::Rows(poem_ir::RowCount::Multiple(n))))
     }
 
-    /// A voxel input's clips: at most `n` voxels a lane, the most the
-    /// program serves.
+    /// At most `n` a lane, the most the program serves: a voxel input's
+    /// clips' voxels, or a row input's rows.
     fn most(#[starlark(require = pos)] n: u32) -> anyhow::Result<Whole> {
         anyhow::ensure!(
             n > 0,
-            "a lane carries at most a positive count of voxels, not 0"
+            "a lane carries at most a positive count of voxels or rows, not 0"
         );
         Ok(Whole(Held::Rows(poem_ir::RowCount::Most(n))))
     }

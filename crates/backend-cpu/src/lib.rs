@@ -831,6 +831,7 @@ pub fn compile_axes_of(
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };
     if b.buckets.is_empty() {
         b.buckets = rungs_to(max_tokens);

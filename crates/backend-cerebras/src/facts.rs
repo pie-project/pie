@@ -32,6 +32,7 @@ impl Facts {
             buckets: budgets.buckets.clone(),
             max_adapters: budgets.max_adapters,
             readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+            lane_readouts: poem_compiler::arena::lane_readouts(&trace),
         };
         if budget.buckets.is_empty() {
             // the row ladder a fire is padded up to: powers of two to `max_tokens`

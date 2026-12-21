@@ -52,6 +52,7 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
                 buckets: Vec::new(),
                 max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+                lane_readouts: 0,
             },
             patches,
             page_size: PAGE,

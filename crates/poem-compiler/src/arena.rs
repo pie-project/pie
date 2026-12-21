@@ -166,18 +166,54 @@ pub fn readouts_per_lane(trace: &Trace) -> u32 {
     READOUTS_FLOOR.max(block).max(drafted)
 }
 
+/// The most rows one lane reads out by itself under `trace`: the most rows
+/// its program states a lane binding one of its inputs carries, which a
+/// float lane reading out every row it carries reads out. That is a row
+/// input's `exactly(n)` or `most(n)` rows, or a voxel input's stated
+/// patches and the rows after them. A voxel input's `most(n)` bounds the
+/// voxels a lane reads in, not the rows it reads out. 0 where no input
+/// bounds its rows.
+#[must_use]
+pub fn lane_readouts(trace: &Trace) -> u32 {
+    use poem_ir::{InputAxis, RowCount, RuntimeInput};
+    trace
+        .values
+        .iter()
+        .filter_map(|decl| match decl.def {
+            Def::Input(RuntimeInput::Guest { id, axis, .. }) => {
+                Some((axis, trace.inputs.get(id as usize)?.rows?))
+            }
+            _ => None,
+        })
+        .filter_map(|(axis, rows)| match (axis, rows) {
+            (InputAxis::Row, RowCount::Exact(n) | RowCount::Most(n)) => Some(n),
+            (
+                InputAxis::Voxel,
+                RowCount::PatchesPlus {
+                    rows,
+                    patches: Some(patches),
+                },
+            ) => Some(patches.saturating_add(rows)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// A readout plane whose row is at most this wide (a velocity or hidden
 /// export) is carved for every token; a wider one (vocab-wide logits) for
 /// the budget's `readouts_per_lane` rows a lane.
 pub const NARROW_READOUT_ROW_BYTES: u64 = 64 << 10;
 
-/// The rows one fire may read out: the lanes' readouts, at the bucket over
-/// them where the budget states buckets. A fire whose every row is read out
-/// (a drafter's verify) launches at the bucket over its rows, its readouts
-/// with it, and never past the fire's tokens.
+/// The rows one fire may read out: the lanes' readouts, and never fewer
+/// than the most one lane reads out by itself (`lane_readouts`), at the
+/// bucket over them where the budget states buckets. A fire whose every row
+/// is read out (a drafter's verify, a float lane) launches at the bucket
+/// over its rows, its readouts with it, and never past the fire's tokens.
 #[must_use]
 pub fn readouts_ceiling(budget: &crate::Budget) -> u64 {
-    let readouts = u64::from(budget.max_lanes) * u64::from(budget.readouts_per_lane.max(1));
+    let readouts = (u64::from(budget.max_lanes) * u64::from(budget.readouts_per_lane.max(1)))
+        .max(u64::from(budget.lane_readouts));
     let bucket = budget
         .buckets
         .iter()
