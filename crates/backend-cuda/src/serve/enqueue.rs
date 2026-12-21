@@ -1154,33 +1154,38 @@ impl FireCtx<'_> {
         // scratch slab is asked for under the stream and lane the body's
         // regions take it on. A composition no body carries is walked as
         // serving walks it, on the one stream: it captures nothing, but its
-        // fire takes its slabs eagerly, and only a walk lays them.
+        // fire takes its slabs eagerly, and only a walk lays them. Where a
+        // fire of its bucket may fork, it is walked across the side streams
+        // too ([`record::walked_schedules`]).
         #[cfg(feature = "rocm")]
         let (rocm_before, compiled_before) = (
             crate::kernels_cuda::tally::counts(),
             self.live.tallied(engine::live::Tally::Compiled),
         );
         let walked = if records && crate::sizing::active() {
-            let lanes = forked.filter(|_| {
-                p.bodied && record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
-            });
-            let mut cursor = match lanes {
-                Some(lanes) => Cursor::across(&place, lanes),
-                None => Cursor::new(&place),
+            let schedules = match forked {
+                Some(_) => record::walked_schedules(self.compiled, p.composition.bucket()),
+                None => &[false],
             };
-            lay_overlay(&run)
-                .and_then(|()| lay_gate(&run))
-                .and_then(|()| {
-                    walk(
-                        self.trace,
-                        self.compiled,
-                        &p.descriptor,
-                        &mut run,
-                        &mut cursor,
-                        Filter::default(),
-                    )
-                    .map_err(Fault::from)
-                })
+            schedules.iter().try_for_each(|&across| {
+                let mut cursor = match forked.filter(|_| across) {
+                    Some(lanes) => Cursor::across(&place, lanes),
+                    None => Cursor::new(&place),
+                };
+                lay_overlay(&run)
+                    .and_then(|()| lay_gate(&run))
+                    .and_then(|()| {
+                        walk(
+                            self.trace,
+                            self.compiled,
+                            &p.descriptor,
+                            &mut run,
+                            &mut cursor,
+                            Filter::default(),
+                        )
+                        .map_err(Fault::from)
+                    })
+            })
         } else if records {
             if self.arming && !p.bodied {
                 Ok(())
