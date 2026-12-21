@@ -88,7 +88,8 @@ pub(crate) fn validate_input_channel(
         }
         (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Most(n)) if *rows > n) => {
             Err(format!(
-                "input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                "[{}] input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                ::engine::REQUEST_REFUSED,
                 input.rows
             ))
         }
@@ -118,8 +119,9 @@ fn within_most(
     let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
     match input.rows {
         Some(poem_ir::RowCount::Most(n)) if voxels > u64::from(n) => Err(format!(
-            "input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, holds \
-             {voxels}",
+            "[{}] input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, \
+             holds {voxels}",
+            ::engine::REQUEST_REFUSED,
             input.name
         )),
         _ => Ok((None, Some(clip))),

@@ -194,7 +194,8 @@ impl Fault {
             | Self::ClipGeometry { lane, .. }
             | Self::PatchGeometry { lane, .. }
             | Self::MaskRows { lane, .. }
-            | Self::MaskPatches { lane, .. } => Some(*lane),
+            | Self::MaskPatches { lane, .. }
+            | Self::IndivisibleClip { lane, .. } => Some(*lane),
             _ => None,
         }
     }
