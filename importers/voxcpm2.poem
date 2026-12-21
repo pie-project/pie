@@ -1,16 +1,20 @@
 # How a release of VoxCPM2 is read onto the program `models/voxcpm2.poem`
-# makes: the release's base and residual LMs, feature encoder and decoder.
-# Each weight is read under its canonical name, the path of its field in the
+# makes: the release's base and residual LMs, feature encoder and decoder,
+# and its audio VAE's decoder (`audiovae.pth`, read under its state dict's
+# names: `state_dict.decoder.`), its convolutions weight-normed. Each
+# weight is read under its canonical name, the path of its field in the
 # model's state.
 
 load("../models/voxcpm2.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "told")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_files(["model.safetensors", "audiovae.pth"])
+    F32 = raw(dtype.f32)
 
     def read_stack(reads, layers, norm, pfx):
         for l, layer in enumerate(layers):
@@ -25,6 +29,81 @@ def checkpoints(b, s, m):
             read_tensor(reads, layer.mlp.up, p("mlp.up_proj.weight"))
             read_tensor(reads, layer.mlp.down, p("mlp.down_proj.weight"))
         read_tensor(reads, norm.w, pfx + "norm.weight")
+
+    def as_shape(name, shape):
+        return src(name).transmute(shape, stored(name))
+
+    def f32_of(name):
+        return src(name) if stored(name) == F32 else src(name).cast(F32)
+
+    def read_wn(reads, w, stem, shape, laid, by, then = None):
+        """`w` from the weight-normed conv `stem` of shape `shape` (torch's
+        `weight_norm(dim = 0)`): the kernel `g * v / ‖v‖`, the norm over
+        each row of the first axis. `v` is laid out as `laid` lays it, then
+        scaled by each row's factors `1 / ‖v‖` and `g`, shaped `by` to block
+        the laid kernel as that row's entries lie in it; `then` the result,
+        cast to `w`'s dtype."""
+        v, g = stem + ".weight_v", stem + ".weight_g"
+        if not reads.reads_weights:
+            notes_leaf(reads, w, [v, g])
+            return
+        k = "voxcpm2.wn." + w.name
+        rows = [shape[0], 1, 1]
+        reads.push(tensor(k + ".sq", f32_of(v).unary("square"), F32, shape = shape, internal = True))
+        reads.push(tensor(k + ".ss", out(k + ".sq").sum([1, 2]), F32, shape = rows, internal = True))
+        reads.push(tensor(k + ".rn", out(k + ".ss").unary("rsqrt"), F32, shape = rows, internal = True))
+        reads.push(tensor(k + ".by", out(k + ".rn").transmute(by, F32), F32, shape = by, internal = True))
+        reads.push(tensor(k + ".g", f32_of(g).transmute(by, F32), F32, shape = by, internal = True))
+        lshape = w.shape if then == None else [w.shape[0] // 2] + w.shape[1:]
+        reads.push(tensor(k + ".l", laid(f32_of(v)), F32, shape = lshape, internal = True))
+        reads.push(tensor(k + ".u", out(k + ".l").scale_by(out(k + ".by")), F32, shape = lshape, internal = True))
+        reads.push(tensor(k + ".w", out(k + ".u").scale_by(out(k + ".g")), F32, shape = lshape, internal = True))
+        kernel = out(k + ".w") if then == None else then(out(k + ".w"))
+        want = encoding(w.dtype)
+        reads.push(tensor(w.name, kernel.cast(want), want, shape = w.shape))
+
+    def read_conv(reads, cv, stem, c_out, c_in, taps):
+        """A causal conv of `taps` taps, `c_in` its input channels (1 for a
+        depthwise one)."""
+        read_wn(reads, cv.w, stem, [c_out, c_in, taps], lambda e: e.transmute([c_out, c_in * taps], F32), [c_out, 1])
+        read_tensor(reads, cv.bias, stem + ".bias")
+
+    def read_snake(reads, sn, stem, ch):
+        name = stem + ".alpha"
+        read_expr(reads, sn.alpha, name, lambda: as_shape(name, [ch]))
+
+    def read_vae(reads, d):
+        n = lambda leaf: "state_dict.decoder.model." + leaf
+        read_conv(reads, d.dw, n("0"), c.feat_dim, 1, 7)
+        read_conv(reads, d.pw, n("1"), c.vae_width, c.feat_dim, 1)
+        c_in = c.vae_width
+        for i, blk in enumerate(d.blocks):
+            r = c.vae_rates[i]
+            c_out = c_in // 2
+            at = lambda leaf: n("{}.block.{}".format(i + 2, leaf))
+            sr = "state_dict.decoder.sr_cond_model.{}.".format(i + 2)
+            scale, bias = sr + "scale_embed.weight", sr + "bias_embed.weight"
+            read_expr(reads, blk.sr_scale, scale, lambda: src(scale).slice(0, c.vae_sr_bucket, 1).transmute([c_in], stored(scale)))
+            read_expr(reads, blk.sr_bias, bias, lambda: src(bias).slice(0, c.vae_sr_bucket, 1).transmute([c_in], stored(bias)))
+            read_snake(reads, blk.snake, at("0"), c_in)
+            # The transposed conv as a causal conv of two taps (the frame
+            # before, then the frame) into `r` phases a channel.
+            read_wn(reads, blk.up.w, at("1"), [c_in, c_out, 2 * r], lambda e: e.permute([c_in, c_out, 2, r], [1, 3, 0, 2], F32, flip = [3]).transmute([c_out * r, 2 * c_in], F32), [1, c_in])
+            up_b = at("1.bias")
+            read_expr(reads, blk.up.bias, up_b, lambda: src(up_b).gather(0, [o // r for o in range(r * c_out)]))
+            for j, u in enumerate(blk.units):
+                un = lambda leaf: at("{}.block.{}".format(2 + j, leaf))
+                read_snake(reads, u.snake1, un("0"), c_out)
+                read_conv(reads, u.conv1, un("1"), c_out, 1, 7)
+                read_snake(reads, u.snake2, un("2"), c_out)
+                read_conv(reads, u.conv2, un("3"), c_out, c_out, 1)
+            c_in = c_out
+        last = len(c.vae_rates) + 2
+        read_snake(reads, d.snake, n(str(last)), c_in)
+        stem = n(str(last + 1))
+        # The audio and a zero channel beside it.
+        read_wn(reads, d.last.w, stem, [1, c_in, 7], lambda e: e.transmute([1, c_in * 7], F32), [1, 1], then = lambda e: concat(0, [e, fill(0.0, [1, c_in * 7], F32)]))
+        read_expr(reads, d.last.bias, stem + ".bias", lambda: concat(0, [src(stem + ".bias"), fill(0.0, [1], stored(stem + ".bias"))]))
 
     def read(reads, m):
         read_tensor(reads, m.base.embed, "base_lm.embed_tokens.weight")
@@ -42,7 +121,7 @@ def checkpoints(b, s, m):
 
         read_wb(reads, m.enc.in_proj, "feat_encoder.in_proj")
         st = "feat_encoder.special_token"
-        read_expr(reads, m.enc.special_token, st, lambda: src(st).transmute([1, c.dit_dim], stored(st)))
+        read_expr(reads, m.enc.special_token, st, lambda: as_shape(st, [c.dit_dim]))
         read_stack(reads, m.enc.layers, m.enc.norm, "feat_encoder.encoder.")
 
         read_wb(reads, m.dec.in_proj, "feat_decoder.estimator.in_proj")
@@ -53,6 +132,8 @@ def checkpoints(b, s, m):
         read_wb(reads, m.dec.delta_time_mlp.linear_2, "feat_decoder.estimator.delta_time_mlp.linear_2")
         read_stack(reads, m.dec.layers, m.dec.norm, "feat_decoder.estimator.decoder.")
         read_wb(reads, m.dec.out_proj, "feat_decoder.estimator.out_proj")
+
+        read_vae(reads, m.vae)
 
     return [
         checkpoint(

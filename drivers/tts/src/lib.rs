@@ -4,10 +4,11 @@
 //! The request is read from its JSON ([`request`]), its voice found among
 //! the speakers the model's meta states ([`voice`], [`speech::Meta`]),
 //! spoken by the model's program ([`speech`], found by its readings and
-//! markers) and streamed as it is decoded, chunked, in the asked encoding
-//! ([`encode`]). The response opens with the first piece of audio, so a
-//! failure before it is answered whole with its status. `serve` only moves
-//! these between the request and the response.
+//! markers; or, for a model whose meta states `latent`, [`latent`]'s
+//! continuous latents in its one voice) and streamed as it is decoded,
+//! chunked, in the asked encoding ([`encode`]). The response opens with the
+//! first piece of audio, so a failure before it is answered whole with its
+//! status. `serve` only moves these between the request and the response.
 //!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
@@ -23,8 +24,8 @@
 //!   `{"alloy": "serena"}`;
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
 //!   speaks in (by default the meta's `default_speaker`);
-//! - `max_frames`: the most frames a request speaks (by default 100, and 4
-//!   a character);
+//! - `max_frames`: the most frames (a latent model's: patches) a request
+//!   speaks (by default 100, and 4 a character);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
 //!   (by default the meta's `sampling`; temperature 0 takes the argmax).
 
@@ -32,6 +33,7 @@ pub mod durations;
 pub mod encode;
 pub mod flow;
 pub mod kv;
+pub mod latent;
 pub mod request;
 pub mod sampler;
 pub mod speech;
@@ -192,32 +194,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
     }
-    let meta = Meta::of(&stated).map_err(unread)?;
-    let speaker = voice(&ask.voice, &args, &meta)?;
-    let language = language(&ask, &meta)?;
-    let by = sampling(&args, meta.sampling)?;
-    let program = speech::Talker::bind(&meta).map_err(unread)?;
-    let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
-    let max_frames = fits(
-        turn.rows(),
-        max_frames(&args, &ask.input),
-        inferlet::model::max_pass_rows() as usize,
-        inferlet::model::max_sequence_tokens() as usize,
-    )?;
-    let speech = speech::Speech {
-        turn: &turn,
-        speaker: speaker.id,
-        language: meta.spoken(speaker, language),
-        max_frames,
-        seed: seed(),
-        sampling: by,
-    };
     let headers = [(
         "content-type".to_string(),
         encode::content_type(ask.encoding).to_string(),
     )];
     let mut stream: Option<BodyStream> = None;
-    let mut sink = |piece: &[f32]| -> inferlet::Result<()> {
+    let mut sink = |rate: u32, piece: &[f32]| -> inferlet::Result<()> {
         if piece.is_empty() {
             return Ok(());
         }
@@ -226,25 +208,71 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             None => {
                 let body = Response::stream(200, &headers)
                     .map_err(|_| "the host opens no stream".to_string())?;
-                body.write(&encode::stream_head(ask.encoding, program.rate()));
+                body.write(&encode::stream_head(ask.encoding, rate));
                 stream.insert(body)
             }
         };
         body.write(&encode::pcm16(piece));
         Ok(())
     };
-    program
-        .speak(&speech, &mut sink)
-        .await
-        .map_err(ApiError::openai_server)?;
+    let limits = (
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    );
+    let rate = if latent::Meta::states(&stated) {
+        // Continuous latents: one voice, the language the model finds.
+        let meta = latent::Meta::of(&stated).map_err(unread)?;
+        let voice = latent::Voice::bind(&meta).map_err(unread)?;
+        let prompt = voice.prompt(&ask.input).map_err(ApiError::openai_server)?;
+        let most = fits(
+            prompt.tokens.len(),
+            max_frames(&args, &ask.input),
+            limits.0,
+            limits.1,
+        )?;
+        let rate = voice.rate();
+        voice
+            .speak(
+                &prompt,
+                voice.patches(&prompt, most),
+                seed(),
+                &mut |piece| sink(rate, piece),
+            )
+            .await
+            .map_err(ApiError::openai_server)?;
+        rate
+    } else {
+        let meta = Meta::of(&stated).map_err(unread)?;
+        let speaker = voice(&ask.voice, &args, &meta)?;
+        let language = language(&ask, &meta)?;
+        let by = sampling(&args, meta.sampling)?;
+        let program = speech::Talker::bind(&meta).map_err(unread)?;
+        let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
+        let max_frames = fits(
+            turn.rows(),
+            max_frames(&args, &ask.input),
+            limits.0,
+            limits.1,
+        )?;
+        let speech = speech::Speech {
+            turn: &turn,
+            speaker: speaker.id,
+            language: meta.spoken(speaker, language),
+            max_frames,
+            seed: seed(),
+            sampling: by,
+        };
+        let rate = program.rate();
+        program
+            .speak(&speech, &mut |piece| sink(rate, piece))
+            .await
+            .map_err(ApiError::openai_server)?;
+        rate
+    };
     Ok(match stream {
         Some(body) => BodyStream::finish(body),
         // Nothing was said: a whole, empty clip.
-        None => Response::bytes(
-            200,
-            &headers,
-            &encode::whole(ask.encoding, program.rate(), &[]),
-        ),
+        None => Response::bytes(200, &headers, &encode::whole(ask.encoding, rate, &[])),
     })
 }
 
