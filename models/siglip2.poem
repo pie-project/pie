@@ -137,7 +137,10 @@ def vision_encoder(c, n_layers):
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         segs = arm.lane_indptr()
-        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # A lane reads one picture, at most the release's side square: the
+        # release's code adds its fixed position table, which reads no other
+        # size (`SiglipVisionEmbeddings`, unless asked to interpolate).
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.image_size * c.image_size))
         y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, tgrid))
         y = residual_add(ops.gather.embed(arm.positions(), s.pos_embed, positions), y)
         for layer in s.layers:
