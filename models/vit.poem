@@ -22,7 +22,10 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # A lane reads one picture, at most the release's side square: the
+        # release's code refuses any other size (`ViTEmbeddings`: "Input
+        # image size ... doesn't match model", unless asked to interpolate).
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.image_size * c.image_size))
         y, grid = s.proj(x, grid, shape_p)
         output("patches", y, grid = grid)
         return y
@@ -75,7 +78,9 @@ def vit_encoder(c, layers):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("patches", dtype.bf16, "row", c.hidden)
+        # A lane's patches and its cls read one another in one pass, never
+        # cut: at most the positions the release embeds.
+        y = arm.input("patches", dtype.bf16, "row", c.hidden, rows = most(max_pos))
         pos = arm.positions()
         is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
         pos_row = ops.gather.embed(pos, s.pos_embed, max_pos)
