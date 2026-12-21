@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
 # BPE, its split left unchecked. Its end is 0, and the tokens the release
@@ -167,6 +167,7 @@ def moondream2(c):
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -197,7 +198,7 @@ def config(size = "2b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "moondream2")
 
 def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where

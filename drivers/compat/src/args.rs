@@ -1,5 +1,6 @@
-//! A route's `args` read by name: a `format`, the release whose values
-//! the driver holds, then the fields stated over it.
+//! A route's `args` read by name, over the facts the bound model states of
+//! itself (its meta): its `format`, the release whose values the driver
+//! holds, then the fields a route states over them.
 //!
 //! ```
 //! # use compat::args::Args;
@@ -12,8 +13,9 @@
 //!     ("old", Variant { date: "", trims: true }),
 //!     ("new", Variant { date: "today", trims: false }),
 //! ];
-//! let stated = serde_json::json!({"format": "new", "trims": true});
-//! let mut args = Args::of("example", &stated)?;
+//! let model = serde_json::json!({"format": "new"});
+//! let stated = serde_json::json!({"trims": true});
+//! let mut args = Args::of("example", &model, &stated)?;
 //! let mut variant = args.format(FORMATS)?;
 //! args.flag("trims", &mut variant.trims)?;
 //! args.finish()?;
@@ -23,23 +25,28 @@
 
 use serde_json::{Map, Value};
 
-/// A driver's `args` as it reads them. What it has not read by
-/// [`Args::finish`] is refused by name.
+/// A driver's `args` as it reads them, beside the model's meta. What it
+/// has not read of the `args` by [`Args::finish`] is refused by name.
 #[derive(Clone, Debug)]
 pub struct Args {
     driver: &'static str,
+    model: Map<String, Value>,
     left: Map<String, Value>,
     read: Vec<&'static str>,
 }
 
 impl Args {
     /// The table `args` (`null` is an empty one), for the driver named
-    /// `driver`.
+    /// `driver`, over the bound model's meta `model`.
     ///
     /// # Errors
     ///
     /// It is no table.
-    pub fn of(driver: &'static str, args: &Value) -> Result<Self, String> {
+    pub fn of(driver: &'static str, model: &Value, args: &Value) -> Result<Self, String> {
+        let model = match model {
+            Value::Object(table) => table.clone(),
+            _ => Map::new(),
+        };
         let left = match args {
             Value::Null => Map::new(),
             Value::Object(table) => table.clone(),
@@ -51,6 +58,7 @@ impl Args {
         };
         Ok(Self {
             driver,
+            model,
             left,
             read: Vec::new(),
         })
@@ -62,29 +70,30 @@ impl Args {
         self.left.remove(key)
     }
 
-    /// What `formats` holds under the stated `format`.
+    /// What `formats` holds under the `format` the model states.
     ///
     /// # Errors
     ///
-    /// None is stated, or one `formats` does not hold: a driver picks none by
-    /// itself, whose prompt would be another release's.
-    pub fn format<T: Clone>(&mut self, formats: &[(&str, T)]) -> Result<T, String> {
+    /// The model states none, or one `formats` does not hold: a driver picks
+    /// none by itself, whose prompt would be another release's.
+    pub fn format<T: Clone>(&self, formats: &[(&str, T)]) -> Result<T, String> {
         self.stated_format(formats)?.ok_or_else(|| {
             format!(
-                "the {} driver needs `args.format`, the chat format of the model it serves: {}",
+                "the {} driver serves a model whose meta states its `format`, the chat \
+                 format of its release ({}), and this one states none",
                 self.driver,
                 one_of(formats)
             )
         })
     }
 
-    /// [`Args::format`], or `None` where none is stated.
+    /// [`Args::format`], or `None` where the model states none.
     ///
     /// # Errors
     ///
-    /// One is stated that `formats` does not hold.
-    pub fn stated_format<T: Clone>(&mut self, formats: &[(&str, T)]) -> Result<Option<T>, String> {
-        let Some(stated) = self.take("format") else {
+    /// It states one that `formats` does not hold.
+    pub fn stated_format<T: Clone>(&self, formats: &[(&str, T)]) -> Result<Option<T>, String> {
+        let Some(stated) = self.model.get("format") else {
             return Ok(None);
         };
         formats
@@ -93,11 +102,27 @@ impl Args {
             .map(|(_, format)| Some(format.clone()))
             .ok_or_else(|| {
                 format!(
-                    "the {} driver's `args.format` is {}, not {stated}",
+                    "the model's `format` is {stated}, and the {} driver holds {}",
                     self.driver,
                     one_of(formats)
                 )
             })
+    }
+
+    /// The boolean the model states of itself under `key`, where it states
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// It states one as no boolean.
+    pub fn model_flag(&self, key: &str) -> Result<Option<bool>, String> {
+        match self.model.get(key) {
+            None => Ok(None),
+            Some(value) => value
+                .as_bool()
+                .map(Some)
+                .ok_or_else(|| format!("the model's `{key}` is a boolean, not {value}")),
+        }
     }
 
     /// Sets `field` where the boolean `key` is stated.
@@ -136,6 +161,13 @@ impl Args {
         let Some(unread) = self.left.keys().next() else {
             return Ok(());
         };
+        if unread == "format" {
+            return Err(format!(
+                "a model's `format` is stated by its meta, not by a route's `args`: the {} \
+                 driver reads the bound model's",
+                self.driver
+            ));
+        }
         if self.read.is_empty() {
             return Err(format!(
                 "the {} driver reads no `args`, and `{unread}` is stated",
@@ -208,8 +240,8 @@ mod tests {
         ),
     ];
 
-    fn read(args: &Value) -> Result<Variant, String> {
-        let mut args = Args::of("example", args)?;
+    fn read(model: &Value, args: &Value) -> Result<Variant, String> {
+        let mut args = Args::of("example", model, args)?;
         let mut variant = args.format(FORMATS)?;
         if let Some(date) = args.text("date")? {
             variant.date = date.into();
@@ -221,9 +253,15 @@ mod tests {
     }
 
     #[test]
-    fn a_format_gives_its_values_and_a_stated_field_wins() {
-        assert_eq!(read(&json!({"format": "b"})).unwrap(), FORMATS[1].1);
-        let over = read(&json!({"trims": false, "date": "", "system": "Be brief.", "format": "a"}));
+    fn the_model_s_format_gives_its_values_and_a_stated_field_wins() {
+        assert_eq!(
+            read(&json!({"format": "b"}), &json!({})).unwrap(),
+            FORMATS[1].1
+        );
+        let over = read(
+            &json!({"format": "a"}),
+            &json!({"trims": false, "date": "", "system": "Be brief."}),
+        );
         assert_eq!(
             over.unwrap(),
             Variant {
@@ -236,54 +274,63 @@ mod tests {
 
     #[test]
     fn what_is_missing_unknown_or_of_another_type_is_refused_by_name() {
-        for (args, said) in [
+        let a = json!({"format": "a"});
+        for (model, args, said) in [
             (
                 json!({}),
-                "the example driver needs `args.format`, the chat format of the model it \
-                 serves: \"a\", \"b\" or \"c\"",
-            ),
-            (
-                json!(null),
-                "the example driver needs `args.format`, the chat format of the model it \
-                 serves: \"a\", \"b\" or \"c\"",
+                json!({}),
+                "the example driver serves a model whose meta states its `format`, the chat \
+                 format of its release (\"a\", \"b\" or \"c\"), and this one states none",
             ),
             (
                 json!({"format": "d"}),
-                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not \"d\"",
+                json!(null),
+                "the model's `format` is \"d\", and the example driver holds \"a\", \"b\" or \"c\"",
             ),
             (
                 json!({"format": 1}),
-                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not 1",
+                json!({}),
+                "the model's `format` is 1, and the example driver holds \"a\", \"b\" or \"c\"",
             ),
             (
-                json!({"format": "a", "trims": "no"}),
+                a.clone(),
+                json!({"trims": "no"}),
                 "`args.trims` is a boolean, not \"no\"",
             ),
             (
-                json!({"format": "a", "date": 3}),
+                a.clone(),
+                json!({"date": 3}),
                 "`args.date` is a string, not 3",
             ),
             (
-                json!({"format": "a", "dates": ""}),
-                "the example driver reads `format`, `date`, `system` and `trims` from \
-                 `args`, not `dates`",
+                a.clone(),
+                json!({"dates": ""}),
+                "the example driver reads `date`, `system` and `trims` from `args`, not `dates`",
             ),
             (
+                a.clone(),
+                json!({"format": "b"}),
+                "a model's `format` is stated by its meta, not by a route's `args`: the example \
+                 driver reads the bound model's",
+            ),
+            (
+                a,
                 json!(["a"]),
                 "the example driver's `args` is a table, not [\"a\"]",
             ),
         ] {
-            assert_eq!(read(&args).unwrap_err(), said);
+            assert_eq!(read(&model, &args).unwrap_err(), said);
         }
     }
 
     #[test]
     fn a_driver_may_do_without_a_format_or_any_args() {
-        let mut args = Args::of("example", &json!({"stop": "</s>"})).unwrap();
+        let none = json!({});
+        let args = Args::of("example", &json!({"vision": true}), &none).unwrap();
         assert_eq!(args.stated_format(FORMATS).unwrap(), None);
-        assert_eq!(args.take("stop"), Some(json!("</s>")));
+        assert_eq!(args.model_flag("vision"), Ok(Some(true)));
         args.finish().unwrap();
-        let why = Args::of("example", &json!({"stop": "</s>"}))
+        let why = Args::of("example", &none, &json!({"stop": "</s>"}))
             .unwrap()
             .finish()
             .unwrap_err();

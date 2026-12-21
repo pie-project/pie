@@ -38,7 +38,7 @@ public final class PieServer: Sendable {
         /// states them.
         public var args: [String: Arg]? = nil
         /// The drivers that answer the HTTP API, each at a path prefix
-        /// (`["/": Route(driver: "chatml.wasm", args: ["format": "qwen35"])]`),
+        /// (`["/": Route(driver: "chatml.wasm", args: ["thinks": false])]`),
         /// as `pie serve`'s `[routes]`. nil mounts none: only `/_pie/*` answers.
         public var routes: [String: Route]? = nil
         /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.

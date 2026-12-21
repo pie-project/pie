@@ -48,7 +48,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(args)?;
+        let variant = Variant::stated(&inferlet::meta::meta_value(), args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,
@@ -74,7 +74,8 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
 
 impl Model {
     fn load(args: &serde_json::Value, time: u64) -> Result<Self, String> {
-        // The deployment's variant of the template: its config, never the model.
+        // The release's form of the template, as the model's meta states it and its route's
+        // `args` override it: never the request's.
         Self::of(args, time)
     }
 

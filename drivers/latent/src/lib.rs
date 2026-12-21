@@ -197,7 +197,8 @@ async fn serve(
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let incoming = Incoming::of(&req)?;
-    let template = template::of_args(&args).map_err(ApiError::openai_server)?;
+    let template =
+        template::stated(&inferlet::meta::meta_value(), &args).map_err(ApiError::openai_server)?;
     let modality = Modality::of_model();
     incoming.asks_for(modality.route())?;
     match modality {

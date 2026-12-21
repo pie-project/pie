@@ -211,11 +211,12 @@ fn template_of(input: &Input) -> Result<Option<PromptTemplate>> {
         (Some(pattern), None) => Ok(Some(PromptTemplate::new(pattern, input.drop)?)),
         (None, Some(format)) => {
             let format = format.strip_prefix("latent/").unwrap_or(format);
-            let mut args = serde_json::json!({ "format": format });
+            let named = serde_json::json!({ "format": format });
+            let mut args = serde_json::json!({});
             if input.drop > 0 {
                 args["drop"] = input.drop.into();
             }
-            Ok(Some(compat::formats::latent::of_args(&args)?))
+            Ok(Some(compat::formats::latent::stated(&named, &args)?))
         }
         (None, None) if input.drop > 0 => {
             Err("`drop` counts the rows of a `template`: pass one".into())

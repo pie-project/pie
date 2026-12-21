@@ -365,7 +365,7 @@ impl crate::tagged::Family for Template {
     const DRIVER: &'static str = "Hunyuan";
     const STOPS: &'static [&'static str] = &STOPS;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
+    fn stated(_model: &Value, args: &Value) -> Result<Self, String> {
         check_args(args).map(|()| Self)
     }
 

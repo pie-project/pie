@@ -14,7 +14,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # MiniCPM-5's tokenizer: byte-level BPE, its 130072 merges' vocabulary then
 # its added tokens, the first 22 of them spelling pieces of that vocabulary,
@@ -150,6 +150,7 @@ def minicpm5(c):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes: MiniCPM-5 15B-A2.5B (`openbmb/MiniCPM5-15B-A2.5B`), one dense
@@ -178,7 +179,7 @@ def config(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "minicpm")
 
 def model(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
     """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where

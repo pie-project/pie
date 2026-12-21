@@ -198,6 +198,7 @@ GATE = struct(
     tied = True,
     theta = 1000000.0,
     norm_eps = 1e-6,
+    format = "qwen3",
     tokenizer = tokenizer.byte_bpe(
         vocab = 512,
         split = QWEN2_SPLIT_REGEX,
@@ -277,15 +278,12 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     ]
 }
 
-/// A worker's config under `home` mounting the chat driver at `/` with the
-/// format the gate's tokenizer spells.
+/// A worker's config under `home` mounting the chat driver at `/`, which
+/// reads the format the gate's entry states.
 fn chat_config(home: &Path) -> String {
-    write_cache_config(
-        home,
-        "[routes.\"/\"]\ndriver = \"chatml.wasm\"\nargs = { format = \"qwen3\" }\n",
-    )
-    .display()
-    .to_string()
+    write_cache_config(home, "[routes.\"/\"]\ndriver = \"chatml.wasm\"\n")
+        .display()
+        .to_string()
 }
 
 fn write_qwen3_sim_snapshot(dir: &Path) {

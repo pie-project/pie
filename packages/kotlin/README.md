@@ -31,7 +31,7 @@ val server = PieServer.start(
 ) {
     arch = "qwen35.poem"
     args = buildJsonObject { put("size", "d0p8b") }
-    routes = mapOf("/" to PieServer.Route("chatml.wasm", buildJsonObject { put("format", "qwen35") }))
+    routes = mapOf("/" to PieServer.Route("chatml.wasm"))
 }
 val client = server.connect()
 val name = server.install(File(context.filesDir, "main.py"))

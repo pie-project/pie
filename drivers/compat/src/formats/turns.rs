@@ -1,7 +1,7 @@
 //! A template that writes every message by its role's pattern: text with one
-//! `{}` where the message goes. The patterns are the route's
-//! `args`; a route that states none has no chat template and
-//! serves completions alone.
+//! `{}` where the message goes. The patterns are the model's `format`'s, or
+//! the route's `args` over them; a route that states none, for a model that
+//! states no format, has no chat template and serves completions alone.
 //!
 //! Where an output's thinking or tool calls would be read, there is
 //! nothing: these templates write neither.
@@ -84,7 +84,7 @@ const fn plain(knobs: fn() -> Value) -> Release {
     }
 }
 
-/// What `args.format` names: the knobs a chat release states.
+/// What a model's `format` names: the knobs a chat release states.
 const FORMATS: &[Named] = &[
     (
         "phi4",
@@ -194,11 +194,12 @@ const FORMATS: &[Named] = &[
 ];
 
 impl Template {
-    /// The knobs of the `format` stated, if any, each under the one stated
-    /// for itself. `user`, `assistant` and `cue` are stated together or not
-    /// at all; what this driver does not read is refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("turns", args)?;
+    /// The knobs of the `format` the model states, if any, each under the
+    /// one its route's `args` state for itself. `user`, `assistant` and
+    /// `cue` are stated together or not at all; what this driver does not
+    /// read is refused by name.
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("turns", model, args)?;
         let release = args.stated_format(FORMATS)?;
         let vision = release.and_then(|release| (release.vision)());
         let format = release.map(|release| (release.knobs)());
@@ -232,8 +233,9 @@ impl Template {
         args.finish()?;
         let stop = stop.ok_or_else(|| {
             format!(
-                "the turns driver needs `args.format`, {}, or for a model with no chat \
-                 template `args.stop`, the token that ends its text",
+                "the turns driver serves a model whose meta states its `format`, {}, or for \
+                 one with no chat template a route whose `args.stop` is the token that ends \
+                 its text",
                 one_of(FORMATS)
             )
         })?;
@@ -372,6 +374,11 @@ mod tests {
     use crate::Message;
     use serde_json::json;
 
+    /// A model whose meta states no format.
+    fn plain() -> Value {
+        json!({})
+    }
+
     fn falcon() -> Value {
         json!({"system": "{}", "user": "\n\nUser: {}", "assistant": "\n\nAssistant: {}",
                "cue": "\n\nAssistant:", "stop": "<|endoftext|>", "strip": true, "squeeze": true})
@@ -383,7 +390,7 @@ mod tests {
 
     #[test]
     fn each_message_is_written_by_its_roles_pattern() {
-        let t = Template::of_args(&falcon()).unwrap();
+        let t = Template::stated(&plain(), &falcon()).unwrap();
         let req = request(&[
             (Role::System, " Be\n\nbrief. "),
             (Role::User, "a\n\nb\n\n\nc {} "),
@@ -399,7 +406,7 @@ mod tests {
 
     #[test]
     fn a_model_with_no_patterns_serves_completions_alone() {
-        let t = Template::of_args(&json!({"stop": "</s>"})).unwrap();
+        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
         assert_eq!(t.chat, None);
         let mut req = request(&[(Role::User, "hi")]);
         assert!(t.refuses(&req).unwrap().contains("no chat template"));
@@ -410,7 +417,7 @@ mod tests {
 
     #[test]
     fn args_are_refused_by_name() {
-        let refused = |args: Value| Template::of_args(&args).unwrap_err();
+        let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
         assert!(refused(json!({})).contains("args.stop"));
         assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
         assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
@@ -420,8 +427,9 @@ mod tests {
         assert!(refused(json!({"stop": "s", "user": "x"})).contains("args.user"));
         assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
         assert!(refused(json!({"stop": "s", "pictures": true})).contains("args.pictures"));
+        assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
         assert!(refused(json!([1])).contains("table"));
-        let t = Template::of_args(&json!({"stop": "a", "end": "b"})).unwrap();
+        let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
         assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
             Err("this tokenizer has no `b`, which `args` names a stop".into())
         });

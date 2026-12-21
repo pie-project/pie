@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul", "ga
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
@@ -401,14 +401,14 @@ def krea2(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -461,11 +461,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"12b": "krea2"}
+
 def config(size = "12b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Krea-2", SIZES, size, overrides = overrides)
+    return sized("Krea-2", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "12b", kv_dtype = None, **overrides):
     """Krea-2 of the size `size` names (`SIZES`), its text encoders' kv rows

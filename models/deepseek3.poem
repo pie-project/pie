@@ -17,7 +17,7 @@ load("./lib/attn.poem", "attend_mla", "index_rope")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # DeepSeek's specials: its sentence and pad markers at 0-2, then 800 ids
 # after its 128000 merges' vocabulary, the first `placeholders` of them held
@@ -241,6 +241,7 @@ def deepseek3(c, layers = None, experts = None, kv_dtype = None):
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states (`activation_scheme: dynamic`).
         acts = [dtype.e4m3tile128a8],
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -295,11 +296,15 @@ SIZES["v3p2"] = amended(
     tokenizer = V32_TOKENIZER,
 )
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"r1": "r1", "v3": "v3", "v3p2": "v4"}
+
 def config(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides)
+    return sized("DeepSeek-V3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
     """DeepSeek-V3 of the size `size` names (`SIZES`), `layers` deep and

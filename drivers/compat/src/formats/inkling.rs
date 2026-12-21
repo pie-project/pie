@@ -39,14 +39,14 @@ pub enum Format {
     Inkling2,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Format)] = &[("inkling", Format::Inkling), ("inkling2", Format::Inkling2)];
 
 impl Format {
-    /// The form `args.format` names; what this driver does not read is
+    /// The form the model's `format` names; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("Inkling", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let args = Args::of("Inkling", model, args)?;
         let format = args.format(FORMATS)?;
         args.finish()?;
         Ok(format)

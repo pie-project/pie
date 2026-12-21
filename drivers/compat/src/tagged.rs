@@ -45,13 +45,15 @@ pub trait Family: Clone + 'static {
     /// otherwise it is put as it came.
     const OPENS_ON_BOS: bool = false;
 
-    /// The template `args` state; what the driver does not read is refused
-    /// by name.
+    /// The template the model's meta `model` states, under the fields its
+    /// route's `args` state; what the driver does not read is refused by
+    /// name.
     ///
     /// # Errors
     ///
-    /// `args` the driver does not read.
-    fn of_args(args: &Value) -> Result<Self, String>;
+    /// A format the model states that the driver does not hold, or `args`
+    /// the driver does not read.
+    fn stated(model: &Value, args: &Value) -> Result<Self, String>;
 
     /// The literals that open and close a thinking block; `None` for a
     /// release that thinks in none.
@@ -112,20 +114,25 @@ impl<F: Family> Model<F> {
     fn load(args: &Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the
         // request's.
-        let mut model = Self::find(args, inferlet::tokenizer::token_id)?;
+        let meta = inferlet::meta::meta_value();
+        let mut model = Self::find(&meta, args, inferlet::tokenizer::token_id)?;
         if F::OPENS_ON_BOS {
             model.bos = inferlet::model::role("bos");
         }
         Ok(model)
     }
 
-    /// The model `args` state, its tokens found by their literals through
-    /// `id`.
+    /// The model its meta `meta` and its route's `args` state, its tokens
+    /// found by their literals through `id`.
     ///
     /// # Errors
     ///
     /// `args` the family refuses, or a token the tokenizer lacks.
-    pub fn find(args: &Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+    pub fn find(
+        meta: &Value,
+        args: &Value,
+        id: impl Fn(&str) -> Option<u32>,
+    ) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -135,7 +142,7 @@ impl<F: Family> Model<F> {
                 )
             })
         };
-        let family = F::of_args(args)?;
+        let family = F::stated(meta, args)?;
         let think = match family.think() {
             Some((open, close)) => Some((id(open)?, id(close)?)),
             None => None,

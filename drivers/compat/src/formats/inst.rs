@@ -97,7 +97,7 @@ struct Turn<'a> {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[Named] = &[
     ("sys", || Variant::of(Format::Sys)),
     ("v1", || Variant::of(Format::V1)),
@@ -129,8 +129,8 @@ impl Variant {
 
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("`[INST]`", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("`[INST]`", model, args)?;
         let mut variant = args.format(FORMATS)?();
         if let Some(text) = args.text("default_system")? {
             variant.default_system = text;

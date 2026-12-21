@@ -179,7 +179,7 @@ pub struct Variant {
     pub tools: ToolSyntax,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
@@ -199,8 +199,8 @@ impl Variant {
     /// The variant `args` states. What this driver does not read is
     /// refused by name: a key, a value, and a `think_default` missing under
     /// "switch" or stated where nothing reads it.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("DeepSeek", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("DeepSeek", model, args)?;
         let mut variant = args.format(FORMATS)?;
         let default = match args.take("think_default") {
             None => None,

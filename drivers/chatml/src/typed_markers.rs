@@ -30,7 +30,7 @@ const FORMATS: &[&str] = &[
 ];
 
 fn template(format: &str) -> Template {
-    let variant = Variant::of_args(&json!({ "format": format })).unwrap();
+    let variant = Variant::stated(&json!({ "format": format }), &json!({})).unwrap();
     Template::new(encode, specials(), variant).unwrap()
 }
 

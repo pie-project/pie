@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -349,14 +349,14 @@ def flux3(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": 32,
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -391,11 +391,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"klein": "flux3"}
+
 def config(size = "klein", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("FLUX.3", SIZES, size, overrides = overrides)
+    return sized("FLUX.3", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "klein", kv_dtype = None, **overrides):
     """FLUX.3 of the size `size` names (`SIZES`), its text encoders' kv rows

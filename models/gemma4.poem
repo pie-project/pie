@@ -26,7 +26,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
 MEAN = [0.5, 0.5, 0.5]
@@ -626,7 +626,7 @@ def gemma4(c):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
-        meta = {"draft": draft} if draft else {},
+        meta = published(c, {"draft": draft} if draft else {}),
         # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
         # states; over its MLP, bf16.
         acts = {"experts": dtype.nvfp4a4} if moe_ != None else {},
@@ -832,11 +832,15 @@ SIZES = {
 # The drafters a size may serve, by name, and the field each is.
 DRAFTERS = {"mtp": "assistant", "eagle": "eagle", "dflash": "dflash"}
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"12b": "gemma4", "26b_a4b": "gemma4", "31b": "gemma4", "e2b": "gemma4_e", "e4b": "gemma4_e"}
+
 def config(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
     served = [name for name, field in DRAFTERS.items() if getattr(c, field, None) not in [None, False]]
     if drafter != None and drafter not in served:
         fail("Gemma 4 `{}` serves the drafters {}, not `{}`".format(size, served, drafter))

@@ -101,7 +101,7 @@ pub struct Variant {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[Named] = &[
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
     // request's is written, as 3.2's writes it.
@@ -125,8 +125,8 @@ const FORMATS: &[Named] = &[
 impl Variant {
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("Llama", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("Llama", model, args)?;
         let mut variant = args.format(FORMATS)?();
         match args.text("headers")?.as_deref() {
             None => {}
@@ -465,7 +465,7 @@ mod tests {
     use serde_json::json;
 
     fn variant(format: &str) -> Variant {
-        Variant::of_args(&json!({"format": format})).unwrap()
+        Variant::stated(&json!({ "format": format }), &json!({})).unwrap()
     }
 
     /// Whether the host's engine takes all of `text` under `grammar`, and

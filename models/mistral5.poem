@@ -23,7 +23,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/pixtral.poem", "image", "vision_tower")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # Tekken v15: byte-level BPE over 262144 ids, its 1000 control tokens first
 # (those the templates and the tower write named), split as `tekken.json`
@@ -352,6 +352,7 @@ def mistral5(c):
         # Over the release's MXFP4 experts, e4m3 activations a 32 of each
         # row, as the release serves them.
         acts = [dtype.mxfp4a8g32],
+        meta = published(c),
     )
 
 # Pixtral's tower as both sizes release it.
@@ -440,12 +441,16 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"flash": "v15", "nano": "v15"}
+
 def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("Mistral 5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+    return sized("Mistral 5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size), **fields)
 
 def model(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """Mistral 5 of the size `size` names (`SIZES`), its first `layers`
