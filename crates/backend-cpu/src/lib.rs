@@ -780,19 +780,31 @@ fn eta_value(out: &crate::forward::Output) -> EtaValue {
     }
 }
 
-fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
+/// The rows of `out` a lane's program reads: those its readout names (a
+/// text encoder's every row, read out), else its last.
+fn read_out_eta_value(out: &crate::forward::Output, readout: &Readout) -> EtaValue {
     let w = out.width;
-    let s = out.rows.saturating_sub(1).saturating_mul(w);
-    let slice = |len: usize| {
-        if w > 0 && s + w <= len {
-            s..s + w
-        } else {
-            0..len
-        }
+    let rows: Vec<usize> = match readout {
+        Readout::Rows(rows) => rows
+            .iter()
+            .map(|&row| row as usize)
+            .filter(|&row| row < out.rows)
+            .collect(),
+        Readout::Last | Readout::None => vec![out.rows.saturating_sub(1)],
     };
+    fn pick<T: Copy>(values: &[T], w: usize, rows: &[usize]) -> Vec<T> {
+        if w == 0 {
+            return values.to_vec();
+        }
+        (rows.iter())
+            .filter_map(|&row| values.get(row * w..(row + 1) * w))
+            .flatten()
+            .copied()
+            .collect()
+    }
     match &out.values {
-        Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
-        Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
+        Values::F32(v) => EtaValue::F32(pick(v, w, &rows)),
+        Values::I32(v) => EtaValue::I32(pick(v, w, &rows)),
     }
 }
 
@@ -2098,7 +2110,7 @@ impl CpuBackend {
                             let value = if streamed[abs_lane] {
                                 eta_value(out)
                             } else {
-                                last_row_eta_value(out)
+                                read_out_eta_value(out, &step_pkt.step.lanes[abs_lane].readout)
                             };
                             pass_outputs.push((name, rel_lane, value));
                         }
@@ -2347,6 +2359,22 @@ mod tests {
             width: 1,
             values: Values::F32((0..rows).map(|r| r as f32).collect()),
         }
+    }
+
+    /// A lane's program reads the rows its readout names (a text encoder's
+    /// hidden rows, every one read out), not its last row alone.
+    #[test]
+    fn a_lane_s_program_reads_the_rows_its_readout_names() {
+        let rows = |value: EtaValue| match value {
+            EtaValue::F32(values) => values,
+            other => panic!("the output is f32: {other:?}"),
+        };
+        let hidden = out("hidden", 3);
+        assert_eq!(
+            rows(read_out_eta_value(&hidden, &Readout::Rows(vec![0, 1, 2]))),
+            [0.0, 1.0, 2.0]
+        );
+        assert_eq!(rows(read_out_eta_value(&hidden, &Readout::Last)), [2.0]);
     }
 
     /// A stream unit's output splits by the row axis it declares, not by
