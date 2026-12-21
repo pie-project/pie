@@ -191,6 +191,10 @@ pub struct Rows {
     /// record's ring takes (`layout::RING`, one slot a chunk) and the
     /// windowed layers it holds, each with its bytes (`ChunkFacts::windowed`).
     pub ring: Option<RingRows>,
+    /// Every kv row is windowed ([`poem_compiler::chunk::windowed_throughout`]):
+    /// the load pages its lanes by a kv list of no bytes beside the rings
+    /// ([`Layout::paged_beside_rings`]).
+    pub beside_rings: bool,
 }
 
 /// A windowed recipe's rings, as [`Rows::plan`] reads them.
@@ -553,6 +557,7 @@ impl Rows {
             rs,
             kv_rows,
             state_rows,
+            beside_rings: poem_compiler::chunk::windowed_throughout(trace),
             ring: recipe.windowed.as_ref().and_then(|windowed| {
                 let SlotLayout::Fixed { pieces_per_ws, .. } = windowed.ring_shape(recipe)? else {
                     return None;
@@ -794,6 +799,7 @@ impl Pools {
             kv_rows: Vec::new(),
             state_rows: Vec::new(),
             ring: None,
+            beside_rings: false,
         };
         let paging = super::kv::Paging::of(16, 256, 1, 1)?;
         let mut pools = Pools::reserve(device, rows, layout, paging)?;
@@ -830,6 +836,7 @@ impl Pools {
             kv_rows: Vec::new(),
             state_rows: Vec::new(),
             ring: None,
+            beside_rings: false,
         };
         let paging = super::kv::Paging::of(16, 256, 1, 1)?;
         let mut pools = Pools::reserve(device, rows, layout, paging)?;
@@ -851,9 +858,11 @@ impl Pools {
         // the buffer or by its chunk and index (`PageIds`): the paged shapes
         // (kv list, window lists, rs list) decide which, refused by name
         // where the bits do not hold them.
+        // A kv list of no bytes names no page a kernel reads.
         let paged: Vec<(u32, u64)> = layout
             .list
             .iter()
+            .filter(|list| list.slot_bytes > 0)
             .chain(
                 (0..MAX_WINDOWS)
                     .filter_map(|k| layout.window(k))
@@ -1339,8 +1348,9 @@ impl Pools {
     /// list shape) as physical pages, or, seat-addressed, seat `seat`'s
     /// `pages` pages.
     pub fn kv_pages(&self, refs: &[u32], seat: Option<(u32, u32)>) -> Result<Vec<u32>> {
-        // A load whose every kv row is windowed pages nothing in a list.
-        if self.layout.list.is_none() {
+        // A load whose every kv row is windowed pages nothing in a list
+        // (its kv list, beside the rings, holds no bytes).
+        if self.layout.list.is_none_or(|list| list.slot_bytes == 0) {
             return Ok(Vec::new());
         }
         if let Some((slot, pages)) = seat
@@ -2265,6 +2275,10 @@ impl Pools {
     /// Copies whole slots of `id` (slot refs) `(src, dst)` on the device.
     fn copy_whole(&self, frame: &mut Frame, id: ShapeId, moves: &[(u32, u32)]) -> Result<()> {
         let shape = *self.shape(id)?;
+        // A slot of no bytes (a kv list beside the rings) moves nothing.
+        if shape.slot_bytes == 0 {
+            return Ok(());
+        }
         for &(src, dst) in moves {
             let from = self.slot_offset(id, src)?;
             let to = self.slot_offset(id, dst)?;

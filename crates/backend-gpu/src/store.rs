@@ -1019,7 +1019,9 @@ impl<B: GpuApi> Pools<B> {
     /// list shape) as physical pages, or, seat-addressed, seat `seat`'s
     /// `pages` pages.
     pub fn kv_pages(&self, refs: &[u32], seat: Option<(u32, u32)>) -> Result<Vec<u32>> {
-        if self.layout.list.is_none() {
+        // A load whose every kv row is windowed pages nothing in a list
+        // (its kv list, beside the rings, holds no bytes).
+        if self.layout.list.is_none_or(|list| list.slot_bytes == 0) {
             return Ok(Vec::new());
         }
         if let Some((slot, pages)) = seat
@@ -1654,6 +1656,10 @@ impl<B: GpuApi> Pools<B> {
         moves: &[(u32, u32)],
     ) -> Result<()> {
         let bytes = self.shape(id)?.slot_bytes;
+        // A slot of no bytes (a kv list beside the rings) moves nothing.
+        if bytes == 0 {
+            return Ok(());
+        }
         for &(src, dst) in moves {
             let from = self.slot_offset(id, src)?;
             let to = self.slot_offset(id, dst)?;
@@ -2152,7 +2158,8 @@ impl<B: GpuApi> Pools<B> {
             });
         }
         let chunk = self.layout.chunk_bytes;
-        if demand.kv_pages > 0 && self.layout.list.is_some() {
+        // A kv list of no bytes (beside the rings) backs nothing.
+        if demand.kv_pages > 0 && self.layout.list.is_some_and(|list| list.slot_bytes > 0) {
             let at = u64::from(demand.kv_pages - 1) * self.unit(LIST)?;
             self.pool
                 .admit(u32::try_from(at / chunk).unwrap_or(u32::MAX))?;
