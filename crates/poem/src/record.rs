@@ -610,12 +610,15 @@ impl Recorder {
             self.output("attn.scores.pages", &pages, None);
         }
         self.once.borrow_mut().clear();
-        let mut plan = Rc::try_unwrap(self.inner)
+        let plan = Rc::try_unwrap(self.inner)
             .unwrap_or_else(|_| panic!("a Value outlived its trace"))
             .into_inner();
         if let Some(why) = unguarded_read(&plan) {
             panic!("`{}` did not trace to a valid plan: {why}", plan.name);
         }
+        // The readings a program states in any order: each row axis's ops
+        // run as one stretch where their dependencies allow.
+        let mut plan = poem_ir::units::gather(plan);
         if let Err(faults) = poem_ir::check(&plan) {
             let mut msg = format!("`{}` did not trace to a valid plan:", plan.name);
             for fault in &faults {
@@ -643,36 +646,17 @@ impl Recorder {
     }
 
     /// The writes landing in `id`'s column, each at its node with the node's
-    /// guard: an op's, and those of what it is written in place over; a
-    /// merge's arms'. What the fire is handed (an input, a weight) lands
-    /// before every node, under no node's guard.
+    /// guard ([`poem_ir::deps::column_writes`]). What the fire is handed (an
+    /// input, a weight) lands before every node, at -1, under no node's
+    /// guard.
     fn column_writes(&self, id: ValueId, sink: &mut Vec<(i64, Option<Guard>)>) {
-        let def = self.inner.borrow().values[id.0 as usize].def.clone();
-        match def {
-            Def::Op(at) => {
-                let (guard, over) = {
-                    let p = self.inner.borrow();
-                    let node = &p.nodes[at as usize];
-                    let mut pairs = Vec::new();
-                    poem_ir::Operands::aliases(&node.op, &mut pairs);
-                    let over: Vec<ValueId> = (pairs.into_iter())
-                        .filter(|(out, _)| *out == id)
-                        .map(|(_, over)| over)
-                        .collect();
-                    (node.guard.clone(), over)
-                };
-                sink.push((i64::from(at), Some(guard)));
-                for v in over {
-                    self.column_writes(v, sink);
-                }
-            }
-            Def::Merge(arms) => {
-                for (arm, _) in arms {
-                    self.column_writes(arm, sink);
-                }
-            }
-            _ => sink.push((-1, None)),
-        }
+        let trace = self.inner.borrow();
+        let mut writes = Vec::new();
+        poem_ir::deps::column_writes(&trace, id, &mut writes);
+        sink.extend(writes.into_iter().map(|w| match w {
+            Some((at, guard)) => (i64::from(at), Some(guard.clone())),
+            None => (-1, None),
+        }));
     }
 
     fn guard(&self, id: ValueId) -> Guard {
