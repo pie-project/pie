@@ -1,7 +1,9 @@
 //! A clip longer than one encoder pass hears is heard a piece at a time.
-//! A model states that longest clip, in seconds, as `meta.audio.largest`,
-//! and a deployment may seat less of it (what its card's room leaves one
-//! pass); a longer clip is cut into pieces of at most the lesser, each
+//! A model states that longest clip, in seconds, as `meta.audio.largest`;
+//! a deployment may seat less of it (what its card's room leaves one pass),
+//! and a model that splices its audio into its text's sequence hears no
+//! more than the engine's context holds beside its prompt and transcript.
+//! A longer clip is cut into pieces of at most the least of these, each
 //! heard as a clip of its own, their transcripts joined.
 //!
 //! Each cut is where the releases that state a long-form procedure cut
@@ -33,6 +35,10 @@ pub struct Span {
     /// where it seats less than every clip.
     #[serde(skip)]
     pub seated: Option<f64>,
+    /// The longest clip one pass hears within the engine's context, in
+    /// seconds, where that bounds it.
+    #[serde(skip)]
+    pub context: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -42,22 +48,24 @@ struct Hearing {
 
 impl Span {
     /// The bound model's, where its meta states its hearing, one pass of
-    /// its deployment seating `seated` seconds where it says.
-    pub fn bound(seated: Option<usize>) -> Result<Option<Span>> {
+    /// its deployment seating `seated` seconds and its context holding
+    /// `context`, where each says.
+    pub fn bound(seated: Option<usize>, context: Option<usize>) -> Result<Option<Span>> {
         let meta = model::meta_value()?;
         Ok(serde_json::from_value::<Hearing>(meta).ok().map(|h| Span {
             seated: seated.map(|s| s as f64),
+            context: context.map(|s| s as f64),
             ..h.audio
         }))
     }
 
-    /// The longest piece, in seconds: the lesser of `largest` and
-    /// `seated`, any where neither is stated.
+    /// The longest piece, in seconds: the least of `largest`, `seated` and
+    /// `context`, any where none is stated.
     pub fn limit(&self) -> Option<f64> {
-        match (self.largest, self.seated) {
-            (Some(l), Some(s)) => Some(l.min(s)),
-            (l, s) => l.or(s),
-        }
+        [self.largest, self.seated, self.context]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
     }
 
     /// The pieces of a clip of `total` samples, each at most [`limit`]
@@ -144,6 +152,7 @@ mod tests {
             rate: 10,
             largest: Some(3.0),
             seated: None,
+            context: None,
         };
         let none = |_: usize, _: usize| -> Result<Vec<f32>> { panic!("no cut is looked for") };
         assert_eq!(
@@ -154,6 +163,7 @@ mod tests {
             rate: 10,
             largest: None,
             seated: None,
+            context: None,
         };
         assert_eq!(
             any.pieces(1000, none).unwrap(),
@@ -169,6 +179,7 @@ mod tests {
             rate: 20,
             largest: Some(4.0),
             seated: None,
+            context: None,
         };
         let mut clip = vec![1.0f32; 200];
         // Quiet at 50..56 (its quietest sample 53) and at 120..126.
@@ -192,6 +203,7 @@ mod tests {
             rate: 20,
             largest: Some(10.0),
             seated: None,
+            context: None,
         };
         let clip = vec![0.5f32; 450];
         let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
@@ -206,6 +218,7 @@ mod tests {
             rate: 10,
             largest: Some(1200.0),
             seated: Some(1168.0),
+            context: None,
         };
         assert_eq!(span.limit(), Some(1168.0));
         let clip = vec![0.5f32; 12_000];
@@ -224,6 +237,29 @@ mod tests {
             ..span
         };
         assert_eq!(unstated.limit(), Some(1168.0));
+    }
+
+    #[test]
+    fn a_piece_is_the_least_of_the_release_the_seat_and_the_context() {
+        let span = |largest, seated, context| Span {
+            rate: 16_000,
+            largest,
+            seated,
+            context,
+        };
+        // qwen3_asr on an L40S: 1200 s released, 1168 seated, 272 within
+        // a 4096-token context.
+        assert_eq!(
+            span(Some(1200.0), Some(1168.0), Some(272.0)).limit(),
+            Some(272.0)
+        );
+        assert_eq!(
+            span(Some(30.0), Some(1168.0), Some(272.0)).limit(),
+            Some(30.0)
+        );
+        assert_eq!(span(None, Some(1168.0), Some(1500.0)).limit(), Some(1168.0));
+        assert_eq!(span(None, None, Some(272.0)).limit(), Some(272.0));
+        assert_eq!(span(None, None, None).limit(), None);
     }
 
     #[test]

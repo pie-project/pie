@@ -66,6 +66,23 @@ impl Transcriber {
         }
     }
 
+    /// The longest clip, in whole seconds, one pass hears and still fits
+    /// the engine's context (`model::max_sequence_tokens`) with its prompt
+    /// and the transcript it may write: a model that splices its audio
+    /// into its text's sequence; none for a decoder whose memory is a
+    /// stream of its own, or where the engine sets no context.
+    pub fn context_seconds(
+        &self,
+        context: &str,
+        language: Option<&str>,
+        max_tokens: Option<usize>,
+    ) -> Option<usize> {
+        match self {
+            Transcriber::Spliced(s) => s.context_seconds(context, language, max_tokens),
+            _ => None,
+        }
+    }
+
     /// Whether the model is told a language: a CTC head or a transducer
     /// hears what it hears.
     pub fn takes_language(&self) -> bool {
@@ -389,6 +406,41 @@ impl Spliced {
         Ok((heard, total))
     }
 
+    /// See [`Transcriber::context_seconds`]. A second's rows are left
+    /// spare for a clip's partial last chunk, and a slot past the
+    /// transcript, as [`Spliced::transcribe`] reserves it.
+    fn context_seconds(
+        &self,
+        context: &str,
+        language: Option<&str>,
+        max_tokens: Option<usize>,
+    ) -> Option<usize> {
+        let room = model::max_sequence_tokens() as usize;
+        if room == 0 {
+            return None;
+        }
+        let (head, tail) = self.frame(context, language);
+        let per_second = self
+            .meta
+            .audio
+            .audio_tokens(self.meta.audio.frames_a_second());
+        let cap = max_tokens.map_or(self.meta.transcribe.cap, crate::cap::Cap::Most);
+        Some(cap.seconds_within(room, head.len() + tail.len() + 1 + per_second, per_second))
+    }
+
+    /// The prompt's tokens before and after the clip's: the request's
+    /// `context` in the head, and the answer's opening where `language`
+    /// is said.
+    fn frame(&self, context: &str, language: Option<&str>) -> (Vec<u32>, Vec<u32>) {
+        let spelling = &self.meta.transcribe;
+        let head = model::encode(&spelling.head.replace("{context}", context));
+        let mut tail = spelling.tail.clone();
+        if let Some(name) = language {
+            tail.push_str(&spelling.answer.replace("{language}", name));
+        }
+        (head, model::encode(&tail))
+    }
+
     /// The transcript of `clip`. `language` is the name the model gives
     /// it, where the request says it; `context` the request's prompt. Each
     /// piece of the transcript goes to `on_text` as it is written.
@@ -404,12 +456,7 @@ impl Spliced {
         let pipe = Pipeline::new();
         let (heard, audio_tokens) = self.hear(clip, &pipe).await?;
 
-        let head = model::encode(&spelling.head.replace("{context}", context));
-        let mut tail = spelling.tail.clone();
-        if let Some(name) = language {
-            tail.push_str(&spelling.answer.replace("{language}", name));
-        }
-        let tail = model::encode(&tail);
+        let (head, tail) = self.frame(context, language);
         let n = (head.len() + audio_tokens + tail.len()) as u32;
         let most = sampling
             .max_tokens
