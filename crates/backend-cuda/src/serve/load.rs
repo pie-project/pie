@@ -2095,6 +2095,23 @@ impl Shell {
                 "pre-warmed and ABI-verified size-walk lazy kernels via chunked batch JIT"
             );
         }
+        // Which cuBLASLt algorithms sum in the skinny skeleton's order on
+        // this device, at each dense product the walk fired, at its rows:
+        // found before any body is armed, only those rival it there.
+        #[cfg(feature = "cuda")]
+        {
+            let started = std::time::Instant::now();
+            let checked =
+                crate::kernels_cuda::linear::gemm::cublas::order_check(shell.device.ctx())?;
+            tracing::info!(
+                "cuBLASLt algorithms {:?} land the skinny skeleton's bits at the {} dense \
+                 products the bodies fire, and rival it there ({} runs, checked in {:.1} s)",
+                checked.kept,
+                checked.products,
+                checked.runs,
+                started.elapsed().as_secs_f64()
+            );
+        }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
         let workspace = placed.as_ref().map_or(0, |placed| {
             crate::kernels_cuda::jit::Slabs::placed_bytes(placed) as u64

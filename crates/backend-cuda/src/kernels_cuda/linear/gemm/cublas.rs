@@ -14,7 +14,7 @@
 //! algorithm with it, else the product then its epilogue on the row
 //! skeleton.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -39,6 +39,11 @@ use crate::kernels_cuda::linear::skeleton::{
 /// product and tiles its rows tighter than cuBLASLt would ([`skinny_rows`]).
 /// `None` where none does: the product runs on cuBLASLt.
 fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option<Skeleton> {
+    note_order_shape(
+        m,
+        n.saturating_mul(i32::try_from(epi.parts()).unwrap_or(1)),
+        k,
+    );
     let tuning = ctx.tuning();
     // At 12..=16 rows a 16-row `mma.sync` tile (`Skeleton::Skinny`) is >=75%
     // full; once the bank has enough 64-column tiles to occupy at least half
@@ -98,7 +103,7 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
                     clear_lt_pick(rows, cols, depth);
                     Some(Skeleton::Skinny)
                 }
-                Serves::Lt(heuristic) => {
+                Serves::Lt(heuristic, _) => {
                     lay_lt_pick(rows, cols, depth, heuristic);
                     None
                 }
@@ -1058,24 +1063,333 @@ fn build_lt_plan(
         workspace_bytes,
         plan.op_desc,
         &plan,
+        (n, k),
     )?];
     Some(plan)
 }
 
 /// cuBLASLt's first heuristic algorithm for the product `op_desc` states
 /// (the plain product, or one with its epilogue set) over `plan`'s layouts,
-/// within `workspace_bytes`, a K split's partials summed in f32: its own
-/// ranking, deterministic for the shape, the epilogue, the workspace and the
-/// library. `None` where it offers none.
+/// within `workspace_bytes`, a K split's partials summed in f32, of those
+/// that sum in the tensor cores' order ([`tensor_order`]): its own ranking,
+/// deterministic for the shape, the epilogue, the workspace and the
+/// library. Its first of any order where it ranks none of that one among
+/// its first [`ORDER_SEARCH`]; `None` where it offers none.
 fn first_heuristic(
     lt_handle: lt::cublasLtHandle_t,
     workspace_bytes: usize,
     op_desc: lt::cublasLtMatmulDesc_t,
     plan: &LtPlan,
+    (n, k): (i32, i32),
 ) -> Option<lt::cublasLtMatmulHeuristicResult_t> {
-    heuristics(lt_handle, workspace_bytes, op_desc, plan, 1)?
-        .into_iter()
-        .next()
+    let ranked = heuristics(lt_handle, workspace_bytes, op_desc, plan, ORDER_SEARCH)?;
+    ranked
+        .iter()
+        .find(|h| tensor_order(&h.algo, n, k))
+        .or_else(|| ranked.first())
+        .copied()
+}
+
+/// How far down cuBLASLt's ranking a product looks for an algorithm that
+/// sums in the tensor cores' order.
+const ORDER_SEARCH: usize = 16;
+
+/// The cuBLASLt algorithms (`CUBLASLT_ALGO_CONFIG_ID`) that may sum K in
+/// the tensor cores' order, unsplit: each output's K steps in turn through
+/// the `mma` tiles, as the skinny skeleton sums them, so a row lands the
+/// same bits whatever the rows beside it and whatever tile serves it. On
+/// sm89 these landed the skinny skeleton's bits over twenty products, 2 to
+/// 8192 rows, where others sum in orders of their own (id 31 at every shape
+/// it was ranked, id 30 at some, id 13 at one row, and any split of K); yet
+/// id 5 lands other bits there at some products and not at others. Another
+/// device or library may tile them otherwise too, so each is only taken as
+/// the tensor cores' at a product once [`order_check`] has found it landing
+/// those bits there on this device.
+const TENSOR_ORDER_IDS: &[u32] = &[5, 6, 21];
+
+/// The id of [`TENSOR_ORDER_IDS`] `algo` runs, K unsplit; `None` for any
+/// other algorithm.
+fn claimed_order(algo: &lt::cublasLtMatmulAlgo_t) -> Option<u32> {
+    use lt::cublasLtMatmulAlgoConfigAttributes_t as A;
+    algo_config(algo, A::CUBLASLT_ALGO_CONFIG_ID)
+        .filter(|id| TENSOR_ORDER_IDS.contains(id))
+        .filter(|_| {
+            algo_config(algo, A::CUBLASLT_ALGO_CONFIG_SPLITK_NUM).is_some_and(|split| split <= 1)
+        })
+}
+
+/// The ids of [`TENSOR_ORDER_IDS`] each device's [`order_check`] found
+/// summing in the tensor cores' order, by device, and for each product (its
+/// columns and depth) those it ran there; a device or product unchecked
+/// holds none.
+fn ordered_ids() -> &'static Mutex<HashMap<i32, Ordered>> {
+    static IDS: OnceLock<Mutex<HashMap<i32, Ordered>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// What [`order_check`] found on a device: by a product's columns and
+/// depth, the ids of [`TENSOR_ORDER_IDS`] that landed the skinny
+/// skeleton's bits there and nowhere missed them.
+type Ordered = BTreeMap<(i32, i32), Vec<u32>>;
+
+/// Whether `algo` sums K in the tensor cores' order for a product of `n`
+/// columns and `k` deep, the order the skinny skeleton sums in: one of
+/// [`TENSOR_ORDER_IDS`], K unsplit, that this device's [`order_check`]
+/// ran at that product and kept. Before the check, and at a product it did
+/// not run, none does.
+fn tensor_order(algo: &lt::cublasLtMatmulAlgo_t, n: i32, k: i32) -> bool {
+    claimed_order(algo).is_some_and(|id| {
+        ordered_ids()
+            .lock()
+            .expect("lock poisoned")
+            .get(&current_device())
+            .and_then(|ordered| ordered.get(&(n, k)))
+            .is_some_and(|ids| ids.contains(&id))
+    })
+}
+
+/// The dense bf16 products a load's size-only walk fires (`streamed`), by
+/// their rows, columns and depth, for [`order_check`]: the bodies' own,
+/// at the rows the lattice fires them.
+fn note_order_shape(m: i32, n: i32, k: i32) {
+    if m > 0 && n > 0 && k > 0 && crate::kernels_cuda::sizing::active() {
+        with_device(|device| {
+            device.fired.insert((n, k, m));
+        });
+    }
+}
+
+/// The ids of [`TENSOR_ORDER_IDS`] that sum in the tensor cores' order, by
+/// product, from what [`order_check`] saw (each run's product, id, and
+/// whether its rows landed the skinny skeleton's bits). An id that missed
+/// at any product is kept at none: its order is cuBLASLt's own, stated
+/// nowhere. One that never did is kept at each product it ran at, and only
+/// there.
+fn kept_ids(seen: &[((i32, i32), u32, bool)]) -> Ordered {
+    let missed: Vec<u32> = seen
+        .iter()
+        .filter(|&&(_, _, alike)| !alike)
+        .map(|&(_, id, _)| id)
+        .collect();
+    let mut kept = Ordered::new();
+    for &(product, id, _) in seen {
+        let ids: &mut Vec<u32> = kept.entry(product).or_default();
+        if !missed.contains(&id) && !ids.contains(&id) {
+            ids.push(id);
+            ids.sort_unstable();
+        }
+    }
+    kept
+}
+
+/// The load's check of which cuBLASLt algorithms sum in the tensor cores'
+/// order on this device, over the dense products its size-only walk fired
+/// (`note_order_shape`), before any is armed: [`order_check_over`].
+///
+/// # Errors
+///
+/// As [`order_check_over`].
+pub(crate) fn order_check(ctx: &Ctx) -> Result<OrderChecked, Error> {
+    let fired: Vec<(i32, i32, i32)> =
+        with_device(|device| std::mem::take(&mut device.fired).into_iter().collect());
+    order_check_over(ctx, &fired)
+}
+
+/// What [`order_check`] found: the ids kept anywhere, the products checked
+/// and the runs it made.
+#[derive(Debug)]
+pub(crate) struct OrderChecked {
+    pub kept: Vec<u32>,
+    pub products: usize,
+    pub runs: usize,
+}
+
+/// Each of `fired` (columns, depth, rows): every algorithm of
+/// [`TENSOR_ORDER_IDS`] cuBLASLt ranks for it, K unsplit, runs the product
+/// over a drawn weight and activation, and its first and last rows are held
+/// to the skinny skeleton's of that row alone. An id that lands them
+/// everywhere it ran rivals the skinny skeleton at the products it ran at
+/// ([`kept_ids`]); one that misses anywhere is opaque everywhere, so a time
+/// never chooses between two orders on a device or library that tiles an
+/// id otherwise. A product the skinny skeleton does not serve a row of, or
+/// whose operands cannot be laid, is not checked: no id rivals it there.
+/// The plans laid before it are dropped.
+///
+/// # Errors
+///
+/// A product the skinny skeleton does not run.
+pub(crate) fn order_check_over(
+    ctx: &Ctx,
+    fired: &[(i32, i32, i32)],
+) -> Result<OrderChecked, Error> {
+    const OP: &str = "linear.order_check";
+    let at = current_device();
+    let tuning = ctx.tuning();
+    let bound = with_device(|device| {
+        device.configure((tuning.gemm_workspace_mb() as usize) << 20);
+        device
+            .lt
+            .ensure()
+            .then_some((device.lt.handle, device.lt.workspace_bytes))
+    });
+    let mut by_product: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+    for &(n, k, m) in fired {
+        by_product.entry((n, k)).or_default().push(m);
+    }
+    let mut seen = Vec::new();
+    let mut runs = 0;
+    if let Some((handle, want)) = bound
+        && let Ok(ws) = crate::device::Buffer::zeroed_apart(want.max(1))
+    {
+        for (&(n, k), rows) in &mut by_product {
+            rows.sort_unstable();
+            rows.dedup();
+            let most = rows.last().copied().unwrap_or(1);
+            if !Skeleton::Skinny.covers(Epilogue::store(), 1, n, k, &tuning) {
+                continue;
+            }
+            let (nu, ku, mu) = (n as usize, k as usize, most as usize);
+            let (Ok(act), Ok(w), Ok(y), Ok(alone)) = (
+                order_drawn(mu * ku, 2.0),
+                order_drawn(nu * ku, 0.05),
+                crate::device::Buffer::zeroed_apart(mu * nu * 2),
+                crate::device::Buffer::zeroed_apart(nu * 2),
+            ) else {
+                continue;
+            };
+            let fault = |what: &str, e: crate::error::Fault| refuse(OP, format!("{what}: {e}"));
+            let row_bytes = |b: &crate::device::Buffer, row: usize| -> Result<Vec<u8>, Error> {
+                crate::device::ctx::sync(ctx.stream()).map_err(|e| fault("the product", e))?;
+                let mut held = vec![0u8; nu * 2];
+                b.read((row * nu * 2) as u64, &mut held)
+                    .map_err(|e| fault("the product", e))?;
+                Ok(held)
+            };
+            for &m in rows.iter() {
+                let Some(plan) = build_lt_plan(handle, want, m, n, k) else {
+                    continue;
+                };
+                let ranked =
+                    heuristics(handle, want, plan.op_desc, &plan, ORDER_SEARCH).unwrap_or_default();
+                for heuristic in ranked {
+                    let Some(id) = claimed_order(&heuristic.algo) else {
+                        continue;
+                    };
+                    let call = Call {
+                        act: act.ptr(),
+                        w: w.ptr(),
+                        y: y.ptr(),
+                        m,
+                        n,
+                        k,
+                    };
+                    let status = run_lt(
+                        handle,
+                        &plan,
+                        &heuristic.algo,
+                        ctx.stream(),
+                        call,
+                        ws.ptr() as *mut c_void,
+                        want,
+                    );
+                    if status != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                        clear_error();
+                        continue;
+                    }
+                    runs += 1;
+                    let mut alike = true;
+                    for row in [0, m as usize - 1] {
+                        let beside = row_bytes(&y, row)?;
+                        let one = act.ptr() + (row * ku * 2) as u64;
+                        Skeleton::Skinny.fire(
+                            ctx,
+                            Epilogue::store(),
+                            w.ptr(),
+                            one,
+                            &[],
+                            &[alone.ptr()],
+                            None,
+                            1,
+                            n,
+                            k,
+                        )?;
+                        alike &= row_bytes(&alone, 0)? == beside;
+                    }
+                    seen.push(((n, k), id, alike));
+                }
+            }
+        }
+    }
+    let kept = kept_ids(&seen);
+    let mut anywhere: Vec<u32> = kept.values().flatten().copied().collect();
+    anywhere.sort_unstable();
+    anywhere.dedup();
+    let products = by_product.len();
+    ordered_ids()
+        .lock()
+        .expect("lock poisoned")
+        .insert(at, kept);
+    // What was planned before chose its algorithms without the check.
+    with_device(|device| {
+        device.plans.clear();
+        device.epilogues.clear();
+        device.lt_picks.clear();
+        device.tiles.clear();
+        device.listed.clear();
+    });
+    Ok(OrderChecked {
+        kept: anywhere,
+        products,
+        runs,
+    })
+}
+
+/// `count` bf16 values a few `scale`s wide on the device, each its own
+/// within a stretch far longer than any row: [`order_check`]'s operands,
+/// drawn once a stretch and laid end to end.
+fn order_drawn(count: usize, scale: f32) -> Result<crate::device::Buffer, crate::error::Fault> {
+    const STRETCH: usize = 1_000_003;
+    let mut buffer = crate::device::Buffer::zeroed_apart(count * 2)?;
+    let drawn: Vec<u8> = (0..STRETCH.min(count))
+        .flat_map(|at| {
+            let unit = ((at.wrapping_mul(2_654_435_761) >> 7) % 2001) as f32 / 1000.0;
+            ((((unit - 1.0) * scale).to_bits() >> 16) as u16).to_le_bytes()
+        })
+        .collect();
+    let mut from = 0;
+    while from < count {
+        let take = STRETCH.min(count - from);
+        buffer.write((from * 2) as u64, &drawn[..take * 2])?;
+        from += take;
+    }
+    Ok(buffer)
+}
+
+/// One of `algo`'s config words (each a u32 or an enum of one); `None`
+/// where cuBLASLt answers none.
+fn algo_config(
+    algo: &lt::cublasLtMatmulAlgo_t,
+    attribute: lt::cublasLtMatmulAlgoConfigAttributes_t,
+) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut written: usize = 0;
+    // SAFETY: `algo` is an algorithm cuBLASLt returned; `value` is a u32
+    // local of the size passed and `written` a local.
+    let asked = unsafe {
+        lt::cublasLtMatmulAlgoConfigGetAttribute(
+            std::ptr::from_ref(algo),
+            attribute,
+            std::ptr::from_mut(&mut value).cast(),
+            std::mem::size_of::<u32>(),
+            &raw mut written,
+        )
+    };
+    if asked == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        Some(value)
+    } else {
+        clear_error();
+        None
+    }
 }
 
 /// cuBLASLt's first `count` heuristic algorithms for the product, in its own
@@ -1306,10 +1620,9 @@ fn run_lt_epilogue(
         ws_bytes,
     );
     let Some(algo) = with_device(|device| {
-        *device
-            .epilogues
-            .entry(key)
-            .or_insert_with(|| first_heuristic(lt_handle, ws_bytes, desc.0, plan).map(|h| h.algo))
+        *device.epilogues.entry(key).or_insert_with(|| {
+            first_heuristic(lt_handle, ws_bytes, desc.0, plan, (call.n, call.k)).map(|h| h.algo)
+        })
     }) else {
         clear_error();
         return Ok(false);
@@ -1377,6 +1690,9 @@ struct Device {
     /// Whether cuBLASLt plans a product of the shape (`plans`): a walk
     /// asks it of the row counts its fires may launch at.
     planned: HashMap<(i32, i32, i32), bool>,
+    /// The dense products a size-only walk fired, by their columns, depth
+    /// and rows, for [`order_check`] ([`note_order_shape`]).
+    fired: BTreeSet<(i32, i32, i32)>,
 }
 
 /// An epilogue as the heuristic cache keys it.
@@ -1403,6 +1719,7 @@ fn with_device<R>(f: impl FnOnce(&mut Device) -> R) -> R {
                 tiles: HashMap::new(),
                 listed: HashMap::new(),
                 planned: HashMap::new(),
+                fired: BTreeSet::new(),
             }))
         }))
     };
@@ -1528,29 +1845,7 @@ pub fn tile(tuning: &crate::kernels_cuda::tuning::Tuning, m: u32, n: u32, k: u32
 }
 
 fn tile_of_heuristic(first: &lt::cublasLtMatmulHeuristicResult_t) -> Option<Tile> {
-    let algo = &first.algo;
-    let config = |attribute| -> Option<u32> {
-        let mut value: u32 = 0;
-        let mut written: usize = 0;
-        // SAFETY: `algo` is an algorithm cuBLASLt returned; `value` is a
-        // u32 local of the size passed (each attribute asked is a u32 or
-        // an enum of one) and `written` a local.
-        let asked = unsafe {
-            lt::cublasLtMatmulAlgoConfigGetAttribute(
-                std::ptr::from_ref(algo),
-                attribute,
-                std::ptr::from_mut(&mut value).cast(),
-                std::mem::size_of::<u32>(),
-                &raw mut written,
-            )
-        };
-        if asked == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-            Some(value)
-        } else {
-            clear_error();
-            None
-        }
-    };
+    let config = |attribute| algo_config(&first.algo, attribute);
     let id = config(lt::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_TILE_ID)?;
     // `cublasLtMatmulTile_t` is `repr(u32)` over 0 to its END, every value
     // between a variant, so an id below END is one; its name spells the tile.
@@ -1584,20 +1879,28 @@ const LT_CANDIDATES: usize = 2;
 #[derive(Clone, Copy)]
 enum Serves {
     Skinny,
-    Lt(lt::cublasLtMatmulHeuristicResult_t),
+    /// A cuBLASLt algorithm, and whether it sums in the tensor cores' order
+    /// at the product ([`tensor_order`]).
+    Lt(lt::cublasLtMatmulHeuristicResult_t, bool),
 }
 
 impl Serves {
-    /// The order it sums K in: the skinny skeleton's own; a cuBLASLt
-    /// algorithm's is cuBLASLt's, stated nowhere.
+    /// The order it sums K in: the skinny skeleton's, the tensor cores';
+    /// a cuBLASLt algorithm's the same where it is one of theirs
+    /// ([`tensor_order`]), else cuBLASLt's own, stated nowhere.
     fn reduction(&self) -> crate::kernels_cuda::linear::routes::Reduction {
         use crate::kernels_cuda::linear::routes::Reduction;
         match self {
-            Serves::Skinny => Reduction::Stated("skinny"),
-            Serves::Lt(_) => Reduction::Opaque,
+            Serves::Skinny => Reduction::Stated(TENSOR_CORES),
+            Serves::Lt(_, true) => Reduction::Stated(TENSOR_CORES),
+            Serves::Lt(_, false) => Reduction::Opaque,
         }
     }
 }
+
+/// The order the skinny skeleton and cuBLASLt's tensor-core algorithms sum
+/// K in, as a candidate states it.
+const TENSOR_CORES: &str = "tensor cores";
 
 /// One kernel that can serve a decode product, under its code.
 #[derive(Clone, Copy)]
@@ -1664,25 +1967,7 @@ fn algo_words(algo: &lt::cublasLtMatmulAlgo_t) -> String {
         A::CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID,
         A::CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID,
     ] {
-        let mut value: u32 = 0;
-        let mut written: usize = 0;
-        // SAFETY: `algo` is an algorithm cuBLASLt returned; `value` and
-        // `written` are locals of the sizes passed.
-        let asked = unsafe {
-            lt::cublasLtMatmulAlgoConfigGetAttribute(
-                std::ptr::from_ref(algo),
-                attribute,
-                std::ptr::from_mut(&mut value).cast(),
-                std::mem::size_of::<u32>(),
-                &raw mut written,
-            )
-        };
-        if asked == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-            words.push(value.to_string());
-        } else {
-            clear_error();
-            words.push("-".to_owned());
-        }
+        words.push(algo_config(algo, attribute).map_or_else(|| "-".to_owned(), |v| v.to_string()));
     }
     words.join(".")
 }
@@ -1708,14 +1993,25 @@ fn candidates(
             && let Some(plan) =
                 build_lt_plan(device.lt.handle, device.lt.workspace_bytes, mi, ni, ki)
         {
-            lts = heuristics(
+            // cuBLASLt's first algorithms that sum in the tensor cores'
+            // order, else its first of any.
+            let ranked = heuristics(
                 device.lt.handle,
                 device.lt.workspace_bytes,
                 plan.op_desc,
                 &plan,
-                LT_CANDIDATES,
+                ORDER_SEARCH,
             )
             .unwrap_or_default();
+            lts = ranked
+                .iter()
+                .filter(|h| tensor_order(&h.algo, ni, ki))
+                .take(LT_CANDIDATES)
+                .copied()
+                .collect();
+            if lts.is_empty() {
+                lts.extend(ranked.first().copied());
+            }
         }
         let skinny = Candidate {
             code: skinny_code(),
@@ -1728,7 +2024,12 @@ fn candidates(
                     platform(),
                     &format!("cublaslt {}", algo_words(&heuristic.algo)),
                 ),
-                serves: Serves::Lt(heuristic),
+                serves: Serves::Lt(
+                    heuristic,
+                    i32::try_from(n).is_ok_and(|n| {
+                        i32::try_from(k).is_ok_and(|k| tensor_order(&heuristic.algo, n, k))
+                    }),
+                ),
             })
             .collect();
         let mut listed = Vec::with_capacity(lt.len() + 1);
@@ -1786,6 +2087,153 @@ fn clear_lt_pick(m: u32, n: u32, k: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cuBLASLt's pick for a plain product sums in the tensor cores' order
+    /// wherever it ranks one the order check kept there, and each row of it
+    /// lands the skinny skeleton's bits, at the shapes and rows where
+    /// cuBLASLt ranks an algorithm of another order among its first (id 31
+    /// at 512 rows of a 7B model's down, 64 of its fused projection, 128 and
+    /// 512 of others'). A product where it ranks none runs on its first.
+    #[test]
+    fn a_product_never_runs_on_a_cublaslt_algorithm_of_another_order() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let device = crate::device::Context::bind(0, None).expect("bind cuda device 0");
+        let ctx = device.ctx();
+        let tuning = ctx.tuning();
+        let products = [
+            (4096, 14_336, 512),
+            (6144, 4096, 64),
+            (2560, 4096, 128),
+            (896, 4864, 512),
+            (2560, 9728, 512),
+            (4096, 1024, 512),
+        ];
+        let checked = order_check_over(ctx, &products).expect("the order check runs");
+        assert!(
+            !checked.kept.is_empty(),
+            "the order check keeps an id of {TENSOR_ORDER_IDS:?} on this device"
+        );
+        let (handle, want) = with_device(|d| {
+            d.configure((tuning.gemm_workspace_mb() as usize) << 20);
+            assert!(d.lt.ensure(), "cuBLASLt binds");
+            (d.lt.handle, d.lt.workspace_bytes)
+        });
+        let ws = crate::device::Buffer::zeroed_apart(want.max(1)).expect("workspace");
+        let mut ordered = 0;
+        for (n, k, m) in products {
+            let (nu, ku, mu) = (n as usize, k as usize, m as usize);
+            let fill = |count: usize, scale: f32| -> Vec<u8> {
+                (0..count)
+                    .flat_map(|at| {
+                        let unit = ((at.wrapping_mul(2_654_435_761) >> 7) % 2001) as f32 / 1000.0;
+                        ((((unit - 1.0) * scale).to_bits() >> 16) as u16).to_le_bytes()
+                    })
+                    .collect()
+            };
+            let mut act = crate::device::Buffer::zeroed_apart(mu * ku * 2).expect("activation");
+            act.write(0, &fill(mu * ku, 2.0)).expect("activation");
+            let mut w = crate::device::Buffer::zeroed_apart(nu * ku * 2).expect("weight");
+            w.write(0, &fill(nu * ku, 0.05)).expect("weight");
+            let y = crate::device::Buffer::zeroed_apart(mu * nu * 2).expect("product");
+            let row = |b: &crate::device::Buffer| -> Vec<u8> {
+                device.synchronize().expect("sync");
+                let mut held = vec![0u8; nu * 2];
+                b.read(0, &mut held).expect("read");
+                held
+            };
+            Skeleton::Skinny
+                .fire(
+                    ctx,
+                    Epilogue::store(),
+                    w.ptr(),
+                    act.ptr(),
+                    &[],
+                    &[y.ptr()],
+                    None,
+                    1,
+                    n,
+                    k,
+                )
+                .expect("skinny");
+            let alone = row(&y);
+            let plan = build_lt_plan(handle, want, m, n, k).expect("cuBLASLt plans the product");
+            let picked = plan
+                .heuristics
+                .first()
+                .expect("cuBLASLt ranks an algorithm");
+            let ranks_kept = heuristics(handle, want, plan.op_desc, &plan, ORDER_SEARCH)
+                .unwrap_or_default()
+                .iter()
+                .any(|h| tensor_order(&h.algo, n, k));
+            assert_eq!(
+                tensor_order(&picked.algo, n, k),
+                ranks_kept,
+                "{n} x {k} at {m} rows picks {}",
+                algo_words(&picked.algo)
+            );
+            if !ranks_kept {
+                continue;
+            }
+            ordered += 1;
+            let call = Call {
+                act: act.ptr(),
+                w: w.ptr(),
+                y: y.ptr(),
+                m,
+                n,
+                k,
+            };
+            let status = run_lt(
+                handle,
+                &plan,
+                &picked.algo,
+                ctx.stream(),
+                call,
+                ws.ptr() as *mut c_void,
+                want,
+            );
+            assert_eq!(status, lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS);
+            assert!(
+                row(&y) == alone,
+                "{n} x {k} at {m} rows on {} lands row 0 other than the skinny skeleton alone",
+                algo_words(&picked.algo)
+            );
+        }
+        assert!(ordered > 0, "some product runs on a kept algorithm");
+    }
+
+    /// An id the order check saw land other bits than the skinny
+    /// skeleton's at any product is demoted to cuBLASLt's own order at
+    /// every product; one that never missed rivals it only at the products
+    /// it ran at.
+    #[test]
+    fn an_algorithm_that_misses_the_skinny_bits_once_is_demoted() {
+        let (qkv, down) = ((2048, 1024), (1024, 3072));
+        let kept = kept_ids(&[
+            (qkv, 5, true),
+            (qkv, 6, true),
+            (down, 6, true),
+            (down, 21, true),
+        ]);
+        assert_eq!(kept[&qkv], vec![5, 6], "an id is kept where it ran");
+        assert_eq!(kept[&down], vec![6, 21], "and only there");
+        let kept = kept_ids(&[
+            (qkv, 5, true),
+            (qkv, 6, true),
+            (down, 5, false),
+            (down, 6, true),
+        ]);
+        assert_eq!(
+            kept[&qkv],
+            vec![6],
+            "a miss at one product demotes it at all"
+        );
+        assert_eq!(kept[&down], vec![6]);
+        assert!(kept_ids(&[]).is_empty());
+    }
 
     /// A walk lays the unfused leg's products where a fire of fewer rows
     /// than its own may fall to that leg, whatever leg the walk takes, and
@@ -1919,7 +2367,7 @@ mod tests {
         let before_skinny = skinny_rows(&tuning, m, n, k);
         let listed = candidates(&tuning, m, n, k, before_skinny.is_some());
         for cand in listed.iter() {
-            if let Serves::Lt(heuristic) = cand.serves {
+            if let Serves::Lt(heuristic, _) = cand.serves {
                 lay_lt_pick(m, n, k, heuristic);
                 assert_eq!(
                     tile(&tuning, m, n, k),
