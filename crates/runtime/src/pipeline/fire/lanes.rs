@@ -360,12 +360,13 @@ pub(super) fn trace_channel_wait(waiting_on_reader: bool, waiting_on_fire: bool)
 }
 
 /// The process is about to wait on its pipeline's oldest fire: its lane
-/// tells the scheduler so ([`PendingOp::tell_awaited`]).
-pub(crate) fn tell_front_awaited(fires: Option<&PendingFires>) {
+/// tells the scheduler so ([`PendingOp::tell_awaited`]), `suspended` where
+/// its whole guest waits with it (a blocking read).
+pub(crate) fn tell_front_awaited(fires: Option<&PendingFires>, suspended: bool) {
     if let Some(fires) = fires
         && let Some(front) = fires.lock().unwrap().front()
     {
-        front.tell_awaited();
+        front.tell_awaited(suspended);
     }
 }
 
