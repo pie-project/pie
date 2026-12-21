@@ -11,10 +11,10 @@
 # (`audio`), the latter two always at the compute dtype.
 
 load("./lib/attn.poem", "attend")
-load("./lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "residual_add", "sinusoid")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
+load("./lib/norm.poem", "rmsnorm_gated", rms_unit = "rmsnorm")
 load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
@@ -137,17 +137,24 @@ def decoder_layer(l, c):
 
     return module(s, forward)
 
+# A stream's audio latent into the trunk's width (the release's
+# `AudioProjector`: `fc2(norm(fc1(x)))`).
 def audio_proj(latent_dim, hidden, eps):
     s = struct(
         fc1 = linear(latent_dim, hidden, bias = True, group = "audio"),
-        fc2 = linear(hidden, hidden, bias = True, group = "audio"),
         norm = rmsnorm(hidden, eps = eps),
+        fc2 = linear(hidden, hidden, bias = True, group = "audio"),
     )
 
     def forward(s, x):
-        return s.norm(s.fc2(ops.elemwise.silu(s.fc1(x))))
+        return s.fc2(s.norm(s.fc1(x)))
 
     return module(s, forward)
+
+def adaln(x, shift, scale):
+    """`x · (1 + scale) + shift`, in f32."""
+    xf = x.cast(dtype.f32)
+    return (xf * (scale.cast(dtype.f32) + fill_like(xf, 1.0)) + shift.cast(dtype.f32)).cast(x.dtype)
 
 def time_embed(dim):
     s = struct(
@@ -167,54 +174,76 @@ def flow_head_layer(dim, inter, eps):
         ffn = swiglu(dim, inter, group = "audio"),
     )
 
-    def forward(s, x, cond, lanes):
-        ss, gate = ops.gather.split_cols(s.ada(ops.elemwise.silu(cond)), 2 * dim)
-        h = modulate(s.norm(x), ss, lanes, "scale_shift")
-        return gated_residual_add(x, gate, s.ffn(h), lanes)
+    def forward(s, x, c):
+        shift, scale, gate = ops.gather.split_cols(s.ada(c), [dim, dim, dim])
+        return gated_residual_add(x, gate, s.ffn(adaln(s.norm(x), shift, scale)), None)
 
     return module(s, forward)
 
+# The audio half of a frame: the streams' projections into the trunk
+# (`user_proj`, `model_proj`, each over a latent in the release's normalized
+# space, `(raw + bias) · scale`) and the MeanFlow head (the release's
+# `MeanFlowHead.sample`, its one step): of the trunk's normed hidden, a
+# draw of noise and the guidance scale, the next frame's raw latent.
 def flow_head(c):
     a = c.audio
     dim = c.hidden
     s = struct(
         user_proj = audio_proj(a.latent_dim, dim, c.eps),
         model_proj = audio_proj(a.latent_dim, dim, c.eps),
+        latent_scale = weight([a.latent_dim], dtype.f32),
+        latent_bias = weight([a.latent_dim], dtype.f32),
         latent_proj = linear(a.latent_dim, dim, group = "audio"),
         cond_proj = linear(dim, dim, group = "audio"),
         t_embed = time_embed(dim),
         dt_embed = time_embed(dim),
         h_embed = time_embed(dim),
         omega_embed = time_embed(dim),
-        layers = [flow_head_layer(dim, a.head_inter, c.eps) for _ in range(a.head_layers)],
+        layers = [flow_head_layer(dim, a.head_inter, a.head_eps) for _ in range(a.head_layers)],
         final_ada = linear(dim, 2 * dim, group = "audio"),
         final_proj = linear(dim, a.latent_dim, group = "audio"),
     )
 
-    def forward(s, proj_arm, head_arm):
-        u_lat = proj_arm.input("user_latent", dtype.bf16, "row", a.latent_dim)
-        m_lat = proj_arm.input("model_latent", dtype.bf16, "row", a.latent_dim)
-        output("audio_embed", residual_add(s.user_proj(u_lat), s.model_proj(m_lat)))
+    def scaled(s, raw):
+        return ((raw + s.latent_bias) * s.latent_scale).cast(dtype.bf16)
 
-        lanes = head_arm.request_of_token()
-        x = s.latent_proj(head_arm.input("noisy_latent", dtype.bf16, "row", a.latent_dim))
-        cond = s.cond_proj(head_arm.input("lm_hidden", dtype.bf16, "row", dim))
-        t = s.t_embed(head_arm.input("t", dtype.f32, "lane", 1))
-        dt = s.dt_embed(head_arm.input("dt", dtype.f32, "lane", 1))
-        hv = s.h_embed(head_arm.input("h", dtype.f32, "lane", 1))
-        om = s.omega_embed(head_arm.input("omega", dtype.f32, "lane", 1))
-        c_all = residual_add(cond, ops.gather.rows(residual_add(residual_add(t, dt), residual_add(hv, om)), lanes))
+    def project(s, arm, y):
+        """`y` (each row's token embedding) plus its streams' latents
+        projected, the model's then the user's, a stream's nothing where its
+        mask (`1` or `0` a row) says it carries none."""
+        for proj, name in [(s.model_proj, "model"), (s.user_proj, "user")]:
+            raw = arm.input(name + "_latent", dtype.f32, "row", a.latent_dim)
+            mask = arm.input(name + "_mask", dtype.f32, "row", 1)
+            y = residual_add((proj(scaled(s, raw)).cast(dtype.f32) * mask).cast(dtype.bf16), y)
+        return y
+
+    def sample(s, arm):
+        z = arm.input("noise", dtype.bf16, "row", a.latent_dim)
+        g = arm.input("guidance", dtype.f32, "row", 1)
+        cond = s.cond_proj(arm.input("lm_hidden", dtype.bf16, "row", dim))
+        # One step from noise (`t = 0`) over the whole interval (`h = 1`).
+        e = residual_add(
+            residual_add(s.t_embed(fill_like(g, 0.0)), s.dt_embed(fill_like(g, a.head_interval))),
+            residual_add(s.h_embed(fill_like(g, 1.0)), s.omega_embed(fill_like(g, 1.0) - fill_like(g, 1.0) / g)),
+        )
+        c_all = ops.elemwise.silu(residual_add(cond, e))
+        x = s.latent_proj(z)
         for layer in s.layers:
-            x = layer(x, c_all, lanes)
-        f_ss = s.final_ada(ops.elemwise.silu(c_all))
-        output("velocity", s.final_proj(modulate(layernorm_no_scale(x, c.eps), f_ss, lanes, "scale_shift")))
+            x = layer(x, c_all)
+        shift, scale = ops.gather.split_cols(s.final_ada(c_all), [dim, dim])
+        v = s.final_proj(adaln(rms_unit(x, None, a.head_eps), shift, scale))
+        z = z.cast(dtype.f32) + v.cast(dtype.f32)
+        output("latent", z / s.latent_scale - s.latent_bias)
+
+    def forward(s, arm, y = None):
+        return sample(s, arm) if y == None else project(s, arm, y)
 
     return module(s, forward)
 
 def convnext_block(dim, eps):
     shape_dw = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
     s = struct(
-        conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
+        conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, dim)),
         norm = rmsnorm(dim, eps = eps),
         gamma = weight([dim], dtype.bf16),
         ffn_norm = rmsnorm(dim, eps = eps),
@@ -231,27 +260,34 @@ def convnext_block(dim, eps):
 
     return module(s, forward)
 
-# The codec's causal stacks over time (the grid's t axis), whole clips from a
-# zero state: each conv reads only the past, an upsample a causal transposed
-# conv of kernel `2 * stride`.
+def tail(frames, ch):
+    """A causal conv's left context: the last `frames` rows of its input,
+    carried from one fire of a stream to the next (none at its start)."""
+    return state([frames, ch], dtype.bf16)
+
+# The codec's causal stacks over time (the grid's t axis): each conv reads
+# only the past, an upsample a causal transposed conv of kernel `2 *
+# stride`. Each conv carries its left context across fires (`tail`), so a
+# stream coded a frame a fire is coded as it is whole, as the release's
+# `CodecStream` codes it; a fire with no state behind it starts from zero.
 def audio_codec(c):
     a = c.audio
     shape7 = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
     dec_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
-    dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, dtype.bf16, bias = dtype.f32, causal = True) for i, st in enumerate(a.strides)]
+    dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, dtype.bf16, bias = dtype.f32, causal = True, cache = tail(1, a.codec_dims[i])) for i, st in enumerate(a.strides)]
     enc_dims = list(reversed(a.codec_dims))
     enc_strides = list(reversed(a.strides))
     enc_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(enc_dims, a.enc_depths)]
-    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], 2 * st, dtype.bf16, bias = dtype.f32) for i, st in enumerate(enc_strides)]
+    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], 2 * st, dtype.bf16, bias = dtype.f32, cache = tail(st, enc_dims[i])) for i, st in enumerate(enc_strides)]
     s = struct(
-        dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, dtype.bf16, bias = dtype.f32),
+        dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, dtype.bf16, bias = dtype.f32, cache = tail(6, a.latent_dim)),
         dec_stages = dec_stages,
         dec_ups = dec_ups,
-        dec_head = conv3d(a.codec_dims[-1], 1, 7, dtype.bf16, bias = dtype.f32),
-        enc_stem = conv3d(1, enc_dims[0], 7, dtype.bf16, bias = dtype.f32),
+        dec_head = conv3d(a.codec_dims[-1], 1, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, a.codec_dims[-1])),
+        enc_stem = conv3d(1, enc_dims[0], 7, dtype.bf16, bias = dtype.f32, cache = tail(6, 1)),
         enc_stages = enc_stages,
         enc_dns = enc_dns,
-        enc_head = conv3d(enc_dims[-1], a.latent_dim, 7, dtype.bf16, bias = dtype.f32),
+        enc_head = conv3d(enc_dims[-1], a.latent_dim, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, enc_dims[-1])),
     )
 
     def forward(s, dec_arm, enc_arm):
@@ -278,6 +314,21 @@ def audio_codec(c):
 
 # The weights and forward of Haru.
 
+def trunk(s, arm, audio):
+    """The trunk over `arm`'s rows, each its token's embedding plus its
+    audio where `audio` (the head) projects it: the logits it reads out, and
+    the normed hidden beside them where audio comes in."""
+    y = s.embed(arm.tokens())
+    if audio != None:
+        y = audio(arm, y)
+    positions = arm.positions()
+    for layer in s.layers:
+        y = layer(y, arm, positions)
+    x = ops.gather.rows(s.final_norm(y), arm.readout_rows())
+    output("logits", ops.linear.lm_head(x, s.embed))
+    if audio != None:
+        output("hidden", x)
+
 def haru(c):
     """The Haru model of dimensions `c`; with its audio part (`head` and
     `codec`) where `c.audio` states one."""
@@ -294,20 +345,19 @@ def haru(c):
     s = struct(**fields)
 
     def forward(s, inputs):
-        if getattr(s, "head", None) != None:
-            switch("reading", ["lm", "audio.project", "audio.head", "audio.decode", "audio.encode"])
-            reading = lambda name: inputs.on(fact.switch("reading", name))
-            lm_in = reading("lm")
-            s.codec(reading("audio.decode"), reading("audio.encode"))
-            s.head(reading("audio.project"), reading("audio.head"))
-        else:
-            lm_in = inputs
-        y = s.embed(lm_in.tokens())
-        positions = lm_in.positions()
-        for layer in s.layers:
-            y = layer(y, lm_in, positions)
-        x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.embed))
+        if getattr(s, "head", None) == None:
+            trunk(s, inputs, None)
+            return
+        switch("reading", ["lm", "duplex", "audio.head", "audio.decode", "audio.encode"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        trunk(s, reading("lm"), None)
+        # A frame: the text token, the model's and the user's audio summed
+        # into one row; read out as the next token's logits and the normed
+        # hidden the head draws the next latent of.
+        duplex = reading("duplex")
+        trunk(s, duplex, s.head)
+        s.head(reading("audio.head"))
+        s.codec(reading("audio.decode"), reading("audio.encode"))
 
     # Imported to `target`: the table, the recurrences' gate projections and
     # the audio head at the compute dtype.
@@ -320,7 +370,45 @@ def haru(c):
         forward,
         parts = {"audio": ["head", "codec"]} if audio else {},
         precisions = precisions,
+        meta = DUPLEX if audio else {},
     )
+
+# What the duplex inferlet reads of a conversation (`drivers/duplex`): the
+# audio it hears (24 kHz samples), a frame's samples, its silent token and
+# the one ending the silence before it speaks, the card's turn, and each
+# figure of the release's session, as higurashi-ai/Haru@91b2450 states it:
+# the reference's trim (audio.py:14-15, 63: -45 dBFS over 20 ms windows,
+# 0.2 s kept around) and length (session.py:42); a heard latent's spread
+# about its mean (`latent_std / 0.8`, vibevoice_codec.py:200, config.py:26);
+# the silence a stream starts from (16 frames, prompt.py:131); the
+# prompt's rows a fire (session.py:29); the frames a conversation lasts
+# (session.py:41); the text's draw (session.py:34-39) at bf16 logits but
+# PAD's and EOP's exact (session.py:151, models/haru.py:139-147) and its
+# DRY penalty (sampling.py:14-19).
+DUPLEX = {
+    "audio": {"rate": 24000, "features": "samples"},
+    "duplex": {
+        "frame_samples": 3200,
+        "pad": "<|audio_pad|>",
+        "eop": "<|audio_end|>",
+        "eos": "<|endoftext|>",
+        "card": {"open": "<|im_start|>system\n", "close": "<|im_end|>\n"},
+        "reference": {"max_seconds": 180.0, "floor_dbfs": -45.0, "window": 480, "margin": 4800},
+        "latent_noise": 0.625,
+        "silence_frames": 16,
+        "prefill": 512,
+        "max_frames": 27000,
+        "sampling": {
+            "temperature": 0.7,
+            "top_k": 25,
+            "top_p": 1.0,
+            "guidance": 1.5,
+            "eop_bias": 0.0,
+            "logits": "bf16",
+            "dry": {"multiplier": 0.8, "base": 1.75, "allowed_length": 1, "lookback": 1024, "max_match": 32, "max_penalty": 32.0},
+        },
+    },
+}
 
 # The sizes `model(size)` names, each the dimensions `haru(c)` is made of.
 SIZES = {
@@ -347,6 +435,8 @@ SIZES = {
         audio = struct(
             latent_dim = 64,
             head_layers = 4,
+            head_eps = 1e-5,
+            head_interval = 7.0,
             head_inter = 7680,
             codec_dims = [2048, 1024, 512, 256, 128, 64, 32],
             dec_depths = [8, 3, 3, 3, 3, 3, 3],

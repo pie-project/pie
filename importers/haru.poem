@@ -19,6 +19,10 @@ def read_conv(b, cv, stem, part):
     read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)), part = part)
     read_tensor(b, cv.bias, stem + ".bias", part = part)
 
+def read_scalar(b, w, name, part):
+    """A scalar buffer, the same across `w`'s width, f32."""
+    read_expr(b, w, name, lambda: src(name).transmute([1], stored(name)).gather(0, [0] * w.shape[0]), part = part)
+
 def read_cn(b, blk, stem, part):
     read_conv(b, blk.conv, stem + ".conv", part)
     read_tensor(b, blk.norm.w, stem + ".norm.weight", part = part)
@@ -67,6 +71,8 @@ def read_audio(b, s, c):
         read_b(b, ap.fc1, pfx + ".fc1", part)
         read_b(b, ap.fc2, pfx + ".fc2", part)
         read_tensor(b, ap.norm.w, pfx + ".norm.weight", part = part)
+    read_scalar(b, h.latent_scale, "latent_scale", part)
+    read_scalar(b, h.latent_bias, "latent_bias", part)
     read_tensor(b, h.latent_proj, "head.latent_proj.weight", part = part)
     read_tensor(b, h.cond_proj, "head.cond_proj.weight", part = part)
     for te, nm in [(h.t_embed, "t_embed"), (h.dt_embed, "dt_embed"), (h.h_embed, "h_embed"), (h.omega_embed, "omega_embed")]:

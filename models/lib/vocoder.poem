@@ -11,7 +11,7 @@ def transpose_reach(kernel, stride, pad):
     reads, over every phase `j`: `(front, back)`."""
     return ((kernel - 1 - pad) // stride, (stride - 1 + pad) // stride)
 
-def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None, output_padding = 0, causal = False):
+def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None, output_padding = 0, causal = False, cache = None):
     """A torch `ConvTranspose1d(c_in, c_out, kernel, stride, pad,
     output_padding = output_padding)` whose output is `stride` frames an
     input frame (`(T - 1)·stride - 2·pad + kernel + output_padding =
@@ -22,7 +22,8 @@ def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None
     channel's bias a phase. `causal`: unpadded (`pad` 0), its trailing
     `kernel - stride` frames trimmed so a frame reads only the past (a
     streaming codec's transposed convolution): `(kernel - 1) // stride`
-    frames back, none ahead."""
+    frames back, none ahead; `cache` (a `state` of those frames, `[front,
+    c_in]`) carries them from one fire of a stream to the next."""
     if causal:
         if pad != 0 or output_padding != 0 or kernel < stride:
             fail("a causal transposed convolution is unpadded and no shorter than its stride: kernel {}, stride {}, padding {}, output padding {}".format(kernel, stride, pad, output_padding))
@@ -30,14 +31,20 @@ def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None
         fail("a transposed convolution of kernel {}, stride {}, padding {} and output padding {} is not {} frames an input frame: its output is (T - 1)·{} + {}, not {}·T".format(kernel, stride, pad, output_padding, stride, stride, kernel - 2 * pad + output_padding, stride))
     front, back = transpose_reach(kernel, stride, pad)
     taps = front + back + 1
-    shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0])
+    if cache != None and not (causal and front > 0):
+        fail("a transposed convolution carries frames across fires only where it is causal and reads back")
+    if cache != None:
+        shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], causal = "zero")
+    else:
+        shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0])
     s = struct(
         w = weight([c_out * stride, c_in * taps], dtype),
         bias = weight([c_out * stride], bias) if bias != None else None,
+        cache = cache,
     )
 
     def forward(s, x, grid):
-        y, g = ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)
+        y, g = ops.conv.conv3d(x, grid, s.w, s.bias, shape, s.cache)
         return ops.conv.pixel_shuffle(y, g, [stride, 1, 1])
 
     return module(s, forward)

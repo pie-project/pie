@@ -48,6 +48,9 @@ async fn serve(
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
 - `tts`: `/v1/audio/speech`
+- `duplex`: no route; a client launches it for a live full-duplex spoken
+  conversation, streaming the user's audio in and the model's audio and text
+  out over the session (its crate docs say how)
 
 Each crate's docs list its `args`.
 
