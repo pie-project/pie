@@ -324,8 +324,10 @@ def stable_audio(c):
             # The release's T5 tokenizer cuts a prompt at 128 tokens.
             "text": {"max_tokens": c.prompt_tokens},
             "schedule": {"kind": "v", "shift": 1.0, "train_steps": 1, "sigma_data": 1.0},
-            # The release pipeline's defaults: 100 steps at guidance 7.
-            "sampling": {"steps": 100, "guidance": 7.0},
+            # The release pipeline's defaults: 100 steps at guidance 7. Its
+            # scheduler is DPM-Solver++ 3M SDE; this samples the deterministic
+            # 2M over the same sigmas.
+            "sampling": {"steps": 100, "guidance": 7.0, "solver": "dpmpp_2m"},
         }),
     )
 

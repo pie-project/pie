@@ -4,15 +4,15 @@
 # VAE (Wan 2.1's 16-channel or Wan 2.2's residual 48-channel). The denoiser
 # reads its text context zero-padded to 512 rows. Its readings: `text`,
 # `vae.decode`, `vae.encode`, `denoise` and `schedule`, the flow schedule
-# it samples under (a static shift of `c.shift`). Its DiT's and text
-# encoder's projections and table are the group `proj`, held at the
+# it samples under (UniPC's flow sigmas, at a static shift of `c.shift`).
+# Its DiT's and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the VAE computes in bf16. Read from a diffusers
 # pipeline (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "unipc_flow_sigmas")
 load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_encoders.poem", "t5_encoder")
 load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
@@ -497,7 +497,7 @@ def wan2(c):
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        sigmas = shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
+        sigmas = unipc_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         if s.dit2 != None:
             experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
         s.te(reading("text"))
@@ -518,8 +518,15 @@ def wan2(c):
                 # What the release's pipeline exports a clip at.
                 "fps": 16,
             },
-            # The release's pipeline's defaults.
-            "sampling": {"steps": 50, "guidance": 5.0},
+            # The release's pipeline's defaults, and its scheduler's solver
+            # (UniPCMultistepScheduler: `solver_order`, `solver_type`,
+            # `lower_order_final`; its flow sigmas are the `schedule`
+            # reading's).
+            "sampling": {
+                "steps": 50,
+                "guidance": 5.0,
+                "solver": {"kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": True},
+            },
         }),
     )
 

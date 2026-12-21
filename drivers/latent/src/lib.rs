@@ -8,12 +8,11 @@
 //!
 //! `main` reads the request ([`compat::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text
-//! pass for every picture's prompt rows, rectified-flow Euler over each
-//! picture's latent (picture `i` seeded `seed + i`), the VAE's decode, and
+//! pass for every picture's prompt rows, the one denoise loop
+//! ([`sampler`]) over each picture's latent, a clip of one frame (picture
+//! `i` seeded `seed + i`), the VAE's decode, and
 //! each picture back as a PNG. With `trace: true` the reply carries what
 //! was handed the host ([`Trace`]), recorded as text-to-media records it.
-
-use std::collections::BTreeMap;
 
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
@@ -22,6 +21,7 @@ use inferlet::latent::prelude::*;
 use compat::formats::latent as template;
 
 mod audio;
+mod sampler;
 mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -177,50 +177,6 @@ impl Modality {
     }
 }
 
-/// A lane a denoise pass places: its index, its group, whether it is a
-/// context lane, and its rows.
-#[derive(Clone, Copy, Debug)]
-struct Placed {
-    lane: u32,
-    group: u32,
-    context: bool,
-    rows: u32,
-}
-
-/// The attention mask of a model whose context rows attend causally, over
-/// the lanes as `placed`: a row's columns are its group's rows, the group's
-/// lanes in lane order, as the host packs them. A context row admits the
-/// context rows of its group up to its own; any other row, every row of its
-/// group. Each row of each lane in lane order, and the columns each holds
-/// (the widest group's rows; a narrower group's past its own admit none).
-fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
-    placed.sort_by_key(|p| p.lane);
-    let placed = &*placed;
-    let columns = |group: u32| -> Vec<bool> {
-        (placed.iter().filter(|p| p.group == group))
-            .flat_map(|p| std::iter::repeat_n(p.context, p.rows as usize))
-            .collect()
-    };
-    let cols = (placed.iter().map(|p| columns(p.group).len() as u32))
-        .max()
-        .unwrap_or(0);
-    let mut bits = Vec::new();
-    for (i, lane) in placed.iter().enumerate() {
-        let kinds = columns(lane.group);
-        let start: u32 = (placed[..i].iter().filter(|p| p.group == lane.group))
-            .map(|p| p.rows)
-            .sum();
-        for row in 0..lane.rows {
-            let own = (start + row) as usize;
-            bits.extend((0..cols as usize).map(|col| match kinds.get(col) {
-                None => false,
-                Some(&context) => !lane.context || (context && col <= own),
-            }));
-        }
-    }
-    (bits, cols)
-}
-
 #[inferlet::driver]
 async fn serve(
     req: inferlet::Request,
@@ -351,38 +307,34 @@ async fn generate(
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
 
+    // Each picture a clip of one frame, beside its prompt's `context` lane.
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
-    let context_in = context
-        .inputs
-        .iter()
-        .find(|i| i.name == "context")
-        .ok_or("`denoise` reads no `context`")?;
+    if !context.inputs.iter().any(|i| i.name == "context") {
+        return Err("`denoise` reads no `context`".into());
+    }
     let guidance = req.guidance.unwrap_or(1.0);
+    let streams = [
+        sampler::Stream {
+            name: "context".into(),
+            decl: context,
+            sample: None,
+        },
+        sampler::Stream {
+            name: "latents".into(),
+            decl: latents,
+            sample: Some(sampler::Sample {
+                input: "latents".into(),
+                shape: sampler::Shape::Clip(lat),
+                velocity: "velocity".into(),
+            }),
+        },
+    ];
 
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
     let texts: Vec<&str> = vec![req.prompt.as_str(); images];
-    // What each picture's prompt makes of the denoiser's inputs, by name: as
-    // the model states, else its `text` reading's rows as `context`.
-    let stated = model::conditions()?;
-    let conds: Vec<BTreeMap<String, Channel>> = if stated.is_empty() {
-        let read = |prompt: &str| {
-            let roles = (model::role("bos"), model::role("eos"));
-            template.tokens(prompt, roles, inferlet::pieces::encode_marked)
-        };
-        (encode(&pipe, context_in, &texts, read, template.drop, &mut trace)?.into_iter())
-            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
-            .collect()
-    } else {
-        let inputs: Vec<&model::InputDecl> = context.inputs.iter().chain(&latents.inputs).collect();
-        conditioned(&pipe, &stated, &inputs, template, &texts, &mut trace)?
-    };
-
-    let xs: Vec<Channel> = (0..images)
-        .map(|_| Channel::new(lat, dtype::f32).queued())
-        .collect();
-    let num_steps = sched.steps();
+    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
     if let Some(trace) = &mut trace {
         trace.latent = lat.to_vec();
         trace.seeds = (0..req.n).map(|i| req.seed + i).collect();
@@ -390,146 +342,34 @@ async fn generate(
         trace.sigmas.clone_from(&sched.sigmas);
         trace.guidance = guidance;
         trace.cfg = false;
-        trace.denoise_inputs = context
-            .inputs
-            .iter()
-            .chain(&latents.inputs)
+        trace.denoise_inputs = (streams.iter())
+            .flat_map(|s| &s.decl.inputs)
             .map(|i| i.name.clone())
             .collect();
     }
-    let k = Channel::new([1], dtype::u32).queued();
-    let t = Channel::new([1], dtype::f32).queued();
-    // The timestep the step lands on, which a flow map reads beside its own.
-    let lands = [&context, &latents]
-        .iter()
-        .any(|lane| lane.inputs.iter().any(|i| i.name == "target_timestep"))
-        .then(|| Channel::new([1], dtype::f32).queued());
-    let ts = Channel::from(ts);
-    let sigmas = Channel::from(sched.sigmas.clone());
-    let guidance_ch = Channel::from([guidance]);
-    // (picture i's noise keyed by `seed + i`)
-    let seeds: Vec<Channel> = (0..req.n)
-        .map(|i| Channel::from([req.seed + i, 0u32]))
-        .collect();
-    let xs_pro = xs.clone();
-    let prologue = move || {
-        let zero = Tensor::constant([0u32]);
-        for (x, sd) in xs_pro.iter().zip(&seeds) {
-            x.put(normal(
-                scatter_set(sd.read(), Tensor::constant([1u32]), &zero),
-                lat,
-            ));
-        }
-        k.put(&zero);
-        t.put(at(&ts.read(), &zero));
-        if let Some(lands) = lands {
-            lands.put(at(&ts.read(), &Tensor::constant([1u32])));
-        }
-    };
-    let denoise = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
-        let pass = ForwardPass::new();
-        let mut placed = Vec::new();
-        // each picture its group: a context lane and a latents lane
-        for (g, (made, x)) in conds.iter().zip(&xs).enumerate() {
-            for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
-                .into_iter()
-                .enumerate()
-            {
-                let at = 2 * g as u32 + s as u32;
-                on(&pass, at, reading, stream)?;
-                pass.group(at, g as u32)?;
-                let context = stream == "context";
-                let rows = match made.get("context") {
-                    Some(ctx) if context => ctx.shape().dims()[0],
-                    _ if context => 0,
-                    _ => n,
-                };
-                placed.push(Placed {
-                    lane: at,
-                    group: g as u32,
-                    context,
-                    rows,
-                });
-                for decl in &lane.inputs {
-                    let ch = match (decl.name.as_str(), &lands) {
-                        ("latents", _) => x,
-                        ("timestep", _) => &t,
-                        ("target_timestep", Some(lands)) => lands,
-                        ("guidance", _) => &guidance_ch,
-                        (other, _) if made.contains_key(other) => &made[other],
-                        (other, _) => {
-                            return Err(format!(
-                                "`denoise` reads `{other}`, which this sampler does not bind"
-                            )
-                            .into());
-                        }
-                    };
-                    pass.input(at, &decl.name, ch)?;
-                }
-            }
-        }
-        if space.causal_context {
-            let (bits, cols) = causal_context_mask(&mut placed);
-            if let Some(rows) = (bits.len() as u32).checked_div(cols) {
-                pass.mask(&Channel::from_shaped([rows, cols], bits))?;
-            }
-        }
-        // A size wider than one fire carries is the request's to fix: a 400
-        // naming both figures, before the pass is sent.
-        let rows = pass.rows()?;
-        images::rows_fit(
-            rows.total,
-            rows.widest_lane.unwrap_or(0),
-            model::max_pass_rows(),
-            model::max_sequence_tokens(),
-        )?;
-        if first {
-            pass.prologue(prologue.clone());
-        }
-        let xs_ep = xs.clone();
-        pass.epilogue(move || {
-            let step = k.take();
-            let next = &step + 1u32;
-            let sig = sigmas.read();
-            // (each picture's velocity: its latents lane's)
-            for (i, xi) in xs_ep.iter().enumerate() {
-                let v = intrinsics::output_rows(2 * i as u32 + 1, "velocity", n);
-                let x1 = euler_step(
-                    &reshape(xi.take(), [n, c]),
-                    &v,
-                    &(&at(&sig, &next) - &at(&sig, &step)),
-                );
-                xi.put(reshape(&x1, lat));
-            }
-            t.take();
-            t.put(at(&ts.read(), &next));
-            if let Some(lands) = lands {
-                // (past the last step, the terminal 0 once more)
-                let after = min_elem(&next + 1u32, num_steps);
-                lands.take();
-                lands.put(at(&ts.read(), &after));
-            }
-            k.put(&next);
-        });
-        Ok(pass)
-    };
-    // A pass for each expert's reading (the schedule's `expert` row; one
-    // `denoise` where it states none) and position, built once.
-    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
-    for step in 0..num_steps {
-        let key = (sched.reading(step), step == 0);
-        let i = match passes.iter().position(|(k, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                passes.push((key.clone(), denoise(&key.0, key.1)?));
-                passes.len() - 1
-            }
-        };
-        passes[i].1.submit(&pipe)?;
-        if let Some(trace) = &mut trace {
-            trace.passes.push(key.0);
-        }
+    let denoised = sampler::denoise(
+        &pipe,
+        sampler::Denoise {
+            streams: &streams,
+            made: &made,
+            items: req.n,
+            seed: req.seed,
+            sched: &sched,
+            cells: n,
+            guidance,
+            cfg: false,
+            constants: Vec::new(),
+        },
+    )
+    .await?;
+    if let Some(trace) = &mut trace {
+        trace.passes.extend(denoised.readings);
     }
+    let xs: Vec<Channel> = denoised
+        .samples
+        .iter()
+        .map(|item| item[1].ok_or("a picture's latent"))
+        .collect::<std::result::Result<_, _>>()?;
 
     let vae = lane("vae.decode", "latents")?;
     // The decoder's pixels are RGB, then any channel it reads out past them
@@ -583,42 +423,6 @@ async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn lane(lane: u32, group: u32, context: bool, rows: u32) -> Placed {
-        Placed {
-            lane,
-            group,
-            context,
-            rows,
-        }
-    }
-
-    #[test]
-    fn a_causal_context_mask_reads_the_lanes_as_placed() {
-        // Group 0 its latents lane ahead of its context lane, group 1 the
-        // other way round and one row wider, stated out of lane order.
-        let mut placed = [
-            lane(3, 1, false, 2),
-            lane(0, 0, false, 2),
-            lane(2, 1, true, 2),
-            lane(1, 0, true, 1),
-        ];
-        let (bits, cols) = causal_context_mask(&mut placed);
-        assert_eq!(cols, 4);
-        let rows: Vec<String> = bits
-            .chunks(cols as usize)
-            .map(|row| row.iter().map(|&b| if b { '1' } else { '.' }).collect())
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                // group 0: latents rows 0-1 see all three, the context row only itself
-                "111.", "111.", "..1.",
-                // group 1: context rows causal over themselves, latents rows all
-                "1...", "11..", "1111", "1111",
-            ]
-        );
-    }
 
     #[test]
     fn a_latent_is_a_clips_a_waveforms_or_a_pictures() {

@@ -1,0 +1,717 @@
+//! The one denoise loop every latent this driver serves steps: a picture's
+//! (one frame of a clip), a waveform's and a clip's, with whatever streams
+//! the model denoises beside them.
+//!
+//! The `denoise` reading is fired over the streams the caller lays out, a
+//! lane each; each prompt (and its negative, under guidance) is a group of
+//! them, each item's groups one after another. A stream that reads a latent
+//! of its own is a sample ([`Sample`]), denoised from noise of its own (an
+//! item's `j`-th sample keyed `[seed + item, j]`), on its stream's own grid
+//! where the `schedule` reading reads one out for it, else the model's.
+//! Each lane binds its inputs by name: a sample its latent, `timestep` its
+//! sample's (or the model's), `target_timestep` the one the step lands on,
+//! the caller's constants (`guidance`, a clip's `seconds_*`), and what the
+//! prompt makes. Each sample steps by its lane's velocity, under
+//! classifier-free guidance where asked, with the solver its release's
+//! scheduler states ([`model::solver`]): Euler over a flow, DPM-Solver++ 2M
+//! over an epsilon or v model's sigmas ([`KDpm2m`]), or UniPC over a flow
+//! ([`UniPc`]).
+
+use std::collections::BTreeMap;
+
+use compat::images;
+use inferlet::latent::prelude::*;
+use inferlet::model::{InputAxis, ScheduleKind, Solver};
+
+use crate::{Failed, encode, lane, on};
+
+/// The shape of a sample a stream denoises: a latent of voxels `[frames,
+/// h, w, channels]` (a picture's is one frame), or rows `[rows, channels]`
+/// (a waveform's, or a joint model's audio beside a clip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Clip([u32; 4]),
+    Rows([u32; 2]),
+}
+
+impl Shape {
+    /// Its rows as its velocity reads out, and its channels.
+    #[must_use]
+    pub fn rows_and_width(self) -> (u32, u32) {
+        match self {
+            Shape::Clip([t, h, w, c]) => (t * h * w, c),
+            Shape::Rows([rows, c]) => (rows, c),
+        }
+    }
+
+    fn channel(self) -> Channel {
+        match self {
+            Shape::Clip(shape) => Channel::new(shape, dtype::f32),
+            Shape::Rows(shape) => Channel::new(shape, dtype::f32),
+        }
+    }
+
+    fn noise(self, key: Tensor) -> Tensor {
+        match self {
+            Shape::Clip(shape) => normal(key, shape),
+            Shape::Rows(shape) => normal(key, shape),
+        }
+    }
+
+    /// `x`, of this shape, times the one-element `by`.
+    fn scaled(self, x: &Tensor, by: Tensor) -> Tensor {
+        match self {
+            Shape::Clip(shape) => x * &broadcast(by, shape),
+            Shape::Rows(shape) => x * &broadcast(by, shape),
+        }
+    }
+
+    fn reshaped(self, x: Tensor) -> Tensor {
+        match self {
+            Shape::Clip(shape) => reshape(x, shape),
+            Shape::Rows(shape) => reshape(x, shape),
+        }
+    }
+}
+
+/// A sample a stream denoises: the input it binds it as, its shape, and the
+/// output its velocity reads out as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub input: String,
+    pub shape: Shape,
+    pub velocity: String,
+}
+
+/// One stream of the denoiser: its lane, and the sample it denoises where
+/// it reads one.
+pub struct Stream {
+    pub name: String,
+    pub decl: model::LaneDecl,
+    pub sample: Option<Sample>,
+}
+
+/// The denoiser's streams that bind inputs, as the model states them (its
+/// `stream` switch, else `latents` alone), each with the sample `sample`
+/// makes of its name, inputs and outputs.
+pub fn streams(
+    sample: impl Fn(&str, &model::LaneDecl) -> std::result::Result<Option<Sample>, String>,
+) -> std::result::Result<Vec<Stream>, String> {
+    let mut streams = Vec::new();
+    for name in model::switch("stream").map_or_else(|| vec!["latents".into()], |s| s.values) {
+        let Ok(decl) = lane("denoise", &name) else {
+            continue;
+        };
+        if decl.inputs.is_empty() {
+            continue;
+        }
+        let sample = sample(&name, &decl)?;
+        streams.push(Stream { name, decl, sample });
+    }
+    Ok(streams)
+}
+
+/// What each of `texts` makes of the streams' inputs, by name: as the model
+/// states (`conditions`), else its `text` reading's rows as `context` (and
+/// their count as `length`) where a stream reads `context`; nothing where
+/// none does.
+pub fn prompted(
+    pipe: &Pipeline,
+    streams: &[Stream],
+    template: &PromptTemplate,
+    texts: &[&str],
+    trace: &mut Option<Trace>,
+) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
+    let stated = model::conditions()?;
+    if !stated.is_empty() {
+        let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
+        return Ok(conditioned(pipe, &stated, &inputs, template, texts, trace)?);
+    }
+    let Some(context) = streams
+        .iter()
+        .find_map(|s| s.decl.inputs.iter().find(|i| i.name == "context"))
+    else {
+        return Ok(texts.iter().map(|_| BTreeMap::new()).collect());
+    };
+    let read = |prompt: &str| {
+        let roles = (model::role("bos"), model::role("eos"));
+        template.tokens(prompt, roles, inferlet::pieces::encode_marked)
+    };
+    Ok(
+        (encode(pipe, context, texts, read, template.drop, trace)?.into_iter())
+            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
+            .collect(),
+    )
+}
+
+/// A scalar the sampler binds, as a lane input or a one-row input.
+#[derive(Clone, Copy)]
+struct Scalar {
+    lane: Channel,
+    row: Channel,
+}
+
+impl Scalar {
+    fn new(queued: bool) -> Scalar {
+        let (lane, row) = (
+            Channel::new([1], dtype::f32),
+            Channel::new([1, 1], dtype::f32),
+        );
+        if queued {
+            Scalar {
+                lane: lane.queued(),
+                row: row.queued(),
+            }
+        } else {
+            Scalar { lane, row }
+        }
+    }
+
+    fn constant(x: f32) -> Scalar {
+        let s = Scalar::new(false);
+        s.lane.put([x]);
+        s.row.put([x]);
+        s
+    }
+
+    fn of(&self, axis: InputAxis) -> &Channel {
+        match axis {
+            InputAxis::Lane => &self.lane,
+            _ => &self.row,
+        }
+    }
+
+    /// Puts `x`, a one-element tensor, as both.
+    fn put(&self, x: &Tensor) {
+        self.lane.put(reshape(x, [1]));
+        self.row.put(reshape(x, [1, 1]));
+    }
+
+    fn replace(&self, x: &Tensor) {
+        self.lane.take();
+        self.row.take();
+        self.put(x);
+    }
+}
+
+/// A loop to run: the streams laid out a lane each, what each group's
+/// prompt makes (`items` items, each `1 + cfg` groups: its prompt's, and
+/// its negative's under guidance), the schedule over a latent of `cells`
+/// cells, and the constants the lanes bind by name.
+pub struct Denoise<'a> {
+    pub streams: &'a [Stream],
+    pub made: &'a [BTreeMap<String, Channel>],
+    pub items: u32,
+    pub seed: u32,
+    pub sched: &'a SamplingSchedule,
+    pub cells: u32,
+    pub guidance: f32,
+    pub cfg: bool,
+    pub constants: Vec<(&'static str, f32)>,
+}
+
+/// What a loop leaves: each item's samples, a stream's latent at its index
+/// (`None` for a stream that conditions), and the readings it fired.
+pub struct Denoised {
+    pub samples: Vec<Vec<Option<Channel>>>,
+    pub readings: Vec<String>,
+}
+
+/// How a sample's grid steps: the solver's per-step tables.
+#[derive(Clone, Copy)]
+enum Tables {
+    Euler,
+    /// `c_in`, `c_skip`, `c_out`, `ratio`, `gain`, `mix` ([`KDpm2m`]), and
+    /// the noise's scale.
+    Dpm([Channel; 6], f32),
+    /// `keep`, `last`, `d1`, `d2`, `now`, `px`, `pnow`, `pd1` ([`UniPc`]).
+    UniPc([Channel; 8]),
+}
+
+impl Tables {
+    fn of(solver: Solver, sigmas: &[f32]) -> std::result::Result<Tables, String> {
+        let fact = model::schedule()?;
+        let kind = fact.as_ref().map_or(ScheduleKind::Flow, |f| f.kind);
+        let table = |v: &[f32]| Channel::from(v.to_vec());
+        match (solver, kind) {
+            (Solver::Euler, ScheduleKind::Flow) => Ok(Tables::Euler),
+            (Solver::Dpmpp2m, kind) => {
+                let sigma_data = fact.as_ref().and_then(|f| f.sigma_data).unwrap_or(1.0);
+                let s = KDpm2m::of(sigmas, sigma_data, kind)?;
+                Ok(Tables::Dpm(
+                    [
+                        table(&s.c_in),
+                        table(&s.c_skip),
+                        table(&s.c_out),
+                        table(&s.ratio),
+                        table(&s.gain),
+                        table(&s.mix),
+                    ],
+                    s.init,
+                ))
+            }
+            (
+                Solver::UniPc {
+                    order,
+                    bh2,
+                    lower_order_final,
+                },
+                ScheduleKind::Flow,
+            ) => {
+                let s = UniPc::of(sigmas, order, bh2, lower_order_final);
+                Ok(Tables::UniPc(
+                    [
+                        &s.keep, &s.last, &s.d1, &s.d2, &s.now, &s.px, &s.pnow, &s.pd1,
+                    ]
+                    .map(|v| table(v)),
+                ))
+            }
+            (solver, kind) => Err(format!(
+                "{solver:?} steps a flow; this model's schedule is {kind:?} (`schedule.kind`): \
+                 its release states the solver it samples with (`sampling.solver`)"
+            )),
+        }
+    }
+}
+
+/// One item's sample of one stream, and what its solver carries from step
+/// to step: the input the model reads of it where that is scaled (DPM's
+/// `c_in · x`), and the last corrected sample and denoised latents (UniPC's,
+/// DPM's last denoised in `last`).
+#[derive(Clone, Copy)]
+struct Seeded {
+    item: u32,
+    s: u32,
+    j: u32,
+    x: Channel,
+    x_in: Option<Channel>,
+    last: Option<Channel>,
+    d1: Option<Channel>,
+    d2: Option<Channel>,
+    shape: Shape,
+    grid: usize,
+}
+
+/// A grid the samples step on: its sigmas, timesteps, tables and, for a
+/// stream's own, the timestep its lanes read.
+#[derive(Clone, Copy)]
+struct Grid {
+    sigmas: Channel,
+    ts: Channel,
+    tables: Tables,
+    t: Option<Scalar>,
+}
+
+/// A lane a denoise pass places: its index, its group, whether it is a
+/// context lane, and its rows.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    lane: u32,
+    group: u32,
+    context: bool,
+    rows: u32,
+}
+
+/// The attention mask of a model whose context rows attend causally, over
+/// the lanes as `placed`: a row's columns are its group's rows, the group's
+/// lanes in lane order, as the host packs them. A context row admits the
+/// context rows of its group up to its own; any other row, every row of its
+/// group. Each row of each lane in lane order, and the columns each holds
+/// (the widest group's rows; a narrower group's past its own admit none).
+fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
+    placed.sort_by_key(|p| p.lane);
+    let placed = &*placed;
+    let columns = |group: u32| -> Vec<bool> {
+        (placed.iter().filter(|p| p.group == group))
+            .flat_map(|p| std::iter::repeat_n(p.context, p.rows as usize))
+            .collect()
+    };
+    let cols = (placed.iter().map(|p| columns(p.group).len() as u32))
+        .max()
+        .unwrap_or(0);
+    let mut bits = Vec::new();
+    for (i, lane) in placed.iter().enumerate() {
+        let kinds = columns(lane.group);
+        let start: u32 = (placed[..i].iter().filter(|p| p.group == lane.group))
+            .map(|p| p.rows)
+            .sum();
+        for row in 0..lane.rows {
+            let own = (start + row) as usize;
+            bits.extend((0..cols as usize).map(|col| match kinds.get(col) {
+                None => false,
+                Some(&context) => !lane.context || (context && col <= own),
+            }));
+        }
+    }
+    (bits, cols)
+}
+
+/// Runs `d`'s loop on `pipe`: every step's pass submitted, the samples left
+/// in their channels.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop: its bindings, its prologue and epilogue, its passes"
+)]
+pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Denoised, Failed> {
+    let solver = model::solver()?;
+    let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
+    let num_steps = d.sched.steps();
+    let mut ts = d.sched.timesteps();
+    ts.push(0.0); // where the last step lands
+    let per = d.streams.len() as u32;
+    let variants = 1 + u32::from(d.cfg);
+    if d.made.len() != (d.items * variants) as usize {
+        return Err(format!(
+            "{} prompts' inputs for {} items of {variants} groups",
+            d.made.len(),
+            d.items
+        )
+        .into());
+    }
+
+    // The model's grid, then each sample's stream's own where the schedule
+    // reads one out for it.
+    let mut grids = vec![Grid {
+        sigmas: Channel::from(d.sched.sigmas.clone()),
+        ts: Channel::from(ts),
+        tables: Tables::of(solver, &d.sched.sigmas)?,
+        t: None,
+    }];
+    let mut grid_of = vec![0usize; d.streams.len()];
+    for (s, stream) in d.streams.iter().enumerate() {
+        if stream.sample.is_none() {
+            continue;
+        }
+        if let Some(read) =
+            inferlet::latent::stream_schedule_sigmas(&stream.name, num_steps, d.cells).await?
+        {
+            let mut own_ts = read.timesteps[..num_steps as usize].to_vec();
+            own_ts.push(0.0);
+            grid_of[s] = grids.len();
+            grids.push(Grid {
+                sigmas: Channel::from(read.sigmas.clone()),
+                ts: Channel::from(own_ts),
+                tables: Tables::of(solver, &read.sigmas)?,
+                t: Some(Scalar::new(true)),
+            });
+        }
+    }
+    let samples: Vec<Seeded> = (0..d.items)
+        .flat_map(|item| {
+            d.streams
+                .iter()
+                .enumerate()
+                .filter_map(|(s, stream)| Some((s, stream.sample.as_ref()?.shape)))
+                .enumerate()
+                .map(move |(j, (s, shape))| (item, j as u32, s, shape))
+        })
+        .map(|(item, j, s, shape)| {
+            let grid = grid_of[s];
+            let state = || Some(shape.channel().queued());
+            let (x_in, last, d1, d2) = match grids[grid].tables {
+                Tables::Euler => (None, None, None, None),
+                Tables::Dpm(..) => (state(), state(), None, None),
+                Tables::UniPc(_) => (None, state(), state(), state()),
+            };
+            Seeded {
+                item,
+                s: s as u32,
+                j,
+                x: shape.channel().queued(),
+                x_in,
+                last,
+                d1,
+                d2,
+                shape,
+                grid,
+            }
+        })
+        .collect();
+
+    let k = Channel::new([1], dtype::u32).queued();
+    let t = Scalar::new(true);
+    // The timestep the step lands on, which a flow map reads beside its own.
+    let lands = d
+        .streams
+        .iter()
+        .any(|s| s.decl.inputs.iter().any(|i| i.name == "target_timestep"))
+        .then(|| Scalar::new(true));
+    let constants: Vec<(&str, Scalar)> = std::iter::once(("guidance", d.guidance))
+        .chain(d.constants.iter().copied())
+        .map(|(name, x)| (name, Scalar::constant(x)))
+        .collect();
+    let seeds: Vec<Channel> = (0..d.items)
+        .map(|item| Channel::from([d.seed + item, 0u32]))
+        .collect();
+    let model_ts = grids[0].ts;
+
+    let (seeded, grids_pro) = (samples.clone(), grids.clone());
+    let prologue = move || {
+        let zero = Tensor::constant([0u32]);
+        for sample in &seeded {
+            let key = scatter_set(
+                seeds[sample.item as usize].read(),
+                Tensor::constant([1u32]),
+                Tensor::constant([sample.j]),
+            );
+            let noise = sample.shape.noise(key);
+            match grids_pro[sample.grid].tables {
+                Tables::Euler => sample.x.put(noise),
+                Tables::Dpm(tables, init) => {
+                    let x0 = &noise * init;
+                    let x_in = sample.x_in.expect("a DPM sample's input");
+                    x_in.put(sample.shape.scaled(&x0, at(&tables[0].read(), &zero)));
+                    sample.x.put(x0);
+                    sample.last.expect("a DPM sample's last").put(&noise * 0.0);
+                }
+                Tables::UniPc(_) => {
+                    for state in [sample.last, sample.d1, sample.d2].into_iter().flatten() {
+                        state.put(&noise * 0.0);
+                    }
+                    sample.x.put(noise);
+                }
+            }
+        }
+        k.put(&zero);
+        t.put(&at(&model_ts.read(), &zero));
+        for grid in &grids_pro {
+            if let Some(own) = grid.t {
+                own.put(&at(&grid.ts.read(), &zero));
+            }
+        }
+        if let Some(lands) = lands {
+            lands.put(&at(&model_ts.read(), &Tensor::constant([1u32])));
+        }
+    };
+    let (stepped, grids_ep, cfg, guidance) = (samples.clone(), grids.clone(), d.cfg, d.guidance);
+    // Each stream's velocity, by its index.
+    let velocities: Vec<String> = (d.streams.iter())
+        .map(|s| {
+            s.sample
+                .as_ref()
+                .map(|x| x.velocity.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    let epilogue = move || {
+        let step = k.take();
+        let next = &step + 1u32;
+        for sample in &stepped {
+            let grid = &grids_ep[sample.grid];
+            let (rows, ch) = sample.shape.rows_and_width();
+            let lane_of = |variant: u32| (sample.item * variants + variant) * per + sample.s;
+            let velocity = &velocities[sample.s as usize];
+            let v = intrinsics::output_rows(lane_of(0), velocity, rows);
+            let v = if cfg {
+                let uncond = intrinsics::output_rows(lane_of(1), velocity, rows);
+                cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
+            } else {
+                v
+            };
+            let sig = grid.sigmas.read();
+            let xs = reshape(sample.x.take(), [rows, ch]);
+            let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
+            let x1 = match grid.tables {
+                Tables::Euler => {
+                    let dt = &at(&sig, &next) - &at(&sig, &step);
+                    euler_step(&xs, &v, &dt)
+                }
+                Tables::Dpm([c_in, c_skip, c_out, ratio, gain, mix], _) => {
+                    let denoised = &(&by(&c_skip, &step) * &xs) + &(&by(&c_out, &step) * &v);
+                    let last = sample.last.expect("a DPM sample's last");
+                    let prev = reshape(last.take(), [rows, ch]);
+                    let m = by(&mix, &step);
+                    let blended = &(&denoised + &(&m * &denoised)) - &(&m * &prev);
+                    let x1 = &(&by(&ratio, &step) * &xs) + &(&by(&gain, &step) * &blended);
+                    last.put(sample.shape.reshaped(denoised));
+                    let x_in = sample.x_in.expect("a DPM sample's input");
+                    x_in.take();
+                    x_in.put(sample.shape.reshaped(&x1 * &by(&c_in, &next)));
+                    x1
+                }
+                Tables::UniPc([keep, last, d1, d2, now, px, pnow, pd1]) => {
+                    let (prev, older, oldest) = (
+                        sample.last.expect("a UniPC sample's last"),
+                        sample.d1.expect("a UniPC sample's last denoised"),
+                        sample.d2.expect("a UniPC sample's denoised before"),
+                    );
+                    let denoised = &xs - &(&broadcast(at(&sig, &step), [rows, ch]) * &v);
+                    let x_prev = reshape(prev.take(), [rows, ch]);
+                    let d_prev = reshape(older.take(), [rows, ch]);
+                    let d_older = reshape(oldest.take(), [rows, ch]);
+                    let corrected = &(&(&(&(&by(&keep, &step) * &xs)
+                        + &(&by(&last, &step) * &x_prev))
+                        + &(&by(&d1, &step) * &d_prev))
+                        + &(&by(&d2, &step) * &d_older))
+                        + &(&by(&now, &step) * &denoised);
+                    let x1 = &(&(&by(&px, &step) * &corrected) + &(&by(&pnow, &step) * &denoised))
+                        + &(&by(&pd1, &step) * &d_prev);
+                    prev.put(sample.shape.reshaped(corrected));
+                    oldest.put(sample.shape.reshaped(d_prev));
+                    older.put(sample.shape.reshaped(denoised));
+                    x1
+                }
+            };
+            sample.x.put(sample.shape.reshaped(x1));
+        }
+        t.replace(&at(&model_ts.read(), &next));
+        for grid in &grids_ep {
+            if let Some(own) = grid.t {
+                own.replace(&at(&grid.ts.read(), &next));
+            }
+        }
+        if let Some(lands) = lands {
+            // (past the last step, the terminal 0 once more)
+            let after = min_elem(&next + 1u32, num_steps);
+            lands.replace(&at(&model_ts.read(), &after));
+        }
+        k.put(&next);
+    };
+
+    // A pass for each expert's reading (the schedule's `expert` row; one
+    // `denoise` where it states none) and for the first step, which seeds
+    // the samples, built once.
+    let pass_of = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
+        let pass = ForwardPass::new();
+        let mut placed = Vec::new();
+        for item in 0..d.items {
+            for variant in 0..variants {
+                let g = item * variants + variant;
+                let made = &d.made[g as usize];
+                for (s, stream) in d.streams.iter().enumerate() {
+                    let at = g * per + s as u32;
+                    on(&pass, at, reading, &stream.name)?;
+                    pass.group(at, g)?;
+                    // A stream holding no sample conditions its group: the
+                    // context rows the prompt made.
+                    let context = stream.sample.is_none();
+                    let rows = match &stream.sample {
+                        Some(plan) => plan.shape.rows_and_width().0,
+                        None => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
+                    };
+                    placed.push(Placed {
+                        lane: at,
+                        group: g,
+                        context,
+                        rows,
+                    });
+                    let sample = samples.iter().find(|x| x.item == item && x.s == s as u32);
+                    let plan = stream.sample.as_ref().zip(sample);
+                    for input in &stream.decl.inputs {
+                        let ch = match (input.name.as_str(), plan) {
+                            (name, Some((plan, x))) if name == plan.input => {
+                                x.x_in.as_ref().unwrap_or(&x.x)
+                            }
+                            ("latents", _) => {
+                                return Err("a stream reads `latents` and holds no sample".into());
+                            }
+                            ("timestep", Some((_, x))) => {
+                                grids[x.grid].t.as_ref().unwrap_or(&t).of(input.axis)
+                            }
+                            ("timestep", None) => t.of(input.axis),
+                            ("target_timestep", _) if lands.is_some() => {
+                                lands.as_ref().expect("lands").of(input.axis)
+                            }
+                            (name, _) if constants.iter().any(|(c, _)| *c == name) => constants
+                                .iter()
+                                .find(|(c, _)| *c == name)
+                                .map(|(_, x)| x.of(input.axis))
+                                .expect("a constant"),
+                            (other, _) if made.contains_key(other) => &made[other],
+                            (other, _) => {
+                                return Err(format!(
+                                    "`denoise` reads `{other}`, which this sampler does not bind"
+                                )
+                                .into());
+                            }
+                        };
+                        pass.input(at, &input.name, ch)?;
+                    }
+                }
+            }
+        }
+        if causal_context {
+            let (bits, cols) = causal_context_mask(&mut placed);
+            if let Some(rows) = (bits.len() as u32).checked_div(cols) {
+                pass.mask(&Channel::from_shaped([rows, cols], bits))?;
+            }
+        }
+        // A size wider than one fire carries is the request's to fix: a 400
+        // naming both figures, before the pass is sent.
+        let rows = pass.rows()?;
+        images::rows_fit(
+            rows.total,
+            rows.widest_lane.unwrap_or(0),
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        )?;
+        if first {
+            pass.prologue(prologue.clone());
+        }
+        pass.epilogue(epilogue.clone());
+        Ok(pass)
+    };
+    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
+    let mut readings = Vec::with_capacity(num_steps as usize);
+    for step in 0..num_steps {
+        let key = (d.sched.reading(step), step == 0);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                passes.push((key.clone(), pass_of(&key.0, key.1)?));
+                passes.len() - 1
+            }
+        };
+        passes[i].1.submit(pipe)?;
+        readings.push(key.0);
+    }
+    let mut out = vec![vec![None; d.streams.len()]; d.items as usize];
+    for sample in &samples {
+        out[sample.item as usize][sample.s as usize] = Some(sample.x);
+    }
+    Ok(Denoised {
+        samples: out,
+        readings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane(lane: u32, group: u32, context: bool, rows: u32) -> Placed {
+        Placed {
+            lane,
+            group,
+            context,
+            rows,
+        }
+    }
+
+    #[test]
+    fn a_causal_context_mask_reads_the_lanes_as_placed() {
+        // Group 0 its latents lane ahead of its context lane, group 1 the
+        // other way round and one row wider, stated out of lane order.
+        let mut placed = [
+            lane(3, 1, false, 2),
+            lane(0, 0, false, 2),
+            lane(2, 1, true, 2),
+            lane(1, 0, true, 1),
+        ];
+        let (bits, cols) = causal_context_mask(&mut placed);
+        assert_eq!(cols, 4);
+        let rows: Vec<String> = bits
+            .chunks(cols as usize)
+            .map(|row| row.iter().map(|&b| if b { '1' } else { '.' }).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                // group 0: latents rows 0-1 see all three, the context row only itself
+                "111.", "111.", "..1.",
+                // group 1: context rows causal over themselves, latents rows all
+                "1...", "11..", "1111", "1111",
+            ]
+        );
+    }
+}
