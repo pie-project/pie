@@ -453,6 +453,7 @@ impl Shell {
             return Ok(None);
         }
         crate::sizing::begin();
+        #[cfg(not(feature = "rocm"))]
         crate::sizing::fire_rows(targets.iter().map(|&(bucket, ..)| bucket));
         let mut walked = Ok(());
         for streamed in [false, true] {
