@@ -1,8 +1,8 @@
 //! A prompt made into a denoiser's inputs as its model states
-//! ([`model::conditions`]): each encoding a text reading's output over the
-//! prompt as one of the model's tokenizers spells it, cut or padded to its
-//! tokens, every row or the last token's; an input's encodings side by side
-//! in blocks, its blocks one after another.
+//! ([`crate::model::conditions`]): each encoding a text reading's output
+//! over the prompt as one of the model's tokenizers spells it, cut or padded
+//! to its tokens, every row or the last token's; an input's encodings side
+//! by side in blocks, its blocks one after another.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,8 @@ use crate::eta::{
     Channel, ForwardPass, Pipeline, StateGeometry, WorkingSet, broadcast, cast, dtype, gather,
     intrinsics, iota, reshape, scatter_set, transpose,
 };
-use crate::model::{self, Condition, Encoding, InputAxis, InputDecl, RowCount};
+use crate::lane::Lane;
+use crate::model::{Condition, Encoding, InputAxis, InputDecl, RowCount};
 use crate::pieces::Mark;
 
 /// Where an encoding goes in its condition's `[rows, width]`.
@@ -105,8 +106,8 @@ pub(crate) fn fitted(
     Ok((ids, last as u32))
 }
 
-/// One text lane: a prompt as one tokenizer spells it at one length.
-struct Lane {
+/// One text lane's prompt: as one tokenizer spells it at one length.
+struct Spelled {
     tokens: Vec<u32>,
     last: u32,
 }
@@ -149,13 +150,7 @@ pub fn conditioned(
         return Err("a model stating conditions cuts none of its template's rows".into());
     }
     let mut widths: BTreeMap<(String, String), u32> = BTreeMap::new();
-    let width_of = |e: &Encoding| -> Result<u32, String> {
-        let lane = model::lane_of(&[("reading", &e.reading)])
-            .map_err(|_| format!("this model has no `{}` reading", e.reading))?;
-        (lane.outputs.iter().find(|o| o.name == e.output))
-            .map(|o| o.width)
-            .ok_or_else(|| format!("`{}` reads out no `{}`", e.reading, e.output))
-    };
+    let width_of = |e: &Encoding| Lane::of(&e.reading)?.width(&e.output);
     let mut layouts = Vec::with_capacity(conditions.len());
     for condition in conditions {
         let decl = (inputs.iter().find(|d| d.name == condition.input))
@@ -198,7 +193,7 @@ pub fn conditioned(
     }
 
     // The lanes, a prompt each tokenizer and length, by the reading reading them.
-    let mut lanes: Vec<(String, Lane)> = Vec::new();
+    let mut lanes: Vec<(String, Spelled)> = Vec::new();
     let mut lane_of: BTreeMap<(usize, String, String, u32), usize> = BTreeMap::new();
     let mut handles = BTreeMap::new();
     let mut writes: Vec<Vec<Write>> = Vec::new();
@@ -241,7 +236,7 @@ pub fn conditioned(
                             if let Some(trace) = trace {
                                 trace.prompts.push(tokens.clone());
                             }
-                            lanes.push((e.reading.clone(), Lane { tokens, last }));
+                            lanes.push((e.reading.clone(), Spelled { tokens, last }));
                             writes.push(Vec::new());
                             lane_of.insert(key, lanes.len() - 1);
                             lanes.len() - 1
@@ -282,12 +277,11 @@ pub fn conditioned(
                 input.first = input.first.min(pass_at);
             }
         }
-        let decl = model::lane_of(&[("reading", reading)])
-            .map_err(|_| format!("this model has no `{reading}` reading"))?;
+        let lane = Lane::of(reading)?;
         let pass = ForwardPass::new();
         let (mut tokens, mut indptr) = (Vec::new(), vec![0u32]);
         for (i, &l) in here.iter().enumerate() {
-            pass.switch(i as u32, "reading", reading)?;
+            lane.switch(&pass, i as u32)?;
             if here.len() > 1 {
                 pass.group(i as u32, i as u32)?;
             }
@@ -297,7 +291,7 @@ pub fn conditioned(
         let all = indptr[here.len()];
         pass.embed(&Channel::from(tokens), &Channel::from(indptr.clone()))?;
         pass.readout(&Channel::from_iter(0..all))?;
-        if decl.state {
+        if lane.decl.state {
             let sets: Vec<WorkingSet> = here.iter().map(|_| WorkingSet::new()).collect();
             pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
         }

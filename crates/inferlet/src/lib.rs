@@ -90,6 +90,7 @@ pub mod date;
 pub mod demux;
 pub mod guide;
 pub mod holdback;
+pub mod lane;
 pub mod mask;
 pub mod pieces;
 pub mod speculative;

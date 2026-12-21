@@ -8,8 +8,9 @@
 //! control codes, speakers, languages, turn and pacing are its meta's
 //! ([`Meta`]).
 
-use crate::lane::{Kv, Lane, embed, one};
+use crate::kv::{Kv, embed};
 use inferlet::eta::prelude::*;
+use inferlet::lane::{Lane, one};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
