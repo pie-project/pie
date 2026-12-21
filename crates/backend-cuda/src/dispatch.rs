@@ -73,6 +73,19 @@ pub(crate) fn stated_scratch(
             Laid::Stream,
         ),
         poem_ir::Operation::Conv(op) => laid(conv::stated_scratch(op, rows, width), Laid::Stream),
+        // A product against an MXFP8 (or block-FP8) plane quantizing its
+        // rows e4m3: cuBLASLt's block-scaled GEMM where it takes it.
+        poem_ir::Operation::Linear(poem_ir::Linear::Matmul {
+            act,
+            quant: Some(poem_ir::ActQuant::E4m3 { .. }),
+            scales: Some(_),
+            y,
+            ..
+        }) => laid(
+            crate::kernels_cuda::linear::gemm::mx_slabs(rows(*act), width(*y), width(*act))
+                .to_vec(),
+            Laid::Stream,
+        ),
         poem_ir::Operation::Attn(poem_ir::Attn::Ragged { q, k, head_dim, .. }) => {
             let heads = |value| width(value) / (*head_dim).max(1);
             let group_size = heads(*q) / heads(*k).max(1);
@@ -95,4 +108,52 @@ pub(crate) fn linear_bank_gather(
     y: &mut crate::kernels_cuda::Tensor,
 ) -> Result<(), crate::kernels_cuda::Error> {
     crate::kernels_cuda::linear::lora::bank_gather(ctx, bank_ptrs, routes, y)
+}
+
+#[cfg(test)]
+mod stated_tests {
+    use poem_ir::{ActQuant, Linear, Operation, ValueId};
+
+    /// A product against an MXFP8 plane states cuBLASLt's slabs at its
+    /// rows: the rows padded to whole 128s, quantized and scaled, and a
+    /// 128-row landing tile, each taken a stream.
+    #[test]
+    fn an_mx_product_states_the_slabs_its_gemm_lays() {
+        let (act, w, scales, y) = (ValueId(0), ValueId(1), ValueId(2), ValueId(3));
+        let op = Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            input_scales: None,
+            scales: Some(scales),
+            quant: Some(ActQuant::E4m3 { gran: 32 }),
+            logits: false,
+            y,
+        });
+        let rows = |value: ValueId| if value == act { 2321 } else { 0 };
+        let width = |value: ValueId| if value == act { 6144 } else { 16384 };
+        let stated = super::stated_scratch(&op, &rows, &width, 1);
+        let mpad = 2432u64;
+        assert_eq!(
+            stated,
+            [
+                ("linear.lt_mx_x", mpad * 6144, super::Laid::Stream),
+                (
+                    "linear.lt_mx_xs",
+                    mpad / 128 * 48 * 512,
+                    super::Laid::Stream
+                ),
+                ("linear.lt_mx_d", 128 * 16384 * 2, super::Laid::Stream),
+            ]
+        );
+        let bf16 = Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            input_scales: None,
+            scales: None,
+            quant: None,
+            logits: false,
+            y,
+        });
+        assert!(super::stated_scratch(&bf16, &rows, &width, 1).is_empty());
+    }
 }
