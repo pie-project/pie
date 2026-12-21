@@ -14,6 +14,7 @@
 //! algorithm with it, else the product then its epilogue on the row
 //! skeleton.
 
+use super::{ANCHOR_PRODUCTS, ANCHOR_ZERO_BIAS, LT_WORKSPACE, UNFUSED_BYTES};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -685,9 +686,6 @@ fn biased_on_lt(
     Ok(true)
 }
 
-/// A bias of zeros, one a column: the twin's, its products already biased.
-const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
-
 /// `y = act . w^T` as `epi` reads its products: rounded to bf16, or its f32
 /// sums.
 #[allow(clippy::too_many_arguments)]
@@ -708,9 +706,6 @@ fn product(
         act_x_wt_f32(ctx, op, act, w, y, m, n, k)
     }
 }
-
-/// The most scratch the unfused leg's products take at once.
-const UNFUSED_BYTES: usize = 256 << 20;
 
 /// The bytes a row of the unfused leg's products takes, where the row
 /// skeleton carries the leg.
@@ -810,9 +805,6 @@ fn size_unfused_leg(
     }
     Ok(())
 }
-
-/// The plane an anchored region's unfused leg lands its products in.
-const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
 
 fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublasStatus_t {
     let alpha = 1.0f32;
@@ -915,8 +907,6 @@ fn gemm_ex_f32(handle: cublasHandle_t, call: Call) -> cublasStatus_t {
         }
     }
 }
-
-const LT_WORKSPACE: &str = "linear.lt_workspace";
 
 struct LtCtx {
     handle: lt::cublasLtHandle_t,

@@ -36,6 +36,14 @@ pub(crate) fn stated_scratch(
 ) -> Vec<(&'static str, u64)> {
     match op {
         poem_ir::Operation::Conv(op) => conv::stated_scratch(op, rows, width),
+        poem_ir::Operation::Attn(poem_ir::Attn::Ragged { q, k, head_dim, .. }) => {
+            let heads = |value| width(value) / (*head_dim).max(1);
+            let group_size = heads(*q) / heads(*k).max(1);
+            vec![(
+                crate::kernels_cuda::attn::ragged::SCHEDULE,
+                crate::kernels_cuda::attn::ragged::schedule_bytes(rows(*q), group_size, *head_dim),
+            )]
+        }
         _ => Vec::new(),
     }
 }

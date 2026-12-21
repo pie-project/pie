@@ -1721,7 +1721,8 @@ impl<B: Serve> Shell<B> {
                 room,
                 engine::fit::least_state_slots(1),
                 boot.runahead.frames_in_flight,
-            );
+            )
+            .map_err(Fault::Residency)?;
         }
         Ok((
             boot,

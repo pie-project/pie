@@ -24,7 +24,7 @@ const OK: lt::cublasStatus_t = lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS;
 /// The workspace slab cuBLASLt's dense products share (`linear::dense`'s),
 /// requested at one size, the profile's `kernel.gemm.workspace_mb`, so the
 /// load's scratch keeps one shape whatever products run.
-const LT_WORKSPACE: &str = "linear.lt_workspace";
+use super::LT_WORKSPACE;
 
 /// A shape's descriptors and its algorithm. The scale pointers are set on
 /// `desc` a call at a time, under the lock.

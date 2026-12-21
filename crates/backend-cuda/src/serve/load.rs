@@ -629,6 +629,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
+    let workspace_mb = device.ctx().tuning().gemm_workspace_mb();
     let laid = |tokens: u32,
                 voxels: &Option<poem_compiler::VoxelLadder>|
      -> std::result::Result<(u64, u32), String> {
@@ -644,7 +645,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map_err(|e| e.to_string())?;
         let bytes = compiled
             .arena_bytes()
-            .saturating_add(voxel_scratch(&boot.trace, &compiled, &budgets, &packs))
+            .saturating_add(voxel_scratch(
+                &boot.trace,
+                &compiled,
+                &budgets,
+                &packs,
+                workspace_mb,
+            ))
             .saturating_add(
                 crate::inputs::attention_workspace_bytes(
                     &budget,
@@ -1027,7 +1034,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             room,
             engine::fit::least_state_slots(1),
             boot.runahead.frames_in_flight,
-        );
+        )
+        .map_err(Fault::Residency)?;
     }
     let budgets = Budgets {
         tokens: boot.budget.clone(),
@@ -2253,6 +2261,21 @@ impl Shell {
                 ms = t_pre.elapsed().as_secs_f64() * 1e3,
                 "pre-warmed and ABI-verified size-walk lazy kernels via chunked batch JIT"
             );
+        }
+        // A voxel load's fit counted the slabs its walk lays, by name: one it
+        // did not count is refused by name, the fit's room never checked
+        // against it.
+        if boot.voxels.is_some()
+            && let Some(walked) = &walked
+        {
+            let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
+            if !unpriced.is_empty() {
+                return Err(Fault::Residency(format!(
+                    "the size-only walk laid the slab(s) {unpriced:?}, which the voxel fit does \
+                     not count: their dispatch states no scratch \
+                     (`crate::dispatch::stated_scratch`)"
+                )));
+            }
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
         let workspace = placed.as_ref().map_or(0, |placed| {

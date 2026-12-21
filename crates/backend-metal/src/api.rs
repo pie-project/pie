@@ -1002,7 +1002,9 @@ impl Engine for Metal {
                         room,
                         engine::fit::least_state_slots(1),
                         frames_in_flight,
-                    ),
+                    )
+                    .map_err(Fault::Residency)
+                    .map_err(fault)?,
                     slots => slots,
                 };
                 let patch_rows = fitted.max_patches();

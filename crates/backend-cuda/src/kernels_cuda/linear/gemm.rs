@@ -13,6 +13,30 @@ use dtype::Dtype;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod cublas;
+
+/// The plane an anchored region's unfused leg lands its products in.
+pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
+/// The most scratch the unfused leg's products take at once.
+pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// A bias of zeros, one a column: the twin's, its products already biased.
+pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
+/// cuBLASLt's workspace, one a stream.
+pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
+
+/// The slabs a product asks one a stream, whatever rows it runs at, each
+/// at its most: the unfused leg's products (at most [`UNFUSED_BYTES`], run
+/// in pieces past it), a zero bias as wide as the widest product
+/// (`widest` bf16 columns), and cuBLASLt's workspace (`workspace_mb`, the
+/// tuning's). What a size-only walk of products lays, so what a voxel fit
+/// counts beside the slabs a dispatch states at its rows.
+#[must_use]
+pub(crate) fn stream_slabs(workspace_mb: u32, widest: u64) -> [(&'static str, u64); 3] {
+    [
+        (ANCHOR_PRODUCTS, UNFUSED_BYTES as u64),
+        (ANCHOR_ZERO_BIAS, widest * 2),
+        (LT_WORKSPACE, u64::from(workspace_mb) << 20),
+    ]
+}
 #[cfg(feature = "cuda")]
 pub use cublas::{Tile, skinny_rows, tile, tile_rows};
 #[cfg(feature = "cuda")]

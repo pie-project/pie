@@ -727,12 +727,16 @@ pub(super) fn decoded_weight_planes(
 /// launch's in turn, so the most one launch asks; and of the kernels a
 /// dispatch runs itself, each slab it names
 /// ([`crate::dispatch::stated_scratch`]) at the most any op asks of it, the
-/// slabs side by side. 0 where `budgets` seat no voxel axis.
+/// slabs side by side; and where it runs products, the slabs they ask one a
+/// stream whatever their rows ([`crate::kernels_cuda::linear::gemm::stream_slabs`],
+/// cuBLASLt's workspace at `workspace_mb`). 0 where `budgets` seat no voxel
+/// axis.
 pub(super) fn voxel_scratch(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
+    workspace_mb: u32,
 ) -> u64 {
     if budgets.voxels.is_none() {
         return 0;
@@ -758,11 +762,21 @@ pub(super) fn voxel_scratch(
                 .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
         };
         let mut slabs = std::collections::BTreeMap::<&'static str, u64>::new();
-        for node in &trace.nodes {
-            for (name, bytes) in crate::dispatch::stated_scratch(&node.op, &rows, &width) {
-                let most = slabs.entry(name).or_insert(0);
-                *most = (*most).max(bytes);
-            }
+        let stated = trace
+            .nodes
+            .iter()
+            .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &rows, &width))
+            .chain(
+                products(trace)
+                    .map(|widest| {
+                        crate::kernels_cuda::linear::gemm::stream_slabs(workspace_mb, widest)
+                    })
+                    .into_iter()
+                    .flatten(),
+            );
+        for (name, bytes) in stated {
+            let most = slabs.entry(name).or_insert(0);
+            *most = (*most).max(bytes);
         }
         let packed = poem::star::pattern::configure_scope(|| {
             trace
@@ -779,7 +793,123 @@ pub(super) fn voxel_scratch(
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs);
+        let _ = (trace, compiled, packs, workspace_mb);
         0
+    }
+}
+
+/// The widest row of a value `trace` reads or writes, where it runs a
+/// product (a `Linear` op): what the slabs its products ask one a stream
+/// are as wide as. `None` where it runs none.
+fn products(trace: &poem_ir::Trace) -> Option<u64> {
+    trace
+        .nodes
+        .iter()
+        .any(|node| matches!(node.op, poem_ir::Operation::Linear(_)))
+        .then(|| {
+            (trace.values.iter())
+                .filter_map(|decl| decl.ty.row_shape().map(|(_, width)| width))
+                .max()
+                .unwrap_or(0)
+        })
+}
+
+/// The slab a kernel pack's `configure` lays its scratch in, one a stream
+/// ([`crate::plugins::LoadedPacks::stated_scratch`] prices it).
+pub(super) const PACK_SCRATCH: &str = "poem.configure.scratch";
+
+/// The slabs [`voxel_scratch`] counts over `trace`, by name: each a
+/// dispatch states, the products' stream slabs, and the packs'.
+pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSet<&'static str> {
+    let one = |_: poem_ir::ValueId| 1;
+    trace
+        .nodes
+        .iter()
+        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one))
+        .chain(
+            products(trace)
+                .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest))
+                .into_iter()
+                .flatten(),
+        )
+        .map(|(name, _)| name)
+        .chain([PACK_SCRATCH])
+        .collect()
+}
+
+/// The slabs a size-only walk laid (`walked`, by name) that the voxel fit
+/// does not count (`counted`): a slab of a voxel load the fit never priced,
+/// which would leave the fit past the card. Empty where it counts them all.
+pub(super) fn unpriced_slabs<'a>(
+    walked: &[(&'a str, usize)],
+    counted: &std::collections::BTreeSet<&'static str>,
+) -> Vec<&'a str> {
+    walked
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !counted.contains(name))
+        .collect()
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::{counted_slabs, unpriced_slabs};
+
+    /// The slabs voxel models' size-only walks laid on a card, by name, as
+    /// their boots recorded them (`diagnostics = "arm-trace"`: `[arm-trace]
+    /// size-only walk: ...`), at their bf16 deployments. A walk needs a
+    /// device; a boot refuses by name any slab its fit does not count
+    /// ([`super::unpriced_slabs`]), and each it refused is recorded here.
+    const WALKED: &[(&str, &[&str])] = &[(
+        "wan2",
+        &[
+            "conv.conv3d.frame_cache",
+            "linear.anchor_products",
+            "attn.ragged.schedule",
+            "linear.lt_workspace",
+            "linear.anchor_zero_bias",
+        ],
+    )];
+
+    #[test]
+    fn a_slab_the_voxel_fit_does_not_count_is_named() {
+        let counted = ["conv.conv3d.frame_cache"].into_iter().collect();
+        let walked = [("conv.conv3d.frame_cache", 1), ("conv.unstated", 2)];
+        assert_eq!(unpriced_slabs(&walked, &counted), ["conv.unstated"]);
+        assert!(unpriced_slabs(&walked[..1], &counted).is_empty());
+    }
+
+    // Each recorded walk is of a voxel model of the catalog, and its fit
+    // counts each slab that walk lays, by name: a dispatch states it at its
+    // rows, or it is a product's stream slab or a pack's.
+    #[test]
+    fn every_voxel_model_counts_the_slabs_its_walk_lays() {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                poem_compiler::VoxelLadder::of(&trace, None, None, 1)?;
+                let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
+                let (_, walked) = WALKED.iter().find(|(name, _)| *name == entry)?;
+                let walked: Vec<(&str, usize)> = walked.iter().map(|name| (*name, 0)).collect();
+                let unpriced = unpriced_slabs(&walked, &counted_slabs(&trace));
+                Some(if unpriced.is_empty() {
+                    Ok(entry)
+                } else {
+                    Err(format!("{entry}: {unpriced:?} uncounted"))
+                })
+            },
+        );
+        let (counted, failed): (Vec<_>, Vec<_>) =
+            checked.into_iter().flatten().partition(Result::is_ok);
+        assert!(failed.is_empty(), "{failed:?}");
+        let counted: std::collections::BTreeSet<String> = counted.into_iter().flatten().collect();
+        for (name, _) in WALKED {
+            assert!(
+                counted.contains(*name),
+                "{name}: recorded, but no voxel model of the catalog"
+            );
+        }
     }
 }
