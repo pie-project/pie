@@ -421,15 +421,27 @@ async fn generate(
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
     let vae = lane("vae.decode", "latents")?;
-    // A size past the latents a reading states it reads a lane is the
-    // request's to fix: a 400 naming both, and where the model's meta
-    // states its largest picture, the source it states it from.
+    // A size past the latents a reading reads a lane is the request's to
+    // fix: a 400 naming both. The bound is what this deployment seats
+    // (its input's `most`); where the meta states the release's largest
+    // picture, its latents and source are named beside it.
     let meta = inferlet::meta::meta_value()?;
-    let largest = meta.pointer("/largest/source").and_then(|s| s.as_str());
+    let release = (meta
+        .pointer("/largest/pixels")
+        .and_then(serde_json::Value::as_u64))
+    .zip(meta.pointer("/largest/source").and_then(|s| s.as_str()))
+    .map(|(pixels, source)| {
+        let f = meta
+            .pointer("/latent/spatial_compression")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        (u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX), source)
+    });
     for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
         for input in decl.inputs.iter().filter(|i| i.name == "latents") {
             if let Some(model::RowCount::Most(most)) = input.rows {
-                images::voxels_fit(reading, n, most, largest)?;
+                images::voxels_fit(reading, n, most, release)?;
             }
         }
     }
