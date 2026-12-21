@@ -493,6 +493,13 @@ pub enum RowCount {
     Exact(u32),
     /// The fewest rows, a multiple of this, that hold the guest's own.
     Multiple(u32),
+    /// A voxel input's clips' patches and `rows` rows after them, which the
+    /// program makes from their index (a class token, registers); exactly
+    /// `patches` patches where it states them (a fixed position table).
+    PatchesPlus {
+        rows: u32,
+        patches: Option<u32>,
+    },
 }
 
 /// `readers` are the lane words, under `mask`, whose class reads the input.
