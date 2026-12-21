@@ -2183,7 +2183,7 @@ mod resolve_coverage_tests {
         #[cfg(feature = "rocm")]
         {
             use crate::kernels_cuda::linear::dense::select_instantiation_key;
-            use crate::kernels_cuda::linear::routes::{Kernel, Kind, Routes};
+            use crate::kernels_cuda::linear::routes::Kind;
 
             let mut tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
             // Exercise MI300X-like turned + wide-turned + dense-batch windows.
@@ -2208,61 +2208,38 @@ mod resolve_coverage_tests {
             );
 
             let cus = 304u32;
-            let route_tables = [
-                Routes::all(Kernel::Skinny as u32),
-                Routes::all(Kernel::Turned as u32),
-            ];
-            for routes in &route_tables {
-                for &kind in &Kind::ALL {
-                    for &(n, k) in shapes {
-                        let resolved_keys: BTreeSet<String> = resolved_m
-                            .iter()
-                            .map(|&m| {
-                                select_instantiation_key(&tuning, Some(routes), cus, kind, m, n, k)
-                            })
-                            .collect();
+            for &kind in &Kind::ALL {
+                for &(n, k) in shapes {
+                    let resolved_keys: BTreeSet<String> = resolved_m
+                        .iter()
+                        .map(|&m| select_instantiation_key(&tuning, cus, kind, m, n, k))
+                        .collect();
 
-                        for &m_seen in arbitrary_prefill_m {
-                            let key = select_instantiation_key(
-                                &tuning,
-                                Some(routes),
-                                cus,
-                                kind,
-                                m_seen,
-                                n,
-                                k,
-                            );
-                            assert!(
-                                resolved_keys.contains(&key),
-                                "ROCm resolve missed key `{key}` for arbitrary prefill \
+                    for &m_seen in arbitrary_prefill_m {
+                        let key = select_instantiation_key(&tuning, cus, kind, m_seen, n, k);
+                        assert!(
+                            resolved_keys.contains(&key),
+                            "ROCm resolve missed key `{key}` for arbitrary prefill \
                                  m={m_seen} kind={kind:?} n={n} k={k}"
-                            );
-                        }
+                        );
+                    }
 
-                        for fresh in 1..=max_lanes {
-                            for continuing in 1..=(max_lanes - fresh) {
-                                let readout_m = fresh + continuing;
-                                for &prefill_bucket in &buckets {
-                                    if prefill_bucket < readout_m {
-                                        continue;
-                                    }
-                                    for m_seen in [continuing, readout_m, prefill_bucket] {
-                                        let key = select_instantiation_key(
-                                            &tuning,
-                                            Some(routes),
-                                            cus,
-                                            kind,
-                                            m_seen,
-                                            n,
-                                            k,
-                                        );
-                                        assert!(
-                                            resolved_keys.contains(&key),
-                                            "ROCm resolve missed key `{key}` for fresh={fresh} \
+                    for fresh in 1..=max_lanes {
+                        for continuing in 1..=(max_lanes - fresh) {
+                            let readout_m = fresh + continuing;
+                            for &prefill_bucket in &buckets {
+                                if prefill_bucket < readout_m {
+                                    continue;
+                                }
+                                for m_seen in [continuing, readout_m, prefill_bucket] {
+                                    let key =
+                                        select_instantiation_key(&tuning, cus, kind, m_seen, n, k);
+                                    assert!(
+                                        resolved_keys.contains(&key),
+                                        "ROCm resolve missed key `{key}` for fresh={fresh} \
                                              continuing={continuing} bucket={prefill_bucket} \
                                              m={m_seen} kind={kind:?} n={n} k={k}"
-                                        );
-                                    }
+                                    );
                                 }
                             }
                         }
@@ -2286,28 +2263,10 @@ mod resolve_coverage_tests {
             let np2_resolved_m = resolved_row_counts(&np2_plan, &sparse_buckets);
             let np2_keys: BTreeSet<String> = np2_resolved_m
                 .iter()
-                .map(|&m| {
-                    select_instantiation_key(
-                        &tuning,
-                        Some(&route_tables[0]),
-                        cus,
-                        Kind::Plain,
-                        m,
-                        32,
-                        1024,
-                    )
-                })
+                .map(|&m| select_instantiation_key(&tuning, cus, Kind::Plain, m, 32, 1024))
                 .collect();
             for m_seen in 1..=np2_max_rows {
-                let key = select_instantiation_key(
-                    &tuning,
-                    Some(&route_tables[0]),
-                    cus,
-                    Kind::Plain,
-                    m_seen,
-                    32,
-                    1024,
-                );
+                let key = select_instantiation_key(&tuning, cus, Kind::Plain, m_seen, 32, 1024);
                 assert!(
                     np2_keys.contains(&key),
                     "ROCm non-pow2 max_rows={np2_max_rows} missed `{key}` for m={m_seen}"
