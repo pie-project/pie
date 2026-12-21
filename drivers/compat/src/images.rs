@@ -262,12 +262,20 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
 /// A 400 for a size whose `voxels` latents a lane are past the `most` the
 /// model's `reading` reads a lane (its `latents` input's `most(n)`), naming
 /// both: a request too large for the model, not a server fault.
-pub fn voxels_fit(reading: &str, voxels: u32, most: u32) -> Result<(), ApiError> {
+pub fn voxels_fit(
+    reading: &str,
+    voxels: u32,
+    most: u32,
+    largest: Option<&str>,
+) -> Result<(), ApiError> {
     if voxels > most {
+        let source = largest.map_or_else(String::new, |source| {
+            format!(" (its largest picture, as {source} states it)")
+        });
         return Err(invalid(
             format!(
                 "this `size` is {voxels} latents a picture; this model's `{reading}` reads at \
-                 most {most}: ask for a smaller `size`"
+                 most {most}{source}: ask for a smaller `size`"
             ),
             "size",
         ));
@@ -310,12 +318,12 @@ mod tests {
 
     #[test]
     fn a_picture_past_the_latents_a_reading_reads_is_refused_naming_both() {
-        assert_eq!(voxels_fit("denoise", 16384, 16384), Ok(()));
-        let refused = voxels_fit("vae.decode", 16641, 16384).unwrap_err();
+        assert_eq!(voxels_fit("denoise", 16384, 16384, None), Ok(()));
+        let refused = voxels_fit("vae.decode", 16641, 16384, Some("the card")).unwrap_err();
         assert_eq!(refused.status, 400);
         let message = refused.body["error"]["message"].as_str().unwrap();
         assert!(
-            ["16641", "16384", "vae.decode"]
+            ["16641", "16384", "vae.decode", "the card"]
                 .iter()
                 .all(|f| message.contains(f)),
             "{message}"

@@ -351,7 +351,7 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(c.largest // 64)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -363,7 +363,7 @@ def vae(c):
         output("pixels", pixels, grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.largest)), egrid, shape3)[0]
         for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
             for res in stage:
                 eh = res(eh, egrid)
@@ -413,6 +413,9 @@ def krea2(c, kv = dtype.bf16):
             # denoiser's attention (denoise.py:211, transformer_krea2.py:
             # 503-508): read as unpadded.
             "text": {"max_tokens": 546, "cut": "prompt", "pad": "none"},
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            "largest": {"pixels": c.largest, "source": c.largest_source},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
@@ -430,6 +433,10 @@ SIZES = {
     # Krea-2: a 12B single-stream gated-attention DiT with TextFusion over a
     # Qwen3-VL 4B text encoder read at twelve taps.
     "12b": struct(
+        # Its largest picture, 2048x2048: krea-ai/krea-2@db3984fb README.md
+        # (":56", "1k ~ 2k resolution"; ":73", `--width/--height` 1024 ~ 2048).
+        largest = 2048 * 2048,
+        largest_source = "krea-ai/krea-2@db3984fb README.md:56,73 (1k ~ 2k resolution)",
         layers = 36,
         vocab = 151936,
         dim = 6144,

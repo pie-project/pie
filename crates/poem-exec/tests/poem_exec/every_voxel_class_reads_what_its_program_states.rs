@@ -69,3 +69,33 @@ fn a_stated_most_is_what_a_lane_reads() {
         .collect();
     assert_eq!(pixels, [1024 * 1024], "{sdxl:?}");
 }
+
+/// A picture model's VAE reads, a lane, the latents and pixels of the
+/// largest picture its release documents, whatever a fire's tokens: its
+/// classes are seated for that, not for the token top's latents.
+#[test]
+fn a_picture_vae_reads_its_largest_picture() {
+    for (name, largest, factor) in [
+        ("krea2-bf16-kv-bf16", 2048 * 2048, 8),
+        ("flux3-bf16-kv-bf16", 4096 * 4096, 8),
+        ("qwen_image-bf16-kv-bf16", 2400 * 1792, 16),
+        ("flux2-bf16-kv-bf16", 2048 * 2048, 8),
+        ("z_image-bf16-kv-bf16", 2048 * 2048, 8),
+    ] {
+        let classes = needs(name);
+        let read = |input: &str, tokens| -> Vec<u64> {
+            (classes.iter())
+                .filter(|(at, need)| at == input && need.is_some_and(|need| need.voxels(1, 1) > 1))
+                .map(|(_, need)| need.unwrap().voxels(tokens, 1))
+                .collect()
+        };
+        let latents = largest / (factor * factor);
+        for tokens in [1024, 8192] {
+            assert!(
+                read("latents", tokens).contains(&latents),
+                "{name}: its decode reads {latents} latents a lane at {tokens} tokens: {classes:?}"
+            );
+            assert_eq!(read("pixels", tokens), [largest], "{name}: {classes:?}");
+        }
+    }
+}
