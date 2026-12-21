@@ -128,7 +128,7 @@ fn both(
     let contract = {
         let mut b = poem::import::Builder::new(&source, 1, Platform::Cuda);
         b.read_own(&table()).expect("the table reads");
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
     let mut shell = Shell::load(Boot {
