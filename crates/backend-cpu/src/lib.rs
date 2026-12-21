@@ -1659,7 +1659,8 @@ impl CpuBackend {
             .first()
             .map(|(_, ids)| ids.as_slice())
             .unwrap_or(&[]);
-        let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
+        // every page holding a row before `start_pos`, the one it starts in among them
+        let prefix_pages = start_pos.div_ceil(self.page_size.max(1)) as usize;
         let needs_hydrate = start_pos > 0
             && !lane_pages.is_empty()
             && prefix_pages <= lane_pages.len()
@@ -2298,6 +2299,43 @@ mod tests {
         assert_eq!(
             l2.steps[0].readouts[0].values.as_slice(),
             ref_d_vals.as_slice()
+        );
+    }
+
+    /// A slot continuing a sequence another slot wrote, from a position
+    /// mid-page, reads every row before it: the page it starts in is
+    /// hydrated too, not only the whole pages before it.
+    #[test]
+    fn a_slot_continuing_mid_page_reads_the_rows_of_its_page() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let weights = deterministic_weights(42);
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        local.load(load_request(trace)).expect("local load");
+        let prompt: Vec<u32> = (0..PAGE + 4).map(|t| (t * 5 + 1) % VOCAB).collect();
+        let held = prompt.len() as u32;
+        let tables = vec![(engine::ShapeId(0), vec![7, 9])];
+        let on = |slot: u32, tokens: Vec<u32>, from: u32, held: u32| {
+            let mut step = step_for(
+                slot,
+                tokens.clone(),
+                (from..from + tokens.len() as u32).collect(),
+                held,
+            );
+            step.lanes[0].tables = tables.clone();
+            FrameSubmission::of(step)
+        };
+        local
+            .submit(&on(0, prompt, 0, 0))
+            .expect("slot 0 writes the prompt");
+        let own = local
+            .submit(&on(0, vec![3], held, held))
+            .expect("slot 0 continues");
+        let foreign = local
+            .submit(&on(1, vec![3], held, held))
+            .expect("slot 1 continues from the pages");
+        assert_eq!(
+            foreign.steps[0].readouts[0].values, own.steps[0].readouts[0].values,
+            "the slot that wrote the pages and one that reads them answer alike"
         );
     }
 
