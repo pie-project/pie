@@ -9,14 +9,14 @@
 # deployment's precisions hold them, the encoder's projections the group
 # `proj`.
 #
-# A picture is seen in two readings: `patch` cuts its pixels, handed in
-# [-1, 1] and normalized as the release's processor normalizes them, into
-# patch rows, which `encode` reads after the CLS and register rows, with the
-# lane's grid of patches (`grid`, its rows and columns). The position table,
-# learned over `grid_side` square, is resized to that grid as the release
-# resizes it (bicubic, its corners unaligned). Its `meta` states how a
-# picture is sized, as the release's processor sizes it, and the patches
-# and the rows the readings take.
+# A lane carries a picture as its clip, handed in [-1, 1] and normalized as
+# the release's processor normalizes it: its rows are the picture's
+# patches, then the register rows and the CLS row it makes (`patches_plus`).
+# The position table, learned over `grid_side` square, is resized to the
+# picture's grid of patches as the release resizes it (bicubic, its corners
+# unaligned); each lane's `embeddings` is its CLS row after the final
+# LayerNorm. Its `meta` states how a picture is sized, as the release's
+# processor sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
@@ -35,12 +35,8 @@ def patch_stem(c):
         proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        x = pixels_normalized(arm.input("pixels", dtype.f32, "voxel", 3), MEAN, STD)
-        y, grid = s.proj(x.cast(dtype.bf16), grid, shape_p)
-        output("patches", y, grid = grid)
-        return y
+    def forward(s, x, grid):
+        return s.proj(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_p)
 
     return module(s, forward)
 
@@ -104,9 +100,11 @@ def dinov2_layer(c):
 
 def dinov2_encoder(c, n_layers):
     max_pos = 1 + c.grid_side * c.grid_side
+    r = c.num_register_tokens
     s = struct(
+        stem = patch_stem(c),
         cls_token = weight([c.hidden]),
-        register_tokens = weight([c.num_register_tokens, c.hidden]) if c.num_register_tokens > 0 else None,
+        register_tokens = weight([r, c.hidden]) if r > 0 else None,
         pos_embed = weight([max_pos, c.hidden]),
         layers = [dinov2_layer(c) for _ in range(n_layers)],
         layernorm = layernorm(c.hidden, eps = c.eps),
@@ -114,29 +112,47 @@ def dinov2_encoder(c, n_layers):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("patches", dtype.bf16, "row", c.hidden)
-        pos = arm.positions()
-        posf = pos.cast(dtype.f32)
-        is_cls_1d = posf.eq(0.0)
-        is_cls = ops.gather.reshape(is_cls_1d, [1])
-        r = c.num_register_tokens
-        grid_hw = ops.gather.rows(arm.input("grid", dtype.f32, "lane", 2), arm.request_of_token())
-        gh, gw = ops.gather.split_cols(grid_hw, [1, 1])
-        cell = ops.gather.reshape((posf - float(1 + r)).max(0.0), [1])
-        patch_row = resized_table_rows(s.pos_embed, c.grid_side, 1, cell, gh, gw)
-        cls_pos = ops.gather.embed(fill_like(posf, 0.0).cast(dtype.i32), s.pos_embed, max_pos)
-        pos_row = is_cls.select(cls_pos.cast(dtype.f32), patch_row).cast(y.dtype)
+
+        # A lane's clip is its picture; its rows the picture's patches, in
+        # order, then the register rows and last the CLS row.
+        tgrid = arm.token_grid([1, c.patch, c.patch])
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1 + r))
+        v, vgrid = s.stem(x, arm.grid())
+        y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
+
+        # Each row's patch `(row, col)` and its picture's patch rows and
+        # columns; past the patches zeros, but the row's index at `at`, the
+        # lane's patches (`lane_hw`) ahead of it.
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        at, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        is_patch = gh.ge(1.0)
+        lane_hw = ops.gather.rows(
+            ops.gather.segment_pool(gh * gw, g.csr, "first"),
+            arm.request_of_token(),
+        )
+        prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
+        is_cls = prefix.eq(float(r))
+
+        # The CLS row at the table's first position, a patch at the table
+        # resized to its picture's grid; the registers, at none, after.
+        patch_pos = resized_table_rows(s.pos_embed, c.grid_side, 1, row, col, gh, gw)
+        cls_pos = ops.gather.embed(fill_like(at, 0.0).cast(dtype.i32), s.pos_embed, max_pos)
+        patch_pos = is_patch.select(patch_pos, fill_like(patch_pos, 0.0))
+        pos_row = is_cls.select(cls_pos.cast(dtype.f32), patch_pos).cast(y.dtype)
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
         y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
         if s.register_tokens != None:
-            is_reg = ops.gather.reshape(posf.ge(1.0) * posf.le(float(r)), [1])
-            reg_idx = (posf - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
+            is_reg = prefix.ge(0.0) * prefix.le(float(r - 1))
+            reg_idx = prefix.max(0.0).min(float(r - 1)).cast(dtype.i32)
             reg_row = ops.gather.embed(reg_idx, s.register_tokens, r)
             y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
         for layer in s.layers:
             y = layer(y, g)
         h = s.layernorm(y)
-        out = ops.gather.rows(h, arm.readout_rows())
+
+        # A lane's vector is its CLS row: its last.
+        rows = ops.gather.pack_rows(h, g.perm)
+        out = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
         output("embeddings", out)
         return out
 
@@ -146,28 +162,21 @@ def dino2(c, layers = None):
     """The DINOv2 of dimensions `c`, `layers` deep (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
         fail("DINOv2: heads * head_dim must equal hidden")
-    s = struct(
-        stem = patch_stem(c),
-        encoder = dinov2_encoder(c, layers or c.layers),
-    )
+    s = struct(encoder = dinov2_encoder(c, layers or c.layers))
 
     def forward(s, inputs):
-        switch("reading", ["patch", "encode"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.stem(reading("patch"))
-        s.encoder(reading("encode"))
+        s.encoder(inputs)
 
     # How a picture is sized: scaled, aspect kept, to the release's shorter
     # side, then its square cut from the center (bicubic, as the processor
-    # resamples); `encode` reads the CLS and register rows ahead of its
-    # patches.
+    # resamples); a lane reads its CLS and register rows past the patches.
     meta = {
         "image": {
             "resize": {"shortest_edge": 256},
             "crop": {"height": 224, "width": 224},
             "filter": "bicubic",
             "patch": c.patch,
-            "lead": 1 + c.num_register_tokens,
+            "plus": 1 + c.num_register_tokens,
         },
     }
 

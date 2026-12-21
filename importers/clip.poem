@@ -27,7 +27,7 @@ def read_hf(b, s):
     read_wb(b, t.final_ln, "text_model.final_layer_norm")
     b.read(t.text_proj, "text_projection.weight")
     pw = "vision_model.embeddings.patch_embedding.weight"
-    b.read_expr(s.vision_stem.proj.w, src(pw).transmute(s.vision_stem.proj.w.shape, stored(pw)))
+    b.read_expr(s.vision.stem.proj.w, src(pw).transmute(s.vision.stem.proj.w.shape, stored(pw)))
     v = s.vision
     b.read(v.class_embed, "vision_model.embeddings.class_embedding")
     b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
