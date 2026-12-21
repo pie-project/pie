@@ -2352,6 +2352,24 @@ impl<'c> Run<'c> {
         )
     }
 
+    /// Whether `id` is laid over the fire's token rows as a row index
+    /// names them: from the fire's first row, as `readout_rows` counts
+    /// every lane's rows, so a window that starts past it reads `id` from
+    /// the fire's first row and not its own. A gathered window's rows are
+    /// its own, and so are a readout-rowed or expert value's.
+    pub(crate) fn indexed_fire_wide(&self, id: ValueId) -> bool {
+        #[cfg(feature = "device")]
+        if self.expert_shaped(id) {
+            return false;
+        }
+        self.window().gathered.is_none()
+            && !self.readout_rowed_shaped(id)
+            && matches!(
+                &self.values[id.0 as usize].ty,
+                Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Tokens))
+            )
+    }
+
     pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
         matches!(
             &self.values[id.0 as usize].ty,

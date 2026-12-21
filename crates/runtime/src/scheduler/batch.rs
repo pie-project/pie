@@ -359,6 +359,8 @@ fn verifies(request: &PendingRequest) -> Vec<usize> {
 pub(crate) struct StepGroup {
     instances: HashSet<::engine::InstanceId>,
     verifies: Vec<usize>,
+    /// The words of its lanes that carry clips ([`clip_words`]).
+    clip_words: Vec<u64>,
     pipelines: HashSet<ProcessId>,
     /// The ring ends its fires move: a second fire moving one of them goes
     /// a step later, so a ring's cursor moves once a step at each end.
@@ -402,6 +404,20 @@ fn decodes(request: &PendingRequest) -> bool {
         .lanes
         .iter()
         .any(|lane| lane.tokens.len() <= 1)
+}
+
+/// The words of `request`'s lanes that carry clips, each once.
+fn clip_words(request: &PendingRequest) -> Vec<u64> {
+    let mut words: Vec<u64> = Vec::new();
+    for voxels in &request.request.voxels {
+        let Some(lane) = request.request.lanes.get(voxels.lane as usize) else {
+            continue;
+        };
+        if !words.contains(&lane.lane.word) {
+            words.push(lane.lane.word);
+        }
+    }
+    words
 }
 
 /// One end of a ring: where its fires take (the head) or put (the tail).
@@ -455,6 +471,13 @@ impl StepGroup {
         // a step mixing images with other members eagerly, every lane in it
         // waiting out the slower step.
         if usage.images > 0 || self.images > 0 {
+            return false;
+        }
+        // The engine seats one voxel class a fire: a member carrying clips
+        // of another word than the step's clips goes in a later step.
+        if let Some(first) = self.clip_words.first()
+            && clip_words(request).iter().any(|word| word != first)
+        {
             return false;
         }
         // Prompts only, past what the engine carries a body for: refused
@@ -570,6 +593,11 @@ impl StepGroup {
         let usage = request_capacity_usage(request, page_size);
         if self.forward_requests == 0 {
             self.verifies = verifies(request);
+        }
+        for word in clip_words(request) {
+            if !self.clip_words.contains(&word) {
+                self.clip_words.push(word);
+            }
         }
         self.instances.insert(request.instance_id);
         if let Some(pid) = request.pipeline_id {
@@ -1008,6 +1036,7 @@ mod tests {
         a_frames_cells_are_one_per_member_and_never_shared();
         a_step_carries_no_more_than_its_rungs_tokens();
         a_step_reads_out_no_more_rows_than_the_load_reserved();
+        a_step_seats_the_clips_of_one_word();
     }
 
     /// A float lane's rows go through the fire's readout plane as a
@@ -1048,6 +1077,47 @@ mod tests {
             .expect("a request past the reservation by itself is refused");
         assert!(refused.contains("readout plane"), "{refused}");
         assert_eq!(admission.single_request_limit_error(&float(7, 8)), None);
+    }
+
+    /// The engine seats one voxel class a fire: requests carrying clips of
+    /// one word step together, one of another word goes in a later step,
+    /// and a request carrying none joins either.
+    fn a_step_seats_the_clips_of_one_word() {
+        let clips = |instance: u64, word: u64| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![0], 0, Vec::new());
+            lane.lane.word = word;
+            lane.lane.kv_less = true;
+            let request = FireRequest {
+                lanes: vec![lane],
+                voxels: vec![::engine::fire::StepVoxels {
+                    lane: 0,
+                    clips: vec![[1, 4, 4]],
+                    payload: Vec::new(),
+                    input: 0,
+                }],
+                ..FireRequest::default()
+            };
+            pending(request, InstanceId(instance))
+        };
+        let mut group = StepGroup::default();
+        assert!(!group.push(&clips(1, 0x10), limits(), 16));
+        assert!(
+            group.accepts(&clips(2, 0x10), limits(), 16),
+            "clips of the step's word"
+        );
+        assert!(
+            !group.accepts(&clips(2, 0x20), limits(), 16),
+            "clips of another word, which the engine seats in a fire of their own"
+        );
+        assert!(
+            group.accepts(&pending(decode(9, 1), InstanceId(3)), limits(), 16),
+            "a member carrying no clips"
+        );
+        let mut plain = StepGroup::default();
+        assert!(!plain.push(&pending(decode(9, 1), InstanceId(3)), limits(), 16));
+        assert!(plain.accepts(&clips(1, 0x20), limits(), 16));
+        assert!(!plain.push(&clips(1, 0x20), limits(), 16));
+        assert!(!plain.accepts(&clips(2, 0x10), limits(), 16));
     }
 
     /// A step's lanes share one rung's replay scratch, which holds the
