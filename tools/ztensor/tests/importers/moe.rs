@@ -384,3 +384,89 @@ mod mistral5 {
         );
     }
 }
+
+mod glm5 {
+    use super::*;
+
+    /// A GLM-5.3 release `depth` layers deep (three dense, then eight
+    /// experts a layer), its MTP draft head the layer after the last: bf16,
+    /// Transformers' names under `model.`.
+    fn v5p3(depth: u64) -> Vec<Held> {
+        let (vocab, hidden, dense_layers, heads) = (154_880, 6144, 3, 64);
+        let (q_lora_rank, kv_lora_rank, nope, rope, v_head_dim) = (2048, 512, 192, 64, 256);
+        let (index_heads, index_head_dim) = (32, 128);
+        let (dense_inter, experts, moe_inter) = (12288, 8, 2048);
+        let mut tensors: Vec<Held> = Vec::new();
+        let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
+        put("model.embed_tokens.weight".into(), vec![vocab, hidden]);
+        put("model.norm.weight".into(), vec![hidden]);
+        put("lm_head.weight".into(), vec![vocab, hidden]);
+        let mut f32s = Vec::new();
+        for l in 0..=depth {
+            let n = |leaf: &str| format!("model.layers.{l}.{leaf}");
+            put(n("input_layernorm.weight"), vec![hidden]);
+            put(n("post_attention_layernorm.weight"), vec![hidden]);
+            let a = |leaf: &str| n(&format!("self_attn.{leaf}"));
+            put(a("q_a_proj.weight"), vec![q_lora_rank, hidden]);
+            put(a("q_a_layernorm.weight"), vec![q_lora_rank]);
+            put(
+                a("q_b_proj.weight"),
+                vec![heads * (nope + rope), q_lora_rank],
+            );
+            put(
+                a("kv_a_proj_with_mqa.weight"),
+                vec![kv_lora_rank + rope, hidden],
+            );
+            put(a("kv_a_layernorm.weight"), vec![kv_lora_rank]);
+            put(
+                a("kv_b_proj.weight"),
+                vec![heads * (nope + v_head_dim), kv_lora_rank],
+            );
+            put(a("o_proj.weight"), vec![hidden, heads * v_head_dim]);
+            put(
+                a("indexer.wq_b.weight"),
+                vec![index_heads * index_head_dim, q_lora_rank],
+            );
+            put(a("indexer.wk.weight"), vec![index_head_dim, hidden]);
+            put(a("indexer.weights_proj.weight"), vec![index_heads, hidden]);
+            put(a("indexer.k_norm.weight"), vec![index_head_dim]);
+            put(a("indexer.k_norm.bias"), vec![index_head_dim]);
+            let mlp = |put: &mut dyn FnMut(String, Vec<u64>), p: String, inter: u64| {
+                put(format!("{p}.gate_proj.weight"), vec![inter, hidden]);
+                put(format!("{p}.up_proj.weight"), vec![inter, hidden]);
+                put(format!("{p}.down_proj.weight"), vec![hidden, inter]);
+            };
+            if l == depth {
+                put(n("enorm.weight"), vec![hidden]);
+                put(n("hnorm.weight"), vec![hidden]);
+                put(n("eh_proj.weight"), vec![hidden, 2 * hidden]);
+                put(n("shared_head.norm.weight"), vec![hidden]);
+            }
+            if l < dense_layers {
+                mlp(&mut put, n("mlp"), dense_inter);
+                continue;
+            }
+            put(n("mlp.gate.weight"), vec![experts, hidden]);
+            f32s.push((n("mlp.gate.e_score_correction_bias"), vec![experts]));
+            mlp(&mut put, n("mlp.shared_experts"), moe_inter);
+            for e in 0..experts {
+                mlp(&mut put, n(&format!("mlp.experts.{e}")), moe_inter);
+            }
+        }
+        tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
+        tensors
+    }
+
+    /// A cut shallower than the release (`layers=4` of six) reads the draft
+    /// head where the release stores it, after the release's last layer,
+    /// not at the cut's depth, where the release holds an ordinary layer.
+    #[test]
+    fn glm5_reads_the_draft_head_after_the_release_s_last_layer_under_a_cut() {
+        let release = written(v5p3(6)).with_file("config.json", r#"{"rope_theta": 8000000.0}"#);
+        crate::common::reads_cut(
+            "glm5.poem",
+            &["experts=8", "layers=4", "size=v5p3"],
+            &release,
+        );
+    }
+}
