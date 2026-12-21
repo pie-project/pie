@@ -352,7 +352,9 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
 
     def forward(s, arm, first):
         g0 = arm.grid()
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch))
+        # A fire decodes one latent frame, which the frame caches hold at
+        # most `p0` latents of.
+        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = most(p0)))
         z = standardize(z, s.denorm_bias, s.denorm_scale)
         z, g = s.post_quant(z, g0, shape1)
         x, _ = s.conv_in(z, g, shape3)
@@ -408,7 +410,10 @@ def vae_encoder(vdt, latents_mean, latents_std, residual):
 
     def forward(s, arm, first):
         g0 = arm.grid()
-        px = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        # A fire encodes the frames of one latent frame, the temporal
+        # compression's four at most, each of the `64 * p0` pixels (after
+        # unshuffling) its frame cache holds.
+        px = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(4 * 64 * p0 * patch * patch))
         x, g = ops.conv.pixel_unshuffle(px, g0, [1, patch, patch]) if patch > 1 else (px, g0)
         x, g = s.conv_in(x, g, shape3)
 
