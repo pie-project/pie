@@ -442,6 +442,56 @@ fn max_tokens_of(meta: &Value) -> Option<u32> {
     int(meta.get("text")?.get("max_tokens")).filter(|&n| n > 0)
 }
 
+/// How the model's text encoder pads a prompt, where its release reads the
+/// padding (`meta.text.pad`): out to the next multiple of `multiple` rows
+/// (no further than `text.max_tokens`), each pad the tokenizer's `pad`
+/// token. No row attends a pad; a pad reads at its own index, or at
+/// `position` where stated. Every row, the pads too, is the prompt's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextPad {
+    pub multiple: u32,
+    pub position: Option<u32>,
+}
+
+impl TextPad {
+    /// The padding `meta` states, if any; one stated unreadably is refused.
+    pub fn of(meta: &Value) -> Result<Option<TextPad>, String> {
+        let Some(pad) = at(meta, &["text", "pad"]) else {
+            return Ok(None);
+        };
+        let multiple = int(pad.get("multiple"))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("`text.pad` states no `multiple` of rows: {pad}"))?;
+        let position = match pad.get("position") {
+            None => None,
+            stated => Some(
+                int(stated)
+                    .ok_or_else(|| format!("`text.pad.position` is a row position, not {pad}"))?,
+            ),
+        };
+        if let Some(key) = pad
+            .as_object()
+            .and_then(|o| o.keys().find(|k| *k != "multiple" && *k != "position"))
+        {
+            return Err(format!("`text.pad` states `{key}`, which is not read"));
+        }
+        Ok(Some(TextPad { multiple, position }))
+    }
+
+    /// The rows a prompt of `own` ids is read at: `own` padded out to the
+    /// multiple, no further than `max` (where stated) nor short of `own`.
+    #[must_use]
+    pub fn rows(&self, own: u32, max: Option<u32>) -> u32 {
+        let to = own.next_multiple_of(self.multiple);
+        max.map_or(to, |max| to.min(max)).max(own)
+    }
+}
+
+/// How the bound model's text encoder pads a prompt ([`TextPad`]).
+pub fn text_pad() -> Result<Option<TextPad>, String> {
+    TextPad::of(&meta_value()?)
+}
+
 /// The noise schedule the bound model was trained under, where it states
 /// one (a model whose schedule is a reading states none).
 ///
@@ -478,5 +528,41 @@ mod meta_tests {
             why.contains("does not read as JSON") && why.contains("EOF"),
             "{why}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_stated_pad_pads_to_its_multiple_and_no_further_than_the_most_tokens() {
+        let of = |meta: Value| TextPad::of(&meta);
+        assert_eq!(of(json!({"text": {"max_tokens": 512}})), Ok(None));
+        let to_512 = of(json!({"text": {"pad": {"multiple": 512}}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(to_512.position, None);
+        assert_eq!(to_512.rows(16, Some(512)), 512);
+        let by_80 = of(json!({"text": {"pad": {"multiple": 80, "position": 1}}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_80.position, Some(1));
+        assert_eq!(by_80.rows(80, None), 80);
+        assert_eq!(by_80.rows(81, None), 160);
+        assert_eq!(by_80.rows(4090, Some(4096)), 4096);
+        for (pad, named) in [
+            (json!({}), "`multiple`"),
+            (json!({"multiple": 0}), "`multiple`"),
+            (
+                json!({"multiple": 8, "position": -1}),
+                "`text.pad.position`",
+            ),
+            (json!({"multiple": 8, "side": "left"}), "`side`"),
+        ] {
+            let why = of(json!({"text": {"pad": pad}})).unwrap_err();
+            assert!(why.contains(named), "{pad}: {why}");
+        }
     }
 }

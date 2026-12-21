@@ -278,7 +278,7 @@ def qwen3_layer(c, kv):
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale, mask = arm.whole_mask())
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -448,25 +448,24 @@ def flux2(c):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    return program(
-        s,
-        forward,
-        meta = published(c, {
-            "latent": {
-                "channels": 32,
-                "spatial_compression": 8,
-                "temporal_compression": 1,
-                "first_frames": 1,
-            },
-            # A reference picture is read under a megapixel, Lanczos-shrunk
-            # with its sides floored, its centre cut to the 16 pixels a
-            # token covers: as the release lays out each picture it edits.
-            "reference": {
-                "max_pixels": 1048576,
-                "multiple": 16,
-            },
-        }),
-    )
+    meta = {
+        "latent": {
+            "channels": 32,
+            "spatial_compression": 8,
+            "temporal_compression": 1,
+            "first_frames": 1,
+        },
+        # A reference picture is read under a megapixel, Lanczos-shrunk
+        # with its sides floored, its centre cut to the 16 pixels a
+        # token covers: as the release lays out each picture it edits.
+        "reference": {
+            "max_pixels": 1048576,
+            "multiple": 16,
+        },
+    }
+    if c.text:
+        meta["text"] = c.text
+    return program(s, forward, meta = published(c, meta))
 
 # The sizes, by name.
 SIZES = {
@@ -498,6 +497,9 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = QWEN3_TEXT_TOKENIZER,
+        # Its release reads a prompt padded out to 512 rows (right-padded,
+        # the pads' keys masked) and denoises over all 512.
+        text = {"max_tokens": 512, "pad": {"multiple": 512}},
     ),
     # FLUX.2 [klein] 9B: 8 double- and 24 single-stream blocks, distilled to four
     # steps, with its Qwen3 8B text encoder and VAE.
@@ -527,6 +529,9 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = QWEN3_TEXT_TOKENIZER,
+        # Its release reads a prompt padded out to 512 rows (right-padded,
+        # the pads' keys masked) and denoises over all 512.
+        text = {"max_tokens": 512, "pad": {"multiple": 512}},
     ),
     # FLUX.2 [dev]: 8 double- and 48 single-stream blocks, guidance-distilled, with
     # its Mistral Small 3.1 text encoder and VAE.
@@ -556,6 +561,9 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = MISTRAL3_TOKENIZER,
+        # Its release pads a prompt to 512 rows too, on the side its
+        # tokenizer pads (not yet read from the release): stated unpadded.
+        text = None,
     ),
 }
 

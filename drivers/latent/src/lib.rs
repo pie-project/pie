@@ -42,7 +42,9 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
 
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
 /// their count: one text pass, a lane and group a prompt. The first `drop`
-/// rows of each, its template's own, are left out.
+/// rows of each, its template's own, are left out. Where the model states
+/// its text padding ([`model::TextPad`]), each prompt is read padded, no row
+/// attending a pad, and its pads' rows are the prompt's too.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
@@ -64,16 +66,28 @@ fn encode(
             context.width
         ));
     }
+    let pad = model::text_pad()?;
+    let max = model::text_max_tokens()?;
     let pass = ForwardPass::new();
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
+    // Each prompt's ids before its padding.
+    let mut owns = Vec::with_capacity(prompts.len());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
         // Cut where the model's text encoder stops reading, as its
         // release's tokenizer does.
-        let ids = match model::text_max_tokens()? {
+        let mut ids = match max {
             Some(max) => cut(read(prompt)?, max, model::role("eos")),
             None => read(prompt)?,
         };
+        let own = ids.len() as u32;
+        if let Some(pad) = pad {
+            ids.resize(
+                pad.rows(own, max) as usize,
+                inferlet::tokenizer::role("pad")?,
+            );
+        }
+        owns.push(own);
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -106,9 +120,39 @@ fn encode(
     let all = indptr[prompts.len()];
     pass.embed(&Channel::from(tokens), &Channel::from(indptr))?;
     pass.readout(&Channel::from_iter(0..all))?;
+    // Padded, a row attends its prompt's own ids at or before it, and a pad
+    // reads where the model states.
+    let positions = match pad {
+        Some(pad) => {
+            let keys = lens.iter().map(|&(total, ..)| total).max().unwrap_or(0);
+            let mut mask = Vec::with_capacity((all * keys) as usize);
+            let mut at = Vec::with_capacity(all as usize);
+            for (&(total, ..), &own) in lens.iter().zip(&owns) {
+                for row in 0..total {
+                    mask.extend((0..keys).map(|key| key <= row && key < own));
+                    at.push(match pad.position {
+                        Some(position) if row >= own => position,
+                        _ => row,
+                    });
+                }
+            }
+            pass.mask(&Channel::from_shaped([all, keys], mask))?;
+            pad.position.map(|_| Channel::from(at))
+        }
+        None => None,
+    };
     if text.state {
         let sets: Vec<WorkingSet> = prompts.iter().map(|_| WorkingSet::new()).collect();
-        pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+        let geometry = StateGeometry {
+            positions: positions.as_ref(),
+            ..StateGeometry::default()
+        };
+        pass.state(&sets.iter().collect::<Vec<_>>(), geometry)?;
+    } else if positions.is_some() {
+        return Err(
+            "`text.pad.position` places a pad, and this text encoder holds no state to place it in"
+                .into(),
+        );
     }
     let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
     pass.epilogue(move || {
