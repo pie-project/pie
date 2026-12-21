@@ -15,7 +15,6 @@ use super::dense_batch::dense_batch_bf16;
 use super::gemv::{
     SkinnyEpilogue, gemv_bf16, skinny_bf16, skinny_f32, skinny_swiglu_bf16, skinnyt, turn_fits,
 };
-use super::routes::{Kernel, Kind, Shape};
 use super::skinny;
 
 /// Up to eight rows the skinny kernels always take a small weight.
@@ -31,8 +30,8 @@ const SKINNY_QUAD_ROWS: i32 = super::gemv::QUAD_MIN_ROWS as i32;
 /// so the two land the same bits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
-    /// The turned kernel (`kernel.gemm.turn_*`'s rows; over the skinny
-    /// kernel where the device's measured times say, `super::routes`).
+    /// The turned kernel (`kernel.gemm.turn_*`'s rows, over the skinny
+    /// kernel too: the profile states it).
     Turn,
     /// The skinny kernels (`linear/gemv.hip`).
     Skinny,
@@ -60,7 +59,7 @@ pub(crate) fn act_x_wt_normed(
     if m <= 0 || n <= 0 || k <= 0 {
         return Ok(false);
     }
-    match route(ctx, Kind::Normed, m, n, k, w, vector_operands(w, norm.x, y)) {
+    match route(ctx, m, n, k, vector_operands(w, norm.x, y)) {
         Route::Skinny => {
             super::gemv::skinny_norm_bf16(ctx, w, y, m, n, k, norm, SkinnyEpilogue::Store)
         }
@@ -87,11 +86,9 @@ pub(crate) fn act_x_wt_swiglu_normed(
     let (i, e) = (intermediate, SkinnyEpilogue::Swiglu);
     match route(
         ctx,
-        Kind::NormedGated,
         m,
         2 * intermediate,
         k,
-        gate_up,
         vector_operands(gate_up, norm.x, h),
     ) {
         Route::Skinny => super::gemv::skinny_norm_bf16(ctx, gate_up, h, m, i, k, norm, e),
@@ -104,34 +101,23 @@ fn vector_operands(w: u64, act: u64, y: u64) -> bool {
     w != 0 && act != 0 && y != 0 && aligned16(w) && aligned16(act)
 }
 
-/// The route for `m` rows over a bank of `rows` weight rows of K `k` (the
-/// bank `w`, a product of `kind`): a kernel is named only where it serves
-/// the product, its shape and its planes (`vectors`, [`vector_operands`]),
-/// so a route named is a route that runs, and one that refuses is a fault.
-/// Where the turned kernel's rows hold `m` and the skinny kernel would take
-/// it too, the device's measured times choose (`super::routes`); against
-/// hipBLASLt or the batch engine the turned kernel takes them.
-fn route(ctx: &Ctx, kind: Kind, m: i32, rows: i32, k: i32, w: u64, vectors: bool) -> Route {
-    route_with(
-        &ctx.tuning(),
-        ctx.routes().map(AsRef::as_ref),
-        kind,
-        m,
-        rows,
-        k,
-        w,
-        vectors,
-    )
+/// The route for `m` rows over a bank of `rows` weight rows of K `k`: a
+/// kernel is named only where it serves the product, its shape and its
+/// planes (`vectors`, [`vector_operands`]), so a route named is a route that
+/// runs, and one that refuses is a fault. Where the turned kernel's rows
+/// (`kernel.gemm.turn_*`) hold `m`, it takes them, over the skinny kernel
+/// too: the two sum K in different orders (a wavefront's lanes; the matrix
+/// core's 16-row tiles), so the device's profile states which serves, and no
+/// time measured at a load chooses between them.
+fn route(ctx: &Ctx, m: i32, rows: i32, k: i32, vectors: bool) -> Route {
+    route_with(&ctx.tuning(), m, rows, k, vectors)
 }
 
 fn route_with(
     t: &crate::kernels_cuda::tuning::Tuning,
-    routes: Option<&super::routes::Routes>,
-    kind: Kind,
     m: i32,
     rows: i32,
     k: i32,
-    w: u64,
     vectors: bool,
 ) -> Route {
     let until = if rows.unsigned_abs() >= t.gemm_skinny_batch_min_n() {
@@ -139,26 +125,14 @@ fn route_with(
     } else {
         t.gemm_turn_until().min(16)
     };
-    let apart = route_apart_with(t, m, rows, k, vectors);
     let turns = t.gemm_turn_from() > 0
         && (t.gemm_turn_from() as i32..=until as i32).contains(&m)
         && vectors
         && turn_fits(m.unsigned_abs(), rows.unsigned_abs(), k.unsigned_abs());
-    if !turns {
-        return apart;
-    }
-    if apart != Route::Skinny {
-        return Route::Turn;
-    }
-    let shape = Shape {
-        kind,
-        rows: rows.unsigned_abs(),
-        k: k.unsigned_abs(),
-        m: m.unsigned_abs(),
-    };
-    match routes.map(|routes| super::routes::pick(routes, shape, w)) {
-        Some(Kernel::Turned) => Route::Turn,
-        Some(Kernel::Skinny) | None => Route::Skinny,
+    if turns {
+        Route::Turn
+    } else {
+        route_apart_with(t, m, rows, k, vectors)
     }
 }
 
@@ -197,16 +171,15 @@ fn route_apart_with(
 /// hipBLASLt plan key chosen by [`act_x_wt`] / [`act_x_wt_f32`] /
 /// [`act_x_wt_swiglu`] / [`act_x_wt_normed`] / [`act_x_wt_swiglu_normed`].
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_instantiation_key(
     t: &crate::kernels_cuda::tuning::Tuning,
-    routes: Option<&super::routes::Routes>,
     cus: u32,
-    kind: Kind,
+    kind: super::routes::Kind,
     m: u32,
     n: u32,
     k: u32,
 ) -> String {
+    use super::routes::Kind;
     let gated = matches!(kind, Kind::Gated | Kind::NormedGated);
     let normed = matches!(kind, Kind::Normed | Kind::NormedGated);
     let epilogue = match kind {
@@ -215,16 +188,7 @@ pub(crate) fn select_instantiation_key(
         Kind::PlainF32 => SkinnyEpilogue::F32,
     };
     let rows = if gated { 2 * n } else { n };
-    let way = route_with(
-        t,
-        routes,
-        kind,
-        m as i32,
-        rows as i32,
-        k as i32,
-        0x1000,
-        true,
-    );
+    let way = route_with(t, m as i32, rows as i32, k as i32, true);
     match way {
         Route::Turn => {
             if let Some((ks, r, _)) = super::gemv::turn_plan(m, rows, k, cus) {
@@ -290,7 +254,7 @@ pub(crate) fn act_x_wt(
         return Ok(false);
     }
     let vectors = vector_operands(w, act, y);
-    let way = route(ctx, Kind::Plain, m, n, k, w, vectors);
+    let way = route(ctx, m, n, k, vectors);
     if bias == 0 && way == Route::Turn {
         match skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::Store) {
             Ok(()) => return Ok(false),
@@ -375,7 +339,7 @@ pub(crate) fn act_x_wt_f32(
     n: i32,
     k: i32,
 ) -> Result<(), Error> {
-    let way = route(ctx, Kind::PlainF32, m, n, k, w, vector_operands(w, act, y));
+    let way = route(ctx, m, n, k, vector_operands(w, act, y));
     if way == Route::Turn {
         match skinnyt(ctx, w, act, y, m, n, k, SkinnyEpilogue::F32) {
             Ok(()) => return Ok(()),
@@ -451,11 +415,9 @@ pub(crate) fn act_x_wt_swiglu(
     }
     let way = route(
         ctx,
-        Kind::Gated,
         m,
         2 * intermediate,
         k,
-        gate_up,
         vector_operands(gate_up, act, h),
     );
     if way == Route::Turn {
@@ -583,4 +545,24 @@ pub(crate) fn act_x_wt_live(
             .map_err(|why| refuse(op, why))?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Route, route_apart_with, route_with};
+
+    /// A bank both kernels cover takes the one the profile's turn window
+    /// states, whatever a load measures: the route reads the shape and the
+    /// tuning alone.
+    #[test]
+    fn the_turn_window_states_the_turned_kernel_over_the_skinny_one() {
+        let mut t = crate::kernels_cuda::tuning::Tuning::DEFAULT;
+        t.gemm_turn_from = 3;
+        t.gemm_turn_until = 16;
+        assert!(route_apart_with(&t, 4, 5120, 2048, true) == Route::Skinny);
+        assert!(route_with(&t, 4, 5120, 2048, true) == Route::Turn);
+        assert!(route_with(&t, 2, 5120, 2048, true) == Route::Skinny);
+        t.gemm_turn_from = 0;
+        assert!(route_with(&t, 4, 5120, 2048, true) == Route::Skinny);
+    }
 }
