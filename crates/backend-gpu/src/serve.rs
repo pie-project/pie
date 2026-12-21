@@ -1826,6 +1826,7 @@ impl<B: Serve> Shell<B> {
             B::chunk_bytes(boot.device),
         )?;
         let rows = crate::store::Rows::plan(&boot.trace, &recipe, &facts, rs_layout.as_deref())?;
+        let beside_rings = poem_compiler::chunk::windowed_throughout(&boot.trace);
         // The tables a plain token-id gather alone reads stream by their
         // rows through weight slots of the pool; they stay on the host.
         let row_shapes = crate::store::rows::RowsShape::of(
@@ -3224,6 +3225,18 @@ impl<B: Serve> Shell<B> {
             boot.slots,
             asked.pages_per_slot,
         )?
+        // A load windowed in every kv row pages its lanes by a kv list of
+        // no bytes, as many pages a chunk as every lane names at the
+        // context, as many as slot refs of every chunk still count in a u32.
+        .paged_beside_rings(
+            beside_rings,
+            u32::try_from(
+                (u64::from(boot.slots) * u64::from(asked.pages_per_slot))
+                    .min((u64::from(u32::MAX) + 1) / u64::from(total.max(1))),
+            )
+            .unwrap_or(u32::MAX),
+            asked.pages_per_slot,
+        )
         .with_rs(rs_bytes, rs_tokens, asked.pages_per_slot)?
         .with_guests(B::CHANNEL_CELLS)?;
         let layout = match rows.buffer {

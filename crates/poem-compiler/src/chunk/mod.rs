@@ -808,6 +808,21 @@ pub enum ChunkError {
     Ring(String),
 }
 
+/// Whether `trace` holds kv rows and every one is windowed (Mistral 7B
+/// v0.1, Mimi): a ring + buffer recipe lays them in the rings and the
+/// window buffer and no kv list, so a load of it pages its working sets'
+/// tokens by a kv list of no bytes laid beside the rings.
+#[must_use]
+pub fn windowed_throughout(trace: &Trace) -> bool {
+    let mut windows = trace.caches.iter().filter_map(|row| match row {
+        poem_ir::CacheRow::Kv { window, .. } => Some(window.is_some()),
+        poem_ir::CacheRow::State { .. } => None,
+    });
+    windows
+        .next()
+        .is_some_and(|first| first && windows.all(|w| w))
+}
+
 /// Decides how `trace`'s states pack into chunks on the device `profile`
 /// describes: a pure function of the unsplit trace. Windowed rows pack as
 /// window lists; an engine stating `windowed_state` asks

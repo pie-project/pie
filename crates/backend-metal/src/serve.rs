@@ -1321,6 +1321,18 @@ impl PoolRoom<'_> {
             },
             seated.pages_per_slot,
         )?
+        // A load windowed in every kv row pages its lanes by a kv list of
+        // no bytes, as many pages a chunk as every lane names at the
+        // context, as many as slot refs of every chunk still count in a u32.
+        .paged_beside_rings(
+            self.rows.beside_rings,
+            u32::try_from(
+                (u64::from(self.slots) * u64::from(seated.pages_per_slot))
+                    .min((u64::from(u32::MAX) + 1) / u64::from(total.max(1))),
+            )
+            .unwrap_or(u32::MAX),
+            seated.pages_per_slot,
+        )
         .with_tables(tables_chunks)
         .with_adapter(self.adapter_plane)?;
         for (window, pages) in self.rows.windows.iter().zip(&window_pages) {
