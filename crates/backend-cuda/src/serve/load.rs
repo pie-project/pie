@@ -849,8 +849,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let room = share.min(after_weights.saturating_sub(cache));
             let fitted = poem_compiler::voxels_within(room, floor, |rows| {
                 let at = ladder.clone().at(rows);
-                let seat = crate::voxels::Seat::of(&boot.trace, &at);
-                working(tokens, &Some(at)).saturating_add(seat.payload_bytes())
+                let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
+                working(tokens, &Some(at)).saturating_add(seat)
             });
             tracing::info!(
                 "the voxel rung derived: {fitted} rows of the widest voxel \

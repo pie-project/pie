@@ -1548,6 +1548,8 @@ pub struct Shell<B: Serve> {
     readouts: Vec<ReadoutPlane>,
     feeds: poem_exec::feeds::Feeds,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
+    /// Each voxel input, by id.
+    voxel_inputs: Vec<poem_exec::feeds::Seat>,
     pixels: Vec<PixelPlane>,
     pub pixel_out: Vec<B::Buffer>,
 }
@@ -1922,34 +1924,24 @@ impl<B: Serve> Shell<B> {
 
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
 
-        let voxel_seat = budgets.voxels.as_ref().map(|ladder| {
-            let mut channels = 0u64;
-            let mut dtype = None;
-            for decl in &boot.trace.values {
-                let poem_ir::Def::Input(RuntimeInput::Guest {
-                    axis: poem_ir::InputAxis::Voxel,
-                    width,
-                    ..
-                }) = &decl.def
-                else {
-                    continue;
-                };
-                channels = channels.max(u64::from(*width));
-                if let Ty::Tensor { dtype: d, .. } = &decl.ty {
-                    dtype = Some(*d);
-                }
-            }
-            crate::inputs::VoxelSeat {
+        // Each voxel input, by id: staged at its own width and element.
+        let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_seat = budgets
+            .voxels
+            .as_ref()
+            .map(|ladder| crate::inputs::VoxelSeat {
                 rows: u64::from(ladder.max_voxels),
                 clips: u64::from(ladder.max_clips),
-                channels: channels.max(1),
-                dtype: dtype.unwrap_or(Dtype::Bf16),
+                row_bytes: (voxel_inputs.iter())
+                    .map(poem_exec::feeds::Seat::row_bytes)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1),
                 token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
                     poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
                     _ => None,
                 }),
-            }
-        });
+            });
         // An arm's inputs store for fires of a budget: where each input lies,
         // and its bytes.
         let binding = device.max_buffer();
@@ -3417,6 +3409,7 @@ impl<B: Serve> Shell<B> {
             readouts,
             feeds,
             voxel_seat,
+            voxel_inputs,
             pixels: pixels
                 .into_iter()
                 .map(|(plane, output, width, classes, _, chain)| PixelPlane {
@@ -5879,9 +5872,16 @@ impl<B: Serve> Shell<B> {
         self.weighed.as_ref()
     }
 
+    /// The voxel inputs the load reads, by id.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.voxel_seat.map(|seat| seat.dtype)
+    pub fn voxel_inputs(&self) -> &[poem_exec::feeds::Seat] {
+        &self.voxel_inputs
+    }
+
+    /// Whether the load seats a voxel axis.
+    #[must_use]
+    pub fn seats_voxels(&self) -> bool {
+        self.voxel_seat.is_some()
     }
 
     /// Whether lanes of `class` capture: the class writes a score row.
@@ -8712,7 +8712,29 @@ impl<B: Serve> Shell<B> {
             let seat = self
                 .voxel_seat
                 .expect("a clip fire is refused without a voxel seat");
-            let row_bytes = elem(seat.dtype) * seat.channels;
+            // The fire stages one voxel payload, which every voxel input it
+            // reads is bound over: its host lanes feed one input, at its row.
+            let mut fed: Option<u32> = None;
+            for row in composition.lanes() {
+                let Some(tile) = clips_of[row.source as usize].filter(|t| !t.payload.is_empty())
+                else {
+                    continue;
+                };
+                if fed.is_some_and(|id| id != tile.input) {
+                    return Err(program(
+                        "serve::prepare",
+                        format!(
+                            "lane {} feeds voxel input {} and an earlier lane of the fire \
+                             another; a fire stages one",
+                            row.source, tile.input
+                        ),
+                    ));
+                }
+                fed = Some(tile.input);
+            }
+            let row_bytes = fed
+                .and_then(|id| self.voxel_inputs.iter().find(|input| input.id == id))
+                .map_or(seat.row_bytes, poem_exec::feeds::Seat::row_bytes);
             voxel_payload = vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
@@ -9472,6 +9494,8 @@ pub struct Clips<'a> {
     pub lane: u32,
     pub boxes: &'a [[u32; 3]],
     pub payload: &'a [u8],
+    /// The voxel input a host `payload` feeds.
+    pub input: u32,
 }
 
 pub struct StepView<'a, B: Serve> {
@@ -10722,6 +10746,8 @@ struct NamingLane<B: Serve> {
     media: Option<NamingMedia>,
     boxes: Vec<[u32; 3]>,
     payload: Vec<u8>,
+    /// The voxel input `payload` feeds.
+    voxel_input: u32,
     inputs: Vec<(engine::fire::InputFeed, InputCell<B>)>,
     /// The score rows the class writes: a capturing lane named reads them
     /// all, so its fire names every kernel a capture asks for.
@@ -10845,6 +10871,7 @@ fn lane_views<B: Serve>(
             lane: at as u32,
             boxes: &lane.boxes,
             payload: &lane.payload,
+            input: lane.voxel_input,
         })
         .collect();
     (seated, media, clips)
@@ -11976,8 +12003,13 @@ impl<B: Serve> Shell<B> {
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
             .sum();
+        // The voxel input the class reads, at its own row.
+        let voxel_input = (self.feeds.inputs.iter())
+            .find(|(input, readers)| input.voxel() && readers.contains(class))
+            .map(|(input, _)| *input);
         let payload = clip.map_or_else(Vec::new, |seat| {
-            vec![0u8; (voxels * elem(seat.dtype) * seat.channels) as usize]
+            let row_bytes = voxel_input.map_or(seat.row_bytes, |input| input.row_bytes());
+            vec![0u8; (voxels * row_bytes) as usize]
         });
         let mut inputs = Vec::new();
         for (seat, readers) in &self.feeds.inputs {
@@ -12032,6 +12064,7 @@ impl<B: Serve> Shell<B> {
             media,
             boxes,
             payload,
+            voxel_input: voxel_input.map_or(0, |input| input.id),
             inputs,
             reads: self
                 .readouts

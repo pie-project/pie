@@ -78,6 +78,7 @@ fn a_bilinear_resize_answers_what_torch_answers() {
         lane: 0,
         clips: &boxes,
         payload: &payload,
+        input: 0,
     }];
     let answered = shell.fire_voxels(&lanes, &fired).expect("the resize fires");
     let (got, _) = &answered[0];

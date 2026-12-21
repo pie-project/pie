@@ -2646,16 +2646,17 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Guest {
                 axis: poem_ir::InputAxis::Voxel,
                 width,
+                dtype,
                 ..
             }) => {
                 let fed = self.fire.voxels.unwrap_or_else(|| {
                     panic!("value {at} reads this fire's voxel input, which no lane of it fed")
                 });
                 assert_eq!(
-                    fed.width, *width,
-                    "value {at} reads a {width}-wide voxel input and this fire fed a {}-wide \
-                     one: the clips ran in another class",
-                    fed.width
+                    (fed.width, fed.dtype),
+                    (*width, *dtype),
+                    "value {at} reads a {width}-wide {dtype:?} voxel input and this fire fed \
+                     another: the clips ran in another class",
                 );
                 fed
             }

@@ -1482,8 +1482,8 @@ impl Shell {
     }
 
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.dit.voxel_element()
+    pub fn voxel_inputs(&self) -> &[poem_exec::feeds::Seat] {
+        self.dit.voxel_inputs()
     }
 
     #[must_use]

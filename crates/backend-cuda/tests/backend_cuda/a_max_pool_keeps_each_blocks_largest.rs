@@ -110,11 +110,13 @@ fn a_max_pool_keeps_each_blocks_largest() {
             lane: 0,
             clips: &boxes[..1],
             payload: &payloads[0],
+            input: 0,
         },
         Clips {
             lane: 1,
             clips: &boxes[1..],
             payload: &payloads[1],
+            input: 0,
         },
     ];
     let answered = shell.fire_voxels(&lanes, &fired).expect("the pool fires");

@@ -2336,21 +2336,26 @@ impl Cuda {
         }
         let mut voxel_bytes: Vec<Vec<u8>> = Vec::new();
         if !submission.voxels.is_empty() {
-            let Some(element) = shell.voxel_element() else {
+            if !shell.seats_voxels() {
                 return Err(fault(crate::error::Fault::from(poem_exec::Error::Fire(
                     poem_exec::fire::Fault::Vaeless {
                         lane: submission.voxels[0].lane,
                     },
                 ))));
-            };
+            }
             voxel_bytes.reserve(submission.voxels.len());
+            let inputs = shell.voxel_inputs();
             for row in &submission.voxels {
-                voxel_bytes.push(crate::voxels::input_bytes(&row.payload, element).map_err(
-                    |why| Error::Unsupported {
-                        verb: why,
-                        engine: "cuda",
-                    },
-                )?);
+                // A channel feeds its rows on the device: no host payload.
+                if row.payload.is_empty() {
+                    voxel_bytes.push(Vec::new());
+                    continue;
+                }
+                // Each row is staged at the element of the input it names.
+                let (_, bytes) =
+                    poem_exec::feeds::voxel_payload(&inputs, row.input, &row.payload, row.voxels())
+                        .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+                voxel_bytes.push(bytes);
             }
         }
         let voxels: Vec<crate::serve::Clips<'_>> = submission
@@ -2361,6 +2366,7 @@ impl Cuda {
                 lane: row.lane,
                 clips: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
         let media: Vec<crate::serve::Media<'_>> = submission

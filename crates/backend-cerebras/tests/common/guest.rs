@@ -255,6 +255,7 @@ pub fn loop_on_rows(
                 lane: 1,
                 clips: vec![grid()],
                 payload: Vec::new(),
+                input: 0,
             }],
             shape: None,
         });

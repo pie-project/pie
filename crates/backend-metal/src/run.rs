@@ -2397,14 +2397,16 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            // The seat is as wide as the widest voxel input; each is fed at
-            // its own width.
+            // The seat is as wide as the widest voxel input row; each is fed
+            // at its own width and element.
             Def::Input(RuntimeInput::Guest {
                 axis: poem_ir::InputAxis::Voxel,
                 width,
+                dtype,
                 ..
             }) => Tensor {
                 width: *width,
+                dtype: *dtype,
                 ..self.voxel_seat(at)?.payload
             },
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id)?,

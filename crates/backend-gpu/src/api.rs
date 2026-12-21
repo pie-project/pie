@@ -880,23 +880,6 @@ pub fn patch_bytes(
     }
 }
 
-pub fn voxel_bytes(
-    payload: &[f32],
-    element: poem_ir::Dtype,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    match element {
-        poem_ir::Dtype::Bf16 => Ok(payload
-            .iter()
-            .flat_map(|&v| {
-                let bits = v.to_bits();
-                (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
-            })
-            .collect()),
-        poem_ir::Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
-        _ => Err("a voxel payload against a plan whose voxel element is neither bf16 nor f32"),
-    }
-}
-
 fn adapter_of<B: Host>(
     shell: &mut Shell<B>,
     package: &eta_compiler::codegen::launch::LaunchPackage,
@@ -2260,22 +2243,29 @@ impl<B: Host> Gpu<B> {
                 })?);
             }
         }
-        let voxel_element = self.loaded()?.voxel_element();
-        if !submission.voxels.is_empty() && voxel_element.is_none() {
+        if !submission.voxels.is_empty() && !self.loaded()?.seats_voxels() {
             return Err(Error::Invalid(
                 "this step submits VAE clips and the loaded plan states no voxel row".into(),
             ));
         }
+        // Each row's payload at the element of the input it names; a
+        // channel-fed row carries none.
+        let loaded = self.loaded()?;
         let voxel_payloads = submission
             .voxels
             .iter()
             .map(|row| {
-                voxel_bytes(&row.payload, voxel_element.unwrap_or(poem_ir::Dtype::Bf16)).map_err(
-                    |why| Error::Unsupported {
-                        verb: why,
-                        engine: B::KIND,
-                    },
+                if row.payload.is_empty() {
+                    return Ok(Vec::new());
+                }
+                poem_exec::feeds::voxel_payload(
+                    loaded.voxel_inputs(),
+                    row.input,
+                    &row.payload,
+                    row.voxels(),
                 )
+                .map(|(_, bytes)| bytes)
+                .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))
             })
             .collect::<EngineResult<Vec<_>>>()?;
         let clips: Vec<Clips<'_>> = submission
@@ -2286,6 +2276,7 @@ impl<B: Host> Gpu<B> {
                 lane: row.lane,
                 boxes: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
 

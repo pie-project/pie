@@ -145,6 +145,7 @@ fn a_group_norm_of_more_groups_than_a_block_s_threads() {
                 &[[FRAMES[1] as u32, 1, 1]]
             },
             payload: &payloads[lane],
+            input: 0,
         })
         .collect();
     let answered = shell.fire_voxels(&lanes, &clips).expect("the norm fires");

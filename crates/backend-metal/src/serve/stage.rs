@@ -1707,12 +1707,31 @@ impl Shell {
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let mut voxel_payload: Vec<u8> = Vec::new();
         if composition.clips() > 0 {
-            let element = self.voxel_seat.map_or(2u64, |seat| {
-                poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2)
-            });
-            let channels = self.voxel_seat.map_or(1u64, |seat| seat.channels);
             let token_patch = self.voxel_seat.and_then(|seat| seat.token_patch);
-            let row_bytes = element * channels;
+            // The fire stages one voxel payload, which every voxel input it
+            // reads is bound over: its host lanes feed one input, at its row.
+            let mut fed: Option<u32> = None;
+            for row in composition.lanes() {
+                let Some(tile) = clips_of[row.source as usize].filter(|t| !t.payload.is_empty())
+                else {
+                    continue;
+                };
+                if fed.is_some_and(|id| id != tile.input) {
+                    return Err(Fault::Program {
+                        at: "serve::prepare",
+                        why: format!(
+                            "lane {} feeds voxel input {} and an earlier lane of the fire \
+                             another; a fire stages one",
+                            row.source, tile.input
+                        ),
+                    });
+                }
+                fed = Some(tile.input);
+            }
+            let row_bytes = fed
+                .and_then(|id| self.voxel_inputs.iter().find(|input| input.id == id))
+                .map(poem_exec::feeds::Seat::row_bytes)
+                .unwrap_or_else(|| self.voxel_seat.map_or(1, |seat| seat.row_bytes));
             voxel_payload = vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {

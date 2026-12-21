@@ -157,9 +157,18 @@ impl Shell {
         })
     }
 
+    /// Whether the load seats a voxel axis.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<poem_ir::Dtype> {
-        self.voxels.as_ref().map(|store| store.seat().dtype)
+    pub fn seats_voxels(&self) -> bool {
+        self.voxels.is_some()
+    }
+
+    /// The voxel inputs the load reads, by id.
+    #[must_use]
+    pub fn voxel_inputs(&self) -> Vec<poem_exec::feeds::Seat> {
+        self.voxels
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.seat().inputs)
     }
 
     #[must_use]
