@@ -539,7 +539,6 @@ def vggt(c, layers = None):
         switch("reading", ["patch", "encode", "camera", "depth", "point", "track_feat", "track"])
         switch("stream", ["points", "virtual"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # State voxel arms contiguously before token arms (one capture unit per axis).
         s.stem(reading("patch"))
         s.depth(reading("depth"))
         s.point(reading("point"))
