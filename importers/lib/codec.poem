@@ -244,17 +244,51 @@ def codes(name):
         fail("`{}` is read as MXFP8 codes, e4m3, and is stored {}".format(name, stored(name)))
     return src(name)
 
+def cublas_tiled(name):
+    """Whether the exponents of the MXFP8 codes `name` are stored in cuBLAS's
+    tiled order: ComfyUI's, whose quantized file states each layer it
+    quantized and how (`_quantization_metadata`, a layer named without its
+    `.weight`, read of the file holding `name`), and lays an MXFP8 layer's
+    exponents in those tiles."""
+    stated = text_attribute("_quantization_metadata", of = name)
+    if stated == None or not name.endswith(".weight"):
+        return False
+    layer = name[:-len(".weight")]
+    for at, how in json.decode(stated).get("layers", {}).items():
+        if (layer == at or layer.endswith("." + at)) and how.get("format") == "mxfp8":
+            return True
+    return False
+
+def untiled(name, rows, blocks):
+    """The exponents `name` of `rows` by `blocks` stored in cuBLAS's tiled
+    order (a 128-row by 4-block tile at a time, each tile 32 rows of four
+    4-byte runs, the rows 32 apart, the edge tiles padded whole), read in
+    row order."""
+    held = [-(-rows // 128) * 128, -(-blocks // 4) * 4]
+    if shape(name) != held:
+        fail("`{}` is stored {}; {} rows of {} exponents tile as {}, whole 128x4 tiles".format(name, shape(name), rows, blocks, held))
+    tiles = [held[0] // 128, held[1] // 4, 32, 4, 4]
+    e = src(name).permute(tiles, [0, 3, 2, 1, 4], stored(name)).transmute(held, stored(name))
+    if held[0] != rows:
+        e = e.slice(0, 0, rows)
+    if held[1] != blocks:
+        e = e.slice(1, 0, blocks)
+    return e
+
 def exponents(name, rows = None):
     """The e8m0 exponents of the codes `name`, one a 32 of each row, as
-    stored (bytes) read as e8m0; `rows`, if given, the rows kept, in order."""
+    stored (bytes) read as e8m0, in row order where they are stored in
+    cuBLAS's tiled order (`cublas_tiled`); `rows`, if given, the rows kept,
+    in order."""
     beside = exponents_of(name)
     if beside == None:
         fail("`{}` holds MXFP8 codes whose exponents are stored beside it (`_scale_inv` or `.weight_scale`), and the checkpoint holds none".format(name))
     dims = shape(name)
     want = dims[:-1] + [dims[-1] // 32]
-    if dims[-1] % 32 != 0 or shape(beside) != want or stored(beside) not in [raw(dtype.u8), E8M0]:
+    tiled = len(dims) == 2 and cublas_tiled(name)
+    if dims[-1] % 32 != 0 or (not tiled and shape(beside) != want) or stored(beside) not in [raw(dtype.u8), E8M0]:
         fail("`{}` is stored {} {}; the exponents of `{}` {} are one byte a 1x32 block, {}".format(beside, stored(beside), shape(beside), name, dims, want))
-    e = src(beside)
+    e = untiled(beside, want[0], want[-1]) if tiled else src(beside)
     if rows != None:
         e = e.gather(0, rows)
         want = [len(rows)] + want[1:]
