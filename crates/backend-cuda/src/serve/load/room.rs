@@ -830,17 +830,24 @@ pub(super) fn voxel_ledger(
                     .flatten()
                     .map_or(0, |rows| u32::try_from(rows.at(fire)).unwrap_or(u32::MAX))
             };
-            let lanes = u32::try_from(fire.lanes).unwrap_or(u32::MAX);
+            // A paged attention of one shape at one bucket is asked once:
+            // every layer of it asks the same.
+            let mut asked = std::collections::BTreeSet::new();
             poem::star::pattern::configure_scope(|| {
                 for node in &trace.nodes {
                     if let Some(call) = crate::dispatch::pack_call::pack_call(&node.op, &rows) {
                         stated_packs.push(packs.stated_scratch(trace, &call, &rows));
                     }
-                    if let poem_ir::Operation::Attn(op) = &node.op {
-                        stated_packs.extend(
-                            paged_calls(op, &width, lanes)
-                                .map(|call| packs.stated_scratch(trace, &call, &rows)),
-                        );
+                    if let poem_ir::Operation::Attn(op @ poem_ir::Attn::Paged { q, o, .. }) =
+                        &node.op
+                        && asked.insert((rows(*o), width(*q), paged_shape(op)))
+                    {
+                        for lanes in lane_bounds(rows(*o)) {
+                            stated_packs.extend(
+                                paged_calls(op, &width, lanes)
+                                    .map(|call| packs.stated_scratch(trace, &call, &rows)),
+                            );
+                        }
                     }
                 }
                 for cover in &trace.covers {
@@ -882,6 +889,47 @@ pub(super) fn voxel_ledger(
 /// The `attn.paged` calls a plain paged attention `op` binds, its prefill
 /// and its decode, at `lanes` a fire: its strides equal, as a pool's are
 /// (their figure enters no slab a `configure` states).
+#[cfg(feature = "device")]
+/// The lane counts a launch of `bucket` rows may bound its lanes to, for
+/// a load to ask a pack's `configure` at each: a fire's own lanes, a
+/// captured body's carve, or a lane a row (`Run::lane_bound`), so any of
+/// 1..=`bucket`. A plan's shape turns on its lanes only through the rows a
+/// lane holds at most past the others' one each (`bucket - lanes + 1`), at
+/// thresholds of a power of two; each count a power of two from either end
+/// stands for the run of counts between, the widest of each.
+fn lane_bounds(bucket: u32) -> std::collections::BTreeSet<u32> {
+    let bucket = bucket.max(1);
+    let mut lanes = std::collections::BTreeSet::from([1, bucket]);
+    let mut p = 1u32;
+    while p <= bucket {
+        lanes.insert(p);
+        lanes.insert(bucket - p + 1);
+        if p < bucket {
+            lanes.insert(bucket - p);
+        }
+        p = p.saturating_mul(2);
+        if p == u32::MAX {
+            break;
+        }
+    }
+    lanes
+}
+
+/// What of a paged attention its pack's plan reads past its rows: its
+/// heads, head width and mask.
+#[cfg(feature = "device")]
+fn paged_shape(op: &poem_ir::Attn) -> (u32, u32, bool) {
+    match op {
+        poem_ir::Attn::Paged {
+            head_dim,
+            kv_heads,
+            mask,
+            ..
+        } => (*head_dim, *kv_heads, mask.is_some()),
+        _ => (0, 0, false),
+    }
+}
+
 #[cfg(feature = "device")]
 fn paged_calls(
     op: &poem_ir::Attn,
@@ -1065,6 +1113,87 @@ mod slab_tests {
             max_cluster: 1,
             ..Default::default()
         }
+    }
+
+    /// The pack scratch a voxel load's ledger counts holds the widest plan
+    /// any walk of its rungs asks, at any lane count a launch bounds its
+    /// lanes to. Krea-2's text encoder (32 query heads over 8 key heads of
+    /// 128) on a card of 82 SMs splits its prefill at a narrow rung: the
+    /// walk launched it at a 305-row bucket bounded to 256 lanes, a plan of
+    /// 70553600 bytes, in a load whose budget names 240 lanes. The ledger
+    /// counts at least that.
+    #[cfg(feature = "device")]
+    #[test]
+    fn the_ledger_holds_a_split_prefill_at_any_lane_bound() {
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let card = crate::plugins::DeviceMeta {
+            sm_count: 82,
+            sm_arch: 120,
+            sm_major: 12,
+            sm_minor: 0,
+            ..l40s()
+        };
+        let packs = crate::plugins::LoadedPacks::stating(&specs, card);
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with("krea2")),
+            poem_ir::Platform::Cuda,
+            |_, trace| {
+                let mut tokens = poem_compiler::Budget::new(240, 305);
+                tokens.buckets = vec![256, 280, 305];
+                let mut budgets = poem_compiler::Budgets::of(tokens);
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let compiled = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .expect("krea2 compiles");
+                // the walk's launch: the encoder's attention at 305 rows, 256 lanes
+                let op = (trace.nodes.iter())
+                    .find_map(|node| match &node.op {
+                        poem_ir::Operation::Attn(op @ poem_ir::Attn::Paged { q, head_dim, .. })
+                            if trace.values[q.0 as usize]
+                                .ty
+                                .row_shape()
+                                .is_some_and(|(_, width)| width == 32 * u64::from(*head_dim)) =>
+                        {
+                            Some(op.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("the text encoder's paged attention");
+                let width = |v: poem_ir::ValueId| {
+                    (trace.values[v.0 as usize].ty.row_shape())
+                        .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(0))
+                };
+                let walked = super::paged_calls(&op, &width, 256)
+                    .map(|call| packs.stated_scratch(&trace, &call, &|_| 305).scratch)
+                    .max()
+                    .unwrap_or(0);
+                let ledger = super::voxel_ledger(&trace, &compiled, &budgets, &packs, 8);
+                (
+                    walked,
+                    ledger.get(super::PACK_SCRATCH).copied().unwrap_or(0),
+                )
+            },
+        );
+        assert_eq!(checked.len(), 1);
+        let (walked, counted) = checked[0];
+        assert_eq!(walked, 70_553_600);
+        assert!(
+            counted >= walked,
+            "the ledger counts {counted}, the walk lays {walked}"
+        );
     }
 
     // The voxel fit charges each family exactly the ledger the boot holds
