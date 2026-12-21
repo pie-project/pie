@@ -114,6 +114,11 @@ async fn answer(
             )
         })?),
     };
+    // A clip past what one pass of this deployment hears is the request's
+    // to shorten: a 400 naming both bounds, before any of it is heard.
+    if let Some(why) = program.past(&clip) {
+        return Err(ApiError::openai(why, Some("file")));
+    }
     let duration = clip.seconds();
     let sampling = transcriber::Sampling {
         temperature: ask.temperature,
