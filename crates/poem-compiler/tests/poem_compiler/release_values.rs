@@ -184,7 +184,13 @@ pub fn contract_at(
     layers: u32,
     dir: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
-    contract_of(crate::programs::program(entry), weights, Some(layers), dir)
+    contract_of(
+        crate::programs::program(entry),
+        weights,
+        Some(layers),
+        &[],
+        dir,
+    )
 }
 
 /// [`contract_at`] of `program`.
@@ -192,6 +198,7 @@ fn contract_of(
     program: poem::star::Program,
     weights: poem::Dtype,
     layers: Option<u32>,
+    parts: &[&str],
     dir: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
     let d = poem_compiler::catalog::Deployment::of_target(
@@ -199,6 +206,7 @@ fn contract_of(
         poem::star::Deploy {
             weights: vec![poem::Precision::of(weights)],
             layers,
+            parts: parts.iter().map(|p| p.to_string()).collect(),
             ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
         },
     )
@@ -331,7 +339,19 @@ pub fn imported_of(
     dir: &Path,
     planes: &[&str],
 ) -> MemorySink {
-    let contract = contract_of(program, weights, None, dir).unwrap_or_else(|e| panic!("{e}"));
+    imported_of_parts(program, weights, &[], dir, planes)
+}
+
+/// [`imported_of`] deployed with its optional parts `parts`.
+pub fn imported_of_parts(
+    program: poem::star::Program,
+    weights: poem::Dtype,
+    parts: &[&str],
+    dir: &Path,
+    planes: &[&str],
+) -> MemorySink {
+    let contract =
+        contract_of(program, weights, None, parts, dir).unwrap_or_else(|e| panic!("{e}"));
     landed(&contract, dir, planes)
 }
 
