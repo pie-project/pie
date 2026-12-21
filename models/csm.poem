@@ -152,7 +152,7 @@ def mimi_decoder(c):
 
 def mimi_downsample(c):
     k = 2 * c.codec_down_stride
-    s_down = conv([k, 1, 1], [c.codec_down_stride, 1, 1], [k - c.codec_down_stride, 0, 0], causal = "zero")
+    s_down = conv([k, 1, 1], [c.codec_down_stride, 1, 1], [k - c.codec_down_stride, 0, 0], causal = "replicate")
     s = struct(conv = conv3d(c.codec_hidden, c.codec_hidden, k, dtype.bf16))
 
     def forward(s, arm):
