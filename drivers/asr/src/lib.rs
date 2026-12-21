@@ -10,15 +10,17 @@
 //! into; each through the stem [`ear`] states) writes the transcript,
 //! answered in the request's
 //! `response_format` ([`format`]), or streamed as `transcript.text.delta` events where it asks. `serve`
-//! only moves these between the request and the response.
+//! only moves these between the request and the response. A clip past the
+//! longest the model hears is heard a piece at a time ([`cut`]).
 //!
-//! The route's args: `max_tokens`, the most a transcript writes (by default
-//! 32, and 16 a second of audio); `chunks_a_pass`, the log-mel chunks one
-//! convolution pass takes (by default 2: the engine's voxel rung holds
-//! them).
+//! The route's args: `max_tokens`, the most a transcript of a piece writes
+//! (by default 32, and 16 a second of audio); `chunks_a_pass`, the log-mel
+//! chunks one convolution pass takes (by default the model's
+//! `meta.audio.chunks_a_pass`, else 1).
 
 pub mod attended;
 pub mod ctc;
+pub mod cut;
 pub mod ear;
 pub mod format;
 pub mod request;
@@ -90,12 +92,11 @@ async fn answer(
     file: &inferlet::serve::Blob,
     args: &Args,
 ) -> Result<Response, ApiError> {
-    let program =
-        transcriber::Transcriber::bind(args.chunks_a_pass.unwrap_or(2)).map_err(|why| {
-            ApiError::openai_server(format!(
-                "this model has no speech program the asr driver reads: {why}"
-            ))
-        })?;
+    let program = transcriber::Transcriber::bind(args.chunks_a_pass).map_err(|why| {
+        ApiError::openai_server(format!(
+            "this model has no speech program the asr driver reads: {why}"
+        ))
+    })?;
     let clip = Audio::decode(file).map_err(|why| ApiError::openai(why, Some("file")))?;
     if ask.task == Task::Translate {
         return Err(ApiError::openai(
@@ -120,11 +121,7 @@ async fn answer(
         return Err(ApiError::openai(why, Some("file")));
     }
     let duration = clip.seconds();
-    let sampling = transcriber::Sampling {
-        temperature: ask.temperature,
-        max_tokens: max_tokens(args, duration),
-        seed: seed(),
-    };
+    let seed = seed();
     let context = ask.prompt.as_deref().unwrap_or_default();
 
     let language = language.as_deref();
@@ -135,22 +132,69 @@ async fn answer(
         tokens: heard.tokens,
         temperature: ask.temperature,
     };
+    // Each piece of the clip heard on its own, the whole where it is one.
+    let hear = async |on_text: &mut dyn FnMut(&str)| -> Result<transcriber::Heard, String> {
+        let pieces = match cut::Span::bound()? {
+            Some(span) => span.pieces(clip.length() as usize, |start, len| {
+                clip.samples(start as u32, len as u32)
+            })?,
+            None => std::iter::once(0..clip.length() as usize).collect(),
+        };
+        if pieces.len() == 1 {
+            let sampling = transcriber::Sampling {
+                temperature: ask.temperature,
+                max_tokens: max_tokens(args, duration),
+                seed,
+            };
+            return program
+                .transcribe(&clip, language, context, sampling, on_text)
+                .await;
+        }
+        let mut all = transcriber::Heard {
+            language: None,
+            text: String::new(),
+            tokens: Vec::new(),
+        };
+        for span in &pieces {
+            let piece = clip.piece(span.start as u32, span.len() as u32)?;
+            let sampling = transcriber::Sampling {
+                temperature: ask.temperature,
+                max_tokens: max_tokens(args, piece.seconds()),
+                seed,
+            };
+            // A piece's transcript follows the last's past a space.
+            let mut lead = !all.text.is_empty();
+            let heard = program
+                .transcribe(&piece, language, context, sampling, &mut |text| {
+                    if std::mem::take(&mut lead) {
+                        on_text(" ");
+                    }
+                    on_text(text);
+                })
+                .await?;
+            if !heard.text.is_empty() {
+                if !all.text.is_empty() {
+                    all.text.push(' ');
+                }
+                all.text.push_str(&heard.text);
+            }
+            all.language = all.language.or(heard.language);
+            all.tokens.extend(heard.tokens);
+        }
+        Ok(all)
+    };
     if ask.stream {
         let mut sse =
             Response::sse().map_err(|_| ApiError::openai_server("the host opens no stream"))?;
-        let heard = program
-            .transcribe(&clip, language, context, sampling, &mut |piece| {
-                sse.send_json(None, &format::delta(piece));
-            })
-            .await
-            .map_err(ApiError::openai_server)?;
+        let heard = hear(&mut |piece| {
+            sse.send_json(None, &format::delta(piece));
+        })
+        .await
+        .map_err(ApiError::openai_server)?;
         sse.send_json(None, &format::done(&transcript(heard)));
         return Ok(sse.finish());
     }
-    let heard = program
-        .transcribe(&clip, language, context, sampling, &mut |_| {})
-        .await
-        .map_err(ApiError::openai_server)?;
+    let heard = hear(&mut |_| {}).await.map_err(ApiError::openai_server)?;
     let (content_type, body) = format::body(ask.task, ask.format, &transcript(heard));
     Ok(Response::bytes(
         200,
