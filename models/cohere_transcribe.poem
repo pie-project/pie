@@ -169,8 +169,8 @@ def cohere_transcribe(c):
     `c.tokenizer_vocab` states the release's id count."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        conv = subsampler(c, names = NAMES),
-        encoder = conformer_encoder(c, c.dec_dim, biased = True),
+        conv = subsampler(c, names = NAMES, seconds = c.largest),
+        encoder = conformer_encoder(c, c.dec_dim, biased = True, seconds = c.largest),
         decoder = decoder(c),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
@@ -195,7 +195,7 @@ def cohere_transcribe(c):
     # of a clip past 61 s, which a context of 4096 served.
     meta = {
         "context": 4096,
-        "audio": nemo_hearing(128, normalized = True),
+        "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
         "transcribe": {
             "prompt": [
                 "<|startofcontext|>",
@@ -220,6 +220,11 @@ SIZES = {
     # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
     "2b": struct(
         vocab = 16384,
+        mels = 128,
+        # The longest clip one pass hears, in seconds: its release's
+        # `config.json` `"max_audio_clip_s": 35`, past which its
+        # `modeling_cohere_asr.py` splits a clip at a quiet point.
+        largest = 35,
         enc_dim = 1280,
         enc_heads = 8,
         enc_ffn = 5120,
