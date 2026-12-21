@@ -10,8 +10,8 @@ def read_timm(b, s, c):
     `blocks.{l}`, `norm`; a SwiGLU MLP as `mlp.w12`/`mlp.w3`,
     `mlp.fc1_g`/`mlp.fc1_x`/`mlp.fc2` or `mlp.fc1`/`mlp.fc2`."""
     pw = "patch_embed.proj.weight"
-    b.read_expr(s.stem.proj.w, src(pw).transmute(s.stem.proj.w.shape, stored(pw)))
-    b.read(s.stem.proj.bias, "patch_embed.proj.bias")
+    b.read_expr(s.encoder.stem.proj.w, src(pw).transmute(s.encoder.stem.proj.w.shape, stored(pw)))
+    b.read(s.encoder.stem.proj.bias, "patch_embed.proj.bias")
     enc = s.encoder
     b.read_expr(enc.cls_token, flattened("cls_token", [c.hidden]))
     b.read_expr(enc.reg_token, flattened("reg_token", [c.num_register_tokens, c.hidden]))

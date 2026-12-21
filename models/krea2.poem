@@ -4,10 +4,10 @@
 # (`layerwise` and `refiner` blocks), a Qwen3-VL 4B text encoder read at its
 # taps, and a 16-channel RMSNorm VAE. Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
-# under (a static shift of `c.shift`). Its DiT's and text encoder's
-# projections and table are the group `proj`, held at the deployment's
-# precision; the VAE states its own dtypes. Read from Comfy-Org's single
-# file, bare or prefixed (`dit.`, `te.`, `vae.`).
+# under (a static exponential shift `c.mu`, a shift of `e^mu`). Its DiT's and
+# text encoder's projections and table are the group `proj`, held at the
+# deployment's precision; the VAE states its own dtypes. Read from
+# Comfy-Org's single file, bare or prefixed (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -393,7 +393,7 @@ def krea2(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, f32(c.shift), TRAIN_STEPS)
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, f32(exp(c.mu)), TRAIN_STEPS)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -431,7 +431,7 @@ SIZES = {
         rope_dims = [32, 48, 48, 0],
         rope_theta = 1000.0,
         eps = 1e-5,
-        shift = 1.15,
+        mu = 1.15,
         tf_dim = 2560,
         tf_heads = 20,
         tf_head_dim = 128,
