@@ -198,7 +198,11 @@ pub fn conv3d(
 ) -> (Value, Value) {
     expect_voxels("`conv::conv3d`'s input", x);
     expect_grid("`conv::conv3d`'s grid", grid);
-    assert_eq!(x.dtype(), Dtype::Bf16, "`conv::conv3d` reads bf16 rows");
+    assert!(
+        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16),
+        "`conv::conv3d` reads bf16 or f16 rows, not {:?}",
+        x.dtype()
+    );
     let taps = conv.taps();
     // A convolution reads its weight taps major, `c_in` channels minor (one
     // channel a row for a depthwise one): the order its kernels walk, which a
