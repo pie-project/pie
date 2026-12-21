@@ -785,7 +785,7 @@ pub fn compile_axes_of(
     })?;
     // the lanes' sequences beside the fire, each at the full context
     let room = room.saturating_sub(
-        crate::forward::sequence_bytes(trace, budgets.max_context)
+        crate::forward::sequence_bytes(trace, budgets.max_context, budgets.page_size)
             .saturating_mul(u64::from(max_lanes)),
     );
     let axes = poem_compiler::fit_voxels_by(
@@ -793,7 +793,9 @@ pub fn compile_axes_of(
         axes,
         &poem_compiler::DeviceProfile::default(),
         room,
-        |compiled, at| crate::forward::held_bytes(trace, compiled, at),
+        |compiled, at| {
+            crate::forward::held_bytes(trace, compiled, at, budgets.max_context, budgets.page_size)
+        },
     );
     tracing::info!(
         "the voxel rung derived: {} rows of the widest voxel value, {} clips a fire, fit {} \
@@ -877,7 +879,7 @@ pub fn fit_budgets(
         )
     })?;
     let context = budgets.max_context.max(1);
-    let sequence = crate::forward::sequence_bytes(trace, context);
+    let sequence = crate::forward::sequence_bytes(trace, context, budgets.page_size);
     let profile = poem_compiler::DeviceProfile::default();
     // A fire of `tokens` rows and `lanes` lanes beside the lanes' sequences,
     // its voxels (where it reads them) at their stated ceiling or their floor.
@@ -894,7 +896,9 @@ pub fn fit_budgets(
         let held = compile_axes_of(trace, &at, host).ok().and_then(|axes| {
             poem_compiler::compile_axes(trace, &axes, &profile)
                 .ok()
-                .map(|compiled| crate::forward::held_bytes(trace, &compiled, &axes))
+                .map(|compiled| {
+                    crate::forward::held_bytes(trace, &compiled, &axes, context, budgets.page_size)
+                })
         });
         held.map_or(u64::MAX, |held| {
             held.saturating_add(sequence.saturating_mul(u64::from(lanes)))

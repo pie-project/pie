@@ -101,65 +101,103 @@ struct Lane {
 }
 
 /// The bytes one fire of `compiled` under `budgets` holds on the host as
-/// this forward runs it: every value a node of a class makes (and every
-/// input and merge) held whole until the fire ends, each element four
-/// bytes (an `f32`, or an `i32`), at the fire's ceilings; the most of any
-/// class. Weights are shared, not counted.
+/// this forward runs it: every value a node of any class makes (and every
+/// input and merge), each held whole until the fire ends and each element
+/// four bytes (an `f32`, or an `i32`), at the fire's ceilings. A stream
+/// step holds the values of each word its lanes run at once, so every
+/// class's values count. A width the context sizes counts at `context`
+/// rows of `page_size`-row pages. Weights are shared, so they are not
+/// counted.
 #[must_use]
 pub fn held_bytes(
     trace: &Trace,
     compiled: &poem_compiler::CompiledModel,
     budgets: &poem_compiler::Budgets,
+    context: u32,
+    page_size: u32,
 ) -> u64 {
     let table = &compiled.classes;
     let fire = poem_compiler::FireRows::ceilings(budgets);
     let rows = poem_compiler::arena::value_rows(trace, table);
-    let bytes: Vec<u64> = (trace.values.iter().zip(rows))
+    let made = |decl: &poem_ir::ValueDecl| match &decl.def {
+        Def::Op(node) => {
+            (table.node_mask.get(*node as usize)).is_none_or(|set| set.iter().next().is_some())
+        }
+        Def::Input(_) | Def::Merge(_) => true,
+        _ => false,
+    };
+    (trace.values.iter().zip(rows))
+        .filter(|(decl, _)| made(decl))
         .map(|(decl, rows)| {
             let (Some(rows), Ty::Tensor { shape, .. }) = (rows, &decl.ty) else {
                 return 0;
             };
             let width: u64 = (shape.iter().skip(1))
-                .map(|dim| match dim {
-                    Dim::Const(n) => *n,
-                    _ => 1,
+                .map(|dim| match *dim {
+                    Dim::Const(n) => n,
+                    Dim::ContextTimes(k) => u64::from(context).saturating_mul(u64::from(k)),
+                    Dim::ContextPages => u64::from(context.div_ceil(page_size.max(1))),
+                    other => poem_compiler::RowExpr::of(other).at(fire),
                 })
-                .product();
+                .fold(1u64, u64::saturating_mul);
             rows.at(fire).saturating_mul(width).saturating_mul(4)
         })
-        .collect();
-    (0..table.classes.len().max(1))
-        .map(|class| {
-            (trace.values.iter().zip(&bytes))
-                .filter(|(decl, _)| match &decl.def {
-                    Def::Op(node) => table
-                        .node_mask
-                        .get(*node as usize)
-                        .is_none_or(|set| set.contains(class)),
-                    Def::Input(_) | Def::Merge(_) => true,
-                    _ => false,
-                })
-                .map(|(_, bytes)| *bytes)
-                .fold(0u64, u64::saturating_add)
-        })
-        .max()
-        .unwrap_or(0)
+        .fold(0u64, u64::saturating_add)
 }
 
-/// The bytes one sequence of `context` rows holds in a slot's forward: each
-/// kv cache's planes a position and each recurrent state's slab, `f32`.
+/// The bytes one position of a kv row costs a slot's forward beyond its
+/// values: an `Option<Vec<f32>>` and the allocation behind it.
+const POSITION_OVERHEAD: u64 = std::mem::size_of::<Option<Vec<f32>>>() as u64 + 16;
+
+/// The bytes one sequence of `context` rows holds on the host, both of its
+/// copies: the slot's forward (each kv plane's row an `f32` vector a
+/// position, each recurrent state's slab `f32`) and the engine's page
+/// store (each page as [`Forward::export_kv_page`] encodes it, in the
+/// layout of `page_size`-row pages the trace's caches make).
 #[must_use]
-pub fn sequence_bytes(trace: &Trace, context: u32) -> u64 {
-    (trace.caches.iter())
+pub fn sequence_bytes(trace: &Trace, context: u32, page_size: u32) -> u64 {
+    let forward: u64 = (trace.caches.iter())
         .map(|row| match row {
-            poem_ir::CacheRow::Kv { planes, .. } => planes
-                .iter()
-                .sum::<u64>()
+            poem_ir::CacheRow::Kv { planes, .. } => (planes.iter())
+                .map(|&width| width.saturating_mul(4).saturating_add(POSITION_OVERHEAD))
+                .fold(0u64, u64::saturating_add)
                 .saturating_mul(u64::from(context)),
-            poem_ir::CacheRow::State { slab, .. } => slab.iter().product::<u64>(),
+            poem_ir::CacheRow::State { slab, .. } => slab.iter().product::<u64>().saturating_mul(4),
         })
-        .fold(0u64, u64::saturating_add)
-        .saturating_mul(4)
+        .fold(0u64, u64::saturating_add);
+    let page_size = page_size.max(1);
+    let layout = engine::wire::shard_layout_from_trace(
+        trace,
+        engine::wire::ShardCoord::default(),
+        page_size,
+    );
+    let pages = u64::from(context.div_ceil(page_size));
+    forward.saturating_add(pages.saturating_mul(exported_page_bytes(&layout)))
+}
+
+/// The bytes [`Forward::export_kv_page`] writes for one page of `layout`.
+#[must_use]
+pub fn exported_page_bytes(layout: &state::ShardLayout) -> u64 {
+    (layout.layers.iter())
+        .map(|layer| {
+            let bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => state_bytes,
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    u64::from(layer.planes)
+                        * u64::from(layer.heads.local_heads())
+                        * u64::from(layer.head_dim)
+                        * u64::from(layout.page_tokens)
+                        * u64::from((bits / 8).max(1))
+                }
+            }
+        })
+        .sum()
 }
 
 /// A layer's placement: the dispatch's table (`stride` i32 an expert) and
