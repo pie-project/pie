@@ -192,22 +192,46 @@ def mimi_transformer(c):
 
 def mimi_quantizer(c):
     n_books = c.semantic_books + c.acoustic_books
+    size = c.codebook_size
     s = struct(
         sem_in = linear(c.hidden, c.codebook_dim, group = "dense"),
         ac_in = linear(c.hidden, c.codebook_dim, group = "dense"),
-        codes = embed(n_books * c.codebook_size, c.codebook_dim, group = "dense"),
+        # Each book's codes, and each code's squared norm of its row as held.
+        books = [embed(size, c.codebook_dim, group = "dense") for _ in range(n_books)],
+        norms = [weight([size], dtype.f32) for _ in range(n_books)],
         out_proj = linear(c.codebook_dim, 2 * c.hidden, group = "dense"),
     )
 
     def forward(s, enc_arm, dec_arm):
-        # Encoder projection into semantic + acoustic RVQ subspaces.
+        # Encoder projection into semantic + acoustic RVQ subspaces, each
+        # quantized by its books in turn: a book's nearest code to what the
+        # books before it left (the largest `2 x.c - |c|^2`), its row taken
+        # off. `codes` is each frame's code of every book, within its book.
         e = enc_arm.input("frames", dtype.bf16, "row", c.hidden)
-        proj = ops.gather.concat_cols([s.sem_in(e), s.ac_in(e)])
-        output("codes_proj", ops.gather.rows(proj, enc_arm.readout_rows()))
+        found = []
+        book = 0
+        for proj, books in [(s.sem_in, c.semantic_books), (s.ac_in, c.acoustic_books)]:
+            left = ops.gather.rows(proj(e), enc_arm.readout_rows()).cast(dtype.f32)
+            for _ in range(books):
+                near = ops.linear.matmul_f32(left, s.books[book]) * 2.0 - s.norms[book]
+                code = ops.sampling.argmax([near])
+                found.append(code)
+                left = left - s.books[book](code).cast(dtype.f32)
+                book += 1
+        output("codes", ops.gather.concat_cols(found))
 
-        # Decoder codebook lookup projected both ways (semantic half | acoustic half).
-        d = s.out_proj(s.codes(dec_arm.tokens()))
-        output("hidden", ops.gather.rows(d, dec_arm.readout_rows()))
+        # Decoder codebook lookup of each code (`book * size` past its own
+        # within its book), projected both ways (semantic half | acoustic half).
+        at = dec_arm.tokens().cast(dtype.f32)
+        e = None
+        for book in range(n_books):
+            first = book * size
+            within = (at - first).max(0.0).min(size - 1.0)
+            held = at.ge(first) * at.lt(first + size)
+            row = s.books[book](within.cast(dtype.i32)).cast(dtype.f32) * held
+            e = row if e == None else e + row
+        e = e.cast(dtype.bf16)
+        output("hidden", ops.gather.rows(s.out_proj(e), dec_arm.readout_rows()))
 
     return module(s, forward)
 
@@ -247,7 +271,19 @@ def mimi(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # What a guest that codes through it reads: the audio's rate, a code
+    # frame's samples, and the codebooks (each one's codes, and the books
+    # of each group of the split quantizer: a group's codes decode into its
+    # own block of `hidden`'s columns).
+    hop = c.down_stride
+    for r in c.ratios:
+        hop = hop * r
+    meta = {
+        "rate": 24000,
+        "frame_samples": hop,
+        "codebooks": {"size": c.codebook_size, "groups": [c.semantic_books, c.acoustic_books]},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

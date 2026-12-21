@@ -31,6 +31,7 @@ members = [
     "dflash-speculative-bench",
     "text-to-media",
     "qwen3-asr",
+    "codec-roundtrip",
     "qwen3-tts",
     "context-aware-decoding",
     "snapkv-eviction",
