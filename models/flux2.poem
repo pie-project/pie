@@ -357,8 +357,9 @@ def vae_decoder(blocks, layers_per_block, groups):
 
     return module(s, forward)
 
-def vae_encoder(blocks, layers_per_block, groups):
-    """2D VAE encoder from RGB pixels to pre-quant latents."""
+def vae_encoder(blocks, layers_per_block, groups, pixels = None):
+    """2D VAE encoder from RGB pixels to pre-quant latents, a lane's fire
+    reading at most `pixels` of them where given."""
     vae_ch = 32
     rgb = 3
     top = blocks[-1]
@@ -378,7 +379,7 @@ def vae_encoder(blocks, layers_per_block, groups):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(pixels) if pixels != None else None)
         h = s.conv_in(x, grid, shape3)[0]
         for b in s.down:
             h, grid = b(h, grid)
@@ -402,13 +403,13 @@ def vae(c):
         quant_conv = conv3d(2 * vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         decoder = vae_decoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
-        encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
+        encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups, pixels = c.largest),
     )
 
     def forward(s, decode_arm, encode_arm):
         # Decode: denormalize packed latents, post-quant conv, spatial decode.
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
         # The batch norm is per packed channel; the pack is also the input's fresh copy.
         z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, pack, pack])
         z = standardize(z, s.bn_zero, s.bn_scale)
@@ -449,6 +450,9 @@ def flux2(c):
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     meta = {
+        # The largest picture it serves, in pixels, and the documentation
+        # that states it.
+        "largest": {"pixels": c.largest, "source": c.largest_source},
         "latent": {
             "channels": 32,
             "spatial_compression": 8,
@@ -475,6 +479,11 @@ SIZES = {
     # FLUX.2 [klein] 4B: 5 double- and 20 single-stream blocks, distilled to four
     # steps, with its Qwen3 4B text encoder and VAE.
     "klein_4b": struct(
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 27,
         vocab = 151936,
         dim = 3072,
@@ -507,6 +516,11 @@ SIZES = {
     # FLUX.2 [klein] 9B: 8 double- and 24 single-stream blocks, distilled to four
     # steps, with its Qwen3 8B text encoder and VAE.
     "klein_9b": struct(
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 27,
         vocab = 151936,
         dim = 4096,
@@ -539,6 +553,11 @@ SIZES = {
     # FLUX.2 [dev]: 8 double- and 48 single-stream blocks, guidance-distilled, with
     # its Mistral Small 3.1 text encoder and VAE.
     "dev": struct(
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 30,
         vocab = 131072,
         dim = 6144,

@@ -249,7 +249,7 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         c_in = dec_top
         for stage, upc, ch, frames in zip(s.dec_up_res, s.dec_up_conv, c.vae_dec_blocks, c.vae_dec_frames):
@@ -264,7 +264,7 @@ def vae(c):
         output("pixels", pixels, grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = most(c.largest)), egrid, shape3)[0]
         c_in = c.vae_enc_blocks[0]
         for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
             skip, sgrid = eh, egrid
@@ -312,6 +312,9 @@ def qwen_image(c, kv = dtype.bf16):
         s,
         forward,
         meta = published(c, {
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            "largest": {"pixels": c.largest, "source": c.largest_source},
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",
@@ -331,6 +334,11 @@ SIZES = {
     # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
     # encoder and the AutoencoderKLQwenImage21 VAE.
     "2p1": struct(
+        # Its largest picture, 2400x1792, the largest area of the aspect
+        # ratios its card lists (Qwen/Qwen-Image-2.1@d26bb61231c3
+        # README.md:112-124).
+        largest = 2400 * 1792,
+        largest_source = "Qwen/Qwen-Image-2.1@d26bb61231c3 README.md:112-124 (its largest listed size, 2400x1792)",
         layers = 36,
         vocab = 151936,
         dim = 4096,

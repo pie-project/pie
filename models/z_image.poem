@@ -40,7 +40,7 @@ def vae_decoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        z = arm.input("latents", dtype.bf16, "voxel", c.channels)
+        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = most(c.largest // (c.spatial_compression * c.spatial_compression)))
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
         z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
@@ -75,7 +75,7 @@ def vae_encoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(c.largest))
         h = s.conv_in(x, grid, shape3)[0]
         for block in s.down:
             h, grid = block(h, grid)
@@ -443,6 +443,9 @@ def z_image(c, tap = "", kv = dtype.bf16):
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
         meta = published(c, {
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            "largest": {"pixels": c.largest, "source": c.largest_source},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,
@@ -459,6 +462,11 @@ def z_image(c, tap = "", kv = dtype.bf16):
 # its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps.
 SIZES = {
     "turbo": struct(
+        # Its largest picture, 2048 a side: the release states none; its
+        # sibling base model's range does (Tongyi-MAI/Z-Image@26f23eda
+        # README.md:189).
+        largest = 2048 * 2048,
+        largest_source = "Tongyi-MAI/Z-Image@26f23eda README.md:189, the base model's range to 2048; the Turbo release states none",
         layers = 35,
         vocab = 151936,
         taps = True,

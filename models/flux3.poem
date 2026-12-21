@@ -301,7 +301,7 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
         z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, pack, pack])
         z = add_bias(s.bn_mean, standardize(z, s.bn_zero, s.bn_scale))
         z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, pack, pack])
@@ -312,7 +312,7 @@ def vae(c):
         output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", rgb), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(c.largest)), egrid, shape3)[0]
         for b in s.enc_down:
             eh, egrid = b(eh, egrid)
         eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
@@ -348,6 +348,9 @@ def flux3(c, kv = dtype.bf16):
         s,
         forward,
         meta = published(c, {
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            "largest": {"pixels": c.largest, "source": c.largest_source},
             "latent": {
                 "channels": 32,
                 "spatial_compression": 8,
@@ -380,6 +383,11 @@ SIZES = {
     # FLUX.3 [klein]: a flow-map image generator, 5 triple-mode and 28 single-stream
     # blocks over a Qwen3-VL text encoder read at eight taps.
     "klein": struct(
+        # Its largest picture, 4096 a side: "up to 4K" in
+        # black-forest-labs/flux-3-image-klein@bfc8889a README.md:28, its
+        # pipeline's MAX_SIDE = 4096 (pipeline.py:25).
+        largest = 4096 * 4096,
+        largest_source = "black-forest-labs/flux-3-image-klein@bfc8889a README.md:28 (up to 4K) and pipeline.py:25 (MAX_SIDE = 4096)",
         layers = 32,
         vocab = 151936,
         dim = 3072,

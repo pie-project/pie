@@ -413,11 +413,14 @@ async fn generate(
     let context = lane("denoise", "context")?;
     let vae = lane("vae.decode", "latents")?;
     // A size past the latents a reading states it reads a lane is the
-    // request's to fix: a 400 naming both, before any pass.
+    // request's to fix: a 400 naming both, and where the model's meta
+    // states its largest picture, the source it states it from.
+    let meta = inferlet::meta::meta_value()?;
+    let largest = meta.pointer("/largest/source").and_then(|s| s.as_str());
     for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
         for input in decl.inputs.iter().filter(|i| i.name == "latents") {
             if let Some(model::RowCount::Most(most)) = input.rows {
-                images::voxels_fit(reading, n, most)?;
+                images::voxels_fit(reading, n, most, largest)?;
             }
         }
     }
