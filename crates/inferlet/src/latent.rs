@@ -12,7 +12,8 @@ pub use conditions::conditioned;
 pub mod prelude {
     pub use super::{
         DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
-        Trace, apg, at, cfg_combine, conditioned, cut, dynamic_shift, euler_step, noise, rng_state,
+        Trace, UniPc, apg, at, cfg_combine, conditioned, cut, dynamic_shift, euler_step, noise,
+        rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -322,16 +323,43 @@ pub struct ReadSchedule {
 /// column `steps` its terminal 0. A count of steps the row cannot hold is
 /// refused, naming that width.
 pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, None).await
+}
+
+/// The grid of its own a stream of the denoiser steps on, where the
+/// model's `schedule` reading reads one out for it (`<stream>.sigmas`, and
+/// `<stream>.timesteps` where stated: a joint model's audio at a shift of
+/// its own), as [`schedule_sigmas`] reads the model's; `None` where it
+/// reads none, the stream stepping on the model's grid.
+pub async fn stream_schedule_sigmas(
+    stream: &str,
+    steps: u32,
+    cells: u32,
+) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, Some(stream)).await
+}
+
+async fn read_schedule(
+    steps: u32,
+    cells: u32,
+    stream: Option<&str>,
+) -> Result<Option<ReadSchedule>, String> {
     let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
         return Ok(None);
     };
+    let named = |name: &str| stream.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let width_of = |name: &str| {
+        let name = named(name);
         lane.outputs
             .iter()
             .find(|o| o.name == name)
             .map(|o| o.width)
     };
-    let width = width_of("sigmas").ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let width = match (width_of("sigmas"), stream) {
+        (Some(width), _) => width,
+        (None, Some(_)) => return Ok(None),
+        (None, None) => return Err("the `schedule` reading reads out no `sigmas`".into()),
+    };
     let stated = |name: &str| match width_of(name) {
         None => Ok(false),
         Some(w) if w == width => Ok(true),
@@ -339,7 +367,9 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
             "the `schedule` reading's `{name}` is {w} wide and its `sigmas` {width}"
         )),
     };
-    let (timesteps, experts) = (stated("timesteps")?, stated("expert")?);
+    let timesteps = stated("timesteps")?;
+    // The experts a step fires are the model's, not a stream's.
+    let experts = stream.is_none() && stated("expert")?;
     let steps = steps.max(1);
     if steps >= width {
         return Err(format!(
@@ -363,10 +393,11 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
     let sig = Channel::new([1, width], crate::eta::dtype::f32);
     let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
     let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    let (sigmas_at, timesteps_at) = (named("sigmas"), named("timesteps"));
     pass.epilogue(move || {
-        sig.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1));
+        sig.put(crate::eta::intrinsics::output_rows(0, &sigmas_at, 1));
         if let Some(ts) = ts {
-            ts.put(crate::eta::intrinsics::output_rows(0, "timesteps", 1));
+            ts.put(crate::eta::intrinsics::output_rows(0, &timesteps_at, 1));
         }
         if let Some(ex) = ex {
             ex.put(crate::eta::intrinsics::output_rows(0, "expert", 1));
@@ -698,6 +729,109 @@ impl KDpm2m {
     }
 }
 
+/// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a flow's
+/// sigmas, as per-step scalar tables over the denoised `D = x - sigma · v`
+/// of the sample `x` the model read at `sigmas[k]`. Step `k` first corrects
+/// that sample (UniC, from the last corrected sample `x_c'` and the last two
+/// denoised), `x_c = keep[k] · x + last[k] · x_c' + d1[k] · D_{k-1} +
+/// d2[k] · D_{k-2} + now[k] · D_k` (`x` itself at step 0), then predicts
+/// the sample at `sigmas[k + 1]` (UniP), `x <- px[k] · x_c + pnow[k] · D_k +
+/// pd1[k] · D_{k-1}`. Each step's order is the config's, lowered for the
+/// first steps (warmup) and, under `lower_order_final`, the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UniPc {
+    pub keep: Vec<f32>,
+    pub last: Vec<f32>,
+    pub d1: Vec<f32>,
+    pub d2: Vec<f32>,
+    pub now: Vec<f32>,
+    pub px: Vec<f32>,
+    pub pnow: Vec<f32>,
+    pub pd1: Vec<f32>,
+}
+
+impl UniPc {
+    /// The tables over `sigmas` (descending, ending in 0) for a solver of
+    /// `order` (1 or 2), of `B(h) = e^h - 1` where `bh2` and `h` otherwise.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the tables are computed in f64 and stepped at the f32 the guest computes in"
+    )]
+    pub fn of(sigmas: &[f32], order: u32, bh2: bool, lower_order_final: bool) -> UniPc {
+        let sigma = |i: usize| f64::from(sigmas[i]);
+        // (lambda = log(alpha / sigma), alpha = 1 - sigma: infinite at 0)
+        let lambda = |i: usize| {
+            let s = sigma(i);
+            if s <= 0.0 {
+                f64::INFINITY
+            } else {
+                (1.0 - s).ln() - s.ln()
+            }
+        };
+        let steps = sigmas.len().saturating_sub(1);
+        let zeros = || vec![0.0f32; steps];
+        let mut t = UniPc {
+            keep: zeros(),
+            last: zeros(),
+            d1: zeros(),
+            d2: zeros(),
+            now: zeros(),
+            px: zeros(),
+            pnow: zeros(),
+            pd1: zeros(),
+        };
+        // One step from `s` to `t`: its `h`, `-h`, `h phi_1(-h)` and `B(h)`.
+        let step = |s: usize, t: usize| {
+            let h = lambda(t) - lambda(s);
+            let hh = -h;
+            let phi = hh.exp_m1();
+            (h, hh, phi, if bh2 { phi } else { hh })
+        };
+        let mut orders: Vec<usize> = Vec::with_capacity(steps);
+        for k in 0..steps {
+            let mut o = (order as usize).min(k + 1);
+            if lower_order_final {
+                o = o.min(steps - k);
+            }
+            orders.push(o);
+            // UniP, from `sigmas[k]` to `sigmas[k + 1]`.
+            let (h, _, phi, b) = step(k, k + 1);
+            let alpha = 1.0 - sigma(k + 1);
+            t.px[k] = (sigma(k + 1) / sigma(k)) as f32;
+            if o == 1 {
+                t.pnow[k] = (-alpha * phi) as f32;
+            } else {
+                let rk = (lambda(k - 1) - lambda(k)) / h;
+                t.pnow[k] = (-alpha * phi + alpha * b * 0.5 / rk) as f32;
+                t.pd1[k] = (-alpha * b * 0.5 / rk) as f32;
+            }
+            // UniC, of the step that landed here, at the order it took.
+            if k == 0 {
+                t.keep[k] = 1.0;
+                continue;
+            }
+            let (h, hh, phi, b) = step(k - 1, k);
+            let alpha = 1.0 - sigma(k);
+            let (r0, rl, rk) = if orders[k - 1] == 1 {
+                (0.0, 0.5, 1.0)
+            } else {
+                let rk = (lambda(k - 2) - lambda(k - 1)) / h;
+                // (R = [[1, 1], [rk, 1]], b_i = h phi_i(-h) i! / B(h))
+                let b1 = (phi / hh - 1.0) / b;
+                let b2 = ((phi / hh - 1.0) / hh - 0.5) * 2.0 / b;
+                let r0 = (b1 - b2) / (1.0 - rk);
+                (r0, b1 - r0, rk)
+            };
+            t.last[k] = (sigma(k) / sigma(k - 1)) as f32;
+            t.d1[k] = (-alpha * phi + alpha * b * r0 / rk + alpha * b * rl) as f32;
+            t.d2[k] = (-alpha * b * r0 / rk) as f32;
+            t.now[k] = (-alpha * b * rl) as f32;
+        }
+        t
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +842,69 @@ mod tests {
             .iter()
             .flat_map(|(_, text)| text.chars().map(u32::from))
             .collect())
+    }
+
+    // diffusers' UniPCMultistepScheduler of Wan 2.1's config (flow sigmas,
+    // shift 3, order 2, bh2, lower order final) over 6 steps, stepping
+    // `v = 0.7 sin(3x) + 0.1 k - 0.2 x`, lands where its tables do.
+    #[test]
+    fn unipc_steps_as_the_release_scheduler_does() {
+        let sigmas = [
+            0.999_999,
+            0.937_570_3,
+            0.857_326_5,
+            0.750_374_8,
+            0.600_719_45,
+            0.376_404_5,
+            0.0,
+        ];
+        let t = UniPc::of(&sigmas, 2, true, true);
+        let model = |x: f64, k: usize| 0.7 * (3.0 * x).sin() + 0.1 * k as f64 - 0.2 * x;
+        let landed: Vec<f64> = [0.3f64, -1.2, 0.8]
+            .iter()
+            .map(|&x0| {
+                let (mut x, mut last, mut d1, mut d2) = (x0, 0.0, 0.0, 0.0);
+                for k in 0..6 {
+                    let c = |table: &[f32]| f64::from(table[k]);
+                    let d = x - f64::from(sigmas[k]) * model(x, k);
+                    let xc = c(&t.keep) * x
+                        + c(&t.last) * last
+                        + c(&t.d1) * d1
+                        + c(&t.d2) * d2
+                        + c(&t.now) * d;
+                    x = c(&t.px) * xc + c(&t.pnow) * d + c(&t.pd1) * d1;
+                    (last, d2, d1) = (xc, d1, d);
+                }
+                x
+            })
+            .collect();
+        for (got, want) in landed.iter().zip([-0.199_317, -2.403_788, -0.089_892]) {
+            assert!((got - want).abs() < 1e-4, "{landed:?}");
+        }
+    }
+
+    #[test]
+    fn a_solver_is_the_one_its_release_states() {
+        let of = |meta: serde_json::Value| crate::meta::Solver::of(&meta);
+        assert_eq!(of(serde_json::json!({})), Ok(crate::meta::Solver::Euler));
+        assert_eq!(
+            of(serde_json::json!({"sampling": {"solver": "dpmpp_2m"}})),
+            Ok(crate::meta::Solver::Dpmpp2m)
+        );
+        let unipc = serde_json::json!({"sampling": {"solver": {
+            "kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": true
+        }}});
+        assert_eq!(
+            of(unipc),
+            Ok(crate::meta::Solver::UniPc {
+                order: 2,
+                bh2: true,
+                lower_order_final: true
+            })
+        );
+        let unstated = serde_json::json!({"sampling": {"solver": {"kind": "unipc", "order": 2}}});
+        assert!(of(unstated).unwrap_err().contains("`variant`"));
+        assert!(of(serde_json::json!({"sampling": {"solver": "ddim"}})).is_err());
     }
 
     #[test]

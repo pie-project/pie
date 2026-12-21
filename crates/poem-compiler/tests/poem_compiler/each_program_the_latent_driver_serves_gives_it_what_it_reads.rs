@@ -1,7 +1,7 @@
 //! A program the latent driver serves (`drivers/README.md`) gives it what it runs on: a latent
-//! space (and the waveform it decodes to, for sound), the `schedule` reading, a prompt one
-//! tokenizer's `text` rows or what its conditions make of it, and a denoiser that reads nothing
-//! the driver does not bind (`drivers/latent`).
+//! space (and the waveform it decodes to, for sound; one that compresses time, for video), the
+//! `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions make of it,
+//! and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
 
 use std::collections::BTreeSet;
 
@@ -48,10 +48,13 @@ const SERVED: [&str; 10] = [
 /// The sound families it serves (`/v1/audio/generations`).
 const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
+/// The video families it serves (`/v1/videos/generations`).
+const FILMED: [&str; 1] = ["wan2(size=t2v_1p3b)"];
+
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 10] = [
+const APART: [&str; 9] = [
     "hunyuan_video(size=13b)",
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
@@ -59,7 +62,6 @@ const APART: [&str; 10] = [
     "sd15(size=base)",
     "sd35(size=large)",
     "sdxl(size=base_1p0)",
-    "wan2(size=t2v_1p3b)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
 ];
@@ -128,7 +130,7 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
 
 #[test]
 fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
-    for entry in SERVED.into_iter().chain(SOUNDED) {
+    for entry in SERVED.into_iter().chain(SOUNDED).chain(FILMED) {
         let program = opened(entry);
         let latent = meta(&program)["latent"].clone();
         for fact in ["channels", "spatial_compression", "first_frames"] {
@@ -145,6 +147,13 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
                     "{entry}: no `audio.{fact}`"
                 );
             }
+        } else if FILMED.contains(&entry) {
+            assert!(
+                latent["temporal_compression"]
+                    .as_i64()
+                    .is_some_and(|n| n > 1),
+                "{entry} films"
+            );
         } else {
             assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
             assert!(audio.is_null(), "{entry} draws pictures");

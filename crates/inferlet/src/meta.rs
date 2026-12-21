@@ -83,7 +83,8 @@ pub struct StreamShift {
 
 /// The noise schedule the denoiser was trained under: `shift` is the
 /// trained timestep shift (1.0 = none; a flow model's base `mu` when it
-/// shifts by token count), `train_steps` scales the timestep axis,
+/// shifts by its latent's extent, read over the latent's cells: a
+/// picture's latent pixels, a clip's voxels, `t · h · w`), `train_steps` scales the timestep axis,
 /// `boundary` is the sigma a two-backbone family hands over at,
 /// `pinned_sigmas` a distilled model's fixed sigma list, descending, without
 /// the final 0 (empty when the guest builds its own), and `stream_shifts`
@@ -100,6 +101,91 @@ pub struct ScheduleFact {
     pub boundary: Option<f32>,
     pub pinned_sigmas: Vec<f32>,
     pub stream_shifts: Vec<StreamShift>,
+}
+
+/// The solver a release's scheduler integrates its schedule with
+/// (`sampling.solver`), as its scheduler config states it: a name, or an
+/// object naming it (`kind`) with its parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Solver {
+    /// Euler steps of a flow's velocity (diffusers'
+    /// `FlowMatchEulerDiscreteScheduler`): `"euler"`, and what a model
+    /// stating no solver steps with.
+    Euler,
+    /// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over an epsilon or
+    /// v model's sigmas: `"dpmpp_2m"`.
+    Dpmpp2m,
+    /// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a
+    /// flow's sigmas: `{"kind": "unipc", "order", "variant",
+    /// "lower_order_final"}`, the config's `solver_order`, `solver_type`
+    /// (`bh2`: `B(h) = e^h - 1`; `bh1`: `h`) and `lower_order_final`.
+    UniPc {
+        order: u32,
+        bh2: bool,
+        lower_order_final: bool,
+    },
+}
+
+impl Solver {
+    /// The solver `meta` states (`sampling.solver`); Euler where it states
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// A solver this sampler does not step, or one stated without its
+    /// parameters.
+    pub fn of(meta: &Value) -> Result<Solver, String> {
+        let Some(stated) = at(meta, &["sampling", "solver"]) else {
+            return Ok(Solver::Euler);
+        };
+        let kind = stated
+            .as_str()
+            .or_else(|| stated.get("kind")?.as_str())
+            .ok_or("`sampling.solver` is a solver's name, or an object naming it (`kind`)")?;
+        match kind {
+            "euler" => Ok(Solver::Euler),
+            "dpmpp_2m" => Ok(Solver::Dpmpp2m),
+            "unipc" => {
+                let stated = |key: &str| {
+                    stated
+                        .get(key)
+                        .ok_or_else(|| format!("UniPC states its `{key}` (`sampling.solver`)"))
+                };
+                let order = int(Some(stated("order")?)).unwrap_or(0);
+                if !(1..=2).contains(&order) {
+                    return Err(format!(
+                        "UniPC of order {order}: this sampler steps it to order 2"
+                    ));
+                }
+                let bh2 = match stated("variant")?.as_str() {
+                    Some("bh2") => true,
+                    Some("bh1") => false,
+                    _ => return Err("UniPC's `variant` is `bh1` or `bh2`".into()),
+                };
+                let lower_order_final = stated("lower_order_final")?
+                    .as_bool()
+                    .ok_or("UniPC's `lower_order_final` is true or false")?;
+                Ok(Solver::UniPc {
+                    order,
+                    bh2,
+                    lower_order_final,
+                })
+            }
+            other => Err(format!(
+                "`sampling.solver` names `{other}`; this sampler steps `euler`, `dpmpp_2m` and \
+                 `unipc`"
+            )),
+        }
+    }
+}
+
+/// The solver the bound model's release samples with ([`Solver::of`]).
+///
+/// # Errors
+///
+/// As [`meta_value`] and [`Solver::of`].
+pub fn solver() -> Result<Solver, String> {
+    Solver::of(&meta_value()?)
 }
 
 /// A prompt as the text reading `reading` writes it: tokenized by the
