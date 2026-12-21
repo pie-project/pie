@@ -168,22 +168,6 @@ impl CompiledModel {
             RowAxis::Voxels => self.voxels.as_ref().map(|plan| &plan.fallback),
         }
     }
-
-    #[must_use]
-    pub fn unit_script(&self, unit: u32) -> Option<core::ops::Range<u32>> {
-        let mut span: Option<core::ops::Range<u32>> = None;
-        for (r, region) in self.regions.iter().enumerate() {
-            if region.phase != Phase::Capture || self.unit_of(r) != unit {
-                continue;
-            }
-            let r = r as u32;
-            span = Some(match span {
-                None => r..r + 1,
-                Some(held) => held.start..r + 1,
-            });
-        }
-        span
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

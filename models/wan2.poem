@@ -501,12 +501,8 @@ def wan2(c):
         if s.dit2 != None:
             experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
         s.te(reading("text"))
-        # Every expert's token rows, then every expert's voxels: each axis is
-        # one stretch of the script.
-        denoised = [s.dit(reading("denoise"))]
-        if s.dit2 != None:
-            denoised.append(s.dit2(reading("denoise_2")))
-        for d in denoised:
+        for dit, name in zip([s.dit, s.dit2], denoise):
+            d = dit(reading(name))
             output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, d.patch, d.grid))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
