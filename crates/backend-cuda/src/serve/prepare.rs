@@ -1142,13 +1142,6 @@ impl Shell {
                     what: "this load seats no voxel axis",
                 });
             };
-            if composition.voxel_classes().present_in_order().count() > 1 {
-                return Err(Fault::VoxelPayload {
-                    lane: clips_of.iter().position(Option::is_some).unwrap_or(0) as u32,
-                    what: "the clips of one fire fall in two classes, and a spatial launch \
-                           runs over the whole voxel rectangle (M0: one voxel class per fire)",
-                });
-            }
             // A clip's conv caches are State rows, read as every recurrent
             // row is: through the fire's lane table, which names each
             // lane's record. A clip names its lane.

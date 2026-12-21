@@ -52,9 +52,11 @@ impl Shell {
                 u32::try_from(seat.clips).unwrap_or(u32::MAX),
             )
         });
-        // One voxel class a fire (M0: a spatial launch runs over the whole
-        // voxel rectangle): the clips go to the lanes of the first class that
-        // takes any, and a lane of another voxel class feeds none.
+        // A synthetic fire arms one voxel class: the clips go to the lanes of
+        // the first class that takes any, and a lane of another voxel class
+        // feeds none. A fire of several voxel classes (a target picture and
+        // its references) serves eagerly: laid out by every class, the load
+        // walk's seriation would not bind its order.
         let mut voxel_class: Option<usize> = None;
         lanes
             .iter()
