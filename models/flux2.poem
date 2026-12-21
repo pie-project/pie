@@ -481,7 +481,8 @@ def flux2(c):
 # takes none); its tokenizer pads with `<|endoftext|>` (151643,
 # tokenizer_config.json:235), on the right (transformers'
 # tokenization_utils_base.py:989, the config stating no side).
-KLEIN_TEXT = {"max_tokens": 512, "pad": {"multiple": 512}}
+# Its tokenizer cuts the whole chat text at its end (`truncation=True`, :236).
+KLEIN_TEXT = {"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}
 
 # [dev]: pipelines/flux2/pipeline_flux2.py:323-332 tokenizes its chat with
 # `padding="max_length"` to `max_sequence_length` (512, :310), :336-343
@@ -489,7 +490,8 @@ KLEIN_TEXT = {"max_tokens": 512, "pad": {"multiple": 512}}
 # its rows to the transformer with no mask; its tokenizer (the release's,
 # as diffusers/FLUX.2-dev-bnb-4bit@c30ad107 carries it) pads with `<pad>`
 # (11, tokenizer/tokenizer_config.json:9015), on the right (no side stated).
-DEV_TEXT = {"max_tokens": 512, "pad": {"multiple": 512}}
+# Its processor cuts the whole chat at its end (`truncation=True`, :330).
+DEV_TEXT = {"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}
 
 # The sizes, by name.
 SIZES = {

@@ -373,6 +373,16 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
             max.as_u64().is_some_and(|n| n > 0) || max.as_str() == Some("none"),
             "{entry}: its `text.max_tokens` is a count or `none`, not {max}"
         );
+        let cut = &text["cut"];
+        assert!(
+            if max.is_u64() {
+                matches!(cut.as_str(), Some("end" | "prompt"))
+            } else {
+                cut.is_null()
+            },
+            "{entry}: a `text.max_tokens` count states its `text.cut`, `end` or `prompt`; \
+             `none` states none: it states {cut}"
+        );
         let pad = &text["pad"];
         assert!(
             pad.as_str() == Some("none") || pad["multiple"].as_u64().is_some_and(|n| n > 0),
@@ -485,8 +495,18 @@ fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
     ] {
         assert_eq!(
             meta(&opened(entry))["text"],
-            serde_json::json!({"max_tokens": 512, "pad": {"multiple": 512}}),
+            serde_json::json!({"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}),
             "{entry}"
         );
     }
+}
+
+/// Krea 2's release cuts a prompt's own ids before writing its template's 5-token suffix whole,
+/// 546 ids in all: the model states the cut on the prompt.
+#[test]
+fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
+    assert_eq!(
+        meta(&opened("krea2(size=12b)"))["text"],
+        serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
+    );
 }

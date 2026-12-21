@@ -514,7 +514,7 @@ def wan2(c):
             # pipelines/wan/pipeline_wan.py:404, :173-181), masks its pads in
             # its encoder (:183-186), drops their rows (:188) and reads zero rows past them to 512 (:189-191),
             # as its `context` rows do: no pad token's row.
-            "text": {"max_tokens": 512, "pad": "none"},
+            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,

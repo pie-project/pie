@@ -492,33 +492,72 @@ pub fn audio() -> Result<Option<AudioSpace>, String> {
     Ok(AudioSpace::of(&meta_value()?))
 }
 
-/// The most tokens the model's text encoder reads of a prompt
-/// (`meta.text.max_tokens`): a release's tokenizer cuts a longer prompt
-/// there, or `"none"` where its release cuts nowhere.
+/// Where a release's tokenizer cuts a prompt too long for it: the whole
+/// sequence its template writes, at its end (`"end"`, keeping an `eos` it
+/// ended with), or the prompt's own ids alone, the template's text after
+/// the prompt kept whole (`"prompt"`), the sequence `tokens` in all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCut {
+    pub tokens: u32,
+    pub span: CutSpan,
+}
+
+/// What a [`TextCut`] cuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutSpan {
+    End,
+    Prompt,
+}
+
+/// Where the model's release cuts a prompt (`meta.text.max_tokens`, a
+/// count of tokens or `"none"` where it cuts nowhere, and `meta.text.cut`
+/// with a count, `"end"` or `"prompt"`): none where it cuts nowhere.
 ///
 /// # Errors
 ///
 /// The model's meta does not read ([`meta_value`]); it states no
-/// `text.max_tokens`, or one neither a count nor `"none"`: a model reading
-/// its prompt through `text` states where its release cuts, never left to
-/// a default.
-pub fn text_max_tokens() -> Result<Option<u32>, String> {
-    max_tokens_of(&meta_value()?)
+/// `text.max_tokens`, one neither a count nor `"none"`, a count without
+/// its `text.cut`, or a `text.cut` without a count: a model reading its
+/// prompt through `text` states where and how its release cuts, never left
+/// to a default.
+pub fn text_cut() -> Result<Option<TextCut>, String> {
+    cut_of(&meta_value()?)
 }
 
-fn max_tokens_of(meta: &Value) -> Result<Option<u32>, String> {
-    match at(meta, &["text", "max_tokens"]) {
-        None => Err(
-            "the model states no `text.max_tokens` (a count, or `none` where its \
-                     release cuts nowhere)"
-                .into(),
-        ),
-        Some(Value::String(said)) if said == "none" => Ok(None),
-        Some(said) => int(Some(said))
-            .filter(|&n| n > 0)
-            .map(Some)
-            .ok_or_else(|| format!("`text.max_tokens` is a count of tokens or `none`, not {said}")),
-    }
+fn cut_of(meta: &Value) -> Result<Option<TextCut>, String> {
+    let cut = at(meta, &["text", "cut"]);
+    let tokens = match at(meta, &["text", "max_tokens"]) {
+        None => {
+            return Err(
+                "the model states no `text.max_tokens` (a count, or `none` where its \
+                        release cuts nowhere)"
+                    .into(),
+            );
+        }
+        Some(Value::String(said)) if said == "none" => {
+            return match cut {
+                None => Ok(None),
+                Some(cut) => Err(format!(
+                    "`text.cut` is {cut}, but `text.max_tokens` is `none`: nothing is cut"
+                )),
+            };
+        }
+        Some(said) => int(Some(said)).filter(|&n| n > 0).ok_or_else(|| {
+            format!("`text.max_tokens` is a count of tokens or `none`, not {said}")
+        })?,
+    };
+    let span = match cut {
+        Some(Value::String(said)) if said == "end" => CutSpan::End,
+        Some(Value::String(said)) if said == "prompt" => CutSpan::Prompt,
+        None => {
+            return Err(format!(
+                "the model cuts a prompt at {tokens} tokens (`text.max_tokens`) and states no \
+                 `text.cut` (`end` or `prompt`, as its release cuts)"
+            ));
+        }
+        Some(said) => return Err(format!("`text.cut` is `end` or `prompt`, not {said}")),
+    };
+    Ok(Some(TextCut { tokens, span }))
 }
 
 /// How the model's text encoder pads a prompt, where its release reads the
@@ -681,25 +720,34 @@ mod tests {
     }
 
     #[test]
-    fn the_most_tokens_are_stated_a_count_or_none() {
+    fn a_cut_is_stated_where_and_how_or_none() {
+        let cut = |text: Value| cut_of(&json!({ "text": text }));
+        let end = TextCut {
+            tokens: 77,
+            span: CutSpan::End,
+        };
+        assert_eq!(cut(json!({"max_tokens": 77, "cut": "end"})), Ok(Some(end)));
+        let prompt = TextCut {
+            tokens: 546,
+            span: CutSpan::Prompt,
+        };
         assert_eq!(
-            max_tokens_of(&json!({"text": {"max_tokens": 77}})),
-            Ok(Some(77))
+            cut(json!({"max_tokens": 546, "cut": "prompt"})),
+            Ok(Some(prompt))
         );
-        assert_eq!(
-            max_tokens_of(&json!({"text": {"max_tokens": "none"}})),
-            Ok(None)
-        );
-        for (meta, named) in [
-            (json!({}), "states no `text.max_tokens`"),
+        assert_eq!(cut(json!({"max_tokens": "none"})), Ok(None));
+        for (text, named) in [
+            (json!({"pad": "none"}), "states no `text.max_tokens`"),
+            (json!({"max_tokens": 0, "cut": "end"}), "not 0"),
+            (json!({"max_tokens": 77}), "states no `text.cut`"),
+            (json!({"max_tokens": 77, "cut": "middle"}), "not \"middle\""),
             (
-                json!({"text": {"pad": "none"}}),
-                "states no `text.max_tokens`",
+                json!({"max_tokens": "none", "cut": "end"}),
+                "nothing is cut",
             ),
-            (json!({"text": {"max_tokens": 0}}), "not 0"),
         ] {
-            let why = max_tokens_of(&meta).unwrap_err();
-            assert!(why.contains(named), "{meta}: {why}");
+            let why = cut(text.clone()).unwrap_err();
+            assert!(why.contains(named), "{text}: {why}");
         }
     }
 }

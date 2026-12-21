@@ -12,8 +12,8 @@ pub use conditions::conditioned;
 pub mod prelude {
     pub use super::{
         DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
-        Trace, UniPc, apg, at, cfg_combine, conditioned, cut, dynamic_shift, euler_step, noise,
-        rng_state,
+        Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt, dynamic_shift,
+        euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -89,6 +89,49 @@ impl PromptTemplate {
         }
         Ok(ids)
     }
+
+    /// The tokens the template writes after the prompt ([`tokens`]'s last):
+    /// its text after the prompt, else the `eos` it ends with.
+    ///
+    /// # Errors
+    ///
+    /// What `encode` fails with.
+    ///
+    /// [`tokens`]: PromptTemplate::tokens
+    pub fn suffix<E>(
+        &self,
+        eos: Option<u32>,
+        mut encode: impl FnMut(&[(Mark, &str)]) -> Result<Vec<u32>, E>,
+    ) -> Result<Vec<u32>, E> {
+        if self.after.is_empty() {
+            return Ok(eos.into_iter().collect());
+        }
+        encode(&[(Mark::Control, &self.after)])
+    }
+}
+
+/// `ids`, ending in `suffix`, cut to at most `tokens` ids by the prompt's
+/// own before it, as a release's tokenizer truncates the prompt and then
+/// writes its template's suffix whole.
+///
+/// # Errors
+///
+/// `ids` do not end in `suffix`, or `suffix` alone is `tokens` or more.
+pub fn cut_prompt(mut ids: Vec<u32>, tokens: u32, suffix: &[u32]) -> Result<Vec<u32>, String> {
+    let tokens = tokens as usize;
+    if ids.len() <= tokens {
+        return Ok(ids);
+    }
+    if !ids.ends_with(suffix) || suffix.len() >= tokens {
+        return Err(format!(
+            "a prompt cut at {tokens} tokens keeps its template's {} after it, which its ids \
+             do not end in or which leave no room",
+            suffix.len()
+        ));
+    }
+    ids.truncate(tokens - suffix.len());
+    ids.extend_from_slice(suffix);
+    Ok(ids)
 }
 
 /// `ids` cut to at most `tokens` ids, as a release's tokenizer truncates:
@@ -929,6 +972,23 @@ mod tests {
         assert_eq!(cut(ids.clone(), 128, None), ids[..128]);
         // Within the limit: as it was.
         assert_eq!(cut(ids.clone(), 130, Some(1)), ids);
+    }
+
+    #[test]
+    fn a_prompt_cut_keeps_the_template_s_suffix_and_totals_the_cut() {
+        // krea2's: 34 rows of template, a 600-token prompt, 5 of suffix, cut at 546.
+        let suffix = [151_645, 198, 151_644, 77_091, 198];
+        let ids: Vec<u32> = (0..34).chain(1000..1600).chain(suffix).collect();
+        let cut = cut_prompt(ids.clone(), 546, &suffix).unwrap();
+        assert_eq!(cut.len(), 546);
+        assert!(cut.ends_with(&suffix));
+        assert_eq!(cut[..541], ids[..541]);
+        // A prompt within the cut is as it was; ids not ending in the suffix are refused.
+        assert_eq!(
+            cut_prompt(ids[..100].to_vec(), 546, &[]).unwrap(),
+            ids[..100]
+        );
+        assert!(cut_prompt(ids[..600].to_vec(), 546, &suffix).is_err());
     }
 
     #[test]

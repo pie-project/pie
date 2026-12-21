@@ -561,7 +561,7 @@ def ltx2(c, kv = None):
             # connectors put learned registers where the pads were
             # (models/condition_embedders/condition_embedder_ltx2.py:288-318):
             # no pad's row reaches the denoiser.
-            "text": {"max_tokens": 1024, "pad": "none"},
+            "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": 32,

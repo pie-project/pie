@@ -370,8 +370,9 @@ def flux3(c, kv = dtype.bf16):
             },
             # Its release reads a prompt padded out to a multiple of 80 rows
             # (right-padded, the pads' keys masked, every pad read at
-            # position 1) under 4096, and denoises over every row.
-            "text": {"max_tokens": 4096, "pad": {"multiple": 80, "position": 1}},
+            # position 1) under 4096, cutting the whole chat text at its end,
+            # and denoises over every row.
+            "text": {"max_tokens": 4096, "cut": "end", "pad": {"multiple": 80, "position": 1}},
         }),
     )
 

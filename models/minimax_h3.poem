@@ -499,10 +499,10 @@ def minimax_h3(c):
         meta = {
             # Its releases read the prompt's ids whole and unpadded, one
             # sequence under an all-ones mask: FL2VA's uncut (diffusers@64e6f041
-            # modular_pipelines/minimax_h3/encoders.py:185, :83), Image's cut
-            # at 4096 (minimax_h3_image/encoders.py:147-148, :84;
+            # modular_pipelines/minimax_h3/encoders.py:185, :83), Image's prompt
+            # ids cut at 4096 (minimax_h3_image/encoders.py:147-148, :84;
             # modular_pipeline.py:81-83).
-            "text": {"max_tokens": "none" if c.temporal_compression > 1 else 4096, "pad": "none"},
+            "text": {"max_tokens": "none", "pad": "none"} if c.temporal_compression > 1 else {"max_tokens": 4096, "cut": "prompt", "pad": "none"},
             "latent": {
                 "channels": c.latent_channels,
                 "spatial_compression": c.spatial_compression,
