@@ -12,7 +12,9 @@
 //!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
-//! one voice it holds, its audio answered whole.
+//! one voice it holds, its audio answered whole. One whose meta states a
+//! `reference` ([`voiced::Meta`]) speaks by a flow-matching decoder in a
+//! reference voice the route states ([`voiced`]), its audio answered whole.
 //!
 //! A model whose meta states `durations` is spoken whole instead, by the
 //! non-autoregressive path [`durations`] reads: its `input` the phonemes
@@ -21,22 +23,32 @@
 //!
 //! The route's args:
 //! - `voices`: OpenAI voice names (or any) to the model's speakers, as
-//!   `{"alloy": "serena"}`;
+//!   `{"alloy": "serena"}` (for a model prompted by a reference, to the
+//!   route's `references`);
+//! - `references`: for a model prompted by a reference voice, its voices
+//!   by name, each a clip (`audio`, a base64 WAV) and its transcript
+//!   (`text`), as `{"amy": {"audio": "UklGR...", "text": "What it says."}}`;
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
 //!   speaks in (by default the meta's `default_speaker`);
 //! - `max_frames`: the most frames (a latent model's: patches) a request
 //!   speaks (by default 100, and 4 a character);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
-//!   (by default the meta's `sampling`; temperature 0 takes the argmax).
+//!   (by default the meta's `sampling`; temperature 0 takes the argmax);
+//! - `steps`, `cfg`, `sway`: how a reference-voice model's flow samples
+//!   (by default its meta's `sampling`: its Euler steps, their guidance,
+//!   its schedule's sway).
 
 pub mod durations;
 pub mod encode;
 pub mod flow;
 pub mod kv;
 pub mod latent;
+pub mod mel;
+pub mod reference;
 pub mod request;
 pub mod sampler;
 pub mod speech;
+pub mod voiced;
 
 use compat::ApiError;
 use inferlet::serve::{BodyStream, Method};
@@ -56,6 +68,18 @@ pub struct Args {
     pub temperature: Option<f32>,
     pub top_k: Option<u32>,
     pub repetition_penalty: Option<f32>,
+    pub references: BTreeMap<String, Reference>,
+    pub steps: Option<u32>,
+    pub cfg: Option<f32>,
+    pub sway: Option<f32>,
+}
+
+/// A reference voice the route states: a clip (base64 WAV) and what it says.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reference {
+    pub audio: String,
+    pub text: String,
 }
 
 /// OpenAI's own voices, which a client names without knowing the model.
@@ -190,6 +214,10 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
     }
     unhurried(&ask)?;
+    if let Some(meta) = voiced::Meta::of(&stated).map_err(unread)? {
+        let voiced = voiced::Voiced::bind(meta).map_err(unread)?;
+        return speak_referenced(&ask, &args, &voiced).await;
+    }
     if let Some(flow) = flow::FlowMeta::of(&stated).map_err(unread)? {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
@@ -274,6 +302,54 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         // Nothing was said: a whole, empty clip.
         None => Response::bytes(200, &headers, &encode::whole(ask.encoding, rate, &[])),
     })
+}
+
+/// The reference `voice` names among the route's: by the route's `voices`
+/// map, by its own name, or (for one of OpenAI's) the route's default, else
+/// the route's one reference.
+pub fn reference<'a>(voice: &str, args: &'a Args) -> Result<(&'a str, &'a Reference), ApiError> {
+    let find = |name: &str| {
+        args.references
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(n, r)| (n.as_str(), r))
+    };
+    let known = || {
+        if args.references.is_empty() {
+            "the route's args state no `references`".to_string()
+        } else {
+            format!(
+                "it speaks as {}",
+                args.references
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    let unknown = |name: &str| {
+        ApiError::openai(
+            format!(
+                "this model speaks in a reference voice, and has none `{name}`: {}",
+                known()
+            ),
+            Some("voice"),
+        )
+    };
+    let name = match args.voices.get(voice) {
+        Some(mapped) => mapped.as_str(),
+        None if find(voice).is_some() => voice,
+        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
+            match (&args.default_voice, args.references.len()) {
+                (Some(default), _) => default.as_str(),
+                (None, 1) => args.references.keys().next().map_or(voice, String::as_str),
+                (None, _) => return Err(unknown(voice)),
+            }
+        }
+        None => return Err(unknown(voice)),
+    };
+    find(name).ok_or_else(|| unknown(name))
 }
 
 /// The name of the one voice a flow model holds.
@@ -414,6 +490,67 @@ async fn speak_durations(
     ))
 }
 
+/// `ask` spoken by a model prompted by a reference voice
+/// ([`voiced::Voiced`]): the route's reference the request's voice names,
+/// sampled as the route's args say over the model's own sampling.
+async fn speak_referenced(
+    ask: &SpeechRequest,
+    args: &Args,
+    voiced: &voiced::Voiced,
+) -> Result<Response, ApiError> {
+    if ask.language.is_some() {
+        return Err(ApiError::openai(
+            "this model is told no language: it speaks the text's",
+            Some("language"),
+        ));
+    }
+    let mut by = voiced.meta.sampling.clone();
+    by.steps = args.steps.unwrap_or(by.steps);
+    by.guidance = args.cfg.unwrap_or(by.guidance);
+    if let Some(sway) = args.sway {
+        if !by.schedule.contains_key("sway") {
+            return Err(ApiError::openai_server(
+                "the route's args: this model's schedule is not swayed",
+            ));
+        }
+        by.schedule.insert("sway".into(), sway);
+    }
+    let (name, stated) = reference(&ask.voice, args)?;
+    let broken =
+        |why: String| ApiError::openai_server(format!("the route's reference `{name}`: {why}"));
+    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
+    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    let voice = reference::Reference {
+        samples,
+        rate,
+        text: stated.text.clone(),
+    };
+    // Both lanes of a step ride one fire.
+    let frames = voiced.frames(&voice, &ask.input);
+    if let Err(bound) = voiced.fits(frames) {
+        return Err(ApiError::openai(
+            format!(
+                "`input` is too long for this model: a chunk of it speaks in {frames} frames \
+                 beside its reference, a lane each with its guidance, and {bound}"
+            ),
+            Some("input"),
+        ));
+    }
+    let audio = voiced
+        .speak(&voice, &ask.input, &by, seed())
+        .await
+        .map_err(ApiError::openai_server)?;
+    let headers = [(
+        "content-type".to_string(),
+        encode::content_type(ask.encoding).to_string(),
+    )];
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, voiced.rate(), &audio),
+    ))
+}
+
 /// A seed for a request's draws.
 fn seed() -> u64 {
     let now = std::time::SystemTime::now()
@@ -513,5 +650,33 @@ mod tests {
             let args: Args = serde_json::from_str(bad).unwrap();
             assert_eq!(sampling(&args, own).unwrap_err().status, 500, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_reference_voice_is_named_mapped_or_the_routes_one() {
+        let one: Args =
+            serde_json::from_str(r#"{"references": {"amy": {"audio": "", "text": "Hi."}}}"#)
+                .unwrap();
+        assert_eq!(reference("Amy", &one).unwrap().0, "amy");
+        assert_eq!(reference("alloy", &one).unwrap().0, "amy");
+        assert_eq!(reference("zork", &one).unwrap_err().param(), Some("voice"));
+        let two: Args = serde_json::from_str(
+            r#"{"references": {"amy": {"audio": "", "text": "Hi."},
+                "bo": {"audio": "", "text": "Yo."}}, "voices": {"echo": "bo"}}"#,
+        )
+        .unwrap();
+        assert_eq!(reference("echo", &two).unwrap().0, "bo");
+        assert!(
+            reference("alloy", &two)
+                .unwrap_err()
+                .message()
+                .contains("amy, bo")
+        );
+        assert!(
+            reference("amy", &Args::default())
+                .unwrap_err()
+                .message()
+                .contains("no `references`")
+        );
     }
 }
