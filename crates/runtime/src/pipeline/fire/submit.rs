@@ -536,10 +536,12 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     ctx: &mut C,
     fwd: &Resource<ForwardPass>,
     req: &mut crate::engine::FireRequest,
-) -> Anyhow<()> {
+) -> Anyhow<Result<(), String>> {
     let pass = ctx.resources().get(fwd)?;
-    crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req);
-    Ok(())
+    Ok(
+        crate::pipeline::instance::LaneFacts::stamp(&pass.facts, req)
+            .map_err(|refusal| format!("pipeline: {refusal}")),
+    )
 }
 
 /// Each lane's bound spans as runs over its tokens.
@@ -932,7 +934,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             ..crate::engine::FireRequest::default()
         };
         let fold = geometry.fold.clone();
-        stamp_lane_facts(ctx, &fwd, &mut req)?;
+        if let Err(refusal) = stamp_lane_facts(ctx, &fwd, &mut req)? {
+            return Ok(Err(refusal));
+        }
         req.boundary_program = true;
         let switched = Switched::of(ctx.resources().get(&fwd)?);
         let lanes_of = every_lane(&req);
