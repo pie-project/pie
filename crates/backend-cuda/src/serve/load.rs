@@ -842,7 +842,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // voxel value's), so a class whose rows cost little (a VAE's decode, a
     // few channels a pixel) is not held to the rows of one whose rows cost
     // much (a diffusion transformer's), nor that one sized to the other's.
-    // Its floor is a voxel a clip, grown.
+    // Each is seated for what its program states a fire of it reads
+    // (`poem_exec::feeds::voxel_needs`: the patches the fire's tokens are,
+    // the rows its voxel input states, or what a class it reads from or
+    // feeds needs), grown; one that states nothing is fitted from what they
+    // leave. Its floor is a voxel a clip, grown.
     let fitted_classes: Vec<VoxelClass> = match voxels.as_ref() {
         Some(ladder) if derive_voxels => {
             let plan = poem_compiler::compile_axes(
@@ -850,40 +854,49 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &budgets_at(&budget_at(tokens), &voxels),
                 &profile,
             )?;
+            let needs = poem_exec::feeds::voxel_needs(&boot.trace, &plan);
             poem_exec::feeds::lane_classes(&boot.trace, &plan, &[])
                 .classes
                 .iter()
                 .enumerate()
                 .filter(|(_, class)| class.voxel_rows.is_some())
-                .map(|(class, lane)| {
+                .map(|(class, _)| {
                     let (n, d) = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
                     let floor = u32::try_from(
                         (u64::from(ladder.max_clips) * u64::from(n)).div_ceil(u64::from(d.max(1))),
                     )
                     .unwrap_or(u32::MAX)
                     .max(ladder.max_clips);
+                    let stated = needs.iter().find(|need| need.class == class);
                     VoxelClass {
                         class,
                         growth: (n, d),
                         floor,
-                        patch: lane.patch.map(|p| p.iter().product()),
+                        need: stated.and_then(|need| need.need),
+                        input: stated.map_or_else(String::new, |need| need.input.clone()),
                     }
                 })
                 .collect()
         }
         _ => Vec::new(),
     };
-    let floors: Vec<u32> = {
+    // A class's rows at the fire top `tokens`: what one lane of it needs,
+    // grown, where it states a need; else its floor. A lane's is what every
+    // class is seated for before any grows: a fire of more lanes than its
+    // rows hold is one of fewer lanes, more fires. Past it a class grows to
+    // what a fire of every lane (`clips`) needs, as the room holds.
+    let clips = voxels.as_ref().map_or(1, |ladder| ladder.max_clips);
+    let rows_at = |tokens: u32| -> Vec<u32> {
         let count = fitted_classes
             .iter()
             .map(|c| c.class + 1)
             .max()
             .unwrap_or(0);
-        let mut floors = vec![0; count];
+        let mut rows = vec![0; count];
         for c in &fitted_classes {
-            floors[c.class] = c.floor;
+            rows[c.class] = c.rows_needed(tokens, 1).unwrap_or(c.floor);
         }
-        floors
+        rows
     };
     let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
         let at = ladder.clone().with_class_rows(rows.to_vec());
@@ -891,45 +904,52 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         working(tokens, &Some(at)).saturating_add(seat.payload_bytes())
     };
     // The most rows `class` holds beside a fire of `tokens`, every other
-    // class at its floor; 0 where the room holds not even its floor.
+    // class at what it needs (or its floor); 0 where the room holds not
+    // even its own.
     let fit_class = |tokens: u32, ladder: &poem_compiler::VoxelLadder, class: &VoxelClass| {
-        let rows_at = |rows: u32| {
+        let floors = rows_at(tokens);
+        let least = floors[class.class];
+        let rows_with = |rows: u32| {
             let mut at = floors.clone();
             at[class.class] = rows;
             at
         };
-        let fitted = poem_compiler::voxels_within(voxel_room, class.floor, |rows| {
-            voxel_bytes(tokens, ladder, &rows_at(rows))
+        let fitted = poem_compiler::voxels_within(voxel_room, least, |rows| {
+            voxel_bytes(tokens, ladder, &rows_with(rows))
         });
         let exhausted =
-            fitted <= class.floor && voxel_bytes(tokens, ladder, &rows_at(fitted)) > voxel_room;
+            fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxel_room;
         if exhausted { 0 } else { fitted }
     };
-    // The token top splits the room with the voxel classes jointly: it is
-    // the widest rung whose fire leaves each class whose tokens are patches
-    // of its voxels the rows its patches need (its patch volume, grown), so
-    // a clip's denoise is not left its floor beside a token top it could
-    // never fill. A token class of no voxels (a text encoder's) is bounded
-    // by the top alone.
+    // The token top splits the room with the voxel classes in one fit: it
+    // is the widest rung whose fire leaves every class what it needs at it,
+    // all together; a card that holds that at no rung is refused by name.
     let split = match voxels.as_ref() {
-        Some(ladder) if derive_voxels => {
+        Some(ladder) if derive_voxels && fitted_classes.iter().any(|c| c.need.is_some()) => {
             let mut rungs = budget_at(tokens).buckets;
             rungs.sort_unstable();
             rungs.dedup();
-            let holds = |rung: u32| {
-                fitted_classes.iter().all(|class| {
-                    class.patch.is_none_or(|volume| {
-                        let need =
-                            poem_compiler::arena::voxels_for_patches(rung, volume, class.growth);
-                        u64::from(fit_class(rung, ladder, class)) >= need
-                    })
-                })
-            };
-            poem_compiler::split_tokens_and_voxels(&rungs, holds).inspect(|&top| {
+            let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxel_room;
+            let top = poem_compiler::split_tokens_and_voxels(&rungs, holds);
+            if let Some(&least) = rungs.first()
+                && top == Some(least)
+                && !holds(least)
+            {
+                return Err(Fault::Card(format!(
+                    "{room_line}: the voxel classes' rows at the narrowest fire top, {least} \
+                     tokens, take {} MiB of the {} MiB voxel room ({}); this card cannot seat \
+                     them",
+                    voxel_bytes(least, ladder, &rows_at(least)) >> 20,
+                    voxel_room >> 20,
+                    VoxelClass::said(&fitted_classes, &rows_at(least)),
+                )));
+            }
+            top.inspect(|&top| {
                 if top != tokens {
                     tracing::info!(
-                        "top rung {top} of {tokens}: the widest whose fire leaves each class \
-                         whose tokens are patches of its voxels the rows they need"
+                        "top rung {top} of {tokens}: the widest whose fire leaves every voxel \
+                         class what it needs ({})",
+                        VoxelClass::said(&fitted_classes, &rows_at(top))
                     );
                 }
             })
@@ -959,29 +979,42 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     let voxels = match voxels.clone() {
         Some(ladder) if derive_voxels => {
-            // A class whose tokens are patches of its voxels carries no more
-            // than the top's patches cover: rows past them are room no fire
-            // of it fills, left to the classes that can.
-            let fitted = side_by_side(&fitted_classes, |class| {
-                let fitted = fit_class(tokens, &ladder, class);
-                let need = class.patch.map_or(u64::MAX, |volume| {
-                    poem_compiler::arena::voxels_for_patches(tokens, volume, class.growth)
-                });
-                u32::try_from(u64::from(fitted).min(need))
-                    .unwrap_or(u32::MAX)
-                    .max(class.floor)
-            });
+            // A class that states what a fire of it reads carries no more:
+            // rows past it are room no fire of it fills, left to the classes
+            // that can.
+            let fitted = side_by_side(&fitted_classes, |class| fit_class(tokens, &ladder, class));
+            let floors = rows_at(tokens);
             let mut rows = floors.clone();
             for (class, fitted) in fitted_classes.iter().zip(fitted) {
-                rows[class.class] = fitted;
+                if fitted == 0 {
+                    return Err(Fault::Card(format!(
+                        "{room_line}: voxel class {} (`{}`) is left no room for its least \
+                         rows, {}, beside the others' ({}); this card cannot seat it",
+                        class.class,
+                        class.input,
+                        floors[class.class],
+                        VoxelClass::said(&fitted_classes, &floors),
+                    )));
+                }
+                let need = class.rows_needed(tokens, clips).unwrap_or(u32::MAX);
+                rows[class.class] = fitted.min(need).max(floors[class.class]);
             }
-            // Each fitted beside the others' floors: where together they
+            for class in fitted_classes.iter().filter(|c| c.need.is_none()) {
+                tracing::info!(
+                    "voxel class {} (`{}`) states no rows a fire of it reads: it takes what \
+                     the classes that do leave, {} rows",
+                    class.class,
+                    class.input,
+                    rows[class.class]
+                );
+            }
+            // Each fitted beside the others' needs: where together they
             // pass the room, all take the widest common scale that fits
-            // (`scale_within`), each at least its floor.
+            // (`scale_within`), each at least what it needs.
             let scaled = |s: f64| {
                 let mut at = rows.clone();
                 for c in &fitted_classes {
-                    at[c.class] = ((f64::from(rows[c.class]) * s) as u32).max(c.floor);
+                    at[c.class] = ((f64::from(rows[c.class]) * s) as u32).max(floors[c.class]);
                 }
                 at
             };
@@ -991,25 +1024,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             if s < 1.0 {
                 tracing::info!(
                     "the voxel classes fitted apart pass the room together: each takes {s:.4} \
-                     of its rows"
+                     of its rows past what it needs"
                 );
                 rows = scaled(s);
             }
-            let said: Vec<String> = fitted_classes
-                .iter()
-                .map(|c| {
-                    let (n, d) = c.growth;
-                    let input = u64::from(rows[c.class]) * u64::from(d) / u64::from(n.max(1));
-                    format!(
-                        "class {}: {} rows ({input} voxels in)",
-                        c.class, rows[c.class]
-                    )
-                })
-                .collect();
             tracing::info!(
                 "the voxel rows derived, each class's widest voxel value beside {tokens} \
                  tokens: {}",
-                said.join(", ")
+                VoxelClass::said(&fitted_classes, &rows)
             );
             Some(ladder.with_class_rows(rows))
         }
@@ -2586,7 +2608,40 @@ struct VoxelClass {
     class: usize,
     growth: (u32, u32),
     floor: u32,
-    patch: Option<u32>,
+    /// What a fire of it reads, as its program states it.
+    need: Option<poem_exec::feeds::VoxelNeed>,
+    /// The voxel input it reads, by name.
+    input: String,
+}
+
+impl VoxelClass {
+    /// The rows a fire of `tokens` tokens and `clips` clips needs of it
+    /// (what it reads, grown), where it states a need.
+    fn rows_needed(&self, tokens: u32, clips: u32) -> Option<u32> {
+        let (n, d) = self.growth;
+        let voxels = self.need?.voxels(tokens, clips);
+        Some(
+            u32::try_from((voxels * u64::from(n)).div_ceil(u64::from(d.max(1))))
+                .unwrap_or(u32::MAX)
+                .max(self.floor),
+        )
+    }
+
+    /// Each class's rows (`rows`, by class) and the voxels they read, said.
+    fn said(classes: &[VoxelClass], rows: &[u32]) -> String {
+        classes
+            .iter()
+            .map(|c| {
+                let (n, d) = c.growth;
+                let input = u64::from(rows[c.class]) * u64::from(d) / u64::from(n.max(1));
+                format!(
+                    "class {} (`{}`): {} rows ({input} voxels in)",
+                    c.class, c.input, rows[c.class]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {

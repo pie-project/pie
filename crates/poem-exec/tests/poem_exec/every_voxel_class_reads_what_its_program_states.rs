@@ -1,0 +1,61 @@
+use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+use poem_exec::feeds::{VoxelNeed, voxel_needs};
+
+/// Each voxel class of `name` by its input, with what a fire of it reads.
+fn needs(name: &str) -> Vec<(String, Option<VoxelNeed>)> {
+    let trace = (poem_compiler::catalog::deployment(name).cloned())
+        .or_else(|| poem_compiler::catalog::parse(name))
+        .unwrap_or_else(|| panic!("no program serves `{name}`"))
+        .trace(poem_ir::Platform::Cuda);
+    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
+        .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
+    voxel_needs(&trace, &compiled)
+        .into_iter()
+        .map(|class| (class.input, class.need))
+        .collect()
+}
+
+/// A video model's decode reads the latents its denoiser's patches are, at
+/// their scale, and its encode what the decode makes: none is left what the
+/// denoiser leaves (Wan2's VAE was, and refused a one-frame decode).
+#[test]
+fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
+    let wan2 = needs("wan2-bf16-kv-bf16");
+    assert!(!wan2.is_empty(), "wan2 seats voxel classes");
+    for (input, need) in &wan2 {
+        assert!(
+            need.is_some(),
+            "wan2's `{input}` class states what it reads: {wan2:?}"
+        );
+    }
+    // a fire of 1024 tokens over 2x2 patches: 4096 latents
+    let read = |name: &str| {
+        (wan2.iter())
+            .filter(|(input, _)| input == name)
+            .map(|(_, need)| need.unwrap().voxels(1024, 1))
+            .max()
+    };
+    assert_eq!(read("latents"), Some(4096), "{wan2:?}");
+}
+
+/// A model whose voxel inputs state the most a lane reads (`most(n)`) reads
+/// that many a lane, its encode as many pixels as the decode makes.
+#[test]
+fn a_stated_most_is_what_a_lane_reads() {
+    let sdxl = needs("sdxl-bf16-kv-bf16");
+    assert!(
+        sdxl.iter().all(|(_, need)| need.is_some()),
+        "every sdxl class states what it reads: {sdxl:?}"
+    );
+    let latents: Vec<u64> = (sdxl.iter())
+        .filter(|(input, _)| input == "latents")
+        .map(|(_, need)| need.unwrap().voxels(4096, 2))
+        .collect();
+    assert_eq!(latents, [2 * 16384, 2 * 16384], "{sdxl:?}");
+    let pixels: Vec<u64> = (sdxl.iter())
+        .filter(|(input, _)| input == "pixels")
+        .map(|(_, need)| need.unwrap().voxels(4096, 1))
+        .collect();
+    assert_eq!(pixels, [1024 * 1024], "{sdxl:?}");
+}
