@@ -75,9 +75,13 @@ pub(super) fn claim(
     bodies: u64,
 ) -> u64 {
     let seated = seated.map(|seated| seated.max(need));
-    let whole = need.saturating_add(weights).max(seated.unwrap_or(0));
+    let bytes = need.saturating_add(weights);
+    let whole = bytes.max(seated.unwrap_or(0));
     match seated {
         _ if live >= whole.saturating_add(programs) => whole,
+        // A card between their bytes and that backing still claims their
+        // bytes: the pool is a weights' size wider, whether it seats them.
+        _ if live >= bytes.saturating_add(programs) => bytes,
         Some(seated) if bodies == MEASURING && live >= seated.saturating_add(programs) => seated,
         _ => need,
     }
@@ -1226,6 +1230,17 @@ mod tests {
             growth_room(free, unbacked, bodies + programs, page) >= growth,
             "the fit grows the range to the 30 chunks that seat the weights: claimed {} MiB",
             claimed / MIB
+        );
+        // A card between their bytes and that backing claims their bytes,
+        // as before; one byte under them, the working set alone.
+        let tight = need + weights + programs;
+        assert_eq!(
+            claim(need, weights, Some(seated), tight, programs, MEASURING),
+            need + weights
+        );
+        assert_eq!(
+            claim(need, weights, Some(seated), tight - 1, programs, MEASURING),
+            need
         );
         // A working set wider than that claims its own bytes and the
         // weights', as before.
