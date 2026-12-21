@@ -3842,7 +3842,7 @@ fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
 /// (`declare`'s planes), `None` for a dtype stored by no such groups.
 fn affine_group(dtype: Dtype) -> Option<u64> {
     match dtype {
-        Dtype::U4g32 | Dtype::U2g32 => Some(32),
+        Dtype::U4g32 | Dtype::U2g32 | Dtype::I4g32 | Dtype::I8g32 => Some(32),
         Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => Some(64),
         Dtype::U2g128 => Some(128),
         _ => None,

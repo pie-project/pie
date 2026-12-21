@@ -583,6 +583,8 @@ pub fn packed_planes(trace: &poem_ir::Trace, codes: usize) -> Vec<Option<u32>> {
             Some(zeros) => Some(zeros),
             None => return Vec::new(),
         },
+        // Offset-binary codes under f16 gains: no offset plane.
+        Dtype::I4g32 | Dtype::I8g32 => None,
         _ => return Vec::new(),
     };
     // An MXFP4 bank ROCm lays in the matrix core's lane order: its codes

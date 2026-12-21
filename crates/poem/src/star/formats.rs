@@ -766,6 +766,8 @@ fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
         | Dtype::U4g64
         | Dtype::U8g64
         | Dtype::U4g32
+        | Dtype::I4g32
+        | Dtype::I8g32
         | Dtype::U2g32
         | Dtype::U2g64
         | Dtype::U2g128 => codes.encoding == crate::import::encoding(w.dtype),

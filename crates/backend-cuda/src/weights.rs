@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::kernels_cuda::Tensor;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 use checkpoint::contract::ModelContract;
 use checkpoint::error::Error as LoadError;
 use checkpoint::executor::{Execution, sink::TensorSink};
@@ -170,13 +169,13 @@ pub fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
             let (rows, width) = rectangle(&param.shape);
             Ok(match param.dtype {
                 Dtype::Mxfp4 => rows.saturating_mul(width),
-                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => {
+                Dtype::U4g64 | Dtype::U4g32 | Dtype::I4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => {
                     rows.saturating_mul(width).div_ceil(2)
                 }
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
                     rows.saturating_mul(width).div_ceil(4)
                 }
-                Dtype::U8g64 | Dtype::E4m3tensor => rows.saturating_mul(width),
+                Dtype::U8g64 | Dtype::I8g32 | Dtype::E4m3tensor => rows.saturating_mul(width),
                 Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
                     rows.saturating_mul(width)
                 }
@@ -524,6 +523,9 @@ fn pairings<'a>(
             // A block-FP8 bank's f32 factors, one a 128x128 block (CUDA
             // requantizes them to ue8m0 atoms at load, `lay_tile_banks`).
             ScaleForm::F32Factors => None,
+            // Offset-binary codes under f16 gains: the offset is the code
+            // width's midpoint, no plane of its own.
+            ScaleForm::F16Gains => None,
             #[cfg(feature = "rocm")]
             ScaleForm::E4m3TensorScaled | ScaleForm::F32Tensor => {
                 return Err(Fault::Param {
@@ -851,14 +853,16 @@ impl Weights {
                     let plane = Buffer::zeroed(bytes)?;
                     // SAFETY: `stream` is the load's stream, live for the load.
                     let ctx = unsafe { crate::kernels_cuda::Ctx::on(stream.cast()) };
+                    let (offset, factor) =
+                        crate::kernels_cuda::linear::affine::form_of("linear.matmul", codes)?;
                     let tile = crate::kernels_cuda::linear::dequant::decode_into(
                         &ctx,
                         "linear.matmul",
                         codes,
                         scales,
-                        OffsetKind::Post,
+                        offset,
                         biases,
-                        Dtype::Bf16,
+                        factor,
                         plane.ptr(),
                         n,
                         k,
@@ -1831,9 +1835,11 @@ fn packed(
     let place = places[param];
     let width = match place.dtype {
         Dtype::Mxfp4 => place.width,
-        Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => place.width.div_ceil(2),
+        Dtype::U4g64 | Dtype::U4g32 | Dtype::I4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => {
+            place.width.div_ceil(2)
+        }
         Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => place.width.div_ceil(4),
-        Dtype::U8g64 | Dtype::E4m3tensor => place.width,
+        Dtype::U8g64 | Dtype::I8g32 | Dtype::E4m3tensor => place.width,
         other => poem_compiler::arena::elem_bytes(other)
             .and_then(|element| u32::try_from(element).ok())
             .map(|element| place.width.saturating_mul(element))
@@ -1842,10 +1848,10 @@ fn packed(
                 why: "is a packed plane in a storage element that has no element size",
             })?,
     };
-    // NVFP4 and per-tensor e4m3 codes keep their dtype, which is how a
-    // reader tells their scales from an affine bank's factor pair.
+    // NVFP4, per-tensor e4m3 and offset-binary codes keep their dtype, which
+    // is how a reader tells their scales from an affine bank's factor pair.
     let marked = match place.dtype {
-        Dtype::Nvfp4 | Dtype::E4m3tensor => place.dtype,
+        Dtype::Nvfp4 | Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 => place.dtype,
         _ => Dtype::U8,
     };
     Ok(Tensor::new(

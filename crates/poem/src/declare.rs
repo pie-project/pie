@@ -509,6 +509,33 @@ impl Weight {
                     },
                 ]
             }
+            Dtype::I4g32 | Dtype::I8g32 => {
+                const GROUP: u64 = 32;
+                let (&k, lead) = self
+                    .shape
+                    .split_last()
+                    .expect("a symmetric bank's logical shape ends in its contracted axis");
+                assert!(
+                    k % GROUP == 0,
+                    "`{}` is a symmetric bank contracting over {k}, which is not a whole \
+                     number of {GROUP}-code groups",
+                    self.name,
+                );
+                let mut gains = lead.to_vec();
+                gains.push(k / GROUP);
+                vec![
+                    BankPlane {
+                        suffix: "",
+                        shape: self.shape.clone(),
+                        dtype: self.dtype,
+                    },
+                    BankPlane {
+                        suffix: SCALES,
+                        shape: gains,
+                        dtype: Dtype::F16,
+                    },
+                ]
+            }
             Dtype::Mxfp4 => {
                 let (&k, lead) = self
                     .shape
@@ -950,6 +977,8 @@ pub fn compute_dtype(dtype: Dtype) -> Option<Dtype> {
         | Dtype::U4g64
         | Dtype::U8g64
         | Dtype::U4g32
+        | Dtype::I4g32
+        | Dtype::I8g32
         | Dtype::U2g32
         | Dtype::U2g64
         | Dtype::U2g128

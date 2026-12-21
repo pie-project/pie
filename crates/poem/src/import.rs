@@ -1303,6 +1303,8 @@ fn claim_kind(dtype: Dtype) -> Kind {
         | Dtype::U4g64
         | Dtype::U8g64
         | Dtype::U4g32
+        | Dtype::I4g32
+        | Dtype::I8g32
         | Dtype::U4g64tiled
         | Dtype::U2g32
         | Dtype::U2g64
@@ -1317,7 +1319,7 @@ fn group_of(dtype: Dtype) -> u32 {
         Dtype::Nvfp4 => 16,
         Dtype::E4m3tensor => 1,
         Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 | Dtype::U4g64tiled => 64,
-        Dtype::U4g32 | Dtype::U2g32 => 32,
+        Dtype::U4g32 | Dtype::U2g32 | Dtype::I4g32 | Dtype::I8g32 => 32,
         Dtype::U2g128 | Dtype::E4m3tile128 | Dtype::E4m3g128 => 128,
         other => panic!("`{other:?}` blocks no axis; only a packed bank has groups"),
     }
@@ -1355,6 +1357,8 @@ fn claim(w: &Weight, tp: u32) -> Claim {
         | Dtype::U4g64
         | Dtype::U8g64
         | Dtype::U4g32
+        | Dtype::I4g32
+        | Dtype::I8g32
         | Dtype::U4g64tiled
         | Dtype::U2g32
         | Dtype::U2g64
@@ -1760,7 +1764,20 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         })?,
         Encoding::Raw(_) => false,
     };
-    if transcoded || !blocks || !matches!(want, Encoding::Quant(_)) {
+    // Blocks that are `w`'s codes and gains interleaved (GGUF's Q4_0 for
+    // i4g32) are moved whole and split as they land, every weight kept.
+    let split = match &want {
+        Encoding::Quant(to) => expr.sources().into_iter().try_fold(true, |all, part| {
+            Ok::<bool, Error>(
+                all && matches!(
+                    stored_encoding(src, part)?,
+                    Encoding::Quant(from) if from.scheme.splits_to(to.scheme)
+                ),
+            )
+        })?,
+        Encoding::Raw(_) => false,
+    };
+    if transcoded || split || !blocks || !matches!(want, Encoding::Quant(_)) {
         let mut out = Vec::new();
         let mut contract = declare(src, w, expr)?;
         contract.expr = hoist_repacks(w, &contract.encoding, contract.expr, &mut out);
@@ -1975,7 +1992,7 @@ fn planes(
         // transcodes the block bytes, no decode to fp and no re-encode.
         if let (Encoding::Quant(stored), Encoding::Quant(want)) =
             (stored_encoding(src, &from)?, encoding(w.dtype))
-            && stored.scheme.transcodes_to(want.scheme)
+            && (stored.scheme.transcodes_to(want.scheme) || stored.scheme.splits_to(want.scheme))
         {
             return Ok(vec![copy(src, w, from)?]);
         }
@@ -3790,6 +3807,9 @@ fn interned(
         ScaleForm::RawE8M0 => {
             vec![plane(crate::scales_name(of), Dtype::E8m0, declared).scaling(pairing)]
         }
+        ScaleForm::F16Gains => {
+            vec![plane(crate::scales_name(of), Dtype::F16, declared).scaling(pairing)]
+        }
         ScaleForm::Bf16AffineFactors => vec![
             plane(crate::scales_name(of), Dtype::Bf16, declared.clone()).scaling(pairing),
             plane(crate::biases_name(of), Dtype::Bf16, declared).offsetting(of),
@@ -3933,6 +3953,11 @@ fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<
         // A block stored in another layout of the same weights (TQ1_0's halves
         // are PTQ1_0 blocks) is transcoded: its numbers land as they are.
         (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.transcodes_to(w.scheme) => {
+            Ok(expr.cast(want.clone()))
+        }
+        // A block of codes and their gain interleaved (Q4_0 for i4g32) is
+        // split: its numbers land as they are, in planes of their own.
+        (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.splits_to(w.scheme) => {
             Ok(expr.cast(want.clone()))
         }
         (Encoding::Quant(_), Encoding::Quant(_)) => Err(Error::Incompatible {
@@ -4156,6 +4181,7 @@ pub fn scaling(w: &Weight) -> Scales {
         | Dtype::U2g32
         | Dtype::U2g64
         | Dtype::U2g128 => ScaleForm::Bf16AffineFactors,
+        Dtype::I4g32 | Dtype::I8g32 => ScaleForm::F16Gains,
         other => panic!(
             "`{}` is {other:?}, which pairs with nothing; only a packed bank \
              has scales",
@@ -4307,6 +4333,20 @@ pub fn encoding(dtype: Dtype) -> Encoding {
             logical_dtype: DType::Bf16,
             bits_per_element: 2,
             group_size: 128,
+            channel_axis: None,
+        }),
+        Dtype::I4g32 => Encoding::Quant(QuantSpec {
+            scheme: QuantScheme::Int4B8,
+            logical_dtype: DType::Bf16,
+            bits_per_element: 4,
+            group_size: 32,
+            channel_axis: None,
+        }),
+        Dtype::I8g32 => Encoding::Quant(QuantSpec {
+            scheme: QuantScheme::Int8B128,
+            logical_dtype: DType::Bf16,
+            bits_per_element: 8,
+            group_size: 32,
             channel_axis: None,
         }),
         Dtype::E2m1 | Dtype::KvU4 => panic!(
