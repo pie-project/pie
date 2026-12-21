@@ -57,7 +57,7 @@ pub use arena::{
 };
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
-    VoxelLadder, fit_frame_slots, state_slots, voxels_within,
+    VoxelLadder, fit_frame_slots, state_slots, voxel_fire_top, voxels_within,
 };
 pub use compiled::{
     AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,

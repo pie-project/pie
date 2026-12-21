@@ -315,6 +315,18 @@ impl Default for DeviceProfile {
     }
 }
 
+/// The fire top a load deriving its voxel ceiling serves beside it: `top`
+/// halved while its fire at the least voxel rows (`bytes_at`) passes `room`,
+/// never below `floor`, so the voxel rows are fitted beside the fire that is
+/// served rather than one the room cannot hold.
+pub fn voxel_fire_top(top: u32, floor: u32, room: u64, bytes_at: impl Fn(u32) -> u64) -> u32 {
+    let mut top = top;
+    while top / 2 >= floor.max(1) && bytes_at(top) > room {
+        top /= 2;
+    }
+    top
+}
+
 /// The most voxel rows whose working set `bytes_at` keeps within `room`, the
 /// voxel ceiling a load derives where none is stated. Past the rows the
 /// tokens' working set hides, it grows about linearly in the ceiling: two

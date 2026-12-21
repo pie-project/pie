@@ -838,27 +838,39 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         None => tokens,
     };
-    // The derived voxel rung's room is still the configured share of the
-    // card past the weights (`engine.working_set_percent`).
+    // The derived voxel rung's room is the configured share of the card
+    // past the weights (`engine.working_set_percent`), beside a fire top that
+    // holds within it at the least voxel rows.
     let share = after_weights / 100 * u64::from(engine.working_set_percent);
-    let voxels = match voxels.clone() {
+    let (tokens, voxels) = match voxels.clone() {
         Some(ladder) if derive_voxels => {
             let floor = ladder.max_clips;
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
             let room = share.min(after_weights.saturating_sub(cache));
-            let fitted = poem_compiler::voxels_within(room, floor, |rows| {
+            let bytes_at = |tokens: u32, rows: u32| {
                 let at = ladder.clone().at(rows);
                 let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
                 working(tokens, &Some(at)).saturating_add(seat)
+            };
+            let top = poem_compiler::voxel_fire_top(tokens, engine.fire_rows, room, |top| {
+                bytes_at(crate::api::on_lattice(&engine, lattice_top, top), floor)
             });
+            let top = crate::api::on_lattice(&engine, lattice_top, top);
+            if top != tokens {
+                tracing::info!(
+                    "a fire top of {top} where {tokens} were laid: its fire beside the least \
+                     voxel rows keeps within the working set"
+                );
+            }
+            let fitted = poem_compiler::voxels_within(room, floor, |rows| bytes_at(top, rows));
             tracing::info!(
                 "the voxel rung derived: {fitted} rows of the widest voxel \
-                 value fit the working set beside {tokens} tokens"
+                 value fit the working set beside {top} tokens"
             );
-            Some(ladder.at(fitted))
+            (top, Some(ladder.at(fitted)))
         }
-        voxels => voxels,
+        voxels => (tokens, voxels),
     };
     let cache_room = (boot.slots == 0).then(|| {
         let seat = voxels.as_ref().map_or(0, |ladder| {
