@@ -954,17 +954,28 @@ impl Weights {
 
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        self.private_bytes() + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+        self.store_and_derived_bytes()
+            + self.mapped.iter().map(Buffer::bytes).sum::<u64>()
+            + self.hosted_bytes()
     }
 
     pub(crate) fn private_bytes(&self) -> u64 {
+        self.store_and_derived_bytes()
+            + self
+                .hosted
+                .values()
+                .filter(|buffer| !buffer.is_mapped())
+                .map(Buffer::bytes)
+                .sum::<u64>()
+    }
+
+    fn store_and_derived_bytes(&self) -> u64 {
         self.store.bytes()
             + self
                 .decoded
                 .iter()
                 .map(|(_, buffer)| buffer.bytes())
                 .sum::<u64>()
-            + self.hosted_bytes()
     }
 
     /// The weights by what they are, a ledger line each: the store, the
@@ -2052,6 +2063,9 @@ impl TensorSink for Landing<'_> {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod private_memory_tests;
 
 #[cfg(test)]
 mod tests {
