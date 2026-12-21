@@ -614,7 +614,7 @@ def _vk_rmsnorm_bf16(call, dev):
             grid = [call.bucket_rows * call.fan * heads, 1, 1],
             block = [256, 1, 1],
             smem = 4096,
-            args = [IN("x"), OUT("y"), eps, axis_size, WINDOW],
+            args = [IN("x"), OUT("y"), eps, axis_size, heads, WINDOW],
         )
     if call.dtype("weight") != dtype.bf16:
         return None
@@ -633,7 +633,7 @@ def _vk_rmsnorm_bf16(call, dev):
         grid = [call.bucket_rows * call.fan * heads, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, WINDOW],
+        args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads, WINDOW],
     )
 
 kernel(
@@ -875,7 +875,7 @@ def _vk_rmsnorm_gated_bf16(call, dev):
         grid = [call.bucket_rows * heads, 1, 1],
         block = [256, 1, 1],
         smem = 4096,
-        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, WINDOW],
+        args = [IN("x"), IN("gate"), IN("weight", offset = False), OUT("y"), call.attr("eps", 1e-5), vd, heads, WINDOW],
     )
 
 kernel(
