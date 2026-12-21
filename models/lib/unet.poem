@@ -210,7 +210,6 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
 
-        vg_csr = img_in.group_indptr()
         cg_perm = ctx_in.row_permutation()
         cg_csr = ctx_in.group_indptr()
 
@@ -260,12 +259,17 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
             x = s.conv_in(lat.cast(dtype.bf16), g, shape3)[0]
             skips = [x]
             stage_embs = [emb]
+            # (each group's latent rows at each stage's grid, the up path's
+            # stage reading its down path twin's)
+            stage_csrs = []
 
             for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
+                csr = img_in.group_indptr_at(g)
+                stage_csrs.append(csr)
                 for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
                     x = res(x, g, emb)
                     if attn != None:
-                        x = attn(x, g, kvs, vg_csr, cg_csr)
+                        x = attn(x, g, kvs, csr, cg_csr)
                     skips.append(x)
                 if dnc != None:
                     emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
@@ -274,7 +278,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
                     stage_embs.append(emb)
 
             x = s.mid_res0(x, g, emb)
-            x = s.mid_attn(x, g, mid_kvs, vg_csr, cg_csr)
+            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr)
             x = s.mid_res1(x, g, emb)
 
             for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
@@ -283,7 +287,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
                     x = ops.gather.concat_cols([x, skips.pop()])
                     x = res(x, g, u_emb)
                     if attn != None:
-                        x = attn(x, g, kvs, vg_csr, cg_csr)
+                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr)
                 if upc != None:
                     x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
                     x = upc(x, g, shape3)[0]
