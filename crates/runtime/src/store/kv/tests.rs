@@ -9,6 +9,8 @@ use super::write::{KvPreparedWrite, PageCommit};
 use crate::inferlet::process::ProcessId;
 use crate::policy::retention::Keys;
 
+mod kept_once;
+
 /// Keys that let every entry go: the runtime's to drop as its room is wanted.
 fn floor(_: Option<ProcessId>) -> i64 {
     crate::policy::retention::DEFAULT_KEY

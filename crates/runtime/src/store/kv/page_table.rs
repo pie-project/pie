@@ -1130,27 +1130,48 @@ impl KvPageTable {
         page_hashes: Vec<Hash256>,
     ) -> NodeId {
         self.rev += 1;
-        let parent = after.map(|at| {
-            let pages = match &self.nodes.get(at.node).expect("live node").pages {
-                Pages::Owned { backings, .. } => backings.len() as u64,
-                Pages::ParentSelection { .. } => unreachable!("a run names owned pages"),
-            };
-            if at.local + 1 == pages {
-                at.node
-            } else {
-                self.make_prefix_selection(at.node, at.local + 1)
-            }
-        });
+        let parent = after.map(|at| self.graft_after(at));
         let first = page_hashes.first().copied();
+        let page_hashes = page_hashes.into_iter().map(Some).collect();
+        let node = self.insert_owned(parent, backings, token_hashes, page_hashes, true);
+        if let Some(key) = first {
+            self.index_node_start(key, node);
+        }
+        node
+    }
+
+    /// The node whose path ends at `at`: its owner where `at` is the
+    /// owner's last page, else a selection of the owner up to it.
+    pub(super) fn graft_after(&mut self, at: TriePageLocation) -> NodeId {
+        self.rev += 1;
+        let pages = match &self.nodes.get(at.node).expect("live node").pages {
+            Pages::Owned { backings, .. } => backings.len() as u64,
+            Pages::ParentSelection { .. } => unreachable!("a run names owned pages"),
+        };
+        if at.local + 1 == pages {
+            at.node
+        } else {
+            self.make_prefix_selection(at.node, at.local + 1)
+        }
+    }
+
+    fn insert_owned(
+        &mut self,
+        parent: Option<NodeId>,
+        backings: Vec<KvPageBacking>,
+        token_hashes: Vec<Vec<Option<Hash256>>>,
+        page_hashes: Vec<Option<Hash256>>,
+        published: bool,
+    ) -> NodeId {
         let node = self.nodes.insert(KvTrieNode {
             parent,
             children: SmallVec::new(),
             pages: Pages::Owned {
                 backings,
                 token_hashes,
-                page_hashes: page_hashes.into_iter().map(Some).collect(),
+                page_hashes,
             },
-            published: true,
+            published,
             exact_anchors: 0,
             path_anchors: 0,
         });
@@ -1160,9 +1181,6 @@ impl KvPageTable {
                 .expect("live parent")
                 .children
                 .push(node);
-        }
-        if let Some(key) = first {
-            self.index_node_start(key, node);
         }
         node
     }
@@ -2364,49 +2382,51 @@ impl KvPageTable {
         })
     }
 
-    /// A working set of `pages`' own, as [`Self::exported`] said one stood,
-    /// with every page at `backings`.
+    /// A set taken back in on `backings`. `indexed`: its first page's key
+    /// finds it as a lookup finds a prefix kept here, and the pages of it an
+    /// equal path holds on the device are that path's: their `backings` come
+    /// back, to be given up. The rest are a node of its own after them.
     #[cfg(not(target_arch = "wasm32"))]
-    /// A set taken back in on `backings`, a node of its own; `indexed`, its
-    /// first page's key finds it as a lookup finds a prefix kept here.
     pub fn imported(
         &mut self,
         set: ExportedSet,
-        backings: Vec<KvPageBacking>,
+        mut backings: Vec<KvPageBacking>,
         indexed: bool,
-    ) -> Result<WorkingSetId, KvTableError> {
+    ) -> Result<(WorkingSetId, Vec<KvPageBacking>), KvTableError> {
         self.rev += 1;
         let mapped_len = backings.len() as u64;
-        let (token_hashes, page_hashes): (Vec<_>, Vec<_>) = set
+        let (mut token_hashes, mut page_hashes): (Vec<_>, Vec<_>) = set
             .pages
             .into_iter()
             .map(|page| (page.token_hashes, page.key))
             .unzip();
-        let first = page_hashes.first().copied().flatten();
-        let node = self.nodes.insert(KvTrieNode {
-            parent: None,
-            children: SmallVec::new(),
-            pages: Pages::Owned {
-                backings,
-                token_hashes,
-                page_hashes,
-            },
-            published: false,
-            exact_anchors: 0,
-            path_anchors: 0,
-        });
-        if indexed && let Some(key) = first {
-            self.index_node_start(key, node);
+        let keys: Vec<Hash256> = page_hashes.iter().map_while(|key| *key).collect();
+        let held = if indexed {
+            self.sealed_run(&keys, true)
+        } else {
+            Vec::new()
+        };
+        let given: Vec<_> = backings.drain(..held.len()).collect();
+        token_hashes.drain(..held.len());
+        page_hashes.drain(..held.len());
+        let mut terminal = held.last().map(|&at| self.graft_after(at));
+        if !backings.is_empty() {
+            let first = page_hashes.first().copied().flatten();
+            let node = self.insert_owned(terminal, backings, token_hashes, page_hashes, false);
+            if indexed && let Some(key) = first {
+                self.index_node_start(key, node);
+            }
+            terminal = Some(node);
         }
         let ws = self.create_working_set();
-        self.move_terminal(ws, Some(node))?;
+        self.move_terminal(ws, terminal)?;
         let entry = self.entry_mut(ws)?;
         entry.page_len = set.page_len;
         entry.mapped_len = mapped_len;
         entry.folded = set.folded;
         entry.prompt_pages = set.prompt_pages;
         entry.logged = set.logged;
-        Ok(ws)
+        Ok((ws, given))
     }
 
     pub fn pin_working_sets(

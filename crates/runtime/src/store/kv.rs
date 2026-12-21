@@ -2946,7 +2946,8 @@ impl KvStore {
             let first = set.pages.first().and_then(|page| page.token_hashes.first());
             first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
         });
-        let ws = self.table.imported(set, backings, tenants)?;
+        let (ws, given) = self.table.imported(set, backings, tenants)?;
+        self.release_backings(given);
         self.refresh_flat(ws);
         if tenants {
             self.scopes.insert(
@@ -3210,9 +3211,13 @@ impl KvStore {
     }
 
     fn keep(&mut self, ws: WorkingSetId, pages: u64, owner: Option<ProcessId>) {
-        let Ok(path) = self.table.keep_prefix(ws, pages) else {
-            return;
-        };
+        if let Ok(path) = self.table.keep_prefix(ws, pages) {
+            self.keep_path(path, owner);
+        }
+    }
+
+    fn keep_path(&mut self, path: KeptPath, owner: Option<ProcessId>) {
+        let pages = path.pages;
         self.table.lease_cache_root(path.terminal);
         self.kept += 1;
         if let Some(owner) = owner {
@@ -3257,13 +3262,17 @@ impl KvStore {
             .map(crate::policy::schedule::plex_id)
     }
 
+    /// Keeps `ws`'s first `pages` where a lookup finds them: on the path
+    /// that already holds them where one does, not on a copy beside it, and
+    /// not at all where no lookup would find them.
     pub fn keep_checkpoint(&mut self, ws: WorkingSetId, pages: u64, owner: Option<ProcessId>) {
-        if self
-            .table
-            .sealed_resident_prefix(ws)
-            .is_ok_and(|sealed| sealed >= pages)
-        {
-            self.keep(ws, pages, owner);
+        let keys: Option<Vec<_>> = (0..pages)
+            .map(|index| self.table.page_hash_at(ws, index).ok().flatten())
+            .collect();
+        let run = keys.map_or_else(Vec::new, |keys| self.table.sealed_run(&keys, true));
+        if let Some(&last) = run.last().filter(|_| run.len() as u64 == pages) {
+            let terminal = self.table.graft_after(last);
+            self.keep_path(KeptPath { terminal, pages }, owner);
         }
     }
 
