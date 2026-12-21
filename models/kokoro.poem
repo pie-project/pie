@@ -487,18 +487,16 @@ def kokoro(c):
     def forward(s, inputs):
         switch("reading", readings)
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # the readings over rows (a lane's tokens or steps), in one unit
+        # the release's order: the text read, its durations, then its frames
         s.plbert(reading("plbert"))
         s.voice(reading("voice"))
+        s.text_cnn(reading("text_conv"))
         s.lstm_text(reading("lstm.text"))
         for i, step in enumerate(s.lstm_p):
             step(reading("lstm.p{}".format(i)))
         s.lstm_dur(reading("lstm.dur"))
         s.lstm_shared(reading("lstm.shared"))
         s.duration(reading("duration"))
-
-        # the readings over a clip's frames: one unit after the rows'
-        s.text_cnn(reading("text_conv"))
         s.prosody(reading("prosody"))
         s.source(reading("source"))
         s.vocoder(reading("vocoder"))
