@@ -2061,6 +2061,56 @@ impl Run<'_> {
                 let rows = ids.rows;
                 self.put(y, rows, out)
             }
+            // Each row the sum of its taps' table rows, each times its
+            // weight; a tap past the table is refused.
+            Gather::Embed {
+                ids,
+                weights: Some(weights),
+                table,
+                scales: None,
+                vocab,
+                concat: false,
+                y,
+            } => {
+                let ids_id = ids;
+                let (ids, weights) = (self.ints(ids)?, self.floats(weights)?);
+                let table = self.floats(table)?;
+                if (ids.rows, ids.width) != (weights.rows, weights.width) {
+                    return Err(format!(
+                        "{} x {} taps and {} x {} weights; every tap is weighted",
+                        ids.rows, ids.width, weights.rows, weights.width
+                    ));
+                }
+                if table.rows < vocab as usize {
+                    return Err(format!(
+                        "a weighted gather reads a whole table of {vocab} rows, and this one \
+                         holds {}",
+                        table.rows
+                    ));
+                }
+                let mut out = vec![0.0f32; ids.rows * table.width];
+                for (r, row) in out.chunks_mut(table.width.max(1)).enumerate() {
+                    for t in 0..ids.width {
+                        let raw = ids.v[r * ids.width + t];
+                        let at = usize::try_from(raw)
+                            .ok()
+                            .filter(|&at| at < vocab as usize)
+                            .ok_or_else(|| {
+                                format!(
+                                    "a weighted gather's taps (value {}) read id {raw} at row \
+                                     {r}, past the table's {vocab} rows",
+                                    ids_id.0
+                                )
+                            })?;
+                        let w = weights.v[r * weights.width + t];
+                        for (o, v) in row.iter_mut().zip(table.row(at)) {
+                            *o += w * v;
+                        }
+                    }
+                }
+                let rows = ids.rows;
+                self.put(y, rows, out)
+            }
             Gather::Rows { x, rows, y } => {
                 let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
                 let mut out = Vec::with_capacity(picks.rows * xs.width);
