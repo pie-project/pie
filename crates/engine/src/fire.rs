@@ -1447,6 +1447,10 @@ pub struct StepVoxels {
     pub clips: Vec<[u32; 3]>,
     #[serde(default)]
     pub payload: Vec<f32>,
+    /// The guest input a host `payload` feeds; a channel-fed row (no
+    /// payload) is its channel's.
+    #[serde(default)]
+    pub input: u32,
 }
 
 impl StepVoxels {

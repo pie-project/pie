@@ -1800,17 +1800,23 @@ impl CpuBackend {
                 })?;
                 fed.push((m, decl.name.clone(), self.guest.input_values(feed.channel)?));
             }
-            for payload in (step.voxels.iter())
+            // A host payload feeds the voxel input it names.
+            for voxels in (step.voxels.iter())
                 .filter(|voxels| voxels.lane as usize == at && !voxels.payload.is_empty())
-                .map(|voxels| &voxels.payload)
             {
-                for decl in &self.input_decls {
-                    if decl.axis == InputAxis::Voxel
-                        && decl.read_by(lane.word)
-                        && !fed.iter().any(|(n, name, _)| *n == m && *name == decl.name)
-                    {
-                        fed.push((m, decl.name.clone(), payload.clone()));
-                    }
+                let decl = (self.input_decls.get(voxels.input as usize))
+                    .filter(|decl| decl.axis == InputAxis::Voxel)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "lane {at}'s voxel payload names input {}, which is no voxel input \
+                             of this model",
+                            voxels.input
+                        ))
+                    })?;
+                if decl.read_by(lane.word)
+                    && !fed.iter().any(|(n, name, _)| *n == m && *name == decl.name)
+                {
+                    fed.push((m, decl.name.clone(), voxels.payload.clone()));
                 }
             }
             toks.extend(lane_tokens);
@@ -2429,6 +2435,7 @@ mod tests {
                 lane: 0,
                 clips: vec![[2, 2, 4]],
                 payload: payload.clone(),
+                input: 0,
             }],
             ..Step::default()
         };

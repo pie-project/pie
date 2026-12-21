@@ -140,6 +140,7 @@ impl LaneFacts {
                     lane: at as u32,
                     clips: facts.clips.clone(),
                     payload: Vec::new(),
+                    input: 0,
                 });
             }
         }

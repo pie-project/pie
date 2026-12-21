@@ -639,3 +639,78 @@ pub fn writer_classes(trace: &Trace, compiled: &CompiledModel, value: ValueId) -
     }
     classes
 }
+
+/// The voxel inputs `trace` reads, by id, each staged at its own width and
+/// element.
+#[must_use]
+pub fn voxel_inputs(trace: &Trace) -> Vec<Seat> {
+    let mut inputs: Vec<Seat> = Vec::new();
+    for decl in &trace.values {
+        if let Def::Input(RuntimeInput::Guest {
+            id,
+            axis: InputAxis::Voxel,
+            width,
+            dtype,
+        }) = decl.def
+            && !inputs.iter().any(|seat| seat.id == id)
+        {
+            inputs.push(Seat {
+                id,
+                axis: InputAxis::Voxel,
+                width,
+                dtype,
+            });
+        }
+    }
+    inputs.sort_unstable_by_key(|seat| seat.id);
+    inputs
+}
+
+/// A host payload of `voxels` voxels for the voxel input `id`, laid at that
+/// input's element, with the input.
+///
+/// # Errors
+///
+/// `id` names no voxel input of `inputs`, or the payload is not one row of
+/// it per voxel.
+pub fn voxel_payload(
+    inputs: &[Seat],
+    id: u32,
+    payload: &[f32],
+    voxels: u64,
+) -> Result<(Seat, Vec<u8>), String> {
+    let seat = (inputs.iter())
+        .find(|seat| seat.id == id)
+        .copied()
+        .ok_or_else(|| format!("a voxel payload for guest input {id}, which no voxel input is"))?;
+    if payload.len() as u64 != voxels * u64::from(seat.width) {
+        return Err(format!(
+            "{} values for {voxels} voxels of guest input {id}, {} wide: not one row a voxel",
+            payload.len(),
+            seat.width
+        ));
+    }
+    Ok((
+        seat,
+        voxel_bytes(payload, seat.dtype).map_err(str::to_string)?,
+    ))
+}
+
+/// A voxel payload's values laid at their input's element.
+pub fn voxel_bytes(payload: &[f32], element: Dtype) -> Result<Vec<u8>, &'static str> {
+    match element {
+        Dtype::Bf16 => Ok(payload
+            .iter()
+            .flat_map(|&v| {
+                let bits = v.to_bits();
+                (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
+            })
+            .collect()),
+        Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
+        Dtype::I32 => Ok(payload
+            .iter()
+            .flat_map(|&v| (v.round() as i32).to_le_bytes())
+            .collect()),
+        _ => Err("a voxel payload whose input's element is none of `bf16`, `f32` and `i32`"),
+    }
+}
