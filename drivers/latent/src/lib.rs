@@ -273,7 +273,10 @@ async fn serve_image(
     };
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
-        Vec::new()
+        reference::Pictures {
+            frames: Vec::new(),
+            window: None,
+        }
     } else {
         reference::lane_of_model()?;
         reference::pictures(&req, &http.body)
@@ -368,10 +371,14 @@ impl From<&str> for Failed {
 
 async fn generate(
     req: &images::ImageRequest,
-    pictures: &[inferlet::media::Frames],
+    pictures: &reference::Pictures,
     template: &PromptTemplate,
     steps: u32,
 ) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
+    // An edit that names no size makes its lone picture's canvas and
+    // answers the picture's window of it.
+    let window = pictures.window.filter(|_| !req.sized);
+    let pictures = &pictures.frames;
     let images = req.n as usize;
     let space = model::latent()?.ok_or("this model states no latent space")?;
     if space.temporal_compression > 1 {
@@ -524,7 +531,10 @@ async fn generate(
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
-        let picture = pixels.take_frames(width, height, 1, 24.0)?;
+        let mut picture = pixels.take_frames(width, height, 1, 24.0)?;
+        if let Some((left, top, w, h)) = window {
+            picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
+        }
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
         pngs.push(picture.encode(ImageFormat::Png)?.bytes());
     }

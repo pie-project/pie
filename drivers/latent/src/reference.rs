@@ -11,15 +11,22 @@
 //! Each picture is laid out as the model's meta states (`reference`): shrunk
 //! by Lanczos under `max_pixels` where it is larger, its sides floored, then
 //! its centre cut to whole multiples of `multiple` a side (by default the
-//! latent's `spatial_compression`) ([`Layout::fit`]). It is read by the
-//! `vae.encode` reading into the latent `[1, h, w, channels]` its lane binds,
-//! in `[-1, 1]` as the frames seam puts it.
+//! latent's `spatial_compression`) ([`Layout::fit`]). A model that lays a
+//! lone picture out otherwise states how (`reference.alone`): fitted under
+//! its `max_pixels` and `max_side`, set centred on the canvas of its sides
+//! rounded up to the multiple (each held to `min_side`..`max_side`, the
+//! fit shrunk until the canvas holds under the pixels), the canvas past it
+//! the picture mirrored about its edges (`mirror`); an edit of no size then
+//! makes the canvas and answers the picture's window of it
+//! ([`Layout::fit_alone`]). It is read by the `vae.encode` reading into the
+//! latent `[1, h, w, channels]` its lane binds, in `[-1, 1]` as the frames
+//! seam puts it.
 
 use compat::ApiError;
 use compat::image::Picture;
 use compat::images::{ImageRequest, Reference};
 use inferlet::latent::prelude::*;
-use inferlet::media::{Filter, Frames};
+use inferlet::media::{Filter, Frames, MirrorEdge};
 use serde_json::Value;
 
 use crate::{Failed, lane, on};
@@ -32,30 +39,92 @@ pub const STREAM: &str = "reference";
 pub struct Layout {
     /// The most pixels a picture keeps; a larger one is shrunk under it.
     pub max_pixels: Option<u64>,
-    /// What each side is cut to a whole multiple of.
+    /// What each side is cut (or, alone, padded) to a whole multiple of.
     pub multiple: u32,
+    /// How a lone picture is laid out, where the model states it apart.
+    pub alone: Option<Alone>,
+}
+
+/// A lone picture's canvas: fitted under `max_pixels` (the canvas's) and
+/// `max_side`, each side of the canvas held to `min_side..=max_side`, the
+/// canvas past the picture mirrored by `mirror`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alone {
+    pub max_pixels: u64,
+    pub min_side: u32,
+    pub max_side: u32,
+    pub mirror: MirrorEdge,
 }
 
 /// Where a picture of a size goes: resized to `resize` first where it
-/// states one, then cut to the window `(left, top, width, height)`.
+/// states one, then placed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fitted {
     pub resize: Option<(u32, u32)>,
-    pub crop: (u32, u32, u32, u32),
+    pub place: Place,
+}
+
+/// How a (resized) picture is placed in what the model reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Cut to the window `(left, top, width, height)` of it.
+    Cut(u32, u32, u32, u32),
+    /// Set at `(left, top)` of a `width` x `height` canvas, mirrored past
+    /// its edges by the edge stated.
+    Mirrored(u32, u32, u32, u32, MirrorEdge),
 }
 
 impl Layout {
     /// The layout the model's meta states (`reference`), its `multiple` by
-    /// default `compression`, the latent's pixels a cell.
-    pub fn of(meta: Option<&Value>, compression: u32) -> Layout {
-        let int = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_u64);
-        Layout {
-            max_pixels: int("max_pixels").filter(|&n| n > 0),
-            multiple: int("multiple")
+    /// default `compression`, the latent's pixels a cell. One stated
+    /// unreadably is refused by name.
+    pub fn of(meta: Option<&Value>, compression: u32) -> std::result::Result<Layout, String> {
+        let int =
+            |at: Option<&Value>, key: &str| at.and_then(|m| m.get(key)).and_then(Value::as_u64);
+        let alone = match meta.and_then(|m| m.get("alone")) {
+            None => None,
+            Some(stated) => {
+                let need = |key: &str| {
+                    int(Some(stated), key)
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("`reference.alone` states no `{key}`: {stated}"))
+                };
+                let side = |key: &str| {
+                    need(key).and_then(|n| {
+                        u32::try_from(n).map_err(|_| format!("`reference.alone.{key}` is {n}"))
+                    })
+                };
+                let (max_pixels, min_side, max_side) =
+                    (need("max_pixels")?, side("min_side")?, side("max_side")?);
+                let mirror = match stated.get("mirror").and_then(Value::as_str) {
+                    Some("reflect") => MirrorEdge::Reflect,
+                    Some("symmetric") => MirrorEdge::Symmetric,
+                    _ => {
+                        return Err(format!(
+                            "`reference.alone.mirror` is \"reflect\" or \"symmetric\": {stated}"
+                        ));
+                    }
+                };
+                let alone = Alone {
+                    max_pixels,
+                    min_side,
+                    max_side,
+                    mirror,
+                };
+                if alone.min_side > alone.max_side {
+                    return Err(format!("`reference.alone` holds no side: {stated}"));
+                }
+                Some(alone)
+            }
+        };
+        Ok(Layout {
+            max_pixels: int(meta, "max_pixels").filter(|&n| n > 0),
+            multiple: int(meta, "multiple")
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| n > 0)
                 .unwrap_or(compression.max(1)),
-        }
+            alone,
+        })
     }
 
     /// Where a `width` x `height` picture goes: past `max_pixels`, scaled by
@@ -78,9 +147,53 @@ impl Layout {
         }
         Ok(Fitted {
             resize,
-            crop: ((w - cw) / 2, (h - ch) / 2, cw, ch),
+            place: Place::Cut((w - cw) / 2, (h - ch) / 2, cw, ch),
         })
     }
+
+    /// Where a lone `width` x `height` picture goes, as `alone` states:
+    /// scaled by the least of 1, `sqrt(max_pixels / pixels)` and
+    /// `max_side / longer side`, its sides rounded (half to even); the
+    /// canvas each side rounded up to the multiple and held to the sides;
+    /// while the canvas passes `max_pixels` the scale shrinks by 0.5%. The
+    /// picture is set at the canvas's centre (its offsets floored), mirrored
+    /// past its edges: about the edge, not its pixel, where its shorter side
+    /// is no longer than a multiple (a reflection past a side's length
+    /// reads it twice).
+    pub fn fit_alone(&self, alone: &Alone, width: u32, height: u32) -> Fitted {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let mut scale = 1f64
+            .min((alone.max_pixels as f64 / (w * h)).sqrt())
+            .min(f64::from(alone.max_side) / w.max(h));
+        let m = self.multiple;
+        loop {
+            let side = |v: f64| ((v * scale).round_ties_even() as u32).max(1);
+            let fit = (side(w), side(h));
+            let canvas = |v: u32| v.next_multiple_of(m).clamp(alone.min_side, alone.max_side);
+            let (cw, ch) = (canvas(fit.0), canvas(fit.1));
+            if u64::from(cw) * u64::from(ch) <= alone.max_pixels {
+                let mirror = if fit.0.min(fit.1) > m {
+                    alone.mirror
+                } else {
+                    MirrorEdge::Symmetric
+                };
+                let left = cw.saturating_sub(fit.0) / 2;
+                let top = ch.saturating_sub(fit.1) / 2;
+                return Fitted {
+                    resize: (fit != (width, height)).then_some(fit),
+                    place: Place::Mirrored(left, top, cw, ch, mirror),
+                };
+            }
+            scale *= 0.995;
+        }
+    }
+}
+
+/// The pictures an edit reads, laid out, and for a lone picture set on a
+/// canvas, its window `(left, top, width, height)` of the canvas.
+pub struct Pictures {
+    pub frames: Vec<Frames>,
+    pub window: Option<(u32, u32, u32, u32)>,
 }
 
 /// The model's `reference` lane of `denoise`, refused by name where it
@@ -111,15 +224,19 @@ pub fn lane_of_model() -> std::result::Result<model::LaneDecl, ApiError> {
 pub async fn pictures(
     req: &ImageRequest,
     body: &inferlet::serve::Blob,
-) -> std::result::Result<Vec<Frames>, Failed> {
+) -> std::result::Result<Pictures, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let layout = Layout::of(
         inferlet::model::meta_value()?.get(STREAM),
         space.spatial_compression,
-    );
+    )?;
     let refused =
         |i: usize, why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
-    let mut out = Vec::with_capacity(req.references.len());
+    let alone = layout.alone.filter(|_| req.references.len() == 1);
+    let mut out = Pictures {
+        frames: Vec::with_capacity(req.references.len()),
+        window: None,
+    };
     for (i, reference) in req.references.iter().enumerate() {
         let blob = match reference {
             Reference::Part(part) => part.blob(body).map_err(|e| refused(i, e.0))?,
@@ -137,21 +254,34 @@ pub async fn pictures(
         if frames.count() > 1 {
             frames = frames.frame(0).map_err(|e| refused(i, e))?;
         }
-        let fitted = layout
-            .fit(frames.width(), frames.height())
-            .map_err(|why| refused(i, why))?;
+        let fitted = match &alone {
+            Some(alone) => layout.fit_alone(alone, frames.width(), frames.height()),
+            None => layout
+                .fit(frames.width(), frames.height())
+                .map_err(|why| refused(i, why))?,
+        };
         if let Some((w, h)) = fitted.resize {
             frames = frames
                 .resize(w, h, Filter::Lanczos)
                 .map_err(|e| refused(i, e))?;
         }
-        let (left, top, w, h) = fitted.crop;
-        if (w, h) != (frames.width(), frames.height()) {
-            frames = frames
-                .crop(left as i32, top as i32, w, h, (0, 0, 0))
-                .map_err(|e| refused(i, e))?;
+        let (w, h) = (frames.width(), frames.height());
+        match fitted.place {
+            Place::Cut(_, _, cw, ch) if (cw, ch) == (w, h) => {}
+            Place::Cut(left, top, cw, ch) => {
+                frames = frames
+                    .crop(left as i32, top as i32, cw, ch, (0, 0, 0))
+                    .map_err(|e| refused(i, e))?;
+            }
+            Place::Mirrored(_, _, cw, ch, _) if (cw, ch) == (w, h) => {}
+            Place::Mirrored(left, top, cw, ch, edge) => {
+                frames = frames
+                    .mirror(left, top, cw, ch, edge)
+                    .map_err(|e| refused(i, e))?;
+                out.window = Some((left, top, w, h));
+            }
         }
-        out.push(frames);
+        out.frames.push(frames);
     }
     Ok(out)
 }
@@ -198,13 +328,14 @@ mod tests {
         let layout = Layout::of(
             Some(&serde_json::json!({"max_pixels": 1048576, "multiple": 16})),
             8,
-        );
+        )
+        .unwrap();
         // Under the pixels: cut alone, its centre kept.
         assert_eq!(
             layout.fit(1000, 750),
             Ok(Fitted {
                 resize: None,
-                crop: (4, 7, 992, 736)
+                place: Place::Cut(4, 7, 992, 736)
             })
         );
         // Over: scaled by sqrt(1048576 / 3000000), each side floored.
@@ -212,21 +343,73 @@ mod tests {
             layout.fit(2000, 1500),
             Ok(Fitted {
                 resize: Some((1182, 886)),
-                crop: (7, 3, 1168, 880)
+                place: Place::Cut(7, 3, 1168, 880)
             })
         );
-        assert_eq!(layout.fit(512, 512).unwrap().crop, (0, 0, 512, 512));
+        assert_eq!(
+            layout.fit(512, 512).unwrap().place,
+            Place::Cut(0, 0, 512, 512)
+        );
         assert!(layout.fit(10, 512).unwrap_err().contains("16"));
         // Stating nothing: the latent's cell, no limit.
-        let plain = Layout::of(None, 8);
+        let plain = Layout::of(None, 8).unwrap();
         assert_eq!(
             plain,
             Layout {
                 max_pixels: None,
-                multiple: 8
+                multiple: 8,
+                alone: None,
             }
         );
         assert_eq!(plain.fit(4100, 3).ok(), None);
-        assert_eq!(plain.fit(4100, 9).unwrap().crop, (2, 0, 4096, 8));
+        assert_eq!(plain.fit(4100, 9).unwrap().place, Place::Cut(2, 0, 4096, 8));
+    }
+
+    #[test]
+    fn a_lone_picture_is_set_mirrored_on_the_canvas_of_its_sides_rounded_up() {
+        let stated = serde_json::json!({
+            "max_pixels": 1048576,
+            "multiple": 16,
+            "alone": {"max_pixels": 4194304, "min_side": 64, "max_side": 4096, "mirror": "reflect"},
+        });
+        let layout = Layout::of(Some(&stated), 8).unwrap();
+        let alone = layout.alone.unwrap();
+        // Under the pixels: kept, set centred on the canvas a multiple holds.
+        assert_eq!(
+            layout.fit_alone(&alone, 1000, 750),
+            Fitted {
+                resize: None,
+                place: Place::Mirrored(4, 1, 1008, 752, MirrorEdge::Reflect)
+            }
+        );
+        assert_eq!(
+            layout.fit_alone(&alone, 512, 640).place,
+            Place::Mirrored(0, 0, 512, 640, MirrorEdge::Reflect)
+        );
+        // Over: scaled under the canvas's pixels, sides rounded half to even
+        // (sqrt(4194304 / 9000000) is 2048 / 3000: 2048 a side).
+        assert_eq!(
+            layout.fit_alone(&alone, 3000, 3000),
+            Fitted {
+                resize: Some((2048, 2048)),
+                place: Place::Mirrored(0, 0, 2048, 2048, MirrorEdge::Reflect)
+            }
+        );
+        // A canvas held to its least side; a side no longer than a multiple
+        // is mirrored about its edge.
+        assert_eq!(
+            layout.fit_alone(&alone, 10, 100).place,
+            Place::Mirrored(27, 6, 64, 112, MirrorEdge::Symmetric)
+        );
+        for (alone, named) in [
+            (serde_json::json!({"max_pixels": 1}), "`min_side`"),
+            (
+                serde_json::json!({"max_pixels": 1, "min_side": 1, "max_side": 1, "mirror": "wrap"}),
+                "`reference.alone.mirror`",
+            ),
+        ] {
+            let why = Layout::of(Some(&serde_json::json!({ "alone": alone })), 8).unwrap_err();
+            assert!(why.contains(named), "{alone}: {why}");
+        }
     }
 }
