@@ -65,7 +65,7 @@ struct Spec {
 }
 
 fn spec() -> Result<Spec> {
-    let meta = inferlet::meta::meta_value();
+    let meta = inferlet::meta::meta_value()?;
     let d = meta
         .get("detection")
         .ok_or("the model's meta states no `detection`: it is no detector")?;
