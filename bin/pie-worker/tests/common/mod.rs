@@ -390,6 +390,35 @@ impl TestCluster {
             join: Some(join),
         }
     }
+
+    /// Waits up to `timeout` for the gateway's `/_pie/health` to answer 200:
+    /// a request can reach a worker, each rank of a coupled `--ep` group
+    /// healthy and linked. A worker prints `Cluster runtime ready` before it
+    /// dials the gateway, and the gateway hears the controller's table on
+    /// its own time, so that line says neither.
+    pub fn wait_routable(&self, timeout: Duration) -> Result<(), String> {
+        let url = format!("http://{}/_pie/health", self.gateway_http_addr);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let answer = http_runtime().block_on(async {
+                let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    Ok(())
+                } else {
+                    Err(format!("{status}: {body}"))
+                }
+            });
+            match answer {
+                Ok(()) => return Ok(()),
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(format!("the gateway routes nothing after {timeout:?}: {e}"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
 }
 
 impl Drop for TestCluster {
