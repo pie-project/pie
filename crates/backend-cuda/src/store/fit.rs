@@ -60,6 +60,12 @@ pub fn holds(
 /// growth counts it. The cache rows are then
 /// what the bodies leave, as on a load that reads their measured figure,
 /// and a first boot holds the weights a later one does.
+///
+/// Where the card holds both, the claim is no less than `seated` either:
+/// the working set's bytes and the weights' added are not what backing
+/// their chunks grows the range by (the activation's span ahead of them,
+/// whole pages), and a working set of a few chunks (a model of no kv rows)
+/// leaves the fit a chunk short of the weights and the one past them.
 pub(super) fn claim(
     need: u64,
     weights: u64,
@@ -68,9 +74,14 @@ pub(super) fn claim(
     programs: u64,
     bodies: u64,
 ) -> u64 {
-    let whole = need.saturating_add(weights);
-    match seated.map(|seated| seated.max(need)) {
+    let seated = seated.map(|seated| seated.max(need));
+    let bytes = need.saturating_add(weights);
+    let whole = bytes.max(seated.unwrap_or(0));
+    match seated {
         _ if live >= whole.saturating_add(programs) => whole,
+        // A card between their bytes and that backing still claims their
+        // bytes: the pool is a weights' size wider, whether it seats them.
+        _ if live >= bytes.saturating_add(programs) => bytes,
         Some(seated) if bodies == MEASURING && live >= seated.saturating_add(programs) => seated,
         _ => need,
     }
@@ -1192,6 +1203,52 @@ mod tests {
         );
         // A claim already in whole map units is the weights' bytes exactly.
         assert_eq!(weights_claim(least, 8, chunk, unit), 8 * chunk);
+    }
+
+    /// A 0.6B masked-diffusion speech model of no kv rows on a 48 GB card,
+    /// with room for everything: a working set of four 11 MiB chunks, the
+    /// weights' 28 beside it. The working set's bytes and the weights' came
+    /// to 32 chunks, but backing them grows the range past the activation's
+    /// span still to back, so the fit stopped at 29: the first chunk and
+    /// the weights' 28, none past them, and the held weights streamed from
+    /// the host for the load's life. The claim is what seats them.
+    #[test]
+    fn a_roomy_fit_claims_the_backing_that_seats_the_weights() {
+        let (page, chunk) = (2 * MIB, 11 * MIB);
+        let (free, backed, activation, unbacked) = (44_000 * MIB, 0, 1_600 * MIB, 1_600 * MIB);
+        let live = free + backed - activation;
+        let (need, weights, programs) = (4 * chunk, 28 * chunk, 64 * MIB);
+        // The range's pages for the first chunk, the weights' 28 and one
+        // past them, from a base the activation's span sits ahead of.
+        let growth = 30 * chunk / page + 24;
+        let seated = claim_of(growth, page, backed, activation - unbacked);
+        assert!(seated > need + weights, "their bytes alone fall short");
+
+        let claimed = claim(need, weights, Some(seated), live, programs, MEASURING);
+        let (bodies, programs) = holds(claimed, live, MEASURING, programs).expect("held");
+        assert!(
+            growth_room(free, unbacked, bodies + programs, page) >= growth,
+            "the fit grows the range to the 30 chunks that seat the weights: claimed {} MiB",
+            claimed / MIB
+        );
+        // A card between their bytes and that backing claims their bytes,
+        // as before; one byte under them, the working set alone.
+        let tight = need + weights + programs;
+        assert_eq!(
+            claim(need, weights, Some(seated), tight, programs, MEASURING),
+            need + weights
+        );
+        assert_eq!(
+            claim(need, weights, Some(seated), tight - 1, programs, MEASURING),
+            need
+        );
+        // A working set wider than that claims its own bytes and the
+        // weights', as before.
+        let wide = 64 * chunk;
+        assert_eq!(
+            claim(wide, weights, Some(seated), live, programs, MEASURING),
+            wide + weights
+        );
     }
 
     /// gpt-oss-20b on a 16 GB budget of a 48 GB card, as a first boot found the
