@@ -280,9 +280,9 @@ impl Layout {
         // A load windowed in every kv row pages its lanes by a kv list of no
         // bytes beside the rings: its slots hold no row.
         let list_pages = match rows.beside_rings {
-            Some(pages) if kv_rows.is_empty() && rows.rings && !window_rows.is_empty() => {
+            Some(pages) if kv_rows.is_empty() => {
                 shapes.push(lay(id(), Kind::Kv, page, Vec::new(), Vec::new()));
-                pages.max(1)
+                pages
             }
             _ => 0,
         };

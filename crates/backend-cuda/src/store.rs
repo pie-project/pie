@@ -492,16 +492,15 @@ impl Pools {
     ) -> Result<Pools> {
         let pool = PhysicalPool::open(device, ceiling)?;
         // A load windowed in every kv row pages its lanes by a kv list of
-        // no bytes, their pages at the context a chunk, as many as slot
-        // refs of every chunk the range may hold still count in a u32.
+        // no bytes beside the rings.
         let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
-        let refs = (u64::from(u32::MAX) + 1)
-            / u64::from(chunks::Chunks::ceiling(&pool, &layout, 0).max(1));
-        let lanes = u64::from(paging.slots) * u64::from(paging.pages_per_slot);
-        let layout = layout.paged_beside_rings(
-            paging.page_size,
-            u32::try_from(lanes.min(refs)).unwrap_or(u32::MAX),
+        let beside = poem_compiler::chunk::BesideRings::of(
+            poem_compiler::chunk::windowed_throughout(trace),
+            u64::from(paging.slots) * u64::from(paging.pages_per_slot),
+            chunks::Chunks::ceiling(&pool, &layout, 0),
+            0,
         );
+        let layout = layout.paged_beside_rings(paging.page_size, beside);
         // The pages a fire's own rows take where its lane folds them past
         // what its ring holds (`OwnRows`): at the activation's top, above
         // every carve.
@@ -2710,13 +2709,20 @@ mod tests {
             let view = crate::weights::laid_view(&trace);
             let recipe = poem_compiler::chunk::plan_windowed(&view, &budgets, &profile, &CudaRings)
                 .expect("the chunk recipe plans");
-            layout::Layout::of(&trace, &recipe, &[], &[]).expect("the layout builds")
+            let layout = layout::Layout::of(&trace, &recipe, &[], &[]).expect("the layout builds");
+            // Four lanes at the context: 2048 pages, every one in a chunk.
+            let beside = poem_compiler::chunk::BesideRings::of(
+                poem_compiler::chunk::windowed_throughout(&trace),
+                u64::from(4 * CONTEXT / 16),
+                64,
+                0,
+            );
+            (layout, beside)
         };
-        // Four lanes at the context: 2048 pages, every one in a chunk.
         let pages = 4 * CONTEXT / 16;
-        let rings = laid("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
+        let (rings, beside) = laid("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
         assert!(rings.list.is_none() && rings.ring.is_some());
-        let paged = rings.clone().paged_beside_rings(16, pages);
+        let paged = rings.clone().paged_beside_rings(16, beside);
         let list = paged.list.as_ref().expect("a kv list");
         assert_eq!(
             (list.id, list.tokens, list.slot_bytes, list.per_chunk),
@@ -2732,9 +2738,9 @@ mod tests {
             "qwen3(layers=2,size=0p6b)-bf16-kv-bf16",
             "gemma3(layers=6,size=1b)-bf16-kv-bf16",
         ] {
-            let held = laid(name);
+            let (held, beside) = laid(name);
+            assert!(beside.is_none(), "{name}");
             assert!(held.list.as_ref().is_some_and(|list| list.slot_bytes > 0));
-            assert_eq!(held.clone().paged_beside_rings(16, pages), held, "{name}");
         }
     }
 

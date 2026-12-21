@@ -24,6 +24,8 @@ use engine::chunk::{
     ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
 };
 
+use poem_compiler::chunk::BesideRings;
+
 use crate::error::{Fault, Result};
 
 pub const LIST: ShapeId = ShapeId(0);
@@ -228,26 +230,19 @@ impl Layout {
         Ok(layout)
     }
 
-    /// This layout with a kv list of no bytes where `beside_rings` (the
-    /// recipe lays every kv row in the rings and the window buffer, and no
-    /// kv list): a working set still pages its tokens by it. Its slots hold
-    /// no row, `pages` of them a chunk, so they take at most a chunk of the
-    /// pool between them; its seat run, `pages_per_seat` slots a seat,
-    /// after the others.
+    /// This layout with the kv list of no bytes `beside` states, where it
+    /// lays no kv list of its own; its seat run after the others.
     #[must_use]
-    pub fn paged_beside_rings(
-        mut self,
-        beside_rings: bool,
-        pages: u32,
-        pages_per_seat: u32,
-    ) -> Layout {
-        if beside_rings && self.list.is_none() {
+    pub fn paged_beside_rings(mut self, beside: Option<BesideRings>) -> Layout {
+        if let Some(beside) = beside
+            && self.list.is_none()
+        {
             self.list = Some(Slots {
                 id: LIST,
                 slot_bytes: 0,
-                per_chunk: pages.max(1),
+                per_chunk: beside.per_chunk,
                 seat_chunk: 1 + self.tables + self.seat_chunks(),
-                seat_slots: self.seats.saturating_mul(pages_per_seat),
+                seat_slots: beside.seat_slots,
             });
         }
         self
@@ -781,10 +776,16 @@ mod tests {
                 .expect("lays")
         };
         let rings = lay(0);
+        let beside = |throughout| {
+            BesideRings::of(
+                throughout,
+                u64::from(seats * per_seat),
+                1 << 12,
+                seats * per_seat,
+            )
+        };
         assert!(rings.list.is_none());
-        let paged = rings
-            .paged_beside_rings(true, seats * per_seat, per_seat)
-            .with_tables(3);
+        let paged = rings.paged_beside_rings(beside(true)).with_tables(3);
         let list = paged.list.expect("a kv list");
         assert_eq!((list.slot_bytes, list.per_chunk), (0, seats * per_seat));
         // Every seat's pages lie in one chunk, past the tables.
@@ -799,13 +800,7 @@ mod tests {
         );
         // A load with a kv list lays it as before.
         let held = lay(64 << 10);
-        assert_eq!(
-            held.paged_beside_rings(true, seats * per_seat, per_seat),
-            held
-        );
-        assert_eq!(
-            rings.paged_beside_rings(false, seats * per_seat, per_seat),
-            rings
-        );
+        assert_eq!(held.paged_beside_rings(beside(true)), held);
+        assert_eq!(rings.paged_beside_rings(beside(false)), rings);
     }
 }

@@ -823,6 +823,41 @@ pub fn windowed_throughout(trace: &Trace) -> bool {
         .is_some_and(|first| first && windows.all(|w| w))
 }
 
+/// The pages a chunk of a kv list of no bytes holds beside the rings:
+/// every lane's at the context (`lanes`), as many as slot refs of every one
+/// of `chunks` chunks still count in a u32.
+#[must_use]
+pub fn beside_ring_pages(lanes: u64, chunks: u32) -> u32 {
+    let refs = (u64::from(u32::MAX) + 1) / u64::from(chunks.max(1));
+    u32::try_from(lanes.min(refs).max(1)).unwrap_or(u32::MAX)
+}
+
+/// The kv list of no bytes a load of a trace [`windowed_throughout`] lays
+/// beside its rings, where it lays no kv list of its own: a working set
+/// pages its tokens by it, its slots hold no row, and they take at most a
+/// chunk of the pool between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BesideRings {
+    /// Its slots a chunk ([`beside_ring_pages`]).
+    pub per_chunk: u32,
+    /// The slots seat-addressed lanes' run takes.
+    pub seat_slots: u32,
+}
+
+impl BesideRings {
+    /// The list a load lays beside its rings where its trace is
+    /// `throughout` ([`windowed_throughout`]), `lanes` pages every lane
+    /// names at the context, in a pool of `chunks` chunks, its seats' run
+    /// `seat_slots`.
+    #[must_use]
+    pub fn of(throughout: bool, lanes: u64, chunks: u32, seat_slots: u32) -> Option<BesideRings> {
+        throughout.then(|| BesideRings {
+            per_chunk: beside_ring_pages(lanes, chunks),
+            seat_slots,
+        })
+    }
+}
+
 /// Decides how `trace`'s states pack into chunks on the device `profile`
 /// describes: a pure function of the unsplit trace. Windowed rows pack as
 /// window lists; an engine stating `windowed_state` asks

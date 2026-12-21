@@ -628,11 +628,12 @@ impl Pools {
             Some(stage::Ring::lay(device, BULK_SLOTS, narrow(chunk_rows))?)
         };
         layout.check_reach(chunks)?;
-        // A kv list of no bytes holds as many pages a chunk as slot refs of
-        // every chunk still count in a u32.
-        layout.list_pages = layout
-            .list_pages
-            .min(narrow((u64::from(u32::MAX) + 1) / u64::from(chunks.max(1))));
+        // A kv list of no bytes beside the rings: every lane's pages a
+        // chunk, as many as slot refs of every chunk still count in a u32.
+        if layout.list_pages > 0 {
+            layout.list_pages =
+                poem_compiler::chunk::beside_ring_pages(u64::from(layout.list_pages), chunks);
+        }
         let pool_rows = u64::from(chunks) * layout.chunk_bytes / ROW_BYTES;
         let pool_rows = u32::try_from(pool_rows).map_err(|_| Fault::Ceiling {
             what: "rows of the pool buffer",
