@@ -22,7 +22,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "l2_normalize", "pixels_normalized")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # CLIP's tokenizer: byte-level BPE over a lowercased, NFC-normalized text,
 # its whitespace runs collapsed, each word's last piece marked `</w>`; split
@@ -211,7 +211,7 @@ def clip(c, layers = None):
         s,
         forward,
         precisions = precisions,
-        meta = meta,
+        meta = published(c, meta),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -267,7 +267,15 @@ def config(size = "vit_base_patch32", layers = None, kv_dtype = None, **override
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("CLIP", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized(
+        "CLIP",
+        SIZES,
+        size,
+        layers = layers,
+        kv_dtype = kv_dtype,
+        overrides = overrides,
+        format = "clip",
+    )
 
 def model(size = "vit_base_patch32", layers = None, kv_dtype = None, **overrides):
     """CLIP of the size `size` names (`SIZES`), `layers` deep where it
