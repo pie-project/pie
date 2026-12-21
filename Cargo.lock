@@ -332,6 +332,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "poem-loop",
+ "rayon",
  "serde_json",
  "shard",
  "state",

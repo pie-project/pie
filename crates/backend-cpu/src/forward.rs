@@ -39,6 +39,7 @@ use poem_ir::{
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, StreamLane, StreamStep};
 
+mod par;
 mod stream;
 
 /// A value as the forward holds it: rows of `width` elements.
@@ -1680,15 +1681,17 @@ impl Run<'_> {
         let group = heads / kv_heads.max(1);
         let mut out = vec![0.0; q.rows * q.width];
         let mut lses = vec![0.0; q.rows * heads];
-        for t in 0..q.rows {
+        let (streamed, positions) = (self.rows.is_some(), &self.positions);
+        // each query row on its own, over the host's cores
+        let row = |t: usize, out: &mut [f32], lses: &mut [f32]| -> Result<(), String> {
             // (a stream step's row of a lane the attention's guard keeps from is NaN: it reads
             // no key, and stays NaN)
-            if self.rows.is_some() && q.row(t).iter().any(|x| x.is_nan()) {
-                out[t * q.width..(t + 1) * q.width].fill(f32::NAN);
-                lses[t * heads..(t + 1) * heads].fill(f32::NAN);
-                continue;
+            if streamed && q.row(t).iter().any(|x| x.is_nan()) {
+                out.fill(f32::NAN);
+                lses.fill(f32::NAN);
+                return Ok(());
             }
-            let p = self.positions[t] as usize;
+            let p = positions[t] as usize;
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
@@ -1730,7 +1733,7 @@ impl Run<'_> {
                 }
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
-                let row = &mut out[t * q.width + h * hd..][..hd];
+                let row = &mut out[h * hd..][..hd];
                 for (i, s) in scores.iter().enumerate() {
                     let at = first + i;
                     if *s == f32::NEG_INFINITY {
@@ -1742,9 +1745,18 @@ impl Run<'_> {
                         *o += w * v;
                     }
                 }
-                lses[t * heads + h] = max + sum.ln();
+                lses[h] = max + sum.ln();
             }
-        }
+            Ok(())
+        };
+        par::try_rows2(
+            &mut out,
+            q.width,
+            &mut lses,
+            heads,
+            2 * q.width * self.positions.iter().max().map_or(1, |&p| p as usize + 1),
+            row,
+        )?;
         let rows = q.rows;
         self.put(o, rows, out)?;
         if let Some(lse) = lse {
@@ -2098,24 +2110,18 @@ impl Run<'_> {
                     .get(y.0 as usize)
                     .copied()
                     .unwrap_or(false);
-                let rows = a.rows;
+                let (rows, n) = (a.rows, w.rows);
+                // each product of a row by a weight row on its own, over the host's cores
+                let product = |at: usize| dot_f64(a.row(at / n), w.row(at % n));
                 if keep_f64 {
-                    let mut out64 = Vec::with_capacity(rows * w.rows);
-                    let mut out32 = Vec::with_capacity(rows * w.rows);
-                    for t in 0..rows {
-                        for o in 0..w.rows {
-                            let s = dot_f64(a.row(t), w.row(o));
-                            out64.push(s);
-                            out32.push(s as f32);
-                        }
-                    }
+                    let mut out64 = vec![0.0f64; rows * n];
+                    par::each(&mut out64, a.width, |at, o| *o = product(at));
+                    let out32 = out64.iter().map(|&s| s as f32).collect();
                     self.f64_partials.insert(y, out64);
                     self.put(y, rows, out32)
                 } else {
-                    let mut out = Vec::with_capacity(rows * w.rows);
-                    for t in 0..rows {
-                        out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
-                    }
+                    let mut out = vec![0.0f32; rows * n];
+                    par::each(&mut out, a.width, |at, o| *o = product(at) as f32);
                     self.put(y, rows, out)
                 }
             }
