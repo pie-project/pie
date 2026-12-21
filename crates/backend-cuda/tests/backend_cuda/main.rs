@@ -26,6 +26,8 @@ mod a_capture_survives_a_load_on_another_thread;
 mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_channel_attention_answers_the_host_reference;
 mod a_closed_contexts_kept_memory_serves_the_next;
+#[cfg(feature = "cuda")]
+mod a_column_cut_over_i32_moves_the_exact_values;
 mod a_conv_decoder_fires_over_a_voxel_input;
 #[cfg(feature = "cuda")]
 mod a_cut_leaving_an_empty_half_answers_the_host;

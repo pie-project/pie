@@ -82,15 +82,26 @@ kernel(
     ],
 )
 
+# The width a kernel that only moves elements moves `dt`'s as: their bits,
+# whatever they mean. None for a packed element.
+def _metal_moved(dt):
+    if dt == dtype.bf16 or dt == dtype.f16 or dt == dtype.i16 or dt == dtype.u16:
+        return "b16"
+    if dt == dtype.f32 or dt == dtype.i32 or dt == dtype.u32:
+        return "b32"
+    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e5m2 or dt == dtype.e8m0 or dt == dtype.bool:
+        return "b8"
+    if dt == dtype.i64 or dt == dtype.u64:
+        return "b64"
+    return None
+
 # 2. gather.slice
 def _metal_gather_slice(call, dev):
     dt = call.dtype("x")
-    if dt == dtype.bf16:
-        entry = "select_slice_bfloat16"
-    elif dt == dtype.f32:
-        entry = "select_slice_float32"
-    else:
+    moved = _metal_moved(dt)
+    if moved == None:
         return None
+    entry = "select_slice_" + moved
     if call.dtype("y") != dt:
         return None
     rows = call.rows("y")
@@ -116,8 +127,7 @@ kernel(
     outs = ["y"],
     attrs = ["offset", "width"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_gather_slice),
-        variant(when = {"x.dtype": dtype.f32}, configure = _metal_gather_slice),
+        variant(configure = _metal_gather_slice),
     ],
 )
 
@@ -193,12 +203,10 @@ def _metal_split_cols(call, dev):
         )
     if not call.has("o0") or not call.has("o1"):
         return None
-    if dt == dtype.bf16:
-        entry = "split_rows_bfloat16"
-    elif dt == dtype.f32:
-        entry = "split_rows_float32"
-    else:
+    moved = _metal_moved(dt)
+    if moved == None:
         return None
+    entry = "split_rows_" + moved
     if call.dtype("o0") != dt or call.dtype("o1") != dt:
         return None
     w0 = call.cols("o0")
@@ -222,8 +230,7 @@ kernel(
     outs = ["o0", "o1", "o2"],
     attrs = ["aligned16"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _metal_split_cols),
-        variant(when = {"x.dtype": dtype.f32}, configure = _metal_split_cols),
+        variant(configure = _metal_split_cols),
     ],
 )
 

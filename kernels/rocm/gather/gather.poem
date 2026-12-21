@@ -10,15 +10,28 @@ def _route_threads(width):
     return t
 
 def _elem_bytes(dt):
-    if dt == dtype.bf16 or dt == dtype.f16:
+    if dt == dtype.bf16 or dt == dtype.f16 or dt == dtype.i16 or dt == dtype.u16:
         return 2
     if dt == dtype.f32 or dt == dtype.i32 or dt == dtype.u32:
         return 4
-    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e8m0:
+    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e5m2 or dt == dtype.e8m0 or dt == dtype.bool:
         return 1
-    if dt == dtype.i64:
+    if dt == dtype.i64 or dt == dtype.u64:
         return 8
     return 0
+
+# The unsigned type a kernel that only moves elements moves `elem`-byte
+# ones as: their bits, whatever they mean.
+def _moved(elem):
+    if elem == 1:
+        return "::pie::u8"
+    if elem == 2:
+        return "::pie::u16"
+    if elem == 4:
+        return "::pie::u32"
+    if elem == 8:
+        return "::pie::u64"
+    return None
 
 def _bf16_f16_f32(dt):
     if dt == dtype.bf16:
@@ -150,7 +163,9 @@ def _split_cols(call, dev):
             ],
         )
 
-    if dt != dtype.bf16 and dt != dtype.f32:
+    # A cut moves its elements' bits, whatever they mean.
+    t = _moved(_elem_bytes(dt))
+    if t == None:
         return None
     if not call.has("o0") or not call.has("o1"):
         return None
@@ -164,7 +179,6 @@ def _split_cols(call, dev):
     total = left_dim + right_dim
     if total != call.cols("x"):
         return None
-    t = "::pie::bf16" if dt == dtype.bf16 else "float"
     return launch(
         source = "rows.hip",
         entry = "::pie::layout::split_rows<{}>".format(t),
@@ -189,8 +203,7 @@ kernel(
     outs = ["o0", "o1", "o2"],
     attrs = ["aligned16"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _split_cols),
-        variant(when = {"x.dtype": dtype.f32}, configure = _split_cols),
+        variant(configure = _split_cols),
     ],
 )
 
@@ -389,7 +402,7 @@ kernel(
 # 6. gather.slice
 def _slice(call, dev):
     dt = call.dtype("x")
-    t = _bf16_f16_f32(dt)
+    t = _moved(_elem_bytes(dt))
     if t == None or call.dtype("y") != dt:
         return None
     x_width = call.cols("x")
@@ -421,9 +434,7 @@ kernel(
     outs = ["y"],
     attrs = ["offset", "width"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _slice),
-        variant(when = {"x.dtype": dtype.f16}, configure = _slice),
-        variant(when = {"x.dtype": dtype.f32}, configure = _slice),
+        variant(configure = _slice),
     ],
 )
 
