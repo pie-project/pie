@@ -49,7 +49,7 @@ impl Model {
     fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template, as the model's meta states it and its route's
         // `args` override it: never the request's.
-        let mut t = Variant::stated(&inferlet::meta::meta_value(), args).and_then(|variant| {
+        let mut t = Variant::stated(&inferlet::meta::meta_value()?, args).and_then(|variant| {
             Template::new(
                 inferlet::pieces::encode_marked,
                 Specials::of_model()?,

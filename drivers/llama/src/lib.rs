@@ -48,7 +48,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::stated(&inferlet::meta::meta_value(), args)?;
+        let variant = Variant::stated(&inferlet::meta::meta_value()?, args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,

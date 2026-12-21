@@ -59,7 +59,7 @@ fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Res
 impl Model {
     fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The template the model's meta states, under its route's `args`: never the request's.
-        let template = Template::stated(&inferlet::meta::meta_value(), args)?;
+        let template = Template::stated(&inferlet::meta::meta_value()?, args)?;
         Ok(Self {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,

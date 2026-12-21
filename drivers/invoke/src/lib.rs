@@ -54,7 +54,7 @@ struct Model {
 impl Model {
     fn of(args: &serde_json::Value) -> Result<Self, String> {
         Self::find(
-            &inferlet::meta::meta_value(),
+            &inferlet::meta::meta_value()?,
             args,
             inferlet::tokenizer::token_id,
         )

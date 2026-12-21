@@ -423,6 +423,7 @@ async fn generate<R: Read>(
             && s.prompt_logprobs.is_none()
             && prompt.images.is_empty())
         .then(|| step::drafter(&pipe))
+        .transpose()?
         .flatten();
         let mut generation = match draft {
             Some(draft) => {

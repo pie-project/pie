@@ -135,7 +135,7 @@ impl Meta {
     ///
     /// As [`Meta::of`].
     pub fn bound() -> Result<Meta> {
-        Meta::of(&inferlet::meta::meta_value())
+        Meta::of(&inferlet::meta::meta_value()?)
     }
 
     /// The speaker `name`, if the model has one by that name.

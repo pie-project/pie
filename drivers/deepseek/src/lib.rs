@@ -51,7 +51,7 @@ struct Model {
 impl Model {
     fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        let t = Variant::stated(&inferlet::meta::meta_value(), args).and_then(|variant| {
+        let t = Variant::stated(&inferlet::meta::meta_value()?, args).and_then(|variant| {
             Template::new(inferlet::model::encode, Specials::of_model()?, variant)
         })?;
         let stops = t.specials.stops();

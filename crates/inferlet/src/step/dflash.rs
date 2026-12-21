@@ -19,7 +19,7 @@
 //!
 //! ```ignore
 //! let pipe = Pipeline::new();
-//! let draft = step::drafter(&pipe).expect("the model drafts");
+//! let draft = step::drafter(&pipe)?.expect("the model drafts");
 //! let (mut m, mut anchor) = step::dflash_prefill(pipe, &prompt, &ends, draft, sampled).await?;
 //! loop {
 //!     let tokens = match step::dflash_width(&mut m) {
@@ -293,12 +293,16 @@ fn rungs(widest: u32) -> Vec<u32> {
 /// drafter of 2 to 16 rows whose proposals start at row 0 or 1, and no
 /// other pipeline beside this one (beside other requests the run-ahead
 /// decode batches with theirs, and drafting would cost all of them).
-#[must_use]
-pub fn drafter(pipe: &Pipeline) -> Option<BlockDrafter> {
+///
+/// # Errors
+///
+/// The model's meta does not read.
+pub fn drafter(pipe: &Pipeline) -> Result<Option<BlockDrafter>> {
     if !pipe.speculation_advised() {
-        return None;
+        return Ok(None);
     }
-    model::draft_block().filter(|d| d.proposals_from <= 1 && (2..=16).contains(&d.rows))
+    let drafter = model::draft_block()?;
+    Ok(drafter.filter(|d| d.proposals_from <= 1 && (2..=16).contains(&d.rows)))
 }
 
 /// A drafted generation in progress: the working set, the drafter's

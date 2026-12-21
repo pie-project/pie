@@ -109,7 +109,7 @@ impl Seq2seq {
                 attending.width()
             ));
         }
-        let start = inferlet::meta::meta_value()
+        let start = inferlet::meta::meta_value()?
             .get("decoder_start")
             .and_then(serde_json::Value::as_array)
             .map(|ids| {

@@ -24,7 +24,9 @@ async fn serve(
     let incoming = Incoming::of(&req)?;
     incoming.asks_for("/v1/embeddings")?;
     let req = embeddings::parse(&incoming.body)?;
-    let cut = Cut::stated(&inferlet::meta::meta_value(), &args).map_err(ApiError::openai_server)?;
+    let cut = inferlet::meta::meta_value()
+        .and_then(|meta| Cut::stated(&meta, &args))
+        .map_err(ApiError::openai_server)?;
     let lane = model::lane_of(&[])
         .map_err(|e| ApiError::openai_server(format!("this model binds no plain lane: {e}")))?;
     let width = lane

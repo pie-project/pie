@@ -45,7 +45,7 @@ struct Model {
 
 impl Model {
     fn of(args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(&inferlet::meta::meta_value(), args, token_id)
+        Self::find(&inferlet::meta::meta_value()?, args, token_id)
     }
 
     /// Its tokens found by their literals through `id`.

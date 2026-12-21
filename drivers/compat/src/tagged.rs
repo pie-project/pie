@@ -114,7 +114,7 @@ impl<F: Family> Model<F> {
     fn load(args: &Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the
         // request's.
-        let meta = inferlet::meta::meta_value();
+        let meta = inferlet::meta::meta_value()?;
         let mut model = Self::find(&meta, args, inferlet::tokenizer::token_id)?;
         if F::OPENS_ON_BOS {
             model.bos = inferlet::model::role("bos");
