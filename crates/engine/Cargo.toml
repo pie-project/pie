@@ -39,5 +39,8 @@ libc = "0.2"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-std = { path = "../web-std" }
 
+[dev-dependencies]
+poem = { package = "pie-poem", path = "../poem" }
+
 [lints]
 workspace = true

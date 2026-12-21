@@ -860,6 +860,7 @@ impl Engine for Metal {
                 "this metal engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        engine::load::refuse_f16_compute("metal", &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
