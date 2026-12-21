@@ -99,7 +99,7 @@ def transpose_taps(kernel, stride, pad):
     ks = [(front - m) * stride + j + pad for j in range(stride) for m in range(taps)]
     return ([min(max(k, 0), kernel - 1) for k in ks], [1.0 if k >= 0 and k < kernel else 0.0 for k in ks], taps)
 
-def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 1):
+def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 1, causal = False, part = None):
     """`cv` (`models/lib/vocoder.poem`'s `conv_transpose1d`) from the torch
     `ConvTranspose1d(c_in, c_out, kernel, stride, pad, groups)` at `stem`
     (`[c_in, c_out / groups, kernel]`), weight-normed over its input
@@ -107,7 +107,11 @@ def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 
     c_in · taps]`, output channel `o` phase `j` reading input frame
     `q - front + m` through tap `m` (zero where the kernel does not reach);
     its bias repeated over each channel's phases. One group, or a group a
-    channel (depthwise, laid dense)."""
+    channel (depthwise, laid dense). `causal` as `conv_transpose1d`'s: no
+    padding, the frames past the input's trimmed. Read as the part `part`
+    where one is named."""
+    if causal and pad != 0:
+        fail("a causal transposed convolution at `{}` is unpadded, not padded by {}".format(stem, pad))
     if groups != 1 and not (groups == c_in and c_in == c_out):
         fail("a transposed convolution of {} groups over {} channels is not laid here".format(groups, c_in))
     bias = stem + ".bias"
@@ -115,6 +119,11 @@ def read_conv_transpose(b, cv, stem, c_in, c_out, kernel, stride, pad, groups = 
         _note(b, cv.w, stem)
         if cv.bias != None:
             notes_leaf(b, cv.bias, [bias])
+        if part != None:
+            v, g = weight_norm_legs(stem)
+            b.reads_part(part, [n for n in [v, g, bias if cv.bias != None else None] if n != None])
+        return
+    if part != None and cv.w == None:
         return
     u = stride
     v, g = weight_norm_legs(stem)

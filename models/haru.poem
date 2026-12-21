@@ -18,6 +18,7 @@ load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
 load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/vocoder.poem", "conv_transpose1d")
 
 # Haru's tokenizer: byte-level BPE under Qwen 2's split, NFC, its 248044
 # merges' vocabulary then 33 added tokens (Qwen 3.5's, then its audio's).
@@ -211,7 +212,7 @@ def flow_head(c):
     return module(s, forward)
 
 def convnext_block(dim, eps):
-    shape_dw = conv([1, 7], [1, 1], [0, 3], depthwise = True)
+    shape_dw = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
     s = struct(
         conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
         norm = rmsnorm(dim, eps = eps),
@@ -225,21 +226,23 @@ def convnext_block(dim, eps):
     def forward(s, x, grid):
         h = s.conv(s.norm(x), grid, shape_dw)[0]
         x = residual_add((h.cast(dtype.f32) * s.gamma.cast(dtype.f32)).cast(x.dtype), x)
-        f = s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(x)), True))
+        f = s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(x)), False))
         return residual_add((f.cast(dtype.f32) * s.ffn_gamma.cast(dtype.f32)).cast(x.dtype), x)
 
     return module(s, forward)
 
+# The codec's causal stacks over time (the grid's t axis), whole clips from a
+# zero state: each conv reads only the past, an upsample a causal transposed
+# conv of kernel `2 * stride`.
 def audio_codec(c):
     a = c.audio
-    shape7 = conv([1, 7], [1, 1], [0, 3])
-    dec_stages = [[convnext_block(d, c.eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
-    dec_ups = [conv3d(a.codec_dims[i], a.codec_dims[i + 1], a.kernels[i], dtype.bf16, bias = dtype.f32) for i in range(len(a.strides))]
+    shape7 = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    dec_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(a.codec_dims, a.dec_depths)]
+    dec_ups = [conv_transpose1d(a.codec_dims[i], a.codec_dims[i + 1], 2 * st, st, 0, dtype.bf16, bias = dtype.f32, causal = True) for i, st in enumerate(a.strides)]
     enc_dims = list(reversed(a.codec_dims))
     enc_strides = list(reversed(a.strides))
-    enc_kernels = list(reversed(a.kernels))
-    enc_stages = [[convnext_block(d, c.eps) for _ in range(n)] for d, n in zip(enc_dims, a.enc_depths)]
-    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], enc_kernels[i], dtype.bf16, bias = dtype.f32) for i in range(len(enc_strides))]
+    enc_stages = [[convnext_block(d, a.codec_eps) for _ in range(n)] for d, n in zip(enc_dims, a.enc_depths)]
+    enc_dns = [conv3d(enc_dims[i], enc_dims[i + 1], 2 * st, dtype.bf16, bias = dtype.f32) for i, st in enumerate(enc_strides)]
     s = struct(
         dec_stem = conv3d(a.latent_dim, a.codec_dims[0], 7, dtype.bf16, bias = dtype.f32),
         dec_stages = dec_stages,
@@ -258,10 +261,7 @@ def audio_codec(c):
             for blk in stage:
                 h = blk(h, dgrid)
             if i < len(s.dec_ups):
-                st = a.strides[i]
-                k = a.kernels[i]
-                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 1, st], False)
-                h = s.dec_ups[i](h, dgrid, conv([1, k], [1, 1], [0, k // 2]))[0]
+                h, dgrid = s.dec_ups[i](h, dgrid)
         output("waveform", s.dec_head(h, dgrid, shape7)[0], grid = dgrid)
 
         egrid = enc_arm.grid()
@@ -271,8 +271,7 @@ def audio_codec(c):
                 eh = blk(eh, egrid)
             if i < len(s.enc_dns):
                 st = enc_strides[i]
-                k = enc_kernels[i]
-                eh, egrid = s.enc_dns[i](eh, egrid, conv([1, k], [1, st], [0, k // 2]))
+                eh, egrid = s.enc_dns[i](eh, egrid, conv([2 * st, 1, 1], [st, 1, 1], [st, 0, 0], causal = "zero"))
         output("latents", s.enc_head(eh, egrid, shape7)[0], grid = egrid)
 
     return module(s, forward)
@@ -353,7 +352,7 @@ SIZES = {
             dec_depths = [8, 3, 3, 3, 3, 3, 3],
             enc_depths = [3, 3, 3, 3, 3, 3, 8],
             strides = [8, 5, 5, 4, 2, 2],
-            kernels = [16, 10, 10, 8, 4, 4],
+            codec_eps = 1e-5,
         ),
     ),
 }

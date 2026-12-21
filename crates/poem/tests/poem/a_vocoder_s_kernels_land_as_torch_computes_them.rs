@@ -4,7 +4,7 @@
 //! a transposed one laid as `models/lib/vocoder.poem`'s `conv_transpose1d`
 //! runs it (a convolution into `stride` phases a channel, shuffled into
 //! time): the output torch's `conv_transpose1d` computes, frame for frame,
-//! dense and depthwise.
+//! dense, causal and depthwise.
 
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
@@ -23,6 +23,7 @@ def model():
         conv = struct(w = weight([2, 9], dtype.f32)),
         up = conv_transpose1d(3, 2, 5, 3, 1, dtype.f32, dtype.f32),
         pool = conv_transpose1d(4, 4, 3, 2, 1, dtype.f32, dtype.f32, output_padding = 1),
+        cup = conv_transpose1d(3, 2, 7, 3, 0, dtype.f32, dtype.f32, causal = True),
     ),
     forward,
 )
@@ -36,6 +37,7 @@ def read(b, s):
     read_weight_normed(b, s.conv.w, "conv", [2, 3, 3])
     read_conv_transpose(b, s.up, "up", 3, 2, 5, 3, 1)
     read_conv_transpose(b, s.pool, "pool", 4, 4, 3, 2, 1, groups = 4)
+    read_conv_transpose(b, s.cup, "cup", 3, 2, 7, 3, 0, causal = True)
 
 def checkpoints(b, s, m):
     return [checkpoint("hf", recognizes = lambda ckpt: has("e"), extra = read)]
@@ -233,6 +235,8 @@ fn a_vocoder_s_kernels_land_as_torch_computes_them() {
     let up_b = vec![0.125f32, -0.5];
     let pool_w = drawn(4 * 3, 3);
     let pool_b = drawn(4, 4);
+    let cup_w = drawn(3 * 2 * 7, 9);
+    let cup_b = vec![0.25f32, -0.75];
     let got = landed(&[
         ("e", vec![4, 4], drawn(16, 5)),
         ("conv.weight_v", vec![2, 3, 3], conv_v.clone()),
@@ -242,6 +246,8 @@ fn a_vocoder_s_kernels_land_as_torch_computes_them() {
         ("up.bias", vec![2], up_b.clone()),
         ("pool.weight", vec![4, 1, 3], pool_w.clone()),
         ("pool.bias", vec![4], pool_b.clone()),
+        ("cup.weight", vec![3, 2, 7], cup_w.clone()),
+        ("cup.bias", vec![2], cup_b.clone()),
     ]);
     close(&got["conv.w"], &folded(&conv_v, &conv_g, 2));
 
@@ -263,6 +269,27 @@ fn a_vocoder_s_kernels_land_as_torch_computes_them() {
                 c_out: 2,
                 stride: 3,
                 front: 1,
+                taps: 3,
+            },
+        ),
+        &want,
+    );
+
+    // causal (a streaming codec's upsampler: kernel 7, stride 3, unpadded,
+    // its trailing 4 frames trimmed): 3 taps, 2 frames back, none ahead
+    let x = drawn(3 * t, 10);
+    let want = torch_transpose(&x, t, &cup_w, &cup_b, (3, 2, 7), (3, 0, 1), 3 * t);
+    close(
+        &shuffled(
+            &x,
+            t,
+            &got["cup.w"],
+            &got["cup.bias"],
+            Phases {
+                c_in: 3,
+                c_out: 2,
+                stride: 3,
+                front: 2,
                 taps: 3,
             },
         ),
