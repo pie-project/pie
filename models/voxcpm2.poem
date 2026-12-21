@@ -442,8 +442,9 @@ def voxcpm2(c, kv_dt = None):
         switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule", "vae.decode"])
         switch("stream", ["text", "audio"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide.
-        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH)
+        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide, in
+        # bf16 as `unified_cfm.py` lays them out at `mu.dtype`.
+        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH, dtype.bf16)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
