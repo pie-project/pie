@@ -1071,6 +1071,30 @@ def read_tensor(b, w, name, part = None):
         return
     b.read(w, name)
 
+def cuts_layers(m):
+    """Whether the program `m` is a miniature of a release's first layers:
+    `-a layers=` stated. Its depth is then not the release's, so whatever
+    the release stores after its last layer (a draft layer) lies past the
+    release's depth, not the model's."""
+    return "layers" in m.args
+
+def layer_after(at, draft, layers, cut):
+    """The index of the layer a release stores after its last (a draft
+    head's), `at(i, leaf)` the name of a layer's tensor and `draft` a leaf
+    only that layer holds (beside the `input_layernorm.weight` every layer
+    holds): `layers`, the model's depth, or under `cut` (`cuts_layers`) the
+    first index from there holding `draft`, walked while the release holds
+    a layer there: the release's own depth. A release with no draft head
+    names the index past its last layer, never an ordinary layer, so its
+    reader refuses the draft's tensors by name (or, the part optional,
+    finds the release holds none of it)."""
+    if not cut:
+        return layers
+    for i in range(layers, layers + (1 << 20)):
+        if has(at(i, draft)) or not has(at(i, "input_layernorm.weight")):
+            return i
+    fail("the release's layers run past {} from {}".format(1 << 20, layers))
+
 def cuts_experts(m):
     """Whether the program `m` is a miniature of a release's first experts:
     `-a experts=` stated. Only then is a bank, router or id table holding more
