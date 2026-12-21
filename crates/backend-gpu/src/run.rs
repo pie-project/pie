@@ -976,18 +976,26 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 ..
             }) if self.fire.geometry.is_empty() => self.fire.tables.request_of_token,
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at).grid,
-            // The seat is as wide as the widest voxel input row; each is fed
-            // at its own width and element.
+            // Each voxel input its own rectangle, as wide as the widest
+            // voxel input row; each read at its own width and element.
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
                 dtype,
-                ..
-            }) => Tensor {
-                width: *width,
-                dtype: *dtype,
-                ..self.voxel_seat(at).payload
-            },
+            }) => {
+                let rows = (self.voxel_seat(at).payloads.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| {
+                        panic!("value {at} reads voxel input {id}, which this fire seats none of")
+                    });
+                Tensor {
+                    width: *width,
+                    dtype: *dtype,
+                    ..rows
+                }
+            }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id),
             Def::Input(RuntimeInput::TokenGrid { .. }) => {
                 self.voxel_seat(at).token_grid.unwrap_or_else(|| {
@@ -1071,8 +1079,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
-    fn voxel_seat(&self, at: usize) -> crate::inputs::VoxelHandles {
-        self.fire.voxels.unwrap_or_else(|| {
+    fn voxel_seat(&self, at: usize) -> &crate::inputs::VoxelHandles {
+        self.fire.voxels.as_ref().unwrap_or_else(|| {
             panic!("value {at} reads the voxel axis, and no lane of this fire submitted a clip")
         })
     }

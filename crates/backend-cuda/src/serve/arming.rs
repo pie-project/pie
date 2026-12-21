@@ -93,8 +93,8 @@ pub(super) fn synthetic_verify_readout(
 #[derive(Clone)]
 struct SyntheticVoxels {
     clips: Vec<[u32; 3]>,
-    payload: Vec<u8>,
-    input: u32,
+    /// Each voxel input the lane's class reads, and its rows.
+    payloads: Vec<(u32, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -865,26 +865,32 @@ impl Shell {
             if self.landing[class].is_empty() {
                 continue;
             }
-            // Each class feeds the voxel input it reads, at that input's width.
-            let Some(input) = self.voxel_input(class) else {
+            // Each class feeds every voxel input it reads, each at its own
+            // width and element.
+            let inputs = self.voxel_inputs_of(class);
+            if inputs.is_empty() {
                 continue;
-            };
-            let row_bytes = input.row_bytes();
+            }
             let Some((boxes, rows)) = self
                 .seat_patches(class)
                 .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
             else {
                 continue;
             };
-            let payload = vec![0u8; (u64::from(rows) * row_bytes) as usize];
+            let payloads: Vec<Vec<u8>> = (inputs.iter())
+                .map(|input| vec![0u8; (u64::from(rows) * input.row_bytes()) as usize])
+                .collect();
             let owned = self.synthetic_lanes_with(&[(class, 1)], &[]);
             let seated = Self::seated(&owned);
-            let shot = [crate::voxels::Clips {
-                lane: 0,
-                clips: &boxes,
-                payload: &payload,
-                input: input.id,
-            }];
+            let shot: Vec<crate::voxels::Clips<'_>> = (inputs.iter())
+                .zip(&payloads)
+                .map(|(input, payload)| crate::voxels::Clips {
+                    lane: 0,
+                    clips: &boxes,
+                    payload,
+                    input: input.id,
+                })
+                .collect();
             self.arming = true;
             let fired = self
                 .fire_voxels(&seated, &shot)

@@ -173,27 +173,31 @@ impl Shell {
         rows: u32,
         room: &mut (u32, u32),
     ) -> Option<SyntheticVoxels> {
-        let input = self.voxel_input(class)?;
+        let inputs = self.voxel_inputs_of(class);
+        if inputs.is_empty() {
+            return None;
+        }
         let (most, _) = self.seat_patches(class)?;
         let patches = most.min(rows).min(room.0);
         let (clips, voxels) = self.clips_of(class, patches, room.1)?;
         room.0 -= patches;
         room.1 -= u32::try_from(clips.len()).unwrap_or(room.1);
-        Some(SyntheticVoxels {
-            clips,
-            payload: vec![0u8; usize::try_from(u64::from(voxels) * input.row_bytes()).ok()?],
-            input: input.id,
-        })
+        let payloads = (inputs.iter())
+            .map(|input| {
+                let bytes = usize::try_from(u64::from(voxels) * input.row_bytes()).ok()?;
+                Some((input.id, vec![0u8; bytes]))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(SyntheticVoxels { clips, payloads })
     }
 
-    /// The voxel input `class` reads, fed at its own width (not the seat's
-    /// widest); `None` where the class reads none.
-    pub(super) fn voxel_input(&self, class: usize) -> Option<poem_exec::feeds::Seat> {
-        self.feeds
-            .inputs
-            .iter()
-            .find(|(input, readers)| input.voxel() && readers.contains(class))
+    /// Each voxel input `class` reads, each fed at its own width and
+    /// element; none where the class reads none.
+    pub(super) fn voxel_inputs_of(&self, class: usize) -> Vec<poem_exec::feeds::Seat> {
+        (self.feeds.inputs.iter())
+            .filter(|(input, readers)| input.voxel() && readers.contains(class))
             .map(|(input, _)| *input)
+            .collect()
     }
 
     /// The token patches a fire of `class` feeds at most (the seat's rows its
@@ -364,12 +368,14 @@ impl Shell {
         let voxels: Vec<crate::voxels::Clips<'_>> = owned
             .iter()
             .enumerate()
-            .filter_map(|(at, lane)| {
-                lane.voxels.as_ref().map(|shot| crate::voxels::Clips {
-                    lane: at as u32,
-                    clips: &shot.clips,
-                    payload: &shot.payload,
-                    input: shot.input,
+            .flat_map(|(at, lane)| {
+                lane.voxels.iter().flat_map(move |shot| {
+                    (shot.payloads.iter()).map(move |(input, payload)| crate::voxels::Clips {
+                        lane: at as u32,
+                        clips: &shot.clips,
+                        payload,
+                        input: *input,
+                    })
                 })
             })
             .collect();

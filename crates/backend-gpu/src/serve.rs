@@ -1937,6 +1937,7 @@ impl<B: Serve> Shell<B> {
                     .max()
                     .unwrap_or(0)
                     .max(1),
+                inputs: (voxel_inputs.len() as u64).max(1),
                 token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
                     poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
                     _ => None,
@@ -7084,7 +7085,7 @@ impl<B: Serve> Shell<B> {
         arm: usize,
         composition: &Composition,
         lanes: &'a [Seated<'a, B>],
-        clips_of: &[Option<&Clips<'_>>],
+        shots_of: &[Vec<&Clips<'_>>],
     ) -> Result<Vec<InputCopy<'a, B>>> {
         let mut copies = Vec::new();
         if self.feeds.inputs.is_empty() {
@@ -7100,8 +7101,9 @@ impl<B: Serve> Shell<B> {
                 let Some((_, cell)) = seated.inputs.iter().find(|(feed, _)| feed.id == seat.id)
                 else {
                     if voxel
-                        && clips_of[row.source as usize]
-                            .is_some_and(|tile| !tile.payload.is_empty())
+                        && shots_of[row.source as usize]
+                            .iter()
+                            .any(|tile| tile.input == seat.id && !tile.payload.is_empty())
                     {
                         continue;
                     }
@@ -7123,7 +7125,9 @@ impl<B: Serve> Shell<B> {
                 };
                 let bytes = cells * seat.row_bytes();
                 let seated_at = if voxel {
-                    self.inputs[arm].voxel_payload()
+                    (self.voxel_inputs.iter())
+                        .position(|input| input.id == seat.id)
+                        .and_then(|index| self.inputs[arm].voxel_payload(index))
                 } else {
                     self.inputs[arm].seat(seat.id)
                 };
@@ -7574,19 +7578,27 @@ impl<B: Serve> Shell<B> {
             media_of[at] = Some(shot);
         }
 
+        // Each lane's clips (its first record), and every record it
+        // submits: one a voxel input it lays from the host, each over the
+        // same clips.
         let mut clips_of: Vec<Option<&Clips<'_>>> = vec![None; lanes.len()];
+        let mut shots_of: Vec<Vec<&Clips<'_>>> = vec![Vec::new(); lanes.len()];
         for tile in clips {
             let at = tile.lane as usize;
             if self.voxel_seat.is_none()
                 || at >= lanes.len()
                 || tile.boxes.is_empty()
-                || clips_of[at].is_some()
+                || clips_of[at].is_some_and(|first| {
+                    first.boxes != tile.boxes
+                        || shots_of[at].iter().any(|held| held.input == tile.input)
+                })
             {
                 return Err(program(
                     "serve::prepare",
                     format!(
                         "lane {} submits {} VAE clip(s), and this load seats {} voxel row \
-                         for a {}-lane fire; a lane's clips are one record",
+                         for a {}-lane fire; a lane's clips are one record, each voxel \
+                         input it lays one payload over them",
                         tile.lane,
                         tile.boxes.len(),
                         if self.voxel_seat.is_some() { "a" } else { "no" },
@@ -7594,7 +7606,8 @@ impl<B: Serve> Shell<B> {
                     ),
                 ));
             }
-            clips_of[at] = Some(tile);
+            clips_of[at].get_or_insert(tile);
+            shots_of[at].push(tile);
         }
         let submitted: Vec<FireLane> = lanes
             .iter()
@@ -7622,7 +7635,8 @@ impl<B: Serve> Shell<B> {
         let mut voxel_grid: Vec<i32> = Vec::new();
         let mut voxel_slots: Vec<i32> = Vec::new();
         let mut voxel_token_grid: Vec<i32> = Vec::new();
-        let mut voxel_payload: Vec<u8> = Vec::new();
+        let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
+        let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         let composition = compose_axes(&self.compiled, &self.budgets, &submitted)?;
         let descriptor = FireDescriptor::of(&composition);
         let rows = composition.rows();
@@ -8712,30 +8726,6 @@ impl<B: Serve> Shell<B> {
             let seat = self
                 .voxel_seat
                 .expect("a clip fire is refused without a voxel seat");
-            // The fire stages one voxel payload, which every voxel input it
-            // reads is bound over: its host lanes feed one input, at its row.
-            let mut fed: Option<u32> = None;
-            for row in composition.lanes() {
-                let Some(tile) = clips_of[row.source as usize].filter(|t| !t.payload.is_empty())
-                else {
-                    continue;
-                };
-                if fed.is_some_and(|id| id != tile.input) {
-                    return Err(program(
-                        "serve::prepare",
-                        format!(
-                            "lane {} feeds voxel input {} and an earlier lane of the fire \
-                             another; a fire stages one",
-                            row.source, tile.input
-                        ),
-                    ));
-                }
-                fed = Some(tile.input);
-            }
-            let row_bytes = fed
-                .and_then(|id| self.voxel_inputs.iter().find(|input| input.id == id))
-                .map_or(seat.row_bytes, poem_exec::feeds::Seat::row_bytes);
-            voxel_payload = vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
@@ -8764,17 +8754,39 @@ impl<B: Serve> Shell<B> {
                 if patch.is_some() && token_row > row.row_offset + row.rows {
                     return Err(token_refusal(row.source));
                 }
-                if !tile.payload.is_empty() {
+                // Each voxel input a host record lays, in its own rows at
+                // its own width and element.
+                for shot in shots_of[row.source as usize]
+                    .iter()
+                    .filter(|t| !t.payload.is_empty())
+                {
+                    let Some(k) =
+                        (self.voxel_inputs.iter()).position(|input| input.id == shot.input)
+                    else {
+                        return Err(program(
+                            "serve::prepare",
+                            format!(
+                                "lane {} lays voxel input {}, which the plan does not read",
+                                row.source, shot.input
+                            ),
+                        ));
+                    };
+                    let row_bytes = self.voxel_inputs[k].row_bytes();
+                    let payload = &mut voxel_payloads[k];
+                    if payload.is_empty() {
+                        *payload =
+                            vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
+                    }
                     let at = u64::from(row.voxel_offset) * row_bytes;
-                    let end = at + tile.payload.len() as u64;
-                    if end > voxel_payload.len() as u64 {
+                    let end = at + shot.payload.len() as u64;
+                    if end > payload.len() as u64 {
                         return Err(Fault::Ceiling {
                             what: "voxel payload bytes",
                             need: end,
-                            have: voxel_payload.len() as u64,
+                            have: payload.len() as u64,
                         });
                     }
-                    voxel_payload[at as usize..end as usize].copy_from_slice(tile.payload);
+                    payload[at as usize..end as usize].copy_from_slice(shot.payload);
                 }
             }
         }
@@ -8825,7 +8837,8 @@ impl<B: Serve> Shell<B> {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots,
-                    payload: &voxel_payload,
+                    inputs: &voxel_ids,
+                    payloads: &voxel_payloads,
                 }),
                 capture: &capture_table,
                 ring_lanes: ring.as_ref().map_or(&[], |staged| staged.lanes.as_slice()),
@@ -8841,7 +8854,7 @@ impl<B: Serve> Shell<B> {
         let group_masks =
             self.inputs[arm].stage_group_masks(&self.device, &self.handles, &group_masks)?;
         windows.bind(&self.handles, bound.windows)?;
-        let input_copies = self.feed_inputs(arm, &composition, lanes, &clips_of)?;
+        let input_copies = self.feed_inputs(arm, &composition, lanes, &shots_of)?;
         let mut merge_lands: Vec<MergeLand> = Vec::new();
         for (at_lane, row) in composition.lanes().iter().enumerate() {
             let seated = &lanes[row.source as usize];
