@@ -39,6 +39,7 @@ mod sparse_gguf;
 mod the_bonsai_rht_signs_ingest_is_value_exact;
 mod the_gpt_oss_rows_mask_and_score;
 mod the_inkling_small_import_reads_the_nvfp4_release;
+mod the_mimi_codec_s_downsample_pads_time_by_its_first_frame;
 mod the_qwen35_mlx_checkpoint_is_served_as_stored;
 mod the_second_row_axis_costs_the_first_nothing;
 mod the_third_row_axis_carves_its_own_arena;
