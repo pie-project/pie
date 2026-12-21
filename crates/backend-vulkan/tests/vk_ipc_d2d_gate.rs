@@ -64,8 +64,10 @@ fn run_worker(rank: u32, sock: &str) {
         buf.read(0, &mut got_raw)
             .expect("readback rank 1 p2p payload");
         let got: Vec<u32> = got_raw
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         assert_eq!(
             got, expected_p2p,
@@ -98,8 +100,10 @@ fn run_worker(rank: u32, sock: &str) {
             .read(0, &mut got_raw)
             .expect("readback overlay tokens");
         let got: Vec<u32> = got_raw
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         assert_eq!(
             got, ov_tokens,
