@@ -1129,9 +1129,6 @@ mod slab_tests {
                             "{entry}: its paged attention's pack slabs: {ledger:?}"
                         ));
                     }
-                    if entry == "krea2" {
-                        eprintln!("krea2 ledger: {ledger:?}");
-                    }
                     if budgets.voxels.is_none() {
                         return if ledger.is_empty() {
                             Ok(entry)
