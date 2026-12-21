@@ -32,6 +32,7 @@ pub fn packing_rowed(trace: &Trace) -> Vec<bool> {
                     kind: GeomKind::Indices
                         | GeomKind::GroupOfLane
                         | GeomKind::GroupIndptr { .. }
+                        | GeomKind::GroupIndptrAt { .. }
                         | GeomKind::LaneIndptr { .. },
                 })
             )

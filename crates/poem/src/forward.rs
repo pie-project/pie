@@ -404,6 +404,25 @@ impl Input {
         })
     }
 
+    /// This selection's group bounds over the voxel rows of `grid`, a grid
+    /// the voxel grid's extents reach by exact division (a UNet's stage):
+    /// each group's clips' rows there ([`GeomKind::GroupIndptrAt`]).
+    ///
+    /// # Panics
+    ///
+    /// Where `grid` is no such grid: one made by a rule that divides no
+    /// extent exactly (an upsample, a conv that pads past its stride).
+    #[must_use]
+    pub fn group_indptr_at(&self, grid: &Value) -> Value {
+        let down = self.rec.grid_divisor(grid.id()).unwrap_or_else(|why| {
+            panic!("group bounds at a grid its clips reach by exact division, not {why}")
+        });
+        self.geometry(GeomKind::GroupIndptrAt {
+            select: self.selection(),
+            down,
+        })
+    }
+
     #[must_use]
     pub fn lane_indptr(&self) -> Value {
         self.geometry(GeomKind::LaneIndptr {
@@ -539,9 +558,10 @@ impl Input {
 
     fn geometry(&self, kind: GeomKind) -> Value {
         let (rows, dtype) = match kind {
-            GeomKind::Indptr | GeomKind::GroupIndptr { .. } | GeomKind::LaneIndptr { .. } => {
-                (Dim::LanesPlus(1), Dtype::I32)
-            }
+            GeomKind::Indptr
+            | GeomKind::GroupIndptr { .. }
+            | GeomKind::GroupIndptrAt { .. }
+            | GeomKind::LaneIndptr { .. } => (Dim::LanesPlus(1), Dtype::I32),
             GeomKind::Indices
             | GeomKind::SeqLens
             | GeomKind::LastPageLen

@@ -968,7 +968,7 @@ impl FireCtx<'_> {
                 .packings
                 .iter()
                 .zip(&handles.packings)
-                .map(|(packed, tables)| (packed.select, *tables))
+                .map(|(packed, tables)| (packed.key, *tables))
                 .collect(),
             inputs: staged.inputs.clone(),
             geometry,

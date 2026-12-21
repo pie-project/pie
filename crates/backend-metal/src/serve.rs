@@ -4518,7 +4518,7 @@ impl Shell {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     refused(format!(
                         "no packing of selection {select:?} was staged for this fire"
