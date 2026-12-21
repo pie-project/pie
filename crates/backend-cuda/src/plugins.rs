@@ -620,6 +620,77 @@ impl Default for LoadedPacks {
 }
 
 impl LoadedPacks {
+    /// Each pattern's and spec's slot names, and the spec each primitive
+    /// symbol's `configure` is (`self.specs` indexed): what dispatch and the
+    /// load's stated scratch look a call up by.
+    fn index_specs(&mut self, patterns: &[PatternSpec]) {
+        for p in patterns {
+            self.slots
+                .entry(p.symbol.clone())
+                .or_insert_with(|| SlotNames {
+                    ins: p.ins.clone(),
+                    outs: p.outs.clone(),
+                    attrs: p.attrs.clone(),
+                });
+        }
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
+                self.slots
+                    .entry(spec.symbol.clone())
+                    .or_insert_with(|| SlotNames {
+                        ins: spec.ins.clone(),
+                        outs: spec.outs.clone(),
+                        attrs: spec.attrs.clone(),
+                    });
+            }
+            if !spec.symbol.starts_with("fused.")
+                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
+            {
+                self.primitive_specs
+                    .entry(spec.symbol.clone())
+                    .or_insert(idx);
+            }
+        }
+        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
+        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
+        self.slots
+            .entry("attn.paged".to_owned())
+            .or_insert_with(|| SlotNames {
+                ins: vec!["q".into(), "kv".into(), "sinks".into()],
+                outs: vec!["out".into(), "lse".into()],
+                attrs: vec![
+                    "head_dim".into(),
+                    "q_heads".into(),
+                    "kv_heads".into(),
+                    "window".into(),
+                    "causal".into(),
+                    "sm_scale".into(),
+                    "softcap".into(),
+                    "max_lanes".into(),
+                    "k_page_stride_elems".into(),
+                    "v_page_stride_elems".into(),
+                    "is_decode".into(),
+                    "hnd_layout".into(),
+                    "has_mask".into(),
+                    "chunk_floor_tokens".into(),
+                    "ahead".into(),
+                ],
+            });
+    }
+
+    /// The packs `specs` state on a device `device` describes, indexed as a
+    /// load indexes them and loading nothing: what a test asks their
+    /// `configure` the scratch of, with no device bound.
+    #[cfg(all(test, feature = "device"))]
+    pub(crate) fn stating(specs: &[KernelSpec], device: DeviceMeta) -> Self {
+        let mut packs = Self {
+            specs: specs.to_vec(),
+            device,
+            ..Self::default()
+        };
+        packs.index_specs(&[]);
+        packs
+    }
     /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
     /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
     /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
@@ -758,62 +829,7 @@ impl LoadedPacks {
             tuning: device.ctx().tuning(),
             device: meta,
         };
-        for p in patterns {
-            packs
-                .slots
-                .entry(p.symbol.clone())
-                .or_insert_with(|| SlotNames {
-                    ins: p.ins.clone(),
-                    outs: p.outs.clone(),
-                    attrs: p.attrs.clone(),
-                });
-        }
-        for (idx, spec) in specs.iter().enumerate() {
-            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
-                packs
-                    .slots
-                    .entry(spec.symbol.clone())
-                    .or_insert_with(|| SlotNames {
-                        ins: spec.ins.clone(),
-                        outs: spec.outs.clone(),
-                        attrs: spec.attrs.clone(),
-                    });
-            }
-            if !spec.symbol.starts_with("fused.")
-                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
-            {
-                packs
-                    .primitive_specs
-                    .entry(spec.symbol.clone())
-                    .or_insert(idx);
-            }
-        }
-        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
-        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
-        packs
-            .slots
-            .entry("attn.paged".to_owned())
-            .or_insert_with(|| SlotNames {
-                ins: vec!["q".into(), "kv".into(), "sinks".into()],
-                outs: vec!["out".into(), "lse".into()],
-                attrs: vec![
-                    "head_dim".into(),
-                    "q_heads".into(),
-                    "kv_heads".into(),
-                    "window".into(),
-                    "causal".into(),
-                    "sm_scale".into(),
-                    "softcap".into(),
-                    "max_lanes".into(),
-                    "k_page_stride_elems".into(),
-                    "v_page_stride_elems".into(),
-                    "is_decode".into(),
-                    "hnd_layout".into(),
-                    "has_mask".into(),
-                    "chunk_floor_tokens".into(),
-                    "ahead".into(),
-                ],
-            });
+        packs.index_specs(patterns);
 
         // Collect all unique spec indices referenced by covers in `trace`.
         let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();
@@ -1471,6 +1487,34 @@ impl LoadedPacks {
         let Some(&idx) = self.primitive_specs.get(call.symbol.as_str()) else {
             return StatedScratch::default();
         };
+        self.stated_spec_scratch(idx, trace, call, rows)
+    }
+
+    /// [`Self::stated_scratch`] of a cover's realization (`cand`) where it
+    /// binds a pack whose `configure` takes its call: what a fire of the
+    /// cover at `rows` asks of the same two slabs. 0 where it binds none.
+    #[cfg(feature = "device")]
+    pub(crate) fn stated_cover_scratch(
+        &self,
+        trace: &Trace,
+        cand: &poem_ir::Realization,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
+        let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+            return StatedScratch::default();
+        };
+        self.stated_spec_scratch(bid.0 as usize, trace, call, rows)
+    }
+
+    /// What spec `idx`'s `configure` states `call` asks at `rows`.
+    #[cfg(feature = "device")]
+    fn stated_spec_scratch(
+        &self,
+        idx: usize,
+        trace: &Trace,
+        call: &BoundCall,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
         let Some(KernelImpl::PoemConfigure(cfg)) = self.specs.get(idx).map(|spec| &spec.impl_)
         else {
             return StatedScratch::default();
