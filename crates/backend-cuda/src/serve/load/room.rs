@@ -765,7 +765,9 @@ pub(super) fn voxel_scratch(
         let stated = trace
             .nodes
             .iter()
-            .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &rows, &width))
+            .flat_map(|node| {
+                crate::dispatch::stated_scratch(&node.op, &rows, &width, budgets.tokens.max_lanes)
+            })
             .chain(
                 products(trace)
                     .map(|widest| {
@@ -778,15 +780,24 @@ pub(super) fn voxel_scratch(
             let most = slabs.entry(name).or_insert(0);
             *most = (*most).max(bytes);
         }
-        let packed = poem::star::pattern::configure_scope(|| {
-            trace
-                .nodes
-                .iter()
-                .filter_map(|node| crate::dispatch::pack_call::pack_call(&node.op, &rows))
-                .map(|call| packs.stated_scratch(trace, &call, &rows))
-                .max()
-                .unwrap_or(0)
-        });
+        let stated_packs: Vec<crate::plugins::StatedScratch> =
+            poem::star::pattern::configure_scope(|| {
+                trace
+                    .nodes
+                    .iter()
+                    .filter_map(|node| crate::dispatch::pack_call::pack_call(&node.op, &rows))
+                    .map(|call| packs.stated_scratch(trace, &call, &rows))
+                    .collect()
+            });
+        let packed = stated_packs.iter().map(|s| s.scratch).max().unwrap_or(0);
+        let pool = stated_packs
+            .iter()
+            .map(|s| s.step_plan_pool)
+            .max()
+            .unwrap_or(0);
+        if pool > 0 {
+            slabs.insert(crate::plugins::STEP_PLAN_POOL, pool);
+        }
         slabs
             .values()
             .fold(packed, |sum, &bytes| sum.saturating_add(bytes))
@@ -825,7 +836,7 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
     trace
         .nodes
         .iter()
-        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one))
+        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one, 1))
         .chain(
             products(trace)
                 .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest))
@@ -833,7 +844,7 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
                 .flatten(),
         )
         .map(|(name, _)| name)
-        .chain([PACK_SCRATCH])
+        .chain([PACK_SCRATCH, crate::plugins::STEP_PLAN_POOL])
         .collect()
 }
 
@@ -860,16 +871,38 @@ mod slab_tests {
     /// size-only walk: ...`), at their bf16 deployments. A walk needs a
     /// device; a boot refuses by name any slab its fit does not count
     /// ([`super::unpriced_slabs`]), and each it refused is recorded here.
-    const WALKED: &[(&str, &[&str])] = &[(
-        "wan2",
-        &[
-            "conv.conv3d.frame_cache",
-            "linear.anchor_products",
-            "attn.ragged.schedule",
-            "linear.lt_workspace",
-            "linear.anchor_zero_bias",
-        ],
-    )];
+    const WALKED: &[(&str, &[&str])] = &[
+        (
+            "wan2",
+            &[
+                "conv.conv3d.frame_cache",
+                "linear.anchor_products",
+                "attn.ragged.schedule",
+                "linear.lt_workspace",
+                "linear.anchor_zero_bias",
+            ],
+        ),
+        // Its trunk's gated-delta recurrences beside its codec's clips.
+        (
+            "haru",
+            &[
+                "attn.ssm_gdn_chunk_u",
+                "attn.ssm_gdn_chunk_w",
+                "attn.ssm_gdn_chunk_p",
+                "attn.ssm_gdn_chunk_kn",
+                "attn.ssm_gdn_chunk_qn",
+                "attn.ssm_gdn_chunk_gcum",
+                "attn.ssm_gdn_chunk_qk",
+                "attn.ssm_gdn_chunk_v",
+                "attn.ssm_gdn_chunk_gates",
+                "poem.step_plan.pool",
+            ],
+        ),
+    ];
+
+    /// The deployments past the catalog's plain targets whose walks are
+    /// recorded: a model whose voxels are a part of it.
+    const PARTS: &[&str] = &["haru-audio-bf16-kv-bf16"];
 
     #[test]
     fn a_slab_the_voxel_fit_does_not_count_is_named() {
@@ -886,7 +919,7 @@ mod slab_tests {
     fn every_voxel_model_counts_the_slabs_its_walk_lays() {
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
         let checked = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::targets(&formats),
+            poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
             poem_ir::Platform::Cuda,
             |row, trace| {
                 poem_compiler::VoxelLadder::of(&trace, None, None, 1)?;

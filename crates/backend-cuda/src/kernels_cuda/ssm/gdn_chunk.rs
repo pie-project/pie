@@ -804,6 +804,61 @@ fn gated_delta_chunked_inner(
     )
 }
 
+/// The scratch planes a gated-delta recurrence over `n` rows of at most
+/// `lanes` lanes lays, by name, each at the most any of its walks asks
+/// (the staged prep's, the fused and split chunk walks', the wide f32
+/// landing's and the head repeat's): what its dispatch states, so what a
+/// voxel fit counts beside the slabs a fire's walk lays. A lane may land a
+/// snapshot, so the chunk slots are a lane's two past the rows' chunks.
+#[must_use]
+pub(crate) fn stated_scratch(
+    n: u32,
+    lanes: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+) -> Vec<(&'static str, u64)> {
+    const CH: u64 = 64;
+    const F32: u64 = FLOAT as u64;
+    let (n, lanes) = (u64::from(n), u64::from(lanes));
+    let (kh, vh, kd, vd) = (
+        u64::from(k_heads),
+        u64::from(v_heads),
+        u64::from(k_dim),
+        u64::from(v_dim),
+    );
+    let padded = n + CH;
+    let slots = n.div_ceil(CH) + 2 * lanes;
+    let staged = [(StagePlanes::Step, n), (StagePlanes::Chunk, n)]
+        .into_iter()
+        .flat_map(|(planes, n)| {
+            let (qk, v, gates) = planes.names();
+            [
+                (qk, 2 * n * kh * kd * F32),
+                (v, n * vh * vd * F32),
+                (gates, 2 * n * vh * F32),
+            ]
+        });
+    staged
+        .chain([
+            ("attn.ssm_gdn_chunk_gcum", padded * vh * F32),
+            ("attn.ssm_gdn_chunk_qn", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_kn", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_qb", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_kb", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_w", padded * vh * kd * 2),
+            ("attn.ssm_gdn_chunk_u", padded * vh * vd * 2),
+            ("attn.ssm_gdn_chunk_p", slots * vh * CH * CH * 2),
+            ("attn.ssm_gdn_chunk_kt", slots * kh * kd * CH * 2),
+            ("attn.ssm_gdn_chunk_vnt", slots * vh * vd * CH * 2),
+            ("attn.ssm_gdn_chunk_hct", slots * vh * vd * kd * 2),
+            ("attn.ssm_gdn_wide_out", 2 * n * vh * vd * F32),
+            ("attn.ssm_gdn_chunk_repeat", 2 * n * vh * kd * F32),
+        ])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

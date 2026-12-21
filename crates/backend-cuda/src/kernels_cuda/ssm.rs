@@ -55,6 +55,8 @@ impl FoldKernel {
         .load()
     }
 }
+#[cfg_attr(not(feature = "device"), allow(unused_imports))]
+pub(crate) use gdn_chunk::stated_scratch as gdn_stated_scratch;
 pub use gdn_chunk::{
     gated_delta_chunked, gated_delta_chunked_serial, gated_delta_chunked_with_tail,
     gdn_lands_snapshots,
