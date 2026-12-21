@@ -272,7 +272,8 @@ async fn take_logprob(
 
 /// The prompt's own logprobs: rows `0..prompt.len() - 1` prefilled and read
 /// out, row `i` scored against token `i + 1` — its logprob under the raw
-/// logits, its rank, and the `top` likeliest tokens' — in passes of at most
+/// logits (the logit itself in a logits `mode`: no processor reads a prompt
+/// row), its rank, and the `top` likeliest tokens' — in passes of at most
 /// the runtime's readout rows. The last prompt token is left for the pass
 /// that samples after it.
 async fn score_prompt(
@@ -280,6 +281,7 @@ async fn score_prompt(
     pipe: &Pipeline,
     prompt: &[i32],
     top: u32,
+    mode: LogprobsMode,
     ends: &[u32],
 ) -> Result<Vec<Logprob>> {
     let vocab = model::output_vocab_size();
@@ -312,7 +314,12 @@ async fn score_prompt(
         fwd.state(&[ws], StateGeometry::folding())?;
         fwd.readout(&readout)?;
         fwd.epilogue(move || {
-            let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+            let logits = reshape(intrinsics::output(0, "logits"), [len, vocab]);
+            let lp = if mode.logits() {
+                logits
+            } else {
+                log_softmax(logits)
+            };
             let chosen = scalar_gather(&lp, targets.take());
             // Rank 1 is the likeliest: one more than the tokens likelier.
             let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
@@ -515,7 +522,9 @@ pub async fn prefill(
     // Scored, every prompt row but the last is prefilled by the scoring
     // passes, and only the last token is left to sample after.
     let prompt_logprobs = match sampling.prompt_logprobs {
-        Some(top) => score_prompt(&ws, &pipe, &prompt_i32, top, ends).await?,
+        Some(top) => {
+            score_prompt(&ws, &pipe, &prompt_i32, top, sampling.logprobs_mode, ends).await?
+        }
         None => Vec::new(),
     };
     let base = prompt_logprobs.len();
