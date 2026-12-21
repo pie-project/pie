@@ -47,8 +47,9 @@ pub enum Format {
     Glm53,
 }
 
-/// Where the releases differ, as a route's `args` state it:
-/// `{ format, vision }`.
+/// Where the releases differ: the model's `format`, and whether it takes
+/// pictures (its format's, unless its meta states `vision`), which its route
+/// may turn off (`vision = false`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
@@ -59,8 +60,8 @@ pub struct Variant {
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
 pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
 
-/// What `args.format` names: the release's template, and whether it takes
-/// pictures.
+/// What a model's `format` names: the release's template, and whether it
+/// takes pictures.
 const FORMATS: &[(&str, (Format, bool))] = &[
     ("glm45", (Format::Glm45, false)),
     ("glm47", (Format::Glm47, false)),
@@ -70,13 +71,29 @@ const FORMATS: &[(&str, (Format, bool))] = &[
 ];
 
 impl Variant {
-    /// The variant `args` states; what this driver does not read is
-    /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("GLM", args)?;
-        let (format, mut vision) = args.format(FORMATS)?;
+    /// The variant the model states, its pictures turned off where its
+    /// route's `args` state `vision = false`; what this driver does not read
+    /// is refused by name.
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("GLM", model, args)?;
+        let (format, released) = args.format(FORMATS)?;
+        let sees = args.model_flag("vision")?.unwrap_or(released);
+        if sees && !released {
+            return Err(
+                "the model's meta states `vision`, and its format's release takes no pictures"
+                    .into(),
+            );
+        }
+        let mut vision = sees;
         args.flag("vision", &mut vision)?;
         args.finish()?;
+        if vision && !sees {
+            return Err(
+                "`args.vision` may only turn off pictures the model takes, and this model \
+                 takes none"
+                    .into(),
+            );
+        }
         Ok(Self {
             format,
             vision: vision.then(Vision::glm53_flash),
@@ -483,8 +500,8 @@ impl crate::tagged::Family for Variant {
     const STOPS: &'static [&'static str] = &STOPS;
     const PICTURED: bool = true;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
-        Variant::of_args(args)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        Variant::stated(model, args)
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {
@@ -520,5 +537,28 @@ impl crate::tagged::Family for Variant {
 
     fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
         crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_route_may_turn_off_the_pictures_a_model_takes_but_never_on() {
+        let flash = json!({"format": "glm53_flash"});
+        let sees = |model: &Value, args: Value| Variant::stated(model, &args).map(|v| v.vision);
+        assert!(sees(&flash, json!({})).unwrap().is_some());
+        assert_eq!(sees(&flash, json!({"vision": false})), Ok(None));
+        let built_without = json!({"format": "glm53_flash", "vision": false});
+        assert_eq!(sees(&built_without, json!({})), Ok(None));
+        let why = sees(&built_without, json!({"vision": true})).unwrap_err();
+        assert!(why.contains("takes none"), "{why}");
+        let glm53 = json!({"format": "glm53"});
+        assert_eq!(sees(&glm53, json!({})), Ok(None));
+        let why = sees(&glm53, json!({"vision": true})).unwrap_err();
+        assert!(why.contains("takes none"), "{why}");
     }
 }

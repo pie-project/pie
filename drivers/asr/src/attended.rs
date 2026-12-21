@@ -84,7 +84,7 @@ impl Attended {
     /// The bound model's, where its readings hold a decoder over memory.
     pub fn bind() -> Result<Attended> {
         let decoder = Attending::of_decode()?;
-        let meta: Meta = serde_json::from_value(model::meta_value()).map_err(|why| {
+        let meta: Meta = serde_json::from_value(model::meta_value()?).map_err(|why| {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })?;
         let encode = Lane::of("audio.encode", None)?;

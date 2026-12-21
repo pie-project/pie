@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -442,14 +442,14 @@ def z_image(c, tap = "", kv = dtype.bf16):
         forward,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions: Turbo, with
@@ -498,11 +498,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"turbo": "z_image"}
+
 def config(size = "turbo", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Z-Image", SIZES, size, overrides = overrides)
+    return sized("Z-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows

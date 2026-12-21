@@ -123,7 +123,7 @@ const NANBEIGE_TOOLS: &str = "你是一位工具函数调用专家，你会得�
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[Named] = &[
     ("qwen25", || Variant {
         default_system: Some(QWEN.into()),
@@ -215,8 +215,8 @@ impl Variant {
     /// The variant `args` states. Refused by name: what this driver
     /// does not read, and a block cued or preserved by a template that knows
     /// none.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("ChatML", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("ChatML", model, args)?;
         let mut variant = args.format(FORMATS)?();
         if let Some(tools) = args.take("tools") {
             variant.tools = ToolSyntax::of_arg(&tools)?;
@@ -961,37 +961,39 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_args_and_refused_by_name() {
+    fn a_variant_is_read_from_the_model_and_args_and_refused_by_name() {
         use serde_json::json;
         let pictured = Variant {
             vision: Some(Vision::qwen()),
             ..qwen35()
         };
-        assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(pictured));
-        let over =
-            json!({"format": "qwen38", "tools": "json", "reasoning_effort": false, "trims": true});
+        let model = |format: &str| json!({ "format": format });
+        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
+        let over = json!({"tools": "json", "reasoning_effort": false, "trims": true});
         assert_eq!(
-            Variant::of_args(&over),
-            Variant::of_args(&json!({"format": "qwen38_max"}))
+            Variant::stated(&model("qwen38"), &over),
+            Variant::stated(&model("qwen38_max"), &json!({}))
         );
         // A template told it knows no block cues and keeps none.
-        let none = Variant::of_args(&json!({"format": "qwen38", "thinks": false})).unwrap();
+        let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();
         assert!(!none.think_cue && !none.preserve_thinking);
-        for args in [Value::Null, json!({}), json!({"tools": "json"})] {
-            let why = Variant::of_args(&args).unwrap_err();
-            assert!(why.contains("needs `args.format`"), "{why}");
+        for meta in [Value::Null, json!({}), json!({"tools": "json"})] {
+            let why = Variant::stated(&meta, &json!({})).unwrap_err();
+            assert!(why.contains("states its `format`"), "{why}");
         }
+        let why = Variant::stated(&model("qwen35"), &json!({"format": "qwen38"})).unwrap_err();
+        assert!(why.contains("stated by its meta"), "{why}");
         for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
-            let mut args = json!({"format": "qwen35"});
+            let mut args = json!({});
             args[key] = value;
-            let why = Variant::of_args(&args).unwrap_err();
+            let why = Variant::stated(&model("qwen35"), &args).unwrap_err();
             assert!(why.contains(key), "{why}");
         }
         for tools in [serde_json::json!("yaml"), true.into()] {
-            let why = Variant::of_args(&json!({"format": "qwen35", "tools": tools})).unwrap_err();
+            let why = Variant::stated(&model("qwen35"), &json!({ "tools": tools })).unwrap_err();
             assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
         }
-        assert!(Variant::of_args(&serde_json::json!([1])).is_err());
+        assert!(Variant::stated(&model("qwen35"), &serde_json::json!([1])).is_err());
     }
 
     #[test]
@@ -1018,9 +1020,9 @@ mod tests {
     }
 
     /// Qwen 3.5's template but for `args`.
-    fn stated(specials: Specials, mut args: Value) -> Result<Template, String> {
-        args["format"] = "qwen35".into();
-        Template::new(encode, specials, Variant::of_args(&args)?)
+    fn stated(specials: Specials, args: Value) -> Result<Template, String> {
+        let model = serde_json::json!({"format": "qwen35"});
+        Template::new(encode, specials, Variant::stated(&model, &args)?)
     }
 
     /// What `write` writes, its tokens as text.

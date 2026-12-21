@@ -17,7 +17,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Llama 4's byte-level BPE: 200000 merges' ids then its specials.
 SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -245,6 +245,7 @@ def llama4(c):
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes: Llama 4 Scout (`meta-llama/Llama-4-Scout-17B-16E-Instruct`),
@@ -330,7 +331,7 @@ def config(size = "scout", experts = None, layers = None, kv_dtype = None, **ove
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "llama4")
     if experts != None:
         if experts < 1 or experts > c.experts:
             fail("Llama 4 `{}` routes {} experts: a cut keeps 1 to {}, not {}".format(size, c.experts, c.experts, experts))

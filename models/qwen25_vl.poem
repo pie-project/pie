@@ -12,7 +12,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
 
 # The Qwen2.5 tokenizer: byte-level BPE, its 151643 merges' vocabulary then
@@ -184,6 +184,7 @@ def qwen25_vl(c):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -254,7 +255,7 @@ def config(size = "3b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "qwen25_vl")
 
 def model(size = "3b", layers = None, kv_dtype = None, **overrides):
     """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where

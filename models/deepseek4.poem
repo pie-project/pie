@@ -45,7 +45,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # DeepSeek-V4's tokenizer: byte-level BPE, its 128000 merges' vocabulary
 # then 1280 added tokens to 129279; its split the file's own.
@@ -1220,7 +1220,7 @@ def deepseek4(c, kv_dtype = None):
         drafting = ["mtp", "dspark"],
         parts = parts,
         precisions = precisions,
-        meta = {"draft": {"depth": 1}} if s.mtp != None else {},
+        meta = published(c, {"draft": {"depth": 1}} if s.mtp != None else {}),
         # Over the release's FP8 and MXFP4, e4m3 activations in the blocks its
         # config states: 1x128 for V4, 1x32 for V4.1.
         acts = [] if base else ([dtype.fp8b32a8g32, dtype.mxfp4a8g32] if single_pass else [dtype.fp8b128a8, dtype.mxfp4a8]),
@@ -1418,7 +1418,11 @@ def cut(size, layers, experts, overrides = {}):
             decoder = c.decoder if c.decoder != None and c.decoder < layers else None,
             dspark_targets = [layers - targets + t for t in range(targets)],
         )
-    return sized("DeepSeek-V4", SIZES, size, layers = layers, **fields)
+    return sized("DeepSeek-V4", SIZES, size, layers = layers, format = FORMATS.get(size), **fields)
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"v4p1_flash": "v4", "v4_flash": "v4", "v4_pro": "v4"}
 
 def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

@@ -9,12 +9,22 @@
 
 use serde_json::Value;
 
-/// The bound model's meta, parsed: an empty object where it states none
-/// or states it unreadably.
-#[must_use]
-pub fn meta_value() -> Value {
-    serde_json::from_str(&crate::pie::inferlet::model::meta())
-        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
+/// The bound model's meta, parsed: an empty object where it states none.
+///
+/// # Errors
+///
+/// It states one that does not read as JSON, said with why.
+pub fn meta_value() -> Result<Value, String> {
+    meta_of(&crate::pie::inferlet::model::meta())
+}
+
+/// `text` read as a model's meta: an empty object where it is empty.
+fn meta_of(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_str(text)
+        .map_err(|why| format!("the model's meta does not read as JSON: {why}"))
 }
 
 /// What a guest needs to seed a block drafter's draft pass: the rows one
@@ -288,40 +298,58 @@ pub fn draft_depth_of(meta: &Value) -> u32 {
 /// that are a chain, whatever width that output has. A guest drafting from
 /// the head drafts at most this many a round. 0 for a model that states no
 /// draft head.
-#[must_use]
-pub fn draft_depth() -> u32 {
-    draft_depth_of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn draft_depth() -> Result<u32, String> {
+    Ok(draft_depth_of(&meta_value()?))
 }
 
 /// The bound model's block drafter, where it states one and its deployment
 /// serves it (its `reading` switch reads a `draft`); `None` for a model with
 /// no block drafter (a chained head reads its drafts out as an output).
-#[must_use]
-pub fn draft_block() -> Option<BlockDrafter> {
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn draft_block() -> Result<Option<BlockDrafter>, String> {
     let served = crate::pie::inferlet::model::switches()
         .iter()
         .any(|s| s.name == "reading" && s.values.iter().any(|v| v == "draft"));
-    served.then(|| BlockDrafter::of(&meta_value())).flatten()
+    if !served {
+        return Ok(None);
+    }
+    Ok(BlockDrafter::of(&meta_value()?))
 }
 
 /// The latent space the bound model denoises in, where it states one.
-#[must_use]
-pub fn latent() -> Option<LatentSpace> {
-    LatentSpace::of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn latent() -> Result<Option<LatentSpace>, String> {
+    Ok(LatentSpace::of(&meta_value()?))
 }
 
 /// The waveform the bound model's latent decodes to, where it states one.
-#[must_use]
-pub fn audio() -> Option<AudioSpace> {
-    AudioSpace::of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn audio() -> Result<Option<AudioSpace>, String> {
+    Ok(AudioSpace::of(&meta_value()?))
 }
 
 /// The most tokens the model's text encoder reads of a prompt, where it
 /// states a limit (`meta.text.max_tokens`): a release's tokenizer cuts a
 /// longer prompt there.
-#[must_use]
-pub fn text_max_tokens() -> Option<u32> {
-    max_tokens_of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn text_max_tokens() -> Result<Option<u32>, String> {
+    Ok(max_tokens_of(&meta_value()?))
 }
 
 fn max_tokens_of(meta: &Value) -> Option<u32> {
@@ -330,14 +358,39 @@ fn max_tokens_of(meta: &Value) -> Option<u32> {
 
 /// The noise schedule the bound model was trained under, where it states
 /// one (a model whose schedule is a reading states none).
-#[must_use]
-pub fn schedule() -> Option<ScheduleFact> {
-    ScheduleFact::of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn schedule() -> Result<Option<ScheduleFact>, String> {
+    Ok(ScheduleFact::of(&meta_value()?))
 }
 
 /// Each input a prompt makes, in the order the model states them; empty
 /// where it states none, its prompt the `text` reading's `hidden` rows.
-#[must_use]
-pub fn conditions() -> Vec<Condition> {
-    Condition::all_of(&meta_value())
+///
+/// # Errors
+///
+/// The model's meta does not read ([`meta_value`]).
+pub fn conditions() -> Result<Vec<Condition>, String> {
+    Ok(Condition::all_of(&meta_value()?))
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::meta_of;
+
+    #[test]
+    fn a_meta_that_does_not_read_is_refused_with_why() {
+        assert_eq!(meta_of(""), Ok(serde_json::json!({})));
+        assert_eq!(
+            meta_of("{\"format\": \"qwen3\"}"),
+            Ok(serde_json::json!({"format": "qwen3"}))
+        );
+        let why = meta_of("{\"format\": ").unwrap_err();
+        assert!(
+            why.contains("does not read as JSON") && why.contains("EOF"),
+            "{why}"
+        );
+    }
 }

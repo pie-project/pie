@@ -211,11 +211,12 @@ fn template_of(input: &Input) -> Result<Option<PromptTemplate>> {
         (Some(pattern), None) => Ok(Some(PromptTemplate::new(pattern, input.drop)?)),
         (None, Some(format)) => {
             let format = format.strip_prefix("latent/").unwrap_or(format);
-            let mut args = serde_json::json!({ "format": format });
+            let named = serde_json::json!({ "format": format });
+            let mut args = serde_json::json!({});
             if input.drop > 0 {
                 args["drop"] = input.drop.into();
             }
-            Ok(Some(compat::formats::latent::of_args(&args)?))
+            Ok(Some(compat::formats::latent::stated(&named, &args)?))
         }
         (None, None) if input.drop > 0 => {
             Err("`drop` counts the rows of a `template`: pass one".into())
@@ -242,7 +243,7 @@ async fn main(input: Input) -> Result<Output> {
     let template = template_of(&input)?;
     // A model stating what a prompt makes of its inputs reads one in each of
     // its tokenizers, by `template` or as the text alone.
-    let stated = model::conditions();
+    let stated = model::conditions()?;
     let made_by = template.clone().unwrap_or_default();
     let tokens = match (stated.is_empty(), template) {
         (false, _) => None,
@@ -255,7 +256,7 @@ async fn main(input: Input) -> Result<Output> {
             );
         }
     };
-    let space = model::latent().ok_or("this model states no latent space")?;
+    let space = model::latent()?.ok_or("this model states no latent space")?;
     let (sc, tc, first, c) = (
         space.spatial_compression,
         space.temporal_compression.max(1),
@@ -319,7 +320,7 @@ async fn main(input: Input) -> Result<Output> {
     }
 
     // A model whose schedule is a reading states no fact, and no step count.
-    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
+    let pinned = model::schedule()?.map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let steps = match input.steps {
         None if pinned > 0 => pinned,
         steps => need(steps, "steps")?,

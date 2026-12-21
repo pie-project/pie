@@ -27,9 +27,9 @@ mod tests {
     const THINK: (u32, u32) = (1, 2);
 
     fn read(format: &str, thinking: bool, answer: &[(u32, &str)]) -> compat::turn::Answer {
-        let variant = json!({"format": format, "identity": ""});
+        let (meta, args) = (json!({ "format": format }), json!({"identity": ""}));
         let model = Model {
-            family: Variant::of_args(&variant).unwrap(),
+            family: Variant::stated(&meta, &args).unwrap(),
             stops: vec![3],
             bos: None,
             think: Some(THINK),
@@ -85,12 +85,12 @@ mod tests {
 
     #[test]
     fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let args = json!({"format": "m25"});
-        let Err(refused) = Model::find(&args, |t| (t != STOPS[0]).then_some(7)) else {
+        let (meta, args) = (json!({"format": "m25"}), json!({}));
+        let Err(refused) = Model::find(&meta, &args, |t| (t != STOPS[0]).then_some(7)) else {
             panic!("found");
         };
         assert!(refused.contains(STOPS[0]), "{refused}");
-        assert!(Model::find(&args, |_| Some(7)).is_ok());
-        assert!(Model::find(&json!({"form": 1}), |_| Some(7)).is_err());
+        assert!(Model::find(&meta, &args, |_| Some(7)).is_ok());
+        assert!(Model::find(&meta, &json!({"form": 1}), |_| Some(7)).is_err());
     }
 }

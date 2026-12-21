@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn facts_every_case() {
         a_generative_row_reports_what_it_can_be_asked_to_draw();
-        a_text_row_reports_nothing_here();
+        a_text_row_reports_its_format();
     }
 
     fn a_generative_row_reports_what_it_can_be_asked_to_draw() {
@@ -140,12 +140,13 @@ mod tests {
         );
     }
 
-    /// A text program publishes nothing (the catalog lists no rows: a
-    /// program is found by its name).
-    fn a_text_row_reports_nothing_here() {
+    /// A text program publishes its chat format alone (the catalog lists no
+    /// rows: a program is found by its name).
+    fn a_text_row_reports_its_format() {
         let text = poem_compiler::catalog::parse(QWEN35_TEXT).expect("qwen35 is a text program");
-        assert_eq!(text.meta(), "{}");
-        assert!(of(Some(QWEN35_TEXT)).is_none());
+        assert_eq!(text.meta(), r#"{"format":"qwen35"}"#);
+        let facts = of(Some(QWEN35_TEXT)).expect("a stated format is a fact");
+        assert_eq!(facts.meta, serde_json::json!({ "format": "qwen35" }));
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());
     }

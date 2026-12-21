@@ -15,7 +15,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_resnet")
 
@@ -457,14 +457,14 @@ def p_image(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -534,11 +534,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"oss": "plain"}
+
 def config(size = "oss", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("P-Image", SIZES, size, overrides = overrides)
+    return sized("P-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "oss", kv_dtype = None, **overrides):
     """P-Image of the size `size` names (`SIZES`), its text encoders' kv rows

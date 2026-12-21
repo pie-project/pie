@@ -61,7 +61,7 @@ fn encode(
     for (i, prompt) in prompts.iter().enumerate() {
         // Cut where the model's text encoder stops reading, as its
         // release's tokenizer does.
-        let ids = match model::text_max_tokens() {
+        let ids = match model::text_max_tokens()? {
             Some(max) => cut(read(prompt)?, max, model::role("eos")),
             None => read(prompt)?,
         };
@@ -131,12 +131,12 @@ enum Modality {
 }
 
 impl Modality {
-    fn of_model() -> Modality {
-        if model::audio().is_some() {
+    fn of_model() -> std::result::Result<Modality, String> {
+        Ok(if model::audio()?.is_some() {
             Modality::Audio
         } else {
             Modality::Image
-        }
+        })
     }
 
     fn route(self) -> &'static str {
@@ -197,8 +197,10 @@ async fn serve(
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let incoming = Incoming::of(&req)?;
-    let template = template::of_args(&args).map_err(ApiError::openai_server)?;
-    let modality = Modality::of_model();
+    let template = inferlet::meta::meta_value()
+        .and_then(|meta| template::stated(&meta, &args))
+        .map_err(ApiError::openai_server)?;
+    let modality = Modality::of_model().map_err(ApiError::openai_server)?;
     incoming.asks_for(modality.route())?;
     match modality {
         Modality::Image => serve_image(&incoming, &template).await,
@@ -212,7 +214,9 @@ async fn serve_image(
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let req = images::parse(&incoming.body)?;
     // A model whose schedule is a reading states no fact, and no step count.
-    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
+    let pinned = model::schedule()
+        .map_err(ApiError::openai_server)?
+        .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let steps = match req.steps {
         Some(steps) => steps,
         None if pinned > 0 => pinned,
@@ -283,7 +287,7 @@ async fn generate(
     steps: u32,
 ) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
     let images = req.n as usize;
-    let space = model::latent().ok_or("this model states no latent space")?;
+    let space = model::latent()?.ok_or("this model states no latent space")?;
     if space.temporal_compression > 1 {
         return Err("this model makes video; images/generations makes pictures".into());
     }
@@ -312,7 +316,7 @@ async fn generate(
     let texts: Vec<&str> = vec![req.prompt.as_str(); images];
     // What each picture's prompt makes of the denoiser's inputs, by name: as
     // the model states, else its `text` reading's rows as `context`.
-    let stated = model::conditions();
+    let stated = model::conditions()?;
     let conds: Vec<BTreeMap<String, Channel>> = if stated.is_empty() {
         let read = |prompt: &str| {
             let roles = (model::role("bos"), model::role("eos"));

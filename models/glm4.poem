@@ -14,7 +14,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "GLM4_TOKENIZER")
 
 def decoder_layer(l, c, experts):
@@ -104,6 +104,7 @@ def glm4(c, experts = None):
             "mlp": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
             "experts": [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4a4],
         },
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -192,11 +193,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"v4p5_air": "glm45", "v4p7": "glm47", "v4p5": "glm45", "v4p6": "glm45"}
+
 def config(size = "v4p5", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("GLM-4.5", SIZES, size, layers = layers, overrides = overrides)
+    return sized("GLM-4.5", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "v4p5", layers = None, experts = None, **overrides):
     """GLM-4.5 of the size `size` names (`SIZES`), `layers` deep and `experts`

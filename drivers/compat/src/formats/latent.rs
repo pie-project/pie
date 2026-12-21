@@ -7,7 +7,7 @@ use crate::args::{Args, one_of};
 use inferlet::latent::PromptTemplate;
 use serde_json::Value;
 
-/// What `args.format` names: the release's `prompt` and its `drop`.
+/// What a model's `format` names: the release's `prompt` and its `drop`.
 const FORMATS: &[(&str, (&str, u32))] = &[
     (
         "flux2",
@@ -48,15 +48,17 @@ const FORMATS: &[(&str, (&str, u32))] = &[
     ("plain", ("{}", 0)),
 ];
 
-/// The template `args` state: a `format`, or a `prompt` of the
-/// deployment's own. What this driver does not read is refused by name.
-pub fn of_args(args: &Value) -> Result<PromptTemplate, String> {
-    let mut args = Args::of("latent", args)?;
+/// The template of the `format` the model's meta states, or of a `prompt`
+/// its route's `args` state of the deployment's own. What this driver does
+/// not read is refused by name.
+pub fn stated(model: &Value, args: &Value) -> Result<PromptTemplate, String> {
+    let mut args = Args::of("latent", model, args)?;
     let format = args.stated_format(FORMATS)?;
     let stated = args.text("prompt")?;
     let Some(prompt) = stated.as_deref().or(format.map(|(prompt, _)| prompt)) else {
         return Err(format!(
-            "the latent driver needs `args.format`, {}, or a `prompt` of the model's own",
+            "the latent driver serves a model whose meta states its `format`, {}, or a \
+             route whose `args` state a `prompt` of the model's own",
             one_of(FORMATS)
         ));
     };
@@ -77,39 +79,50 @@ mod tests {
 
     use super::*;
 
+    fn model(format: &str) -> Value {
+        json!({ "format": format })
+    }
+
     #[test]
     fn a_template_is_a_formats_or_the_deployments_own() {
-        for args in [
-            json!({"format": "plain"}),
-            json!({"prompt": "{}", "drop": 0}),
-        ] {
-            assert_eq!(of_args(&args), Ok(PromptTemplate::default()), "{args}");
-        }
+        assert_eq!(
+            stated(&model("plain"), &json!({})),
+            Ok(PromptTemplate::default())
+        );
+        assert_eq!(
+            stated(&json!({}), &json!({"prompt": "{}", "drop": 0})),
+            Ok(PromptTemplate::default())
+        );
         for args in [Value::Null, json!({}), json!({"drop": 3})] {
-            let why = of_args(&args).unwrap_err();
+            let why = stated(&json!({}), &args).unwrap_err();
             assert!(
                 why.contains("\"flux2\"") && why.contains("`prompt`"),
                 "{why}"
             );
         }
-        assert_eq!(of_args(&json!({"format": "krea2"})).unwrap().drop, 34);
-        let stated = of_args(&json!({"prompt": "<s>{}</s>", "drop": 3})).unwrap();
+        assert_eq!(stated(&model("krea2"), &json!({})).unwrap().drop, 34);
+        let stated = stated(&json!({}), &json!({"prompt": "<s>{}</s>", "drop": 3})).unwrap();
         assert_eq!(stated.drop, 3);
         assert_eq!(stated.pieces("hi").text(), "<s>hi</s>");
     }
 
     #[test]
     fn a_key_or_a_value_it_does_not_read_is_refused_by_name() {
-        for (args, named) in [
-            (json!({"format": "plain", "promt": "{}"}), "`promt`"),
-            (json!({"format": "flux"}), "`args.format`"),
-            (json!({"prompt": 1}), "`args.prompt`"),
-            (json!({"prompt": "nowhere"}), "`args.prompt`"),
-            (json!({"format": "plain", "drop": -1}), "`args.drop`"),
-            (json!({"format": "plain", "drop": "34"}), "`args.drop`"),
-            (json!(["{}"]), "a table"),
+        for (meta, args, named) in [
+            (model("plain"), json!({"promt": "{}"}), "`promt`"),
+            (model("flux"), json!({}), "the model's `format`"),
+            (
+                model("plain"),
+                json!({"format": "plain"}),
+                "stated by its meta",
+            ),
+            (json!({}), json!({"prompt": 1}), "`args.prompt`"),
+            (json!({}), json!({"prompt": "nowhere"}), "`args.prompt`"),
+            (model("plain"), json!({"drop": -1}), "`args.drop`"),
+            (model("plain"), json!({"drop": "34"}), "`args.drop`"),
+            (json!({}), json!(["{}"]), "a table"),
         ] {
-            let why = of_args(&args).unwrap_err();
+            let why = stated(&meta, &args).unwrap_err();
             assert!(why.contains(named), "{args}: {why}");
         }
     }

@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -238,7 +238,7 @@ def flux(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
@@ -249,7 +249,7 @@ def flux(c, kv = dtype.bf16):
                 {"input": "context", "blocks": [[encoding("text", "tokenizer_2", c.prompt_tokens)]]},
                 {"input": "pooled", "blocks": [[encoding("clip", "tokenizer", c.clip_max_pos, rows = "end")]]},
             ],
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -349,11 +349,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"dev": "plain", "schnell": "plain"}
+
 def config(size = "dev", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("FLUX.1", SIZES, size, overrides = overrides)
+    return sized("FLUX.1", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "dev", kv_dtype = None, **overrides):
     """FLUX.1 of the size `size` names (`SIZES`), its text encoders' kv rows
