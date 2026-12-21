@@ -134,6 +134,11 @@ def chunk_rows(c):
         n = (n + 2 - 3) // 2 + 1
     return n
 
+def audio_rows(c):
+    """The rows of the longest clip a pass hears (`c.largest` seconds, 100
+    log-mel frames a second, in chunks)."""
+    return c.largest * 100 // c.audio_chunk * chunk_rows(c)
+
 def audio_convolver(c):
     """A clip of log-mel chunks, the bands down each and time across, through
     the three strided convolutions; then each time step's bands, projected,
@@ -171,8 +176,7 @@ def audio_encoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        # The rows of the longest clip a pass hears, 100 frames a second.
-        y = arm.input("rows", dtype.bf16, "voxel", w, rows = most(c.largest * 100 // c.audio_chunk * chunk_rows(c)))
+        y = arm.input("rows", dtype.bf16, "voxel", w, rows = most(audio_rows(c)))
         for layer in s.layers:
             y = layer(y, grid)
         y = s.norm_out(y)
@@ -237,7 +241,9 @@ def thinker(c):
         positions = arm.positions()
         audio = fact.switch("stream", "audio")
         y = s.embed(arm.on(~audio).tokens())
-        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y])
+        # A clip's audio rows go in one pass (they read one another): at
+        # most the longest clip's, as the encoder states them.
+        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out, rows = most(audio_rows(c))), y])
         for layer in s.layers:
             y = layer(y, arm, positions)
         x = s.norm(y)
