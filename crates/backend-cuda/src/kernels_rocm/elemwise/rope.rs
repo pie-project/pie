@@ -81,8 +81,17 @@ pub fn full(
     interleaved: bool,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
-    debug_assert_eq!(k.dtype, q.dtype, "`{OP}` rotates q and k in one element");
+    // f16 rows turn in f32 and round once, as torch's half rotary.
+    let elem = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    if k.dtype != q.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "q is {:?} and k {:?}; one element turns both",
+                q.dtype, k.dtype
+            ),
+        ));
+    }
     positions_stream(OP, positions, q);
     let num_q_heads = q_heads(OP, q.width, head_dim)?;
     let num_kv_heads = heads(OP, k.width, head_dim)?;
@@ -107,7 +116,7 @@ pub fn full(
         OP,
         Fire::at(kernel(
             ROPE_UNIT,
-            "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+            &format!("::pie::elemwise::rope_full<::pie::false_type::value, false, {elem}>"),
         ))
         .apply(rotate_launch(
             q.rows,

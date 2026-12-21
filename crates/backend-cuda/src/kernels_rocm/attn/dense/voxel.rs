@@ -31,7 +31,7 @@ pub fn attention(
     o: &mut Tensor,
     base: u32,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    let elem = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     for (what, t) in [("key", k), ("value", v), ("output", *o)] {
         if t.rows != q.rows || t.width != q.width || t.dtype != q.dtype {
             return Err(refuse(
@@ -67,7 +67,7 @@ pub fn attention(
     let per_block = BLOCK / WAVE * qpw;
     let blocks = q.rows.div_ceil(per_block);
     let scale_log2 = sm_scale * core::f32::consts::LOG2_E;
-    let entry = format!("::pie::attn::voxel::attention<{}, {qpw}>", q.width);
+    let entry = format!("::pie::attn::voxel::attention<{}, {qpw}, {elem}>", q.width);
     ctx.fire(
         OP,
         Fire::at(kernel(FILE, &entry)).apply(Launch::grid([blocks, 1, 1], [BLOCK, 1, 1])),

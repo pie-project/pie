@@ -67,12 +67,13 @@ __device__ __forceinline__ T* head_at(T* q, T* k, long long row, int head, int n
 // `cache_pairs` angles are taken once into LDS (cos then sin) and shared by
 // its heads. The fused page append of the CUDA original is not ported: its
 // arguments stay in the signature, unread, as the launcher passes them.
-template <bool kWriteKv, bool kHnd>
-__global__ void rope_full(bf16* __restrict__ q, bf16* __restrict__ k,
+// `T` is the rows' element, bf16 or f16, turned in f32 and rounded once.
+template <bool kWriteKv, bool kHnd, class T = bf16>
+__global__ void rope_full(T* __restrict__ q, T* __restrict__ k,
                           const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
                           int head_dim, float theta, bool interleaved, int cache_pairs,
-                          int heads_per_block, const bf16* __restrict__ v, bf16* __restrict__ k_pages,
-                          bf16* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
+                          int heads_per_block, const T* __restrict__ v, T* __restrict__ k_pages,
+                          T* __restrict__ v_pages, const u32* __restrict__ qo_indptr,
                           const u32* __restrict__ kv_page_indices,
                           const u32* __restrict__ kv_page_indptr,
                           const u32* __restrict__ kv_last_page_lens, const u8* __restrict__ row_valid,

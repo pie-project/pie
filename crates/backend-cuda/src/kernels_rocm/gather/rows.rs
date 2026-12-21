@@ -47,7 +47,18 @@ pub fn embed_tabled(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    // A row moves as its 2-byte elements' bits, bf16 or f16 alike, and
+    // lands at the table's width.
+    dtype_dispatch!(OP, table.dtype, { Bf16 => (), F16 => () });
+    if y.dtype != table.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {:?} table lands {:?} rows; a gather moves its rows as they are",
+                table.dtype, y.dtype
+            ),
+        ));
+    }
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     let fan = ids.width.max(1);

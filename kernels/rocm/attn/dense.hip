@@ -196,27 +196,27 @@ __global__ __launch_bounds__(WAVES * 64) void dense_bidirectional(
 // each lane holding C/64 of a row's channels; the score's dot product is a
 // wavefront sum, the softmax online in the log2 domain. Rows of different
 // segments in one wavefront walk their keys in turn. A row past every lane
-// lands zero.
+// lands zero. `T` is the rows' element, bf16 or f16, computed in f32 between.
 namespace pie::attn::voxel {
 
 using namespace ::pie::voxels;
 
-template <int C, int QPW>
-__global__ __launch_bounds__(128) void attention(const bf16* __restrict__ q, const bf16* __restrict__ k,
-                                                 const bf16* __restrict__ v, const int* __restrict__ grid,
-                                                 bf16* __restrict__ y, int lanes, int rows, int seg_frames,
+template <int C, int QPW, class T = bf16>
+__global__ __launch_bounds__(128) void attention(const T* __restrict__ q, const T* __restrict__ k,
+                                                 const T* __restrict__ v, const int* __restrict__ grid,
+                                                 T* __restrict__ y, int lanes, int rows, int seg_frames,
                                                  int base, float scale_log2) {
     constexpr int CPL = C / kWave;
     constexpr bool VEC = (CPL % 8 == 0);
     constexpr int PACKS = CPL / 8;
     static_assert(C % kWave == 0, "every lane holds a whole slice of the row");
 
-    auto read_slice = [](const bf16* __restrict__ base, int row, int col, float (&out)[CPL]) {
-        const bf16* at = base + static_cast<long long>(row) * C + col;
+    auto read_slice = [](const T* __restrict__ base, int row, int col, float (&out)[CPL]) {
+        const T* at = base + static_cast<long long>(row) * C + col;
         if constexpr (VEC) {
 #pragma unroll
             for (int p = 0; p < PACKS; ++p) {
-                const Pack8<bf16> pk = reinterpret_cast<const Pack8<bf16>*>(at)[p];
+                const Pack8<T> pk = reinterpret_cast<const Pack8<T>*>(at)[p];
 #pragma unroll
                 for (int e = 0; e < 8; ++e) out[p * 8 + e] = to_f32(pk.v[e]);
             }
@@ -326,18 +326,18 @@ __global__ __launch_bounds__(128) void attention(const bf16* __restrict__ q, con
         const int r = first + i;
         if (r >= rows) continue;
         const float inv = owner[i] >= 0 && l[i] > 0.f ? 1.f / l[i] : 0.f;
-        bf16* at = y + static_cast<long long>(r) * C + col;
+        T* at = y + static_cast<long long>(r) * C + col;
         if constexpr (VEC) {
 #pragma unroll
             for (int p = 0; p < PACKS; ++p) {
-                Pack8<bf16> pk;
+                Pack8<T> pk;
 #pragma unroll
-                for (int e = 0; e < 8; ++e) pk.v[e] = from_f32<bf16>(acc[i][p * 8 + e] * inv);
-                reinterpret_cast<Pack8<bf16>*>(at)[p] = pk;
+                for (int e = 0; e < 8; ++e) pk.v[e] = from_f32<T>(acc[i][p * 8 + e] * inv);
+                reinterpret_cast<Pack8<T>*>(at)[p] = pk;
             }
         } else {
 #pragma unroll
-            for (int e = 0; e < CPL; ++e) at[e] = from_f32<bf16>(acc[i][e] * inv);
+            for (int e = 0; e < CPL; ++e) at[e] = from_f32<T>(acc[i][e] * inv);
         }
     }
 }

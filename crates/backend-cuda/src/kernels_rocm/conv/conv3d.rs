@@ -29,6 +29,8 @@ pub struct Conv3d {
     pub pad_back: [u32; 3],
     pub causal_t: bool,
     pub pad_mode: [poem_ir::PadMode; 3],
+    /// Each channel through its own taps: weight `[C, taps]`, `C_in = C_out`.
+    pub depthwise: bool,
 }
 
 impl Conv3d {
@@ -41,6 +43,7 @@ impl Conv3d {
             pad_back: [0, pad[0], pad[1]],
             causal_t: false,
             pad_mode: [poem_ir::PadMode::Zero; 3],
+            depthwise: false,
         }
     }
 
@@ -139,9 +142,19 @@ pub fn conv3d_on(
     o_grid: Tensor,
     bases: [u32; 2],
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    debug_assert_eq!(w.dtype, Dtype::Bf16, "`{OP}` reads a bf16 weight");
-    debug_assert_eq!(o.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    // bf16 planes, or f16 ones (torch's half convolution, summed in f32),
+    // weight and result at the input's width; the matrix-core kernel stamps
+    // bf16 alone.
+    let elem = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
+    if w.dtype != x.dtype || o.dtype != x.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "the input is {:?}, the weight {:?} and the result {:?}: one width",
+                x.dtype, w.dtype, o.dtype
+            ),
+        ));
+    }
     let lanes = lane_pair(OP, grid, o_grid)?;
     let c_in = count(OP, "the input channels", x.width)?;
     let c_out = count(OP, "the output channels", o.width)?;
@@ -153,7 +166,17 @@ pub fn conv3d_on(
         count(OP, axis, v)?;
     }
     let taps = conv.taps();
-    if w.rows != o.width || w.width != taps.saturating_mul(x.width) {
+    if conv.depthwise && x.width != o.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "a depthwise convolution keeps its channels, and this one maps {} into {}",
+                x.width, o.width
+            ),
+        ));
+    }
+    let per = if conv.depthwise { 1 } else { x.width };
+    if w.rows != o.width || w.width != taps.saturating_mul(per) {
         return Err(refuse(
             OP,
             format!(
@@ -161,7 +184,7 @@ pub fn conv3d_on(
                 w.rows,
                 w.width,
                 o.width,
-                taps.saturating_mul(x.width)
+                taps.saturating_mul(per)
             ),
         ));
     }
@@ -183,12 +206,12 @@ pub fn conv3d_on(
                 "a frame cache is read only under `causal_t` with a front pad",
             ));
         }
-        if c.dtype != Dtype::Bf16 || c.width != x.width {
+        if c.dtype != x.dtype || c.width != x.width {
             return Err(refuse(
                 OP,
                 format!(
-                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` bf16",
-                    c.rows, c.width, c.dtype
+                    "the cache is {}x{} {:?}; it holds `[frames, C_in]` {:?}",
+                    c.rows, c.width, c.dtype, x.dtype
                 ),
             ));
         }
@@ -214,50 +237,8 @@ pub fn conv3d_on(
         o_base: stated(OP, bases[1])?,
     };
 
-    let vectorised = x.width.is_multiple_of(8)
-        && aligned16(x.ptr)
-        && aligned16(w.ptr)
-        && cache.is_none_or(|c| aligned16(c.ptr));
-    // Every GPU this crate serves (CDNA) has the matrix core.
-    let matrix_core = vectorised;
-    let mfma = match path {
-        ConvPath::Auto => matrix_core,
-        ConvPath::Direct => false,
-        ConvPath::TensorCore => {
-            if !matrix_core {
-                return Err(refuse(
-                    OP,
-                    format!(
-                        "the matrix-core kernel needs C_in % 8 == 0 ({}) and 16-byte planes",
-                        x.width
-                    ),
-                ));
-            }
-            true
-        }
-    };
-
-    let (entry, tile, block) = if mfma {
-        ("::pie::conv::conv3d_mfma", MFMA_TILE, MFMA_BLOCK)
-    } else {
-        (
-            if vectorised {
-                "::pie::conv::conv3d_direct<true>"
-            } else {
-                "::pie::conv::conv3d_direct<false>"
-            },
-            DIRECT_TILE,
-            DIRECT_BLOCK,
-        )
-    };
-    let launch = Launch::grid(
-        [o.rows.div_ceil(tile[0]), o.width.div_ceil(tile[1]), 1],
-        [block, 1, 1],
-    );
-    ctx.fire(
-        OP,
-        Fire::at(kernel(FILE, entry)).apply(launch),
-        &[
+    let args = |o: &Tensor| {
+        [
             x.arg(),
             grid.arg(),
             w.arg(),
@@ -266,8 +247,65 @@ pub fn conv3d_on(
             o.arg(),
             o_grid.arg(),
             ArgValue::of(&geom),
-        ],
-    )
+        ]
+    };
+    if conv.depthwise {
+        let elements = u64::from(o.rows) * u64::from(o.width);
+        let lanes = u32::try_from(elements).map_err(|_| {
+            refuse(
+                OP,
+                format!("{elements} outputs do not fit a 32-bit launch extent"),
+            )
+        })?;
+        return ctx.fire(
+            OP,
+            Fire::at(kernel(
+                FILE,
+                &format!("::pie::conv::conv3d_depthwise<{elem}>"),
+            ))
+            .apply(Launch::flat(lanes, DIRECT_BLOCK)),
+            &args(o),
+        );
+    }
+
+    let vectorised = x.width.is_multiple_of(8)
+        && aligned16(x.ptr)
+        && aligned16(w.ptr)
+        && cache.is_none_or(|c| aligned16(c.ptr));
+    // Every GPU this crate serves (CDNA) has the matrix core, at bf16.
+    let matrix_core = vectorised && x.dtype == Dtype::Bf16;
+    let mfma = match path {
+        ConvPath::Auto => matrix_core,
+        ConvPath::Direct => false,
+        ConvPath::TensorCore => {
+            if !matrix_core {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "the matrix-core kernel needs bf16 planes ({:?}), C_in % 8 == 0 ({}) \
+                         and 16-byte planes",
+                        x.dtype, x.width
+                    ),
+                ));
+            }
+            true
+        }
+    };
+
+    let (entry, tile, block) = if mfma {
+        ("::pie::conv::conv3d_mfma".to_owned(), MFMA_TILE, MFMA_BLOCK)
+    } else {
+        (
+            format!("::pie::conv::conv3d_direct<{elem}, {vectorised}>"),
+            DIRECT_TILE,
+            DIRECT_BLOCK,
+        )
+    };
+    let launch = Launch::grid(
+        [o.rows.div_ceil(tile[0]), o.width.div_ceil(tile[1]), 1],
+        [block, 1, 1],
+    );
+    ctx.fire(OP, Fire::at(kernel(FILE, &entry)).apply(launch), &args(o))
 }
 
 pub fn conv_weight_taps_major(
@@ -279,8 +317,9 @@ pub fn conv_weight_taps_major(
 ) -> Result<(), Error> {
     const OP: &str = "conv.conv_weight_taps_major";
     const BLOCK: u32 = 256;
-    dtype_dispatch!(OP, src.dtype, { Bf16 => () });
-    debug_assert_eq!(dst.dtype, Dtype::Bf16, "`{OP}` lands bf16");
+    // A relabelling moves each 2-byte element as it is, bf16 or f16.
+    dtype_dispatch!(OP, src.dtype, { Bf16 => (), F16 => () });
+    debug_assert_eq!(dst.dtype, src.dtype, "`{OP}` lands what it reads");
     let c_in = count(OP, "the input channels", c_in)?;
     let taps = count(OP, "the tap count", taps)?;
     let c_out = count(OP, "the output channels", src.rows)?;

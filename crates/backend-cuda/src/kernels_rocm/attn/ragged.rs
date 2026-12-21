@@ -91,7 +91,9 @@ pub fn ragged(
     mask: RaggedMask,
     o: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    // An f16 attention weighs f16 probabilities, softmaxed in f32 (SDPA's
+    // flash kernel on `at::Half`).
+    let elem = dtype_dispatch!(OP, q.dtype, { Bf16 => "::pie::bf16", F16 => "::pie::f16" });
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     let Some(stamp) = STAMPS.into_iter().find(|stamp| head_dim <= *stamp) else {
@@ -210,7 +212,7 @@ pub fn ragged(
         Fire::at(kernel(
             RAGGED,
             &format!(
-                "::pie::attn::ragged<{stamp}, {WAVES}, {}>",
+                "::pie::attn::ragged<{stamp}, {WAVES}, {}, {elem}>",
                 operands.arm as u32
             ),
         ))

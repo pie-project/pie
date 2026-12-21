@@ -5,12 +5,15 @@
 // tap, the input channels. The weight is `[C_out, taps·C_in]`, taps-major
 // (`conv_weight_taps_major` relabels a checkpoint's channel-major one). A
 // tap past the frame reads zero, or under `causal_t` with a cache the
-// cache's frame, or under `replicate` the edge frame. bf16 in and out, f32
-// accumulation, an optional f32 bias.
+// cache's frame, or under `replicate` the edge frame. bf16 or f16 in and out
+// (`T`), f32 accumulation, an optional f32 bias: an f16 convolution sums in
+// f32 and rounds once, as torch's half convolution (MIOpen with a float
+// accumulator, cuDNN's float compute type in `Conv_v7.cpp`).
 //
-// Two kernels: `conv3d_direct`, f32 FMA over 64x64 tiles for any channel
-// count; and `conv3d_mfma`, the CDNA matrix core over 64x64 tiles, for input
-// channels in whole 8-element chunks on 16-byte planes.
+// Three kernels: `conv3d_direct`, f32 FMA over 64x64 tiles for any channel
+// count; `conv3d_mfma`, the CDNA matrix core over 64x64 tiles, for bf16 input
+// channels in whole 8-element chunks on 16-byte planes; and
+// `conv3d_depthwise`, one output a thread, each channel through its own taps.
 
 #include "prim/device.hip"
 #include "prim/mfma.hip"
@@ -121,11 +124,11 @@ constexpr int kDirectThreads = 256;
 
 // Eight channels from `c` of a row, zero past `c_in`; VEC reads them as one
 // 16-byte access (C_in a multiple of 8 on 16-byte planes).
-template <bool VEC>
-__device__ __forceinline__ void gather8(const bf16* __restrict__ row, int c, int c_in, float (&out)[8]) {
+template <class T, bool VEC>
+__device__ __forceinline__ void gather8(const T* __restrict__ row, int c, int c_in, float (&out)[8]) {
     if constexpr (VEC) {
         if (c < c_in) {
-            const Pack8<bf16> v = *reinterpret_cast<const Pack8<bf16>*>(row + c);
+            const Pack8<T> v = *reinterpret_cast<const Pack8<T>*>(row + c);
 #pragma unroll
             for (int j = 0; j < 8; ++j) out[j] = to_f32(v.v[j]);
         }
@@ -139,12 +142,12 @@ __device__ __forceinline__ void gather8(const bf16* __restrict__ row, int c, int
 
 // A 64x64 output tile a block of 256 threads, 4x4 a thread; K staged 32 at a
 // time through LDS as f32.
-template <bool VEC>
-__device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
+template <class T, bool VEC>
+__device__ __forceinline__ void conv3d_direct_impl(const T* __restrict__ x,
                                                    const int* __restrict__ grid,
-                                                   const bf16* __restrict__ w,
+                                                   const T* __restrict__ w,
                                                    const float* __restrict__ bias,
-                                                   const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                   const T* __restrict__ cache, T* __restrict__ o,
                                                    const int* __restrict__ o_grid, ConvGeom g) {
     __shared__ __attribute__((aligned(16))) float As[kDirectBK][kDirectTM];
     __shared__ __attribute__((aligned(16))) float Bs[kDirectBK][kDirectTN];
@@ -162,7 +165,7 @@ __device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
     const int cchunks = (g.c_in + kDirectBK - 1) / kDirectBK;
     const int steps = taps * cchunks;
     const bool n_live = (n0 + s_row) < g.c_out;
-    const bf16* wrow = w + static_cast<long long>(n_live ? n0 + s_row : 0) * taps * g.c_in;
+    const T* wrow = w + static_cast<long long>(n_live ? n0 + s_row : 0) * taps * g.c_in;
 
     const int ty = tid / 16;
     const int tx = tid % 16;
@@ -192,11 +195,11 @@ __device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
             b[j] = 0.f;
         }
         if (r.live && src_row >= 0) {
-            const bf16* row = (from_cache ? cache : x) + static_cast<long long>(src_row) * g.c_in;
-            gather8<VEC>(row, c0 + s_k, g.c_in, a);
+            const T* row = (from_cache ? cache : x) + static_cast<long long>(src_row) * g.c_in;
+            gather8<T, VEC>(row, c0 + s_k, g.c_in, a);
         }
         if (n_live) {
-            gather8<VEC>(wrow + static_cast<long long>(tap) * g.c_in, c0 + s_k, g.c_in, b);
+            gather8<T, VEC>(wrow + static_cast<long long>(tap) * g.c_in, c0 + s_k, g.c_in, b);
         }
 
         __syncthreads();
@@ -227,7 +230,7 @@ __device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
         if (m >= g.rows_out) continue;
         Lane box;
         const bool live = lane_of(o_grid, g.lanes, m + g.o_base, box) >= 0;
-        bf16* orow = o + static_cast<long long>(m) * g.c_out;
+        T* orow = o + static_cast<long long>(m) * g.c_out;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tx * 4 + j;
@@ -237,19 +240,50 @@ __device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
                 v = acc[i][j];
                 if (bias != nullptr) v += bias[n];
             }
-            orow[n] = from_f32<bf16>(v);
+            orow[n] = from_f32<T>(v);
         }
     }
 }
 
-template <bool VEC>
-__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(const bf16* __restrict__ x,
+template <class T, bool VEC>
+__global__ __launch_bounds__(kDirectThreads) void conv3d_direct(const T* __restrict__ x,
                                                                 const int* __restrict__ grid,
-                                                                const bf16* __restrict__ w,
+                                                                const T* __restrict__ w,
                                                                 const float* __restrict__ bias,
-                                                                const bf16* __restrict__ cache, bf16* __restrict__ o,
+                                                                const T* __restrict__ cache, T* __restrict__ o,
                                                                 const int* __restrict__ o_grid, ConvGeom g) {
-    conv3d_direct_impl<VEC>(x, grid, w, bias, cache, o, o_grid, g);
+    conv3d_direct_impl<T, VEC>(x, grid, w, bias, cache, o, o_grid, g);
+}
+
+// A depthwise convolution (C_in = C_out, weight `[C, taps]`): output (m, n)
+// sums channel n of each tap's row against its own taps, in f32.
+template <class T>
+__global__ __launch_bounds__(kDirectThreads) void conv3d_depthwise(const T* __restrict__ x,
+                                                                   const int* __restrict__ grid,
+                                                                   const T* __restrict__ w,
+                                                                   const float* __restrict__ bias,
+                                                                   const T* __restrict__ cache, T* __restrict__ o,
+                                                                   const int* __restrict__ o_grid, ConvGeom g) {
+    const long long e = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= static_cast<long long>(g.rows_out) * g.c_out) return;
+    const int m = static_cast<int>(e / g.c_out);
+    const int n = static_cast<int>(e - static_cast<long long>(m) * g.c_out);
+    const OutRow r = out_row(g, grid, o_grid, m);
+    float acc = 0.f;
+    if (r.live) {
+        const int taps = g.kt * g.kh * g.kw;
+        for (int tap = 0; tap < taps; ++tap) {
+            int it, ih, iw;
+            tap_of(g, tap, it, ih, iw);
+            bool from_cache = false;
+            const int src = tap_row(g, r, it, ih, iw, cache != nullptr, from_cache);
+            if (src < 0) continue;
+            const T* row = (from_cache ? cache : x) + static_cast<long long>(src) * g.c_in;
+            acc = fmaf(to_f32(row[n]), to_f32(w[static_cast<long long>(n) * taps + tap]), acc);
+        }
+        if (bias != nullptr) acc += bias[n];
+    }
+    o[e] = from_f32<T>(acc);
 }
 
 constexpr int kMfmaTM = 64;
@@ -407,5 +441,5 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_co
     int x_base, int o_base) {
     ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw,
                             causal, replicate, lanes, rows_out, x_base, o_base};
-    ::pie::conv::conv3d_direct_impl<false>(x, grid, w, bias, cache, o, o_grid, g);
+    ::pie::conv::conv3d_direct_impl<::pie::bf16, false>(x, grid, w, bias, cache, o, o_grid, g);
 }

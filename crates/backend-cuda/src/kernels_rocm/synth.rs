@@ -147,6 +147,7 @@ impl In {
     fn stored(self) -> Option<Stored> {
         match (self.scalar(), self.dtype()) {
             (_, Dtype::Bf16) => Some(Stored::Bf16),
+            (_, Dtype::F16) => Some(Stored::F16),
             (_, Dtype::F32) => Some(Stored::F32),
             (true, Dtype::I32) => Some(Stored::I32),
             _ => None,
@@ -171,6 +172,7 @@ impl Out {
     fn stored(self) -> Option<Stored> {
         match self.dtype() {
             Dtype::Bf16 => Some(Stored::Bf16),
+            Dtype::F16 => Some(Stored::F16),
             Dtype::F32 => Some(Stored::F32),
             _ => None,
         }

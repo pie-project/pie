@@ -189,9 +189,9 @@ impl Run<'_> {
                 y,
             } => {
                 #[cfg(feature = "rocm")]
-                if *dilation != [1, 1, 1] || *depthwise {
+                if *dilation != [1, 1, 1] {
                     return Err(crate::kernels_cuda::Error::Unsupported {
-                        op: "conv.conv3d (dilated or depthwise)",
+                        op: "conv.conv3d (dilated)",
                     });
                 }
                 let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
@@ -259,7 +259,6 @@ impl Run<'_> {
                     pad_mode: *pad_mode,
                     #[cfg(not(feature = "rocm"))]
                     dilation: *dilation,
-                    #[cfg(not(feature = "rocm"))]
                     depthwise: *depthwise,
                 };
                 let x = self.tensor(*x);

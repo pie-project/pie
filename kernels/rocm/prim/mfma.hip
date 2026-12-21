@@ -12,16 +12,30 @@ namespace pie {
 typedef short mfma_ab __attribute__((ext_vector_type(4)));
 typedef float mfma_cd __attribute__((ext_vector_type(4)));
 
+typedef _Float16 mfma_h4 __attribute__((ext_vector_type(4)));
+
+// `T` names the operands' element: bf16, or f16 at the same layout through
+// the f16 matrix core (f32 accumulation either way, as torch's half matmul).
+// The operands travel as four 2-byte lanes whichever they are.
+template <class T = bf16>
 __device__ __forceinline__ mfma_cd mfma16(mfma_ab a, mfma_ab b, mfma_cd c) {
-    return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
+    static_assert(is_same<T, bf16>::value || is_same<T, f16>::value, "bf16 or f16 operands");
+    if constexpr (is_same<T, f16>::value)
+        return __builtin_amdgcn_mfma_f32_16x16x16f16(
+            __builtin_bit_cast(mfma_h4, a), __builtin_bit_cast(mfma_h4, b), c, 0, 0, 0);
+    else
+        return __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(a, b, c, 0, 0, 0);
 }
 
-__device__ __forceinline__ mfma_ab load4(const bf16* p) {
+template <class T>
+__device__ __forceinline__ mfma_ab load4(const T* p) {
+    static_assert(sizeof(T) == 2, "four 2-byte operands");
     return *reinterpret_cast<const mfma_ab*>(p);
 }
 
+template <class T = bf16>
 __device__ __forceinline__ mfma_ab pack4(float a, float b, float c, float d) {
-    const bf16 v[4] = {from_f32<bf16>(a), from_f32<bf16>(b), from_f32<bf16>(c), from_f32<bf16>(d)};
+    const T v[4] = {from_f32<T>(a), from_f32<T>(b), from_f32<T>(c), from_f32<T>(d)};
     return *reinterpret_cast<const mfma_ab*>(v);
 }
 
