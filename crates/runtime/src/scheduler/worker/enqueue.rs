@@ -163,8 +163,12 @@ impl BatchScheduler {
             SchedulerItem::OwnerAway(pid) => {
                 frame_policy.on_owner_away(pid);
             }
-            SchedulerItem::LaneWaits { lane, completion } => {
-                frame_policy.on_lane_waits(lane, completion);
+            SchedulerItem::LaneWaits {
+                lane,
+                completion,
+                suspended,
+            } => {
+                frame_policy.on_lane_waits(lane, completion, suspended);
             }
             SchedulerItem::FrameTruncate {
                 lane,

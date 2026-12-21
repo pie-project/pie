@@ -237,3 +237,66 @@ fn the_layernorms_answer_the_reference() {
         );
     }
 }
+
+/// A window's first row is a row, as every windowed kernel reads it (a
+/// pass's `WINDOW`): a norm over rows `1..` of three leaves row 0 and lands
+/// each of the others as the whole-row norm does. Read as an element, the
+/// window normed the first row's tail and the next row's head.
+#[test]
+fn a_windowed_norm_lands_from_its_first_row() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::norm as slang;
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let (rows, width, head, eps) = (3usize, 64usize, 16usize, 1e-5f32);
+    let n = rows * width;
+    let (x, xv) = gpu.up(&noise(41, n));
+    let (hw, hwv) = gpu.up(&noise(43, head));
+    let st = |buf: u32, rows: usize, width: usize| {
+        Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
+    };
+    let xs = st(x, rows, width);
+    let window = RowSpan {
+        row0: 1,
+        rows: rows as u32 - 1,
+    };
+    let past_row0 = |mut want: Vec<f64>| {
+        want[..width].fill(0.0);
+        want
+    };
+    let y = gpu.zeros(n);
+    gpu.run(|s| {
+        slang::rmsnorm_per_head(
+            s,
+            xs,
+            st(hw, 1, head),
+            head as u32,
+            eps,
+            st(y, rows, width),
+            window,
+        )
+    });
+    close(
+        &gpu.down(y, n),
+        &past_row0(reference(&xv, width, head, eps, |c| {
+            f64::from(hwv[c % head])
+        })),
+        "windowed rmsnorm per head",
+    );
+    let y = gpu.zeros(n);
+    gpu.run(|s| slang::rmsnorm_no_scale(s, xs, head as u32, eps, st(y, rows, width), window));
+    close(
+        &gpu.down(y, n),
+        &past_row0(reference(&xv, width, head, eps, |_| 1.0)),
+        "windowed rmsnorm no scale",
+    );
+    let y = gpu.zeros(n);
+    gpu.run(|s| slang::layernorm_no_scale(s, xs, eps, st(y, rows, width), window));
+    close(
+        &gpu.down(y, n),
+        &past_row0(layernorm_reference(&xv, width, eps, None)),
+        "windowed layernorm no scale",
+    );
+}

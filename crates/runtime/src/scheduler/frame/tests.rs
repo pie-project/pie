@@ -39,6 +39,131 @@ fn frame_every_case() {
     processes_over_the_execution_permits_joining_together_all_finish();
     prompts_arriving_together_wait_for_each_other_on_an_idle_device();
     a_lone_arrival_and_a_busy_device_hold_for_no_one();
+    a_process_waiting_on_its_last_pass_holds_none_of_its_own_lanes();
+    another_process_s_missing_lane_still_holds_a_waiting_one();
+    a_read_among_joined_passes_holds_the_step_for_its_siblings();
+    a_process_waiting_on_two_passes_holds_its_lanes_until_both_land();
+}
+
+/// One lane's read while the guest's other tasks run on (a step's passes
+/// joined, each read as it lands) marks only that lane: its siblings
+/// submit right after, and one frame takes them all.
+fn a_read_among_joined_passes_holds_the_step_for_its_siblings() {
+    let mut policy = FramePolicy::new(4, 64, 4096, None);
+    let owner = pid();
+    let lanes: Vec<ProcessId> = (0..3).map(|_| pid()).collect();
+    for &lane in &lanes {
+        policy.on_lane_open(lane, owner);
+    }
+    policy.on_fire_enqueued(stamp(lanes[0], 0, 0, 1), Some(owner), 1, 1, 1);
+    policy.on_lane_waits(
+        lanes[0],
+        crate::engine::WorkItemCompletion::new(1, 0),
+        false,
+    );
+    let t0 = Instant::now();
+    let queued: QueuedFireIds = [1].into_iter().collect();
+    assert!(
+        matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
+        "its siblings may yet submit: the frame holds for them"
+    );
+    policy.on_fire_enqueued(stamp(lanes[1], 0, 0, 1), Some(owner), 2, 1, 1);
+    policy.on_fire_enqueued(stamp(lanes[2], 0, 0, 1), Some(owner), 3, 1, 1);
+    let queued: QueuedFireIds = [1, 2, 3].into_iter().collect();
+    let mut sealed = fires(&plan(&mut policy, &queued, t0 + Duration::from_millis(1)));
+    sealed.sort_unstable();
+    assert_eq!(sealed, vec![1, 2, 3], "one frame takes the step");
+}
+
+/// A suspended guest waiting on a second pass while its first is still
+/// unsettled: the first landing leaves its idle lanes waiting on the
+/// second, and the second's frame goes without them.
+fn a_process_waiting_on_two_passes_holds_its_lanes_until_both_land() {
+    let mut policy = FramePolicy::new(4, 64, 4096, None);
+    let owner = pid();
+    let (first, second, idle) = (pid(), pid(), pid());
+    for lane in [first, second, idle] {
+        policy.on_lane_open(lane, owner);
+    }
+    let a = crate::engine::WorkItemCompletion::new(10, 0);
+    let b = crate::engine::WorkItemCompletion::new(20, 0);
+    policy.on_lane_waits(first, a.clone(), true);
+    policy.on_fire_enqueued(stamp(second, 0, 0, 1), Some(owner), 20, 1, 1);
+    policy.on_lane_waits(second, b.clone(), true);
+    policy.on_lane_waits(second, b, true);
+    assert_eq!(
+        policy.lanes[&idle].waits_on.len(),
+        2,
+        "a fire told twice is held once"
+    );
+    a.reject("landed");
+    let queued: QueuedFireIds = [20].into_iter().collect();
+    assert_eq!(
+        fires(&plan_in_flight(&mut policy, &queued, Instant::now())),
+        vec![20],
+        "its lanes still wait on the second pass"
+    );
+}
+
+/// A process opens one lane a picture and submits on the last alone (its
+/// group's others went before), then waits on that pass's output: none of
+/// its other lanes submits before it lands. They held the frame of that
+/// pass, which held the guest: the frame now goes without them.
+fn a_process_waiting_on_its_last_pass_holds_none_of_its_own_lanes() {
+    let mut policy = FramePolicy::new(4, 64, 4096, None);
+    let owner = pid();
+    let lanes: Vec<ProcessId> = (0..4).map(|_| pid()).collect();
+    for &lane in &lanes {
+        policy.on_lane_open(lane, owner);
+    }
+    let last = lanes[3];
+    policy.on_fire_enqueued(stamp(last, 0, 0, 1), Some(owner), 4, 1, 1);
+    let queued: QueuedFireIds = [4].into_iter().collect();
+    let t0 = Instant::now();
+    assert!(
+        matches!(plan(&mut policy, &queued, t0), FramePlan::Hold(_)),
+        "three lanes of the process are expected"
+    );
+    policy.on_lane_waits(last, crate::engine::WorkItemCompletion::new(4, 0), true);
+    assert_eq!(
+        fires(&plan(&mut policy, &queued, t0 + Duration::from_millis(1))),
+        vec![4],
+        "the process waits on this pass: its idle lanes hold it no longer"
+    );
+}
+
+/// As above, with a lane of another process also open and idle: it may
+/// still submit, so the frame waits for it, the waiting process's own
+/// lanes aside.
+fn another_process_s_missing_lane_still_holds_a_waiting_one() {
+    let mut policy = FramePolicy::new(4, 64, 4096, None);
+    let (owner, other) = (pid(), pid());
+    let (mine, idle, theirs) = (pid(), pid(), pid());
+    policy.on_lane_open(mine, owner);
+    policy.on_lane_open(idle, owner);
+    policy.on_lane_open(theirs, other);
+    policy.on_fire_enqueued(stamp(mine, 0, 0, 1), Some(owner), 7, 1, 1);
+    policy.on_lane_waits(mine, crate::engine::WorkItemCompletion::new(7, 0), true);
+    let queued: QueuedFireIds = [7].into_iter().collect();
+    let t0 = Instant::now();
+    for at in [t0, t0 + Duration::from_millis(1)] {
+        assert!(
+            matches!(
+                plan_in_flight(&mut policy, &queued, at),
+                FramePlan::Hold(_) | FramePlan::Park
+            ),
+            "another process's lane is expected"
+        );
+    }
+    policy.on_fire_enqueued(stamp(theirs, 0, 0, 1), Some(other), 8, 1, 1);
+    let queued: QueuedFireIds = [7, 8].into_iter().collect();
+    let mut sealed = fires(&plan(&mut policy, &queued, t0 + Duration::from_millis(2)));
+    sealed.sort_unstable();
+    assert_eq!(
+        sealed,
+        vec![7, 8],
+        "it seals once the other process submits"
+    );
 }
 
 /// More processes than execution permits arrive together (lanes would

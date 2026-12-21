@@ -104,12 +104,21 @@ pub(crate) fn notify_owner_away(pid: ProcessId) {
 /// `completion` settles, having submitted nothing since: no frame on
 /// `engine` waits on the lane until it submits again
 /// ([`super::frame::FramePolicy::on_lane_waits`]).
-pub(crate) fn notify_lane_waits(engine: usize, lane: ProcessId, completion: WorkItemCompletion) {
+pub(crate) fn notify_lane_waits(
+    engine: usize,
+    lane: ProcessId,
+    completion: WorkItemCompletion,
+    suspended: bool,
+) {
     if completion.is_settled() {
         return;
     }
     if let Ok(handle) = crate::scheduler::scheduler_handle(engine) {
-        let _ = handle.send(SchedulerItem::LaneWaits { lane, completion });
+        let _ = handle.send(SchedulerItem::LaneWaits {
+            lane,
+            completion,
+            suspended,
+        });
     }
 }
 
@@ -315,10 +324,12 @@ enum SchedulerItem {
     /// ([`super::frame::FramePolicy::on_owner_away`]).
     OwnerAway(ProcessId),
     /// The lane's process waits on the output of the fire the completion
-    /// settles ([`super::frame::FramePolicy::on_lane_waits`]).
+    /// settles ([`super::frame::FramePolicy::on_lane_waits`]); `suspended`
+    /// where its whole guest waits, none of its tasks running on.
     LaneWaits {
         lane: ProcessId,
         completion: WorkItemCompletion,
+        suspended: bool,
     },
     FrameTruncate {
         lane: ProcessId,

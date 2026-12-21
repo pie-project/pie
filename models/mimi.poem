@@ -259,14 +259,13 @@ def mimi(c):
             "audio.decode",
         ])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # Voxel arms contiguously before token arms (one capture unit per axis).
         s.encoder(reading("audio.encode"))
-        s.downsample(reading("audio.downsample"))
-        s.upsample(reading("audio.upsample"))
-        s.decoder(reading("audio.decode"))
         s.enc_tf(reading("encode.transformer"))
+        s.downsample(reading("audio.downsample"))
         s.quantizer(reading("quantize.encode"), reading("quantize.decode"))
+        s.upsample(reading("audio.upsample"))
         s.dec_tf(reading("decode.transformer"))
+        s.decoder(reading("audio.decode"))
 
     def precisions(target):
         return {"dense": compute(target)}

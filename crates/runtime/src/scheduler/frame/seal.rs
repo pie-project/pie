@@ -332,7 +332,7 @@ impl FramePolicy {
                     !members.contains(lane_id)
                         && lane.awaited
                         && lane.frames.is_empty()
-                        && lane.waits_on.as_ref().is_some_and(|c| !c.is_settled())
+                        && lane.waits()
                 })
             {
                 stats

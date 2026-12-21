@@ -640,15 +640,22 @@ impl PendingOp {
     }
 
     /// Tells the scheduler that the process waits on this fire's output:
-    /// until it settles, its lane submits nothing, and no frame waits on it.
-    pub(crate) fn tell_awaited(&self) {
+    /// until it settles, its lane submits nothing, and no frame waits on it;
+    /// nor on its process's idle lanes, where its whole guest waits
+    /// (`suspended`).
+    pub(crate) fn tell_awaited(&self, suspended: bool) {
         match self {
             PendingOp::Fire(PendingFire {
                 completion,
                 engine,
                 lane: Some(lane),
                 ..
-            }) => crate::scheduler::worker::notify_lane_waits(*engine, *lane, completion.clone()),
+            }) => crate::scheduler::worker::notify_lane_waits(
+                *engine,
+                *lane,
+                completion.clone(),
+                suspended,
+            ),
             PendingOp::Fire(_) => {}
         }
     }

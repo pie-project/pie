@@ -118,10 +118,10 @@ struct LaneState {
     /// and a frame would wait for good on a lane that never submits (a
     /// verified beam's rescoring pipelines, closed mid-run).
     own_submit: bool,
-    /// The fire whose output its process waits on, having submitted
-    /// nothing since ([`FramePolicy::on_lane_waits`]): until that fire
-    /// settles the lane submits nothing, so no frame waits on it.
-    waits_on: Option<WorkItemCompletion>,
+    /// The fires whose output its process waits on, having submitted
+    /// nothing since ([`FramePolicy::on_lane_waits`]): until each settles the
+    /// lane submits nothing, so no frame waits on it.
+    waits_on: Vec<WorkItemCompletion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,17 +135,34 @@ enum GateVerdict {
 }
 
 impl LaneState {
+    /// Whether a fire its process waits on has not settled.
+    fn waits(&self) -> bool {
+        self.waits_on
+            .iter()
+            .any(|completion| !completion.is_settled())
+    }
+
+    /// Its process waits on `completion` too: kept beside the fires not
+    /// yet settled, so the wait holds while any of them is unsettled. A
+    /// fire told again (each pass of a read's loop tells it) is kept once.
+    fn waits_on(&mut self, completion: &WorkItemCompletion) {
+        self.waits_on.retain(|held| !held.is_settled());
+        if !self
+            .waits_on
+            .iter()
+            .any(|held| held.same_request(completion))
+        {
+            self.waits_on.push(completion.clone());
+        }
+    }
+
     /// Settlement is read here, at each plan: a lane whose awaited fire
     /// settled holds the frame again until it submits.
     fn gate_verdict(&self) -> GateVerdict {
         if !self.awaited || self.frames.front().is_some_and(PendingFrame::is_complete) {
             return GateVerdict::Satisfied;
         }
-        let waits = self
-            .waits_on
-            .as_ref()
-            .is_some_and(|completion| !completion.is_settled());
-        if waits && self.frames.is_empty() {
+        if self.waits() && self.frames.is_empty() {
             return GateVerdict::Waits;
         }
         GateVerdict::Blocking
@@ -626,7 +643,7 @@ impl FramePolicy {
             fired_this_boundary: true,
             prompting: false,
             own_submit: closed,
-            waits_on: None,
+            waits_on: Vec::new(),
         });
         if lane.owner.is_none() {
             lane.owner = owner;
@@ -637,7 +654,7 @@ impl FramePolicy {
             lane.own_submit = false;
         }
         self.sealed_past.remove(&stamp.lane);
-        lane.waits_on = None;
+        lane.waits_on.clear();
         let for_front_frame = lane
             .frames
             .front()
@@ -696,7 +713,7 @@ impl FramePolicy {
             fired_this_boundary: true,
             prompting: false,
             own_submit: false,
-            waits_on: None,
+            waits_on: Vec::new(),
         });
     }
 
@@ -1077,12 +1094,34 @@ impl FramePolicy {
     /// that fire's frame lands, so the frames sealed until then go without
     /// it. Its next submit ends the wait ([`Self::record_arrival`]), as the
     /// fire settling does.
-    pub fn on_lane_waits(&mut self, lane: ProcessId, completion: WorkItemCompletion) {
+    ///
+    /// Where its whole guest waits (`suspended`: no task of it runs on),
+    /// the process's other lanes with nothing queued wait with it: it
+    /// submits on none of them before the fire lands, so a frame awaiting
+    /// them would wait on this fire's own landing (a group of pictures whose
+    /// last pass is held for the group's next ones, the guest reading that
+    /// last pass first). Each comes back with its own next submit, or every
+    /// fire it waits on settling, as an outside wait's lanes do
+    /// ([`Self::on_owner_away`]). A guest whose other tasks run on (one
+    /// lane's read among a step's joined passes) may yet submit on them, so
+    /// only the waiting lane waits. Another process's lanes are not its to
+    /// answer for: they still hold.
+    pub fn on_lane_waits(
+        &mut self,
+        lane: ProcessId,
+        completion: WorkItemCompletion,
+        suspended: bool,
+    ) {
         if completion.is_settled() {
             return;
         }
-        if let Some(state) = self.lanes.get_mut(&lane) {
-            state.waits_on = Some(completion);
+        let owner = self.lanes.get(&lane).and_then(|state| state.owner);
+        for (id, state) in self.lanes.iter_mut() {
+            let idle_sibling =
+                suspended && owner.is_some() && state.owner == owner && state.frames.is_empty();
+            if *id == lane || idle_sibling {
+                state.waits_on(&completion);
+            }
         }
     }
 
