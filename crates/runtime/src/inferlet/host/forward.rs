@@ -86,6 +86,12 @@ pub(crate) fn validate_input_channel(
                 input.rows
             ))
         }
+        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Most(n)) if *rows > n) => {
+            Err(format!(
+                "input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                input.rows
+            ))
+        }
         (poem_ir::InputAxis::Row, [rows, w]) if *w == width && *rows > 0 => Ok((Some(*rows), None)),
         (poem_ir::InputAxis::Row, _) => Err(format!(
             "input `{name}` reads `[rows, {width}]`; this channel is {shape:?}"
@@ -2209,6 +2215,17 @@ mod tests {
         let refused = validate_input_channel(&latents, &[5, 5, 16], Dtype::F32)
             .expect_err("25 voxels is past the most the input serves");
         assert!(refused.contains("`latents`"), "{refused}");
+
+        // A row input's `most(n)`: up to `n` rows a lane.
+        let mut rows = input("rows", poem_ir::InputAxis::Row, 16, poem_ir::Dtype::Bf16);
+        rows.rows = Some(poem_ir::RowCount::Most(24));
+        assert_eq!(
+            validate_input_channel(&rows, &[24, 16], Dtype::F32),
+            Ok((Some(24), None))
+        );
+        let refused = validate_input_channel(&rows, &[25, 16], Dtype::F32)
+            .expect_err("25 rows is past the most the input serves");
+        assert!(refused.contains("`rows`"), "{refused}");
     }
 
     /// A voxel lane carries its clips' patches, padded or extended as its

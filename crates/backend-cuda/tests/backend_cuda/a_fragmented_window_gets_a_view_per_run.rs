@@ -21,6 +21,7 @@ fn budget() -> Budget {
         ],
         max_adapters: 8,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: 0,
     }
 }
 

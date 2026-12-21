@@ -834,6 +834,7 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 

@@ -290,13 +290,14 @@ pub(crate) fn fault(fault: Fault) -> Error {
 
 const DEFAULT_STATE_SLOTS: u32 = 256;
 
-fn bake_budgets(budgets: &LoadBudgets) -> Budget {
+fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
     Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 
@@ -610,13 +611,14 @@ impl Engine for Xla {
             budgets.max_lanes,
         );
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
+        let budget = bake_budgets(&budgets, &trace);
         let shell = Shell::load_with(
             Boot {
                 patches,
                 trace,
                 contract: &contract,
                 checkpoint: &path,
-                budget: bake_budgets(&budgets),
+                budget: budget.clone(),
                 page_size: budgets.page_size,
                 context: budgets.max_context,
                 slots,
@@ -716,13 +718,11 @@ impl Engine for Xla {
                 max_context: paging.context(),
                 prefill_rows: 0,
                 prefill_lanes: shell.prefill_lanes(),
-                max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(&bake_budgets(
-                    &budgets,
-                )))
-                .unwrap_or(u32::MAX),
+                max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(&budget))
+                    .unwrap_or(u32::MAX),
                 max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
                     shell.trace(),
-                    &bake_budgets(&budgets),
+                    &budget,
                 ))
                 .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
