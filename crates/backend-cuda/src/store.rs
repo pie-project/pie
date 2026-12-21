@@ -1656,10 +1656,14 @@ impl Pools {
         // Each record seated and backed first; the ids are read after, the
         // shape borrowed, a buffer of slots reused lane to lane.
         let mut record = Vec::new();
-        for &key in keys.iter().filter(|&&key| key >= 0) {
-            self.state_row(key as u32)?;
-            self.record_into(key as u32, &mut record)?;
-            self.seat_record(&record)?;
+        let mut held = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let row = key >= 0 && self.state_row(key as u32)?;
+            held.push(row);
+            if row {
+                self.record_into(key as u32, &mut record)?;
+                self.seat_record(&record)?;
+            }
         }
         let rings = self.ring_pieces() as usize;
         let fixed = self.fixed()?;
@@ -1673,7 +1677,9 @@ impl Pools {
         // A table's block is `rows` lanes long: where it starts.
         let block = if single { 0 } else { rows };
         for (lane, &key) in keys.iter().enumerate() {
-            if key < 0 {
+            // A lane of no record (an unset entry, or the null record)
+            // keeps its ids unset: it reads and writes no state.
+            if !held[lane] {
                 continue;
             }
             self.record_into(key as u32, &mut record)?;
@@ -1996,9 +2002,10 @@ impl Pools {
 
     /// Whether the load keeps a recurrent record for state slot `slot`;
     /// refused past the slots it seats, where lanes do not name slot refs.
+    /// Where they do, the null record (ref 0) is none: no lane's state.
     fn state_row(&self, slot: u32) -> Result<bool> {
         if self.chunks.by_refs() {
-            return Ok(self.has_record());
+            return Ok(ref_row(self.has_record(), slot));
         }
         slab_row(self.has_record(), self.paging.slots, slot)
     }
@@ -2563,6 +2570,14 @@ fn windows_mapped() -> bool {
     }
 }
 
+/// Whether slot ref `slot` names a recurrent record of a load that keeps
+/// them (`has_record`): every ref but the null record's, ref 0, which lies
+/// in the null chunk ([`engine::chunk::Reserved::Null`]) and holds no
+/// lane's state: a lane stated to carry none reads and writes nothing.
+fn ref_row(has_record: bool, slot: u32) -> bool {
+    has_record && slot != 0
+}
+
 /// Whether a slab holds a row for the seat. The runtime seats a kv-only
 /// model with no ceiling, so the slot count only binds a model with a slab.
 fn slab_row(has_state: bool, slots: u32, slot: u32) -> Result<bool> {
@@ -2740,6 +2755,17 @@ mod tests {
         a_slot_copy_names_the_guest_shapes();
         stated_tokens_are_exactly_their_pages_beside_the_other_shapes();
         stated_tokens_are_backed_whole_at_every_seat_count();
+        the_null_record_holds_no_state();
+    }
+
+    // Wan's VAE keeps its frame caches as recurrent state: its `schedule`
+    // and `text` lanes, stated to carry none, name the null record (ref 0),
+    // and their fire seated it as a record in the null chunk, which no
+    // record may lie in.
+    fn the_null_record_holds_no_state() {
+        assert!(!ref_row(true, 0), "the null record");
+        assert!(ref_row(true, 7), "a lane's record");
+        assert!(!ref_row(false, 7), "a load of no records");
     }
 
     // The claim is what backing the stated chunks grows the range by, and
