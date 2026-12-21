@@ -112,7 +112,9 @@ def map_head(dim, inter, hd, eps):
     def forward(s, y, segs):
         probe_rows = (fill_like(y, 0.0) + s.probe).cast(y.dtype)
         a = ops.attn.dense(s.q(probe_rows), s.k(y), s.v(y), segs, hd, sm_scale)
-        h = residual_add(s.o(a), probe_rows)
+        # The release's residual is the attention's output, the probe not
+        # added back.
+        h = s.o(a)
         return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln(h)))), h)
 
     return module(s, forward)
@@ -202,6 +204,7 @@ def siglip2(c, layers = None):
         "image": {
             "resize": {"height": c.image_size, "width": c.image_size},
             "filter": c.resample,
+            "patch": c.patch,
         },
     }
 
