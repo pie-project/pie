@@ -309,3 +309,16 @@ pub struct LoadFacts {
     #[serde(default)]
     pub pool_high_water_bytes: u64,
 }
+
+/// Refuses, by the op's name, a program that computes in f16 (`dtype.f16`
+/// compute, `poem_ir::Trace::computes_f16`) on an engine `kind` with no f16
+/// kernels: its rows are never read at another width.
+pub fn refuse_f16_compute(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    match trace.computes_f16() {
+        Some(op) => Err(crate::Error::Load(format!(
+            "the {kind} engine has no f16 compute and `{op}` lands f16 rows; a program \
+             computing in f16 runs on the cuda, rocm or cpu engine"
+        ))),
+        None => Ok(()),
+    }
+}

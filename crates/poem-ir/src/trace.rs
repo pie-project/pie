@@ -413,6 +413,31 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// The first op that computes in f16 (lands an f16 value), by name: a
+    /// program stating `dtype.f16` compute, which an engine with no f16
+    /// kernels refuses by that name at load rather than reading the rows at
+    /// another width.
+    #[must_use]
+    pub fn computes_f16(&self) -> Option<&'static str> {
+        use crate::Operands;
+        let mut outs = Vec::new();
+        self.nodes.iter().find_map(|node| {
+            outs.clear();
+            node.op.outputs(&mut outs);
+            outs.iter()
+                .any(|v| {
+                    matches!(
+                        self.values.get(v.0 as usize).map(|d| &d.ty),
+                        Some(crate::Ty::Tensor {
+                            dtype: Dtype::F16,
+                            ..
+                        })
+                    )
+                })
+                .then(|| node.op.name())
+        })
+    }
+
     /// How many patch rows fold into one row a tower hands the trunk: the
     /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
     /// after another on a path, each `side * side`. Merges side by side
