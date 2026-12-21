@@ -52,8 +52,7 @@ pub fn plan_with_order(
             .collect();
         let mut fine = region::coalesce_breaking(trace, &classes, &every)?;
         region::hoist(trace, &mut fine)?;
-        let (_, fine_units_of) =
-            unit::partition(trace, &fine).map_err(|why| unit::name_cycle(trace, why))?;
+        let (_, fine_units_of) = unit::partition(trace, &fine);
         lowering::lower(trace, &mut fine, &classes, budget, profile);
         Some(stream::dag_lanes(trace, &mut fine, &fine_units_of, profile))
     } else {
@@ -67,8 +66,7 @@ pub fn plan_with_order(
 
     region::hoist(trace, &mut regions)?;
 
-    let (units, units_of) =
-        unit::partition(trace, &regions).map_err(|why| unit::name_cycle(trace, why))?;
+    let (units, units_of) = unit::partition(trace, &regions);
 
     lowering::lower(trace, &mut regions, &classes, budget, profile);
 

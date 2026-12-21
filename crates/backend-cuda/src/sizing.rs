@@ -3,7 +3,11 @@
 //! standing still, and holds for arming what that walk says arming will
 //! take. The device layer's commits and spans answer it here.
 
-pub use crate::kernels_cuda::sizing::{Footprint, active, begin, end, fire_rows, stands_in};
+pub use crate::kernels_cuda::sizing::{Footprint, active, begin, end, stands_in};
+// The fire row counts a walk asks the cuBLASLt legs at: ROCm's walk scans
+// no row counts, so states none.
+#[cfg(not(feature = "rocm"))]
+pub use crate::kernels_cuda::sizing::fire_rows;
 
 /// The base an unbacked span is named by in a walk: never dereferenced.
 pub const STAND_IN: u64 = crate::kernels_cuda::sizing::STAND_IN as u64;

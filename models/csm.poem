@@ -257,14 +257,13 @@ def mimi_codec(c):
     )
 
     def forward(s, enc_arm, enc_tf_arm, down_arm, q_enc_arm, q_dec_arm, up_arm, dec_tf_arm, dec_arm):
-        # State voxel arms contiguously before token arms (one capture unit per axis).
         s.encoder(enc_arm)
-        s.downsample(down_arm)
-        s.upsample(up_arm)
-        s.decoder(dec_arm)
         s.enc_tf(enc_tf_arm)
+        s.downsample(down_arm)
         s.quantizer(q_enc_arm, q_dec_arm)
+        s.upsample(up_arm)
         s.dec_tf(dec_tf_arm)
+        s.decoder(dec_arm)
 
     return module(s, forward)
 
@@ -330,18 +329,6 @@ def csm(c, kv_dt = None):
         ])
         reading = lambda name: inputs.on(fact.switch("reading", name))
 
-        # Codec runs first so all voxel arms precede token arms in one capture unit per axis.
-        s.codec(
-            reading("codec.encode"),
-            reading("codec.enc_tf"),
-            reading("codec.downsample"),
-            reading("codec.quantize_enc"),
-            reading("codec.quantize_dec"),
-            reading("codec.upsample"),
-            reading("codec.dec_tf"),
-            reading("codec.decode"),
-        )
-
         # Backbone: sum text token embedding + weighted 32-codebook audio frame,
         # predict codebook 0 logits and export backbone hidden state for depth.
         # A frame's row is its codes alone: its token is the text's zero row,
@@ -367,6 +354,17 @@ def csm(c, kv_dt = None):
         dlogits = ops.linear.indexed_matmul(dy, s.books_head, head, 1)
         dlogits = ops.gather.rows(dlogits, depth_arm.readout_rows())
         output("depth_logits", dlogits)
+
+        s.codec(
+            reading("codec.encode"),
+            reading("codec.enc_tf"),
+            reading("codec.downsample"),
+            reading("codec.quantize_enc"),
+            reading("codec.quantize_dec"),
+            reading("codec.upsample"),
+            reading("codec.dec_tf"),
+            reading("codec.decode"),
+        )
 
     return program(s, forward)
 

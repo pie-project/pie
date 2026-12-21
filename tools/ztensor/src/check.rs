@@ -245,7 +245,8 @@ fn entry_serves(
     let served = runtime::catalog::serve_program(arch, path, Some(platform), &[])
         .map_err(|why| anyhow::anyhow!("{}", why.0))?;
     runtime::catalog::clear_program();
-    let source = runtime::engine::load::open_source(path)?;
+    let source =
+        runtime::engine::load::open_source(path, served.program().program.checkpoint_files())?;
     served
         .contract(&source, platform)
         .map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -312,7 +313,7 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };
-    let opened = runtime::engine::load::open_source(dir)
+    let opened = runtime::engine::load::open_source(dir, None)
         .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
     // A model entry reads it as it is stored, or several alike: one is then
     // the import's to name (`--arch`).

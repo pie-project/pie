@@ -80,6 +80,173 @@ fn recorded(what: impl FnOnce() -> String) -> bool {
     })
 }
 
+/// `expr` with each tensor it reads that its source keeps permuted
+/// (`ztensor::vocab::LAID`: a torch file's transposed view, its bytes in its
+/// storage's order under its own shape) laid back: read as the stored
+/// tensor its bytes are and permuted to its own shape's order, so a read of
+/// it is always in that order.
+fn laid_back(expr: Expr, src: &ztensor::Source) -> Result<Expr, Error> {
+    let mut refused = None;
+    let expr = expr
+        .map_children(|child| {
+            Ok(laid_back(child, src).unwrap_or_else(|why| {
+                refused.get_or_insert(why);
+                Expr::src("")
+            }))
+        })
+        .expect("laying a read back refuses through `refused`");
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    let Expr::Src(name) = &expr else {
+        return Ok(expr);
+    };
+    let name = name.clone();
+    let Some(tensor) = src.get(&name) else {
+        return Ok(expr);
+    };
+    let shape: Vec<i64> = tensor.shape().iter().map(|&d| d as i64).collect();
+    let stated = ztensor::vocab::laid_in(tensor.attributes(), shape.len()).map_err(|why| {
+        Error::Illegible {
+            name: name.clone(),
+            detail: format!("`{name}`, a tensor of dims {shape:?}: {why}"),
+        }
+    })?;
+    let (Some(order), Ok(encoding)) = (stated, checkpoint::file::encoding_of(&tensor)) else {
+        return Ok(expr);
+    };
+    // its bytes are the stored tensor, its dims in `order`; laid back by
+    // the permutation that puts each dim where its shape names it
+    let stored: Vec<i64> = order.iter().map(|&d| shape[d]).collect();
+    let axes: Vec<u32> = (0..shape.len())
+        .map(|d| order.iter().position(|&o| o == d).unwrap_or(d) as u32)
+        .collect();
+    let read = if stored == shape {
+        expr
+    } else {
+        expr.transmute(TensorType::new(stored.clone(), encoding.clone()))
+    };
+    permuted(&read, stored, axes, &encoding, &[]).map_err(|why| Error::Illegible {
+        name: name.clone(),
+        detail: format!("laid back from its storage order {order:?}: {why}"),
+    })
+}
+
+/// The values of a `shape` tensor `x` of `encoding` with its axes put in the
+/// order `axes` (`y[i0, i1, ..] = x[.., i_k at axes[k], ..]`), the output
+/// axes in `flip` run backwards: a large dense matrix transpose a repack,
+/// any other one gather over the whole tensor.
+pub(crate) fn permuted(
+    x: &Expr,
+    shape: Vec<i64>,
+    axes: Vec<u32>,
+    encoding: &Encoding,
+    flip: &[u32],
+) -> anyhow::Result<Expr> {
+    let rank = shape.len();
+    let mut seen = vec![false; rank];
+    for &a in &axes {
+        let a = a as usize;
+        anyhow::ensure!(
+            axes.len() == rank && a < rank && !std::mem::replace(&mut seen[a], true),
+            "{axes:?} is not an order of {rank} axes"
+        );
+    }
+    let mut strides = vec![1i64; rank];
+    for k in (0..rank.saturating_sub(1)).rev() {
+        strides[k] = strides[k + 1] * shape[k + 1];
+    }
+    let out: Vec<i64> = axes.iter().map(|&a| shape[a as usize]).collect();
+    // Fast O(1)-AST path for memory-order-preserving axis shuffles (e.g.
+    // `[C, 3, 3, 1]` -> `[C, 1, 3, 3]`): only size-1 axes move, no flip.
+    if flip.is_empty() {
+        let non_unit_order = axes.iter().map(|&a| a as usize).filter(|&a| shape[a] > 1);
+        let is_identity = non_unit_order
+            .clone()
+            .zip(non_unit_order.skip(1))
+            .all(|(a, b)| a < b);
+        if is_identity {
+            if out == shape {
+                return Ok(x.clone());
+            }
+            return Ok(x.clone().transmute(TensorType::new(out, encoding.clone())));
+        }
+    }
+    let total: i64 = shape.iter().product();
+    // Fast O(1)-AST path for a large transpose of two runs of axes (the
+    // size-1 ones anywhere: `[R, C] -> [C, R]`, `[1, R, C] -> [1, C, R]`,
+    // `[A, B, C] -> [B, C, A]`) on dense raw encodings: one
+    // `RepackLayout::Transposed` of the `[rows, cols]` the two runs make,
+    // not a `R * C` element-index gather table. Small ones stay a byte-run
+    // `Gather`, so raw HF checkpoints boot directly without an offline
+    // `.zt` repack.
+    if flip.is_empty() && matches!(encoding, Encoding::Raw(_)) && total > 1_048_576 {
+        let moved: Vec<usize> = (axes.iter().map(|&a| a as usize))
+            .filter(|&a| shape[a] > 1)
+            .collect();
+        if let Some((rows, cols)) = two_runs(&shape, &moved) {
+            let as_shape = |e: Expr, from: &[i64], to: Vec<i64>| {
+                if from == to.as_slice() {
+                    e
+                } else {
+                    e.transmute(TensorType::new(to, encoding.clone()))
+                }
+            };
+            let matrix = as_shape(x.clone(), &shape, vec![rows, cols]).repack(
+                RepackLayout::Transposed,
+                TensorType::new(vec![cols, rows], encoding.clone()),
+            );
+            return Ok(as_shape(matrix, &[cols, rows], out));
+        }
+    }
+    let mut indices = Vec::with_capacity(usize::try_from(total)?);
+    let mut at = vec![0i64; rank];
+    for _ in 0..total {
+        indices.push(
+            at.iter()
+                .zip(&axes)
+                .enumerate()
+                .map(|(k, (&i, &a))| {
+                    let i = if flip.contains(&(k as u32)) {
+                        out[k] - 1 - i
+                    } else {
+                        i
+                    };
+                    i * strides[a as usize]
+                })
+                .sum(),
+        );
+        for k in (0..rank).rev() {
+            at[k] += 1;
+            if at[k] < out[k] {
+                break;
+            }
+            at[k] = 0;
+        }
+    }
+    let flat = x
+        .clone()
+        .transmute(TensorType::new(vec![total], encoding.clone()));
+    Ok(flat
+        .gather(0, indices)
+        .transmute(TensorType::new(out, encoding.clone())))
+}
+
+/// Where the non-unit axes `moved` (in their output order) are the input's
+/// non-unit axes as two runs swapped (`[k.., ..k]` of them, both runs
+/// non-empty): the `[rows, cols]` the input's runs make.
+fn two_runs(shape: &[i64], moved: &[usize]) -> Option<(i64, i64)> {
+    let mut held: Vec<usize> = moved.to_vec();
+    held.sort_unstable();
+    let k = moved.iter().position(|&a| a == held[0])?;
+    if k == 0 || moved[k..].iter().chain(&moved[..k]).ne(held.iter()) {
+        return None;
+    }
+    let rows: i64 = moved[k..].iter().map(|&a| shape[a]).product();
+    let cols: i64 = moved[..k].iter().map(|&a| shape[a]).product();
+    Some((rows, cols))
+}
+
 pub struct Builder<'a> {
     src: &'a ztensor::Source,
     tp: u32,
@@ -483,8 +650,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    #[must_use]
-    pub fn build(self) -> ModelContract {
+    /// # Errors
+    ///
+    /// A tensor read whose checkpoint states a storage order that is no
+    /// order of its dims, refused by name.
+    pub fn build(self) -> Result<ModelContract, Error> {
         // The factors each release FP8 plane a cast reads is scaled by, as
         // its format states them.
         let read: std::collections::BTreeSet<&str> =
@@ -493,12 +663,19 @@ impl<'a> Builder<'a> {
             .into_iter()
             .filter(|(codes, _)| read.contains(codes.as_str()))
             .collect();
-        ModelContract {
+        let src = self.src;
+        let tensors = (self.tensors.into_iter())
+            .map(|mut t| {
+                t.expr = laid_back(t.expr, src)?;
+                Ok(t)
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(ModelContract {
             alignment: ALIGNMENT,
-            tensors: self.tensors,
+            tensors,
             groups: Vec::new(),
             factors,
-        }
+        })
     }
 
     fn whole_checkpoint(&self, w: &Weight) -> Result<(), Error> {
@@ -555,7 +732,7 @@ pub fn own_contract(
             }
         }
     }
-    Ok(b.build())
+    b.build()
 }
 
 /// Each joined `[gate | up]` weight `interleaved` names stored with its

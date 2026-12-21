@@ -486,15 +486,21 @@ def _hip_block(width):
 
 # 1. fused.rmsnorm
 def _rocm_rmsnorm_bf16(call, dev):
-    w = call.cols("x")
     hd = call.attr("head_dim")
-    head_dim = w if hd == None else hd
-    if head_dim <= 0 or w % head_dim != 0:
+    head_dim = call.cols("x") if hd == None else hd
+    if head_dim <= 0 or call.cols("x") % head_dim != 0:
         return None
-    heads = w // head_dim
     plus_one = 1 if call.attr("plus_one", False) else 0
     has_w = 1 if call.has("weight") else 0
     w_width = call.cols("weight") if has_w else head_dim
+    # A row of routed rows (`TokensTimes(k)`) is a token's `k` routes side by
+    # side: its heads run over all of them, a weight wider than a head
+    # spanning one route only.
+    fan = call.fan
+    if fan > 1 and has_w and w_width != head_dim:
+        return None
+    w = call.cols("x") * fan
+    heads = w // head_dim
     w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
     eps = call.attr("eps", 1e-5)
     return launch(

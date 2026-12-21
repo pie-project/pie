@@ -22,13 +22,10 @@ const GROUP: u32 = 256;
 /// A weight read a column (`w_stride` 1).
 const DENSE: u32 = 1;
 
-/// The element the window's first row starts at in `x`'s rows, bound
-/// whole: what the kernels read from the fire block.
-fn first(op: &'static str, window: RowSpan, x: Tensor) -> Result<u32, Error> {
-    window
-        .row0
-        .checked_mul(x.width)
-        .ok_or_else(|| refuse(op, "the window's first row is past an element index"))
+/// The window's first row in `x`'s rows, bound whole: what the kernels read
+/// from the fire block, as every windowed kernel does.
+fn first(window: RowSpan) -> u32 {
+    window.row0
 }
 
 fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<Grid, Error> {
@@ -82,7 +79,8 @@ fn rms(
             w_stride.arg(),
             u32::from(plus_one).arg(),
             1.0f32.arg(),
-            first(OP, window, x)?.arg(),
+            (x.width / axis).arg(),
+            first(window).arg(),
         ],
     )
 }
@@ -184,7 +182,7 @@ pub fn rmsnorm_grouped_plus_one(
             1u32.arg(),
             1.0f32.arg(),
             stated(OP, groups)?.arg(),
-            first(OP, window, x)?.arg(),
+            first(window).arg(),
         ],
     )
 }
@@ -208,7 +206,8 @@ pub fn rmsnorm_no_scale(
             y.arg_mut(),
             eps.arg(),
             stated(OP, head_dim)?.arg(),
-            first(OP, window, x)?.arg(),
+            (x.width / head_dim).arg(),
+            first(window).arg(),
         ],
     )
 }
@@ -249,7 +248,7 @@ fn gated(
         .checked_mul(rows)
         .and_then(|g| g.checked_mul(GROUP))
         .ok_or_else(|| refuse(op, "the grid will not launch"))?;
-    let first = first(op, span, x)?;
+    let first = first(span);
     ctx.fire(
         Fire::at(NORM, entry).apply(Grid::of([groups, 1, 1], [GROUP, 1, 1])),
         &[
@@ -259,6 +258,7 @@ fn gated(
             y.arg_mut(),
             eps.arg(),
             stated(op, vd)?.arg(),
+            (x.width / vd).arg(),
             first.arg(),
         ],
     )
@@ -365,7 +365,7 @@ pub fn layernorm(
             y.arg_mut(),
             eps.arg(),
             stated(OP, x.width)?.arg(),
-            first(OP, window, x)?.arg(),
+            first(window).arg(),
         ],
     )
 }
@@ -390,7 +390,7 @@ pub fn layernorm_no_scale(
             y.arg_mut(),
             eps.arg(),
             stated(OP, x.width)?.arg(),
-            first(OP, window, x)?.arg(),
+            first(window).arg(),
         ],
     )
 }

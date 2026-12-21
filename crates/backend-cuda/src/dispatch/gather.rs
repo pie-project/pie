@@ -398,6 +398,9 @@ impl Run<'_> {
                     *vocab,
                     &mut self.tensor(*y),
                 ),
+                // A ROCm build holds no PTQ1_0 bank as stored
+                // (`UNREAD_STORED`): its tables come widened.
+                #[cfg(not(feature = "rocm"))]
                 None if self.tensor(*table).dtype == poem_ir::Dtype::Ptq1_0 => {
                     crate::kernels_cuda::gather::embed_ptq1_0(
                         self.ctx(),

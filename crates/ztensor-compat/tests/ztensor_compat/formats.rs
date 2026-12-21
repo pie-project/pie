@@ -302,6 +302,130 @@ mod pt {
         state_dict_roundtrip();
     }
 
+    /// A tensor saved as it lies transposed (`x.t()`, strides `[1, 2]` over
+    /// shape `[2, 3]`) keeps its own shape and states the order its storage
+    /// lays its dims in (`vocab::LAID`), its bytes where they lie, for its
+    /// reader to lay back; one whose strides lay no order densely (a
+    /// broadcast's `0`) is refused.
+    #[test]
+    fn a_permuted_tensor_states_how_it_lies() {
+        let stored = f32s(&[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        let path = write_pt("permuted.pt", &state_dict_pickle(&[2, 3], &[1, 2]), &stored);
+        let pt = ztensor_compat::open(&path).unwrap();
+        let obj = pt.tensor("w").unwrap();
+        assert_eq!(obj.shape().to_vec(), vec![2, 3]);
+        assert_eq!(
+            ztensor::vocab::laid_in(obj.attributes(), 2).unwrap(),
+            Some(vec![1, 0])
+        );
+        assert_eq!(obj.bytes().unwrap().into_owned(), stored);
+        let plain = write_pt("plain.pt", &state_dict_pickle(&[2, 3], &[3, 1]), &stored);
+        let plain = ztensor_compat::open(&plain).unwrap();
+        assert_eq!(
+            ztensor::vocab::laid_in(plain.tensor("w").unwrap().attributes(), 2).unwrap(),
+            None
+        );
+
+        let path = write_pt(
+            "broadcast.pt",
+            &state_dict_pickle(&[2, 2], &[0, 1]),
+            &stored,
+        );
+        let Err(why) = ztensor_compat::open(&path) else {
+            panic!("a broadcast is refused");
+        };
+        assert!(why.to_string().contains("not dense"), "{why}");
+    }
+
+    /// A tensor handed to a global the reader does not rebuild (here
+    /// `os.system`) is refused, the global named; the reader runs no code.
+    #[test]
+    fn a_tensor_read_through_a_foreign_global_is_refused_by_name() {
+        let plain = state_dict_pickle(&[2, 2], &[2, 1]);
+        let (head, tail) = plain.split_at(plain.len() - 2);
+        let mut p = head[..6].to_vec();
+        p.extend(b"cos\nsystem\n(");
+        p.extend(&head[6..]);
+        p.extend(b"tR");
+        p.extend(tail);
+        let path = write_pt("foreign.pt", &p, &f32s(&[1.0, 2.0, 3.0, 4.0]));
+        let Err(why) = ztensor_compat::open(&path) else {
+            panic!("a tensor read through `os.system` is refused");
+        };
+        assert!(why.to_string().contains("`os.system`"), "{why}");
+    }
+
+    /// The pickle of `{"w": <tensor>}` cut about its tensor: what comes
+    /// before it (its protocol, its dict, its key), the tensor, what after.
+    fn about_a_tensor() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let plain = state_dict_pickle(&[2, 2], &[2, 1]);
+        let (head, rest) = plain.split_at(6);
+        let (tensor, tail) = rest.split_at(rest.len() - 2);
+        (head.to_vec(), tensor.to_vec(), tail.to_vec())
+    }
+
+    fn refused(name: &str, pickle: &[u8]) -> String {
+        let path = write_pt(name, pickle, &f32s(&[1.0, 2.0, 3.0, 4.0]));
+        let Err(why) = ztensor_compat::open(&path) else {
+            panic!("{name}: a tensor set where no container keeps it is refused");
+        };
+        why.to_string()
+    }
+
+    /// A tensor set into a value this reader does not rebuild as a container
+    /// (a foreign global's, by SETITEM or APPEND; a list's state by BUILD)
+    /// is refused, not dropped.
+    #[test]
+    fn a_tensor_set_where_no_container_keeps_it_is_refused() {
+        let (head, tensor, tail) = about_a_tensor();
+        let foreign = || [head.clone(), b"cos\nsystem\n)R".to_vec()].concat();
+        let setitem = [
+            foreign(),
+            vec![0x8c, 0x01, b'x'],
+            tensor.clone(),
+            b"s".to_vec(),
+            tail.clone(),
+        ];
+        let why = refused("setitem.pt", &setitem.concat());
+        assert!(why.contains("`os.system`"), "{why}");
+        let append = [foreign(), tensor.clone(), b"a".to_vec(), tail.clone()];
+        let why = refused("append.pt", &append.concat());
+        assert!(why.contains("`os.system`"), "{why}");
+        let build = [
+            head.clone(),
+            b"]".to_vec(),
+            tensor.clone(),
+            b"b".to_vec(),
+            tail.clone(),
+        ];
+        let why = refused("build.pt", &build.concat());
+        assert!(why.contains("set into"), "{why}");
+    }
+
+    /// A tensor saved twice (a tied weight: its second mention a memo read)
+    /// reads under both names.
+    #[test]
+    fn a_shared_tensor_reads_where_it_is_read_again() {
+        let (head, tensor, _) = about_a_tensor();
+        let pickle = [
+            head,
+            tensor,
+            b"q\x00s".to_vec(),
+            vec![0x8c, 0x01, b'v'],
+            b"h\x00s.".to_vec(),
+        ];
+        let data = f32s(&[1.0, 2.0, 3.0, 4.0]);
+        let path = write_pt("tied.pt", &pickle.concat(), &data);
+        let pt = ztensor_compat::open(&path).unwrap();
+        for name in ["w", "v"] {
+            assert_eq!(
+                pt.tensor(name).unwrap().bytes().unwrap().into_owned(),
+                data,
+                "{name}"
+            );
+        }
+    }
+
     fn state_dict_roundtrip() {
         let data = f32s(&[1.0, 2.0, 3.0, 4.0]);
         let path = write_pt("basic.pt", &state_dict_pickle(&[2, 2], &[2, 1]), &data);
