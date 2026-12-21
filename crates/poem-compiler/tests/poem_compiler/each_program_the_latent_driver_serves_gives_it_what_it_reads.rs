@@ -396,3 +396,20 @@ fn each_video_decoder_reads_the_streams_its_meta_appends() {
         }
     }
 }
+
+/// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
+/// model states it (`text.pad`), never left unstated.
+#[test]
+fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
+    for entry in [
+        "flux2(size=dev).poem",
+        "flux2(size=klein_4b).poem",
+        "flux2(size=klein_9b).poem",
+    ] {
+        assert_eq!(
+            meta(&opened(entry))["text"],
+            serde_json::json!({"max_tokens": 512, "pad": {"multiple": 512}}),
+            "{entry}"
+        );
+    }
+}
