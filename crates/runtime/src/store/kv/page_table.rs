@@ -994,7 +994,7 @@ impl KvPageTable {
             .collect();
         let run = self.sealed_run(&keys?, true);
         let &last = run.last().filter(|_| run.len() as u64 == pages)?;
-        let terminal = self.graft_after(last);
+        let terminal = self.node_ending_at(last);
         Some(KeptPath { terminal, pages })
     }
 
@@ -1127,7 +1127,7 @@ impl KvPageTable {
 
     /// The node whose path ends at `at`: its owner where `at` is the
     /// owner's last page, else a selection of the owner up to it.
-    fn graft_after(&mut self, at: TriePageLocation) -> NodeId {
+    fn node_ending_at(&mut self, at: TriePageLocation) -> NodeId {
         let pages = match &self.nodes.get(at.node).expect("live node").pages {
             Pages::Owned { backings, .. } => backings.len() as u64,
             Pages::ParentSelection { .. } => unreachable!("a run names owned pages"),
@@ -1151,7 +1151,7 @@ impl KvPageTable {
         page_hashes: Vec<Hash256>,
     ) -> NodeId {
         self.rev += 1;
-        let parent = after.map(|at| self.graft_after(at));
+        let parent = after.map(|at| self.node_ending_at(at));
         let first = page_hashes.first().copied();
         let node = self.nodes.insert(KvTrieNode {
             parent,

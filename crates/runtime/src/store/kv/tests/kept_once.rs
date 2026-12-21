@@ -1,5 +1,5 @@
-//! Equal content is kept once: repeating the same loads and writes ends where
-//! the first did.
+//! Repeating the same loads and writes keeps nothing new: each round ends
+//! where the first did.
 
 use super::*;
 
