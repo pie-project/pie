@@ -256,6 +256,77 @@ pub fn groups(own: &str) -> (Option<&str>, Option<&str>) {
     (v2, v1)
 }
 
+/// What the memory cgroup a process runs in has counted: its OOM kills, its
+/// limit and its peak charge, each where it states one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    pub oom_kills: Option<u64>,
+    pub limit: Option<u64>,
+    pub peak: Option<u64>,
+}
+
+/// What this process's memory cgroup has counted now ([`counted_of`]).
+#[must_use]
+pub fn counted() -> Counted {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        counted_of(&own, Path::new(CGROUP_ROOT), |path| {
+            std::fs::read_to_string(path).ok()
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    Counted::default()
+}
+
+/// What the memory cgroup of the process whose `/proc/self/cgroup` reads
+/// `own` has counted, its files read through `read` under `root`: the v2
+/// group's `memory.events` (`oom_kill`), `memory.max` and `memory.peak`,
+/// else the v1 memory controller's `memory.oom_control` (`oom_kill`),
+/// `memory.limit_in_bytes` and `memory.max_usage_in_bytes`, each read in the
+/// nearest group up its path that states it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn counted_of(own: &str, root: &Path, read: impl Fn(&Path) -> Option<String>) -> Counted {
+    let (v2, v1) = groups(own);
+    // the nearest group up `path` under `base` stating `file`
+    let nearest = |base: &Path, path: &str, file: &str| {
+        let mut dir = base.join(path.trim().trim_start_matches('/'));
+        loop {
+            if let Some(text) = read(&dir.join(file)) {
+                return Some(text);
+            }
+            if dir.as_path() == base || !dir.starts_with(base) || !dir.pop() {
+                return None;
+            }
+        }
+    };
+    let oom_kills = |text: String| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse::<u64>().ok())
+    };
+    let bytes = |text: String| text.trim().parse::<u64>().ok();
+    if let Some(path) = v2
+        && let Some(events) = nearest(root, path, "memory.events")
+    {
+        return Counted {
+            oom_kills: oom_kills(events),
+            limit: nearest(root, path, "memory.max").and_then(bytes),
+            peak: nearest(root, path, "memory.peak").and_then(bytes),
+        };
+    }
+    let Some(path) = v1 else {
+        return Counted::default();
+    };
+    let base = root.join(V1.mount);
+    Counted {
+        oom_kills: nearest(&base, path, "memory.oom_control").and_then(oom_kills),
+        limit: nearest(&base, path, "memory.limit_in_bytes")
+            .and_then(bytes)
+            .filter(|&limit| limit < V1_UNLIMITED),
+        peak: nearest(&base, path, "memory.max_usage_in_bytes").and_then(bytes),
+    }
+}
+
 /// What the group at `dir` leaves, and the group as read: `None` where it
 /// states no limit.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -444,6 +515,52 @@ mod tests {
             ),
         ];
         assert_eq!(read(Some(own), &unset).unwrap().bytes(), HOST);
+    }
+
+    #[test]
+    fn a_cgroup_s_oom_kills_are_read_v2_or_v1() {
+        let files = |texts: &'static [(&'static str, &'static str)]| {
+            move |path: &Path| {
+                texts
+                    .iter()
+                    .find(|(p, _)| Path::new(p) == path)
+                    .map(|(_, t)| (*t).to_string())
+            }
+        };
+        let root = Path::new("/cg");
+        let v2 = counted_of(
+            "0::/a/b\n",
+            root,
+            files(&[
+                ("/cg/a/b/memory.events", "low 0\nmax 3\noom 1\noom_kill 1\n"),
+                ("/cg/a/memory.max", "1073741824\n"),
+                ("/cg/a/b/memory.peak", "1000\n"),
+            ]),
+        );
+        assert_eq!(
+            v2,
+            Counted {
+                oom_kills: Some(1),
+                limit: Some(GIB),
+                peak: Some(1000)
+            }
+        );
+        // a container's v1 group: the mount's root is its own
+        let v1 = counted_of(
+            "3:memory:/docker/0481\n0::/docker/0481\n",
+            root,
+            files(&[
+                (
+                    "/cg/memory/memory.oom_control",
+                    "oom_kill_disable 0\noom_kill 3\n",
+                ),
+                ("/cg/memory/memory.limit_in_bytes", "93999996928\n"),
+                ("/cg/memory/memory.max_usage_in_bytes", "94000001024\n"),
+            ]),
+        );
+        assert_eq!(v1.oom_kills, Some(3));
+        assert_eq!(v1.limit, Some(93_999_996_928));
+        assert_eq!(counted_of("", root, |_| None), Counted::default());
     }
 
     #[test]
