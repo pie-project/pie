@@ -997,6 +997,25 @@ pub(super) fn walk_past_ledger<'a>(
         .collect()
 }
 
+/// The slabs the voxel fit's ledger counts (`ledger`) that a size-only walk
+/// laid less of (`walked`: by name, every slab of it together), each with
+/// what the walk laid and what the ledger counted: a fire the fit admits
+/// past the walk's own asks more of such a slab than was laid.
+pub(super) fn walk_short_of_ledger(
+    walked: &[(&'static str, usize)],
+    ledger: &std::collections::BTreeMap<&'static str, u64>,
+) -> Vec<(&'static str, u64, u64)> {
+    ledger
+        .iter()
+        .filter_map(|(&name, &counted)| {
+            let laid = (walked.iter())
+                .find(|&&(walked, _)| walked == name)
+                .map_or(0, |&(_, bytes)| u64::try_from(bytes).unwrap_or(u64::MAX));
+            (laid < counted).then_some((name, laid, counted))
+        })
+        .collect()
+}
+
 /// The widest row of a value `trace` reads or writes, where it runs a
 /// product (a `Linear` op): what the slabs its products ask one a stream
 /// are as wide as. `None` where it runs none.
@@ -1205,7 +1224,7 @@ mod slab_tests {
     #[cfg(feature = "device")]
     #[test]
     fn the_voxel_fit_charges_the_ledger_the_walk_is_held_to() {
-        use super::{voxel_ledger, voxel_scratch, walk_past_ledger};
+        use super::{voxel_ledger, voxel_scratch, walk_past_ledger, walk_short_of_ledger};
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
         let specs: Vec<poem_ir::KernelSpec> = crate::specs()
             .iter()
@@ -1281,6 +1300,18 @@ mod slab_tests {
                                 "{entry}: one byte past `{name}` refused as {past:?}"
                             ));
                         }
+                        // (and a walk short of a slab names it alone)
+                        let mut under = walked.clone();
+                        under[at] = (name, bytes.saturating_sub(1));
+                        let short = walk_short_of_ledger(&under, &ledger);
+                        if *bytes > 0 && short.iter().map(|(name, _, _)| *name).ne([*name]) {
+                            return Err(format!(
+                                "{entry}: one byte short of `{name}` named as {short:?}"
+                            ));
+                        }
+                    }
+                    if !walk_short_of_ledger(&walked, &ledger).is_empty() {
+                        return Err(format!("{entry}: a walk of its own ledger is short of it"));
                     }
                     let streams = compiled
                         .regions
