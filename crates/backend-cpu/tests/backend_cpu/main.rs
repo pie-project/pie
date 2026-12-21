@@ -24,6 +24,7 @@ mod an_arctangent_answers_the_host_s;
 mod an_embedding_pools_each_lane_as_its_spec_says;
 mod an_expert_parallel_group_answers_what_one_rank_answers;
 mod an_f16_product_lands_its_f32_sum_rounded_to_f16;
+mod an_interleaved_rope_turns_neighbouring_pairs;
 mod common;
 mod decomposed_norms_match_single_row_in_multi_row_prefill;
 mod each_resolution_shifted_schedule_is_diffusers;

@@ -831,8 +831,8 @@ pub fn voxel_over(
         v.ty()
     );
     anyhow::ensure!(
-        q.dtype() == Dtype::Bf16,
-        "`attn::voxel` reads bf16 rows, not {:?}",
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F16),
+        "`attn::voxel` reads bf16 or f16 rows, not {:?}",
         q.dtype()
     );
     anyhow::ensure!(

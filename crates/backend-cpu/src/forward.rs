@@ -1876,10 +1876,14 @@ impl Run<'_> {
             } => {
                 // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
                 // scaled by mscale, as the CUDA rope does)
+                // Pair i is elements (i, i + span) of a head, or (2i, 2i + 1)
+                // interleaved; it turns at `theta^(-i / span)` either way.
                 let hd = head_dim as usize;
-                let (pairs, span) = match turn {
-                    Turn::Partial { rotary_dim, span } => (rotary_dim as usize / 2, span as usize),
-                    Turn::Full { interleaved: false } => (hd / 2, hd / 2),
+                let (pairs, span, interleaved) = match turn {
+                    Turn::Partial { rotary_dim, span } => {
+                        (rotary_dim as usize / 2, span as usize, false)
+                    }
+                    Turn::Full { interleaved } => (hd / 2, hd / 2, interleaved),
                     other => return Err(format!("a rotary turn {other:?}")),
                 };
                 let pos = self.ints(positions)?.v.to_vec();
@@ -1897,9 +1901,14 @@ impl Run<'_> {
                                 };
                                 let (sin, cos) = (p as f32 * inv).sin_cos();
                                 let (sin, cos) = (sin * m, cos * m);
-                                let (a, b) = (v[at + i], v[at + i + span]);
-                                v[at + i] = a * cos - b * sin;
-                                v[at + i + span] = b * cos + a * sin;
+                                let (ia, ib) = if interleaved {
+                                    (at + 2 * i, at + 2 * i + 1)
+                                } else {
+                                    (at + i, at + i + span)
+                                };
+                                let (a, b) = (v[ia], v[ib]);
+                                v[ia] = a * cos - b * sin;
+                                v[ib] = b * cos + a * sin;
                             }
                         }
                     }
