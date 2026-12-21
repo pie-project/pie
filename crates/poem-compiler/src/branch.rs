@@ -242,8 +242,8 @@ mod tests {
     #[test]
     fn split_never_interleaves_capture_units_across_row_axes() {
         // Vision tower (Patches) followed by token embed (Tokens) meeting at a
-        // downstream Tokens join: branch::split must keep every Patches node
-        // ahead of every Tokens node so compile_axes never sees UnitsInterleave.
+        // downstream Tokens join: branch::split keeps every Patches node ahead
+        // of every Tokens node, the patch unit one stretch.
         let mut b = Build::new();
         let pix = b.value(Def::Input(poem_ir::RuntimeInput::Patches), patch(8));
         let w = b.value(
@@ -324,8 +324,14 @@ mod tests {
             buckets: vec![8, 16, 32],
             max_images: 4,
         });
-        compile_axes(&after, &budgets, &DeviceProfile::default())
-            .expect("branch::split must not interleave Patches and Tokens capture units");
+        let compiled = compile_axes(&after, &budgets, &DeviceProfile::default()).expect("compiles");
+        let axes: Vec<_> = (0..compiled.regions.len())
+            .map(|r| compiled.axis_of(r))
+            .collect();
+        assert!(
+            axes.windows(2).filter(|w| w[0] != w[1]).count() <= 1,
+            "one stretch an axis: {axes:?}"
+        );
     }
 
     /// A merge arm written over rows past its own (its op runs under a guard

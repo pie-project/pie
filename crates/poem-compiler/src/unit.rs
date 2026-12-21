@@ -79,10 +79,12 @@ fn reader_axes(trace: &Trace, regions: &[Region]) -> Vec<Option<RowAxis>> {
     axes
 }
 
-pub(crate) fn partition(
-    trace: &Trace,
-    regions: &[Region],
-) -> Result<(Vec<RowAxis>, Vec<u32>), Error> {
+/// The capture units, one a row axis, and each region's: a unit's regions
+/// may run in more than one stretch of the script, where the ops' own
+/// dependencies take another axis's between them (a patch stem, the token
+/// trunk it feeds, a patch head reading the trunk); each stretch launches
+/// on its own, over the unit's rows.
+pub(crate) fn partition(trace: &Trace, regions: &[Region]) -> (Vec<RowAxis>, Vec<u32>) {
     let read_under = reader_axes(trace, regions);
     let mut units: Vec<RowAxis> = Vec::new();
     for (r, region) in regions.iter().enumerate() {
@@ -132,130 +134,7 @@ pub(crate) fn partition(
         units_of.push(unit);
     }
 
-    let mut seen: Vec<u32> = Vec::new();
-    let mut previous: Option<u32> = None;
-    for (r, region) in regions.iter().enumerate() {
-        if region.phase != Phase::Capture {
-            continue;
-        }
-        let unit = units_of[r];
-        if previous == Some(unit) {
-            continue;
-        }
-        if seen.contains(&unit) {
-            return Err(Error::UnitsInterleave {
-                axis: units[unit as usize],
-                unit,
-                nodes: region.nodes.clone(),
-                cycle: String::new(),
-            });
-        }
-        seen.push(unit);
-        previous = Some(unit);
-    }
-
-    Ok((units, units_of))
-}
-
-/// `refusal` with the dependency cycle it stands on named, where it is a
-/// unit of `trace` resuming: an op of the unit's axis that
-/// feeds an op of another axis, which feeds the op where the unit resumes.
-#[must_use]
-pub(crate) fn name_cycle(trace: &Trace, refusal: Error) -> Error {
-    let Error::UnitsInterleave {
-        axis,
-        unit,
-        nodes,
-        cycle: _,
-    } = refusal
-    else {
-        return refusal;
-    };
-    let cycle = cycle_of(trace, axis, &nodes).unwrap_or_else(|| {
-        "nothing the ops read orders the unit's stretches, yet they were not laid as one"
-            .to_string()
-    });
-    Error::UnitsInterleave {
-        axis,
-        unit,
-        nodes,
-        cycle,
-    }
-}
-
-/// The ops closing `axis` → another → `axis` back from `resumed`.
-fn cycle_of(trace: &Trace, axis: RowAxis, resumed: &core::ops::Range<u32>) -> Option<String> {
-    let mut outs = Vec::new();
-    let axis_at = |j: u32, outs: &mut Vec<ValueId>| {
-        node_axis(trace, j, &trace.nodes[j as usize], outs)
-            .ok()
-            .flatten()
-    };
-    let mut producer: Vec<Vec<u32>> = vec![Vec::new(); trace.values.len()];
-    for (v, decl) in trace.values.iter().enumerate() {
-        if let poem_ir::Def::Op(i) = decl.def {
-            producer[v].push(i);
-        }
-    }
-    for v in 0..trace.values.len() {
-        if let poem_ir::Def::Merge(arms) = &trace.values[v].def {
-            producer[v] = arms
-                .iter()
-                .flat_map(|(arm, _)| producer[arm.0 as usize].clone())
-                .collect();
-        }
-    }
-    let fed_by = |j: u32| {
-        let mut ins = Vec::new();
-        trace.nodes[j as usize].op.inputs(&mut ins);
-        ins.iter()
-            .flat_map(|v| producer[v.0 as usize].iter().copied())
-            .filter(|&i| i < j)
-            .collect::<Vec<u32>>()
-    };
-    // Back from the resumed ops to the nearest op of another axis, then
-    // back from it to the nearest op of this one before the resumption.
-    let back = |from: Vec<u32>, hit: &dyn Fn(u32) -> bool| {
-        let mut seen = std::collections::BTreeMap::new();
-        let mut queue: std::collections::VecDeque<u32> = from.iter().copied().collect();
-        for &j in &from {
-            seen.insert(j, j);
-        }
-        while let Some(j) = queue.pop_front() {
-            for i in fed_by(j) {
-                if seen.contains_key(&i) {
-                    continue;
-                }
-                seen.insert(i, seen[&j]);
-                if hit(i) {
-                    return Some((i, seen[&i]));
-                }
-                queue.push_back(i);
-            }
-        }
-        None
-    };
-    let other = |i: u32| {
-        let mut outs = Vec::new();
-        axis_at(i, &mut outs).is_some_and(|held| held != axis)
-    };
-    let (mid, end) = back(resumed.clone().collect(), &other)?;
-    let mid_axis = axis_at(mid, &mut outs)?;
-    let own = |i: u32| {
-        let mut outs = Vec::new();
-        i < resumed.start && axis_at(i, &mut outs) == Some(axis)
-    };
-    let (start, _) = back(vec![mid], &own)?;
-    let op = |j: u32| trace.nodes[j as usize].op.name();
-    Some(format!(
-        "axis {a} → {b} → {a}: op `{}` ({a}, node {start}) feeds `{}` ({b}, node {mid}), which \
-         feeds `{}` ({a}, node {end})",
-        op(start),
-        op(mid),
-        op(end),
-        a = axis.name(),
-        b = mid_axis.name(),
-    ))
+    (units, units_of)
 }
 
 #[must_use]
@@ -286,7 +165,7 @@ mod tests {
     #[test]
     fn unit_every_case() {
         a_patch_row_against_no_patch_ceiling_is_refused_by_name();
-        a_unit_whose_ops_close_a_cycle_through_another_is_refused_by_the_cycle();
+        a_unit_whose_ops_close_a_cycle_through_another_runs_a_stretch_each_side();
         the_patch_ladder_is_its_own_ladder_and_is_refused_on_its_own_terms();
         a_patch_column_is_reserved_at_the_patch_ceiling();
         a_region_of_no_rows_runs_under_the_unit_of_its_own_classes();
@@ -343,7 +222,7 @@ mod tests {
             region(3..4, 1, None),
             region(4..6, 1, Some(RowAxis::Tokens)),
         ];
-        let (units, units_of) = super::partition(&b.trace, &regions).expect("partitions");
+        let (units, units_of) = super::partition(&b.trace, &regions);
         let axis_of = |r: usize| units[units_of[r] as usize];
         assert_eq!(axis_of(1), RowAxis::Patches, "the tower's own cast");
         assert_eq!(axis_of(2), RowAxis::Tokens, "the trunk's cast");
@@ -451,7 +330,10 @@ mod tests {
         assert!(refusal.to_string().contains("patches"));
     }
 
-    fn a_unit_whose_ops_close_a_cycle_through_another_is_refused_by_the_cycle() {
+    /// A patch stem, the token trunk it feeds and a patch head reading the
+    /// trunk: the patch unit runs before the trunk and again after it, each
+    /// stretch over the patch rows.
+    fn a_unit_whose_ops_close_a_cycle_through_another_runs_a_stretch_each_side() {
         let mut b = Build::new();
         let pixels = b.input(8);
         let tower = b.shaped(pixels, patch(8), Guard::Always);
@@ -460,26 +342,19 @@ mod tests {
         let y = b.op(again, 8, Guard::Always);
         b.out(y);
 
-        let refusal = compile_axes(&b.trace, &with_patches(), &DeviceProfile::default())
-            .expect_err("two stretches of one axis are two execs of one name");
-        let Error::UnitsInterleave {
-            axis,
-            unit,
-            ref nodes,
-            ref cycle,
-        } = refusal
-        else {
-            panic!("refused as a unit resuming: {refusal}");
-        };
-        assert_eq!((axis, unit, nodes.clone()), (RowAxis::Patches, 0, 2..3));
-        assert_eq!(
-            cycle,
-            "axis patches → tokens → patches: op `elemwise.cast` (patches, node 0) feeds \
-             `elemwise.cast` (tokens, node 1), which feeds `elemwise.cast` (patches, node 2)",
-            "the refusal names the cycle the axes close"
+        let compiled = compile_axes(&b.trace, &with_patches(), &DeviceProfile::default())
+            .expect("a unit resumes after the axis its ops feed and read");
+        assert_eq!(compiled.units, vec![RowAxis::Patches, RowAxis::Tokens]);
+        let axes: Vec<RowAxis> = (0..compiled.regions.len())
+            .map(|r| compiled.axis_of(r))
+            .collect();
+        let stretches = axes.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+        assert_eq!(axes.first(), Some(&RowAxis::Patches));
+        assert_eq!(stretches, 4, "patches, tokens, patches, tokens: {axes:?}");
+        assert!(
+            compiled.patches.is_some(),
+            "both patch stretches seriate as one plan"
         );
-        assert!(refusal.to_string().contains(cycle.as_str()));
-        assert!(refusal.to_string().contains("one contiguous stretch"));
     }
 
     fn the_patch_ladder_is_its_own_ladder_and_is_refused_on_its_own_terms() {
