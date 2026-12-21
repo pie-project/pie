@@ -1,7 +1,7 @@
 //! What the host's memory has available to this process: the least of what
 //! the kernel counts available (`MemAvailable` in `/proc/meminfo`) and what
-//! each cgroup v2 ancestor of the process with a memory limit leaves under
-//! it.
+//! each cgroup ancestor of the process with a memory limit leaves under it,
+//! v2 or v1's memory controller.
 //!
 //! `MemAvailable` is the host's. A process in a cgroup whose `memory.max`
 //! sits below the host's RAM (a systemd slice, a container) is OOM-killed
@@ -12,7 +12,11 @@
 //! `memory.current` (less its inactive file pages, `memory.stat`, which the
 //! kernel reclaims before a charge fails). `max` there means no limit, and a group with no
 //! `memory.max` (the root, or one without the memory controller) caps
-//! nothing. A process with no cgroup v2 path is capped by none.
+//! nothing. A process with no cgroup v2 path is capped by none. Under
+//! cgroup v1 (a container on Docker's cgroupfs driver) the memory
+//! controller's group (`<n>:memory:<path>`, mounted at
+//! `/sys/fs/cgroup/memory`) binds alike: `memory.limit_in_bytes` less
+//! `memory.usage_in_bytes` (less `total_inactive_file`).
 //!
 //! A reading that cannot be taken is refused by name: no `MemAvailable`,
 //! or a group whose `memory.max` or `memory.current` cannot be read as a
@@ -35,6 +39,54 @@ pub struct Available {
     /// The least any capped cgroup ancestor leaves (`memory.max` less
     /// `memory.current`), `None` where none is capped.
     pub cgroup: Option<u64>,
+    /// The cgroup that leaves [`Self::cgroup`], as it was read.
+    pub binding: Option<Binding>,
+}
+
+/// A capped cgroup as read: its limit and what is charged to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    /// v1's memory controller, else v2.
+    pub v1: bool,
+    pub limit: u64,
+    /// Its charge (`memory.current`, v1's `memory.usage_in_bytes`).
+    pub usage: u64,
+    /// Of the charge, its active file cache: page cache in use, which the
+    /// room does not count reclaimable.
+    pub active_file: u64,
+    /// Of the charge, its inactive file cache, which the room counts.
+    pub inactive_file: u64,
+}
+
+/// Whole MiB, as a reading is told.
+fn mib(bytes: u64) -> String {
+    format!("{} MiB", bytes >> 20)
+}
+
+/// What the room is and why: the host's `MemAvailable`, and the cgroup that
+/// caps it below, with its limit and what is using it.
+impl std::fmt::Display for Available {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} available", mib(self.bytes()))?;
+        match (self.cgroup, self.binding) {
+            (Some(room), Some(group)) if room < self.host => write!(
+                f,
+                " (the host has {}; its memory cgroup{} caps the process at its {} limit, \
+                 {} of it in use, {} of that active file cache, which is not counted \
+                 reclaimable, and {} inactive, which is)",
+                mib(self.host),
+                if group.v1 { " (v1)" } else { "" },
+                mib(group.limit),
+                mib(group.usage),
+                mib(group.active_file),
+                mib(group.inactive_file),
+            ),
+            _ => write!(
+                f,
+                " (the host's MemAvailable; no memory cgroup caps it below)"
+            ),
+        }
+    }
 }
 
 impl Available {
@@ -90,9 +142,11 @@ pub fn available_of(
 ) -> Result<Available, String> {
     let host =
         mem_available(meminfo).ok_or_else(|| "/proc/meminfo states no MemAvailable".to_string())?;
+    let cgroup = cgroup_room(own, root, read)?;
     Ok(Available {
         host,
-        cgroup: cgroup_room(own, root, read)?,
+        cgroup: cgroup.map(|(room, _)| room),
+        binding: cgroup.map(|(_, binding)| binding),
     })
 }
 
@@ -106,36 +160,181 @@ fn mem_available(meminfo: &str) -> Option<u64> {
     })
 }
 
-/// The least any capped cgroup v2 ancestor leaves, walking from the group
-/// `own` names up to `root`.
+/// How a cgroup hierarchy names a group's memory: its limits, its charge,
+/// and the inactive file pages its `memory.stat` counts.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct Hierarchy {
+    /// Where the hierarchy is mounted, under the cgroup root.
+    mount: &'static str,
+    /// The files stating a limit, the tightest binding.
+    limits: &'static [&'static str],
+    charge: &'static str,
+    inactive: &'static str,
+    active: &'static str,
+}
+
+/// cgroup v2: `memory.max`, where its charges fail, or below it
+/// `memory.high`, where the kernel throttles and reclaims the group hard;
+/// either reads `max` where unset.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const V2: Hierarchy = Hierarchy {
+    mount: "",
+    limits: &["memory.max", "memory.high"],
+    charge: "memory.current",
+    inactive: "inactive_file ",
+    active: "active_file ",
+};
+
+/// cgroup v1's memory controller (a container under Docker's cgroupfs
+/// driver): `memory.limit_in_bytes`, unset at the page counter's ceiling.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const V1: Hierarchy = Hierarchy {
+    mount: "memory",
+    limits: &["memory.limit_in_bytes"],
+    charge: "memory.usage_in_bytes",
+    inactive: "total_inactive_file ",
+    active: "total_active_file ",
+};
+
+/// A v1 limit at or past this many bytes is the page counter's ceiling: no
+/// limit set.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const V1_UNLIMITED: u64 = 1 << 62;
+
+/// The least any capped cgroup ancestor leaves, walking from the group
+/// `own` names up to its hierarchy's root under `root`: the v2 group
+/// (`0::<path>`) and the v1 memory controller's (`<n>:memory:<path>`), each
+/// where the process has one. A v1 path names the group as the host mounts
+/// it; inside a container the mount's root is the container's own group,
+/// so the walk reads the first group up the path that is there.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn cgroup_room(
     own: Option<&str>,
     root: &Path,
     read: impl Fn(&Path) -> std::io::Result<String>,
-) -> Result<Option<u64>, String> {
-    let Some(path) = own.and_then(|own| own.lines().find_map(|l| l.strip_prefix("0::"))) else {
+) -> Result<Option<(u64, Binding)>, String> {
+    let Some(own) = own else {
         return Ok(None);
     };
-    let mut dir: PathBuf = root.join(path.trim().trim_start_matches('/'));
-    let mut least: Option<u64> = None;
-    loop {
-        if let Some(room) = group_room(&dir, &read)? {
-            least = Some(least.map_or(room, |least| least.min(room)));
-        }
-        if dir.as_path() == root || !dir.starts_with(root) || !dir.pop() {
-            break;
+    let (v2, v1) = groups(own);
+    let mut least: Option<(u64, Binding)> = None;
+    for (hierarchy, path) in [(&V2, v2), (&V1, v1)] {
+        let Some(path) = path else {
+            continue;
+        };
+        let base = root.join(hierarchy.mount);
+        let mut dir: PathBuf = base.join(path.trim().trim_start_matches('/'));
+        loop {
+            if let Some(group) = group_room(hierarchy, &dir, &read)?
+                && least.is_none_or(|(room, _)| group.0 < room)
+            {
+                least = Some(group);
+            }
+            if dir.as_path() == base || !dir.starts_with(&base) || !dir.pop() {
+                break;
+            }
         }
     }
     Ok(least)
 }
 
-/// What the group at `dir` leaves: `None` where it states no limit.
+/// The process's cgroups as its `/proc/self/cgroup` (`own`) names them:
+/// its v2 group's path (`0::<path>`) and its v1 memory controller's
+/// (`<n>:memory:<path>`), each where it has one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[must_use]
+pub fn groups(own: &str) -> (Option<&str>, Option<&str>) {
+    let v2 = own.lines().find_map(|l| l.strip_prefix("0::"));
+    let v1 = own.lines().find_map(|l| {
+        let mut fields = l.splitn(3, ':');
+        let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
+        controllers
+            .split(',')
+            .any(|c| c == "memory")
+            .then_some(path)
+    });
+    (v2, v1)
+}
+
+/// What the memory cgroup a process runs in has counted: its OOM kills, its
+/// limit and its peak charge, each where it states one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counted {
+    pub oom_kills: Option<u64>,
+    pub limit: Option<u64>,
+    pub peak: Option<u64>,
+}
+
+/// What this process's memory cgroup has counted now ([`counted_of`]).
+#[must_use]
+pub fn counted() -> Counted {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        counted_of(&own, Path::new(CGROUP_ROOT), |path| {
+            std::fs::read_to_string(path).ok()
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    Counted::default()
+}
+
+/// What the memory cgroup of the process whose `/proc/self/cgroup` reads
+/// `own` has counted, its files read through `read` under `root`: the v2
+/// group's `memory.events` (`oom_kill`), `memory.max` and `memory.peak`,
+/// else the v1 memory controller's `memory.oom_control` (`oom_kill`),
+/// `memory.limit_in_bytes` and `memory.max_usage_in_bytes`, each read in the
+/// nearest group up its path that states it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn counted_of(own: &str, root: &Path, read: impl Fn(&Path) -> Option<String>) -> Counted {
+    let (v2, v1) = groups(own);
+    // the nearest group up `path` under `base` stating `file`
+    let nearest = |base: &Path, path: &str, file: &str| {
+        let mut dir = base.join(path.trim().trim_start_matches('/'));
+        loop {
+            if let Some(text) = read(&dir.join(file)) {
+                return Some(text);
+            }
+            if dir.as_path() == base || !dir.starts_with(base) || !dir.pop() {
+                return None;
+            }
+        }
+    };
+    let oom_kills = |text: String| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("oom_kill ")?.trim().parse::<u64>().ok())
+    };
+    let bytes = |text: String| text.trim().parse::<u64>().ok();
+    if let Some(path) = v2
+        && let Some(events) = nearest(root, path, "memory.events")
+    {
+        return Counted {
+            oom_kills: oom_kills(events),
+            limit: nearest(root, path, "memory.max").and_then(bytes),
+            peak: nearest(root, path, "memory.peak").and_then(bytes),
+        };
+    }
+    let Some(path) = v1 else {
+        return Counted::default();
+    };
+    let base = root.join(V1.mount);
+    Counted {
+        oom_kills: nearest(&base, path, "memory.oom_control").and_then(oom_kills),
+        limit: nearest(&base, path, "memory.limit_in_bytes")
+            .and_then(bytes)
+            .filter(|&limit| limit < V1_UNLIMITED),
+        peak: nearest(&base, path, "memory.max_usage_in_bytes").and_then(bytes),
+    }
+}
+
+/// What the group at `dir` leaves, and the group as read: `None` where it
+/// states no limit.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn group_room(
+    hierarchy: &Hierarchy,
     dir: &Path,
     read: &impl Fn(&Path) -> std::io::Result<String>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<(u64, Binding)>, String> {
     let file = |name: &str| {
         let path = dir.join(name);
         match read(&path) {
@@ -152,44 +351,52 @@ fn group_room(
             )
         })
     };
-    // The group's limit: `memory.max`, where its charges fail, or below it
-    // `memory.high`, where the kernel throttles and reclaims the group hard;
-    // either reads `max` where unset.
     let mut max: Option<u64> = None;
-    for name in ["memory.max", "memory.high"] {
+    for &name in hierarchy.limits {
         if let Some(text) = file(name)?
             && text.trim() != "max"
         {
             let limit = number(name, text.trim())?;
-            max = Some(max.map_or(limit, |max| max.min(limit)));
+            if limit < V1_UNLIMITED {
+                max = Some(max.map_or(limit, |max| max.min(limit)));
+            }
         }
     }
     let Some(max) = max else {
         return Ok(None);
     };
-    let current = file("memory.current")?.ok_or_else(|| {
+    let current = file(hierarchy.charge)?.ok_or_else(|| {
         format!(
-            "{} states a memory.max or memory.high and no memory.current",
-            dir.display()
+            "{} states a memory limit and no {}",
+            dir.display(),
+            hierarchy.charge
         )
     })?;
-    let current = number("memory.current", current.trim())?;
-    // `memory.current` counts the group's page cache; its inactive file
-    // pages are what the kernel reclaims first, before any charge fails,
-    // so they are room (the working set, as container runtimes count it).
-    // A group stating no `memory.stat` reclaims nothing counted here.
-    let reclaimable = match file("memory.stat")? {
-        Some(stat) => stat
-            .lines()
-            .find_map(|line| line.strip_prefix("inactive_file "))
+    let current = number(hierarchy.charge, current.trim())?;
+    // The charge counts the group's page cache; its inactive file pages
+    // are what the kernel reclaims first, before any charge fails, so they
+    // are room (the working set, as container runtimes count it). A group
+    // stating no `memory.stat` reclaims nothing counted here.
+    // Its active file cache is page cache in use: not counted room.
+    let stat = file("memory.stat")?.unwrap_or_default();
+    let counted = |key: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(key))
             .map(|n| number("memory.stat", n.trim()))
-            .transpose()?
-            .unwrap_or(0),
-        None => 0,
+            .transpose()
+            .map(Option::unwrap_or_default)
     };
-    Ok(Some(
+    let (reclaimable, active_file) = (counted(hierarchy.inactive)?, counted(hierarchy.active)?);
+    Ok(Some((
         max.saturating_sub(current.saturating_sub(reclaimable)),
-    ))
+        Binding {
+            v1: hierarchy.mount == V1.mount,
+            limit: max,
+            usage: current,
+            active_file,
+            inactive_file: reclaimable,
+        },
+    )))
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
@@ -229,11 +436,12 @@ mod tests {
             none,
             Available {
                 host: HOST,
-                cgroup: None
+                cgroup: None,
+                binding: None,
             }
         );
         assert_eq!(none.bytes(), HOST);
-        // A v1-only `/proc/self/cgroup` names no v2 group.
+        // A v1 memory group that states no limit caps nothing.
         let v1 = read(Some("4:memory:/docker/abc\n"), &[]).unwrap();
         assert_eq!(v1.bytes(), HOST);
         // A v2 group with no memory controller caps nothing.
@@ -255,6 +463,104 @@ mod tests {
             ("/cg/user.slice/memory.current", format!("{}", 11 * GIB)),
         ];
         assert_eq!(read(Some(OWN), &over).unwrap().bytes(), 0);
+    }
+
+    /// A container under cgroup v1 (Docker's cgroupfs driver): the memory
+    /// controller's mount is the container's own group, its path in
+    /// `/proc/self/cgroup` the host's. Its limit caps the room, less its
+    /// charge past its inactive file pages; one unset (the page counter's
+    /// ceiling) caps nothing.
+    #[test]
+    fn a_cgroup_v1_memory_limit_caps_it() {
+        let own = "3:memory:/docker/0481\n1:name=systemd:/docker/0481\n0::/docker/0481\n";
+        let texts = [
+            (
+                "/cg/memory/memory.limit_in_bytes",
+                format!("{}\n", 94 * GIB),
+            ),
+            (
+                "/cg/memory/memory.usage_in_bytes",
+                format!("{}\n", 50 * GIB),
+            ),
+            (
+                "/cg/memory/memory.stat",
+                format!(
+                    "inactive_file {GIB}\ntotal_inactive_file {}\ntotal_active_file {}\n",
+                    6 * GIB,
+                    40 * GIB
+                ),
+            ),
+        ];
+        let capped = read(Some(own), &texts).unwrap();
+        assert_eq!(capped.cgroup, Some(50 * GIB));
+        // told, it names the limit and what uses it, its active page cache apart
+        let told = capped.to_string();
+        for named in [
+            "51200 MiB available",
+            "the host has 102400 MiB",
+            "its memory cgroup (v1) caps the process at its 96256 MiB limit",
+            "51200 MiB of it in use, 40960 MiB of that active file cache",
+            "6144 MiB inactive",
+        ] {
+            assert!(told.contains(named), "{named}: {told}");
+        }
+        let unset = [
+            (
+                "/cg/memory/memory.limit_in_bytes",
+                "9223372036854771712\n".to_string(),
+            ),
+            (
+                "/cg/memory/memory.usage_in_bytes",
+                format!("{}\n", 50 * GIB),
+            ),
+        ];
+        assert_eq!(read(Some(own), &unset).unwrap().bytes(), HOST);
+    }
+
+    #[test]
+    fn a_cgroup_s_oom_kills_are_read_v2_or_v1() {
+        let files = |texts: &'static [(&'static str, &'static str)]| {
+            move |path: &Path| {
+                texts
+                    .iter()
+                    .find(|(p, _)| Path::new(p) == path)
+                    .map(|(_, t)| (*t).to_string())
+            }
+        };
+        let root = Path::new("/cg");
+        let v2 = counted_of(
+            "0::/a/b\n",
+            root,
+            files(&[
+                ("/cg/a/b/memory.events", "low 0\nmax 3\noom 1\noom_kill 1\n"),
+                ("/cg/a/memory.max", "1073741824\n"),
+                ("/cg/a/b/memory.peak", "1000\n"),
+            ]),
+        );
+        assert_eq!(
+            v2,
+            Counted {
+                oom_kills: Some(1),
+                limit: Some(GIB),
+                peak: Some(1000)
+            }
+        );
+        // a container's v1 group: the mount's root is its own
+        let v1 = counted_of(
+            "3:memory:/docker/0481\n0::/docker/0481\n",
+            root,
+            files(&[
+                (
+                    "/cg/memory/memory.oom_control",
+                    "oom_kill_disable 0\noom_kill 3\n",
+                ),
+                ("/cg/memory/memory.limit_in_bytes", "93999996928\n"),
+                ("/cg/memory/memory.max_usage_in_bytes", "94000001024\n"),
+            ]),
+        );
+        assert_eq!(v1.oom_kills, Some(3));
+        assert_eq!(v1.limit, Some(93_999_996_928));
+        assert_eq!(counted_of("", root, |_| None), Counted::default());
     }
 
     #[test]

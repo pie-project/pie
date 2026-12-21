@@ -32,11 +32,16 @@ pub(crate) struct RequestCapacityUsage {
     pub(crate) replayed_rows: usize,
     pub(crate) page_refs: usize,
     /// The rows the request's sequence lanes read out
-    /// ([`crate::engine::FireRequest::sequence_readouts`]): a step reads out
-    /// no more than the engine's `max_readouts` of them, a fire bound. A
-    /// float lane's rows land through the engine's readout landing and are
-    /// not counted.
+    /// ([`crate::engine::FireRequest::sequence_readouts`]): what the engine's
+    /// fixed readout store holds them to. A float lane's rows land through
+    /// the engine's readout landing and are not counted.
     pub(crate) readouts: usize,
+    /// The rows every lane of the request reads out, its float lanes' (an
+    /// encoder's, an embedding's every row) included
+    /// ([`crate::engine::FireRequest::readouts`]): what the load reserved one
+    /// fire's readout plane for, `max_readouts`, as it reserved one fire's
+    /// rows for `max_forward_tokens`.
+    pub(crate) plane_readouts: usize,
     /// The images and patch rows carried in `FireRequest::media`.
     pub(crate) images: usize,
     pub(crate) patch_rows: usize,
@@ -102,6 +107,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         replayed_rows: req.request.replayed as usize,
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
+        plane_readouts: req.request.readouts(),
         images,
         patch_rows,
         clips,
@@ -159,6 +165,16 @@ impl AdmissionLimits {
                 "forward request of instance {} reads out {} rows, more than the {} rows \
                  the engine's readout store holds for a fire",
                 req.instance_id.0, usage.readouts, self.limits.readout_store
+            ));
+        }
+        // Lanes reading out more rows than the load reserved for one fire's
+        // readout plane: no step seats them, as no step seats a request past
+        // the tokens one fire carries.
+        if self.limits.max_readouts > 0 && usage.plane_readouts > self.limits.max_readouts {
+            return Some(format!(
+                "forward request of instance {} reads out {} rows, more than the {} rows \
+                 the load reserved for one fire's readout plane",
+                req.instance_id.0, usage.plane_readouts, self.limits.max_readouts
             ));
         }
         if usage.page_refs > self.limits.max_page_refs {
@@ -352,9 +368,9 @@ pub(crate) struct StepGroup {
     carried_rows: usize,
     replayed_rows: usize,
     page_refs: usize,
-    /// The rows its members read out: no more than the engine's
-    /// `max_readouts`, its fixed readout store's rows under its ceiling
-    /// ([`SchedulerLimits::read_out_by`]).
+    /// The rows its members read out, their float lanes' included: no more
+    /// than the engine's `max_readouts`, its fixed readout store's rows
+    /// under its ceiling ([`SchedulerLimits::read_out_by`]).
     readouts: usize,
     images: usize,
     patch_rows: usize,
@@ -487,7 +503,7 @@ impl StepGroup {
                     <= limits.max_replayed_rows)
             && self.page_refs.saturating_add(usage.page_refs) <= limits.max_page_refs
             && (limits.max_readouts == 0
-                || self.readouts.saturating_add(usage.readouts) <= limits.max_readouts)
+                || self.readouts.saturating_add(usage.plane_readouts) <= limits.max_readouts)
             && (limits.max_images == 0
                 || self.forward_requests == 0
                 || self.images.saturating_add(usage.images) <= limits.max_images)
@@ -565,7 +581,7 @@ impl StepGroup {
         self.carried_rows = self.carried_rows.saturating_add(usage.carried_rows);
         self.replayed_rows = self.replayed_rows.saturating_add(usage.replayed_rows);
         self.page_refs = self.page_refs.saturating_add(usage.page_refs);
-        self.readouts = self.readouts.saturating_add(usage.readouts);
+        self.readouts = self.readouts.saturating_add(usage.plane_readouts);
         self.images = self.images.saturating_add(usage.images);
         self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
         self.clips = self.clips.saturating_add(usage.clips);
@@ -991,6 +1007,47 @@ mod tests {
         two_passes_groups_never_meet();
         a_frames_cells_are_one_per_member_and_never_shared();
         a_step_carries_no_more_than_its_rungs_tokens();
+        a_step_reads_out_no_more_rows_than_the_load_reserved();
+    }
+
+    /// A float lane's rows go through the fire's readout plane as a
+    /// sequence lane's do: a step reads out no more rows than the load
+    /// reserved, a member past it waiting for a step after, and a request
+    /// past it by itself is refused by name.
+    fn a_step_reads_out_no_more_rows_than_the_load_reserved() {
+        let reserved = SchedulerLimits {
+            max_readouts: 8,
+            ..limits()
+        };
+        let float = |instance: u64, rows: u32| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![1; rows as usize], 0, vec![]);
+            lane.kv_less = true;
+            lane.readout = ::engine::fire::Readout::Rows((0..rows).collect());
+            pending(FireRequest::one(lane), InstanceId(instance))
+        };
+        let mut step = StepGroup::default();
+        assert!(!step.push(&pending(decode(9, 1), InstanceId(1)), reserved, 16));
+        assert!(
+            step.accepts(&float(2, 6), reserved, 16),
+            "within the reservation"
+        );
+        assert!(!step.push(&float(2, 6), reserved, 16));
+        assert!(
+            !step.accepts(&float(3, 6), reserved, 16),
+            "a float lane past the reservation waits for a step after"
+        );
+        let mut floats = StepGroup::default();
+        assert!(!floats.push(&float(4, 6), reserved, 16));
+        assert!(
+            !floats.accepts(&float(5, 6), reserved, 16),
+            "float lanes together are held to the reservation too"
+        );
+        let admission = AdmissionLimits::new(reserved, 16);
+        let refused = admission
+            .single_request_limit_error(&float(6, 9))
+            .expect("a request past the reservation by itself is refused");
+        assert!(refused.contains("readout plane"), "{refused}");
+        assert_eq!(admission.single_request_limit_error(&float(7, 8)), None);
     }
 
     /// A step's lanes share one rung's replay scratch, which holds the

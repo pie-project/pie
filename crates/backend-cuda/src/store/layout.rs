@@ -1503,20 +1503,24 @@ impl Layout {
         })
     }
 
-    /// The layout with a kv list of no bytes where its every kv row is
-    /// windowed: those rows lie in the rings and the window buffer, and a
-    /// working set still pages its tokens by the kv list, `tokens` a page.
-    /// Its slots hold no row, `pages` of them a chunk (the pages every lane names at the
-    /// context), so they take at most a chunk of the pool between them, and
-    /// a chunk's slots stay the pages the pool's room is counted in.
+    /// The layout with the kv list of no bytes `beside` states, where it
+    /// lays no kv list of its own: its every kv row lies in the rings and
+    /// the window buffer, and a working set still pages its tokens by the
+    /// kv list, `tokens` a page.
     #[must_use]
-    pub fn paged_beside_rings(mut self, tokens: u32, pages: u32) -> Layout {
-        if self.list.is_none() && self.ring.is_some() {
+    pub fn paged_beside_rings(
+        mut self,
+        tokens: u32,
+        beside: Option<poem_compiler::chunk::BesideRings>,
+    ) -> Layout {
+        if let Some(beside) = beside
+            && self.list.is_none()
+        {
             self.list = Some(SlotShape {
                 id: LIST,
                 tokens,
                 slot_bytes: 0,
-                per_chunk: pages.max(1),
+                per_chunk: beside.per_chunk,
                 grain: self.chunk_bytes,
                 window: None,
                 rows: Vec::new(),

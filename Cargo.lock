@@ -332,6 +332,7 @@ dependencies = [
  "pie-poem-exec",
  "pie-poem-ir",
  "poem-loop",
+ "rayon",
  "serde_json",
  "shard",
  "state",
@@ -834,6 +835,7 @@ dependencies = [
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
  "xxhash-rust",
+ "zip",
  "ztensor",
  "ztensor-compat",
 ]

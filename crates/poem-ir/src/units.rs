@@ -1,15 +1,16 @@
-//! A trace's ops laid so each row axis's run contiguously: a program's
-//! readings may be stated in any order, and the ops over one axis (a
-//! capture unit, one exec) still run as one stretch.
+//! A trace's ops laid so each row axis's run in as few stretches as they
+//! allow: a program's readings may be stated in any order, and the ops over
+//! one axis (a capture unit) still run as one stretch where nothing between
+//! them needs another axis's.
 //!
 //! An op's axis is its outputs' row axis; an op of no rows (a weight's
 //! cast) runs in its first reader's unit, and one that prepares a host
 //! record (any output a struct) runs ahead of every unit, and has none.
 //! [`gather`] reorders only where an axis's ops resume after another
-//! axis's (the trace the compiler refuses as a unit resuming), and only as
-//! [`crate::deps::predecessors`] allow. A cover's span moves whole. Where
-//! the dependencies themselves interleave the axes the trace is left as it
-//! is, and the compiler refuses it by the cycle they close.
+//! axis's, and only as [`crate::deps::predecessors`] allow. A cover's span
+//! moves whole. Where the dependencies themselves interleave the axes (a
+//! patch stem, the token trunk it feeds, a patch head reading the trunk) a
+//! unit resumes: it runs a stretch each side.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,19 +110,28 @@ fn unit_axes(trace: &Trace) -> Vec<Option<RowAxis>> {
     axes
 }
 
+/// The stretches `axes` run in: one each time the axis changes.
+fn stretches(axes: &[Option<RowAxis>]) -> usize {
+    let mut last = None;
+    let mut count = 0;
+    for axis in axes.iter().flatten() {
+        if last != Some(axis) {
+            count += 1;
+            last = Some(axis);
+        }
+    }
+    count
+}
+
 /// Whether some axis's ops resume after another axis's ran.
 fn interleaved(axes: &[Option<RowAxis>]) -> bool {
-    let mut seen: Vec<RowAxis> = Vec::new();
-    for axis in axes.iter().flatten() {
-        if seen.last() == Some(axis) {
-            continue;
-        }
-        if seen.contains(axis) {
-            return true;
-        }
-        seen.push(*axis);
-    }
-    false
+    let mut seen: BTreeSet<RowAxis> = BTreeSet::new();
+    stretches(axes)
+        > axes
+            .iter()
+            .flatten()
+            .filter(|axis| seen.insert(**axis))
+            .count()
 }
 
 /// The blocks the ops move in: a top-level cover's span whole, else one op.
@@ -144,8 +154,8 @@ fn blocks(trace: &Trace) -> Vec<std::ops::Range<u32>> {
     out
 }
 
-/// `trace` with each row axis's ops contiguous where it interleaved them
-/// and its dependencies allow; else as it is.
+/// `trace` with each row axis's ops in as few stretches as its dependencies
+/// allow, where it interleaved them; else as it is.
 #[must_use]
 pub fn gather(trace: Trace) -> Trace {
     let axes = unit_axes(&trace);
@@ -258,7 +268,7 @@ pub fn gather(trace: Trace) -> Trace {
     }
     let nodes: Vec<u32> = order.iter().flat_map(|&b| blocks[b].clone()).collect();
     let laid: Vec<Option<RowAxis>> = nodes.iter().map(|&i| axes[i as usize]).collect();
-    if interleaved(&laid) || nodes.iter().enumerate().all(|(k, &i)| k as u32 == i) {
+    if stretches(&laid) >= stretches(&axes) {
         return trace;
     }
     permute(trace, &nodes)
@@ -306,7 +316,7 @@ fn permute(mut trace: Trace, order: &[u32]) -> Trace {
 
 #[cfg(test)]
 mod tests {
-    use super::interleaved;
+    use super::{interleaved, stretches};
     use crate::RowAxis;
 
     #[test]
@@ -314,5 +324,7 @@ mod tests {
         let (t, v) = (Some(RowAxis::Tokens), Some(RowAxis::Voxels));
         assert!(!interleaved(&[t, None, t, v, None, v]));
         assert!(interleaved(&[t, v, t]));
+        assert_eq!(stretches(&[t, None, t, v, None, v]), 2);
+        assert_eq!(stretches(&[v, t, v, t]), 4);
     }
 }

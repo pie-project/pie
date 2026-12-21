@@ -1,0 +1,36 @@
+# Learned positions: a ViT's table of positions, learned over one square
+# grid of patches, read at another.
+
+# The cubic convolution's coefficient bicubic resampling uses.
+CUBIC_A = -0.75
+
+def cubic_weights(t):
+    """The weights of the four taps about a point `t` past the second."""
+    a = CUBIC_A
+    near = lambda x: (x * (a + 2.0) - (a + 3.0)) * x * x + 1.0
+    far = lambda x: ((x * a - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a
+    less = lambda n: t * -1.0 + n
+    return [far(t + 1.0), near(t), near(less(1.0)), far(less(2.0))]
+
+def resized_table_rows(table, side, at, row, col, grid_h, grid_w):
+    """The rows of `table`'s `side` x `side` grid of positions (after its
+    first `at` rows) resized bicubically to the `grid_h` x `grid_w` grid,
+    at each row's patch `(row, col)` (as `ops.conv.cells` gives them): the
+    four by four taps about the cell's centre, each clamped to the table's
+    edge, as bicubic resampling with its corners unaligned reads them. A
+    row of no grid (`grid_h` zero: a row past a still's patches) reads its
+    first cell."""
+    taps = []
+    for coord, n in [(row, grid_h), (col, grid_w)]:
+        src = (coord + 0.5) * float(side) / n.max(1.0) - 0.5
+        lo = src.floor()
+        idx = [(lo + float(d - 1)).max(0.0).min(float(side - 1)) for d in range(4)]
+        taps.append((idx, cubic_weights(src - lo)))
+    (ys, wy), (xs, wx) = taps
+    out = None
+    for i in range(4):
+        for j in range(4):
+            idx = (ys[i] * float(side) + xs[j] + float(at)).cast(dtype.i32)
+            term = ops.gather.embed(idx, table, at + side * side).cast(dtype.f32) * (wy[i] * wx[j])
+            out = term if out == None else out + term
+    return out

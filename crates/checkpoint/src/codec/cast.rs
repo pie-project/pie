@@ -39,8 +39,19 @@ pub fn decode_values(bytes: &[u8], dtype: DType) -> Result<Vec<f64>, Error> {
                 DType::E5m2 => {
                     return Err(invalid("host Cast does not implement E5M2"));
                 }
-                DType::I64 | DType::U64 => {
-                    return Err(invalid("host Cast does not implement 64-bit integers"));
+                // (an id a torch release keeps at 64 bits, read where an f64
+                // holds it exactly)
+                DType::I64 => {
+                    let wide = i64::from_le_bytes(chunk.try_into().unwrap());
+                    if wide.unsigned_abs() > 1 << f64::MANTISSA_DIGITS {
+                        return Err(invalid(format!("the i64 {wide} has no exact f64")));
+                    }
+                    wide as f64
+                }
+                DType::U64 => {
+                    return Err(invalid(
+                        "host Cast does not implement unsigned 64-bit integers",
+                    ));
                 }
                 DType::E2m1
                 | DType::Mxfp4
@@ -217,9 +228,39 @@ fn cast_chunk(src: &[u8], dst: &mut [u8], from: DType, to: DType) -> Result<(), 
                 .to_f32()
                 .to_le_bytes()
         }),
+        // ids a torch release keeps at i64 (a voice's token codes), read at
+        // the i32 the program states: each must fit
+        (DType::I64, DType::I32) => {
+            if src.len() / 8 * 4 != dst.len() {
+                return Err(invalid("cast chunk widths do not match its buffers"));
+            }
+            for (input, output) in src
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0)
+            {
+                let wide = i64::from_le_bytes(*input);
+                let narrow = i32::try_from(wide)
+                    .map_err(|_| invalid(format!("the i64 {wide} does not fit an i32")))?;
+                *output = narrow.to_le_bytes();
+            }
+            Ok(())
+        }
         _ => {
             let values = decode_values(src, from)?;
             let bytes = encode_values(&values, to)?;
+            // an i64 id lands only where the width it is cast to holds it
+            // exactly (an f32 to 2^24, a bf16 to 256); an id past that is
+            // read at an i32
+            if from == DType::I64 {
+                let back = decode_values(&bytes, to)?;
+                if let Some((wide, _)) = values.iter().zip(&back).find(|(a, b)| a != b) {
+                    return Err(invalid(format!(
+                        "the i64 {wide} has no exact {to:?}; read it at an i32"
+                    )));
+                }
+            }
             if bytes.len() != dst.len() {
                 return Err(invalid(format!(
                     "cast produced {} bytes for a {}-byte chunk",

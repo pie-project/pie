@@ -101,7 +101,7 @@ fn a_group_norm_of_more_groups_than_a_block_s_threads() {
                 .read_own(weight)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", weight.name));
         }
-        builder.build()
+        builder.build().expect("the contract builds")
     };
     drop(source);
 

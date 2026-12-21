@@ -59,8 +59,10 @@ pub fn embed_tabled(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_bfloat16" });
     nonzero(OP, "the row count this embedding table states", vocab)?;
+    // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     debug_assert_eq!(
-        ids.rows, y.rows,
+        ids.rows * ids.width.max(1),
+        y.rows,
         "the token ids handed over are the rows this gather lands"
     );
     let [rows_at, block_rows, hits, counting] = row_args(ctx, OP, rows)?;

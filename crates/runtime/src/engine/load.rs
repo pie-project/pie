@@ -97,8 +97,10 @@ pub fn deploy_of(name: &str) -> Option<poem::star::Deploy> {
     deployment(name).ok().map(|deployment| deployment.deploy)
 }
 
-pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
-    checkpoint::file::snapshot::open(checkpoint)
+/// The checkpoint at `checkpoint`, of a release directory the files `files`
+/// a program's import names alone, where it names them.
+pub fn open_source(checkpoint: &Path, files: Option<&[String]>) -> Result<ztensor::Source> {
+    checkpoint::file::snapshot::open_read(checkpoint, files)
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 

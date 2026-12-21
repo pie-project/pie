@@ -4,7 +4,9 @@
 //! device time against the guest's turnaround between frames. It decodes as
 //! a request does, through the guest's own step loop (`inferlet::step`), so
 //! what it times is what serving pays, and through no driver and no HTTP:
-//! no wire format, no tokenizer, no template.
+//! no wire format, no tokenizer, no template. The inputs its lane reads
+//! besides tokens (positions its program is given, say) are bound zeros:
+//! nothing here reads a token it decodes.
 //!
 //! Input: `{"tokens": [u32, ...], "max_tokens": n, "temperature": t,
 //! "top_p": p}`. It decodes `max_tokens` tokens whatever they are (an end of
@@ -12,6 +14,8 @@
 //! decoded.
 
 use inferlet::eta::prelude::*;
+use inferlet::model::{InputAxis, RowCount};
+use inferlet::pie::inferlet::types::Dtype as Wit;
 use inferlet::step;
 use serde::Deserialize;
 
@@ -27,6 +31,44 @@ struct Input {
 
 fn one() -> f32 {
     1.0
+}
+
+/// Binds zeros to each input `lane` reads, over its `rows` rows: one row
+/// a lane input's, the rows a row input's count states. A voxel input has
+/// no zeros that stand for a picture and is refused by name.
+fn zeros(pass: &ForwardPass, lane: u32, _start: u32, rows: u32) -> inferlet::Result<()> {
+    for decl in model::lane_of(&[])?.inputs {
+        let ch = match decl.axis {
+            InputAxis::Lane => filled([decl.width], decl.dtype),
+            InputAxis::Row => {
+                let rows = match decl.rows {
+                    Some(RowCount::Exact(n)) => n,
+                    Some(RowCount::Multiple(n)) if n > 0 => rows.div_ceil(n) * n,
+                    _ => rows,
+                };
+                filled([rows, decl.width], decl.dtype)
+            }
+            InputAxis::Voxel => {
+                return Err(format!(
+                    "the warm run binds zeros, and no zeros stand for the voxel input `{}`",
+                    decl.name
+                ));
+            }
+        };
+        pass.input(lane, &decl.name, &ch)?;
+    }
+    Ok(())
+}
+
+/// A channel of `shape`, zeros of `dtype`.
+fn filled<const N: usize>(shape: [u32; N], dtype: Wit) -> Channel {
+    let n = shape.iter().product::<u32>() as usize;
+    match dtype {
+        Wit::Bool => Channel::from_shaped(shape, vec![false; n]),
+        Wit::I32 => Channel::from_shaped(shape, vec![0i32; n]),
+        Wit::U32 => Channel::from_shaped(shape, vec![0u32; n]),
+        Wit::F32 => Channel::from_shaped(shape, vec![0.0f32; n]),
+    }
 }
 
 #[inferlet::main]
@@ -45,6 +87,7 @@ async fn main(input: String) -> std::result::Result<String, String> {
         images: &[],
         at: &[],
         ends: &[],
+        inputs: Some(std::rc::Rc::new(zeros)),
     };
     let mut run = step::prefill(Pipeline::new(), prompt, sampling, input.max_tokens, None).await?;
     let mut decoded = 0usize;

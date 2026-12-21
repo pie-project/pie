@@ -17,13 +17,14 @@ template <bool VEC>
 __global__ void embed(const i32* __restrict__ ids, const bf16* __restrict__ table,
                       bf16* __restrict__ y, int hidden, int vocab, int rows, int per_row,
                       const u32* __restrict__ win, const u64* __restrict__ rows_table, int block_rows,
-                      u32* __restrict__ hits) {
+                      u32* __restrict__ hits, int fan) {
     const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= static_cast<long long>(rows) * per_row) return;
     const Window window{win};
     const long long n = idx / per_row;
-    if (!window.live(n)) return;
-    const long long row = window.plane(n);
+    // A window counts tokens; routed ids hold `fan` routes a token.
+    if (!window.live(n, fan)) return;
+    const long long row = window.plane(n, fan);
     const int h = static_cast<int>(idx % per_row);
     const i32 raw = ids[row];
     const int id = raw >= 0 && raw < vocab ? raw : 0;

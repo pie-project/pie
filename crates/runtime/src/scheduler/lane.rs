@@ -262,6 +262,35 @@ fn roles_of(engine_idx: usize) -> Option<crate::store::roles::RolesHandle> {
     crate::store::registry::try_get(0, engine_idx).and_then(|stores| stores.roles)
 }
 
+/// Notes the frame engine `engine` is handed (the process's `fire`th), for
+/// the watch of a worker that dies in it to log ([`daemon::watch`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn note_fire(engine: usize, fire: u64, frame: &::engine::fire::FrameSubmission) {
+    if !daemon::watch::watched() {
+        return;
+    }
+    let mut instances = [0u64; 32];
+    let mut held = 0;
+    for att in frame.steps.iter().flat_map(|step| &step.attachments) {
+        if !instances[..held].contains(&att.instance.0) && held < instances.len() {
+            instances[held] = att.instance.0;
+            held += 1;
+        }
+    }
+    daemon::watch::note_fire(&daemon::watch::Fire {
+        engine: engine as u64,
+        fire,
+        steps: frame.steps.len() as u64,
+        rows: u64::from(frame.rows()),
+        lanes: frame.steps.iter().map(|step| step.lanes.len() as u64).sum(),
+        instances: &instances[..held],
+    });
+}
+
+/// A tab's engine has no process watching it, so nothing notes its fires.
+#[cfg(target_arch = "wasm32")]
+fn note_fire(_engine: usize, _fire: u64, _frame: &::engine::fire::FrameSubmission) {}
+
 /// With `PIE_CHECK_SLOT_REFS` set, a fire whose lanes name a slot of the
 /// engine's shared pool that is not handed out (its chunk not open for the
 /// shape, or the slot free in it) is refused, saying which: a page table
@@ -1623,7 +1652,8 @@ impl Lane {
                 }
                 return Err(format!("vm memory flush failed: {error}"));
             }
-            SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let fire = SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            note_fire(engine_idx, fire, &submitted);
             let submit_result = engine.submit_wave(frame.wave_slot, &submitted);
             // A served step's time, for the grace behind work waits: the
             // submit itself where the engine settles inside it, else from
