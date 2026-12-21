@@ -35,8 +35,8 @@ def parakeet(c):
     `c.tokenizer_vocab` states the release's id count."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        conv = subsampler(c),
-        encoder = conformer_encoder(c, c.dec_dim),
+        conv = subsampler(c, seconds = c.largest),
+        encoder = conformer_encoder(c, c.dec_dim, seconds = c.largest),
         decoder = transducer_decoder(c, c.vocab + len(c.durations)),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
@@ -55,7 +55,7 @@ def parakeet(c):
     # the joint: the blank, the durations scored past the tokens, and at
     # most `max_symbols_per_step` tokens a frame.
     meta = {
-        "audio": nemo_hearing(c.mels, normalized = True),
+        "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
         "transducer": {"blank": c.vocab - 1, "durations": c.durations, "max_symbols": 10},
     }
     return program(s, forward, precisions = precisions, meta = meta)
@@ -65,6 +65,9 @@ SIZES = {
     # Parakeet TDT 0.6B v3 (`nvidia/parakeet-tdt-0.6b-v3`, and `mlx-community/parakeet-tdt-0.6b-v3`'s repack of it).
     "tdt_0p6b_v3": struct(
         vocab = 8193,
+        # The longest clip one pass hears, in seconds: its card's "audio up
+        # to 24 minutes long with full attention".
+        largest = 1440,
         enc_dim = 1024,
         enc_heads = 8,
         enc_ffn = 4096,
