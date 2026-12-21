@@ -27,8 +27,9 @@ pub struct PatchSeat {
 pub struct VoxelSeat {
     pub rows: u64,
     pub clips: u64,
-    pub channels: u64,
-    pub dtype: Dtype,
+    /// The widest voxel input row, in bytes: each input is staged at its
+    /// own width and element.
+    pub row_bytes: u64,
     pub token_patch: Option<[u32; 3]>,
 }
 
@@ -494,19 +495,16 @@ impl Laid {
                 }
             })
             .collect();
-        let voxels = voxel.map(|seat| {
-            let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
-            VoxelAt {
-                payload: take(seat.rows * seat.channels * element),
-                grid: take(seat.clips * 4 * 4),
-                token_grid: if seat.token_patch.is_some() {
-                    take(seat.clips * 4 * 4)
-                } else {
-                    0
-                },
-                slots: take(seat.clips * 4),
-                seat,
-            }
+        let voxels = voxel.map(|seat| VoxelAt {
+            payload: take(seat.rows * seat.row_bytes),
+            grid: take(seat.clips * 4 * 4),
+            token_grid: if seat.token_patch.is_some() {
+                take(seat.clips * 4 * 4)
+            } else {
+                0
+            },
+            slots: take(seat.clips * 4),
+            seat,
         });
         let capture = capture.then(|| {
             let ints = lanes * u64::from(crate::kernels_slang::attn::score::TABLE_INTS);
@@ -1261,14 +1259,13 @@ impl<B: GpuApi> Inputs<B> {
             }
             (Some(staged), Some(at)) => {
                 let seat = at.seat;
-                let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
                 let clips = (staged.grid.len() / 4) as u64;
                 for (what, have, ceiling) in [
                     ("voxel clips", clips, seat.clips),
                     (
                         "voxel payload bytes",
                         staged.payload.len() as u64,
-                        seat.rows * seat.channels * element,
+                        seat.rows * seat.row_bytes,
                     ),
                     (
                         "voxel token grid",
@@ -1303,8 +1300,10 @@ impl<B: GpuApi> Inputs<B> {
                     payload: Tensor::new(
                         handles.bind(&self.store, at.payload, self.laid.room(at.payload)?)?,
                         u32::try_from(seat.rows).unwrap_or(u32::MAX),
-                        u32::try_from(seat.channels).unwrap_or(u32::MAX),
-                        seat.dtype,
+                        // Its bytes: a voxel input reads it at its own
+                        // width and element.
+                        u32::try_from(seat.row_bytes).unwrap_or(u32::MAX),
+                        Dtype::U8,
                     ),
                     grid: Tensor::new(
                         handles.bind(&self.store, at.grid, self.laid.room(at.grid)?)?,

@@ -418,6 +418,8 @@ pub struct Shell {
 
     patch_seat: Option<crate::inputs::PatchSeat>,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
+    /// Each voxel input, by id.
+    voxel_inputs: Vec<poem_exec::feeds::Seat>,
     /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
     patch_fold: u32,
@@ -1558,24 +1560,20 @@ impl PreparedLoad<'_> {
             });
         }
         let seats = feeds.seats();
-        let voxel_seat = boot.voxels.as_ref().map(|ladder| {
-            let mut channels = 0u64;
-            let mut dtype = None;
-            for (seat, _) in feeds.inputs.iter().filter(|(seat, _)| seat.voxel()) {
-                channels = channels.max(u64::from(seat.width));
-                dtype = Some(seat.dtype);
-            }
-            let dtype = dtype.unwrap_or(Dtype::Bf16);
-            crate::inputs::VoxelSeat {
-                rows: u64::from(ladder.max_voxels),
-                clips: u64::from(ladder.max_clips),
-                channels: channels.max(1),
-                dtype,
-                token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
-                    poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-                    _ => None,
-                }),
-            }
+        // Each voxel input, by id: staged at its own width and element.
+        let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_seat = boot.voxels.as_ref().map(|ladder| crate::inputs::VoxelSeat {
+            rows: u64::from(ladder.max_voxels),
+            clips: u64::from(ladder.max_clips),
+            row_bytes: (voxel_inputs.iter())
+                .map(poem_exec::feeds::Seat::row_bytes)
+                .max()
+                .unwrap_or(0)
+                .max(1),
+            token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
+                poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
+                _ => None,
+            }),
         });
         let selections = feeds.selections.len();
         // The activation span: the range's top, the kernel
@@ -2563,6 +2561,7 @@ impl PreparedLoad<'_> {
             nan_flags,
             patch_seat,
             voxel_seat,
+            voxel_inputs,
             token_gridded,
             patch_fold,
             drops_patch_rows,
@@ -3239,9 +3238,16 @@ impl Shell {
         })
     }
 
+    /// The voxel inputs the load reads, by id.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.voxel_seat.map(|seat| seat.dtype)
+    pub fn voxel_inputs(&self) -> &[poem_exec::feeds::Seat] {
+        &self.voxel_inputs
+    }
+
+    /// Whether the load seats a voxel axis.
+    #[must_use]
+    pub fn seats_voxels(&self) -> bool {
+        self.voxel_seat.is_some()
     }
 
     #[must_use]
@@ -3669,6 +3675,8 @@ pub struct Clips<'a> {
     pub lane: u32,
     pub boxes: &'a [[u32; 3]],
     pub payload: &'a [u8],
+    /// The voxel input a host `payload` feeds.
+    pub input: u32,
 }
 
 /// A load's capturing lanes' score rows ([`poem_ir::Dim::Capturing`]):

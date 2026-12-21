@@ -40,8 +40,9 @@ struct PackingAt {
 pub struct VoxelSeat {
     pub rows: u64,
     pub clips: u64,
-    pub channels: u64,
-    pub dtype: Dtype,
+    /// The widest voxel input row, in bytes: each input is staged at its
+    /// own width and element.
+    pub row_bytes: u64,
     pub token_patch: Option<[u32; 3]>,
 }
 
@@ -993,19 +994,16 @@ impl Inputs {
                 }
             })
             .collect();
-        let voxels = voxel.map(|seat| {
-            let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
-            VoxelAt {
-                payload: take(seat.rows * seat.channels * element, Scales::WHOLE),
-                grid: take(seat.clips * 4 * 4, Scales::WHOLE),
-                token_grid: if seat.token_patch.is_some() {
-                    take(seat.clips * 4 * 4, Scales::WHOLE)
-                } else {
-                    0
-                },
-                slots: take(seat.clips * 4, Scales::WHOLE),
-                seat,
-            }
+        let voxels = voxel.map(|seat| VoxelAt {
+            payload: take(seat.rows * seat.row_bytes, Scales::WHOLE),
+            grid: take(seat.clips * 4 * 4, Scales::WHOLE),
+            token_grid: if seat.token_patch.is_some() {
+                take(seat.clips * 4 * 4, Scales::WHOLE)
+            } else {
+                0
+            },
+            slots: take(seat.clips * 4, Scales::WHOLE),
+            seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4, Scales::rows(AXES * 4)));
         let rs_replay = take(lanes * 4, Scales::lanes(4));
@@ -1834,14 +1832,13 @@ impl Inputs {
             }
             (Some(staged), Some(at)) => {
                 let seat = at.seat;
-                let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
                 let clips = (staged.grid.len() / 4) as u64;
                 for (what, have, ceiling) in [
                     ("voxel clips", clips, seat.clips),
                     (
                         "voxel payload bytes",
                         staged.payload.len() as u64,
-                        seat.rows * seat.channels * element,
+                        seat.rows * seat.row_bytes,
                     ),
                     (
                         "voxel token grid",
@@ -1872,18 +1869,20 @@ impl Inputs {
                     self.store.write(at.payload, staged.payload)?;
                 }
                 let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
-                let width = u32::try_from(seat.channels).unwrap_or(u32::MAX);
+                // Its bytes: a voxel input reads it at its own width and
+                // element.
+                let width = u32::try_from(seat.row_bytes).unwrap_or(u32::MAX);
                 let voxel_rows = u32::try_from(seat.rows).unwrap_or(u32::MAX);
                 Some(VoxelHandles {
                     payload: Tensor::new(
                         handles.bind(
                             self.store.view(),
                             self.store.at(at.payload),
-                            seat.rows * seat.channels * element,
+                            seat.rows * seat.row_bytes,
                         )?,
                         voxel_rows,
                         width,
-                        seat.dtype,
+                        Dtype::U8,
                     ),
                     grid: Tensor::new(
                         handles.bind(self.store.view(), self.store.at(at.grid), clips * 4 * 4)?,

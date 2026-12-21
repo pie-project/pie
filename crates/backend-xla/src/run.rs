@@ -972,14 +972,14 @@ impl<'c> Run<'c> {
                 id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
-                ..
+                dtype,
             } => {
                 let voxels = dit.voxels.unwrap_or_else(|| missing("the voxel input"));
                 assert_eq!(
-                    voxels.width, width,
-                    "value {at} reads a {width}-wide voxel input (guest input {id}) and this \
-                     fire fed a {}-wide one: the clips ran in another class",
-                    voxels.width
+                    (voxels.width, voxels.dtype),
+                    (width, dtype),
+                    "value {at} reads a {width}-wide {dtype:?} voxel input (guest input {id}) \
+                     and this fire fed another: the clips ran in another class",
                 );
                 voxels
             }

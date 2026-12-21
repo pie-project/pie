@@ -1572,10 +1572,11 @@ impl engine::Tiers for Xla {
     }
 }
 
-/// Per lane its input cells (id, bytes in the input's element); per voxel row its payload.
+/// Per lane its input cells (id, bytes in the input's element); per voxel
+/// row the voxel input it feeds and its payload.
 struct LaneFeeds {
     cells: Vec<Vec<(u32, Vec<u8>)>>,
-    voxels: Vec<Vec<u8>>,
+    voxels: Vec<(u32, Vec<u8>)>,
 }
 
 /// `PIE_XLA_CAPTURE=<dir>` writes every submitted step there as JSON
@@ -1883,7 +1884,7 @@ impl Xla {
         };
         let shell = self.shell.as_ref();
         let mut cells: Vec<Vec<(u32, Vec<u8>)>> = vec![Vec::new(); lanes.len()];
-        let mut voxel_cells: Vec<Option<Vec<u8>>> = vec![None; lanes.len()];
+        let mut voxel_cells: Vec<Option<(u32, Vec<u8>)>> = vec![None; lanes.len()];
         for (at, lane) in lanes.iter().enumerate() {
             for feed in &lane.inputs {
                 let seat = shell
@@ -1917,7 +1918,7 @@ impl Xla {
                     ))
                 })?;
                 if seat.voxel() {
-                    voxel_cells[at] = Some(bytes);
+                    voxel_cells[at] = Some((feed.id, bytes));
                 } else {
                     cells[at].push((feed.id, bytes));
                 }
@@ -1936,20 +1937,20 @@ impl Xla {
                 );
                 continue;
             }
-            let Some(element) = shell.and_then(Shell::voxel_element) else {
+            let Some(shell) = shell else {
                 return Err(Error::Invalid(format!(
-                    "lane {} carries a voxel payload and this plan reads no voxel input",
+                    "lane {} carries a voxel payload and no plan is loaded",
                     row.lane
                 )));
             };
-            voxels.push(
-                crate::dit::payload_bytes(&row.payload, element).map_err(|why| {
-                    Error::Unsupported {
-                        verb: why,
-                        engine: "xla",
-                    }
-                })?,
-            );
+            let (_, bytes) = poem_exec::feeds::voxel_payload(
+                shell.voxel_inputs(),
+                row.input,
+                &row.payload,
+                row.voxels(),
+            )
+            .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+            voxels.push((row.input, bytes));
         }
 
         Ok(LaneFeeds { cells, voxels })
@@ -2513,10 +2514,11 @@ impl Xla {
             .voxels
             .iter()
             .zip(&fed.voxels)
-            .map(|(row, payload)| crate::serve::Clips {
+            .map(|(row, (input, payload))| crate::serve::Clips {
                 lane: row.lane,
                 clips: &row.clips,
                 payload,
+                input: *input,
             })
             .collect();
         // The readout stays on the device: guest passes read it there, and

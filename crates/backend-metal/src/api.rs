@@ -467,29 +467,6 @@ fn patch_bytes(
     }
 }
 
-fn voxel_bytes(
-    payload: &[f32],
-    element: poem_ir::Dtype,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    match element {
-        poem_ir::Dtype::Bf16 => Ok(payload
-            .iter()
-            .flat_map(|&v| bf16_bits(v).to_le_bytes())
-            .collect()),
-        poem_ir::Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
-        _ => Err(
-            "a voxel submission against a plan whose voxel element is neither `bf16` \
-                  nor `f32`, which is the pair every VAE in this catalog computes in",
-        ),
-    }
-}
-
-fn bf16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let rounding = 0x7fff + ((bits >> 16) & 1);
-    ((bits + rounding) >> 16) as u16
-}
-
 /// The adapter an instance bound with `seeds` lands, by its content: two
 /// independent 64-bit digests (FNV-1a high, SipHash low) of the sink's site
 /// word and, in the sink's plane order, each plane's bank role, its seed's
@@ -1920,25 +1897,30 @@ impl Metal {
                 })?);
             }
         }
-        let mut voxel_payloads: Vec<Vec<u8>> = Vec::with_capacity(submission.voxels.len());
-        if !submission.voxels.is_empty() && self.loaded_mut()?.voxel_element().is_none() {
+        if !submission.voxels.is_empty() && !self.loaded_mut()?.seats_voxels() {
             return Err(Error::Invalid(
                 "this step submits VAE clips and the loaded plan states no voxel row; a \
                  model with no autoencoder has nothing to decode them with"
                     .into(),
             ));
         }
-        let voxel_element = self
-            .loaded_mut()?
-            .voxel_element()
-            .unwrap_or(poem_ir::Dtype::Bf16);
+        // Each row's payload at the element of the input it names; a
+        // channel-fed row carries none.
+        let loaded = self.loaded_mut()?;
+        let mut voxel_payloads: Vec<Vec<u8>> = Vec::with_capacity(submission.voxels.len());
         for row in &submission.voxels {
-            voxel_payloads.push(voxel_bytes(&row.payload, voxel_element).map_err(|why| {
-                Error::Unsupported {
-                    verb: why,
-                    engine: "metal",
-                }
-            })?);
+            if row.payload.is_empty() {
+                voxel_payloads.push(Vec::new());
+                continue;
+            }
+            let (_, bytes) = poem_exec::feeds::voxel_payload(
+                loaded.voxel_inputs(),
+                row.input,
+                &row.payload,
+                row.voxels(),
+            )
+            .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+            voxel_payloads.push(bytes);
         }
         let clips: Vec<crate::serve::Clips<'_>> = submission
             .voxels
@@ -1948,6 +1930,7 @@ impl Metal {
                 lane: row.lane,
                 boxes: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
 
