@@ -37,8 +37,9 @@ impl Transcriber {
     /// The bound model's: a transducer or a CTC head where its meta states
     /// one (`transducer`, `ctc`), else a decoder over memory where its
     /// `decode` reading has a `memory` stream, else the encoder's rows
-    /// spoken into its `text` reading. `chunks_a_pass` is the latter's.
-    pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
+    /// spoken into its `text` reading. `chunks_a_pass` is the latter's,
+    /// where the route says it.
+    pub fn bind(chunks_a_pass: Option<usize>) -> Result<Transcriber> {
         let meta = model::meta_value()?;
         if let Some(rules) = meta.get("transducer") {
             return crate::transducer::Transducer::bind(rules.clone()).map(Transcriber::Transducer);
@@ -145,6 +146,10 @@ pub struct Hearing {
     /// The convolutions a chunk passes, each `[kernel, stride, padding]`
     /// over its frames.
     pub convs: Vec<crate::ear::Conv>,
+    /// Chunks one convolution pass takes, as the program states its
+    /// convolution input; one where unstated.
+    #[serde(default)]
+    pub chunks_a_pass: Option<usize>,
 }
 
 /// The turn a clip sits in, and how the model answers it.
@@ -332,7 +337,7 @@ pub struct Spliced {
     /// The answer's marker, where it is one token.
     mark: Option<u32>,
     /// Chunks a convolution pass takes, `[count][mels][chunk]`: the
-    /// engine's voxel rung must hold them.
+    /// program's convolution input must hold them.
     chunks_a_pass: usize,
 }
 
@@ -344,9 +349,11 @@ pub struct Heard {
 }
 
 impl Spliced {
-    /// The bound model's, `chunks_a_pass` chunks to a convolution pass.
-    pub fn bind(chunks_a_pass: usize) -> Result<Spliced> {
+    /// The bound model's, `chunks_a_pass` chunks to a convolution pass
+    /// where the route says, else as many as its meta states.
+    pub fn bind(chunks_a_pass: Option<usize>) -> Result<Spliced> {
         let meta = Meta::bound()?;
+        let chunks_a_pass = chunks_a_pass.or(meta.audio.chunks_a_pass).unwrap_or(1);
         let spelling = &meta.transcribe;
         Ok(Spliced {
             conv: Lane::of("audio.conv")?,

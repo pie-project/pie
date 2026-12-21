@@ -102,6 +102,18 @@ interface media {
         // Its length, in seconds of the samples decoded.
         seconds: func() -> f64;
 
+        // Its samples, at the model's rate, as decoded (before any padding).
+        length: func() -> u32;
+
+        // `len` of its samples from `start`, as decoded. A span past the
+        // clip is refused by name.
+        samples: func(start: u32, len: u32) -> result<list<f32>, error>;
+
+        // The samples `start..start + len` heard as a clip of their own, as
+        // `decode` hears one (its log-mel, and any normalization, over them
+        // alone). A span past the clip is refused by name.
+        piece: func(start: u32, len: u32) -> result<audio, error>;
+
         // Put `count` runs of `len` frames from frame `start` into `ch`'s
         // cell, each `[mels][len]` row-major (or, `by-frame`, `[len][mels]`:
         // each frame's bands together) and one after the next, as f32:
