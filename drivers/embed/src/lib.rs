@@ -83,22 +83,27 @@ async fn serve(
         let width = reading.width().unwrap_or(0);
         embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
     }
+    // A model's tokenizer is read only for its texts: a picture-only
+    // embedder may state none.
     let pad = match cut.pad_to {
-        Some(rows) => Some((
+        Some(rows) if texts => Some((
             rows as usize,
             model::role("pad").ok_or_else(|| {
                 ApiError::openai_server("this format pads its texts and the model states no `pad`")
             })?,
         )),
-        None => None,
+        _ => None,
     };
-    let ids = tokens(
-        &req,
-        model::encode,
-        model::role("bos"),
-        model::role("eos"),
-        pad,
-    );
+    let ids = match texts {
+        true => tokens(
+            &req,
+            model::encode,
+            model::role("bos"),
+            model::role("eos"),
+            pad,
+        ),
+        false => Vec::new(),
+    };
     let seat = model::max_sequence_tokens();
     for (i, ids) in ids.iter().enumerate() {
         embeddings::input_fits(i, ids.len() as u32, seat)?;
