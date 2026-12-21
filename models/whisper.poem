@@ -356,6 +356,10 @@ def whisper(c):
         "transcribe": {
             "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
             "stops": ["<|endoftext|>"],
+            # Its release's `whisper/decoding.py`: `sample_len =
+            # options.sample_len or model.dims.n_text_ctx // 2`, 224 a
+            # window.
+            "cap": {"most": 224},
             "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
         },
     }

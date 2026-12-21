@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 /// The bound model's speech program.
 pub enum Transcriber {
-    Spliced(Spliced),
+    Spliced(Box<Spliced>),
     Attended(crate::attended::Attended),
     Ctc(crate::ctc::Ctc),
     Transducer(crate::transducer::Transducer),
@@ -50,7 +50,7 @@ impl Transcriber {
         if model::lane_of(&[("reading", "decode"), ("stream", "memory")]).is_ok() {
             return crate::attended::Attended::bind().map(Transcriber::Attended);
         }
-        Spliced::bind(chunks_a_pass).map(Transcriber::Spliced)
+        Spliced::bind(chunks_a_pass).map(|s| Transcriber::Spliced(Box::new(s)))
     }
 
     /// The longest clip, in whole seconds, one pass of this deployment
@@ -168,6 +168,8 @@ pub struct Spelling {
     pub unknown_language: Option<String>,
     /// The tokens that end the answer.
     pub stops: Vec<String>,
+    /// The most tokens an answer writes, as the release caps it.
+    pub cap: crate::cap::Cap,
     /// The languages it names, by ISO-639-1 code.
     pub languages: BTreeMap<String, String>,
 }
@@ -454,9 +456,12 @@ impl Spliced {
         }
         let tail = model::encode(&tail);
         let n = (head.len() + audio_tokens + tail.len()) as u32;
+        let most = sampling
+            .max_tokens
+            .unwrap_or_else(|| spelling.cap.tokens(clip.seconds(), n as usize));
 
         let ws = WorkingSet::new();
-        ws.reserve(n + sampling.max_tokens as u32 + 1)
+        ws.reserve(n + most as u32 + 1)
             .context("reserve KV slots")?;
         let kv = Kv {
             text: &self.text,
@@ -475,7 +480,7 @@ impl Spliced {
 
         let mut out: Vec<u32> = Vec::new();
         let mut sent = String::new();
-        for step in 0..sampling.max_tokens {
+        for step in 0..most {
             let token = next.take_host::<i32>().await? as u32;
             if self.stops.contains(&token) {
                 break;
@@ -488,7 +493,7 @@ impl Spliced {
                 on_text(piece);
                 sent.push_str(piece);
             }
-            if step + 1 == sampling.max_tokens {
+            if step + 1 == most {
                 break;
             }
             next = kv
@@ -518,7 +523,9 @@ impl Spliced {
 pub struct Sampling {
     /// 0 for the argmax.
     pub temperature: f32,
-    pub max_tokens: usize,
+    /// The most tokens a pass writes, where the route states it; else the
+    /// model's `meta.transcribe.cap`.
+    pub max_tokens: Option<usize>,
     pub seed: u32,
 }
 
@@ -612,6 +619,7 @@ mod tests {
                 "answer": "language {language}<asr_text>",
                 "unknown_language": "None",
                 "stops": ["<|im_end|>", "<|endoftext|>"],
+                "cap": {"most": 512},
                 "languages": {"en": "English", "zh": "Chinese", "fr": "French",
                               "fil": "Filipino", "tl": "Filipino"},
             },

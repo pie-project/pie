@@ -33,6 +33,9 @@ pub struct Prompting {
     pub prompt: Vec<String>,
     /// The tokens that end the transcript.
     pub stops: Vec<String>,
+    /// The most tokens a window's transcript writes, as the release caps
+    /// it.
+    pub cap: crate::cap::Cap,
     /// The languages it transcribes, by ISO-639 code.
     pub languages: BTreeMap<String, Spoken>,
     /// The language of a request that says none; where unstated, the model
@@ -196,6 +199,7 @@ impl Attended {
         while start < frames {
             let len = chunk.min(frames - start);
             let (memory, _) = self.hear(clip, start, len, &pipe).await?;
+            let seconds = clip.seconds() * f64::from(len) / f64::from(frames);
             // Windows join as the model writes them: a token carries its
             // own leading space where its language spaces words.
             let lead = heard.text.clone();
@@ -203,6 +207,7 @@ impl Attended {
                 .decode(
                     &memory,
                     heard.language.as_deref(),
+                    seconds,
                     sampling,
                     &pipe,
                     &mut |raw| {
@@ -236,6 +241,7 @@ impl Attended {
         &self,
         memory: &[f32],
         language: Option<&str>,
+        seconds: f64,
         sampling: Sampling,
         pipe: &Pipeline,
         on_text: &mut dyn FnMut(&str),
@@ -249,7 +255,10 @@ impl Attended {
             ),
             None => None,
         };
-        let slots = self.prompt.len() as u32 + sampling.max_tokens as u32 + 1;
+        let most = sampling
+            .max_tokens
+            .unwrap_or_else(|| self.meta.transcribe.cap.tokens(seconds, self.prompt.len()));
+        let slots = self.prompt.len() as u32 + most as u32 + 1;
         let seated = self.decoder.seat(memory, slots, self.stops[0])?;
 
         // Where no language is said, the model names it at the first
@@ -285,18 +294,11 @@ impl Attended {
             Pick::Greedy
         };
         let out = seated
-            .decode(
-                &prompt,
-                &self.stops,
-                sampling.max_tokens,
-                pick,
-                pipe,
-                &mut |out| {
-                    if let Ok(raw) = model::decode(out) {
-                        on_text(&raw);
-                    }
-                },
-            )
+            .decode(&prompt, &self.stops, most, pick, pipe, &mut |out| {
+                if let Ok(raw) = model::decode(out) {
+                    on_text(&raw);
+                }
+            })
             .await?;
         Ok((code, out))
     }
@@ -319,18 +321,33 @@ mod tests {
     use super::*;
 
     /// Whisper's, as `models/whisper.poem` states it.
-    fn whisper() -> Meta {
-        serde_json::from_value(serde_json::json!({
+    fn whisper_json() -> serde_json::Value {
+        serde_json::json!({
             "audio": {"rate": 16000, "mels": 80, "n_fft": 400, "hop": 160, "pad_to": 480000,
                       "chunk": 3000, "grid": "channels", "convs": [[3, 1, 1], [3, 2, 1]]},
             "transcribe": {
                 "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
                 "stops": ["<|endoftext|>"],
+                "cap": {"most": 224},
                 "languages": {"en": {"token": "<|en|>", "name": "English"},
                               "fr": {"token": "<|fr|>", "name": "French"}},
             },
-        }))
-        .unwrap()
+        })
+    }
+
+    fn whisper() -> Meta {
+        serde_json::from_value(whisper_json()).unwrap()
+    }
+
+    #[test]
+    fn a_model_that_states_no_cap_is_refused() {
+        assert_eq!(whisper().transcribe.cap, crate::cap::Cap::Most(224));
+        let mut meta = whisper_json();
+        meta["transcribe"].as_object_mut().unwrap().remove("cap");
+        let why = serde_json::from_value::<Meta>(meta)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("cap"), "{why}");
     }
 
     #[test]

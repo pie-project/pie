@@ -297,6 +297,11 @@ def qwen3_asr(c):
             "answer": "language {language}<asr_text>",
             "unknown_language": "None",
             "stops": ["<|im_end|>", "<|endoftext|>"],
+            # Its release's `qwen_asr/inference/qwen3_asr.py`: the
+            # transformers backend's default,
+            # `Qwen3ASRModel.from_pretrained(..., max_new_tokens = 512)`, a
+            # chunk.
+            "cap": {"most": 512},
             "languages": LANGUAGES,
         },
     }
