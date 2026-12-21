@@ -280,7 +280,7 @@ mod tests {
                 "text": "text_embed",
                 "mel": {"bins": 100, "n_fft": 1024, "hop": 256, "floor": 1e-5},
                 "rms": 0.1,
-                "close": ". ",
+                "close": ". ", "spaced": true,
                 "trim": {
                     "splits": [{"silence_ms": 1000, "db": -50.0, "keep_ms": 1000}],
                     "seek_ms": 10, "least_ms": 6000, "most_ms": 12000,

@@ -265,8 +265,11 @@ def f5_tts(c):
     # magnitudes, the bank of `bins` HTK bands unnormalized over an STFT of
     # `n_fft` every `hop` samples, centered, floored at `floor`), the
     # loudness a quieter clip is raised to (`rms`, and the speech lowered by
-    # as much), how its transcript ends (`close`) and how the release's
-    # inference trims it (`trim`: split on each `splits` silence, longer than
+    # as much), how its transcript ends (`close`: the release's preprocess
+    # closes it ". "), whether the text joins it after a space where it ends
+    # in a one-byte character (`spaced`: `infer_batch_process` adds one, so
+    # an English transcript ends in two), and how the release's inference
+    # trims it (`trim`: split on each `splits` silence, longer than
     # `silence_ms` under `db` dBFS sought every `seek_ms`, keeping `keep_ms`
     # of it, its pieces joined while past `least_ms` they stay within
     # `most_ms`, the next split tried where they do not, then cut at
@@ -291,6 +294,7 @@ def f5_tts(c):
             "mel": {"bins": c.mel_dim, "n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop, "floor": 1e-5},
             "rms": 0.1,
             "close": ". ",
+            "spaced": True,
             "trim": {
                 "splits": [
                     {"silence_ms": 1000, "db": -50.0, "keep_ms": 1000},
