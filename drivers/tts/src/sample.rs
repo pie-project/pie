@@ -1,6 +1,9 @@
 //! The host's draws the speech programs share: a seeded stream of draws,
-//! log-probabilities, classifier-free guidance in logit or log-probability
-//! space, and a code drawn among the likeliest at a temperature.
+//! log-probabilities, classifier-free guidance in the form each release
+//! writes it ([`Form`]), over logits, log-probabilities or a flow's
+//! velocities, and a code drawn among the likeliest at a temperature.
+
+use serde::Deserialize;
 
 /// A deterministic stream of draws.
 pub struct Rng(u64);
@@ -57,27 +60,52 @@ pub fn log_softmax(x: &mut [f32]) {
     }
 }
 
-/// `cond`'s logits guided away from `uncond`'s by `weight`:
-/// `cond + weight * (cond - uncond)`.
-pub fn guide_logits(cond: &[f32], uncond: &[f32], weight: f32) -> Vec<f32> {
+/// How guided (`c`) and unguided (`u`) values (logits, log-probabilities,
+/// a flow's velocities) combine under a weight
+/// `w`, in the float expression the release computes, so the sum rounds as
+/// its does: `push`, `c + (c - u) w`; `blend`, `(1 + w) c - w u`;
+/// `from_uncond`, `u + w (c - u)` (its weight on the release's own scale,
+/// where 1 is the guided velocity alone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Form {
+    Push,
+    Blend,
+    FromUncond,
+}
+
+impl Form {
+    /// `c` and `u` combined under `w`.
+    #[must_use]
+    pub fn guide(self, c: f32, u: f32, w: f32) -> f32 {
+        match self {
+            Form::Push => c + (c - u) * w,
+            Form::Blend => (1.0 + w) * c - w * u,
+            Form::FromUncond => u + w * (c - u),
+        }
+    }
+}
+
+/// `cond` guided from `uncond` by `weight` in `form`, each value its own.
+pub fn guide(form: Form, cond: &[f32], uncond: &[f32], weight: f32) -> Vec<f32> {
     cond.iter()
         .zip(uncond)
-        .map(|(&c, &u)| c + weight * (c - u))
+        .map(|(&c, &u)| form.guide(c, u, weight))
         .collect()
 }
 
-/// `cond` guided away from `uncond` by `weight` in log-probability space,
-/// in place: each made log-probabilities, then `cond + weight * (cond -
-/// uncond)` made log-probabilities again. `uncond` is left as its
-/// log-probabilities.
-pub fn guide_log_probs(cond: &mut [f32], uncond: &mut [f32], weight: f32) {
+/// `cond` guided from `uncond` by `weight` in `form` in log-probability
+/// space, in place: each made log-probabilities, then combined and made
+/// log-probabilities again. `uncond` is left as its log-probabilities.
+/// Weight 0 is no guidance: `cond`'s log-probabilities alone.
+pub fn guide_log_probs(form: Form, cond: &mut [f32], uncond: &mut [f32], weight: f32) {
     log_softmax(cond);
     if weight == 0.0 {
         return;
     }
     log_softmax(uncond);
     for (c, &u) in cond.iter_mut().zip(uncond.iter()) {
-        *c += weight * (*c - u);
+        *c = form.guide(*c, u, weight);
     }
     log_softmax(cond);
 }
@@ -167,6 +195,57 @@ pub fn draw(logits: &[f32], by: Draw, unit: f64) -> u32 {
 mod tests {
     use super::*;
 
+    /// Awkward velocities and weights, the same each run.
+    fn draws() -> impl Iterator<Item = (f32, f32, f32)> {
+        let mut z = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            z ^= z << 13;
+            z ^= z >> 7;
+            z ^= z << 17;
+            ((z >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 7.3
+        };
+        (0..4096).map(move |_| (next(), next(), next().abs() / 3.0))
+    }
+
+    #[test]
+    fn each_form_rounds_as_its_release_writes_it() {
+        let bits = |a: f32, b: f32| a.to_bits() == b.to_bits();
+        let mut apart = false;
+        for (c, u, w) in draws() {
+            // F5-TTS: `pred + (pred - null_pred) * cfg_strength`.
+            assert!(bits(Form::Push.guide(c, u, w), c + (c - u) * w));
+            // Chatterbox's T3 codes: `cond + cfg * (cond - uncond)`.
+            assert!(bits(Form::Push.guide(c, u, w), c + w * (c - u)));
+            // OmniVoice, on log-probabilities: `c_log_probs + guidance_scale
+            // * (c_log_probs - u_log_probs)`.
+            assert!(bits(Form::Push.guide(c, u, w), c + w * (c - u)));
+            // Chatterbox's flow: `(1.0 + cfg_rate) * dxdt - cfg_rate * cfg_dxdt`.
+            assert!(bits(Form::Blend.guide(c, u, w), (1.0 + w) * c - w * u));
+            // VoxCPM2 (`st_star` 1): `cfg_dphi_dt * st_star + cfg_value *
+            // (dphi_dt - cfg_dphi_dt * st_star)`.
+            let st = 1.0f32;
+            assert!(bits(
+                Form::FromUncond.guide(c, u * st, w),
+                u * st + w * (c - u * st)
+            ));
+            apart |= !bits(Form::Push.guide(c, u, w), Form::Blend.guide(c, u, w));
+        }
+        // The forms are one sum, rounded apart: which one is stated matters.
+        assert!(apart);
+    }
+
+    #[test]
+    fn the_stream_draws_standard_normals() {
+        let mut rng = Rng::new(7);
+        let v: Vec<f32> = (0..20_000).map(|_| rng.normal()).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let var = v.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / v.len() as f32;
+        assert!(
+            mean.abs() < 0.03 && (var - 1.0).abs() < 0.05,
+            "{mean} {var}"
+        );
+    }
+
     #[test]
     fn log_probabilities_sum_to_one_and_guidance_leans_from_the_unguided() {
         let mut x = vec![1.0, 2.0, 3.0];
@@ -174,14 +253,17 @@ mod tests {
         let sum: f32 = x.iter().map(|v| v.exp()).sum();
         assert!((sum - 1.0).abs() < 1e-6, "{sum}");
         let (mut c, mut u) = (vec![0.0, 1.0, 0.0], vec![0.0, 2.0, 0.0]);
-        guide_log_probs(&mut c, &mut u, 2.0);
+        guide_log_probs(Form::Push, &mut c, &mut u, 2.0);
         let sum: f32 = c.iter().map(|v| v.exp()).sum();
         assert!((sum - 1.0).abs() < 1e-5, "{sum}");
         // The unguided likes code 1 more than the guided: guidance lowers it.
         let mut plain = vec![0.0, 1.0, 0.0];
         log_softmax(&mut plain);
         assert!(c[1] < plain[1]);
-        assert_eq!(guide_logits(&[1.0, 2.0], &[1.0, 0.0], 0.5), vec![1.0, 3.0]);
+        assert_eq!(
+            guide(Form::Push, &[1.0, 2.0], &[1.0, 0.0], 0.5),
+            vec![1.0, 3.0]
+        );
     }
 
     #[test]

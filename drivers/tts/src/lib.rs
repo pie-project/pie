@@ -322,12 +322,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         )?;
         let rate = voice.rate();
         voice
-            .speak(
-                &prompt,
-                voice.patches(&prompt, most),
-                seed,
-                &mut |piece| sink(rate, piece),
-            )
+            .speak(&prompt, voice.patches(&prompt, most), seed, &mut |piece| {
+                sink(rate, piece)
+            })
             .await
             .map_err(ApiError::openai_server)?;
         rate

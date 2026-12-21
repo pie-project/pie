@@ -207,7 +207,8 @@ def omnivoice(c):
     # rate and a frame's samples; the frames the codec's decoder reads past
     # a frame on each side (a clip decoded in pieces reads that many more
     # each side of its own); the unmasking (the code that masks a
-    # frame's book, the steps, the guidance scale, the schedule's time shift,
+    # frame's book, the steps, the guidance scale and the form the release
+    # combines the log-probabilities in, `c + w * (c - u)`, the schedule's time shift,
     # the penalty a later book's score takes, the temperatures a position and
     # a code are drawn at, and the share of codes a drawn code is among); the
     # frames a text speaks for (its characters' weights against a reference
@@ -224,6 +225,7 @@ def omnivoice(c):
             "mask": 1024,
             "steps": 32,
             "guidance": 2.0,
+            "form": "push",
             "t_shift": 0.1,
             "book_penalty": 5.0,
             "position_temperature": 5.0,

@@ -10,7 +10,7 @@
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
 use crate::kv::Kv;
-use crate::sample::{Draw, Rng, draw, guide_logits};
+use crate::sample::{Draw, Form, Rng, draw, guide};
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
@@ -60,7 +60,8 @@ pub struct SentenceEnd {
 
 /// The speech LM: its reading and its conditioning's, its start and stop
 /// codes (those from `codes` on are no speech), the text's markers, the
-/// guidance weight, the most codes it says and how each is drawn.
+/// guidance weight and the form its release combines the logits in, the
+/// most codes it says and how each is drawn.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct SpeechLm {
     pub lm: String,
@@ -70,6 +71,7 @@ pub struct SpeechLm {
     pub codes: u32,
     pub text: SpeechText,
     pub guidance: f32,
+    pub form: Form,
     pub max_codes: usize,
     pub sampling: CodeSampling,
 }
@@ -156,12 +158,13 @@ struct Voice {
 pub fn draw_code(
     cond: &[f32],
     uncond: &[f32],
+    form: Form,
     weight: f32,
     said: &[u32],
     by: CodeSampling,
     unit: f64,
 ) -> u32 {
-    let mut logits = guide_logits(cond, uncond, weight);
+    let mut logits = guide(form, cond, uncond, weight);
     let mut seen = vec![false; logits.len()];
     for &code in said {
         if let Some(s) = seen.get_mut(code as usize) {
@@ -449,7 +452,7 @@ impl Flow {
                 .expect("two sequences")
                 .take_host::<Vec<f32>>()
                 .await?;
-            let code = draw_code(&cond, &uncond, s.guidance, &said, by, rng.unit());
+            let code = draw_code(&cond, &uncond, s.form, s.guidance, &said, by, rng.unit());
             if code == s.stop {
                 break;
             }
@@ -707,7 +710,7 @@ mod tests {
         let meta = serde_json::json!({
             "speech": {
                 "lm": "t3", "cond": "t3.cond", "start": 6561, "stop": 6562, "codes": 6561,
-                "text": {"start": "[START]", "stop": "[STOP]"}, "guidance": 0.5, "max_codes": 1000,
+                "text": {"start": "[START]", "stop": "[STOP]"}, "guidance": 0.5, "form": "push", "max_codes": 1000,
                 "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
             },
             "voice": {"reading": "voice", "prompt": 150, "flow_prompt": 157, "queries": 32},
@@ -759,15 +762,18 @@ mod tests {
         // Guided, code 1 leads; said before, it is halved below code 2.
         let cond = [0.0, 4.0, 3.0, -10.0];
         let uncond = [0.0, 2.0, 3.0, -10.0];
-        assert_eq!(draw_code(&cond, &uncond, 0.5, &[], by, 0.0), 1);
+        assert_eq!(draw_code(&cond, &uncond, Form::Push, 0.5, &[], by, 0.0), 1);
         let greedy = CodeSampling {
             temperature: 0.0,
             ..by
         };
-        assert_eq!(draw_code(&cond, &uncond, 0.5, &[1], greedy, 0.0), 2);
+        assert_eq!(
+            draw_code(&cond, &uncond, Form::Push, 0.5, &[1], greedy, 0.0),
+            2
+        );
         // min-p leaves only the codes near the likeliest.
         for u in [0.0, 0.5, 0.999] {
-            assert!(draw_code(&cond, &uncond, 0.5, &[], by, u) == 1);
+            assert!(draw_code(&cond, &uncond, Form::Push, 0.5, &[], by, u) == 1);
         }
     }
 }

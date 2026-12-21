@@ -7,7 +7,7 @@
 //! the model's lanes; the unmasking, the clip's length, the turn, its voices
 //! and languages are its meta's ([`Meta`]).
 
-use crate::sample::{Draw, Rng, argmax, draw, guide_log_probs};
+use crate::sample::{Draw, Form, Rng, argmax, draw, guide_log_probs};
 use crate::speech::stated;
 use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
@@ -27,6 +27,8 @@ pub struct Unmask {
     /// The guidance scale: how far a code's log-probability given the turn
     /// is pushed from its log-probability given the clip alone (0: none).
     pub guidance: f32,
+    /// The form the release combines the log-probabilities in.
+    pub form: Form,
     /// The schedule's time shift (below 1 commits fewer codes early).
     pub t_shift: f32,
     /// What a later book's score loses a book, so earlier books commit first.
@@ -579,7 +581,7 @@ fn judge(
     temperature: f32,
     rng: &mut Rng,
 ) -> (u32, f32) {
-    guide_log_probs(cond, uncond, u.guidance);
+    guide_log_probs(u.form, cond, uncond, u.guidance);
     cond[u.mask as usize] = f32::NEG_INFINITY;
     let best = argmax(cond);
     let code = if temperature > 0.0 {
@@ -647,7 +649,7 @@ pub(crate) mod tests {
         "rate": 24000,
         "frame_samples": 960,
         "decode_context": 16,
-        "unmask": {"mask": 1024, "steps": 32, "guidance": 2.0, "t_shift": 0.1,
+        "unmask": {"mask": 1024, "steps": 32, "guidance": 2.0, "form": "push", "t_shift": 0.1,
             "book_penalty": 5.0, "position_temperature": 5.0, "temperature": 0.0,
             "top_share": 0.1},
         "duration": {"reference": {"text": "Nice to meet you.", "frames": 25},
