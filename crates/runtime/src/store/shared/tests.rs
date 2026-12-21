@@ -671,3 +671,21 @@ fn a_kv_list_of_no_bytes_takes_no_tier_below_the_device() {
     let kv = stores.kv.lock();
     assert_eq!((kv.host_swap_capacity(), kv.disk_free_slots()), (0, 0));
 }
+
+// A load windowed in every kv row pages by its kv list of no bytes as any
+// load with a list does: its rows take the list's pages, each a slot ref in
+// a chunk the pool opened. Held at no pages, its lanes named none, and the
+// engine read their slots as refs in the null chunk.
+#[test]
+fn rows_beside_a_kv_list_of_no_bytes_take_its_pages_past_the_null_chunk() {
+    let mut facts = facts();
+    facts.shapes[0].slot_bytes = 0;
+    let per_chunk = facts.shapes[0].slots_per_chunk;
+    facts.validate().unwrap();
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let stores = crate::store::registry::shared_stores(&shared, &Tiers::default(), 16, 256);
+    assert_eq!(stores.page_rows(), Some(16));
+    let mut kv = stores.kv.lock();
+    let pages = kv.reserve_device_pages(2).expect("the list's pages");
+    assert!(pages.iter().all(|page| page.0 >= per_chunk), "{pages:?}");
+}
