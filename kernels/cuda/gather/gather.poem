@@ -1005,6 +1005,7 @@ def _embed(call, dev):
                 NULL_PTR,
                 1,
                 NULL_PTR,
+                1,
             ],
         )
 

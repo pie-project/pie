@@ -82,8 +82,11 @@ pub fn embed_tabled(
     const OP: &str = "gather.embed";
     dtype_dispatch!(OP, table.dtype, { Bf16 => () });
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    // A token's ids (`[tokens, fan]`) land a row each.
+    let fan = ids.width.max(1);
     debug_assert_eq!(
-        ids.rows, y.rows,
+        ids.rows * fan,
+        y.rows,
         "the token ids handed over are the rows this gather lands"
     );
     let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
@@ -119,6 +122,7 @@ pub fn embed_tabled(
             )?
             .arg(),
             crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.hits),
+            stated(OP, fan)?.arg(),
         ],
     )
 }
