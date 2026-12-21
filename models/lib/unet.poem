@@ -134,7 +134,10 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
     256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
     pixels) it is made at, uncropped, at that size."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
+    # far pad is never read, and padding the near side alone keeps the
+    # out rows a quarter of the in)
+    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
     chs = c.channels
     depths = c.transformer_depths
     n_stages = len(chs)
