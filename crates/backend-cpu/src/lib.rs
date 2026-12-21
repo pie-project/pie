@@ -934,8 +934,9 @@ fn rungs_to(top: u32) -> Vec<u32> {
 ///
 /// # Errors
 ///
-/// Where the host's room cannot be read, or holds no fire of one row
-/// beside one sequence.
+/// Where the host's room cannot be read, or holds no fire of one row (and,
+/// for a voxel model, its voxel ceiling as stated, else its least rung)
+/// beside one sequence, by name.
 pub fn fit_budgets(
     trace: &Trace,
     budgets: &mut engine::load::Budgets,
@@ -978,9 +979,19 @@ pub fn fit_budgets(
         .rev()
         .find(|&tokens| price(tokens, 1) <= room)
         .ok_or_else(|| {
+            // a voxel model's least fire carries its voxels too: name them
+            let voxels =
+                poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, 1)
+                    .map_or(String::new(), |ladder| match budgets.max_voxels {
+                        Some(rows) => {
+                            format!(" and its {rows} voxel rows as stated (`max_voxels`)")
+                        }
+                        None => format!(" and its least voxel rung ({} rows)", ladder.max_clips),
+                    });
             format!(
-                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row beside \
-                 one sequence of {context} rows",
+                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row{voxels} \
+                 beside one sequence of {context} rows; allow the engine more \
+                 (`[engine.memory] budget_device`) or state a shorter context",
                 room >> 20,
                 trace.name
             )
