@@ -12,11 +12,15 @@ use crate::release_values::{
     write_sparse_stating,
 };
 
-const DIM: u64 = 6144;
-const INTER: u64 = 16384;
-const TF_DIM: u64 = 2560;
+// Krea-2's layout at the least width that still tiles each projection more
+// than once each way (a tile 128 rows by 4 blocks of 32).
+const DIM: u64 = 256;
+const INTER: u64 = 512;
+const TF_DIM: u64 = 256;
 const MOD: u64 = 6 * DIM;
-const BLOCKS: u64 = 28;
+const BLOCKS: u64 = 1;
+const SMALL: &str =
+    "size=12b,dim=256,heads=2,kv_heads=1,inter=512,dit_layers=1,tf_dim=256,tf_heads=2";
 
 /// `n` rounded up to whole `to`s.
 fn whole(n: u64, to: u64) -> u64 {
@@ -53,7 +57,7 @@ fn release(tf_inter: u64) -> (Vec<Held>, Vec<String>) {
         }
     }
     for n in 0..BLOCKS {
-        blocks.push((format!("blocks.{n}"), DIM, DIM / 4, INTER));
+        blocks.push((format!("blocks.{n}"), DIM, DIM / 2, INTER));
     }
     let mut layers = Vec::new();
     for (at, dim, kv, inter) in blocks {
@@ -148,22 +152,22 @@ fn lands(entry: &str, tf_inter: u64, legs: &[(&str, &str, u64, u64)]) {
 #[test]
 fn a_comfy_mxfp8_release_lands_its_tiled_exponents_in_row_order() {
     lands(
-        "krea2(size=12b).poem",
-        6912,
+        &format!("krea2({SMALL},tf_inter=512).poem"),
+        512,
         &[("attn.wq", "wq", TF_DIM, TF_DIM)],
     );
 }
 
 #[test]
 fn a_ragged_comfy_mxfp8_projection_drops_its_tiles_padding() {
-    // 6880 rows tile as 6912 (54 tiles, the last 96 rows short); 215 blocks
-    // of a row as 216.
+    // 416 rows tile as 512 (4 tiles, the last 96 rows short); 13 blocks of
+    // a row as 16.
     lands(
-        "krea2(size=12b,tf_inter=6880).poem",
-        6880,
+        &format!("krea2({SMALL},tf_inter=416).poem"),
+        416,
         &[
-            ("mlp.gate", "mlp.gate", 6880, TF_DIM),
-            ("mlp.down", "mlp.down", TF_DIM, 6880),
+            ("mlp.gate", "mlp.gate", 416, TF_DIM),
+            ("mlp.down", "mlp.down", TF_DIM, 416),
         ],
     );
 }
