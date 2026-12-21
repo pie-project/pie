@@ -492,6 +492,14 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         ))
     }
 
+    /// The values modulo `m`, non-negative (integers exactly): a cut's
+    /// expert ids folded into the `m` experts it keeps.
+    fn rem(this: &ExprValue, #[starlark(require = pos)] m: u32) -> anyhow::Result<ExprValue> {
+        use checkpoint::contract::UnaryOp;
+        anyhow::ensure!(m > 0, "a remainder is modulo a positive count, not 0");
+        Ok(ExprValue(this.0.clone().unary(UnaryOp::Rem(m))))
+    }
+
     /// The values put through `op`: "neg_ln" (`ln(-x)`), "sqrt", "rsqrt",
     /// "sigmoid", "square" or "recip" (`1 / x`).
     fn unary(this: &ExprValue, #[starlark(require = pos)] op: &str) -> anyhow::Result<ExprValue> {

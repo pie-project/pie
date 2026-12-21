@@ -4,7 +4,7 @@
 # of its field in the model's state.
 
 load("../models/inkling2.poem", "config")
-load("./lib/codec.poem", "exponents", "flattened", "recip", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "recip", "notes_leaf", "told")
 
 # Which layers attend in full, and which the loop runs, as the program
 # lays them out.
@@ -30,23 +30,22 @@ def conv_residual_scale(c):
 # once; with `rows`, its rows in that order, gathered from the stored codes
 # and scales.
 
-def experts_widened(reads, name, count, factor, rows = None):
+def experts_widened(reads, name, count, factor, cut, rows = None):
     scaled = lambda expr: expr if factor == 1.0 else expr.scale(factor)
     dims = shape(name)
-    # The first `count` experts: the stored axis whole where it holds no more
-    # (a slice of a whole axis denotes its operand).
-    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
-    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    # Under `cut` (`cuts_experts`), the first `count` experts.
+    kept = lambda expr: cut_rows(expr, name, count, cut)
+    picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
     at = name
     F32 = raw(dtype.f32)
     BF16 = raw(dtype.bf16)
     if has(name + "_amax"):
         cols = 2 * dims[2]
         # A transmute renames a whole tensor: the codes kept land first.
-        reads.push(tensor(at + ".codes", cut(src(name)), raw(dtype.u8), internal = True))
+        reads.push(tensor(at + ".codes", picked(src(name)), raw(dtype.u8), internal = True))
         codes = out(at + ".codes").transmute([count, dims[1], cols], encoding(dtype.nvfp4))
         reads.extend([
-            tensor(at + ".scales", cut(src(name + "_scale")).cast(F32), F32, internal = True),
+            tensor(at + ".scales", picked(src(name + "_scale")).cast(F32), F32, internal = True),
             # A code times its e4m3 scale is exact in bf16; the expert's gain
             # then rounds it once.
             tensor(at + ".blocked", codes.scale_by(out(at + ".scales")), BF16, internal = True),
@@ -62,7 +61,7 @@ def experts_widened(reads, name, count, factor, rows = None):
         # f32, times the factor where it is not one; the codes in f32, scaled,
         # rounded once.
         reads.extend([
-            tensor(at + ".e8m0", cut(exponents(name)), raw(dtype.e8m0), internal = True),
+            tensor(at + ".e8m0", picked(exponents(name)), raw(dtype.e8m0), internal = True),
             tensor(at + ".exps_f32", out(at + ".e8m0").cast(F32), F32, internal = True),
         ])
         exps = at + ".exps_f32"
@@ -70,7 +69,7 @@ def experts_widened(reads, name, count, factor, rows = None):
             reads.push(tensor(at + ".exps", out(exps).scale(factor), F32, internal = True))
             exps = at + ".exps"
         reads.extend([
-            tensor(at + ".f32", cut(src(name)).cast(F32), F32, internal = True),
+            tensor(at + ".f32", picked(src(name)).cast(F32), F32, internal = True),
             tensor(at + ".scaled", out(at + ".f32").scale_by(out(exps)), F32, internal = True),
             tensor(at + ".bf16", out(at + ".scaled").cast(BF16), BF16, internal = True),
         ])
@@ -82,11 +81,11 @@ def experts_widened(reads, name, count, factor, rows = None):
 # place of the release's `amax` and denominator their quotient times
 # `6 * 448` a single f32 an expert.
 
-def mlx_experts_widened(reads, stem, count, factor, rows = None):
+def mlx_experts_widened(reads, stem, count, factor, cut, rows = None):
     name = stem + ".weight"
     dims = shape(name)
-    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
-    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    kept = lambda expr: cut_rows(expr, name, count, cut)
+    picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
     at = name
     F32 = raw(dtype.f32)
     BF16 = raw(dtype.bf16)
@@ -94,7 +93,7 @@ def mlx_experts_widened(reads, stem, count, factor, rows = None):
     # The words kept land first, renamed as codes inside the op that scales
     # them: a cast of a renamed checkpoint tensor reads the stored dtype, so
     # nothing here casts one.
-    reads.push(tensor(at + ".words", cut(src(name)), raw(dtype.u32), internal = True))
+    reads.push(tensor(at + ".words", picked(src(name)), raw(dtype.u32), internal = True))
     words = out(at + ".words")
     if has(stem + ".global_scale"):
         codes = words.transmute([count, dims[1], 8 * dims[2]], encoding(dtype.nvfp4))
@@ -102,7 +101,7 @@ def mlx_experts_widened(reads, stem, count, factor, rows = None):
         reads.extend([
             # The block scales land as e4m3 first, so the widen reads them as
             # e4m3 and not as the bytes they are stored as.
-            tensor(at + ".e4m3", cut(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), internal = True),
+            tensor(at + ".e4m3", picked(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), internal = True),
             tensor(at + ".scales", out(at + ".e4m3").cast(F32), F32, internal = True),
             tensor(at + ".blocked", codes.scale_by(out(at + ".scales")), BF16, internal = True),
             tensor(at + ".gain", gain, F32, shape = [count, 1, 1], internal = True),
@@ -110,7 +109,7 @@ def mlx_experts_widened(reads, stem, count, factor, rows = None):
         ])
     else:
         reads.extend([
-            tensor(at + ".e8m0", cut(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), internal = True),
+            tensor(at + ".e8m0", picked(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), internal = True),
             tensor(at + ".exps_f32", out(at + ".e8m0").cast(F32), F32, internal = True),
         ])
         exps = at + ".exps_f32"
@@ -131,11 +130,11 @@ def mlx_experts_widened(reads, stem, count, factor, rows = None):
 # over its denominator), landed once a row. MXFP8: e4m3 codes under an e8m0
 # exponent a 32. The format is the layer's, so the checkpoint has to store
 # that one.
-def mlx_experts_packed(reads, w, stem, count, rows = None):
+def mlx_experts_packed(reads, w, stem, count, cut, rows = None):
     name = stem + ".weight"
     dims = shape(name)
-    kept = lambda expr: expr if count == dims[0] else expr.slice(0, 0, count)
-    cut = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    kept = lambda expr: cut_rows(expr, name, count, cut)
+    picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
     F32 = raw(dtype.f32)
     held = shape(stem + ".scales")
     nvfp4 = has(stem + ".global_scale")
@@ -149,8 +148,8 @@ def mlx_experts_packed(reads, w, stem, count, rows = None):
     whole = [dims[0], dims[1], per_word * dims[2]]
     if nvfp4:
         reads.extend([
-            tensor(w.name, cut(src(name).transmute(whole, grouped(w))), grouped(w)),
-            tensor(scales_name(w.name), cut(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
+            tensor(w.name, picked(src(name).transmute(whole, grouped(w))), grouped(w)),
+            tensor(scales_name(w.name), picked(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
             # Each row's gain read from its expert's, as the widened bank's is.
             tensor(global_scales_name(w.name), kept(src(stem + ".global_scale")).transmute([count, 1], F32).gather(1, [0] * w.shape[1]).scale(1.0 / (6.0 * 448.0)), F32, shape = [count, w.shape[1]], tensor_scaling = w),
             # The release quantizes no activation and states no input scale;
@@ -160,8 +159,8 @@ def mlx_experts_packed(reads, w, stem, count, rows = None):
         ])
     else:
         reads.extend([
-            tensor(w.name, cut(src(name).transmute(whole, raw(dtype.e4m3))), raw(dtype.e4m3), shape = list(w.shape)),
-            tensor(scales_name(w.name), cut(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), shape = [count, w.shape[1], w.shape[2] // 32]),
+            tensor(w.name, picked(src(name).transmute(whole, raw(dtype.e4m3))), raw(dtype.e4m3), shape = list(w.shape)),
+            tensor(scales_name(w.name), picked(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), shape = [count, w.shape[1], w.shape[2] // 32]),
         ])
 
 # How an Inkling 2 checkpoint is laid out: the release's own, the language
@@ -177,7 +176,7 @@ def mlx_experts_packed(reads, w, stem, count, rows = None):
 # each attention residual's `1 / sqrt(hidden)` into its query. While the
 # reads are probed, each weight notes the tensors it reads.
 
-def read_hf(b, m, c, mlx, packed):
+def read_hf(b, m, c, mlx, packed, cut):
     conv_scale = conv_residual_scale(c)
     own_scale = 1.0 / sqrt(2 * c.conv_width + 1)
     attn_scale = 1.0 / sqrt(c.hidden)
@@ -323,10 +322,10 @@ def read_hf(b, m, c, mlx, packed):
             name = n(pick(native, renamed))
             expr(conv.w, name, lambda: flattened(name, conv.w.shape))
 
-        # The routed experts, the first `n_experts` of the release's,
-        # slicing only a longer axis.
+        # The routed experts; under `cut` (`cuts_experts`), the first
+        # `n_experts` of the release's.
         f = w.mlp
-        first = lambda leaf: src(n(leaf)) if n_experts == shape(n(leaf))[0] else src(n(leaf)).slice(0, 0, n_experts)
+        first = lambda leaf: cut_rows(src(n(leaf)), n(leaf), n_experts, cut)
         expr(f.router, n("mlp.gate.weight"), lambda: first("mlp.gate.weight"))
         bias = pick("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
         expr(f.bias, n(bias), lambda: first(bias))
@@ -344,12 +343,12 @@ def read_hf(b, m, c, mlx, packed):
         # first, then the odd.
         apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
         if packed:
-            mlx_experts_packed(b, f.gate_up, stems[0], n_experts, apart)
-            mlx_experts_packed(b, f.down, stems[1], n_experts)
+            mlx_experts_packed(b, f.gate_up, stems[0], n_experts, cut, apart)
+            mlx_experts_packed(b, f.down, stems[1], n_experts, cut)
             continue
         widened = mlx_experts_widened if mlx else experts_widened
-        gate_up = widened(b, stems[0], n_experts, 1.0, apart)
-        down = widened(b, stems[1], n_experts, conv_scale)
+        gate_up = widened(b, stems[0], n_experts, 1.0, cut, apart)
+        down = widened(b, stems[1], n_experts, conv_scale, cut)
         b.push(tensor(f.gate_up.name, gate_up, BF16))
         b.push(tensor(f.down.name, down, BF16))
 
@@ -364,7 +363,7 @@ def checkpoints(b, s, m):
             # Its relative-bias projection and its loop's message
             # queries are its own.
             recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.middle_cycle_cross_pass_queries"),
-            extra = lambda b, s: read_hf(b, s, c, False, packed),
+            extra = lambda b, s: read_hf(b, s, c, False, packed, cuts_experts(m)),
         ),
         # mlx_lm's renaming, by its quantized embedding and its message
         # queries' table.
@@ -372,6 +371,6 @@ def checkpoints(b, s, m):
             "mlx",
             told = told,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.scales") and has("model.language_model.message_input.query"),
-            extra = lambda b, s: read_hf(b, s, c, True, packed),
+            extra = lambda b, s: read_hf(b, s, c, True, packed, cuts_experts(m)),
         ),
     ]

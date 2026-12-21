@@ -206,6 +206,29 @@ pub fn program(arch: &str, args: &[&str]) -> Program {
 /// asserts it reads the release whole: every weight the program declares is
 /// read, and no tensor of the release is left unread.
 pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
+    let read = reads(arch, args, release);
+    let unread: Vec<&str> = release
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !read.contains(*name))
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "{arch} {args:?} leaves tensors of the release unread: {unread:?}"
+    );
+}
+
+/// Reads `release` onto the program `models/<arch>` makes of `args`, a cut
+/// shallower or narrower than the release, and asserts every weight the
+/// program declares is read.
+pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
+    reads(arch, args, release);
+}
+
+/// Reads `release` onto the program `models/<arch>` makes of `args` and
+/// asserts every weight it declares lands: the release's tensors read.
+fn reads(arch: &str, args: &[&str], release: &Release) -> BTreeSet<String> {
     let program = program(arch, args);
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
     let knobs = Knobs {
@@ -239,14 +262,5 @@ pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
         unlanded.is_empty(),
         "{arch} {args:?} declares weights its importer reads nothing onto: {unlanded:?}"
     );
-    let unread: Vec<&str> = release
-        .names
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !read.contains(name))
-        .collect();
-    assert!(
-        unread.is_empty(),
-        "{arch} {args:?} leaves tensors of the release unread: {unread:?}"
-    );
+    read.into_iter().map(str::to_string).collect()
 }

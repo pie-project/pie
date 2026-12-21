@@ -876,18 +876,25 @@ def named(m, path):
             x = getattr(x, part)
     return True
 
-def fused(reads, legs, name, axis = 0, rows = None):
+def fused(reads, legs, name, axis = 0, rows = None, cut = False):
     """The weights `legs` from the one tensor `name` a release stores them
     in, each the next run along `axis` (its rows, a bank's 1), or of `rows`
     (that axis's indices, in the order the legs take them): read as it is
     where the compiler joins them so, else each leg its run of it."""
+    # A bank joined along another axis than its experts' is cut to the
+    # legs' first experts where `cut` (`-a experts=`) and the release holds
+    # more.
+    cut = cut and reads.reads_weights and axis != 0 and shape(name)[0] > legs[0].shape[0]
+    whole = cut_rows(src(name), name, legs[0].shape[0], cut)
     j = joined(legs[0].name)
     if j != None and j.legs == [leg.name for leg in legs]:
         w = join(legs, j.name, axis = axis)
-        if rows == None:
+        if rows == None and not cut:
             reads.read(w, name)
+        elif rows == None:
+            reads.read_expr(w, whole)
         else:
-            reads.read_expr(w, src(name).gather(axis, rows))
+            reads.read_expr(w, whole.gather(axis, rows))
         return
     if kind(name) != None:
         fail("`{}` is stored {} and joins `{}`, which the compiler does not join; no reading here takes a run of it apart".format(name, kind(name), [leg.name for leg in legs]))
@@ -895,9 +902,9 @@ def fused(reads, legs, name, axis = 0, rows = None):
     for leg in legs:
         width = leg.shape[axis]
         if rows == None:
-            reads.read_expr(leg, src(name).slice(axis, at, width))
+            reads.read_expr(leg, whole.slice(axis, at, width))
         else:
-            reads.read_expr(leg, src(name).gather(axis, rows[at:at + width]))
+            reads.read_expr(leg, whole.gather(axis, rows[at:at + width]))
         at += width
 
 def leg_names(rows, path, l, bank):
@@ -1064,6 +1071,52 @@ def read_tensor(b, w, name, part = None):
         return
     b.read(w, name)
 
+def cuts_experts(m):
+    """Whether the program `m` is a miniature of a release's first experts:
+    `-a experts=` stated. Only then is a bank, router or id table holding more
+    experts than the model declares cut to them; else it is read whole, and
+    refused where the model's count is not the release's."""
+    return "experts" in m.args
+
+def cut_rows(e, name, rows, cut):
+    """`e`, read from the tensor `name`, cut to its first `rows` along its
+    leading axis where `cut` (`cuts_experts`) and the release holds more;
+    else whole."""
+    return e.slice(0, 0, rows) if cut and shape(name)[0] > rows else e
+
+def read_cut(b, w, name, cut, part = None):
+    """The weight `w` from the tensor `name`: under `cut` (`cuts_experts`),
+    its leading axis cut to `w`'s (a miniature's first experts read from a
+    whole release's router or bank)."""
+    if not b.reads_weights:
+        notes_leaf(b, w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None and part != None:
+        return
+    if cut and shape(name)[0] > w.shape[0]:
+        b.read_expr(w, cut_rows(src(name), name, w.shape[0], cut))
+    else:
+        b.read(w, name)
+
+def read_ids(b, w, name, experts, router, cut, part = None):
+    """The table `w` of expert ids from `name`: under `cut`
+    (`cuts_experts`), where the release routes more experts than the
+    miniature keeps (its `router`'s rows), each id folded modulo `experts`,
+    naming only the experts it keeps."""
+    if not b.reads_weights:
+        notes_leaf(b, w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None and part != None:
+        return
+    if cut and shape(router)[0] > experts:
+        b.read_expr(w, src(name).rem(experts))
+    else:
+        b.read(w, name)
+
 def read_wb(b, x, stem, quantized = None):
     """The weight `x.w` from `stem.weight` and its bias `x.bias` from
     `stem.bias`, each as stored; `x.w` through `codec.weight` where
@@ -1087,10 +1140,11 @@ def read_expr(b, w, names, expr, part = None):
         return
     b.read_expr(w, expr())
 
-def read_fused(b, legs, name, axis = 0, rows = None, part = None):
+def read_fused(b, legs, name, axis = 0, rows = None, part = None, cut = False):
     """The weights `legs` from the one tensor `name` they are stored joined
     in, along `axis` (or that axis's indices `rows`, in the order the legs
-    take them): `codec.fused`."""
+    take them), under `cut` (`cuts_experts`) its first experts:
+    `codec.fused`."""
     if not b.reads_weights:
         for w in legs:
             notes_leaf(b, w, name)
@@ -1099,7 +1153,7 @@ def read_fused(b, legs, name, axis = 0, rows = None, part = None):
         return
     if part != None and [w for w in legs if w == None]:
         return
-    fused(b, legs, name, axis = axis, rows = rows)
+    fused(b, legs, name, axis = axis, rows = rows, cut = cut)
 
 # How a format reads a stored tensor as the plan's shape: flat under another
 # shape, or a depthwise convolution bank with its unit axis squeezed out.

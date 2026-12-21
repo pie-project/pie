@@ -2,16 +2,18 @@
 # router normed by `hidden^-0.5` and scaled per expert, the experts' GeGLU
 # banks in modelopt's, Transformers' or MLX's spelling.
 
-load("./codec.poem", "read_bank", "read_fused", "read_tensor")
+load("./codec.poem", "read_bank", "read_cut", "read_fused", "read_tensor")
 
-def read_routed(b, x, n, hidden):
+def read_routed(b, x, n, hidden, cut = False):
     """Routed experts: modelopt's NVFP4 export expert by expert,
-    Transformers' fused banks (plain or quantized), or MLX's `switch_glu`."""
+    Transformers' fused banks (plain or quantized), or MLX's `switch_glu`;
+    under `cut` (`cuts_experts`) a release's first experts."""
     read = lambda w, name: read_tensor(b, w, name)
     count = x.gate.shape[0]
     b.read_expr(x.router_norm.w, src(n("router.scale")).scale(powf32(hidden, -0.5)))
-    read(x.router, n("router.proj.weight"))
-    read(x.per_expert_scale, n("router.per_expert_scale"))
+    first = lambda w, name: read_cut(b, w, name, cut)
+    first(x.router, n("router.proj.weight"))
+    first(x.per_expert_scale, n("router.per_expert_scale"))
     read(x.pre_ffw_norm_2.w, n("pre_feedforward_layernorm_2.weight"))
     read(x.post_ffw_norm_1.w, n("post_feedforward_layernorm_1.weight"))
     read(x.post_ffw_norm_2.w, n("post_feedforward_layernorm_2.weight"))
@@ -25,8 +27,8 @@ def read_routed(b, x, n, hidden):
         for w, leg in [(x.gate, "gate"), (x.up, "up"), (x.down, "down")]:
             read_bank(b, w, [[e(i, leg)] for i in range(count)])
     if probing or (not modelopt and has(fused)):
-        read_fused(b, [x.gate, x.up], fused, axis = 1)
-        read(x.down, n("experts.down_proj"))
+        read_fused(b, [x.gate, x.up], fused, axis = 1, cut = cut)
+        first(x.down, n("experts.down_proj"))
     if probing or (not modelopt and not has(fused) and has(fused_quantized)):
         read_fused(b, [x.gate, x.up], fused_quantized, axis = 1)
         read(x.down, n("experts.down_proj.weight"))

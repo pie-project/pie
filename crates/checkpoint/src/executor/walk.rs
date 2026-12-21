@@ -1,3 +1,4 @@
+use crate::contract::UnaryOp;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -68,13 +69,65 @@ struct Elementwise<'b> {
     op: Op,
 }
 
-impl Elementwise<'_> {
+/// An elementwise transform's landing: values through `f32`, or integers
+/// folded modulo `modulus` exactly, at their own width.
+enum Landing<'b> {
+    Values(Elementwise<'b>),
+    Rem {
+        bytes: &'b [u8],
+        width: usize,
+        signed: bool,
+        modulus: u32,
+    },
+}
+
+impl Landing<'_> {
     /// The bytes it lands.
     fn bytes(&self) -> usize {
-        self.elements.len() * self.to.bytes_ceil() as usize
+        match self {
+            Self::Values(values) => values.elements.len() * values.to.bytes_ceil() as usize,
+            Self::Rem { bytes, .. } => bytes.len(),
+        }
     }
 
     /// Lands every value into `out`, which holds exactly [`Self::bytes`].
+    fn run(self, out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Values(values) => values.run(out),
+            Self::Rem {
+                bytes,
+                width,
+                signed,
+                modulus,
+            } => {
+                if out.len() != bytes.len() {
+                    return Err(invalid("a remainder lands as many bytes as it reads"));
+                }
+                for (from, to) in bytes.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+                    let mut wide = [0u8; 8];
+                    wide[..width].copy_from_slice(from);
+                    // A signed id sign-extended and folded into `[0, m)`; an
+                    // unsigned one folded as the u64 it is.
+                    let folded = if signed {
+                        if from[width - 1] & 0x80 != 0 {
+                            wide[width..].fill(0xff);
+                        }
+                        i64::from_le_bytes(wide)
+                            .rem_euclid(i64::from(modulus))
+                            .to_le_bytes()
+                    } else {
+                        (u64::from_le_bytes(wide) % u64::from(modulus)).to_le_bytes()
+                    };
+                    to.copy_from_slice(&folded[..width]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Elementwise<'_> {
+    /// Lands every value into `out`, which holds exactly its elements at `to`.
     fn run(self, out: &mut [u8]) -> Result<(), Error> {
         let Self { elements, to, op } = self;
         match op {
@@ -1882,7 +1935,7 @@ impl Walk<'_, '_> {
         output: Option<BufferId>,
         bytes: &'b [u8],
         transform: &TransformSpec,
-    ) -> Result<Elementwise<'b>, Error> {
+    ) -> Result<Landing<'b>, Error> {
         let what = match kind {
             TileMapKind::Scale => "Scale",
             TileMapKind::Bias => "Bias",
@@ -1940,9 +1993,26 @@ impl Walk<'_, '_> {
                     )));
                 }
             };
-            return self.per_block(elements, inputs, output, transform, what, kind);
+            return self
+                .per_block(elements, inputs, output, transform, what, kind)
+                .map(Landing::Values);
         }
         let dtype = payload()?;
+        if let Some(UnaryOp::Rem(modulus)) = transform.unary {
+            let signed = match dtype {
+                DType::I64 | DType::I32 | DType::I16 | DType::I8 => Some(true),
+                DType::U64 | DType::U32 | DType::U16 | DType::U8 => Some(false),
+                _ => None,
+            };
+            if let Some(signed) = signed {
+                return Ok(Landing::Rem {
+                    bytes,
+                    width: dtype.bytes_ceil() as usize,
+                    signed,
+                    modulus,
+                });
+            }
+        }
         let op = match kind {
             TileMapKind::Scale => Op::Scale(f32::from_bits(transform.scale_factor_bits)),
             TileMapKind::Bias => Op::Bias(f32::from_bits(transform.bias_bits)),
@@ -1952,11 +2022,11 @@ impl Walk<'_, '_> {
                     .ok_or_else(|| invalid("a Unary transform names no function"))?,
             ),
         };
-        Ok(Elementwise {
+        Ok(Landing::Values(Elementwise {
             elements: Elements::plain(bytes, dtype)?,
             to: dtype,
             op,
-        })
+        }))
     }
 
     /// Each element folded with the factor of its block (`transform`'s

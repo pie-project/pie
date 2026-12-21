@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/gemma4.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "cuts_experts", "flattened", "read_expr", "read_tensor", "told")
 load("./lib/experts.poem", "read_routed")
 
 # A Gemma 4 checkpoint: Hugging Face (`transformers`) and MLX
@@ -151,7 +151,7 @@ def read_dflash(b, d, taps, windows):
         tensor(bt(lambda k: k.mlp.down), n("mlp.down_proj.weight"))
     norm(at(lambda d: d.norm.w), "aux.norm.weight")
 
-def read_safetensors(b, s, c, layout):
+def read_safetensors(b, s, c, layout, cut, shallow):
     read = lambda w, name: read_tensor(b, w, name)
     at = lambda leaf: layout.trunk + leaf
     read(s.embed, at("embed_tokens.weight"))
@@ -181,7 +181,7 @@ def read_safetensors(b, s, c, layout):
         read(w.mlp.up, n("mlp.up_proj.weight"))
         read(w.mlp.down, n("mlp.down_proj.weight"))
         if w.moe != None:
-            read_routed(b, w.moe, n, c.hidden)
+            read_routed(b, w.moe, n, c.hidden, cut)
         if w.scalar != None:
             read(w.scalar, n("layer_scalar"))
 
@@ -189,8 +189,9 @@ def read_safetensors(b, s, c, layout):
         ple = s.ple
         rows = ple.model_proj.shape[0]
         name = at("per_layer_model_projection.weight")
-        # A miniature reads the first of its release's layers' rows.
-        if b.reads_weights and has(name) and shape(name)[0] != rows:
+        # A miniature (`shallow`: `layers` named) reads the first of its
+        # release's layers' rows.
+        if shallow and b.reads_weights and has(name) and shape(name)[0] > rows:
             b.read_expr(ple.model_proj, src(name).slice(0, 0, rows))
         else:
             read(ple.model_proj, name)
@@ -269,13 +270,13 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
-            extra = lambda b, s: read_safetensors(b, s, c, HF),
+            extra = lambda b, s: read_safetensors(b, s, c, HF, cuts_experts(m), "layers" in m.args),
         ),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
-            extra = lambda b, s: read_safetensors(b, s, c, MLX),
+            extra = lambda b, s: read_safetensors(b, s, c, MLX, cuts_experts(m), "layers" in m.args),
         ),
         checkpoint(
             "gguf",
