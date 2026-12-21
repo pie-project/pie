@@ -78,11 +78,74 @@ impl Form {
     /// `c` and `u` combined under `w`.
     #[must_use]
     pub fn guide(self, c: f32, u: f32, w: f32) -> f32 {
+        self.guide_held(c, u, w, Held::F32)
+    }
+
+    /// `c` and `u` combined under `w`, each operation landing `held`.
+    #[must_use]
+    pub fn guide_held(self, c: f32, u: f32, w: f32, held: Held) -> f32 {
+        let r = |x: f32| held.round(x);
         match self {
-            Form::Push => c + (c - u) * w,
-            Form::Blend => (1.0 + w) * c - w * u,
-            Form::FromUncond => u + w * (c - u),
+            Form::Push => r(c + r(r(c - u) * w)),
+            Form::Blend => r(r((1.0 + w) * c) - r(w * u)),
+            Form::FromUncond => r(u + r(w * r(c - u))),
         }
+    }
+}
+
+/// The float a release holds its flow in, as torch's tensors of that dtype
+/// hold it: the noise drawn, the time the velocity reads, and each step's
+/// sums, each operation computed in f32 and landing rounded to nearest, ties
+/// to even. Each model states its release's (F5-TTS's `load_checkpoint`
+/// casts the CFM to fp16 on CUDA, and torchdiffeq hands the model its time
+/// at the state's dtype; Chatterbox's S3Gen steps at its estimator's f32;
+/// VoxCPM2 at its config's bf16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Held {
+    F32,
+    F16,
+    Bf16,
+}
+
+impl Held {
+    /// `x` as the dtype holds it.
+    #[must_use]
+    pub fn round(self, x: f32) -> f32 {
+        match self {
+            Held::F32 => x,
+            Held::F16 => to_f16(x),
+            Held::Bf16 => to_bf16(x),
+        }
+    }
+}
+
+/// `x` rounded to the nearest bf16, ties to even, widened back.
+fn to_bf16(x: f32) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let lsb = (bits >> 16) & 1;
+    f32::from_bits((bits.wrapping_add(0x7fff + lsb)) & 0xffff_0000)
+}
+
+/// `x` rounded to the nearest f16, ties to even (overflow to infinity,
+/// subnormals on their 2^-24 grid), widened back.
+fn to_f16(x: f32) -> f32 {
+    let a = x.abs();
+    if !x.is_finite() {
+        x
+    } else if a >= 65520.0 {
+        f32::INFINITY.copysign(x)
+    } else if a < 6.103_515_6e-5 {
+        // below f16's least normal: its subnormals, 2^-24 apart
+        let q = 5.960_464_5e-8_f32;
+        ((x / q).round_ties_even() * q).copysign(x)
+    } else {
+        let bits = x.to_bits();
+        let lsb = (bits >> 13) & 1;
+        f32::from_bits((bits + 0x0fff + lsb) & !0x1fff)
     }
 }
 

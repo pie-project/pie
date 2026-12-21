@@ -200,7 +200,12 @@ impl Voiced {
             ));
         }
         let n = frames as u32;
-        let mut x: Vec<f32> = (0..frames * mels).map(|_| rng.normal()).collect();
+        // The noise and the time the model reads land as the sampling holds
+        // them: drawn at its dtype, and the time cast to the state's.
+        let held = by.dtype;
+        let mut x: Vec<f32> = (0..frames * mels)
+            .map(|_| held.round(rng.normal()))
+            .collect();
         for (k, w) in times.windows(2).enumerate() {
             if !by.moves(k + 1, times.len()) {
                 continue;
@@ -215,7 +220,7 @@ impl Voiced {
                     let at = &mut row[f * width..(f + 1) * width];
                     at[..mels].copy_from_slice(&x[f * mels..(f + 1) * mels]);
                     at[mels..mels + cols].copy_from_slice(&s[f * cols..(f + 1) * cols]);
-                    at[width - 1] = w[0];
+                    at[width - 1] = held.round(w[0]);
                 }
                 let lane = lane as u32;
                 self.velocity.switch(&pass, lane)?;
@@ -287,7 +292,7 @@ mod tests {
                 }
             },
             "velocity": "velocity",
-            "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "schedule": {"sway": -1.0}},
+            "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
             "vocoder": {"reading": "vocoder", "istft": {"n_fft": 1024, "hop": 256}}
         });
         let m = Meta::of(&meta).unwrap().unwrap();

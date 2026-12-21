@@ -463,7 +463,8 @@ impl Voice {
                 .insert("is_cond".into(), (1, part(s + 1, s + 1 + p)));
             rows.by
                 .insert("is_noisy".into(), (1, part(s + 1 + p, count)));
-            rows.by.insert("t".into(), (1, vec![t]));
+            rows.by
+                .insert("t".into(), (1, vec![guidance.dtype.round(t)]));
             rows.by.insert("dt".into(), (1, vec![0.0]));
             rows
         };
@@ -561,7 +562,9 @@ impl Voice {
                     &mus,
                     &cond,
                     &times,
-                    (0..p * w).map(|_| noise.normal()).collect(),
+                    (0..p * w)
+                        .map(|_| l.sampling.dtype.round(noise.normal()))
+                        .collect(),
                     &pipe,
                 )
                 .await?;
@@ -676,7 +679,7 @@ mod tests {
         "latent": {"stack": ["base_lm", "residual_lm"], "encode": "feat_encode",
             "flow": "feat_decode", "schedule": "schedule", "decode": "vae.decode",
             "patch": 4, "sampling": {"steps": 10, "schedule": {"sway": 1.0}, "guidance": 2.0,
-            "form": "from_uncond",
+            "form": "from_uncond", "dtype": "bf16",
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
             "max_patches": 2000,
             "open": "<|audio_start|>"},

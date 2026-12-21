@@ -501,9 +501,10 @@ impl Flow {
         let n = frames as usize;
         let prompt = voice.prompt_mel.len() / mels;
         let width = self.velocity.input("features")?.width as usize;
-        let mut x: Vec<f32> = (0..n * mels).map(|_| rng.normal()).collect();
+        let held = f.sampling.dtype;
+        let mut x: Vec<f32> = (0..n * mels).map(|_| held.round(rng.normal())).collect();
         for w in times.windows(2) {
-            let (t0, dt) = (w[0], w[1] - w[0]);
+            let (t0, dt) = (held.round(w[0]), w[1] - w[0]);
             let mut guided = vec![0f32; n * width];
             let mut free = vec![0f32; n * width];
             for r in 0..n {
@@ -714,7 +715,7 @@ mod tests {
                 "sampling": {"temperature": 0.8, "min_p": 0.05, "top_p": 1.0, "repetition_penalty": 1.2},
             },
             "voice": {"reading": "voice", "prompt": 150, "flow_prompt": 157, "queries": 32},
-            "flow": {"encode": "enc", "velocity": "cfm", "steps": 10, "guidance": 0.7, "form": "blend", "frames_per_code": 2},
+            "flow": {"encode": "enc", "velocity": "cfm", "steps": 10, "guidance": 0.7, "form": "blend", "dtype": "f32", "frames_per_code": 2},
             "vocoder": {
                 "f0": "f0", "source": "src", "reading": "voc",
                 "sine": {"rate": 24000, "harmonics": 9, "sine_amp": 0.1, "noise_std": 0.003, "voiced_threshold": 10.0},
