@@ -1,0 +1,81 @@
+# A vocoder's layers over time-major voxel rows (a clip's frames, one row
+# each): a transposed convolution, an instance norm, a neural
+# source-filter's harmonic merge and an iSTFT head. The signal steps between
+# them (the sine source, the STFT of its excitation and the inverse STFT of
+# the head's bins) run on the host, as `inferlet::vocoder` computes them,
+# sized by the model's meta (`source`, `istft`).
+
+def transpose_reach(kernel, stride, pad):
+    """The frames before and after its own a torch
+    `ConvTranspose1d(kernel, stride, pad)`'s output frame `q · stride + j`
+    reads, over every phase `j`: `(front, back)`."""
+    return ((kernel - 1 - pad) // stride, (stride - 1 + pad) // stride)
+
+def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None, output_padding = 0):
+    """A torch `ConvTranspose1d(c_in, c_out, kernel, stride, pad,
+    output_padding = output_padding)` whose output is `stride` frames an
+    input frame (`(T - 1)·stride - 2·pad + kernel + output_padding =
+    stride·T`, refused by name where not): a convolution over the frames
+    each output frame reaches (`transpose_reach`) into `stride` phases a
+    channel, shuffled into time. `s.w` is `[c_out · stride, c_in · taps]`
+    (`importers/lib/vocoder.poem`'s `read_conv_transpose`), `s.bias` each
+    channel's bias a phase."""
+    if kernel - 2 * pad + output_padding != stride:
+        fail("a transposed convolution of kernel {}, stride {}, padding {} and output padding {} is not {} frames an input frame: its output is (T - 1)·{} + {}, not {}·T".format(kernel, stride, pad, output_padding, stride, stride, kernel - 2 * pad + output_padding, stride))
+    front, back = transpose_reach(kernel, stride, pad)
+    taps = front + back + 1
+    shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0])
+    s = struct(
+        w = weight([c_out * stride, c_in * taps], dtype),
+        bias = weight([c_out * stride], bias) if bias != None else None,
+    )
+
+    def forward(s, x, grid):
+        y, g = ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)
+        return ops.conv.pixel_shuffle(y, g, [stride, 1, 1])
+
+    return module(s, forward)
+
+def instance_norm(ch, eps = 1e-5):
+    """Each channel standardized over its clip's frames (torch's
+    `InstanceNorm1d`): a group norm of one channel a group, its scale `s.w`
+    and shift `s.bias` f32 (1 and 0 where the release states none:
+    `importers/lib/vocoder.poem`'s `read_constant`)."""
+    s = struct(
+        w = weight([ch], dtype.f32),
+        bias = weight([ch], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        return ops.conv.group_norm(x, grid, ch, s.w, s.bias, eps, False)
+
+    return module(s, forward)
+
+def harmonic_merge(harmonics, held = None):
+    """A neural source-filter's excitation of its sines (`SourceModuleHnNSF`'s
+    `l_linear` and `tanh`): a sample's `harmonics` sines (the host's
+    `SineSource`) to one."""
+    s = struct(l_linear = linear(harmonics, 1, held, bias = True))
+
+    def forward(s, sines):
+        return s.l_linear(sines).cast(dtype.f32).tanh()
+
+    return module(s, forward)
+
+def istft_head(x, n_fft, log_magnitude = True, most = None, phase = "sin"):
+    """The bins an iSTFT head's `n_fft + 2` channels a frame state, f32:
+    `(magnitude, phase)`, `n_fft / 2 + 1` each. The first half is the
+    magnitude, `exp`ed where `log_magnitude` (iSTFTNet, HiFT, Vocos) and at
+    most `most` (Vocos: 100); the second the phase angle, through `sin`
+    (iSTFTNet's and HiFT's `sin`) or as it is (`"angle"`, Vocos)."""
+    bins = n_fft // 2 + 1
+    mag, ph = ops.gather.split_cols(x.cast(dtype.f32), bins)
+    if log_magnitude:
+        mag = mag.exp()
+    if most != None:
+        mag = mag.min(fill_like(mag, most))
+    if phase == "sin":
+        ph = ph.sin()
+    elif phase != "angle":
+        fail("an iSTFT head's phase is `sin` or `angle`, not `{}`".format(phase))
+    return (mag, ph)

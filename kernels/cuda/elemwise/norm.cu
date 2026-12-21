@@ -832,16 +832,20 @@ __device__ __forceinline__ void group_norm_stats_impl(
     const int end = min(n, begin + chunk);
     const int tid = threadIdx.x;
 
+    // `blockIdx.z`: which `BLOCK` groups of the `groups` this block reads,
+    // so more groups than threads take more blocks.
+    const int g0 = static_cast<int>(blockIdx.z) * BLOCK;
+    const int here = min(groups - g0, BLOCK);
     const int cg = c / groups;
-    const int t_per_group = BLOCK / groups;
+    const int t_per_group = BLOCK / here;
     const int g_id = tid / t_per_group;
     const int sub = tid % t_per_group;
 
     float cnt = 0.f;
     float mean = 0.f;
     float m2 = 0.f;
-    if (g_id < groups) {
-        const int ch_lo = g_id * cg;
+    if (g_id < here) {
+        const int ch_lo = (g0 + g_id) * cg;
         const int ch_hi = ch_lo + cg;
         // `base`: the row `grid` addresses `x`'s row 0 at.
         const long long row0 = static_cast<long long>(g.off - base + begin);
@@ -861,7 +865,7 @@ __device__ __forceinline__ void group_norm_stats_impl(
     s_m2[tid] = m2;
     __syncthreads();
 
-    if (tid < groups) {
+    if (tid < here) {
         float gcnt = 0.f;
         float gmean = 0.f;
         float gm2 = 0.f;
@@ -870,7 +874,7 @@ __device__ __forceinline__ void group_norm_stats_impl(
         for (int i = lo; i < hi; ++i) {
             welford_merge(gcnt, gmean, gm2, s_cnt[i], s_mean[i], s_m2[i]);
         }
-        partials[(static_cast<long long>(l) * splits + split) * groups + tid] =
+        partials[(static_cast<long long>(l) * splits + split) * groups + g0 + tid] =
             make_float4(gcnt, gmean, gm2, 0.f);
     }
 }

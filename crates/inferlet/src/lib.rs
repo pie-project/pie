@@ -99,6 +99,7 @@ pub mod tokenizer;
 pub mod trigger;
 
 pub mod latent;
+pub mod vocoder;
 
 pub mod model {
     pub use crate::meta::{
