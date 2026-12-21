@@ -37,6 +37,29 @@ pub(crate) fn stream_slabs(workspace_mb: u32, widest: u64) -> [(&'static str, u6
         (LT_WORKSPACE, u64::from(workspace_mb) << 20),
     ]
 }
+/// MXFP8 products' slabs on cuBLASLt (`cublas_lt_fp8::matmul_mx`), one a
+/// stream: the rows quantized e4m3, their 1x32 scales in atoms, and the
+/// padded tile a product of rows not a whole 128 lands its last in.
+pub(crate) const LT_MX_X: &str = "linear.lt_mx_x";
+pub(crate) const LT_MX_XS: &str = "linear.lt_mx_xs";
+pub(crate) const LT_MX_D: &str = "linear.lt_mx_d";
+
+/// The slabs an MXFP8 product of `m` rows, `k` deep and `n` wide asks on
+/// cuBLASLt, each at its most: the quantized rows and their atoms over
+/// the rows padded to whole 128s, and the landing tile, which is 128 rows
+/// on either route (the last tile past whole 128s, or every row where
+/// there are fewer than 128).
+#[must_use]
+pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(128)) * 128;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        (LT_MX_X, mpad * k),
+        (LT_MX_XS, mpad / 128 * k.div_ceil(128) * 512),
+        (LT_MX_D, 128 * n * 2),
+    ]
+}
+
 #[cfg(feature = "cuda")]
 pub use cublas::{Tile, skinny_rows, tile, tile_rows};
 #[cfg(feature = "cuda")]
