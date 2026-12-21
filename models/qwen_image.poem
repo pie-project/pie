@@ -9,10 +9,10 @@
 # precision; the VAE states its own dtypes. Read from a diffusers pipeline
 # (`dit.`, `te.`, `vae.`) or a bare transformer.
 
-load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "resolution_shifted_flow_sigmas")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
@@ -64,7 +64,7 @@ def denoiser(c):
     patch = [1, 1, 1]
     s = struct(
         img_in = linear(c.in_ch, dim, group = "proj"),
-        txt_norm = rmsnorm(c.context_in, eps = c.eps),
+        txt_norm = rmsnorm(c.context_in, eps = c.eps, plus_one = True),
         txt_in_1 = linear(c.context_in, dim, group = "proj"),
         txt_in_2 = linear(dim, dim, group = "proj"),
         t_embed = embedder(dim),
@@ -79,8 +79,24 @@ def denoiser(c):
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
-        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
+
+        # A text row sits at `(p, p, p)`, its place in its prompt; an image
+        # row at `(L, h - ceil(H / 2), w - ceil(W / 2))` after its group's L
+        # text rows, its grid centred on the origin.
+        def cells(sub):
+            return ops.gather.split_cols(ops.conv.cells(sub.token_grid(patch), sub.positions(), 0), 3)
+
+        place, _ = ops.gather.split_cols(cells(txt_in)[0], 1)
+        text_cells = ops.gather.concat_cols([place, place, place])
+        cell, size = cells(img_in)
+        t_col, hw = ops.gather.split_cols(cell, 1)
+        _, extent = ops.gather.split_cols(size, 1)
+        follow = ops.gather.group_rows(txt_in.group_indptr(), arm.group_of_lane(), lanes)
+        t_col = ops.elemwise.add(t_col, follow.on(~text))
+        half = ops.elemwise.sub(extent, ops.elemwise.floor(ops.elemwise.scale(0.5, extent)))
+        image_cells = ops.gather.concat_cols([t_col, ops.elemwise.sub(hw, half)])
+        computed = merge([text_cells, image_cells])
+        positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), computed.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
 
@@ -93,19 +109,24 @@ def denoiser(c):
                 joint.csr,
                 hd,
                 sm_scale,
-                group_block_diagonal(),
+                # (the text rows causal over their own, the mask the
+                # lanes state as the meta's `latent.context` asks)
+                stated_group_mask(),
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
         t = arm.input("timestep", dtype.f32, "lane", 1)
-        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0)))
-        mods = s.modulation(stemb)
+        stemb = ops.elemwise.silu(s.t_embed(sinusoid(t.on(~text), 256, 10000.0, True, 1.0)))
+        # The text rows are modulated as at timestep 0, every step alike.
+        stemb_0 = ops.elemwise.silu(s.t_embed(sinusoid(fill_like(t.on(text), 0.0), 256, 10000.0, True, 1.0)))
+        mods = merge([s.modulation(stemb_0), s.modulation(stemb)])
         a_scale, rem = ops.gather.split_cols(mods, dim)
         a_gate, rem = ops.gather.split_cols(rem, dim)
         m_scale, m_gate = ops.gather.split_cols(rem, dim)
-        out_scale = s.norm_out(stemb).on(~text)
+        a_gate, m_gate = ops.elemwise.tanh(a_gate), ops.elemwise.tanh(m_gate)
+        out_scale = s.norm_out(stemb)
 
-        txt = s.txt_in_2(ops.elemwise.silu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in)))))
+        txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
         img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
@@ -170,7 +191,17 @@ def text_encoder(c, kv):
 
     return module(s, forward)
 
+def dup_up(x, grid, c_in, c_out, frames):
+    """The shortcut of an up stage of the release's residual decoder
+    (`DupUp3D` on one frame): `x`'s channels repeated to `c_out` 2x2 blocks
+    of each of `frames` frames, the last frame's blocks shuffled into pixels."""
+    repeats = c_out * frames * 4 // c_in
+    cols = iota_like(x, 4 * c_out)
+    at = ((cols // 4) * (4 * frames) + 4 * (frames - 1) + cols % 4) // repeats
+    return ops.conv.pixel_shuffle(x.gather_cols(at), grid, [1, 2, 2])
+
 def vae(c):
+    shape1 = conv([1, 1], [1, 1], [0, 0])
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
     dec_top = c.vae_dec_blocks[0]
@@ -194,6 +225,14 @@ def vae(c):
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_enc_blocks) else None)
     s = struct(
+        # The latent the denoiser makes, `z * std + mean`, before the decoder reads it.
+        denorm_bias = weight([c.in_ch], dtype.f32, values = [f32(-mu / sd) for mu, sd in zip(c.latents_mean, c.latents_std)]),
+        denorm_scale = weight([c.in_ch], dtype.f32, values = [f32(sd) for sd in c.latents_std]),
+        post_quant_conv = conv3d(c.in_ch, c.in_ch, 1, dtype.bf16, bias = dtype.f32),
+        # The latent the encoder's mean makes, `(mean - mean_c) / std_c`.
+        z_mean = weight([c.in_ch], dtype.f32, values = [f32(mu) for mu in c.latents_mean]),
+        z_rstd = weight([c.in_ch], dtype.f32, values = [f32(1.0 / sd) for sd in c.latents_std]),
+        quant_conv = conv3d(2 * c.in_ch, 2 * c.in_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.in_ch, dec_top, 9, dtype.bf16, bias = dtype.f32),
         dec_mid = vae_mid(dec_top, c.eps),
         dec_up_res = up_res,
@@ -210,26 +249,40 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch)
-        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
-        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch), s.denorm_bias, s.denorm_scale)
+        h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
+        c_in = dec_top
+        for stage, upc, ch, frames in zip(s.dec_up_res, s.dec_up_conv, c.vae_dec_blocks, c.vae_dec_frames):
+            skip, sgrid = h, dgrid
             for res in stage:
                 h = res(h, dgrid)
             if upc != None:
                 h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
-                h = upc(h, dgrid, shape3)[0]
-        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
+                h = ops.elemwise.add(upc(h, dgrid, shape3)[0], dup_up(skip, sgrid, c_in, ch, frames)[0])
+            c_in = ch
+        pixels = clamp(s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], -1.0, 1.0)
+        output("pixels", pixels, grid = dgrid)
 
         egrid = encode_arm.grid()
         eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
-        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
+        c_in = c.vae_enc_blocks[0]
+        for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
+            skip, sgrid = eh, egrid
             for res in stage:
                 eh = res(eh, egrid)
             if dnc != None:
+                # Each down stage adds its `AvgDown3D` shortcut: its input's
+                # 2x2 blocks (of `frames` frames, the first ahead of one
+                # frame zeros) folded into channels, their groups averaged.
                 eh, egrid = dnc(eh, egrid, shape_down)
+                eh = ops.elemwise.add(eh, ops.conv.avg_down(skip, sgrid, [frames, 2, 2], c_in * frames * 4 // ch)[0])
+            else:
+                eh = ops.elemwise.add(eh, skip)
+            c_in = ch
         eh = s.enc_out(ops.elemwise.silu(s.enc_norm(s.enc_mid(eh, egrid))), egrid, shape3)[0]
+        eh = s.quant_conv(eh, egrid, shape1)[0]
         mean, _ = ops.gather.split_cols(eh, c.in_ch)
-        output("pixels", mean, grid = egrid)
+        output("pixels", standardize(mean, s.z_mean, s.z_rstd), grid = egrid)
 
     return module(s, forward)
 
@@ -260,6 +313,8 @@ def qwen_image(c, kv = dtype.bf16):
         forward,
         meta = {
             "latent": {
+                # The text rows attend only those before them.
+                "context": "causal",
                 "channels": 64,
                 "spatial_compression": 16,
                 "temporal_compression": 1,
@@ -297,8 +352,31 @@ SIZES = {
         vae_dec_blocks = [1152, 1152, 576, 288, 144],
         vae_enc_blocks = [96, 192, 384, 768, 768],
         vae_dec_resnets = 3,
+        # Each decoder stage's frames per latent frame (its `DupUp3D`
+        # shortcut's; the release's reversed `temperal_downsample`).
+        vae_dec_frames = [2, 2, 2, 1, 1],
         vae_enc_resnets = 2,
+        # Each encoder stage's frames per latent frame (its `AvgDown3D`
+        # shortcut's; the release's `temperal_downsample`).
+        vae_enc_frames = [1, 2, 2, 2, 1],
         vae_img_ch = 4,
+        latents_mean = [
+            0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177,
+            -0.651, 0.2732, 0.7562, -0.6163, -1.0277, 3.8363, 2.021, 0.0472, 0.932, 2.0087, 2.4954,
+            -0.1391, -1.4249, 1.8464, -0.5236, 1.2826, 3.7046, -1.3035, 2.7286, -1.4518, -1.9036,
+            -1.9955, -0.0342, -1.0265, -0.7636, 3.0555, 0.0746, -3.0751, -0.1076, 1.7376, -1.0914,
+            -1.9435, -0.2784, -1.368, 0.4809, -0.4433, 0.3764, 0.5729, -2.0595, 1.096, -1.326,
+            -2.0211, -5.0179, 0.5275, 4.0162, 1.8505, 0.3026, 1.9373, 1.4937, 0.2632, 0.5547,
+            -1.7121, -0.1562, 0.0304,
+        ],
+        latents_std = [
+            3.2001, 3.2936, 3.4321, 3.0091, 3.1061, 4.0379, 4.0705, 3.791, 3.0785, 3.65, 3.9308,
+            3.0904, 2.8778, 3.7675, 3.732, 5.0756, 3.2864, 4.0397, 3.1317, 4.0443, 2.9249, 3.9454,
+            3.0988, 4.2489, 3.4896, 3.8513, 3.9323, 3.4719, 3.7498, 4.283, 3.5694, 4.2467, 3.9037,
+            3.2947, 5.077, 3.5075, 3.27, 3.4767, 2.8063, 5.1125, 3.5327, 4.7833, 3.1286, 4.1819,
+            3.8527, 3.8312, 3.5605, 4.3875, 3.9624, 4.0168, 3.5643, 4.055, 5.5614, 4.2963, 4.408,
+            3.4959, 3.8747, 3.7608, 3.5735, 3.149, 3.7662, 3.6746, 3.4563, 3.8161,
+        ],
         shift_seq = [256, 8192],
         shift_range = [0.5, 0.9],
         shift_terminal = 0.02,

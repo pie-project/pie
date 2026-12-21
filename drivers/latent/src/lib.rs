@@ -147,6 +147,50 @@ impl Modality {
     }
 }
 
+/// A lane a denoise pass places: its index, its group, whether it is a
+/// context lane, and its rows.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    lane: u32,
+    group: u32,
+    context: bool,
+    rows: u32,
+}
+
+/// The attention mask of a model whose context rows attend causally, over
+/// the lanes as `placed`: a row's columns are its group's rows, the group's
+/// lanes in lane order, as the host packs them. A context row admits the
+/// context rows of its group up to its own; any other row, every row of its
+/// group. Each row of each lane in lane order, and the columns each holds
+/// (the widest group's rows; a narrower group's past its own admit none).
+fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
+    placed.sort_by_key(|p| p.lane);
+    let placed = &*placed;
+    let columns = |group: u32| -> Vec<bool> {
+        (placed.iter().filter(|p| p.group == group))
+            .flat_map(|p| std::iter::repeat_n(p.context, p.rows as usize))
+            .collect()
+    };
+    let cols = (placed.iter().map(|p| columns(p.group).len() as u32))
+        .max()
+        .unwrap_or(0);
+    let mut bits = Vec::new();
+    for (i, lane) in placed.iter().enumerate() {
+        let kinds = columns(lane.group);
+        let start: u32 = (placed[..i].iter().filter(|p| p.group == lane.group))
+            .map(|p| p.rows)
+            .sum();
+        for row in 0..lane.rows {
+            let own = (start + row) as usize;
+            bits.extend((0..cols as usize).map(|col| match kinds.get(col) {
+                None => false,
+                Some(&context) => !lane.context || (context && col <= own),
+            }));
+        }
+    }
+    (bits, cols)
+}
+
 #[inferlet::driver]
 async fn serve(
     req: inferlet::Request,
@@ -331,6 +375,7 @@ async fn generate(
     };
     let denoise = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
         let pass = ForwardPass::new();
+        let mut placed = Vec::new();
         // each picture its group: a context lane and a latents lane
         for (g, (made, x)) in conds.iter().zip(&xs).enumerate() {
             for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
@@ -340,6 +385,18 @@ async fn generate(
                 let at = 2 * g as u32 + s as u32;
                 on(&pass, at, reading, stream)?;
                 pass.group(at, g as u32)?;
+                let context = stream == "context";
+                let rows = match made.get("context") {
+                    Some(ctx) if context => ctx.shape().dims()[0],
+                    _ if context => 0,
+                    _ => n,
+                };
+                placed.push(Placed {
+                    lane: at,
+                    group: g as u32,
+                    context,
+                    rows,
+                });
                 for decl in &lane.inputs {
                     let ch = match (decl.name.as_str(), &lands) {
                         ("latents", _) => x,
@@ -356,6 +413,12 @@ async fn generate(
                     };
                     pass.input(at, &decl.name, ch)?;
                 }
+            }
+        }
+        if space.causal_context {
+            let (bits, cols) = causal_context_mask(&mut placed);
+            if let Some(rows) = (bits.len() as u32).checked_div(cols) {
+                pass.mask(&Channel::from_shaped([rows, cols], bits))?;
             }
         }
         // A size wider than one fire carries is the request's to fix: a 400
@@ -416,6 +479,12 @@ async fn generate(
     }
 
     let vae = lane("vae.decode", "latents")?;
+    // The decoder's pixels are RGB, then any channel it reads out past them
+    // (an alpha), which a picture here leaves out.
+    let colours = (vae.outputs.iter().find(|o| o.name == "pixels")).map_or(0, |o| o.width);
+    if colours < 3 {
+        return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
+    }
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         let ws = WorkingSet::new();
@@ -439,7 +508,12 @@ async fn generate(
         let pixels = Channel::new([rows, 3], dtype::f32);
         pass.epilogue(move || {
             frame.take();
-            pixels.put(intrinsics::output_rows(0, "pixels", rows));
+            let read = intrinsics::output_rows(0, "pixels", rows);
+            pixels.put(if colours == 3 {
+                read
+            } else {
+                transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+            });
         });
         pass.submit(&pipe)?;
         if let Some(trace) = &mut trace {
@@ -451,4 +525,45 @@ async fn generate(
     }
     pipe.close();
     Ok((pngs, trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane(lane: u32, group: u32, context: bool, rows: u32) -> Placed {
+        Placed {
+            lane,
+            group,
+            context,
+            rows,
+        }
+    }
+
+    #[test]
+    fn a_causal_context_mask_reads_the_lanes_as_placed() {
+        // Group 0 its latents lane ahead of its context lane, group 1 the
+        // other way round and one row wider, stated out of lane order.
+        let mut placed = [
+            lane(3, 1, false, 2),
+            lane(0, 0, false, 2),
+            lane(2, 1, true, 2),
+            lane(1, 0, true, 1),
+        ];
+        let (bits, cols) = causal_context_mask(&mut placed);
+        assert_eq!(cols, 4);
+        let rows: Vec<String> = bits
+            .chunks(cols as usize)
+            .map(|row| row.iter().map(|&b| if b { '1' } else { '.' }).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                // group 0: latents rows 0-1 see all three, the context row only itself
+                "111.", "111.", "..1.",
+                // group 1: context rows causal over themselves, latents rows all
+                "1...", "11..", "1111", "1111",
+            ]
+        );
+    }
 }
