@@ -385,7 +385,7 @@ def qwen3_tts(c):
         },
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "least": 20},
+        "pacing": {"context": 10, "first": 18, "every": 20},
         "speakers": {
             "serena": {"id": 3066},
             "vivian": {"id": 3065},
