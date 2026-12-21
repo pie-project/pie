@@ -169,13 +169,14 @@ def vae_down_block(c_prev, ch, n_resnets, downsample, eps, groups = None):
 
     return module(s, forward)
 
-def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, quant = False):
+def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, quant = False, latents = None):
     """2D AutoencoderKL of `latent_ch` latent channels over the stage widths
     `blocks`: its decoder (`dec_*`) reads the `latents` `z / scale + shift`
     and outputs `pixels`; its encoder (`enc_*`) reads `pixels` and outputs
     its mean's `(mean - shift) · scale` (no shift where `shift` is None).
     Where `quant`, a 1x1 `post_quant_conv` opens the decoder and a 1x1
-    `quant_conv` takes the encoder's moments to the mean."""
+    `quant_conv` takes the encoder's moments to the mean. Where `latents` is
+    given, a lane's decode reads at most that many."""
     top = blocks[-1]
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape1 = conv([1, 1], [1, 1], [0, 0])
@@ -220,7 +221,7 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", latent_ch)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", latent_ch, rows = most(latents) if latents != None else None)
         zf = z.cast(dtype.f32) * (1.0 / scale)
         if shift != None:
             zf = zf + shift
