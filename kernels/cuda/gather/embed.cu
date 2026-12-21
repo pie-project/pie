@@ -13,19 +13,22 @@ __global__ void embed(
     bf16* __restrict__ y,
     int hidden, int vocab, int num_tokens, int per_row,
     const u32* __restrict__ win,
-    const u64* __restrict__ rows_table, int block_rows, u32* __restrict__ hits)
+    const u64* __restrict__ rows_table, int block_rows, u32* __restrict__ hits,
+    int fan)
 {
     // `rows_table` (a row table, `linear/moe/table.cuh`) names where each
     // block of `block_rows` rows lies, null for the contiguous table; `hits`
-    // counts the rows read a block, null where nobody asks.
+    // counts the rows read a block, null where nobody asks. A token's `fan`
+    // ids (`[tokens, fan]`) land `fan` rows, so the window's token rows
+    // stand `fan` rows each.
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= num_tokens * per_row) return;
     const int n = idx / per_row;
     const int h = idx % per_row;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (win != nullptr && n >= static_cast<int>(win[0]) * fan) return;
 
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) * fan : n;
 
     const i32 tid_raw = token_ids[plane_row];
     const int tid = (tid_raw >= 0 && tid_raw < vocab) ? tid_raw : 0;

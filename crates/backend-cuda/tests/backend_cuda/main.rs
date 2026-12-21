@@ -92,6 +92,8 @@ mod a_two_sided_window_bounds_the_keys_ahead;
 mod a_verify_lands_what_the_point_rule_reads;
 mod a_weight_wider_than_the_compute_dtype_is_refused_by_name;
 mod a_wide_class_attends_every_key_without_a_mask;
+#[cfg(feature = "cuda")]
+mod a_window_of_tokens_holds_their_routed_rows;
 mod a_windowed_attention_pools_its_queries;
 mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
