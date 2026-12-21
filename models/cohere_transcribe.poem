@@ -209,6 +209,9 @@ def cohere_transcribe(c):
                 "<|nodiarize|>",
             ],
             "stops": ["<|endoftext|>"],
+            # Its release's `modeling_cohere_asr.py` `transcribe`:
+            # `max_new_tokens=256` a segment.
+            "cap": {"most": 256},
             "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in LANGUAGES.items()},
             "default_language": "en",
         },
