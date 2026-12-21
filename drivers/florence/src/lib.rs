@@ -113,7 +113,7 @@ struct Tokens {
 impl Tokens {
     /// The model's, refused where it states one of them none.
     fn of_model() -> std::result::Result<Tokens, String> {
-        let added_from = inferlet::meta::meta_value()
+        let added_from = inferlet::meta::meta_value()?
             .get("added_from")
             .and_then(serde_json::Value::as_u64)
             .and_then(|id| u32::try_from(id).ok())

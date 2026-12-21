@@ -20,7 +20,7 @@ load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "QWEN4_SPLIT_REGEX")
 
@@ -541,7 +541,7 @@ def qwen4(c, yarn = None):
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": image(c)},
         precisions = precisions,
-        meta = {"draft": {"depth": c.draft_depth}},
+        meta = published(c, {"draft": {"depth": c.draft_depth}}),
         # Over an FP8 release's routed experts, e4m3 activations in 1x128
         # blocks; over an NVFP4 export's, NVFP4 ones, as each config states.
         acts = {"experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
@@ -662,13 +662,17 @@ SIZES = {
     "3p8_flash_next": struct(family = "Qwen 3.8 Flash Next", **FLASH_NEXT),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"3p8_flash_next": "qwen38"}
+
 def config(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
     fields = {"experts": experts} if experts != None else {}
-    return sized(family, SIZES, size, layers = layers, overrides = overrides, **fields)
+    return sized(family, SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size), **fields)
 
 def model(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`

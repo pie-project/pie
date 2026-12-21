@@ -31,11 +31,11 @@ class ConfigurationTest {
     fun encodesRoutesByPrefix() {
         val config = encoded(
             PieServer.Configuration().apply {
-                routes = mapOf("/" to PieServer.Route("chatml.wasm", buildJsonObject { put("format", "qwen35") }))
+                routes = mapOf("/" to PieServer.Route("chatml.wasm", buildJsonObject { put("tools", "json") }))
             },
         )
         assertEquals(
-            """{"/":{"driver":"chatml.wasm","args":{"format":"qwen35"}}}""",
+            """{"/":{"driver":"chatml.wasm","args":{"tools":"json"}}}""",
             config["routes"].toString(),
         )
     }

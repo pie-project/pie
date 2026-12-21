@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "residual_add", _snake = "snake")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/audio_schedules.poem", "exponential_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "t5_encoder")
 load("./lib/text_tokenizers.poem", "T5_TOKENIZER")
 
@@ -313,7 +313,7 @@ def stable_audio(c):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_dim,
                 "spatial_compression": 1,
@@ -326,7 +326,7 @@ def stable_audio(c):
             "schedule": {"kind": "v", "shift": 1.0, "train_steps": 1, "sigma_data": 1.0},
             # The release pipeline's defaults: 100 steps at guidance 7.
             "sampling": {"steps": 100, "guidance": 7.0},
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -368,11 +368,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"open_1p0": "plain"}
+
 def config(size = "open_1p0", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Audio Open", SIZES, size, overrides = overrides)
+    return sized("Stable Audio Open", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "open_1p0", **overrides):
     """Stable Audio Open of the size `size` names (`SIZES`)."""

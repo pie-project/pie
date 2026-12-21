@@ -4,16 +4,16 @@
 # (`layerwise` and `refiner` blocks), a Qwen3-VL 4B text encoder read at its
 # taps, and a 16-channel RMSNorm VAE. Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
-# under (a static shift of `c.shift`). Its DiT's and text encoder's
-# projections and table are the group `proj`, held at the deployment's
-# precision; the VAE states its own dtypes. Read from Comfy-Org's single
-# file, bare or prefixed (`dit.`, `te.`, `vae.`).
+# under (a static exponential shift `c.mu`, a shift of `e^mu`). Its DiT's and
+# text encoder's projections and table are the group `proj`, held at the
+# deployment's precision; the VAE states its own dtypes. Read from
+# Comfy-Org's single file, bare or prefixed (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
@@ -393,7 +393,7 @@ def krea2(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, f32(c.shift), TRAIN_STEPS)
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, f32(exp(c.mu)), TRAIN_STEPS)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -401,14 +401,14 @@ def krea2(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
                 "temporal_compression": 1,
                 "first_frames": 1,
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -429,7 +429,7 @@ SIZES = {
         rope_dims = [32, 48, 48, 0],
         rope_theta = 1000.0,
         eps = 1e-5,
-        shift = 1.15,
+        mu = 1.15,
         tf_dim = 2560,
         tf_heads = 20,
         tf_head_dim = 128,
@@ -461,11 +461,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"12b": "krea2"}
+
 def config(size = "12b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Krea-2", SIZES, size, overrides = overrides)
+    return sized("Krea-2", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "12b", kv_dtype = None, **overrides):
     """Krea-2 of the size `size` names (`SIZES`), its text encoders' kv rows

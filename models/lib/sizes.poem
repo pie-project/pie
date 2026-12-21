@@ -32,3 +32,11 @@ def sized(family, sizes, size, layers = None, kv_dtype = None, overrides = {}, *
     if kv_dtype != None:
         fields["kv"] = getattr(dtype, kv_dtype)
     return amended(c, **fields) if fields else c
+
+def published(c, meta = {}):
+    """What a program of `c` publishes of itself (`program(..., meta = ...)`):
+    `meta`, and the chat format its release writes its prompts in where `c`
+    states one (`format`), by its name among the chat formats."""
+    if getattr(c, "format", None) == None:
+        return meta
+    return dict(meta, format = c.format)

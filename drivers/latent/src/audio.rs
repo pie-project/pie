@@ -120,15 +120,15 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
 
 /// The release's sampler defaults the model's meta states (`sampling`:
 /// `steps`, `guidance`), each where it states it.
-fn sampling() -> (Option<u32>, Option<f32>) {
-    let meta = inferlet::model::meta_value();
+fn sampling() -> std::result::Result<(Option<u32>, Option<f32>), String> {
+    let meta = inferlet::model::meta_value()?;
     let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
-    (
+    Ok((
         at("steps")
             .and_then(|v| v.as_u64())
             .and_then(|v| u32::try_from(v).ok()),
         at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
-    )
+    ))
 }
 
 /// The request's clip: its samples, interleaved, and the rate and channels
@@ -206,12 +206,12 @@ pub async fn generate(
     req: &AudioRequest,
     template: &PromptTemplate,
 ) -> std::result::Result<Clip, Failed> {
-    let space = inferlet::model::latent().ok_or("this model states no latent space")?;
-    let audio = inferlet::model::audio()
+    let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
+    let audio = inferlet::model::audio()?
         .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
-    let fact = inferlet::model::schedule();
+    let fact = inferlet::model::schedule()?;
     let kind = fact.as_ref().map_or(ScheduleKind::Flow, |f| f.kind);
-    let (stated_steps, stated_guidance) = sampling();
+    let (stated_steps, stated_guidance) = sampling()?;
     let steps = req
         .steps
         .or(stated_steps)

@@ -58,7 +58,7 @@ allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
 [routes]
-"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm" }
 TOML
 "$doctor" -c "$work/config.toml" || true
 

@@ -342,12 +342,13 @@ pub struct TestCluster {
 }
 
 impl TestCluster {
+    /// The controller and gateway each bind port 0 and report the port they
+    /// hold: a port picked by binding and closing it first is free only until
+    /// another test takes it.
     pub fn start() -> Self {
-        let controller_addr = free_loopback_addr();
-        let gateway_http_addr = free_loopback_addr();
-        let gateway_worker_addr = free_loopback_addr();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
 
         let join = std::thread::spawn(move || {
             let _ = rustls::crypto::ring::default_provider().install_default();
@@ -358,27 +359,32 @@ impl TestCluster {
                 .expect("build TestCluster tokio runtime");
             rt.block_on(async move {
                 let ctrl = controller::run(controller::Config {
-                    listen: controller_addr.to_string(),
+                    listen: any.to_string(),
                     ..Default::default()
                 })
                 .await
                 .expect("start TestCluster controller");
+                let controller_addr: SocketAddr = ctrl
+                    .listen_addr()
+                    .expect("a served controller has an address")
+                    .parse()
+                    .expect("the controller's address parses");
                 let gw = gateway::run(gateway::Config {
-                    listen: gateway_http_addr,
-                    worker_listen: gateway_worker_addr,
+                    listen: any,
+                    worker_listen: any,
                     controller: controller_addr.to_string(),
                     advertise: None,
                 })
                 .await
                 .expect("start TestCluster gateway");
-                let _ = ready_tx.send(());
+                let _ = ready_tx.send((controller_addr, gw.listen_addr(), gw.worker_addr()));
                 let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
                 gw.shutdown().await;
                 ctrl.shutdown().await;
             });
         });
 
-        ready_rx
+        let (controller_addr, gateway_http_addr, gateway_worker_addr) = ready_rx
             .recv_timeout(Duration::from_secs(15))
             .expect("TestCluster ready");
 

@@ -46,6 +46,9 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
         rows: input.rows.map(|rows| match rows {
             poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
             poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
+            poem_ir::RowCount::PatchesPlus { rows, patches } => {
+                RowCount::PatchesPlus(pie::inferlet::model::RowsPastPatches { rows, patches })
+            }
         }),
     }
 }

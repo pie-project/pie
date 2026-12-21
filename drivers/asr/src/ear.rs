@@ -99,7 +99,7 @@ impl Grid {
 impl Ear {
     /// The bound model's, its `meta.audio`.
     pub fn bound() -> Result<Ear> {
-        let audio = model::meta_value()
+        let audio = model::meta_value()?
             .get("audio")
             .cloned()
             .ok_or("the model's meta states no `audio`")?;

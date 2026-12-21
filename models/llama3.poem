@@ -15,7 +15,7 @@
 load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # Llama 3's byte-level BPE: 128000 merges' ids then 256 reserved specials.
 LLAMA3_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -135,7 +135,7 @@ def llama3(c, drafter = None):
         parts = parts,
         exclusive = [[drafter]] if drafter != None else [],
         precisions = precisions,
-        meta = {"draft": {"depth": 1}} if drafter != None else {},
+        meta = published(c, {"draft": {"depth": 1}} if drafter != None else {}),
         # Over an FP8 export, e4m3 activations in 1x128 blocks, as its config
         # states; over an NVFP4 one, bf16.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
@@ -213,11 +213,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"1b": "llama32", "3b": "llama32"}
+
 def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size, "llama31"))
 
 def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter

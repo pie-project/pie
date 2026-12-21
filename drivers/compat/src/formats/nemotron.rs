@@ -45,7 +45,7 @@ pub struct Variant {
     pub effort_switch: Option<EffortSwitch>,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
     (
         "nano",
@@ -73,8 +73,8 @@ const FORMATS: &[(&str, Variant)] = &[
 impl Variant {
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("Nemotron", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("Nemotron", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("tight_reasoning", &mut variant.tight_reasoning)?;
         if let Some(switch) = args.text("effort_switch")? {
@@ -467,8 +467,8 @@ impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "Nemotron";
     const STOPS: &'static [&'static str] = &STOPS;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
-        Variant::of_args(args)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        Variant::stated(model, args)
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {

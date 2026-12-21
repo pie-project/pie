@@ -528,7 +528,7 @@ async fn main(input: Input) -> Result<Output> {
     if !drafts && input.drafter != "ngram" {
         return Err("this deployment ships no draft head".into());
     }
-    let advertised = model::draft_block();
+    let advertised = model::draft_block()?;
     let block = input
         .block
         .or(advertised.map(|d| d.rows))

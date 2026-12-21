@@ -24,7 +24,9 @@ async fn serve(
     let incoming = Incoming::of(&req)?;
     incoming.asks_for("/v1/embeddings")?;
     let req = embeddings::parse(&incoming.body)?;
-    let cut = Cut::of_args(&args).map_err(ApiError::openai_server)?;
+    let cut = inferlet::meta::meta_value()
+        .and_then(|meta| Cut::stated(&meta, &args))
+        .map_err(ApiError::openai_server)?;
     let lane = model::lane_of(&[])
         .map_err(|e| ApiError::openai_server(format!("this model binds no plain lane: {e}")))?;
     let width = lane
@@ -114,7 +116,7 @@ const FORMATS: &[Format] = &[
     },
 ];
 
-/// The cut the route's `args` name, as `{"format": "qwen3"}`.
+/// The cut the model's meta names, as `{"format": "qwen3"}`.
 /// With none named a vector is only served whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Cut {
@@ -124,25 +126,17 @@ struct Cut {
 }
 
 impl Cut {
-    fn of_args(args: &Value) -> std::result::Result<Self, String> {
-        if args.is_null() {
-            return Ok(Self::default());
-        }
-        let args = args
-            .as_object()
-            .ok_or_else(|| format!("the embed driver's `args` is a table, not {args}"))?;
-        if let Some(other) = args.keys().find(|key| *key != "format") {
-            return Err(format!(
-                "the embed driver reads `format` from `args`, not `{other}`"
-            ));
-        }
-        let Some(stated) = args.get("format") else {
+    /// The cut of the `format` the model `model` states; its route's `args`
+    /// state nothing.
+    fn stated(model: &Value, args: &Value) -> std::result::Result<Self, String> {
+        compat::args::Args::of("embed", model, args)?.finish()?;
+        let Some(stated) = model.get("format") else {
             return Ok(Self::default());
         };
         let format = FORMATS.iter().find(|f| stated == f.name).ok_or_else(|| {
             let names: Vec<&str> = FORMATS.iter().map(|f| f.name).collect();
             format!(
-                "the embed driver's `args.format` is one of {}, not {stated}",
+                "the model's `format` is {stated}, and the embed driver holds {}",
                 names.join(", ")
             )
         })?;
@@ -272,6 +266,47 @@ mod tests {
 
     use super::*;
 
+    /// What the program `spelling` (`qwen3_embed(size=embedding_4b)`)
+    /// publishes of itself (its meta).
+    fn meta(spelling: &str) -> Value {
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+        let (stem, args) = spelling.split_once('(').unwrap_or((spelling, ")"));
+        let args = args
+            .strip_suffix(')')
+            .expect("a spelling closes its arguments");
+        let args = if args.is_empty() {
+            poem::Args::new()
+        } else {
+            poem::Args::parse(args.split(',')).expect("a spelling's arguments parse")
+        };
+        let source = poem::star::Source::dir(models);
+        let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
+        serde_json::from_str(&program.meta()).expect("meta is JSON")
+    }
+
+    /// Every program `drivers/README.md` routes here states no format or
+    /// one this driver holds.
+    #[test]
+    fn every_served_program_states_a_format_this_driver_holds() {
+        let readme = include_str!("../../README.md");
+        let served = readme.lines().filter_map(|line| {
+            let program = line.strip_prefix("| `")?.split('`').next()?;
+            line.contains("driver = \"embed.wasm\"").then_some(program)
+        });
+        let mut formats = 0;
+        for program in served {
+            let meta = meta(program);
+            formats += usize::from(meta.get("format").is_some());
+            let cut = Cut::stated(&meta, &json!({}));
+            assert!(cut.is_ok(), "{program}: {}", cut.unwrap_err());
+        }
+        assert!(
+            formats > 0,
+            "no program the README routes here states a format"
+        );
+    }
+
     #[test]
     fn a_cut_is_named_by_its_format_and_refused_by_name() {
         let cut = |widths, centered| {
@@ -281,31 +316,36 @@ mod tests {
                 pad_to: None,
             })
         };
-        assert_eq!(Cut::of_args(&Value::Null), cut(Widths::Whole, false));
-        assert_eq!(Cut::of_args(&json!({})), cut(Widths::Whole, false));
+        let none = json!({});
+        let of = |format: &str| Cut::stated(&json!({ "format": format }), &none);
         assert_eq!(
-            Cut::of_args(&json!({"format": "qwen3"})),
-            cut(Widths::From(32), false)
+            Cut::stated(&Value::Null, &Value::Null),
+            cut(Widths::Whole, false)
         );
+        assert_eq!(Cut::stated(&none, &none), cut(Widths::Whole, false));
+        assert_eq!(of("qwen3"), cut(Widths::From(32), false));
         assert_eq!(
-            Cut::of_args(&json!({"format": "nomic_v1p5"})),
+            of("nomic_v1p5"),
             cut(Widths::Of(vec![64, 128, 256, 512]), true)
         );
-        assert_eq!(
-            Cut::of_args(&json!({"format": "siglip"})).map(|c| c.pad_to),
-            Ok(Some(64))
-        );
-        for (args, why) in [
-            (json!([]), "a table"),
-            (json!({"widths": 3}), "`widths`"),
+        assert_eq!(of("siglip").map(|c| c.pad_to), Ok(Some(64)));
+        for (model, args, why) in [
+            (none.clone(), json!([]), "a table"),
+            (none.clone(), json!({"widths": 3}), "`widths`"),
+            (
+                none.clone(),
+                json!({"format": "qwen3"}),
+                "stated by its meta",
+            ),
             (
                 json!({"format": "bert"}),
+                none.clone(),
                 "qwen3, gte, arctic_v2, nomic_v1p5, siglip",
             ),
-            (json!({"format": 3}), "not 3"),
+            (json!({"format": 3}), none.clone(), "is 3"),
         ] {
-            let e = Cut::of_args(&args).unwrap_err();
-            assert!(e.contains(why), "{args}: {e}");
+            let e = Cut::stated(&model, &args).unwrap_err();
+            assert!(e.contains(why), "{model} {args}: {e}");
         }
     }
 

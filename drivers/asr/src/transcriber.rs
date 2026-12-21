@@ -38,7 +38,7 @@ impl Transcriber {
     /// `decode` reading has a `memory` stream, else the encoder's rows
     /// spoken into its `text` reading. `chunks_a_pass` is the latter's.
     pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
-        let meta = model::meta_value();
+        let meta = model::meta_value()?;
         if let Some(rules) = meta.get("transducer") {
             return crate::transducer::Transducer::bind(rules.clone()).map(Transcriber::Transducer);
         }
@@ -136,7 +136,7 @@ pub struct Spelling {
 impl Meta {
     /// The bound model's.
     pub fn bound() -> Result<Meta> {
-        let meta = model::meta_value();
+        let meta = model::meta_value()?;
         serde_json::from_value(meta).map_err(|why| {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })

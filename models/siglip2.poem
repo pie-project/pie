@@ -18,7 +18,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/norm.poem", "l2_normalize")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
 # spaces (each a `▁`), no prefix space, bytes falling back.
@@ -197,6 +197,7 @@ def siglip2(c, layers = None):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -271,7 +272,7 @@ def config(size = "base_patch16_224", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides)
+    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides, format = "siglip")
 
 def model(size = "base_patch16_224", layers = None, **overrides):
     """SigLIP 2 of the size `size` names (`SIZES`), `layers` deep where it

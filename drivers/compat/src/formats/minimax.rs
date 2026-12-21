@@ -59,7 +59,7 @@ pub struct Variant {
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[Named] = &[
     ("m25", || m2("MiniMax-M2.5")),
     ("m27", || m2("MiniMax-M2.7")),
@@ -90,8 +90,8 @@ fn m3(format: Format, name: &str) -> Variant {
 impl Variant {
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("MiniMax", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("MiniMax", model, args)?;
         let mut variant = args.format(FORMATS)?();
         if let Some(identity) = args.text("identity")? {
             variant.identity = identity;
@@ -585,8 +585,8 @@ impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "MiniMax";
     const STOPS: &'static [&'static str] = &STOPS;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
-        Variant::of_args(args)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        Variant::stated(model, args)
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {

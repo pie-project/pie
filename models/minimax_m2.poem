@@ -14,7 +14,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "attention", "rmsnorm")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 
 # The MiniMax-M2 tokenizer (one file in M2, M2.5 and M2.7): 54 added tokens.
@@ -110,6 +110,7 @@ def minimax_m2(c, experts = None, kv_dtype = None, experts_dtype = None):
         # Over the release's block FP8, e4m3 activations in 1x128 blocks; over an
         # NVFP4 export's experts, NVFP4 ones, as its config states.
         acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions. A
@@ -136,11 +137,15 @@ SIZES = {
 # MiniMax-M2.7 (MiniMaxAI/MiniMax-M2.7): M2.5's dimensions, a longer context.
 SIZES["m2p7"] = SIZES["m2p5"]
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"m2p5": "m25", "m2p7": "m27"}
+
 def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides)
+    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """MiniMax-M2 of the size `size` names (`SIZES`), `layers` deep and

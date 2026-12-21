@@ -15,7 +15,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
 
 # Qwen 2.5's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 22
@@ -128,6 +128,7 @@ def qwen25(c, yarn = None):
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
+        meta = published(c),
     )
 
 # The sizes, by name: each `Qwen/Qwen2.5-<size>-Instruct`'s, its embedding
@@ -147,11 +148,15 @@ SIZES = {
 # tokenizer.
 SIZES["r1_distill_1p5b"] = amended(SIZES["1p5b"], tied = False, theta = 10000.0, tokenizer = R1_DISTILL_TOKENIZER)
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"0p5b": "qwen25", "14b": "qwen25", "1p5b": "qwen25", "32b": "qwen25", "3b": "qwen25", "72b": "qwen25", "7b": "qwen25", "r1_distill_1p5b": "r1_distill"}
+
 def config(size = "0p5b", layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides)
+    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "0p5b", layers = None, yarn = None, **overrides):
     """Qwen 2.5 of the size `size` names (`SIZES`), `layers` deep where it

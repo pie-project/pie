@@ -152,7 +152,7 @@ pub struct SamplingSchedule {
 
 impl SamplingSchedule {
     pub fn from_model(steps: u32, rows: Option<u32>) -> Result<SamplingSchedule, String> {
-        let Some(schedule) = crate::model::schedule() else {
+        let Some(schedule) = crate::model::schedule()? else {
             return Err("this model states no schedule; nothing here denoises".to_string());
         };
         SamplingSchedule::from_schedule(&schedule, steps, rows)
@@ -197,7 +197,7 @@ impl SamplingSchedule {
     /// the lane's outputs); the stated schedule fact where the model has no
     /// such reading.
     pub async fn of_model(steps: u32, cells: u32) -> Result<SamplingSchedule, String> {
-        let fact = crate::model::schedule();
+        let fact = crate::model::schedule()?;
         match (schedule_sigmas(steps, cells).await?, fact) {
             // The model's timesteps need no train steps of the host's.
             (Some(read), fact) if !read.timesteps.is_empty() => Ok(SamplingSchedule {

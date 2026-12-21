@@ -10,7 +10,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # Falcon's byte-level BPE: 65024 ids, `<|endoftext|>` among its first.
 TOKENIZER = tokenizer.byte_bpe(
@@ -100,6 +100,7 @@ def falcon(c, layers = None):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes: Falcon 7B (`tiiuae/falcon-7b`), 71 query heads over one kv head,
@@ -160,11 +161,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"7b_instruct": "falcon"}
+
 def config(size = "7b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Falcon", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Falcon", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "7b", layers = None, kv_dtype = None, **overrides):
     """Falcon of the size `size` names (`SIZES`), `layers` deep where given

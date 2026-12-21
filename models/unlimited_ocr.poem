@@ -30,7 +30,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "quick_gelu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
 # BPE (its split left unchecked), its ends and image placeholder pinned
@@ -504,6 +504,7 @@ def unlimited_ocr(c):
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -555,7 +556,7 @@ def config(size = "3b", layers = None, experts = None, kv_dtype = None, **overri
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "unlimited_ocr", **stated)
 
 def model(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
     """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where

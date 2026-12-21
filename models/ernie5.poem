@@ -34,7 +34,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_no_scale")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # ERNIE 5.5's tokenizer: byte-level BPE, its 201216 ids the first 1216 of
 # them added tokens, each pinned where the release spells it: 21 named,
@@ -420,6 +420,7 @@ def ernie5(c):
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
         # blocks, as its config states.
         acts = [dtype.fp8b128a8, dtype.e4m3tile128a8, dtype.mxfp4a8],
+        meta = published(c),
     )
 
 # The sizes: ERNIE-5.5 Flash (`baidu/ERNIE-5.5-Flash-Preview`), 43 layers,
@@ -479,7 +480,7 @@ def config(size = "flash", layers = None, experts = None, kv_dtype = None, **ove
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "ernie", **fields)
 
 def model(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep and
