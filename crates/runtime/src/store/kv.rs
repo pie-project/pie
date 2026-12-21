@@ -3210,7 +3210,7 @@ impl KvStore {
     }
 
     fn keep(&mut self, ws: WorkingSetId, pages: u64, owner: Option<ProcessId>) {
-        let Ok(path) = self.table.keep_prefix(ws, pages) else {
+        let Some(path) = self.table.keep_prefix(ws, pages) else {
             return;
         };
         self.table.lease_cache_root(path.terminal);

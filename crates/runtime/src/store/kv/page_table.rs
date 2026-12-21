@@ -979,16 +979,23 @@ impl KvPageTable {
         KeptPath { terminal, pages }
     }
 
-    pub(super) fn keep_prefix(
-        &mut self,
-        ws: WorkingSetId,
-        pages: u64,
-    ) -> Result<KeptPath, KvTableError> {
+    /// Where a lookup finds `ws`'s first `pages`: the path that holds them
+    /// on the device, the set's own or an equal one kept before it. `None`
+    /// where no lookup finds them all, so keeping them would hold pages
+    /// nothing reads again.
+    pub(super) fn keep_prefix(&mut self, ws: WorkingSetId, pages: u64) -> Option<KeptPath> {
         self.rev += 1;
-        let entry = self.entry(ws)?;
-        let segs = self.segments(entry.terminal, entry.mapped_len);
-        let terminal = self.boundary_terminal(&segs, pages);
-        Ok(KeptPath { terminal, pages })
+        let terminal = self.entry(ws).ok()?.terminal?;
+        let keys: Option<Vec<_>> = self
+            .path_pages(terminal)
+            .into_iter()
+            .take(pages as usize)
+            .map(|(_, key)| key)
+            .collect();
+        let run = self.sealed_run(&keys?, true);
+        let &last = run.last().filter(|_| run.len() as u64 == pages)?;
+        let terminal = self.graft_after(last);
+        Some(KeptPath { terminal, pages })
     }
 
     pub fn set_owner(&mut self, ws: WorkingSetId, owner: ProcessId) -> Result<(), KvTableError> {
@@ -1118,6 +1125,20 @@ impl KvPageTable {
         keys
     }
 
+    /// The node whose path ends at `at`: its owner where `at` is the
+    /// owner's last page, else a selection of the owner up to it.
+    fn graft_after(&mut self, at: TriePageLocation) -> NodeId {
+        let pages = match &self.nodes.get(at.node).expect("live node").pages {
+            Pages::Owned { backings, .. } => backings.len() as u64,
+            Pages::ParentSelection { .. } => unreachable!("a run names owned pages"),
+        };
+        if at.local + 1 == pages {
+            at.node
+        } else {
+            self.make_prefix_selection(at.node, at.local + 1)
+        }
+    }
+
     /// A node of sealed pages that came from elsewhere. Grafted `after` the
     /// page it extends, a pass that maps the prefix maps it too: attaching
     /// takes the trie path to a run's last page. With no `after` it starts a
@@ -1130,17 +1151,7 @@ impl KvPageTable {
         page_hashes: Vec<Hash256>,
     ) -> NodeId {
         self.rev += 1;
-        let parent = after.map(|at| {
-            let pages = match &self.nodes.get(at.node).expect("live node").pages {
-                Pages::Owned { backings, .. } => backings.len() as u64,
-                Pages::ParentSelection { .. } => unreachable!("a run names owned pages"),
-            };
-            if at.local + 1 == pages {
-                at.node
-            } else {
-                self.make_prefix_selection(at.node, at.local + 1)
-            }
-        });
+        let parent = after.map(|at| self.graft_after(at));
         let first = page_hashes.first().copied();
         let node = self.nodes.insert(KvTrieNode {
             parent,
