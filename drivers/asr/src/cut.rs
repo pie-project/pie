@@ -1,14 +1,15 @@
 //! A clip longer than one encoder pass hears is heard a piece at a time.
-//! A model states that longest clip, in seconds, as `meta.audio.largest`;
-//! a longer one is cut into pieces of at most that, each heard as a clip of
-//! its own, their transcripts joined.
+//! A model states that longest clip, in seconds, as `meta.audio.largest`,
+//! and a deployment may seat less of it (what its card's room leaves one
+//! pass); a longer clip is cut into pieces of at most the lesser, each
+//! heard as a clip of its own, their transcripts joined.
 //!
 //! Each cut is where the releases that state a long-form procedure cut
 //! theirs: at the quietest point of the [`SEARCH`] seconds before the
 //! limit. That is the window of [`WINDOW`] seconds whose samples sum least
 //! in magnitude, and its quietest sample within. There is no overlap. The
-//! search looks back only, since a piece past `largest` is refused by the
-//! program.
+//! search looks back only, since a piece past either bound is refused by
+//! the program.
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
@@ -28,6 +29,10 @@ pub struct Span {
     /// The longest clip one pass hears, in seconds; any where unstated.
     #[serde(default)]
     pub largest: Option<f64>,
+    /// The longest clip one pass of this deployment seats, in seconds,
+    /// where it seats less than every clip.
+    #[serde(skip)]
+    pub seated: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -36,28 +41,45 @@ struct Hearing {
 }
 
 impl Span {
-    /// The bound model's, where its meta states its hearing.
-    pub fn bound() -> Result<Option<Span>> {
+    /// The bound model's, where its meta states its hearing, one pass of
+    /// its deployment seating `seated` seconds where it says.
+    pub fn bound(seated: Option<usize>) -> Result<Option<Span>> {
         let meta = model::meta_value()?;
-        Ok(serde_json::from_value::<Hearing>(meta)
-            .ok()
-            .map(|h| h.audio))
+        Ok(serde_json::from_value::<Hearing>(meta).ok().map(|h| Span {
+            seated: seated.map(|s| s as f64),
+            ..h.audio
+        }))
     }
 
-    /// The pieces of a clip of `total` samples, each at most `largest`
+    /// The longest piece, in seconds: the lesser of `largest` and
+    /// `seated`, any where neither is stated.
+    pub fn limit(&self) -> Option<f64> {
+        match (self.largest, self.seated) {
+            (Some(l), Some(s)) => Some(l.min(s)),
+            (l, s) => l.or(s),
+        }
+    }
+
+    /// The pieces of a clip of `total` samples, each at most [`limit`]
     /// seconds: the whole clip where it is no longer. `samples(start,
     /// len)` reads the clip's samples a cut is looked for among.
+    ///
+    /// [`limit`]: Span::limit
     pub fn pieces(
         &self,
         total: usize,
         mut samples: impl FnMut(usize, usize) -> Result<Vec<f32>>,
     ) -> Result<Vec<Range<usize>>> {
         let rate = f64::from(self.rate);
-        let Some(largest) = self.largest.map(|s| (s * rate) as usize) else {
+        let Some(largest) = self.limit().map(|s| (s * rate) as usize) else {
             return Ok(std::iter::once(0..total).collect());
         };
         if largest == 0 {
-            return Err("the model's `meta.audio.largest` hears no samples".to_string());
+            return Err(
+                "one pass of this model hears no samples: `meta.audio.largest` or the \
+                 deployment's seat is 0 s"
+                    .to_string(),
+            );
         }
         let search = (SEARCH * rate) as usize;
         let window = ((WINDOW * rate) as usize).max(4);
@@ -121,6 +143,7 @@ mod tests {
         let span = Span {
             rate: 10,
             largest: Some(3.0),
+            seated: None,
         };
         let none = |_: usize, _: usize| -> Result<Vec<f32>> { panic!("no cut is looked for") };
         assert_eq!(
@@ -130,6 +153,7 @@ mod tests {
         let any = Span {
             rate: 10,
             largest: None,
+            seated: None,
         };
         assert_eq!(
             any.pieces(1000, none).unwrap(),
@@ -144,6 +168,7 @@ mod tests {
         let span = Span {
             rate: 20,
             largest: Some(4.0),
+            seated: None,
         };
         let mut clip = vec![1.0f32; 200];
         // Quiet at 50..56 (its quietest sample 53) and at 120..126.
@@ -166,11 +191,39 @@ mod tests {
         let span = Span {
             rate: 20,
             largest: Some(10.0),
+            seated: None,
         };
         let clip = vec![0.5f32; 450];
         let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
         let pieces = span.pieces(clip.len(), read).unwrap();
         assert_eq!(pieces, [0..100, 100..200, 200..300, 300..450]);
+    }
+
+    #[test]
+    fn a_deployment_seating_less_than_the_largest_cuts_at_its_seat() {
+        // The release hears 1200 s a pass; this card seats 1168 s of it.
+        let span = Span {
+            rate: 10,
+            largest: Some(1200.0),
+            seated: Some(1168.0),
+        };
+        assert_eq!(span.limit(), Some(1168.0));
+        let clip = vec![0.5f32; 12_000];
+        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
+        let pieces = span.pieces(clip.len(), read).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|p| p.len() <= 11_680), "{pieces:?}");
+        // A seat past the largest leaves the release's bound.
+        let roomy = Span {
+            seated: Some(1500.0),
+            ..span
+        };
+        assert_eq!(roomy.limit(), Some(1200.0));
+        let unstated = Span {
+            largest: None,
+            ..span
+        };
+        assert_eq!(unstated.limit(), Some(1168.0));
     }
 
     #[test]
