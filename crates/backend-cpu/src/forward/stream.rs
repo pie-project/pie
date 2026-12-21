@@ -1313,35 +1313,46 @@ impl Run<'_> {
                 let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
                 let g = clips(self.ints(grid)?.v);
                 let (c, rows) = (qs.width, qs.rows);
-                let mut out = vec![0.0f32; rows * c];
+                // each voxel row's keys: the rows of its segment of its clip
+                let mut keys = vec![None; rows];
                 for clip in &g {
-                    let plane = clip.h * clip.w;
-                    for r in clip.off..clip.off + clip.rows() {
+                    for (r, key) in keys
+                        .iter_mut()
+                        .enumerate()
+                        .take(clip.off + clip.rows())
+                        .skip(clip.off)
+                    {
                         let (b, e) = segment
                             .bounds(
                                 [clip.t as u32, clip.h as u32, clip.w as u32],
                                 (r - clip.off) as u32,
                             )
                             .ok_or("a voxel row outside its clip")?;
-                        let (b, e) = (clip.off + b as usize, clip.off + e as usize);
-                        let _ = plane;
-                        let scores: Vec<f32> = (b..e)
-                            .map(|j| dot(qs.row(r), ks.row(j)) * sm_scale)
-                            .collect();
-                        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
-                        let den: f32 = wts.iter().sum();
-                        let o_row = &mut out[r * c..(r + 1) * c];
-                        for (wt, j) in wts.iter().zip(b..e) {
-                            for (acc, x) in o_row.iter_mut().zip(vs.row(j)) {
-                                *acc += wt * x;
-                            }
-                        }
-                        for x in o_row.iter_mut() {
-                            *x /= den;
-                        }
+                        *key = Some((clip.off + b as usize, clip.off + e as usize));
                     }
                 }
+                let widest = keys.iter().flatten().map(|&(b, e)| e - b).max();
+                let mut out = vec![0.0f32; rows * c];
+                let fill = |(): &mut (), r: usize, o_row: &mut [f32]| {
+                    let Some((b, e)) = keys[r] else {
+                        return;
+                    };
+                    let scores: Vec<f32> = (b..e)
+                        .map(|j| dot(qs.row(r), ks.row(j)) * sm_scale)
+                        .collect();
+                    let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                    let den: f32 = wts.iter().sum();
+                    for (wt, j) in wts.iter().zip(b..e) {
+                        for (acc, x) in o_row.iter_mut().zip(vs.row(j)) {
+                            *acc += wt * x;
+                        }
+                    }
+                    for x in o_row.iter_mut() {
+                        *x /= den;
+                    }
+                };
+                super::par::rows(&mut out, c, 2 * c * widest.unwrap_or(0), || (), fill);
                 self.put(o, rows, out)
             }
             // each channel of a clip over its group's channels, scored over the clip's rows
@@ -1497,36 +1508,46 @@ impl Run<'_> {
                 let hd = head_dim as usize;
                 let heads = qs.width / hd;
                 let group = heads / (kv_heads as usize).max(1);
-                let mut out = vec![0.0; qs.rows * qs.width];
+                // each query row's group bounds: its own queries' and its keys'
+                let mut bounds = vec![None; qs.rows];
                 for g in 0..qi.v.len().saturating_sub(1) {
                     let (q0, q1) = (qi.v[g] as usize, qi.v[g + 1] as usize);
                     let (k0, k1) = (ki.v[g] as usize, ki.v[g + 1] as usize);
-                    for t in q0..q1.min(qs.rows) {
-                        for h in 0..heads {
-                            let qh = &qs.row(t)[h * hd..(h + 1) * hd];
-                            let kh = h / group.max(1);
-                            let scores: Vec<f32> = (k0..k1)
-                                .map(|s| {
-                                    let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
-                                        let d = (s - k0) as i64 - (t - q0) as i64;
-                                        tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
-                                    });
-                                    dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
-                                })
-                                .collect();
-                            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
-                            let row = &mut out[t * qs.width + h * hd..][..hd];
-                            for (s, score) in (k0..k1).zip(&scores) {
-                                let w = (score - max).exp() / sum;
-                                for (o, v) in row.iter_mut().zip(&vs.row(s)[kh * hd..(kh + 1) * hd])
-                                {
-                                    *o += w * v;
-                                }
+                    for at in bounds.iter_mut().take(q1.min(qs.rows)).skip(q0) {
+                        *at = Some((q0, k0, k1));
+                    }
+                }
+                let keys = bounds.iter().flatten().map(|&(_, k0, k1)| k1 - k0).max();
+                let mut out = vec![0.0; qs.rows * qs.width];
+                let fill = |(): &mut (), t: usize, out_t: &mut [f32]| {
+                    let Some((q0, k0, k1)) = bounds[t] else {
+                        return;
+                    };
+                    for h in 0..heads {
+                        let qh = &qs.row(t)[h * hd..(h + 1) * hd];
+                        let kh = h / group.max(1);
+                        let scores: Vec<f32> = (k0..k1)
+                            .map(|s| {
+                                let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
+                                    let d = (s - k0) as i64 - (t - q0) as i64;
+                                    tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
+                                });
+                                dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
+                            })
+                            .collect();
+                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
+                        let row = &mut out_t[h * hd..][..hd];
+                        for (s, score) in (k0..k1).zip(&scores) {
+                            let w = (score - max).exp() / sum;
+                            for (o, v) in row.iter_mut().zip(&vs.row(s)[kh * hd..(kh + 1) * hd]) {
+                                *o += w * v;
                             }
                         }
                     }
-                }
+                };
+                let work = 2 * qs.width * keys.unwrap_or(0);
+                super::par::rows(&mut out, qs.width, work, || (), fill);
                 let rows = qs.rows;
                 self.put(o, rows, out)
             }
@@ -1583,52 +1604,67 @@ impl Run<'_> {
                     ));
                 }
                 let rows = total(&og);
-                let mut out = vec![0.0f32; rows * cout];
-                let mut patch = vec![0.0f32; taps * cin];
+                // each output row's clip and its row in it
+                let mut of = vec![None; rows];
                 for (l, o) in og.iter().enumerate() {
-                    let i = ig[l];
                     for r in 0..o.rows() {
-                        let (t, h, wd) = o.unravel(r);
-                        patch.iter_mut().for_each(|p| *p = 0.0);
-                        for tap in 0..taps {
-                            let (kt, kh, kw) = (
-                                tap / (k[1] * k[2]) as usize,
-                                (tap / k[2] as usize) % k[1] as usize,
-                                tap % k[2] as usize,
-                            );
-                            let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
-                                (o * s as usize + kk * d as usize) as i64 - i64::from(p)
-                            };
-                            let (it, ih, iw) = (
-                                at(t, stride[0], kt, dilation[0], pad[0]),
-                                at(h, stride[1], kh, dilation[1], pad[1]),
-                                at(wd, stride[2], kw, dilation[2], pad[2]),
-                            );
-                            if it < 0
-                                || ih < 0
-                                || iw < 0
-                                || it >= i.t as i64
-                                || ih >= i.h as i64
-                                || iw >= i.w as i64
-                            {
-                                continue;
-                            }
-                            let src = i.ravel(it as usize, ih as usize, iw as usize);
-                            patch[tap * cin..(tap + 1) * cin].copy_from_slice(xs.row(src));
-                        }
-                        let dst = &mut out[(o.off + r) * cout..(o.off + r + 1) * cout];
-                        for (nn, d) in dst.iter_mut().enumerate() {
-                            let acc = if depthwise {
-                                (0..taps)
-                                    .map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn])
-                                    .sum()
-                            } else {
-                                dot(ws.row(nn), &patch)
-                            };
-                            *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                        if let Some(at) = of.get_mut(o.off + r) {
+                            *at = Some((l, r));
                         }
                     }
                 }
+                let mut out = vec![0.0f32; rows * cout];
+                let fill = |patch: &mut Vec<f32>, row: usize, dst: &mut [f32]| {
+                    let Some((l, r)) = of[row] else {
+                        return;
+                    };
+                    let (o, i) = (og[l], ig[l]);
+                    let (t, h, wd) = o.unravel(r);
+                    patch.iter_mut().for_each(|p| *p = 0.0);
+                    for tap in 0..taps {
+                        let (kt, kh, kw) = (
+                            tap / (k[1] * k[2]) as usize,
+                            (tap / k[2] as usize) % k[1] as usize,
+                            tap % k[2] as usize,
+                        );
+                        let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
+                            (o * s as usize + kk * d as usize) as i64 - i64::from(p)
+                        };
+                        let (it, ih, iw) = (
+                            at(t, stride[0], kt, dilation[0], pad[0]),
+                            at(h, stride[1], kh, dilation[1], pad[1]),
+                            at(wd, stride[2], kw, dilation[2], pad[2]),
+                        );
+                        if it < 0
+                            || ih < 0
+                            || iw < 0
+                            || it >= i.t as i64
+                            || ih >= i.h as i64
+                            || iw >= i.w as i64
+                        {
+                            continue;
+                        }
+                        let src = i.ravel(it as usize, ih as usize, iw as usize);
+                        patch[tap * cin..(tap + 1) * cin].copy_from_slice(xs.row(src));
+                    }
+                    for (nn, d) in dst.iter_mut().enumerate() {
+                        let acc = if depthwise {
+                            (0..taps)
+                                .map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn])
+                                .sum()
+                        } else {
+                            dot(ws.row(nn), patch)
+                        };
+                        *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                    }
+                };
+                super::par::rows(
+                    &mut out,
+                    cout,
+                    cout * ws.width,
+                    || vec![0.0f32; taps * cin],
+                    fill,
+                );
                 self.put(y, rows, out)
             }
             Conv::GroupNorm {
