@@ -688,6 +688,63 @@ fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
     }
 }
 
+/// A stream unit's members' rows on each axis an output may lie on.
+struct MemberRows {
+    tokens: Vec<usize>,
+    readouts: Vec<usize>,
+    voxels: Vec<usize>,
+}
+
+/// A stream unit's outputs apart by member, by the row axis each output
+/// declares (`axis_of` its name): its token rows, its readouts, a row a
+/// lane, or its voxels. An output that lies on none of them, or whose rows
+/// are not its members' on its axis, is not split; it goes whole to the
+/// first member alone, so it is tapped and read out once.
+fn split_outputs(
+    outs: Vec<crate::forward::Output>,
+    axis_of: impl Fn(&str) -> Option<poem_ir::Dim>,
+    rows: &MemberRows,
+) -> Vec<Vec<crate::forward::Output>> {
+    use poem_ir::Dim;
+    let members = rows.tokens.len();
+    let mut parts: Vec<Vec<crate::forward::Output>> = vec![Vec::new(); members.max(1)];
+    for out in outs {
+        let counts: Option<Vec<usize>> = match axis_of(&out.name) {
+            Some(Dim::Tokens) => Some(rows.tokens.clone()),
+            Some(Dim::TokensTimes(k)) => {
+                Some(rows.tokens.iter().map(|&n| n * k as usize).collect())
+            }
+            Some(Dim::Readouts) => Some(rows.readouts.clone()),
+            Some(Dim::Lanes | Dim::Capturing) => Some(vec![1; members]),
+            Some(Dim::Voxels) => Some(rows.voxels.clone()),
+            _ => None,
+        };
+        match counts.filter(|counts| {
+            members > 1 && out.layers <= 1 && counts.iter().sum::<usize>() == out.rows
+        }) {
+            Some(counts) => {
+                let mut from = 0;
+                for (part, rows) in parts.iter_mut().zip(counts) {
+                    let span = from * out.width..(from + rows) * out.width;
+                    part.push(crate::forward::Output {
+                        name: out.name.clone(),
+                        layers: out.layers,
+                        rows,
+                        width: out.width,
+                        values: match &out.values {
+                            Values::F32(v) => Values::F32(v[span].to_vec()),
+                            Values::I32(v) => Values::I32(v[span].to_vec()),
+                        },
+                    });
+                    from += rows;
+                }
+            }
+            None => parts[0].push(out),
+        }
+    }
+    parts
+}
+
 /// A step's stream units ([`CpuBackend::stream_unit`]): each lane that
 /// feeds guest inputs or carries a clip, with every lane of its attention
 /// group, and each lane's unit.
@@ -1821,40 +1878,21 @@ impl CpuBackend {
                 .stream_served(&stream, &readout, &at_rows)
                 .map_err(Error::Device)?,
         };
-        // Each output's rows apart by member, where they are the members'
-        // readouts, token rows, lanes or voxels; whole to each otherwise.
-        let mut parts: Vec<Vec<crate::forward::Output>> = vec![Vec::new(); members.len()];
-        let ones = vec![1; members.len()];
-        for out in outs {
-            let counts = [&readouts_of, &rows_of, &ones, &voxels_of]
-                .into_iter()
-                .find(|counts| counts.iter().sum::<usize>() == out.rows && out.layers <= 1);
-            match counts {
-                Some(counts) if members.len() > 1 => {
-                    let mut from = 0;
-                    for (part, &rows) in parts.iter_mut().zip(counts) {
-                        let span = from * out.width..(from + rows) * out.width;
-                        part.push(crate::forward::Output {
-                            name: out.name.clone(),
-                            layers: out.layers,
-                            rows,
-                            width: out.width,
-                            values: match &out.values {
-                                Values::F32(v) => Values::F32(v[span].to_vec()),
-                                Values::I32(v) => Values::I32(v[span].to_vec()),
-                            },
-                        });
-                        from += rows;
-                    }
-                }
-                _ => {
-                    for part in &mut parts {
-                        part.push(out.clone());
-                    }
-                }
+        let trace = self.trace.as_ref();
+        let axis_of = |name: &str| {
+            let trace = trace?;
+            let output = trace.outputs.iter().find(|output| output.name == name)?;
+            match &trace.values[output.value.0 as usize].ty {
+                poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
+                _ => None,
             }
-        }
-        Ok(parts)
+        };
+        let rows = MemberRows {
+            tokens: rows_of,
+            readouts: readouts_of,
+            voxels: voxels_of,
+        };
+        Ok(split_outputs(outs, axis_of, &rows))
     }
 
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
@@ -2261,6 +2299,60 @@ mod tests {
             l2.steps[0].readouts[0].values.as_slice(),
             ref_d_vals.as_slice()
         );
+    }
+
+    fn out(name: &str, rows: usize) -> crate::forward::Output {
+        crate::forward::Output {
+            name: name.into(),
+            layers: 1,
+            rows,
+            width: 1,
+            values: Values::F32((0..rows).map(|r| r as f32).collect()),
+        }
+    }
+
+    /// A stream unit's output splits by the row axis it declares, not by
+    /// whichever count happens to sum to its rows: two members of a token
+    /// row each, the second alone read out, split a token-row output a row
+    /// each.
+    #[test]
+    fn a_stream_unit_splits_an_output_by_its_row_axis() {
+        let rows = MemberRows {
+            tokens: vec![1, 1],
+            readouts: vec![0, 2],
+            voxels: vec![0, 0],
+        };
+        let axis_of = |name: &str| {
+            Some(match name {
+                "h" => poem_ir::Dim::Tokens,
+                _ => poem_ir::Dim::Readouts,
+            })
+        };
+        let parts = split_outputs(vec![out("h", 2), out("logits", 2)], axis_of, &rows);
+        let rows_of = |part: &[crate::forward::Output], name: &str| {
+            part.iter().find(|o| o.name == name).map(|o| o.rows)
+        };
+        assert_eq!(rows_of(&parts[0], "h"), Some(1));
+        assert_eq!(rows_of(&parts[1], "h"), Some(1));
+        assert_eq!(rows_of(&parts[0], "logits"), Some(0));
+        assert_eq!(rows_of(&parts[1], "logits"), Some(2));
+    }
+
+    /// An output a stream unit cannot split by its members goes to one
+    /// member, so it is tapped and read out once, not once a member.
+    #[test]
+    fn a_stream_unit_delivers_an_unsplit_output_once() {
+        let rows = MemberRows {
+            tokens: vec![2, 3],
+            readouts: vec![1, 1],
+            voxels: vec![0, 0],
+        };
+        let parts = split_outputs(
+            vec![out("pooled", 4)],
+            |_| Some(poem_ir::Dim::Const(4)),
+            &rows,
+        );
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
     }
 
     struct VoxelPool;
