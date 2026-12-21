@@ -81,6 +81,7 @@ mod a_ring_page_id_reaches_its_address;
 #[cfg(feature = "cuda")]
 mod a_route_limited_to_its_best_groups_answers_the_host;
 mod a_row_placed_below_its_floor_is_refused;
+mod a_scalar_beside_a_channel_weight_answers_the_host;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_segment_pool_answers_the_host_reference;
 mod a_shifted_body_admits_the_split_that_moved;
