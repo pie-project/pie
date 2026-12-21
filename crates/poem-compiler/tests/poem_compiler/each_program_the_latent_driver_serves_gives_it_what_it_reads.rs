@@ -255,3 +255,39 @@ fn each_denoiser_reads_one_timestep_a_lane() {
         }
     }
 }
+
+/// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
+/// latent frames, and each stream of `decode_streams` a lane of its ids beside the clip's, a
+/// value of the `stream` switch its `vae.decode` reading reads.
+#[test]
+fn each_video_decoder_reads_the_streams_its_meta_appends() {
+    for entry in VIDEO {
+        let program = opened(entry);
+        let latent = meta(&program)["latent"].clone();
+        assert!(
+            latent["decode_frames"].as_u64().is_some_and(|n| n > 0),
+            "{entry}: no `latent.decode_frames` in {latent}"
+        );
+        let streams = latent["decode_streams"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{entry}: no `latent.decode_streams` in {latent}"));
+        assert!(!streams.is_empty(), "{entry}: its decode appends no stream");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        trace
+            .facts
+            .check("reading", "vae.decode")
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        for (name, rows) in streams {
+            assert!(
+                rows.as_u64().is_some_and(|n| n > 0),
+                "{entry}: `{name}` appends {rows}"
+            );
+            trace
+                .facts
+                .check("stream", name)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        }
+    }
+}

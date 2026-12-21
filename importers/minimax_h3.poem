@@ -1,6 +1,6 @@
 # How a release of MiniMax H3 is read onto the program
-# `models/minimax_h3.poem` makes: a pipeline's components under `dit.` and
-# `te.`. Each weight is read under its canonical name, the path of its
+# `models/minimax_h3.poem` makes: a pipeline's components under `dit.`,
+# `te.` and `vae.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
 load("./lib/codec.poem", "told")
@@ -63,6 +63,35 @@ def checkpoints_of(c, m):
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
+    def read_vae(reads, v, prefix):
+        at = lambda tail: prefix + tail
+        name = at("post_quant_conv.weight")
+        reads.read_over(v.post_quant.w, name, lambda e: e.transmute(v.post_quant.w.shape, stored(name)))
+        reads.read(v.post_quant.bias, at("post_quant_conv.bias"))
+        read_biased(reads, v.proj_in, at("decoder.proj_in"))
+        # The learned registers, then the zero row the reference appends.
+        name = at("decoder.register_tokens")
+        dim = v.registers.shape[1]
+        reads.read_expr(v.registers, concat(0, [src(name).transmute([c.vae_registers - 1, dim], stored(name)), fill(0.0, [1, dim], stored(name))]), [name])
+        for i, b in enumerate(v.blocks):
+            stem = at("decoder.transformer_blocks.{}".format(i))
+            reads.read(b.norm1.w, stem + ".norm1.weight")
+            reads.read(b.norm2.w, stem + ".norm2.weight")
+            read_biased(reads, b.q, stem + ".attn.to_q")
+            read_biased(reads, b.k, stem + ".attn.to_k")
+            read_biased(reads, b.v, stem + ".attn.to_v")
+            read_biased(reads, b.out, stem + ".attn.to_out.0")
+            reads.read(b.scale1, stem + ".scale1")
+            reads.read(b.scale2, stem + ".scale2")
+            # `[up | gate]` where the program's is `[gate | up]`.
+            ff_in = lambda e: reordered(e, [1, 0], v.blocks[0].fc2.w.shape[1])
+            reads.read_over(b.fc1.w, stem + ".ff.net.0.proj.weight", ff_in)
+            reads.read_over(b.fc1.bias, stem + ".ff.net.0.proj.bias", ff_in)
+            read_biased(reads, b.fc2, stem + ".ff.net.2")
+        reads.read(v.norm_out.w, at("decoder.norm_out.weight"))
+        reads.read(v.norm_out.bias, at("decoder.norm_out.bias"))
+        read_biased(reads, v.proj_out, at("decoder.proj_out"))
+
     def read(reads, m, prefix):
         dit = m.dit
         at = lambda tail: prefix + tail
@@ -93,6 +122,8 @@ def checkpoints_of(c, m):
             read_biased(reads, dit.audio_out, at("audio_proj_out"))
 
         read_te(reads, m.te, "te.model.language_model.")
+        if m.vae != None:
+            read_vae(reads, m.vae, "vae.")
 
     has_audio = m.dit.audio_patch != None
     matches_audio = lambda p: has(p + "audio_proj_in.weight") if has_audio else (has(p + "proj_in.weight") and not has(p + "audio_proj_in.weight"))
