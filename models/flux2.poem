@@ -443,10 +443,8 @@ def flux2(c):
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # Ahead of the towers: stated after the VAE, its nodes split the
-        # text tower's capture unit and the plan refused to compile.
-        empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.te(reading("text"))
+        empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 

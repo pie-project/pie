@@ -223,10 +223,8 @@ def owl2(c):
 
     def forward(s, inputs):
         switch("reading", ["text", "detect"])
-        # The vision tower ahead of the text's: the text's token capture
-        # resumes after no other unit.
-        s.vision(inputs.on(fact.switch("reading", "detect")))
         s.text(inputs.on(fact.switch("reading", "text")))
+        s.vision(inputs.on(fact.switch("reading", "detect")))
 
     # Imported to `target`: the encoders' projections at it, the tables,
     # embeddings and heads at the compute dtype.
