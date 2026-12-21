@@ -257,9 +257,11 @@ pub fn shared_stores(
     );
     let mut kv = KvStore::with_pool(pages, 0, 0, kv_seed());
     if let Some(list) = list {
+        // A kv list of no bytes has nothing to move to the host.
         let host = tiers
             .host
             .as_ref()
+            .filter(|_| list.slot_bytes > 0)
             .map(|host| ShapePool::shared(host, list));
         kv.set_tiers(list.id, host, tiers.disk_slots);
     }

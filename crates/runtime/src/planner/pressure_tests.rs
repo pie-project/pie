@@ -364,3 +364,45 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     unregister_residency(pid_older);
     unregister_residency(pid_newer);
 }
+
+// A kv list of no bytes holds 2^26 pages a chunk: priced through it, the
+// guest state's bytes wrapped a u64 past ~256 GiB and the census came out
+// near nothing. It counts in chunks instead, its pages left out.
+#[test]
+fn a_census_beside_a_kv_list_of_no_bytes_counts_chunks_exactly() {
+    const CHUNK: u64 = 16 << 20;
+    let footprint = (1u64 << 40) + 1;
+    let census = super::pool::census_of(&super::pool::CensusParts {
+        state_chunks: 1000,
+        host_chunks: 2000,
+        per_chunk: 1,
+        chunk_bytes: CHUNK,
+        kv: crate::store::kv::KvCensus::default(),
+        footprint,
+        on_disk: 0,
+        slack: 3 * CHUNK,
+        rs: 7,
+        vm_swap_pages: 0,
+    })
+    .expect("a census");
+    assert_eq!(
+        (census.whole, census.held, census.slack),
+        (3000, footprint.div_ceil(CHUNK) + 7, 3)
+    );
+    // Priced at many pages a chunk, the same bytes count exactly too:
+    // four pages a byte, past a u64 had they been multiplied out in one.
+    let parts = |per_chunk| super::pool::CensusParts {
+        state_chunks: 1000,
+        host_chunks: 2000,
+        per_chunk,
+        chunk_bytes: CHUNK,
+        kv: crate::store::kv::KvCensus::default(),
+        footprint,
+        on_disk: 0,
+        slack: 0,
+        rs: 0,
+        vm_swap_pages: 0,
+    };
+    let wide = super::pool::census_of(&parts(1 << 26)).expect("a census");
+    assert_eq!(wide.held, footprint * 4);
+}

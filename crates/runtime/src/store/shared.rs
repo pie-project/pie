@@ -838,6 +838,9 @@ impl Tiers {
         });
         // The disk tier's slots are counted in a `u32` and its refs are
         // below the count: a tier past that is refused, never cut short.
+        // A kv list of no bytes has nothing to move below the device: no
+        // disk tier is counted in its slots.
+        let list = list.filter(|list| list.slot_bytes > 0);
         let disk_slots = match list {
             None => 0,
             Some(list) => {
@@ -1113,7 +1116,20 @@ impl SharedPool {
         if let Some(shape) = facts.shapes.iter().find(|shape| shape.pinned.is_some()) {
             return Err(SharedError::Pinned(shape.id.0));
         }
-        if let Some(shape) = facts.shapes.iter().find(|shape| {
+        // A shape of no bytes holds nothing on a tier (a kv list beside the
+        // rings): a chunk of it one slot, never taken.
+        let shapes: Vec<_> = facts
+            .shapes
+            .iter()
+            .map(|shape| {
+                let mut shape = shape.clone();
+                if shape.slot_bytes == 0 {
+                    shape.slots_per_chunk = 1;
+                }
+                shape
+            })
+            .collect();
+        if let Some(shape) = shapes.iter().find(|shape| {
             u64::from(chunks) * u64::from(shape.slots_per_chunk) > u64::from(u32::MAX) + 1
         }) {
             return Err(SharedError::Tier {
@@ -1139,6 +1155,7 @@ impl SharedPool {
             host_chunks: 0,
             disk_chunks: 0,
             weights: Vec::new(),
+            shapes,
             ..facts.clone()
         };
         Self::build(&tier, 0, 0).map(Some)
@@ -1447,6 +1464,14 @@ impl SharedPool {
         let Some(list) = self.list else {
             return 0;
         };
+        self.chunks_for(rs) * u64::from(list.slots_per_chunk)
+    }
+
+    /// The chunks whole that hold `rs` of the state shapes: the rs list's
+    /// slots (`pages`), the window buffer's (`wbuf`) and whole records
+    /// (`slots`), each shape's in chunks of its own.
+    #[must_use]
+    pub fn chunks_for(&self, rs: crate::store::rs::RsUnits) -> u64 {
         let chunks = |shape: ShapeId, slots: u64| -> u64 {
             let spc = self
                 .pool
@@ -1464,7 +1489,7 @@ impl SharedPool {
         for shape in &self.fixed {
             wanted += chunks(shape.pool, u64::from(rs.slots) * u64::from(shape.pieces));
         }
-        wanted * u64::from(list.slots_per_chunk)
+        wanted
     }
 
     /// The engine's id of pool shape `pool`, a state shape's.
