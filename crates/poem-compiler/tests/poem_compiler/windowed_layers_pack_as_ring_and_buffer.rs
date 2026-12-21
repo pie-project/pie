@@ -197,6 +197,24 @@ fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
     assert!(paged.windowed.as_ref().unwrap().ring_shape.is_some());
 }
 
+// Mistral 7B v0.1 holds windowed kv rows alone: no kv list, so every
+// backend pages its working sets by a kv list of no bytes beside the rings.
+#[test]
+fn a_recipe_windowed_in_every_kv_row_lays_no_kv_list() {
+    let all = trace("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16");
+    assert!(chunk::windowed_throughout(&all));
+    let recipe = plan(&all, &Plain(256));
+    assert!(recipe.list().is_none() && recipe.window_buffer().is_some());
+    for name in [
+        "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
+        "qwen3(layers=2,size=0p6b)-bf16-kv-bf16",
+    ] {
+        let held = trace(name);
+        assert!(!chunk::windowed_throughout(&held), "{name}");
+        assert!(plan(&held, &Plain(256)).list().is_some(), "{name}");
+    }
+}
+
 #[test]
 fn each_rank_holds_each_layer_ring_at_its_own_layers_cut() {
     let trace = trace("gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4");

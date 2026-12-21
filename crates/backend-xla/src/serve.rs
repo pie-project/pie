@@ -1691,7 +1691,8 @@ impl Shell {
         };
         self.host = crate::store::tier::Host::new(chunks, chunk);
         self.disk = match (disk, self.pools.layout().kv()) {
-            (Some((dir, bytes, persistent)), Some(kv)) if bytes > 0 => Some(
+            // A kv list of no bytes (beside the rings) parks nothing.
+            (Some((dir, bytes, persistent)), Some(kv)) if bytes > 0 && kv.slot_bytes > 0 => Some(
                 crate::store::tier::Disk::open(dir, bytes, kv.slot_bytes, persistent)?,
             ),
             _ => None,
@@ -1760,6 +1761,10 @@ impl Shell {
         let shape = facts.shape(id).cloned().ok_or_else(|| Fault::Unbound {
             what: format!("slot shape {id}, which this load does not state"),
         })?;
+        // A slot of no bytes (a kv list beside the rings) moves nothing.
+        if shape.slot_bytes == 0 {
+            return Ok(());
+        }
         let disk_ok = self.pools.kv_shape() == Some(id);
         if (from == Tier::Disk || to == Tier::Disk) && !disk_ok {
             return Err(Fault::Unbound {

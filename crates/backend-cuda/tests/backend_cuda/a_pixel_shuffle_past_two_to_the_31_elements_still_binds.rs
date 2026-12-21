@@ -56,7 +56,9 @@ fn a_pixel_shuffle_past_two_to_the_31_elements_still_binds() {
     let trace = trace_hybrid("shuffle-wide", &Shuffle, Platform::Cuda);
     let contract = {
         let source = ztensor::Source::open(&container).expect("the container opens");
-        poem::import::Builder::new(&source, 1, Platform::Cuda).build()
+        poem::import::Builder::new(&source, 1, Platform::Cuda)
+            .build()
+            .expect("the contract builds")
     };
     let mut shell = Shell::load(Boot {
         voxels: Some(VoxelLadder::new(MAX_VOXELS, 1)),

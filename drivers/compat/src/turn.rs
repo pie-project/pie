@@ -445,6 +445,7 @@ async fn generate<R: Read>(
                         images: &prompt.images,
                         at: &prompt.at,
                         ends: &prompt.ends,
+                        inputs: None,
                     },
                     s,
                     budget,

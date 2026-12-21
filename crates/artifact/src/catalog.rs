@@ -486,7 +486,8 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
-    let src = checkpoint::file::snapshot::open(checkpoint)
+    // A release is read as its import reads it: the files it names alone.
+    let src = checkpoint::file::snapshot::open_read(checkpoint, program.checkpoint_files())
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
         let formats = checkpoint::file::formats::artifact_formats(&src)

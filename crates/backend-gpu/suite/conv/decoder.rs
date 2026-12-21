@@ -398,7 +398,7 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
             b.read_own(w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
 

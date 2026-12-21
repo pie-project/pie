@@ -792,6 +792,8 @@ pub struct Program {
     order: Vec<String>,
     model: OwnedFrozenValue,
     tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
+    /// The checkpoint's files its import reads, where it names them.
+    files: Option<Vec<String>>,
     parts: PartReads,
     /// Each part's place in the state, and the groups served one at most.
     declared: Declared,
@@ -982,7 +984,7 @@ impl Program {
             .as_deref()
             .map(|file| imported_by(file, source))
             .transpose()?;
-        let (tokenizers, read) = stated_of(&key, &model, &built, importer.as_ref(), None)?;
+        let (tokenizers, read, files) = stated_of(&key, &model, &built, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model_of(&model).state.to_value();
@@ -1101,6 +1103,7 @@ impl Program {
             order,
             model,
             tokenizers,
+            files,
             parts,
             declared,
             weightless,
@@ -1249,6 +1252,15 @@ impl Program {
             importers,
             &mut crate::star::package::Evaluated::default(),
         )
+    }
+
+    /// The checkpoint's files its import reads (`b.read_files([...])` in
+    /// `checkpoints`), each relative to the checkpoint's directory: none
+    /// beside them is read. `None` where it names none: every container of
+    /// the directory is.
+    #[must_use]
+    pub fn checkpoint_files(&self) -> Option<&[String]> {
+        self.files.as_deref()
     }
 
     /// The model's tokenizers: each field of its state that holds one, by the
@@ -1577,6 +1589,7 @@ impl Program {
             *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
                 fields,
                 read: BTreeMap::new(),
+                files: None,
             });
         });
         let _reading = Reading;
@@ -1634,7 +1647,7 @@ impl Program {
                 for read in reads {
                     read.onto(&mut built)?;
                 }
-                Ok(built.build())
+                built.build()
             };
             let missed = |e: starlark::Error| match formats::missed() {
                 Some(name) => crate::import::Error::Missing(name),
@@ -1989,7 +2002,7 @@ impl Program {
     /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
-        let (_, parts) = stated_of(
+        let (_, parts, _) = stated_of(
             &self.entry,
             &self.model,
             &self.built,
@@ -2777,7 +2790,7 @@ fn stated_of(
     built: &Args,
     importer: Option<&OwnedFrozenValue>,
     src: Option<&ztensor::Source>,
-) -> anyhow::Result<(Tokenizers, PartReads)> {
+) -> anyhow::Result<(Tokenizers, PartReads, Option<Vec<String>>)> {
     use crate::star::formats;
     let frozen = model_of(model);
     let fields = tokenizer_fields(model);
@@ -2788,6 +2801,7 @@ fn stated_of(
                 .map(|(name, _, spec)| (name, (spec, Vec::new())))
                 .collect(),
             BTreeMap::new(),
+            None,
         ));
     }
     /// What a probe sets while it runs, cleared after.
@@ -2817,6 +2831,7 @@ fn stated_of(
         *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
             fields: fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect(),
             read: BTreeMap::new(),
+            files: None,
         });
     });
     let _probing = Probing;
@@ -2909,9 +2924,9 @@ fn stated_of(
     let parts = formats::PROBING
         .with(|p| p.borrow_mut().take())
         .expect("the probe holds its parts until it ends");
-    let mut paths = crate::star::tokenizers::IMPORTING
+    let (mut paths, files) = crate::star::tokenizers::IMPORTING
         .with(|i| i.borrow_mut().take())
-        .map(|i| i.read)
+        .map(|i| (i.read, i.files))
         .unwrap_or_default();
     let declared = declared_parts(model);
     if let Some(part) = parts.keys().find(|p| !declared.parts.contains_key(*p)) {
@@ -2927,7 +2942,7 @@ fn stated_of(
             (name, (spec, read))
         })
         .collect();
-    Ok((tokenizers, parts))
+    Ok((tokenizers, parts, files))
 }
 
 /// The acted precisions a model states it computes over

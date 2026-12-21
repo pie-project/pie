@@ -190,7 +190,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
             b.read_own(&w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
 
@@ -335,7 +335,7 @@ fn derived_rows(case: &Case, allowed: u64) -> u32 {
             b.read_own(&w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
     let shell = Shell::load(Boot {

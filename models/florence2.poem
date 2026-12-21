@@ -24,6 +24,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/norm.poem", "pixels_normalized")
 load("./lib/sizes.poem", "sized")
 
 # BART's tokenizer as Florence-2 ships it: byte-level BPE (GPT-2's split),
@@ -72,15 +73,6 @@ def window_share(side, window):
     num, den = padded * padded, side * side
     g = gcd(num, den)
     return [num // g, den // g]
-
-def normalized(x):
-    """The pixel rows `x`, in [-1, 1] as a picture is handed to a model,
-    normalized as the release's processor does."""
-    planes = ops.gather.split_cols(x, [1, 1, 1])
-    return ops.gather.concat_cols([
-        p * (0.5 / std) + (0.5 - mean) / std
-        for p, mean, std in zip(planes, MEAN, STD)
-    ])
 
 def depthwise_residual(dim):
     """`x` plus its channels each convolved alone by a 3 x 3 kernel."""
@@ -190,7 +182,7 @@ def vision_tower(v, out_dim):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = normalized(arm.input("pixels", dtype.f32, "voxel", 3)).cast(dtype.bf16)
+        x = pixels_normalized(arm.input("pixels", dtype.f32, "voxel", 3), MEAN, STD).cast(dtype.bf16)
         for stage in s.stages:
             x, grid = stage(x, grid)
 

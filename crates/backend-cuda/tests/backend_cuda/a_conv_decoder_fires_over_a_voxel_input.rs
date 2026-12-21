@@ -374,7 +374,7 @@ fn the_decoder_answers_the_reference_for_two_clips_of_different_boxes() {
             b.read_own(w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
 

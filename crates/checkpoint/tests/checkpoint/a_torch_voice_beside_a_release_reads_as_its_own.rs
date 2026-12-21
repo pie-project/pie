@@ -1,0 +1,193 @@
+//! A release's torch file read beside its safetensors where its reader names
+//! it (Chatterbox's voice, `conds.pt`, its i64 token codes among f32
+//! features): its tensors land under their dict paths, its i64 ids narrow to
+//! the i32 or float a program states only where that width holds them
+//! exactly, and a folder read names no torch file (a `.pt` beside a release
+//! is as often the same weights saved the unsafe way). An import naming its
+//! files reads those alone.
+
+use std::io::Write;
+use std::path::Path;
+
+use checkpoint::codec::cast::cast_elements;
+use checkpoint::types::DType;
+
+fn safetensors(path: &Path, name: &str, values: &[f32]) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let header = format!(
+        "{{\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[0,{}]}}}}",
+        values.len(),
+        bytes.len()
+    );
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&bytes);
+    std::fs::write(path, out).unwrap();
+}
+
+fn short(p: &mut Vec<u8>, s: &str) {
+    p.extend([0x8c, s.len() as u8]);
+    p.extend(s.as_bytes());
+}
+
+/// `torch._utils._rebuild_tensor_v2` of storage `key` (a `kind`), one dim.
+fn tensor(p: &mut Vec<u8>, kind: &str, key: &str, len: u8) {
+    p.extend(b"ctorch._utils\n_rebuild_tensor_v2\n(");
+    p.push(b'(');
+    short(p, "storage");
+    p.extend(format!("ctorch\n{kind}\n").as_bytes());
+    short(p, key);
+    short(p, "cpu");
+    p.extend([0x4b, len, b't', 0x51]);
+    p.extend([
+        0x4b, 0, 0x4b, len, 0x85, 0x4b, 1, 0x85, 0x89, b'}', b't', b'R',
+    ]);
+}
+
+/// `{"t3": {"ids": i64[3]}, "gen": {"feat": f32[2]}}`, as `torch.save` zips it.
+fn voice(path: &Path, ids: &[i64], feat: &[f32]) {
+    let mut p = vec![0x80, 0x02, b'}'];
+    short(&mut p, "t3");
+    p.push(b'}');
+    short(&mut p, "ids");
+    tensor(&mut p, "LongStorage", "0", ids.len() as u8);
+    p.push(b's');
+    p.push(b's');
+    short(&mut p, "gen");
+    p.push(b'}');
+    short(&mut p, "feat");
+    tensor(&mut p, "FloatStorage", "1", feat.len() as u8);
+    p.extend(*b"ss.");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    z.start_file("conds/data.pkl", opts).unwrap();
+    z.write_all(&p).unwrap();
+    z.start_file("conds/data/0", opts).unwrap();
+    z.write_all(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .unwrap();
+    z.start_file("conds/data/1", opts).unwrap();
+    z.write_all(
+        &feat
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    z.finish().unwrap();
+}
+
+#[test]
+fn a_torch_voice_beside_a_release_reads_as_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(
+        &dir.path().join("t3_cfg.safetensors"),
+        "tfmr.w",
+        &[1.0, 2.0],
+    );
+    safetensors(&dir.path().join("s3gen.safetensors"), "flow.w", &[3.0]);
+    voice(&dir.path().join("conds.pt"), &[6561, 4, 6562], &[0.5, -1.5]);
+    let folder = checkpoint::file::snapshot::open(dir.path()).unwrap();
+    assert_eq!(folder.names().collect::<Vec<_>>(), vec!["flow.w", "tfmr.w"]);
+    let files = ["t3_cfg.safetensors", "s3gen.safetensors", "conds.pt"].map(String::from);
+    let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+    assert_eq!(
+        source.names().collect::<Vec<_>>(),
+        vec!["flow.w", "gen.feat", "t3.ids", "tfmr.w"]
+    );
+    let metadata = checkpoint::file::read::parse_metadata_files(dir.path(), &files).unwrap();
+    assert!(
+        metadata.tensors.iter().any(|t| t.name == "t3.ids"),
+        "the plan reads the voice too"
+    );
+    let ids = source.tensor("t3.ids").unwrap();
+    assert_eq!(ids.shape().to_vec(), vec![3]);
+    let wide = ids.bytes().unwrap().into_owned();
+    let narrow = cast_elements(&wide, DType::I64, DType::I32).unwrap();
+    let narrow: Vec<i32> = (narrow.as_chunks::<4>().0.iter())
+        .map(|b| i32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(narrow, vec![6561, 4, 6562]);
+    let floats = cast_elements(&wide, DType::I64, DType::F32).unwrap();
+    assert_eq!(
+        floats,
+        [6561f32, 4.0, 6562.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let feat = source
+        .tensor("gen.feat")
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        feat,
+        [0.5f32, -1.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+
+    let past = (i64::from(i32::MAX) + 1).to_le_bytes();
+    let why = cast_elements(&past, DType::I64, DType::I32)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("does not fit an i32"), "{why}");
+    // 257 has no bf16 (its 8 bits hold 256 exactly), 2^24 + 1 no f32
+    let why = cast_elements(&257i64.to_le_bytes(), DType::I64, DType::Bf16)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("the i64 257 has no exact"), "{why}");
+    let past = ((1i64 << 24) + 1).to_le_bytes();
+    assert!(cast_elements(&past, DType::I64, DType::F32).is_err());
+    assert!(cast_elements(&256i64.to_le_bytes(), DType::I64, DType::Bf16).is_ok());
+}
+
+/// An import naming the files it reads opens those alone: a T3 of another
+/// language beside the one named, its tensors named alike, is not read; a
+/// named file the directory lacks is refused by name.
+#[test]
+fn a_release_read_by_its_named_files_reads_those_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(
+        &dir.path().join("t3_cfg.safetensors"),
+        "tfmr.w",
+        &[1.0, 2.0],
+    );
+    safetensors(
+        &dir.path().join("t3_23lang.safetensors"),
+        "tfmr.w",
+        &[9.0, 9.0],
+    );
+    voice(&dir.path().join("conds.pt"), &[6561, 4, 6562], &[0.5, -1.5]);
+    let files = ["t3_cfg.safetensors".to_string(), "conds.pt".to_string()];
+
+    let source = checkpoint::file::snapshot::open_files(dir.path(), &files).unwrap();
+    assert_eq!(
+        source.names().collect::<Vec<_>>(),
+        vec!["gen.feat", "t3.ids", "tfmr.w"]
+    );
+    let w = source
+        .tensor("tfmr.w")
+        .unwrap()
+        .bytes()
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        w,
+        [1.0f32, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let metadata = checkpoint::file::read::parse_metadata_files(dir.path(), &files).unwrap();
+    assert_eq!(metadata.files.len(), 2);
+
+    let missing = ["t3_mtl.safetensors".to_string()];
+    let why = checkpoint::file::read::parse_metadata_files(dir.path(), &missing)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("`t3_mtl.safetensors`"), "{why}");
+}

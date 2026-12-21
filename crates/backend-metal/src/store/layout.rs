@@ -24,6 +24,8 @@ use engine::chunk::{
     ChunkFacts, Growth, Reserved, ReservedRun, SegmentFacts, ShapeId, SlotKind, SlotRole, SlotShape,
 };
 
+use poem_compiler::chunk::BesideRings;
+
 use crate::error::{Fault, Result};
 
 pub const LIST: ShapeId = ShapeId(0);
@@ -226,6 +228,24 @@ impl Layout {
             }
         }
         Ok(layout)
+    }
+
+    /// This layout with the kv list of no bytes `beside` states, where it
+    /// lays no kv list of its own; its seat run after the others.
+    #[must_use]
+    pub fn paged_beside_rings(mut self, beside: Option<BesideRings>) -> Layout {
+        if let Some(beside) = beside
+            && self.list.is_none()
+        {
+            self.list = Some(Slots {
+                id: LIST,
+                slot_bytes: 0,
+                per_chunk: beside.per_chunk,
+                seat_chunk: 1 + self.tables + self.seat_chunks(),
+                seat_slots: beside.seat_slots,
+            });
+        }
+        self
     }
 
     /// This layout with one more window list, of `bytes` slots of `tokens`
@@ -740,5 +760,47 @@ mod tests {
             room / MIB,
             bare / MIB
         );
+    }
+
+    /// Mistral 7B v0.1 holds windowed kv rows alone: laid as rings and a
+    /// window buffer with no kv list, its pool stated 0 kv pages and a
+    /// working set's first page was refused as past it.
+    #[test]
+    fn a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes() {
+        // Two seats at an 8192-token context: 1024 pages of 16 tokens.
+        let (seats, per_seat) = (2, 8192 / 16);
+        let lay = |list: u64| {
+            Layout::new(MIB, 1 << 12, 8, 16, [list, 4 << 10], 1, seats, per_seat)
+                .and_then(|layout| layout.with_window(64 << 10, 4096, 16, 0))
+                .map(|layout| layout.with_ring(1))
+                .expect("lays")
+        };
+        let rings = lay(0);
+        let beside = |throughout| {
+            BesideRings::of(
+                throughout,
+                u64::from(seats * per_seat),
+                1 << 12,
+                seats * per_seat,
+            )
+        };
+        assert!(rings.list.is_none());
+        let paged = rings.paged_beside_rings(beside(true)).with_tables(3);
+        let list = paged.list.expect("a kv list");
+        assert_eq!((list.slot_bytes, list.per_chunk), (0, seats * per_seat));
+        // Every seat's pages lie in one chunk, past the tables.
+        assert!(list.seat_chunk > paged.tables);
+        let last = list.seat_ref(list.seat_slots - 1).unwrap();
+        assert_eq!(list.split(last).0, list.seat_chunk);
+        let facts = paged.facts(Growth::Fixed, 1 << 12, &[Vec::new(), Vec::new()]);
+        let shape = facts.shapes.iter().find(|s| s.id == LIST).unwrap();
+        assert_eq!(
+            (shape.slot_bytes, shape.slots_per_chunk),
+            (0, seats * per_seat)
+        );
+        // A load with a kv list lays it as before.
+        let held = lay(64 << 10);
+        assert_eq!(held.paged_beside_rings(beside(true)), held);
+        assert_eq!(rings.paged_beside_rings(beside(false)), rings);
     }
 }

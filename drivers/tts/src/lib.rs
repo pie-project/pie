@@ -9,6 +9,10 @@
 //! failure before it is answered whole with its status. `serve` only moves
 //! these between the request and the response.
 //!
+//! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
+//! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
+//! one voice it holds, its audio answered whole.
+//!
 //! The route's args:
 //! - `voices`: OpenAI voice names (or any) to the model's speakers, as
 //!   `{"alloy": "serena"}`;
@@ -20,6 +24,8 @@
 //!   (by default the meta's `sampling`; temperature 0 takes the argmax).
 
 pub mod encode;
+pub mod flow;
+pub mod lane;
 pub mod request;
 pub mod speech;
 
@@ -170,6 +176,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             "this model has no speech program the tts driver reads: {why}"
         ))
     };
+    let meta = inferlet::meta::meta_value().map_err(unread)?;
+    if let Some(flow) = flow::FlowMeta::of(&meta).map_err(unread)? {
+        let flow = flow::Flow::bind(flow).map_err(unread)?;
+        return speak_flow(&ask, &args, &flow).await;
+    }
     let meta = Meta::bound().map_err(unread)?;
     let speaker = voice(&ask.voice, &args, &meta)?;
     let language = language(&ask, &meta)?;
@@ -224,6 +235,80 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             &encode::whole(ask.encoding, program.rate(), &[]),
         ),
     })
+}
+
+/// The name of the one voice a flow model holds.
+pub const FLOW_VOICE: &str = "default";
+
+/// `ask` spoken by a flow model ([`flow::Flow`]): its one voice, under an
+/// OpenAI voice's name or its own, in the language it is told (English),
+/// each code drawn as the route's args say over the model's own sampling.
+async fn speak_flow(
+    ask: &SpeechRequest,
+    args: &Args,
+    flow: &flow::Flow,
+) -> Result<Response, ApiError> {
+    let name = args
+        .voices
+        .get(&ask.voice)
+        .unwrap_or(&ask.voice)
+        .to_ascii_lowercase();
+    if name != FLOW_VOICE && !OPENAI_VOICES.contains(&name.as_str()) {
+        return Err(ApiError::openai(
+            format!("this model has no voice `{name}`: it speaks as {FLOW_VOICE}"),
+            Some("voice"),
+        ));
+    }
+    if let Some(language) = ask.language.as_deref()
+        && !["auto", "en", "english"].contains(&language.to_ascii_lowercase().as_str())
+    {
+        return Err(ApiError::openai(
+            format!("this model is not told the language `{language}`: it speaks English"),
+            Some("language"),
+        ));
+    }
+    if args.top_k.is_some() {
+        return Err(ApiError::openai_server(
+            "the route's args: top_k is not how this model draws its codes",
+        ));
+    }
+    let own = flow.meta.speech.sampling;
+    let by = flow::CodeSampling {
+        temperature: args.temperature.unwrap_or(own.temperature),
+        repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
+        ..own
+    };
+    sampling(
+        args,
+        Sampling {
+            temperature: by.temperature,
+            top_k: 1,
+            repetition_penalty: by.repetition_penalty,
+        },
+    )?;
+    let text = flow.text(&ask.input).map_err(ApiError::openai_server)?;
+    let max_codes = fits(
+        text.len() + 64,
+        args.max_frames.unwrap_or(flow.meta.speech.max_codes),
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
+    let mut audio = Vec::new();
+    flow.speak(&text, max_codes, by, seed(), &mut |piece| {
+        audio.extend_from_slice(piece);
+        Ok(())
+    })
+    .await
+    .map_err(ApiError::openai_server)?;
+    let headers = [(
+        "content-type".to_string(),
+        encode::content_type(ask.encoding).to_string(),
+    )];
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, flow.rate(), &audio),
+    ))
 }
 
 /// A seed for a request's draws.
