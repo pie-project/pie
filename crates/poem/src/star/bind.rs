@@ -331,6 +331,7 @@ impl<'v> Arg<'v> for poem_ir::InputAxis {
 }
 
 /// A count is exactly that many rows; `multiple_of(n)` the fewest that are a multiple of `n`;
+/// `most(n)` a voxel input's clips of at most `n` voxels;
 /// `patches_plus(k, patches = n)` a voxel input's patches (exactly `n` where stated) and `k`
 /// rows after them.
 impl<'v> Arg<'v> for poem_ir::RowCount {
@@ -347,7 +348,10 @@ impl<'v> Arg<'v> for poem_ir::RowCount {
         }
         match v.downcast_ref::<Whole>() {
             Some(Whole(Held::Rows(rows))) => Ok(*rows),
-            _ => wanted("a row count, `multiple_of(n)` or `patches_plus(k)`", v),
+            _ => wanted(
+                "a row count, `multiple_of(n)`, `most(n)` or `patches_plus(k)`",
+                v,
+            ),
         }
     }
 }
@@ -755,6 +759,16 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     fn multiple_of(#[starlark(require = pos)] n: u32) -> anyhow::Result<Whole> {
         anyhow::ensure!(n > 0, "rows are a multiple of a positive count, not 0");
         Ok(Whole(Held::Rows(poem_ir::RowCount::Multiple(n))))
+    }
+
+    /// A voxel input's clips: at most `n` voxels a lane, the most the
+    /// program serves.
+    fn most(#[starlark(require = pos)] n: u32) -> anyhow::Result<Whole> {
+        anyhow::ensure!(
+            n > 0,
+            "a lane carries at most a positive count of voxels, not 0"
+        );
+        Ok(Whole(Held::Rows(poem_ir::RowCount::Most(n))))
     }
 
     /// A voxel input's rows: its clips' patches, then `k` rows the program
