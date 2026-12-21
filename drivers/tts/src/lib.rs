@@ -34,7 +34,10 @@
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
 //!   speaks in (by default the meta's `default_speaker`);
 //! - `max_frames`: the most frames (a latent model's: patches) a request
-//!   speaks (by default 100, and 4 a character);
+//!   speaks, under the most the model's meta states its release speaks (the
+//!   talker's `max_frames`, the flow LM's `max_codes`, the latent's
+//!   `max_patches`; an unmasked clip speaks as long as its meta's `duration`
+//!   reckons its text);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
 //!   (by default the meta's `sampling`, or its `unmask` temperature;
 //!   temperature 0 takes the argmax). An unmasked clip draws by the
@@ -186,6 +189,7 @@ pub fn sampling(args: &Args, own: Sampling) -> Result<Sampling, ApiError> {
     let by = Sampling {
         temperature: args.temperature.unwrap_or(own.temperature),
         top_k: args.top_k.unwrap_or(own.top_k),
+        top_p: own.top_p,
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
     };
     let wrong = |what: String| ApiError::openai_server(format!("the route's args: {what}"));
@@ -210,9 +214,11 @@ pub fn sampling(args: &Args, own: Sampling) -> Result<Sampling, ApiError> {
     Ok(by)
 }
 
-/// The most frames a request of `input` speaks.
-pub fn max_frames(args: &Args, input: &str) -> usize {
-    args.max_frames.unwrap_or(100 + 4 * input.chars().count())
+/// The most frames a request speaks: `stated`, the most the model's
+/// release speaks as its meta states it, or the route's `max_frames` where
+/// that is fewer.
+pub fn max_frames(args: &Args, stated: usize) -> usize {
+    args.max_frames.map_or(stated, |most| most.min(stated))
 }
 
 /// The frames a request prefilling `rows` speaks, at most `frames`, where
@@ -280,10 +286,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
         return speak_unmasked(&ask, &args, &program).await;
     }
-    let headers = [(
-        "content-type".to_string(),
-        encode::content_type(ask.encoding).to_string(),
-    )];
+    let seed = seed(&ask);
+    let headers = headers(&ask, seed);
     let mut stream: Option<BodyStream> = None;
     let mut sink = |rate: u32, piece: &[f32]| -> inferlet::Result<()> {
         if piece.is_empty() {
@@ -312,7 +316,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let prompt = voice.prompt(&ask.input).map_err(ApiError::openai_server)?;
         let most = fits(
             prompt.tokens.len(),
-            max_frames(&args, &ask.input),
+            max_frames(&args, meta.latent.max_patches),
             limits.0,
             limits.1,
         )?;
@@ -321,7 +325,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             .speak(
                 &prompt,
                 voice.patches(&prompt, most),
-                seed(),
+                seed,
                 &mut |piece| sink(rate, piece),
             )
             .await
@@ -336,7 +340,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
         let max_frames = fits(
             turn.rows(),
-            max_frames(&args, &ask.input),
+            max_frames(&args, meta.max_frames),
             limits.0,
             limits.1,
         )?;
@@ -345,8 +349,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             speaker: speaker.id,
             language: meta.spoken(speaker, language),
             max_frames,
-            seed: seed(),
+            seed,
             sampling: by,
+            book_sampling: meta.book_sampling,
         };
         let rate = program.rate();
         program
@@ -456,27 +461,26 @@ async fn speak_flow(
         Sampling {
             temperature: by.temperature,
             top_k: 1,
+            top_p: 1.0,
             repetition_penalty: by.repetition_penalty,
         },
     )?;
     let text = flow.text(&ask.input).map_err(ApiError::openai_server)?;
     let max_codes = fits(
         text.len() + 64,
-        args.max_frames.unwrap_or(flow.meta.speech.max_codes),
+        max_frames(args, flow.meta.speech.max_codes),
         inferlet::model::max_pass_rows() as usize,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     let mut audio = Vec::new();
-    flow.speak(&text, max_codes, by, seed(), &mut |piece| {
+    let seed = seed(ask);
+    flow.speak(&text, max_codes, by, seed, &mut |piece| {
         audio.extend_from_slice(piece);
         Ok(())
     })
     .await
     .map_err(ApiError::openai_server)?;
-    let headers = [(
-        "content-type".to_string(),
-        encode::content_type(ask.encoding).to_string(),
-    )];
+    let headers = headers(ask, seed);
     Ok(Response::bytes(
         200,
         &headers,
@@ -534,13 +538,11 @@ async fn speak_durations(
 ) -> Result<Response, ApiError> {
     let voice = durations_voice(&ask.voice, args, meta)?;
     durations::tokens(meta, &ask.input).map_err(|why| ApiError::openai(why, Some("input")))?;
-    let wave = durations::speak(meta, &ask.input, voice, ask.speed, seed())
+    let seed = seed(ask);
+    let wave = durations::speak(meta, &ask.input, voice, ask.speed, seed)
         .await
         .map_err(ApiError::openai_server)?;
-    let headers = [(
-        "content-type".to_string(),
-        encode::content_type(ask.encoding).to_string(),
-    )];
+    let headers = headers(ask, seed);
     Ok(Response::bytes(
         200,
         &headers,
@@ -594,14 +596,12 @@ async fn speak_referenced(
             Some("input"),
         ));
     }
+    let seed = seed(ask);
     let audio = voiced
-        .speak(&voice, &ask.input, &by, seed())
+        .speak(&voice, &ask.input, &by, seed)
         .await
         .map_err(ApiError::openai_server)?;
-    let headers = [(
-        "content-type".to_string(),
-        encode::content_type(ask.encoding).to_string(),
-    )];
+    let headers = headers(ask, seed);
     Ok(Response::bytes(
         200,
         &headers,
@@ -632,12 +632,14 @@ async fn speak_unmasked(
             "the route's args: temperature {temperature} is not 0 or more"
         )));
     }
+    let seed = seed(ask);
     let speech = unmask::Speech {
         text: &ask.input,
         voice: speaker.voice.as_deref(),
         language,
-        max_frames: max_frames(args, &ask.input),
-        seed: seed(),
+        // No release cap: its duration reckons the clip.
+        max_frames: max_frames(args, usize::MAX),
+        seed,
         temperature,
     };
     let turn = program.turn(&speech).map_err(ApiError::openai_server)?;
@@ -659,10 +661,7 @@ async fn speak_unmasked(
         .speak(&speech, &turn, frames)
         .await
         .map_err(ApiError::openai_server)?;
-    let headers = [(
-        "content-type".to_string(),
-        encode::content_type(ask.encoding).to_string(),
-    )];
+    let headers = headers(ask, seed);
     Ok(Response::bytes(
         200,
         &headers,
@@ -670,12 +669,28 @@ async fn speak_unmasked(
     ))
 }
 
-/// A seed for a request's draws.
-fn seed() -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    now.as_nanos() as u64
+/// The seed of a request's draws: the one it states, else one of the
+/// clock's. It is answered in the response's `x-seed` header, so a request
+/// can be spoken again as it was.
+fn seed(ask: &SpeechRequest) -> u64 {
+    ask.seed.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        now.as_nanos() as u64
+    })
+}
+
+/// A response's headers: its audio's content type, and the seed it was
+/// drawn by.
+fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
+    [
+        (
+            "content-type".to_string(),
+            encode::content_type(ask.encoding).to_string(),
+        ),
+        ("x-seed".to_string(), seed.to_string()),
+    ]
 }
 
 #[cfg(test)]
@@ -690,7 +705,31 @@ mod tests {
             encoding: request::Encoding::Wav,
             language: language.map(str::to_string),
             speed: 1.0,
+            seed: None,
         }
+    }
+
+    /// A clip speaks at most what the model's release does (qwen3_tts's
+    /// `max_new_tokens`, 8192 frames, as its meta states it), or the
+    /// route's fewer; never more.
+    #[test]
+    fn a_clip_stops_at_the_release_cap_or_the_routes_tighter_one() {
+        let meta = speech::tests::qwen3_tts();
+        assert_eq!(meta.max_frames, 8192);
+        assert_eq!(max_frames(&Args::default(), meta.max_frames), 8192);
+        let fewer: Args = serde_json::from_str(r#"{"max_frames": 300}"#).unwrap();
+        assert_eq!(max_frames(&fewer, meta.max_frames), 300);
+        let more: Args = serde_json::from_str(r#"{"max_frames": 100000}"#).unwrap();
+        assert_eq!(max_frames(&more, meta.max_frames), 8192);
+    }
+
+    #[test]
+    fn a_response_answers_the_seed_it_was_drawn_by() {
+        let mut stated = ask(None);
+        stated.seed = Some(42);
+        assert_eq!(seed(&stated), 42);
+        let headers = headers(&stated, 42);
+        assert!(headers.contains(&("x-seed".to_string(), "42".to_string())));
     }
 
     #[test]
@@ -759,6 +798,7 @@ mod tests {
             Sampling {
                 temperature: 0.0,
                 top_k: 10,
+                top_p: 1.0,
                 repetition_penalty: 1.0
             }
         );

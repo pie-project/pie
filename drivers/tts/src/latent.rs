@@ -46,6 +46,8 @@ pub struct Latent {
     /// The most patches a text token's, and beside them.
     pub patches_per_token: usize,
     pub patches_plus: usize,
+    /// The most patches a clip speaks, as the release's `max_len`.
+    pub max_patches: usize,
     /// The token that opens the speech after the text, as the vocabulary
     /// spells it.
     pub open: String,
@@ -694,6 +696,7 @@ mod tests {
             "patch": 4, "sampling": {"steps": 10, "schedule": {"sway": 1.0}, "guidance": 2.0,
             "form": "from_uncond",
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
+            "max_patches": 2000,
             "open": "<|audio_start|>"},
         "pacing": {"context": 24, "first": 16, "least": 32},
         "rate": 48000,

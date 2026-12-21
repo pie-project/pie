@@ -458,7 +458,8 @@ def voxcpm2(c, kv_dt = None):
     # the guidance and the form the release combines it in, `u + w (c - u)`;
     # CFG-Zero*: the optimized scale, no velocity over the first share of
     # the times), the
-    # least patches before a stop and the most a text token's, the marker
+    # least patches before a stop, the most a text token's and the most a
+    # clip speaks (`max_patches`: the release's `generate` `max_len=2000`), the marker
     # that opens the speech after the text; the latent frames a decode reads
     # back (the decoder's causal reach) and a stream's first and later
     # pieces; the audio's rate and a latent frame's samples.
@@ -481,6 +482,7 @@ def voxcpm2(c, kv_dt = None):
             "min_patches": 2,
             "patches_per_token": 6,
             "patches_plus": 10,
+            "max_patches": 2000,
             "open": "<|audio_start|>",
         },
         "pacing": {"context": 24, "first": 16, "least": 32},

@@ -366,7 +366,13 @@ def qwen3_tts(c):
     # reach, 10 frames) and the frames of a stream's first and later pieces,
     # the speakers (each one's codec id, and the dialect it speaks its
     # language in) and languages by the release's ids, the turn the talker
-    # reads and its markers, and the release's sampling.
+    # reads and its markers, and the release's generation config
+    # (`generation_config.json`): the most frames a clip speaks
+    # (`max_new_tokens`: 8192), how the talker draws a frame's first code
+    # (`temperature` 0.9, `top_k` 50, `top_p` 1.0, `repetition_penalty`
+    # 1.05 over the first codes said), and how the code predictor draws the
+    # later books (`subtalker_temperature` 0.9, `subtalker_top_k` 50,
+    # `subtalker_top_p` 1.0, no penalty).
     meta = {
         "codec": {
             "pad": 2148,
@@ -411,7 +417,9 @@ def qwen3_tts(c):
             "text_bos": "<tts_text_bos>",
             "text_eos": "<tts_text_eod>",
         },
-        "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05},
+        "max_frames": 8192,
+        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
+        "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
     }
     return program(s, forward, precisions = precisions, meta = meta)
 
