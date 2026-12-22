@@ -53,7 +53,8 @@ TOKENIZER = tokenizer.byte_bpe(
 def image(v):
     """How a still is cut: into `v.patch`-pixel patches, `v.block`² of them
     a token, each row of tokens closed by a newline row and the still by a
-    separator row."""
+    separator row; its one view, `v.grid` patches a side."""
+    side = v.grid // v.block
     return media.image(
         patch = v.patch,
         block = v.block,
@@ -62,6 +63,8 @@ def image(v):
         std = [0.5, 0.5, 0.5],
         row_end = 1,
         end = 1,
+        most = side * side,
+        most_rows = side,
     )
 
 def _heads(like, heads, width):

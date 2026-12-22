@@ -26,7 +26,7 @@ use starlark_derive::{starlark_module, starlark_value};
 use starlark::values::dict::AllocDict;
 use starlark::values::list::{AllocList, ListRef, UnpackList};
 
-use crate::star::media::Media;
+use crate::star::media::{Image, Media};
 
 use crate::args::KV_DTYPE;
 use crate::star::formats::PartReads;
@@ -1424,7 +1424,8 @@ impl Program {
                 .map(|Media::Image(image)| image)
                 .next();
             traced.facts.image_block = image.as_ref().map(|image| image.block);
-            traced.facts.split_picture_rows = image.is_some_and(|image| image.split_rows);
+            traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
+            traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
         })
