@@ -13,7 +13,7 @@ use crate::kv::Kv;
 use crate::sample::{Draw, Form, Rng, draw, guide};
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one};
+use inferlet::lane::{Lane, one, prefill_cuts};
 use inferlet::pieces::{Pieces, encode_marked};
 use inferlet::vocoder::{SineSource, Stft};
 use serde::Deserialize;
@@ -377,43 +377,56 @@ impl Flow {
         let mut seqs = Vec::new();
         for keep in [1.0f32, 0.0] {
             let kv = Kv::new(self.lm_ctx.clone(), prefill + max_codes as u32 + 1)?;
-            let last = |n: u32| Channel::from([n - 1]);
-            let zeros = vec![0i32; cond_rows as usize];
-            let ctx = kv.pass_of(
-                &self.lm_ctx,
-                &Channel::from_iter(zeros),
-                cond_rows,
-                0,
-                &[(
-                    "rows",
-                    &Channel::from_shaped(
-                        [cond_rows, self.lm_ctx.input("rows")?.width],
-                        voice.cond.as_slice(),
-                    ),
-                )],
-                &last(cond_rows),
-            )?;
-            let done = Channel::new([1], dtype::u32);
-            ctx.epilogue(move || done.put(iota(1)));
-            ctx.submit(pipe).context("the LM's conditioning")?;
-            let at: Vec<i32> = (0..n_text as i32).collect();
-            let txt = kv.pass_of(
-                &self.lm_text,
-                &Channel::from_iter(text.iter().map(|&t| t as i32)),
-                n_text,
-                cond_rows,
-                &[
-                    ("text_at", &Channel::from_shaped([n_text, 1], at.as_slice())),
-                    (
-                        "keep",
-                        &Channel::from_shaped([n_text, 1], vec![keep; n_text as usize].as_slice()),
-                    ),
-                ],
-                &last(n_text),
-            )?;
-            let done = Channel::new([1], dtype::u32);
-            txt.epilogue(move || done.put(iota(1)));
-            txt.submit(pipe).context("the LM's text")?;
+            let most = inferlet::model::max_pass_rows();
+            // The conditioning, then the text, each prefilled a fire at a
+            // time, its last row read out.
+            let width = self.lm_ctx.input("rows")?.width;
+            for cut in prefill_cuts(cond_rows, most) {
+                let count = cut.len() as u32;
+                let (from, to) = (cut.start as usize, cut.end as usize);
+                let ctx = kv.pass_of(
+                    &self.lm_ctx,
+                    &Channel::from_iter(vec![0i32; count as usize]),
+                    count,
+                    cut.start,
+                    &[(
+                        "rows",
+                        &Channel::from_shaped(
+                            [count, width],
+                            &voice.cond[from * width as usize..to * width as usize],
+                        ),
+                    )],
+                    &Channel::from([count - 1]),
+                )?;
+                let done = Channel::new([1], dtype::u32);
+                ctx.epilogue(move || done.put(iota(1)));
+                ctx.submit(pipe).context("the LM's conditioning")?;
+            }
+            for cut in prefill_cuts(n_text, most) {
+                let count = cut.len() as u32;
+                let (from, to) = (cut.start as usize, cut.end as usize);
+                let at: Vec<i32> = (cut.start as i32..cut.end as i32).collect();
+                let txt = kv.pass_of(
+                    &self.lm_text,
+                    &Channel::from_iter(text[from..to].iter().map(|&t| t as i32)),
+                    count,
+                    cond_rows + cut.start,
+                    &[
+                        ("text_at", &Channel::from_shaped([count, 1], at.as_slice())),
+                        (
+                            "keep",
+                            &Channel::from_shaped(
+                                [count, 1],
+                                vec![keep; count as usize].as_slice(),
+                            ),
+                        ),
+                    ],
+                    &Channel::from([count - 1]),
+                )?;
+                let done = Channel::new([1], dtype::u32);
+                txt.epilogue(move || done.put(iota(1)));
+                txt.submit(pipe).context("the LM's text")?;
+            }
             seqs.push(kv);
         }
         // Each sequence's next code's logits after `codes` at rows `from..`,

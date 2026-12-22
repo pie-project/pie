@@ -326,10 +326,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         body.write(&encode::pcm16(piece));
         Ok(())
     };
-    let limits = (
-        inferlet::model::max_pass_rows() as usize,
-        inferlet::model::max_sequence_tokens() as usize,
-    );
+    // A causal prefill is cut a fire at a time, so only the sequence bounds
+    // a prompt.
+    let sequence = inferlet::model::max_sequence_tokens() as usize;
     let rate = if latent::Meta::states(&stated) {
         // Continuous latents: one voice, the language the model finds.
         let meta = latent::Meta::of(&stated).map_err(unread)?;
@@ -338,8 +337,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let most = fits(
             prompt.tokens.len(),
             max_frames(&args, meta.latent.max_patches),
-            limits.0,
-            limits.1,
+            0,
+            sequence,
         )?;
         let rate = voice.rate();
         let most = voice.patches(&prompt, most);
@@ -361,12 +360,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let by = sampling(&args, meta.sampling)?;
         let program = speech::Talker::bind(&meta).map_err(unread)?;
         let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
-        let max_frames = fits(
-            turn.rows(),
-            max_frames(&args, meta.max_frames),
-            limits.0,
-            limits.1,
-        )?;
+        let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
         let speech = speech::Speech {
             turn: &turn,
             speaker: speaker.id,
@@ -506,7 +500,8 @@ async fn speak_flow(
     let max_codes = fits(
         text.len() + 64,
         max_frames(args, flow.meta.speech.max_codes),
-        inferlet::model::max_pass_rows() as usize,
+        // Its LM's prefill is cut a fire at a time.
+        0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     let mut audio = Vec::new();
