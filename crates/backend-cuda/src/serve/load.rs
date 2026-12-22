@@ -1069,7 +1069,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
             .transpose()
     };
-    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>, u64)> {
+    // (the text the own fit's whole lane rides at, once it is fitted)
+    let own_riding = std::sync::atomic::AtomicU64::new(0);
+    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
@@ -1486,8 +1488,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         voxels => voxels,
     };
-    let riding = riding.load(std::sync::atomic::Ordering::Relaxed);
-    Ok((tokens, voxels, stated_classes, seated, riding))
+    own_riding.store(
+        riding.load(std::sync::atomic::Ordering::Relaxed),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok((tokens, voxels, stated_classes, seated))
     };
     // A fit as the load serves it: the cache room it leaves, the sequences
     // it seats and the clips a fire carries (fitted to that room where the
@@ -1644,9 +1649,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     );
     let net_fit = net_fit.transpose()?;
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
+    let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
-            Ok((tokens, voxels, classes, seated, riding)),
+            Ok((tokens, voxels, classes, seated)),
             Some((
                 r,
                 net_voxels,
@@ -1727,7 +1733,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             );
             (net_tokens, net_voxels, net_slots, net_seated, true)
         }
-        (Ok((tokens, voxels, classes, seated, riding)), None) => {
+        (Ok((tokens, voxels, classes, seated)), None) => {
             let (voxels, slots, _) = served_of(
                 tokens,
                 voxels,
