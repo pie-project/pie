@@ -223,7 +223,9 @@ impl Backbone {
         let mut talk = Kv::new(self.backbone.clone(), n)?;
         let mut said = Rows::new(self.books);
         said.words(tokens);
-        let mut step = talk.read(&said, 0)?;
+        // The turn prefilled a pass at a time: the last's last row draws
+        // the first frame.
+        let mut step = talk.prefill(&said, 0, &pipe)?;
         let mut frames: Vec<Vec<u32>> = Vec::new();
         for at in (n..).take(max_frames) {
             // The backbone's draw of the frame's first book, and the depth

@@ -602,7 +602,8 @@ async fn speak_depth(
     let most = fits(
         tokens.len(),
         max_frames(args, meta.max_frames),
-        inferlet::model::max_pass_rows() as usize,
+        // Its backbone's prefill is cut a fire at a time.
+        0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     let seed = seed(ask);

@@ -253,8 +253,7 @@ mod tests {
     }
 
     /// A prefill within one fire is one piece; a longer one is cut every
-    /// `most` rows, except that a cut inside a clip falls at its start, and
-    /// a clip wider than a fire is refused by its rows.
+    /// `most` rows, its last piece the rest; none is no piece.
     // The cuts are ranges of rows: one in a list is one piece, not its rows.
     #[allow(clippy::single_range_in_vec_init)]
     #[test]
