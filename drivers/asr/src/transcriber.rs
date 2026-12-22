@@ -55,14 +55,16 @@ impl Transcriber {
 
     /// The longest clip, in whole seconds, one pass of this deployment
     /// hears: the audio rows its program reads a lane (`rows = most(n)`),
-    /// as this deployment seats them; none where it states no most.
-    pub fn seated_seconds(&self) -> Option<usize> {
+    /// as this deployment seats them, or, through a stem of its own, the
+    /// voxels its stem's input seats of `clip` ([`crate::ear::seated_seconds`]);
+    /// none where it states no most.
+    pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
         match self {
             Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
                 Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
                 _ => None,
             },
-            _ => None,
+            _ => crate::ear::seated_seconds(clip),
         }
     }
 
