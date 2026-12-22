@@ -53,16 +53,9 @@ pub fn plan_with_order(
             .collect();
         let mut fine = region::coalesce_breaking(trace, &classes, &every)?;
         region::hoist(trace, &mut fine)?;
-        let (fine_units, fine_units_of) = unit::partition(trace, &fine);
+        let (_, fine_units_of) = unit::partition(trace, &fine);
         lowering::lower(trace, &mut fine, &classes, budget, profile);
-        let sided = stream::sided_units(&fine_units);
-        Some(stream::dag_lanes(
-            trace,
-            &mut fine,
-            &fine_units_of,
-            &sided,
-            profile,
-        ))
+        Some(stream::dag_lanes(trace, &mut fine, &fine_units_of, profile))
     } else {
         None
     };
@@ -78,11 +71,10 @@ pub fn plan_with_order(
 
     lowering::lower(trace, &mut regions, &classes, budget, profile);
 
-    let sided = stream::sided_units(&units);
     let streams = if let Some((lanes, _)) = &lanes {
-        stream::fork_dag(trace, &mut regions, &units_of, &sided, profile, Some(lanes))
+        stream::fork_dag(trace, &mut regions, &units_of, profile, Some(lanes))
     } else {
-        stream::fork_with(trace, &mut regions, &units_of, &sided, profile)
+        stream::fork_with(trace, &mut regions, &units_of, profile)
     };
     let concurrency =
         Concurrency::with_pairs(&regions, trace.nodes.len(), streams.pairs.iter().copied());
