@@ -117,6 +117,27 @@ pub fn done(t: &Transcript) -> serde_json::Value {
     json!({"type": "transcript.text.done", "text": t.text.trim(), "usage": usage(t)})
 }
 
+/// The header (and stderr line) saying a transcript was kept short of its
+/// audio, one name for both.
+pub const CUT: &str = "x-transcript-cut";
+
+/// What [`CUT`] says of `cuts`, each piece's start and length in seconds
+/// (`a_second` samples each) and its tokens; none where there are none.
+pub fn cut(cuts: &[crate::Cut], a_second: f64) -> Option<String> {
+    let said: Vec<String> = cuts
+        .iter()
+        .map(|c| {
+            format!(
+                "start={:.2}s length={:.2}s tokens={}",
+                c.piece.start as f64 / a_second,
+                c.piece.len() as f64 / a_second,
+                c.tokens
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
 /// A streamed transcript cut short: its one pass stopped for want of room
 /// after `tokens` tokens, past what the stream had sent.
 pub fn cut_short(tokens: usize) -> serde_json::Value {
@@ -144,6 +165,19 @@ pub fn unsent<'t>(text: &'t str, sent: &str) -> Option<&'t str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_kept_short_says_where_and_at_how_many_tokens() {
+        let cuts = [crate::Cut {
+            piece: 16_000..136_000,
+            tokens: 512,
+        }];
+        assert_eq!(
+            cut(&cuts, 16_000.0).as_deref(),
+            Some("start=1.00s length=7.50s tokens=512")
+        );
+        assert_eq!(cut(&[], 16_000.0), None);
+    }
 
     fn heard() -> Transcript {
         Transcript {
