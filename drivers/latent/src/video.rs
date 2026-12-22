@@ -1170,6 +1170,43 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_its_untiled_decode_cannot_seat_is_refused_by_the_size_it_draws() {
+        // wan2 ti2v_5b: no decode tile stated, one fire of its decode seats
+        // 3520 latents; 1280x1280 at 16 pixels a latent is 80x80 (6400).
+        // Refused before any step, naming the largest square it decodes
+        // whole: 59x59 (3481) latents, 944x944.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let at = (SizeStep { sc: 16, grid: 1 }, (1280, 1280), (80, 80));
+        let refusal = clip_refusal(&grid, at, grid.periods(21), false, |_, (w, h)| {
+            Ok(crate::decode_refusal(None, Some(3520), 1, w * h))
+        })
+        .ok()
+        .flatten()
+        .expect("6400 latents past a 3520 seat");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        assert!(
+            refusal.message().contains("at most 944x944 in this shape"),
+            "{}",
+            refusal.message()
+        );
+        // Within the seat, a frame at a time: drawn.
+        assert!(crate::decode_refusal(None, Some(3520), 1, 3520).is_none());
+        // Three latent frames a pass decoded whole: 3 x 1200 past 3520.
+        let said = crate::decode_refusal(None, Some(3520), 3, 1200).map(|r| r.message().to_owned());
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "this deployment seats 3520 latents a decode, less than 3 frames of 1200, decoded whole"
+            )
+        );
+    }
+
+    #[test]
     fn a_clip_is_snapped_up_to_its_models_frame_grid() {
         // No grid stated: wan2's, from its first frames and compression.
         let latent = json!({"first_frames": 1, "temporal_compression": 4});

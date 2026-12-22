@@ -483,19 +483,21 @@ pub(crate) fn decode_refusal(
     frames: u32,
     latents: u32,
 ) -> Option<ApiError> {
-    let (tiling, most) = tiling.zip(seat)?;
-    if tiling.seats(most, frames.saturating_mul(latents), frames) {
-        return None;
-    }
+    let most = seat?;
+    let whole = frames.saturating_mul(latents);
     let of = match frames {
         1 => String::new(),
         _ => format!("{frames} frames of "),
     };
+    let why = match tiling {
+        Some(tiling) if tiling.seats(most, whole, frames) => return None,
+        Some(tiling) => format!("{of}a tile of {}", tiling.latents()),
+        None if whole <= most => return None,
+        // (no tiling stated: it decodes whole, or not at all)
+        None => format!("{of}{latents}, decoded whole"),
+    };
     Some(video::invalid(
-        format!(
-            "this deployment seats {most} latents a decode, less than {of}a tile of {}",
-            tiling.latents()
-        ),
+        format!("this deployment seats {most} latents a decode, less than {why}"),
         "size",
     ))
 }
@@ -1314,10 +1316,9 @@ mod tests {
                 "this deployment seats 1000 latents a decode, less than 4 frames of a tile of 256"
             )
         );
-        // Nothing seats it whole, nothing bounds it, or it is not tiled: no
-        // refusal of its own.
-        assert!(decode_refusal(None, Some(8), 1, 64 * 64).is_none());
+        // Nothing bounds it: no refusal of its own.
         assert!(decode_refusal(Some(qwen), None, 1, 64 * 64).is_none());
+        assert!(decode_refusal(None, None, 1, 64 * 64).is_none());
     }
 
     #[test]
