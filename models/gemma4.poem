@@ -34,8 +34,8 @@ STD = [0.5, 0.5, 0.5]
 
 def image(t):
     """How a still is cut for the tower `t`: into `t.patch` patches pooled
-    `t.pool` square, placed in sequence; for an embedder, its pixels read as
-    they are, 0 to 1."""
+    `t.pool` square, placed in sequence, at most `t.soft_tokens` of them; for
+    an embedder, its pixels read as they are, 0 to 1."""
     embedder = getattr(t, "embedder", False)
     return media.image(
         patch = t.patch,
@@ -43,6 +43,7 @@ def image(t):
         mrope = False,
         mean = [0.0, 0.0, 0.0] if embedder else MEAN,
         std = [1.0, 1.0, 1.0] if embedder else STD,
+        most = t.soft_tokens,
     )
 
 def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
