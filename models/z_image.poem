@@ -350,7 +350,10 @@ def denoiser(c, tap):
             mask = unmasked(),
         )
         grid, tgrid = img.grid(), img.token_grid(patch_box)
-        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = padded_rows), grid, patch_box, tgrid)
+        # A lane's latents: the largest picture's at most, its patches
+        # padded as its context is.
+        latent_rows = most(c.largest // (c.spatial_compression * c.spatial_compression), multiple = 32)
+        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = latent_rows), grid, patch_box, tgrid)
 
         cap = ctx.input("context", dtype.bf16, "row", c.cap_width, rows = padded_rows)
         cap = s.cap_embed(s.cap_norm(cap))
