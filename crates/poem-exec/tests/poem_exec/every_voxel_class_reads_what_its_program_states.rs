@@ -126,3 +126,33 @@ fn a_tiled_decode_states_its_tile() {
         );
     }
 }
+
+/// A voxel input whose release states no longest clip says so
+/// (`rows = unbounded()`): its class states no need a deployment fits it
+/// to, and a lane of it reads at least the fewest voxels the program's
+/// convolutions map to a row, which a deployment seats it no fewer than.
+/// Wav2Vec2's and WavLM's stem reads 400 samples to its first row.
+#[test]
+fn an_input_of_no_stated_most_reads_at_least_what_its_convolutions_map() {
+    for name in [
+        "wav2vec2(size=base_960h)-bf16-kv-bf16",
+        "wav2vec2(size=large_xlsr_53)-bf16-kv-bf16",
+        "wav2vec2(size=wavlm_large)-bf16-kv-bf16",
+    ] {
+        let trace = poem_compiler::catalog::parse(name)
+            .unwrap_or_else(|| panic!("no program serves `{name}`"))
+            .trace(poem_ir::Platform::Cuda);
+        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
+        let audio: Vec<_> = voxel_needs(&trace, &compiled)
+            .into_iter()
+            .filter(|class| class.input == "audio")
+            .collect();
+        assert!(!audio.is_empty(), "`{name}` reads its audio in a class");
+        for class in &audio {
+            assert_eq!(class.need, None, "`{name}`: {class:?}");
+            assert_eq!(class.unbounded, Some(400), "`{name}`: {class:?}");
+        }
+    }
+}

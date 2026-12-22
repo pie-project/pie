@@ -102,6 +102,18 @@ pub enum GridRule {
 impl GridRule {
     #[must_use]
     pub fn out_extent(self, [t, h, w]: [u32; 3]) -> Option<[u32; 3]> {
+        Some([
+            self.out_along(0, t)?,
+            self.out_along(1, h)?,
+            self.out_along(2, w)?,
+        ])
+    }
+
+    /// The extent this rule makes along `axis` (0 time, 1 height, 2 width)
+    /// of `n` there: each axis is its own, none where the rule reads no
+    /// box of that extent.
+    #[must_use]
+    pub fn out_along(self, axis: usize, n: u32) -> Option<u32> {
         match self {
             GridRule::Conv {
                 k,
@@ -110,44 +122,44 @@ impl GridRule {
                 pad_back,
                 causal_t,
             } => {
-                let axis = |n: u32, k: u32, s: u32, front: u32, back: u32| {
-                    (n + front + back)
-                        .checked_sub(k)
-                        .map(|span| span / s.max(1) + 1)
+                let back = if causal_t && axis == 0 {
+                    0
+                } else {
+                    pad_back[axis]
                 };
-                let back_t = if causal_t { 0 } else { pad_back[0] };
-                Some([
-                    axis(t, k[0], stride[0], pad[0], back_t)?,
-                    axis(h, k[1], stride[1], pad[1], pad_back[1])?,
-                    axis(w, k[2], stride[2], pad[2], pad_back[2])?,
-                ])
+                (n + pad[axis] + back)
+                    .checked_sub(k[axis])
+                    .map(|span| span / stride[axis].max(1) + 1)
             }
             GridRule::Upsample {
                 factor,
                 keep_first_frame,
-            } => {
-                let t_out = if keep_first_frame && t > 0 {
-                    1 + (t - 1) * factor[0]
-                } else {
-                    t * factor[0]
-                };
-                Some([t_out, h * factor[1], w * factor[2]])
-            }
+            } => Some(if axis == 0 && keep_first_frame && n > 0 {
+                1 + (n - 1) * factor[0]
+            } else {
+                n * factor[axis]
+            }),
             GridRule::Shuffle { r, trim_t } => {
-                let t_out = (t * r[0]).checked_sub(trim_t).filter(|n| *n > 0)?;
-                Some([t_out, h * r[1], w * r[2]])
+                let trim = if axis == 0 { trim_t } else { 0 };
+                (n * r[axis])
+                    .checked_sub(trim)
+                    .filter(|n| axis != 0 || *n > 0)
             }
             GridRule::Unshuffle { r } => {
-                if r.contains(&0) || t % r[0] != 0 || h % r[1] != 0 || w % r[2] != 0 {
+                if r.contains(&0) || !n.is_multiple_of(r[axis]) {
                     return None;
                 }
-                Some([t / r[0], h / r[1], w / r[2]])
+                Some(n / r[axis])
             }
             GridRule::AvgDown { factor } => {
-                if factor.contains(&0) || h % factor[1] != 0 || w % factor[2] != 0 {
+                if factor.contains(&0) || (axis > 0 && !n.is_multiple_of(factor[axis])) {
                     return None;
                 }
-                Some([t.div_ceil(factor[0]), h / factor[1], w / factor[2]])
+                Some(if axis == 0 {
+                    n.div_ceil(factor[0])
+                } else {
+                    n / factor[axis]
+                })
             }
         }
     }
