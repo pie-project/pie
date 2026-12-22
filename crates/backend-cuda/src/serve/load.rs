@@ -1437,7 +1437,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
                 at
             };
-            let s = poem_compiler::scale_within(voxels_room(), |s| {
+            let s = scale_within(voxels_room(), |s| {
                 voxel_bytes(tokens, &ladder, &scaled(s))
             });
             if s < 1.0 {
@@ -3432,8 +3432,8 @@ fn fire_floor(tokens: u32, lanes: u32, uncut: u32) -> u32 {
 fn share_and_top(
     rungs: &[u32],
     per_lane: bool,
-    lane_tokens: &dyn Fn(u64) -> u64,
-    holds: impl Fn(u32, u64) -> bool,
+    lane_tokens: &(dyn Fn(u64) -> u64 + Sync),
+    holds: impl Fn(u32, u64) -> bool + Sync,
 ) -> (u64, Option<u32>) {
     let at_rung = |k: u64| {
         let wanted = lane_tokens(k);
@@ -3450,28 +3450,80 @@ fn share_and_top(
     let top = if share < LANE_SCALE {
         at_rung(share).or_else(|| rungs.first().copied())
     } else {
-        poem_compiler::split_tokens_and_voxels(rungs, |rung| holds(rung, share))
+        split_top(rungs, |rung| holds(rung, share))
     };
     (share, top)
+}
+
+/// The widest of `rungs` (ascending) that `holds`, the narrowest where none
+/// does ([`poem_compiler::split_tokens_and_voxels`]'s answer), its rungs
+/// asked several a round ([`widest_holding`]).
+fn split_top(rungs: &[u32], holds: impl Fn(u32) -> bool + Sync) -> Option<u32> {
+    let &first = rungs.first()?;
+    // (place `i` the rung before it, place 0 none: held by taking)
+    let len = u64::try_from(rungs.len()).unwrap_or(u64::MAX);
+    let at = widest_holding(0, len + 1, |i| {
+        usize::try_from(i - 1).is_ok_and(|i| holds(rungs[i]))
+    });
+    Some(match at {
+        0 => first,
+        at => rungs[usize::try_from(at - 1).unwrap_or(0)],
+    })
+}
+
+/// The widest `k` in `lo..hi` that `holds`, `lo` taken to hold and `hi` not,
+/// as a bisection finds it where `holds` is monotone (each holds to a point
+/// and none past it), but asking several points of the span a round side by
+/// side ([`side_by_side`]), as many as the host has cores (up to
+/// [`WAYS`]): each a fit's working set compiled and laid, so the rounds,
+/// not the points, are what a load waits for. One core asks one point a
+/// round, the bisection's own.
+fn widest_holding(mut lo: u64, mut hi: u64, holds: impl Fn(u64) -> bool + Sync) -> u64 {
+    let ways = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, WAYS);
+    let ways = u64::try_from(ways).unwrap_or(1);
+    while hi - lo > 1 {
+        let gap = hi - lo;
+        let asked = ways.min(gap - 1);
+        let points: Vec<u64> = (1..=asked).map(|i| lo + gap * i / (asked + 1)).collect();
+        let held = side_by_side(&points, |&k| holds(k));
+        for (&k, held) in points.iter().zip(held) {
+            if held {
+                lo = k;
+            } else {
+                hi = k;
+                break;
+            }
+        }
+    }
+    lo
+}
+
+/// The most points [`widest_holding`] asks a round.
+const WAYS: usize = 15;
+
+/// The widest common scale `s` in (0, 1] whose working set `bytes_at(s)`
+/// keeps within `room`, as [`poem_compiler::scale_within`] bisects it
+/// (`2^-SCALE_PROBES` apart, 0 where none fits), its probes asked several
+/// a round ([`widest_holding`]).
+fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64 + Sync) -> f64 {
+    if bytes_at(1.0) <= room {
+        return 1.0;
+    }
+    let steps = 1u64 << poem_compiler::SCALE_PROBES;
+    let scale = |i: u64| i as f64 / steps as f64;
+    scale(widest_holding(0, steps, |i| bytes_at(scale(i)) <= room))
 }
 
 /// The widest share `k / LANE_SCALE` of the lanes' stated needs that
 /// `holds` (the room holds every class at it beside the token top): the
 /// whole where it holds that, else the widest below; 0 where none does.
-fn widest_lane_share(holds: impl Fn(u64) -> bool) -> u64 {
+fn widest_lane_share(holds: impl Fn(u64) -> bool + Sync) -> u64 {
     if holds(LANE_SCALE) {
         return LANE_SCALE;
     }
-    let (mut lo, mut hi) = (0u64, LANE_SCALE);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if holds(mid) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+    widest_holding(0, LANE_SCALE, holds)
 }
 
 /// The tokens one fire must hold of a lane seated at `share / LANE_SCALE`
@@ -4026,7 +4078,10 @@ pub(super) fn activation_rungs(
 
 #[cfg(test)]
 mod main_seat_tests {
-    use super::{VoxelClass, grown_room, held_to, main_seat, riding_beside, riding_rows};
+    use super::{
+        VoxelClass, grown_room, held_to, main_seat, riding_beside, riding_rows, scale_within,
+        split_top, widest_holding,
+    };
 
     /// A whole lane's fire holds its text beside its patches where the text
     /// rides in it: a 2048² picture fires 16384 patches and its text's
@@ -4047,6 +4102,52 @@ mod main_seat_tests {
         assert_eq!(riding_rows(Some(&[77]), &[pass(false, None)]), 0);
         // no text read whole
         assert_eq!(riding_rows(None, &[pass(true, None)]), 0);
+    }
+
+    /// A search asking several points a round finds what the bisection it
+    /// stands for finds, to the row: the widest share, the top's rung and
+    /// the common scale, at every boundary of a span and on any cores.
+    #[test]
+    fn a_search_asking_several_points_a_round_finds_what_bisection_does() {
+        let bisect = |mut lo: u64, mut hi: u64, holds: &dyn Fn(u64) -> bool| {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if holds(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        for span in [2u64, 3, 7, 64, 1000, 65536] {
+            for edge in (0..span).step_by(usize::try_from(span / 50 + 1).unwrap_or(1)) {
+                let holds = |k: u64| k <= edge;
+                assert_eq!(
+                    widest_holding(0, span, holds),
+                    bisect(0, span, &holds),
+                    "{span} {edge}"
+                );
+            }
+        }
+        let rungs = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+        for most in [0, 512, 700, 4096, 65535, 65536, 1 << 20] {
+            let holds = |rung: u32| rung <= most;
+            assert_eq!(
+                split_top(&rungs, holds),
+                poem_compiler::split_tokens_and_voxels(&rungs, holds),
+                "{most}"
+            );
+        }
+        assert_eq!(split_top(&[], |_| true), None);
+        for room in [0u64, 1, 333, 4095, 4096, 1 << 20, 4_000_000] {
+            let bytes = |s: f64| (s * 4_000_000.0) as u64 + 7;
+            assert_eq!(
+                scale_within(room, bytes).to_bits(),
+                poem_compiler::scale_within(room, bytes).to_bits(),
+                "{room}"
+            );
+        }
     }
 
     /// A picture's text stating no length rides at the served context
