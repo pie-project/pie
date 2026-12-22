@@ -1134,8 +1134,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             room,
             engine::fit::least_state_slots(1),
             boot.runahead.frames_in_flight,
-        )
-        .map_err(Fault::Residency)?;
+        );
     }
     for (id, _, seated) in seated {
         boot.trace.inputs[id].rows = Some(poem_ir::RowCount::Most(seated));

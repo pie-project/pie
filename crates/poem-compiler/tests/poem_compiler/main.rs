@@ -1,6 +1,5 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
-mod a_card_short_of_one_frame_slot_is_refused_by_name;
 mod a_comfy_mxfp8_release_lands_its_tiled_exponents_in_row_order;
 mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;

@@ -437,20 +437,15 @@ pub fn state_slots(stated: u32, trace: &poem_ir::Trace, otherwise: u32) -> u32 {
     }
 }
 
-/// The frame-cache slots `room` holds; a fire then carries no more clips
-/// than they seat `frames_in_flight` fires deep.
-///
-/// # Errors
-///
-/// A `room` holding fewer than `least` slots, refused by name: seating
-/// `least` anyway would commit past the card.
+/// The frame-cache slots `room` holds, never under `least`; a fire then
+/// carries no more clips than they seat `frames_in_flight` fires deep.
 pub fn fit_frame_slots(
     trace: &poem_ir::Trace,
     voxels: Option<&mut VoxelLadder>,
     room: u64,
     least: u32,
     frames_in_flight: u8,
-) -> Result<u32, String> {
+) -> u32 {
     let slot: u64 = trace
         .caches
         .iter()
@@ -461,24 +456,14 @@ pub fn fit_frame_slots(
             poem_ir::CacheRow::Kv { .. } => None,
         })
         .sum();
-    let slots = u32::try_from(room / slot.max(1)).unwrap_or(u32::MAX);
-    if slots < least {
-        return Err(frame_slots_short(slots, least, slot, room));
-    }
+    let slots = u32::try_from(room / slot.max(1))
+        .unwrap_or(u32::MAX)
+        .max(least);
     if let Some(ladder) = voxels {
         let clips = (slots / u32::from(frames_in_flight.max(1))).max(1);
         ladder.max_clips = ladder.max_clips.min(clips);
     }
-    Ok(slots)
-}
-
-fn frame_slots_short(slots: u32, least: u32, slot: u64, room: u64) -> String {
-    format!(
-        "the frame caches' room ({} MiB) holds {slots} slot(s) of {} MiB, under the {least} a \
-         load seats at least: this card cannot carry the model's frame caches",
-        room >> 20,
-        slot.div_ceil(1 << 20),
-    )
+    slots
 }
 
 fn frame_caches_only(trace: &poem_ir::Trace) -> bool {

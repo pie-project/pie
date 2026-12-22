@@ -792,8 +792,7 @@ impl Shell {
                 room,
                 engine::fit::least_state_slots(1),
                 1,
-            )
-            .map_err(Fault::Residency)?;
+            );
         }
         let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
         let facts = kv::probe(&boot.trace)?;
