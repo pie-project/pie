@@ -73,11 +73,14 @@ pub(crate) fn stated_scratch(
                 // lanes from the table.
                 crate::window::lane_capacity(lanes).max(1),
                 // A fire landing snapshots lays a chunk slot for each row of
-                // its table: at least `snapshots`, at most every lane's.
-                match snapshots {
-                    0 => 0,
-                    snapshots => snapshots.max(lanes.saturating_mul(snapshots)),
-                },
+                // its table, `snapshots` at most across all its lanes: a step
+                // lands no more than its body's table holds
+                // (`scheduler::batch::snapshot_cap`), and a lane's pass is
+                // cut to land no more. (A fire past it walks eagerly and
+                // lays a slot for each of its table's rows, up to every
+                // lane's (`store::rs` takes `lanes × SNAPSHOTS`): only a
+                // caller bypassing the scheduler fires one, past this count.)
+                snapshots,
                 *k_heads,
                 *v_heads,
                 *k_dim,
@@ -354,10 +357,10 @@ mod stated_tests {
 
     /// A gated-delta scan states the chunk slots its fused walk lays: a
     /// part chunk for each lane of the table a recorded fire pads to the
-    /// lane capacity, and one for each snapshot row the fire lands, at
-    /// least a lane's and at most every lane's of the recurrent pool. At 4
-    /// lanes landing 16 snapshots each, the slots past the rows' chunks are
-    /// 8 + 64, where a lane's two (8) priced a walk that lays 8 + 16 short.
+    /// lane capacity, and one for each snapshot row the fire lands, the
+    /// fire's 16 at most across all its lanes (a step lands no more than its
+    /// body's table holds); never more of them than the fire has rows. At
+    /// 4 lanes of 2048 rows, the slots past the rows' chunks are 8 + 16.
     #[test]
     fn a_gated_delta_scan_states_a_chunk_slot_for_each_snapshot_it_lands() {
         use crate::kernels_cuda::ssm_slots::chunk_slots;
@@ -385,11 +388,10 @@ mod stated_tests {
         };
         let (lanes, snapshots) = (4, crate::store::rs::SNAPSHOTS);
         let stated = super::stated_scratch(&op, &rows, &width, lanes, snapshots);
-        assert_eq!(
-            slots(stated),
-            Some(u64::from(2048 / 64 + 8 + 4 * snapshots))
-        );
+        assert_eq!(slots(stated), Some(u64::from(2048 / 64 + 8 + snapshots)));
         assert_eq!(chunk_slots(2048, 8, 4 * snapshots), 2048 / 64 + 8 + 64);
+        // a fire of few rows takes no slot for snapshots past them
+        assert_eq!(chunk_slots(8, 1024, 16), 1 + 1024 + 8);
         let quiet = super::stated_scratch(&op, &rows, &width, lanes, 0);
         assert_eq!(slots(quiet), Some(2048 / 64 + 8));
     }
