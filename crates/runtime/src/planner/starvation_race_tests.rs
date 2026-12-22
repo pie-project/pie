@@ -3174,3 +3174,55 @@ async fn a_process_is_not_resident_from_the_moment_its_eviction_begins() {
     );
     drop(held);
 }
+
+/// A held fire that goes again takes its mark off as it goes: on its way
+/// to run, its process is no victim, and an eviction already waiting on
+/// its leases waits for it (it would otherwise take the state from under a
+/// fire about to run). An eviction that begins before it goes keeps it
+/// held, its mark on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_fire_takes_its_mark_off_as_it_goes_again_and_only_while_resident() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    use futures::FutureExt;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    let victim = leaving(&planner, model, false);
+    let pid = victim.pid;
+    let fire = planner.fire_in_flight(pid);
+    let lease = victim
+        .ws
+        .fire_lease()
+        .expect("a fire leases the working set");
+    let held = planner.fire_held_for_room(pid);
+    assert!(planner.fires_all_held(pid));
+    assert!(planner.held_fires_go(&[pid], vec![held]).is_ok());
+    assert!(
+        !planner.fires_all_held(pid) && !planner.room_held(pid),
+        "on its way to run, its fire is no held one"
+    );
+    assert!(
+        planner
+            .quiesce_unless_held(pid, victim.ws.suspend_handle().quiesce())
+            .now_or_never()
+            .is_none(),
+        "an eviction waits for the fire to land"
+    );
+
+    // Held again, then an eviction begins before it goes: it stays held.
+    let held = planner.fire_held_for_room(pid);
+    planner.with_inner(|inner| {
+        inner.begin_eviction(
+            pid,
+            super::reclaim::Reclaim {
+                pages: 2,
+                rs: RsUnits::default(),
+            },
+        );
+    });
+    let back = planner
+        .held_fires_go(&[pid], vec![held])
+        .expect_err("evicting, its fire stays held");
+    assert_eq!(back.len(), 1);
+    assert!(planner.fires_all_held(pid), "its mark stays on");
+    drop((back, fire, lease));
+}

@@ -130,7 +130,8 @@ impl ResidencyPlanner {
 /// while the token stands the process is no victim
 /// ([`super::proc::Proc::room_held`]), and an eviction of it already
 /// waiting on those leases is taken back ([`ResidencyPlanner::quiesce_unless_held`]).
-/// Dropped with the fire: landed, failed or gone.
+/// Dropped with the fire: landed, failed or gone; or taken off as it
+/// goes again ([`ResidencyPlanner::held_fires_go`]).
 pub struct RoomHeldFire {
     planner: Weak<ResidencyPlanner>,
     pid: ProcessId,
@@ -160,6 +161,41 @@ impl ResidencyPlanner {
             planner: Arc::downgrade(self),
             pid,
         }
+    }
+
+    /// Held fires go again, their processes `pids`, taking `marks` off
+    /// as they go: in one step under the planner's lock, so no eviction
+    /// begins between the check that each is resident and the marks going
+    /// (one would see fires that are on their way to run as held, and
+    /// take their state from under them). If one is not resident (parked
+    /// or on its way out) the marks come back and the fires stay held.
+    pub fn held_fires_go(
+        self: &Arc<Self>,
+        pids: &[ProcessId],
+        marks: Vec<RoomHeldFire>,
+    ) -> Result<(), Vec<RoomHeldFire>> {
+        let freed = self.with_inner(|inner| {
+            if !pids.iter().all(|&pid| inner.settled_resident(pid)) {
+                return None;
+            }
+            Some(marks.iter().any(|mark| {
+                inner.procs.get_mut(&mark.pid).is_some_and(|proc| {
+                    proc.room_held = proc.room_held.saturating_sub(1);
+                    proc.room_held == 0
+                })
+            }))
+        });
+        let Some(freed) = freed else {
+            return Err(marks);
+        };
+        for mut mark in marks {
+            // Taken off above: its drop is nothing more.
+            drop(std::mem::take(&mut mark.planner));
+        }
+        if freed {
+            self.poke();
+        }
+        Ok(())
     }
 
     /// Whether a fire of `pid` is held short of device room.

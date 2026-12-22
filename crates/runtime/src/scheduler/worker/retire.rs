@@ -35,6 +35,41 @@ impl BatchScheduler {
         pending.replace(kept);
     }
 
+    /// Whether a held batch's fires go again, their marks taken off as they
+    /// go ([`crate::planner::ResidencyPlanner::held_fires_go`]): not while a
+    /// process of theirs is parked or on its way out. Parked while its fire
+    /// was held for room, a process is back before the fire goes again: its
+    /// restore is queued as it parks, a waiter the planner serves in its
+    /// order.
+    fn held_fires_go(
+        planner: Option<&std::sync::Arc<crate::planner::ResidencyPlanner>>,
+        batch: &mut HeldForPlacement,
+    ) -> bool {
+        let Some(planner) = planner else {
+            return true;
+        };
+        let pids: Vec<_> = batch
+            .requests
+            .iter()
+            .filter_map(|request| request.process_id)
+            .collect();
+        let (at, marks): (Vec<_>, Vec<_>) = batch
+            .requests
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(at, request)| Some((at, request.room_held.take()?)))
+            .unzip();
+        match planner.held_fires_go(&pids, marks) {
+            Ok(()) => true,
+            Err(marks) => {
+                for (at, mark) in at.into_iter().zip(marks) {
+                    batch.requests[at].room_held = Some(mark);
+                }
+                false
+            }
+        }
+    }
+
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
@@ -42,19 +77,7 @@ impl BatchScheduler {
     ) -> bool {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
         let planner = crate::planner::planner_for(0, engine_id);
-        // Parked while its fire was held for room, a process is back before
-        // the fire goes again: its restore is queued as it parks, a waiter
-        // the planner serves in its order.
-        let parked = |batch: &HeldForPlacement| {
-            planner.as_ref().is_some_and(|planner| {
-                batch
-                    .requests
-                    .iter()
-                    .filter_map(|request| request.process_id)
-                    .any(|pid| !planner.is_resident(pid))
-            })
-        };
-        for batch in std::mem::take(held) {
+        for mut batch in std::mem::take(held) {
             // Behind an earlier held fire of a pipeline of its, whatever
             // moved for it.
             let behind = waiting.iter().any(|ahead| {
@@ -71,9 +94,9 @@ impl BatchScheduler {
                         .is_none_or(|held| held.elapsed() < super::ROOM_RETRY)
             });
             if behind
-                || parked(&batch)
                 || short_of_room
                 || crate::store::shared::refusals_pending(engine_id, &batch.chunks)
+                || !Self::held_fires_go(planner.as_ref(), &mut batch)
             {
                 waiting.push(batch);
             } else {
