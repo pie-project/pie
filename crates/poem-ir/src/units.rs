@@ -11,6 +11,12 @@
 //! moves whole. Where the dependencies themselves interleave the axes (a
 //! patch stem, the token trunk it feeds, a patch head reading the trunk) a
 //! unit resumes: it runs a stretch each side.
+//!
+//! An op that only feeds another axis's ops (each cross-attention's keys
+//! and values, projected from a context's token rows and read by a voxel
+//! block) is not drawn into its own axis's stretch ahead of them: [`sink`]
+//! lays it just before its first reader, so what it writes is live only
+//! from where it is needed, never across every stage before it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -155,13 +161,11 @@ fn blocks(trace: &Trace) -> Vec<std::ops::Range<u32>> {
 }
 
 /// `trace` with each row axis's ops in as few stretches as its dependencies
-/// allow, where it interleaved them; else as it is.
+/// allow, where it interleaved them, and each op that only feeds another
+/// axis laid just before its first reader ([`sink`]); else as it is.
 #[must_use]
 pub fn gather(trace: Trace) -> Trace {
     let axes = unit_axes(&trace);
-    if !interleaved(&axes) {
-        return trace;
-    }
     let blocks = blocks(&trace);
     let mut block_of = vec![0usize; trace.nodes.len()];
     for (b, span) in blocks.iter().enumerate() {
@@ -193,6 +197,37 @@ pub fn gather(trace: Trace) -> Trace {
             }
         }
     }
+    let stated: Vec<usize> = (0..blocks.len()).collect();
+    let gathered = if interleaved(&axes) {
+        fewest_stretches(&blocks, &block_axis, waits, &follows)
+            .filter(|order| {
+                let laid: Vec<Option<RowAxis>> = order
+                    .iter()
+                    .flat_map(|&b| blocks[b].clone())
+                    .map(|i| axes[i as usize])
+                    .collect();
+                stretches(&laid) < stretches(&axes)
+            })
+            .unwrap_or_else(|| stated.clone())
+    } else {
+        stated.clone()
+    };
+    let order = sink(&trace, &blocks, &block_of, &block_axis, &follows, gathered);
+    if order == stated {
+        return trace;
+    }
+    let nodes: Vec<u32> = order.iter().flat_map(|&b| blocks[b].clone()).collect();
+    permute(trace, &nodes)
+}
+
+/// The blocks in the fewest stretches of each axis their dependencies
+/// (`waits`, `follows`) allow; `None` where they close a cycle.
+fn fewest_stretches(
+    blocks: &[std::ops::Range<u32>],
+    block_axis: &[Option<RowAxis>],
+    mut waits: Vec<BTreeSet<usize>>,
+    follows: &[Vec<usize>],
+) -> Option<Vec<usize>> {
     // The axes each axis's ops depend on (through any op): an axis runs
     // after every axis it depends on has run out.
     let mut after: Vec<BTreeSet<RowAxis>> = vec![BTreeSet::new(); blocks.len()];
@@ -249,10 +284,8 @@ pub fn gather(trace: Trace) -> Trace {
                     .min()
             })
             .or_else(|| ready.values().filter_map(|set| set.first().copied()).min());
-        let Some(b) = next else {
-            // A cycle among the blocks: no order but the trace's.
-            return trace;
-        };
+        // A cycle among the blocks: no order but the trace's.
+        let b = next?;
         ready.entry(block_axis[b]).or_default().remove(&b);
         if let Some(axis) = block_axis[b] {
             current = Some(axis);
@@ -266,12 +299,132 @@ pub fn gather(trace: Trace) -> Trace {
             }
         }
     }
-    let nodes: Vec<u32> = order.iter().flat_map(|&b| blocks[b].clone()).collect();
-    let laid: Vec<Option<RowAxis>> = nodes.iter().map(|&i| axes[i as usize]).collect();
-    if stretches(&laid) >= stretches(&axes) {
-        return trace;
+    Some(order)
+}
+
+/// `order` with each block that only feeds another axis laid just before
+/// its first follower: a block of an axis whose every follower is of
+/// another axis, or is itself laid so (the ops that write what the
+/// other axis reads, and those that only feed them). What it writes is
+/// then live only from where it is first read, not from where its own
+/// axis's stretch ran.
+///
+/// A block the other axis reads (a feed) moves only where it was laid
+/// ahead of another feed's reader: what it writes would be live beside that
+/// feed's, the two stacked (each block's keys and values all live across
+/// the first block). A lone feed, live across none, keeps its stretch: it
+/// moving would cut a stretch and spare nothing. And a block moves only
+/// where none of what it reads would live longer for it: each is a runtime
+/// input, a weight or a cache, is written by a block that only feeds
+/// another axis too, or is read again at or past where the block lands.
+fn sink(
+    trace: &Trace,
+    blocks: &[std::ops::Range<u32>],
+    block_of: &[usize],
+    block_axis: &[Option<RowAxis>],
+    follows: &[Vec<usize>],
+    mut order: Vec<usize>,
+) -> Vec<usize> {
+    // The blocks that only feed another axis, by their followers alone:
+    // their followers come after them, so one pass from the last settles it.
+    let mut feeds = vec![false; blocks.len()];
+    for &b in order.iter().rev() {
+        feeds[b] = block_axis[b].is_some_and(|axis| {
+            !follows[b].is_empty()
+                && follows[b]
+                    .iter()
+                    .all(|&f| feeds[f] || block_axis[f].is_some_and(|other| other != axis))
+        });
     }
-    permute(trace, &nodes)
+    if !feeds.iter().any(|&f| f) {
+        return order;
+    }
+    // Each value's reading blocks (a merge's readers read its arms).
+    let mut readers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); trace.values.len()];
+    let mut ins = Vec::new();
+    for (i, node) in trace.nodes.iter().enumerate() {
+        ins.clear();
+        node.op.inputs(&mut ins);
+        for v in &ins {
+            readers[v.0 as usize].insert(block_of[i]);
+        }
+    }
+    for v in (0..trace.values.len()).rev() {
+        if let Def::Merge(arms) = &trace.values[v].def {
+            let read = readers[v].clone();
+            for (arm, _) in arms {
+                readers[arm.0 as usize].extend(read.iter().copied());
+            }
+        }
+    }
+    // The feeds: blocks of an axis another axis's block follows.
+    let head: Vec<bool> = (0..blocks.len())
+        .map(|b| feeds[b] && follows[b].iter().any(|&f| block_axis[f] != block_axis[b]))
+        .collect();
+    // The feeds each block of another axis reads.
+    let mut reads_feeds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for b in (0..blocks.len()).filter(|&b| head[b]) {
+        for &f in &follows[b] {
+            if block_axis[f] != block_axis[b] {
+                reads_feeds[f].push(b);
+            }
+        }
+    }
+    let mut pos = vec![0usize; blocks.len()];
+    let mut sunk = vec![false; blocks.len()];
+    let mut k = order.len();
+    while k > 0 {
+        k -= 1;
+        let b = order[k];
+        if !feeds[b]
+            || !follows[b]
+                .iter()
+                .all(|&f| sunk[f] || block_axis[f] != block_axis[b])
+        {
+            continue;
+        }
+        for (at, &held) in order.iter().enumerate() {
+            pos[held] = at;
+        }
+        let Some(target) = follows[b].iter().map(|&f| pos[f]).min() else {
+            continue;
+        };
+        let stacked = order[k + 1..target]
+            .iter()
+            .any(|&x| reads_feeds[x].iter().any(|&other| other != b));
+        if head[b] && !stacked {
+            continue;
+        }
+        let mut read = Vec::new();
+        for i in blocks[b].clone() {
+            ins.clear();
+            trace.nodes[i as usize].op.inputs(&mut ins);
+            read.extend(ins.iter().copied());
+        }
+        let outlives = read.iter().all(|v| match &trace.values[v.0 as usize].def {
+            Def::Op(i) => {
+                let p = block_of[*i as usize];
+                p == b
+                    || feeds[p]
+                    || readers[v.0 as usize]
+                        .iter()
+                        .any(|&r| r != b && pos[r] >= target)
+            }
+            Def::Merge(_) => readers[v.0 as usize]
+                .iter()
+                .any(|&r| r != b && pos[r] >= target),
+            _ => true,
+        });
+        if !outlives {
+            continue;
+        }
+        sunk[b] = true;
+        if target > k + 1 {
+            order.remove(k);
+            order.insert(target - 1, b);
+        }
+    }
+    order
 }
 
 /// `trace` with its ops in `order`, a permutation of their indices that
