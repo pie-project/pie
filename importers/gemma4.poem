@@ -26,6 +26,9 @@ def read_tower(b, t, layout):
     """The vision tower, as the part `vision`."""
     tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
     flat = lambda w, name: read_expr(b, w, name, lambda: flattened(name, w.shape, broadcast = True), part = "vision")
+    # A clip bound is stored as one value and read per channel: it is held
+    # across its side's width.
+    bound = lambda w, name: read_expr(b, w, name, lambda: flattened(name, [1], broadcast = True).gather(0, [0] * w.shape[0]), part = "vision")
     v = lambda leaf: layout.vision + leaf
     tensor(t.patch_embed if t != None else None, v("patch_embedder.input_proj.weight"))
     flat(t.pos_embed if t != None else None, v("patch_embedder.position_embedding_table"))
@@ -62,7 +65,7 @@ def read_tower(b, t, layout):
                     (k.out_lo, "output_min"),
                     (k.out_hi, "output_max"),
                 ]:
-                    flat(w, stem + "." + suffix)
+                    bound(w, stem + "." + suffix)
 
 def read_eagle(b, a):
     """E4B's EAGLE head under `aux.`, as the part `eagle`."""

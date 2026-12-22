@@ -206,14 +206,16 @@ def decoder_layer(c, is_global, shared, iw, experts, kv):
     return module(s, forward)
 
 def clipped_linear(in_dim, out_dim, clipped):
-    """Linear projection with optional learned input/output clamping."""
+    """Linear projection with optional learned input/output clamping. The
+    release stores each bound as one value; `clamp_learned` reads a bound per
+    channel, so each is held across its side's width."""
     s = struct(
         bank = linear(in_dim, out_dim, group = "tower"),
         clip = struct(
-            in_lo = weight([1]),
-            in_hi = weight([1]),
-            out_lo = weight([1]),
-            out_hi = weight([1]),
+            in_lo = weight([in_dim]),
+            in_hi = weight([in_dim]),
+            out_lo = weight([out_dim]),
+            out_hi = weight([out_dim]),
         ) if clipped else None,
     )
 
