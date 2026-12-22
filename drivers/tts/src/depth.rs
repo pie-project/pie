@@ -7,7 +7,7 @@
 //! looked up and summed by its group, upsampled, through the decoder's
 //! transformer, and decoded to audio.
 
-use crate::kv::Kv;
+use crate::kv::{Kv, Rows};
 use crate::sample::Rng;
 use crate::speech::{Sampling, draw, stated};
 use inferlet::eta::prelude::*;
@@ -221,26 +221,9 @@ impl Backbone {
         let mut rng = Rng::new(seed);
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.backbone.clone(), n)?;
-        let zero_codes = vec![0i32; tokens.len() * self.books];
-        let zero_weights = vec![0f32; tokens.len() * self.books];
-        let mut step = talk.pass_of(
-            &self.backbone,
-            &Channel::from_iter(tokens.iter().map(|&t| t as i32)),
-            n,
-            0,
-            &[
-                (
-                    "codes",
-                    &Channel::from_shaped([n, books], zero_codes.as_slice()),
-                ),
-                (
-                    "code_weights",
-                    &Channel::from_shaped([n, books], zero_weights.as_slice()),
-                ),
-            ],
-            &Channel::from([n - 1]),
-        )?;
-        let summed = vec![1f32; self.books];
+        let mut said = Rows::new(self.books);
+        said.words(tokens);
+        let mut step = talk.read(&said, 0)?;
         let mut frames: Vec<Vec<u32>> = Vec::new();
         for at in (n..).take(max_frames) {
             // The backbone's draw of the frame's first book, and the depth
@@ -298,31 +281,11 @@ impl Backbone {
             if frame[..end.books].iter().all(|&c| c == end.code) {
                 break;
             }
-            // The frame's codes, each its book's rows, summed: the
-            // backbone's next row.
-            let joined: Vec<i32> = (0..books)
-                .zip(&frame)
-                .map(|(b, &c)| (b * vocab + c) as i32)
-                .collect();
+            // The frame's codes, summed: the backbone's next row.
+            let mut said = Rows::new(self.books);
+            said.frames(&frame, vocab, self.meta.frame_token);
             frames.push(frame);
-            talk.grow(at + 1)?;
-            step = talk.pass_of(
-                &self.backbone,
-                &Channel::from([self.meta.frame_token as i32]),
-                1,
-                at,
-                &[
-                    (
-                        "codes",
-                        &Channel::from_shaped([1, books], joined.as_slice()),
-                    ),
-                    (
-                        "code_weights",
-                        &Channel::from_shaped([1, books], summed.as_slice()),
-                    ),
-                ],
-                &Channel::from([0u32]),
-            )?;
+            step = talk.read(&said, at)?;
         }
         let audio = self.hear(&frames, &pipe).await?;
         pipe.close();

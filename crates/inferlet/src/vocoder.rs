@@ -137,29 +137,66 @@ impl Stft {
     /// `(frames - 1) · hop` samples.
     #[must_use]
     pub fn inverse(&self, frames: usize, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
-        let (n, half, bins) = (self.n_fft, self.n_fft / 2, self.bins());
+        let bins = self.bins();
         assert_eq!(
             magnitude.len(),
             frames * bins,
             "a frame holds {bins} magnitudes"
         );
-        assert_eq!(phase.len(), frames * bins, "a frame holds {bins} phases");
-        let w = self.window();
-        let dft = Dft::new(n);
-        let span = n + self.hop * frames.saturating_sub(1);
-        let mut sum = vec![0.0f64; span];
-        let mut env = vec![0.0f64; span];
-        let mut re = vec![0.0f64; n];
-        let mut im = vec![0.0f64; n];
-        for f in 0..frames {
+        let mut overlap = Overlap::new(*self);
+        let mut out = overlap.push(magnitude, phase);
+        out.extend(overlap.finish());
+        out.truncate(self.samples(frames));
+        out
+    }
+}
+
+/// [`Stft::inverse`] of a stream: each push's frames follow those before
+/// it, and answers the samples no later frame adds to.
+pub struct Overlap {
+    stft: Stft,
+    window: Vec<f32>,
+    dft: Dft,
+    frames: usize,
+    /// The `n_fft` samples from the next frame's first on: the frames'
+    /// windowed sum, and their windows' squares'.
+    sum: Vec<f64>,
+    env: Vec<f64>,
+}
+
+impl Overlap {
+    #[must_use]
+    pub fn new(stft: Stft) -> Overlap {
+        Overlap {
+            stft,
+            window: stft.window(),
+            dft: Dft::new(stft.n_fft),
+            frames: 0,
+            sum: vec![0.0; stft.n_fft],
+            env: vec![0.0; stft.n_fft],
+        }
+    }
+
+    /// The samples settled by the frames of `magnitude` and `phase`.
+    pub fn push(&mut self, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
+        let (n, half, bins, hop) = (
+            self.stft.n_fft,
+            self.stft.n_fft / 2,
+            self.stft.bins(),
+            self.stft.hop,
+        );
+        assert!(
+            magnitude.len() == phase.len() && magnitude.len().is_multiple_of(bins),
+            "a frame holds {bins} magnitudes and as many phases"
+        );
+        let mut out = Vec::with_capacity(magnitude.len() / bins * hop);
+        let (mut re, mut im) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for (magnitude, phase) in magnitude.chunks(bins).zip(phase.chunks(bins)) {
             // the full spectrum, Hermitian: a one-sided spectrum's DC and
             // Nyquist bins read as real (as irfft reads them)
             for k in 0..n {
                 let (b, conj) = if k < bins { (k, false) } else { (n - k, true) };
-                let (m, p) = (
-                    f64::from(magnitude[f * bins + b]),
-                    f64::from(phase[f * bins + b]),
-                );
+                let (m, p) = (f64::from(magnitude[b]), f64::from(phase[b]));
                 let real_only = b == 0 || (n % 2 == 0 && b == half);
                 re[k] = m * p.cos();
                 im[k] = if real_only {
@@ -170,34 +207,210 @@ impl Stft {
                     m * p.sin()
                 };
             }
-            dft.run(&mut re, &mut im, true);
-            let at = f * self.hop;
+            self.dft.run(&mut re, &mut im, true);
             for k in 0..n {
-                let wk = f64::from(w[k]);
-                sum[at + k] += re[k] / n as f64 * wk;
-                env[at + k] += wk * wk;
+                let wk = f64::from(self.window[k]);
+                self.sum[k] += re[k] / n as f64 * wk;
+                self.env[k] += wk * wk;
             }
+            self.settle(hop, &mut out);
+            self.frames += 1;
         }
-        let len = self.samples(frames);
+        out
+    }
+
+    /// The samples left once the last frame is pushed, to a hop past its
+    /// center: `frames · hop` in all (torch's `istft` of that `length`).
+    pub fn finish(mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.settle(self.stft.n_fft / 2, &mut out);
+        out
+    }
+
+    /// The next `count` samples onto `out`, those the center trims left out.
+    fn settle(&mut self, count: usize, out: &mut Vec<f32>) {
+        let from = self.frames * self.stft.hop;
+        let trimmed = (self.stft.n_fft / 2).saturating_sub(from).min(count);
         // A sample no window covers (its envelope under 1e-11) is 0, where
         // torch's `istft` refuses the whole signal: the window and hop a
         // vocoder states cover every sample, so none is.
-        (half..half + len)
-            .map(|i| {
-                if env[i] > 1e-11 {
-                    (sum[i] / env[i]) as f32
-                } else {
-                    0.0
-                }
-            })
-            .collect()
+        out.extend((trimmed..count).map(|i| {
+            if self.env[i] > 1e-11 {
+                (self.sum[i] / self.env[i]) as f32
+            } else {
+                0.0
+            }
+        }));
+        for held in [&mut self.sum, &mut self.env] {
+            held.drain(..count);
+            held.resize(self.stft.n_fft, 0.0);
+        }
     }
 }
 
-/// A complex DFT of `n` points: radix 2 where `n` is a power of two, else
-/// direct over a table of its roots.
+/// Channels of a stream mixed to one, each through its own odd run of taps
+/// centered on the sample, silence past either end (torch's `Conv1d` of
+/// `padding = taps / 2`).
+pub struct Mix {
+    taps: Vec<Vec<f32>>,
+    held: Vec<Vec<f32>>,
+}
+
+impl Mix {
+    #[must_use]
+    pub fn new(taps: Vec<Vec<f32>>) -> Mix {
+        let held = taps.iter().map(|t| vec![0.0; t.len() / 2]).collect();
+        Mix { taps, held }
+    }
+
+    /// The samples `channels`' next, as many each, complete.
+    pub fn push(&mut self, channels: &[Vec<f32>]) -> Vec<f32> {
+        for (held, next) in self.held.iter_mut().zip(channels) {
+            held.extend(next);
+        }
+        let ready = (self.held.iter().zip(&self.taps))
+            .map(|(held, taps)| (held.len() + 1).saturating_sub(taps.len()))
+            .min()
+            .unwrap_or(0);
+        let mut out = vec![0.0f32; ready];
+        for (held, taps) in self.held.iter_mut().zip(&self.taps) {
+            for (at, y) in out.iter_mut().enumerate() {
+                *y += dot(taps, &held[at..]);
+            }
+            held.drain(..ready);
+        }
+        out
+    }
+
+    pub fn finish(mut self) -> Vec<f32> {
+        let rest: Vec<Vec<f32>> = (self.taps.iter())
+            .map(|taps| vec![0.0; taps.len() / 2])
+            .collect();
+        self.push(&rest)
+    }
+}
+
+/// The sum of `taps` over as many samples of `x`.
+fn dot(taps: &[f32], x: &[f32]) -> f32 {
+    taps.iter().zip(x).map(|(&t, &x)| t * x).sum()
+}
+
+/// A resampling between two rates: a sinc of `zeros` crossings a side under
+/// a Hann window, cut off at `rolloff` of the lower rate's Nyquist
+/// (torchaudio's `sinc_interp_hann`, `zeros` its `lowpass_filter_width`).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Resample {
+    pub from: usize,
+    pub to: usize,
+    pub zeros: usize,
+    pub rolloff: f64,
+}
+
+/// [`Resample`] of a stream.
+pub struct Resampler {
+    from: usize,
+    to: usize,
+    /// The samples a phase reads ahead of its block's first.
+    width: usize,
+    /// Each output phase's taps over a block of `from` samples.
+    phases: Vec<Vec<f32>>,
+    held: Vec<f32>,
+    taken: usize,
+    made: usize,
+}
+
+impl Resampler {
+    #[must_use]
+    pub fn new(by: Resample) -> Resampler {
+        let shared = {
+            let (mut a, mut b) = (by.from, by.to);
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        let (from, to) = (by.from / shared, by.to / shared);
+        let base = from.min(to) as f64 * by.rolloff;
+        let zeros = by.zeros as f64;
+        let width = (zeros * from as f64 / base).ceil() as usize;
+        let phases = (0..to)
+            .map(|phase| {
+                (0..2 * width + from)
+                    .map(|tap| {
+                        let at = (tap as f64 - width as f64) / from as f64;
+                        let t = ((at - phase as f64 / to as f64) * base).clamp(-zeros, zeros);
+                        let window = (t * PI / zeros / 2.0).cos().powi(2);
+                        let sinc = if t == 0.0 {
+                            1.0
+                        } else {
+                            (t * PI).sin() / (t * PI)
+                        };
+                        (sinc * window * base / from as f64) as f32
+                    })
+                    .collect()
+            })
+            .collect();
+        Resampler {
+            from,
+            to,
+            width,
+            phases,
+            held: vec![0.0; width],
+            taken: 0,
+            made: 0,
+        }
+    }
+
+    /// The samples the stream's next `x` completes.
+    pub fn push(&mut self, x: &[f32]) -> Vec<f32> {
+        self.taken += x.len();
+        self.held.extend(x);
+        self.blocks()
+    }
+
+    fn blocks(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while self.held.len() >= at + 2 * self.width + self.from {
+            out.extend(self.phases.iter().map(|taps| dot(taps, &self.held[at..])));
+            at += self.from;
+        }
+        self.held.drain(..at);
+        self.made += out.len();
+        out
+    }
+
+    /// The samples left: the whole stream's `ceil(taken · to / from)`.
+    pub fn finish(mut self) -> Vec<f32> {
+        let left = (self.taken * self.to).div_ceil(self.from) - self.made;
+        self.held
+            .resize(self.held.len() + self.width + self.from, 0.0);
+        let mut out = self.blocks();
+        out.truncate(left);
+        out
+    }
+}
+
+/// `x` turned down by `headroom_db` decibels, and past `limit_db` bent under
+/// full scale by a `tanh`.
+pub fn limit(x: &mut [f32], headroom_db: f32, limit_db: f32) {
+    let gain = 10f32.powf(-headroom_db / 20.0);
+    let knee = 10f32.powf(limit_db / 20.0);
+    let over = 1.0 - knee;
+    for x in x {
+        *x *= gain;
+        if x.abs() > knee {
+            *x = (knee + over * ((x.abs() - knee) / over).tanh()).copysign(*x);
+        }
+    }
+}
+
+/// A complex DFT of `n` points, split over `n`'s prime factors (Cooley and
+/// Tukey's): a part of `p` points summed directly, so `n` costs `n` times the
+/// sum of its factors, and a prime `n` its square.
 struct Dft {
-    n: usize,
+    /// The primes `n` is the product of, ascending.
+    factors: Vec<usize>,
     cos: Vec<f64>,
     sin: Vec<f64>,
 }
@@ -210,58 +423,99 @@ impl Dft {
                 (a.cos(), a.sin())
             })
             .unzip();
-        Dft { n, cos, sin }
+        let (mut factors, mut left, mut p) = (Vec::new(), n, 2);
+        while left > 1 {
+            if p * p > left {
+                p = left;
+            }
+            if left.is_multiple_of(p) {
+                factors.push(p);
+                left /= p;
+            } else {
+                p += 1;
+            }
+        }
+        Dft { factors, cos, sin }
     }
 
     /// `re + i·im` transformed in place, `e^(-2πikn/N)` (or `+` if
     /// `inverse`), unscaled.
     fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let n = self.n;
+        let from = (re.to_vec(), im.to_vec());
+        let widest = self.factors.last().copied().unwrap_or(1);
+        let mut part = vec![(0.0, 0.0); widest];
         let sign = if inverse { 1.0 } else { -1.0 };
-        if n.is_power_of_two() {
-            let mut j = 0;
-            for i in 1..n {
-                let mut bit = n >> 1;
-                while j & bit != 0 {
-                    j ^= bit;
-                    bit >>= 1;
-                }
-                j |= bit;
-                if i < j {
-                    re.swap(i, j);
-                    im.swap(i, j);
-                }
-            }
-            let mut len = 2;
-            while len <= n {
-                let step = n / len;
-                for start in (0..n).step_by(len) {
-                    for k in 0..len / 2 {
-                        let (c, s) = (self.cos[k * step], sign * self.sin[k * step]);
-                        let (a, b) = (start + k, start + k + len / 2);
-                        let tr = re[b] * c - im[b] * s;
-                        let ti = re[b] * s + im[b] * c;
-                        re[b] = re[a] - tr;
-                        im[b] = im[a] - ti;
-                        re[a] += tr;
-                        im[a] += ti;
-                    }
-                }
-                len <<= 1;
+        self.split(
+            &self.factors,
+            (&from.0, &from.1),
+            1,
+            sign,
+            re,
+            im,
+            &mut part,
+        );
+    }
+
+    /// The transform of every `stride`-th point of `from` into `re` and
+    /// `im`, whose length is the product of `factors`: `p` transforms of
+    /// every `p`-th of those points, joined.
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &self,
+        factors: &[usize],
+        from: (&[f64], &[f64]),
+        stride: usize,
+        sign: f64,
+        re: &mut [f64],
+        im: &mut [f64],
+        part: &mut [(f64, f64)],
+    ) {
+        let Some((&p, rest)) = factors.split_first() else {
+            (re[0], im[0]) = (from.0[0], from.1[0]);
+            return;
+        };
+        let m = re.len() / p;
+        for i in 0..p {
+            let (span, at) = (i * m..(i + 1) * m, i * stride);
+            self.split(
+                rest,
+                (&from.0[at..], &from.1[at..]),
+                stride * p,
+                sign,
+                &mut re[span.clone()],
+                &mut im[span],
+                part,
+            );
+        }
+        // A root of this length's is every `stride`-th of `n`'s; `k` is
+        // under the length.
+        let root = |k: usize| (self.cos[k * stride], sign * self.sin[k * stride]);
+        if p == 2 {
+            let (re, re_odd) = re.split_at_mut(m);
+            let (im, im_odd) = im.split_at_mut(m);
+            for k in 0..m {
+                let (c, s) = root(k);
+                let tr = re_odd[k] * c - im_odd[k] * s;
+                let ti = re_odd[k] * s + im_odd[k] * c;
+                (re_odd[k], im_odd[k]) = (re[k] - tr, im[k] - ti);
+                (re[k], im[k]) = (re[k] + tr, im[k] + ti);
             }
             return;
         }
-        let (r0, i0) = (re.to_vec(), im.to_vec());
-        for k in 0..n {
-            let (mut sr, mut si) = (0.0, 0.0);
-            for t in 0..n {
-                let idx = (k * t) % n;
-                let (c, s) = (self.cos[idx], sign * self.sin[idx]);
-                sr += r0[t] * c - i0[t] * s;
-                si += r0[t] * s + i0[t] * c;
+        for k in 0..m {
+            for (i, held) in part[..p].iter_mut().enumerate() {
+                let ((c, s), at) = (root(i * k), i * m + k);
+                *held = (re[at] * c - im[at] * s, re[at] * s + im[at] * c);
             }
-            re[k] = sr;
-            im[k] = si;
+            for q in 0..p {
+                let (mut sr, mut si) = part[0];
+                for (i, &(a, b)) in part[..p].iter().enumerate().skip(1) {
+                    let (c, s) = root(i * q % p * m);
+                    sr += a * c - b * s;
+                    si += a * s + b * c;
+                }
+                (re[q * m + k], im[q * m + k]) = (sr, si);
+            }
         }
     }
 }
@@ -416,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_signal_comes_back_through_its_spectrum() {
-        // kokoro's (20/5, a direct DFT) and vocos's (1024/256, radix 2) sizes
+        // kokoro's (20/5) and vocos's (1024/256) sizes
         for stft in [
             Stft {
                 n_fft: 20,
@@ -466,6 +720,107 @@ mod tests {
                     assert!(angle == 0.0 || angle == PI as f32, "{n_fft}: {angle}");
                 }
             }
+        }
+    }
+
+    /// `torch.fft.fft` of `((37 t) mod 101 - 50) / 50` in f64, at sizes of
+    /// large prime factors (`2^5 · 23`, `2^5 · 3 · 23`) and a prime.
+    #[test]
+    fn a_transform_of_any_size_is_torchs() {
+        let cases = [
+            (736, 1, (-1.260_615_481, -0.144_191_617)),
+            (736, 245, (-0.760_337_069, 0.289_429_217)),
+            (2208, 736, (0.13, -2.407_550_623)),
+            (2208, 2203, (-1.203_173_741, 0.069_996_657)),
+            (97, 32, (-1.473_107_084, 0.922_929_34)),
+            (97, 92, (-1.875_086_574, 0.132_891_754)),
+        ];
+        for (n, k, (want_re, want_im)) in cases {
+            let x: Vec<f64> = (0..n)
+                .map(|t| ((t * 37 % 101) as f64 - 50.0) / 50.0)
+                .collect();
+            let (mut re, mut im) = (x.clone(), vec![0.0; n]);
+            let dft = Dft::new(n);
+            dft.run(&mut re, &mut im, false);
+            let off = (re[k] - want_re).hypot(im[k] - want_im);
+            assert!(off < 1e-8, "{n} at {k}: {} {}", re[k], im[k]);
+            dft.run(&mut re, &mut im, true);
+            for (t, x) in x.iter().enumerate() {
+                let back = (re[t] / n as f64 - x).hypot(im[t] / n as f64);
+                assert!(back < 1e-12, "{n}: point {t} comes back {back} off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_in_pieces_is_the_stream_whole() {
+        let stft = Stft {
+            n_fft: 20,
+            hop: 5,
+            win_length: 0,
+        };
+        let s = stft.forward(&tone(stft.hop * 40));
+        let by = Resample {
+            from: 3,
+            to: 2,
+            zeros: 6,
+            rolloff: 0.99,
+        };
+        let run = |frames: usize| {
+            let mut overlap = Overlap::new(stft);
+            let mut mix = Mix::new(vec![vec![0.5, 1.0, -0.25]]);
+            let mut resampler = Resampler::new(by);
+            let mut out = Vec::new();
+            let step = frames * s.bins;
+            for (m, p) in s.magnitude.chunks(step).zip(s.phase.chunks(step)) {
+                let x = mix.push(&[overlap.push(m, p)]);
+                out.extend(resampler.push(&x));
+            }
+            let x = mix.push(&[overlap.finish()]);
+            out.extend(resampler.push(&x));
+            out.extend(resampler.push(&mix.finish()));
+            out.extend(resampler.finish());
+            out
+        };
+        let whole = run(s.frames);
+        assert_eq!(whole.len(), (s.frames * stft.hop * 2).div_ceil(3));
+        for frames in [1, 3, 7] {
+            assert!(run(frames) == whole, "{frames} frames a piece");
+        }
+    }
+
+    /// `torchaudio`'s resampling of 40 samples from 3 to 2, and torch's
+    /// `conv1d` of them and their reverse, padded by one.
+    #[test]
+    fn a_resampling_and_a_mix_are_torchs() {
+        let x: Vec<f32> = (0..40)
+            .map(|t| ((t * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let mut resampler = Resampler::new(Resample {
+            from: 3,
+            to: 2,
+            zeros: 6,
+            rolloff: 0.99,
+        });
+        let mut y = resampler.push(&x);
+        y.extend(resampler.finish());
+        assert_eq!(y.len(), 27);
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 2e-6, "{got} {want}");
+        for (at, want) in [
+            (0, -0.799_969),
+            (1, 0.150_191),
+            (13, 0.526_156),
+            (26, -0.021_469),
+        ] {
+            near(y[at], want);
+        }
+        let mut mix = Mix::new(vec![vec![0.5, 1.0, -0.25], vec![0.1, -0.2, 0.3]]);
+        let back: Vec<f32> = x.iter().rev().copied().collect();
+        let mut z = mix.push(&[x, back]);
+        z.extend(mix.finish());
+        assert_eq!(z.len(), 40);
+        for (at, want) in [(0, -0.593), (1, -1.058), (20, -0.132), (39, 0.184)] {
+            near(z[at], want);
         }
     }
 

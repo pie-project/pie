@@ -10,7 +10,7 @@
 //! drawn are the model's meta's ([`FlowMeta`]); the widths are its lanes'.
 
 use crate::kv::Kv;
-use crate::sample::{Draw, Form, Rng, draw, guide};
+use crate::sample::{CodeSampling, Form, Rng, guide};
 use crate::sampler::Sampling;
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one, prefill_cuts};
@@ -18,17 +18,6 @@ use inferlet::pieces::{Pieces, encode_marked};
 use inferlet::vocoder::{SineSource, Stft};
 use serde::Deserialize;
 use serde_json::Value;
-
-/// How a speech code is drawn off the guided logits, as transformers'
-/// processors draw it: the repetition penalty over the codes said (the
-/// start among them), the temperature, then min-p and top-p.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-pub struct CodeSampling {
-    pub temperature: f32,
-    pub min_p: f32,
-    pub top_p: f32,
-    pub repetition_penalty: f32,
-}
 
 /// The text's markers around its tokens, and how it is cleaned before.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -164,23 +153,7 @@ pub fn draw_code(
     by: CodeSampling,
     unit: f64,
 ) -> u32 {
-    let mut logits = guide(form, cond, uncond, weight);
-    let mut seen = vec![false; logits.len()];
-    for &code in said {
-        if let Some(s) = seen.get_mut(code as usize) {
-            *s = true;
-        }
-    }
-    let penalty = by.repetition_penalty;
-    for (l, _) in logits.iter_mut().zip(&seen).filter(|(_, s)| **s) {
-        *l = if *l < 0.0 { *l * penalty } else { *l / penalty };
-    }
-    let by = Draw {
-        min_p: by.min_p,
-        top_p: by.top_p,
-        ..Draw::at(by.temperature)
-    };
-    draw(&logits, by, unit)
+    by.draw(&mut guide(form, cond, uncond, weight), said, unit)
 }
 
 /// `text` cleaned as `clean` states: its runs of space one, each of its
@@ -772,6 +745,9 @@ mod tests {
             min_p: 0.5,
             top_p: 1.0,
             repetition_penalty: 2.0,
+            top_k: 0,
+            repetition_window: 0,
+            repetition_books: 0,
         };
         // Guided, code 1 leads; said before, it is halved below code 2.
         let cond = [0.0, 4.0, 3.0, -10.0];

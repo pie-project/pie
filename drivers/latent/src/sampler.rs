@@ -153,6 +153,15 @@ pub fn prompted(
     )
 }
 
+/// A lane input of `denoise` that nothing this driver makes binds: no
+/// request is served, the program reading what no route gives it.
+fn unbound(stream: &str, input: &str) -> Failed {
+    Failed::Refused(crate::unservable(format!(
+        "this deployment cannot serve its program: the program's `denoise` reads \
+         `{input}` in its `{stream}` stream, which this driver does not bind"
+    )))
+}
+
 /// A scalar the sampler binds, as a lane input or a one-row input.
 #[derive(Clone, Copy)]
 struct Scalar {
@@ -705,12 +714,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                                 .map(|(_, x)| x.of(input.axis))
                                 .expect("a constant"),
                             (other, _) if made.contains_key(other) => &made[other],
-                            (other, _) => {
-                                return Err(format!(
-                                    "`denoise` reads `{other}`, which this sampler does not bind"
-                                )
-                                .into());
-                            }
+                            (other, _) => return Err(unbound(&stream.name, other)),
                         };
                         pass.input(at, &input.name, ch)?;
                     }
@@ -815,6 +819,19 @@ mod tests {
             context,
             rows,
         }
+    }
+
+    #[test]
+    fn a_lane_input_nothing_binds_is_refused_as_unservable_by_name() {
+        let Failed::Refused(why) = unbound("latents", "step_id") else {
+            panic!("an unbound input is the deployment's, not a failure");
+        };
+        assert_eq!(why.status, 501);
+        assert!(
+            why.message().contains("`step_id` in its `latents` stream"),
+            "{}",
+            why.message()
+        );
     }
 
     #[test]

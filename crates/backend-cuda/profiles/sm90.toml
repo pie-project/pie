@@ -41,8 +41,6 @@ gemm.rows_m = 8
 # cuBLAS, not the skinny skeleton (Gemma 4 26B-A4B +4% at one request, +2%
 # at 64).
 gemm.skinny_rows = 0
-# AttnRes's blend and its row's norm in one pass.
-attn_res.fused_norm = true
 # MXFP4 selects on the register-dequant mma.sync from 28 routes up (a
 # prefill's on the wgmma slice: gpt-oss-20b's TTFT 24% shorter than on the
 # grouped wmma past 1024), W4A16 NVFP4 ones from 32 to 8192.

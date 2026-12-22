@@ -29,6 +29,30 @@ def convnext_block(dim, ffn, eps):
 
     return module(s, forward)
 
+def convnext_rows(dim, ffn, eps, taps = 7):
+    """The ConvNeXt block over a stream's rows, a frame each: its depthwise
+    conv causal, the `taps - 1` frames before a fire's first held as a
+    recurrent state, and its MLP added back unscaled."""
+    s = struct(
+        dwconv = weight([dim, taps], dtype.bf16),
+        # The conv op reads no bias: it is added to what it lands.
+        dwbias = weight([dim], dtype.f32),
+        norm = layernorm(dim, dtype.bf16, eps = eps),
+        pwconv1 = linear(dim, ffn, dtype.bf16, bias = True),
+        pwconv2 = linear(ffn, dim, dtype.bf16, bias = True),
+        past = state([taps, dim], dtype.bf16),
+    )
+
+    def forward(s, x, arm):
+        # The op lands `conv(x) + x`; the block's conv adds no residual, so
+        # its input comes back off in f32.
+        both = ops.ssm.causal_conv1d(x, s.dwconv, arm.state(s.past), taps, residual = True)
+        h = (both.cast(dtype.f32) - x.cast(dtype.f32) + s.dwbias).cast(x.dtype)
+        h = s.pwconv2(ops.elemwise.gelu(s.pwconv1(s.norm(h)), False))
+        return residual_add(h, x)
+
+    return module(s, forward)
+
 def vocos(c, rows = None):
     """Vocos of dimensions `c`: its reading takes a clip of mel frames
     (`mel`, time along the clip, `[t, 1, 1, mels]`), as many as `rows`

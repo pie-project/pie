@@ -576,29 +576,6 @@ fn try_bind_builtin(
                 vec![BoundAttr::F32(rb.eps), BoundAttr::U32(block_count)],
             )
         }
-        "fused.res_blend_rmsnorm" => {
-            let (blen, rb) = poem_ir::decode_res_blend_prefix(&nodes)?;
-            let rm = find_rmsnorm(nodes.get(blen..)?, values)?;
-            let mut ins = vec![
-                Some(rb.prefix),
-                Some(rb.weight),
-                Some(rb.proj),
-                Some(m.value("weight")),
-            ];
-            let block_count = rb.blocks.len() as u32;
-            ins.extend(rb.blocks.into_iter().map(Some));
-            build(
-                sym,
-                alt,
-                ins,
-                vec![Some(rm.y)],
-                vec![
-                    BoundAttr::F32(rb.eps),
-                    BoundAttr::F32(rm.eps),
-                    BoundAttr::U32(block_count),
-                ],
-            )
-        }
 
         // -----------------------------------------------------------------
         // 2. Elementwise / Activations / Modulate / Hadamard / MoE Bias

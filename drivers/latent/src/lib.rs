@@ -266,6 +266,8 @@ async fn serve(
     } else {
         Incoming::of(&req)?
     };
+    // (a program it cannot sample before any prompt it cannot read)
+    streamed(model::switch("stream").is_some())?;
     let template = inferlet::meta::meta_value()
         .and_then(|meta| template::stated(&meta, &args))
         .map_err(ApiError::openai_server)?;
@@ -351,6 +353,25 @@ async fn serve_video(
         200,
         &[("content-type".to_string(), content_type.to_string())],
         &bytes,
+    ))
+}
+
+/// What no request to this deployment can be served, the program its model
+/// is being one this driver cannot sample: a 501 saying what it lacks.
+fn unservable(why: impl Into<String>) -> ApiError {
+    ApiError::openai_server(why).with_status(501)
+}
+
+/// Whether the program's `denoise` states the `stream` switch this driver
+/// lays its lanes out by (the prompt's, each latent's, each reference's):
+/// without it no lane of `denoise` can be asked for.
+fn streamed(stated: bool) -> std::result::Result<(), ApiError> {
+    if stated {
+        return Ok(());
+    }
+    Err(unservable(
+        "this deployment cannot serve its program: the program's `denoise` states no \
+         `stream` switch, by which this driver lays out the lanes it samples",
     ))
 }
 
@@ -750,6 +771,18 @@ async fn decode_tiled(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_program_stating_no_stream_is_refused_as_unservable() {
+        assert_eq!(super::streamed(true), Ok(()));
+        let why = super::streamed(false).unwrap_err();
+        assert_eq!(why.status, 501);
+        assert!(
+            why.message().contains("states no `stream`"),
+            "{}",
+            why.message()
+        );
+    }
+
     use super::*;
 
     #[test]
