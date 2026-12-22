@@ -287,7 +287,7 @@ impl Backbone {
             let mut said = Rows::new(self.books);
             said.frames(&frame, vocab, self.meta.frame_token);
             frames.push(frame);
-            step = talk.read(&said, at)?;
+            step = talk.read(&self.backbone, &said, at, &[], &Channel::from([0u32]))?;
         }
         let audio = self.hear(&frames, &pipe).await?;
         pipe.close();

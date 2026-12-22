@@ -27,6 +27,10 @@
 //! `reference` ([`voiced::Meta`]) speaks by a flow-matching decoder in a
 //! reference voice the route states ([`voiced`]), its audio answered whole.
 //!
+//! A model whose meta states a `tower` speaks a frame's first code as its
+//! trunk's next token and draws the later ones by a tower over the trunk's
+//! rows ([`tower`]), as one of the speakers it numbers.
+//!
 //! A model whose meta states `delayed` draws a row of every book's codes at
 //! once ([`delayed`]) and decodes them by its codec's stages ([`codec`]), in
 //! a voice its checkpoint holds.
@@ -64,6 +68,7 @@ pub mod depth;
 pub mod durations;
 pub mod encode;
 pub mod flow;
+pub mod hear;
 pub mod kv;
 pub mod latent;
 pub mod mel;
@@ -72,6 +77,7 @@ pub mod request;
 pub mod sample;
 pub mod sampler;
 pub mod speech;
+pub mod tower;
 pub mod unmask;
 pub mod voiced;
 
@@ -284,6 +290,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             "this model has no speech program the tts driver reads: {why}"
         ))
     };
+    // What the artifact lacks, not what failed.
+    let unheld = |why: String| unread(why).with_status(501);
     let stated = inferlet::meta::meta_value().map_err(unread)?;
     if let Some(meta) = durations::Meta::of(&stated) {
         return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
@@ -306,6 +314,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         return speak_unmasked(&ask, &args, &program).await;
     }
     let delayed = delayed::Meta::of(&stated).map_err(unread)?;
+    let tower = tower::Meta::of(&stated).transpose().map_err(unread)?;
     let seed = seed(&ask);
     let headers = headers(&ask, seed);
     // Whether speech was cut, once it stops: the stream's headers say so
@@ -356,6 +365,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             repetition_penalty: by.repetition_penalty,
             ..own
         };
+        let stages = meta.codec.stages.iter().map(String::as_str);
+        hear::held(stages, &meta.codec.release).map_err(unheld)?;
         let program = delayed::Talker::bind(meta).map_err(unread)?;
         let prompt = program
             .prompt(&ask.input, *reference)
@@ -366,6 +377,57 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         program
             .speak(
                 prompt,
+                most,
+                by,
+                seed,
+                &mut |spoken| stopped.set(cut(spoken, most)),
+                &mut |piece| sink(meta.rate, piece),
+            )
+            .await
+            .map_err(ApiError::openai_server)?;
+        meta.rate
+    } else if let Some(meta) = &tower {
+        untold(&ask)?;
+        let speaker = depth_speaker(&ask.voice, &args, meta.default_speaker)?;
+        if speaker >= meta.speakers.count {
+            return Err(ApiError::openai(
+                format!(
+                    "this model's voices are its speakers 0 to {}, not {speaker}",
+                    meta.speakers.count - 1
+                ),
+                Some("voice"),
+            ));
+        }
+        if args.repetition_penalty.is_some() {
+            return Err(ApiError::openai_server(
+                "the route's args: repetition_penalty is not how this model draws its codes",
+            ));
+        }
+        let own = meta.sampling;
+        let by = sampling(
+            &args,
+            Sampling {
+                temperature: own.temperature,
+                top_k: own.top_k as u32,
+                top_p: own.top_p,
+                repetition_penalty: 1.0,
+            },
+        )?;
+        let by = sample::Within {
+            temperature: by.temperature,
+            top_k: by.top_k as usize,
+            top_p: own.top_p,
+        };
+        hear::held(tower::CODEC, &meta.codec.release).map_err(unheld)?;
+        let program = tower::Talker::bind(meta).map_err(unread)?;
+        let turn = program
+            .turn(speaker, &ask.input)
+            .map_err(ApiError::openai_server)?;
+        let most = max_frames(&args, meta.max_frames);
+        let most = fits(turn.len(), most, 0, sequence)?;
+        program
+            .speak(
+                &turn,
                 most,
                 by,
                 seed,
@@ -649,7 +711,7 @@ fn untold(ask: &SpeechRequest) -> Result<(), ApiError> {
     }
 }
 
-/// The speaker number a depth decoder's request names: by the route's map,
+/// The speaker number a depth decoder's or a tower's request names: by the route's map,
 /// else as asked; one of OpenAI's voices, which a client names without
 /// knowing the model, the route's default (else the model's); any other
 /// name refused, naming the route's (the first few, and their count).
