@@ -743,6 +743,26 @@ pub(super) fn voxel_ledger(
     workspace_mb: u32,
     snapshots: u32,
 ) -> std::collections::BTreeMap<&'static str, u64> {
+    let mut ledger = std::collections::BTreeMap::new();
+    for ((name, _, _), bytes) in
+        voxel_slabs(trace, compiled, budgets, packs, workspace_mb, snapshots)
+    {
+        let total = ledger.entry(name).or_insert(0u64);
+        *total = total.saturating_add(bytes);
+    }
+    ledger
+}
+
+/// [`voxel_ledger`]'s slabs each as its take keys it: by name, and by the
+/// region (its index) or the stream (its index) that lays it.
+pub(super) fn voxel_slabs(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+    workspace_mb: u32,
+    snapshots: u32,
+) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
     if budgets.voxels.is_none() {
         return std::collections::BTreeMap::new();
     }
@@ -902,18 +922,73 @@ pub(super) fn voxel_ledger(
                 }
             }
         }
-        let mut ledger = std::collections::BTreeMap::new();
-        for ((name, _, _), bytes) in slabs {
-            let total = ledger.entry(name).or_insert(0u64);
-            *total = total.saturating_add(bytes);
-        }
-        ledger
+        slabs
     }
     #[cfg(not(feature = "device"))]
     {
         let _ = (trace, compiled, packs, workspace_mb, snapshots);
         std::collections::BTreeMap::new()
     }
+}
+
+/// A walk's placements (`placed`) raised to the fit's ledger (`slabs`,
+/// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
+/// counts of it, and each region's slab the ledger counts but no synthetic
+/// fire reached laid as well, so a fire the fit admits past the widest the
+/// walk fired finds its scratch laid rather than refused unplaced. A slab is
+/// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
+/// `scratch_shared`): a region's by its index; a stream's by its stream,
+/// `streams[i]` the handle of stream `i` (the main stream first), or by the
+/// lane a shared slab is keyed under.
+#[cfg(feature = "cuda")]
+pub(super) fn placed_at_ledger(
+    placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
+    slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
+    streams: &[usize],
+) -> Vec<(crate::kernels_cuda::jit::SlabKey, usize)> {
+    use crate::dispatch::Laid;
+    use crate::kernels_cuda::jit::SlabKey;
+    use crate::kernels_cuda::jit::ctx::{NO_REGION, SHARED_REGION};
+    let lanes = SHARED_REGION.saturating_sub(1 << 8);
+    let keyed = |key: &SlabKey| -> Option<(Laid, u32)> {
+        if key.region == NO_REGION {
+            let stream = streams.iter().position(|&handle| handle == key.scope)?;
+            Some((Laid::Stream, u32::try_from(stream).ok()?))
+        } else if key.region >= lanes && key.region <= SHARED_REGION {
+            Some((Laid::Stream, SHARED_REGION - key.region))
+        } else {
+            Some((Laid::Region, key.region))
+        }
+    };
+    let mut placed = placed;
+    for (key, bytes) in &mut placed {
+        if let Some((laid, at)) = keyed(key)
+            && let Some(&counted) = slabs.get(&(key.name, laid, at))
+        {
+            *bytes = (*bytes).max(usize::try_from(counted).unwrap_or(usize::MAX));
+        }
+    }
+    let Some(arena) = placed.first().map(|(key, _)| key.arena) else {
+        return placed;
+    };
+    let taken: std::collections::BTreeSet<(&'static str, Laid, u32)> = (placed.iter())
+        .filter_map(|(key, _)| keyed(key).map(|(laid, at)| (key.name, laid, at)))
+        .collect();
+    for (&(name, laid, at), &counted) in slabs {
+        if laid != Laid::Region || counted == 0 || taken.contains(&(name, laid, at)) {
+            continue;
+        }
+        placed.push((
+            SlabKey {
+                arena,
+                name,
+                region: at,
+                scope: 0,
+            },
+            usize::try_from(counted).unwrap_or(usize::MAX),
+        ));
+    }
+    placed
 }
 
 /// The `attn.paged` calls a plain paged attention `op` binds, its prefill
@@ -1144,6 +1219,47 @@ mod slab_tests {
         // Its talker's banks read grouped, each routing its rows to a bank.
         ("qwen3_tts", &["moe_route_order"]),
     ];
+
+    /// A walk's slabs are laid at the ledger's: a region's slab the walk
+    /// took at less, raised; a stream's, by its stream's handle or a shared
+    /// slab's lane, raised; a region's slab no synthetic fire reached, laid;
+    /// a slab the ledger does not count, as the walk asked.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_walks_slabs_are_laid_at_the_ledgers() {
+        use crate::dispatch::Laid;
+        use crate::kernels_cuda::jit::SlabKey;
+        use crate::kernels_cuda::jit::ctx::{NO_REGION, SHARED_REGION};
+        let key = |name, region, scope| SlabKey {
+            arena: 7,
+            name,
+            region,
+            scope,
+        };
+        let slabs = std::collections::BTreeMap::from([
+            (("attn.ragged.schedule", Laid::Region, 3), 13328),
+            (("attn.ragged.schedule", Laid::Region, 9), 4096),
+            (("linear.lt_workspace", Laid::Stream, 1), 1 << 20),
+            (("poem.configure.scratch", Laid::Stream, 0), 5000),
+        ]);
+        let walked = vec![
+            (key("attn.ragged.schedule", 3, 0), 12240),
+            (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 10),
+            (key("poem.configure.scratch", SHARED_REGION, 0), 4000),
+            (key("fallback.copy", 5, 0), 64),
+        ];
+        let laid = super::placed_at_ledger(walked, &slabs, &[0xcafe, 0xbeef]);
+        assert_eq!(
+            laid,
+            vec![
+                (key("attn.ragged.schedule", 3, 0), 13328),
+                (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 20),
+                (key("poem.configure.scratch", SHARED_REGION, 0), 5000),
+                (key("fallback.copy", 5, 0), 64),
+                (key("attn.ragged.schedule", 9, 0), 4096),
+            ]
+        );
+    }
 
     /// The deployments past the catalog's plain targets whose walks are
     /// recorded: a model whose voxels are a part of it.

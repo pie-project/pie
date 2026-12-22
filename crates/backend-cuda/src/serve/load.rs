@@ -2441,6 +2441,35 @@ impl Shell {
             );
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
+        // A voxel load lays each slab at what its fit's ledger counts of it,
+        // not at what the walk's synthetic fires asked: the fit admits fires
+        // past them, up to its ceilings, and each finds its scratch laid.
+        #[cfg(feature = "cuda")]
+        let placed = match placed {
+            Some(placed) if boot.voxels.is_some() => {
+                let slabs = voxel_slabs(
+                    &shell.trace,
+                    &shell.compiled,
+                    &shell.budgets,
+                    &shell.packs,
+                    shell.device.ctx().tuning().gemm_workspace_mb(),
+                    shell.rs_snapshots(),
+                );
+                let streams: Vec<usize> = std::iter::once(shell.device.stream())
+                    .chain(shell.device.side_streams())
+                    .map(<*mut core::ffi::c_void>::addr)
+                    .collect();
+                let walked_bytes: usize = placed.iter().map(|(_, bytes)| bytes).sum();
+                let laid = placed_at_ledger(placed, &slabs, &streams);
+                tracing::info!(
+                    "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB",
+                    laid.iter().map(|(_, bytes)| bytes).sum::<usize>() >> 20,
+                    walked_bytes >> 20,
+                );
+                Some(laid)
+            }
+            placed => placed,
+        };
         let workspace = placed.as_ref().map_or(0, |placed| {
             crate::kernels_cuda::jit::Slabs::placed_bytes(placed) as u64
         });
