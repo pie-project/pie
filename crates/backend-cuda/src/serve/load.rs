@@ -1069,11 +1069,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
             .transpose()
     };
-    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
+    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>, u64)> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, stated_lengths, staged, passes, _) = classes_at(tokens)?;
+    let (fitted_classes, uncut, stated_lengths, staged, passes, text) = classes_at(tokens)?;
     let lengths = texts(&stated_lengths);
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
@@ -1140,10 +1140,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .collect()
     };
     // (a text stating no length rides at the context, else at what the
-    // top leaves of it beside a whole lane's patches: [`riding_beside`])
-    let unstated = (stated_lengths.iter()).any(Option::is_none)
-        && !(passes.iter()).any(|pass| pass.rows && pass.stated.is_some());
-    let riding = std::sync::atomic::AtomicU64::new(riding_rows(lengths.as_deref(), &passes));
+    // top leaves of it beside a whole lane's patches: [`riding_beside`]; a
+    // text its denoiser reads beside its patches as well, [`lane_text`])
+    let unstated = ((stated_lengths.iter()).any(Option::is_none)
+        && !(passes.iter()).any(|pass| pass.rows && pass.stated.is_some()))
+        || text == Some(None);
+    let riding = std::sync::atomic::AtomicU64::new(lane_text(
+        lengths.as_deref(),
+        &passes,
+        text,
+        boot.context,
+    ));
     let patches_of = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
     let lane_tokens = |k: u64| match patches_of(k) {
         0 => 0,
@@ -1220,7 +1227,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
                     .max(sequence(boot.context)?))
             };
-            let picture = picture_of(lengths.as_deref())?;
+            let picture =
+                picture_of(picture_prompts(lengths.clone(), text, boot.context).as_deref())?;
             // A text stating no length rides at the context where a whole
             // lane seats beside it, else at what the widest rung seating a
             // whole lane's patches leaves beside them.
@@ -1478,7 +1486,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         voxels => voxels,
     };
-    Ok((tokens, voxels, stated_classes, seated))
+    let riding = riding.load(std::sync::atomic::Ordering::Relaxed);
+    Ok((tokens, voxels, stated_classes, seated, riding))
     };
     // A fit as the load serves it: the cache room it leaves, the sequences
     // it seats and the clips a fire carries (fitted to that room where the
@@ -1491,7 +1500,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      after_weights: u64,
                      classes: &[VoxelClass],
                      seated: &Seated,
-                     seat: Option<u32>| {
+                     seat: Option<u32>,
+                     text: u64| {
         let room = {
             let seat = voxels.as_ref().map_or(0, |ladder| {
                 crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
@@ -1521,14 +1531,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 })
                 .collect()
         });
-        let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated);
+        let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated, text);
         let served = net::Served {
             readings: net::readings(
                 classes,
                 &lanes,
                 &boot.trace.inputs,
                 tokens,
-                lane_tokens(classes, &boot.trace.inputs, LANE_SCALE),
+                match lane_tokens(classes, &boot.trace.inputs, LANE_SCALE) {
+                    0 => 0,
+                    patches => patches + text,
+                },
                 seat,
             ),
             lanes,
@@ -1567,6 +1580,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 u64::MAX => counted,
                 laid => laid,
             };
+            // (main's lane carries its text whole beside its patches: the
+            // most its denoiser's input states, else the context)
+            let text_rows = lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
             let (voxels, slots, mut served) = served_of(
                 *tokens,
                 at,
@@ -1575,6 +1591,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &classes,
                 &Vec::new(),
                 Some(boot.context),
+                text_rows,
             );
             served.room = net::left_by_main(served.room, laid, counted);
             let stated: Vec<(String, u32)> = (silent_passes.iter())
@@ -1600,7 +1617,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     })
                     .collect()
             });
-            let seated = net::main_seated(&classes, &class_rows, *tokens, &boot.trace.inputs);
+            let seated = net::main_seated(
+                &classes,
+                &class_rows,
+                *tokens,
+                &boot.trace.inputs,
+                text_rows,
+            );
             Ok((
                 rows,
                 voxels,
@@ -1623,7 +1646,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
-            Ok((tokens, voxels, classes, seated)),
+            Ok((tokens, voxels, classes, seated, riding)),
             Some((
                 r,
                 net_voxels,
@@ -1644,9 +1667,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &classes,
                 &seated,
                 None,
+                riding,
             );
             ours.readings.extend(net::whole_readings(&stated, tokens));
-            let lane = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+            let lane = match lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE) {
+                0 => 0,
+                patches => patches + riding,
+            };
             let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
             tracing::info!(
                 "the voxel fit serves {ours:?}; main's (the net, {r} rows a class) {main:?}; \
@@ -1700,7 +1727,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             );
             (net_tokens, net_voxels, net_slots, net_seated, true)
         }
-        (Ok((tokens, voxels, classes, seated)), None) => {
+        (Ok((tokens, voxels, classes, seated, riding)), None) => {
             let (voxels, slots, _) = served_of(
                 tokens,
                 voxels,
@@ -1709,6 +1736,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &classes,
                 &seated,
                 None,
+                riding,
             );
             (tokens, voxels, slots, seated, false)
         }
@@ -3764,17 +3792,51 @@ fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
         .unwrap_or(0)
 }
 
-/// The text a picture's denoiser reads beside its patches: where a class
-/// reading voxels also reads a row input (its prompt, attended beside the
-/// patches in one fire), the most any such input states (`None` where none
-/// states one); `None` where no such class reads text: a program reading
-/// pictures as patches of its own sequence, or none at all.
+/// The rows a whole lane's text adds to its fire beside its patches: where
+/// every text encoder is read whole, what [`riding_rows`] counts (flux,
+/// sd35, wan2: their lengths, as before); where one keeps kv
+/// ([`denoiser_text`]: z_image's, krea2's, qwen_image's, flux2's alone,
+/// hunyuan_video's Llama beside its CLIP), the prompts
+/// [`picture_prompts`] counts for one picture, summed: the others'
+/// lengths and its own rows. Nothing where no text rides.
+fn lane_text(
+    lengths: Option<&[u32]>,
+    passes: &[WholePass],
+    text: Option<Option<u32>>,
+    context: u32,
+) -> u64 {
+    match text {
+        None => riding_rows(lengths, passes),
+        Some(_) => (picture_prompts(lengths.map(<[u32]>::to_vec), text, context).iter())
+            .flatten()
+            .map(|&rows| u64::from(rows))
+            .sum(),
+    }
+}
+
+/// The text a picture's denoiser reads beside its patches through a text
+/// encoder that keeps kv, its length stated nowhere but by the denoiser's
+/// input: where a class reading voxels also reads a row input (its prompt,
+/// attended beside the patches in one fire) and a class reading no voxels
+/// and read whole by no pass keeps kv, the most any such input states
+/// (`None` where none states
+/// one). `None` where every text encoder is read whole (its lengths are
+/// the prompt: flux's), or no such class reads text: a program reading
+/// pictures as patches of its own sequence, or none at all. (Which encoder
+/// feeds which row input the trace does not say; one keeping kv at all is
+/// what tells them apart.)
 fn denoiser_text(
     trace: &poem_ir::Trace,
     plan: &CompiledModel,
     classes: &poem_ir::LaneClasses,
 ) -> Option<Option<u32>> {
     use poem_ir::{Def, InputAxis, RuntimeInput};
+    let kept = |class: &poem_ir::LaneClass| {
+        class.reads_kv && class.voxel_rows.is_none() && class.whole.is_none()
+    };
+    if !classes.classes.iter().any(kept) {
+        return None;
+    }
     let denoisers: Vec<usize> = (classes.classes.iter().enumerate())
         .filter(|(_, class)| class.voxel_rows.is_some())
         .map(|(class, _)| class)
@@ -3798,20 +3860,27 @@ fn denoiser_text(
     (!read.is_empty()).then(|| read.into_iter().flatten().max())
 }
 
-/// The prompts each picture a fire carries takes in pages, for the bar
-/// ([`net::pages_bar`]): each text an encoder reads whole at its length
-/// (`lengths`); else, where a picture's text rides in its denoiser's fire
-/// through an encoder that keeps kv, so no pass of it is read whole, one
-/// prompt at the rows its denoiser reads ([`denoiser_text`]): the most its
-/// row input states, else the served `context`. A program reading pictures
-/// as patches of its own sequence rides no text in a denoiser's fire: its
-/// bar stays main's sequences at the context.
+/// The prompts each picture a fire carries, for the bar
+/// ([`net::pages_bar`]) and its whole lane ([`lane_text`]): each text an
+/// encoder reads whole at its length (`lengths`); and, where a text
+/// encoder keeps kv, so no pass of it is read whole, one more prompt at
+/// the rows its denoiser reads ([`denoiser_text`]): the most its row input
+/// states, else the served `context`. A program reading pictures as patches
+/// of its own sequence rides no text in a denoiser's fire: its bar stays
+/// main's sequences at the context.
 fn picture_prompts(
     lengths: Option<Vec<u32>>,
     text: Option<Option<u32>>,
     context: u32,
 ) -> Option<Vec<u32>> {
-    lengths.or_else(|| text.map(|most| vec![most.map_or(context, |most| most.min(context))]))
+    match text {
+        None => lengths,
+        Some(most) => {
+            let mut prompts = lengths.unwrap_or_default();
+            prompts.push(most.map_or(context, |most| most.min(context)));
+            Some(prompts)
+        }
+    }
 }
 
 /// The rows a picture's text stating no length rides at in a whole lane's
@@ -4196,10 +4265,16 @@ mod main_seat_tests {
             picture_prompts(None, Some(Some(8192)), 4096),
             Some(vec![4096])
         );
-        // (an encoder read whole states its own: flux's T5 and CLIP)
+        // (every encoder read whole states its own: flux's T5 and CLIP)
         assert_eq!(
-            picture_prompts(Some(vec![512, 77]), Some(None), 4096),
+            picture_prompts(Some(vec![512, 77]), None, 4096),
             Some(vec![512, 77])
+        );
+        // (one keeping kv beside one read whole: hunyuan_video's Llama,
+        // stating no length, beside its CLIP's 77)
+        assert_eq!(
+            picture_prompts(Some(vec![77]), Some(None), 4096),
+            Some(vec![77, 4096])
         );
         // (no text rides: a chat reading pictures in its own sequence)
         assert_eq!(picture_prompts(None, None, 4096), None);
@@ -4245,6 +4320,141 @@ mod main_seat_tests {
         };
         assert_eq!(text("z_image-bf16-kv-bf16"), Some(None));
         assert_eq!(text("qwen3_vl-bf16-kv-bf16"), None);
+    }
+
+    /// A picture's whole lane is its largest picture's patches and the text
+    /// its denoiser reads beside them. Where a text encoder keeps kv, that
+    /// text is no less than the longest prompt its driver admits (its
+    /// meta's `text.max_tokens`, padded out as it pads, no longer than the
+    /// context; the context where it cuts nowhere): z_image's prompt, read
+    /// only in its denoiser's fire, states no most, so the lane counts the
+    /// 4096 rows of the context beside 2048²'s 16384 patches, past the 512
+    /// its driver admits, and its top is a rung of at least 20480, where one
+    /// of 16384 a prompt of 32 rows overran. Where every text encoder is
+    /// read whole (flux, sd35, wan2), the lane is counted as before, to the
+    /// row. A program whose latents state no most (flux3's) has no whole
+    /// lane to seat.
+    #[test]
+    fn a_pictures_whole_lane_holds_the_longest_prompt_its_driver_admits() {
+        use super::{LANE_SCALE, VoxelClass, clip_floor, denoiser_text, lane_text, lane_tokens};
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let context = 4096u32;
+        // the longest prompt the driver admits, as its meta states it: its
+        // `text`'s cut, padded out; or, where its prompts are `conditions`
+        // (each encoding cut or padded to its `tokens`), the most rows any
+        // of them writes, a pooled encoding's one
+        let admitted = |meta: &str| -> u64 {
+            let meta: serde_json::Value = serde_json::from_str(meta).expect("meta reads");
+            let conditions = meta["conditions"].as_array().map(|conditions| {
+                (conditions.iter())
+                    .flat_map(|condition| condition["blocks"].as_array().into_iter().flatten())
+                    .map(|block| {
+                        (block.as_array().into_iter().flatten())
+                            .map(|encoding| match encoding["rows"].as_str() {
+                                Some("end") => 1,
+                                _ => encoding["tokens"].as_u64().unwrap_or(0),
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            });
+            let text = &meta["text"];
+            let most = (text["max_tokens"].as_u64())
+                .or(conditions)
+                .unwrap_or(u64::from(context));
+            let multiple = text["pad"]["multiple"].as_u64().unwrap_or(1).max(1);
+            most.div_ceil(multiple)
+                .saturating_mul(multiple)
+                .min(u64::from(context))
+        };
+        let lanes = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(65536), None, 4)?;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
+                    .with_voxels(ladder.clone());
+                let plan = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .ok()?;
+                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                let text = denoiser_text(&trace, &plan, &classes);
+                let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                let fitted: Vec<VoxelClass> = (classes.classes.iter().enumerate())
+                    .filter(|(_, class)| class.voxel_rows.is_some())
+                    .map(|(class, _)| {
+                        let growth = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+                        let stated = needs.iter().find(|need| need.class == class);
+                        let need = stated.and_then(|need| need.need);
+                        VoxelClass {
+                            class,
+                            growth,
+                            floor: clip_floor(ladder.max_clips, growth, need.is_some()),
+                            need,
+                            input: stated.map_or_else(String::new, |need| need.input.clone()),
+                            read: stated.map_or_else(Vec::new, |need| {
+                                need.read.iter().map(|&id| id as usize).collect()
+                            }),
+                        }
+                    })
+                    .collect();
+                let lengths: Vec<u32> = (classes.classes.iter())
+                    .filter(|class| class.voxel_rows.is_none())
+                    .filter_map(|class| class.whole)
+                    .map(|whole| whole.positions.map_or(context, |rows| rows.min(context)))
+                    .collect();
+                let lengths = (!lengths.is_empty()).then_some(lengths);
+                let passes = super::whole_passes(&trace, &plan, &classes);
+                let patches = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
+                let rides = lane_text(lengths.as_deref(), &passes, text, context);
+                let before = super::riding_rows(lengths.as_deref(), &passes);
+                let prompts = super::picture_prompts(lengths.clone(), text, context);
+                Some((
+                    row.name.clone(),
+                    (patches, rides, admitted(&row.meta())),
+                    (text.is_some(), before, prompts == lengths),
+                ))
+            },
+        );
+        type Lane = (String, (u64, u64, u64), (bool, u64, bool));
+        let lanes: Vec<Lane> = lanes.into_iter().flatten().collect();
+        let row = |name: &str| {
+            (lanes.iter())
+                .find(|(at, ..)| at.starts_with(&format!("{name}-")))
+                .unwrap_or_else(|| panic!("no `{name}` among {lanes:?}"))
+        };
+        let of = |name: &str| row(name).1;
+        // every text encoder read whole: the lane and the bar as before
+        for name in ["flux", "sd35", "wan2"] {
+            let (_, (_, rides, _), (kv, before, same)) = row(name);
+            assert!(!kv && *rides == *before && *same, "{name}: {:?}", row(name));
+        }
+        // z_image: 2048² is 128² patches; its prompt states no most (the
+        // context), its driver admits 512
+        assert_eq!(of("z_image"), (16384, 4096, 512));
+        let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
+        let needed = |lane: u64| {
+            (rungs.iter())
+                .find(|&&rung| u64::from(rung) >= lane)
+                .copied()
+        };
+        assert_eq!(needed(16384 + 512), Some(32768));
+        for name in ["flux2", "krea2", "qwen_image", "z_image"] {
+            assert!(of(name).0 > 0 && row(name).2.0, "{name}: {:?}", row(name));
+        }
+        // every whole lane beside a text encoder keeping kv counts at least
+        // the longest prompt its driver admits
+        for (name, (patches, rides, admitted), (kv, ..)) in &lanes {
+            assert!(
+                !*kv || *patches == 0 || rides >= admitted,
+                "{name}: {patches} patches, {rides} text rows counted, {admitted} admitted"
+            );
+        }
     }
 
     /// A search asking several points a round finds what the bisection it

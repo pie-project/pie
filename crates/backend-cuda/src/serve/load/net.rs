@@ -274,14 +274,19 @@ pub(super) fn pages_bar(
 /// deployment seats of it (`seated`, `(input, stated, seated)`) or else
 /// states (a release reading no more loses nothing under either fit). A
 /// class reading a tiled input carries what the lane's share seats of it,
-/// whatever one fire's rows (a lane is read a tile a fire).
+/// whatever one fire's rows (a lane is read a tile a fire). A class
+/// attending patches shares its fire with the `text` rows its lane's
+/// prompt takes beside them ([`super::lane_text`]), so it carries what the
+/// top leaves past those.
 pub(super) fn lane_carries(
     classes: &[super::VoxelClass],
     rows: &[u32],
     top: u32,
     inputs: &[GuestInput],
     seated: &[(usize, RowCount, RowCount)],
+    text: u64,
 ) -> Vec<(usize, String, u64)> {
+    let patches = u64::from(top).saturating_sub(text);
     classes
         .iter()
         .map(|class| {
@@ -303,7 +308,7 @@ pub(super) fn lane_carries(
                 carries = carries.min(rows * u64::from(d) / u64::from(n.max(1)));
             }
             if let Some(VoxelNeed::PerToken(n, d)) = class.need {
-                carries = carries.min(u64::from(top) * u64::from(n) / u64::from(d.max(1)));
+                carries = carries.min(patches * u64::from(n) / u64::from(d.max(1)));
             }
             (class.class, class.input.clone(), carries)
         })
@@ -315,16 +320,18 @@ pub(super) fn lane_carries(
 /// its seats to its drivers, so they refuse a larger request by name with
 /// the size that serves): the least any class reading it carries at
 /// main's `rows` (by class) over its growth, a class attending patches no
-/// more than the `top`'s tokens. Main reads a tiled input whole, so its
-/// own limit is what its rows hold, a tile no wider. Only downwards: an
-/// input main carries whole, or stating an exact count, is left as it
-/// states.
+/// more than the `top`'s tokens past its prompt's `text` rows. Main reads a
+/// tiled input whole, so its own limit is what its rows hold, a tile no
+/// wider. Only downwards: an input main carries whole, or stating an exact
+/// count, is left as it states.
 pub(super) fn main_seated(
     classes: &[super::VoxelClass],
     rows: &[u32],
     top: u32,
     inputs: &[GuestInput],
+    text: u64,
 ) -> Vec<(usize, RowCount, RowCount)> {
+    let patches = u64::from(top).saturating_sub(text);
     (inputs.iter().enumerate())
         .filter_map(|(id, input)| {
             let stated = input.rows?;
@@ -337,7 +344,7 @@ pub(super) fn main_seated(
                     let carried = rows * u64::from(d) / u64::from(n.max(1));
                     match class.need {
                         Some(VoxelNeed::PerToken(n, d)) => {
-                            carried.min(u64::from(top) * u64::from(n) / u64::from(d.max(1)))
+                            carried.min(patches * u64::from(n) / u64::from(d.max(1)))
                         }
                         _ => carried,
                     }
@@ -506,9 +513,9 @@ mod tests {
             class(1, Some(VoxelNeed::PerLane(1 << 20)), vec![0]),
         ];
         // main: every class at R = 65536 rows beside a 128-token top
-        let main_lanes = lane_carries(&classes, &[65536, 65536], 128, &inputs, &[]);
+        let main_lanes = lane_carries(&classes, &[65536, 65536], 128, &inputs, &[], 0);
         // ours: the patch class wide, the inner class narrower than R
-        let own_lanes = lane_carries(&classes, &[65536, 14476 * 2], 9742, &inputs, &[]);
+        let own_lanes = lane_carries(&classes, &[65536, 14476 * 2], 9742, &inputs, &[], 0);
         assert!(
             own_lanes[1].2 < main_lanes[1].2,
             "{own_lanes:?} {main_lanes:?}"
@@ -577,7 +584,13 @@ mod tests {
             grown(3, (1, 1), VoxelNeed::PerLane(512), vec![2, 3]),
             grown(4, (1, 1), VoxelNeed::PerLane(4096), vec![4]),
         ];
-        let seated = super::main_seated(&classes, &[3656, 65536, 16384, 1024, 1000], 4096, &inputs);
+        let seated = super::main_seated(
+            &classes,
+            &[3656, 65536, 16384, 1024, 1000],
+            4096,
+            &inputs,
+            0,
+        );
         assert_eq!(
             seated,
             vec![
@@ -601,7 +614,13 @@ mod tests {
             ]
         );
         // the top's tokens bound a patch class's input below its rows
-        let seated = super::main_seated(&classes, &[65536, 65536, 16384, 1024, 4096], 512, &inputs);
+        let seated = super::main_seated(
+            &classes,
+            &[65536, 65536, 16384, 1024, 4096],
+            512,
+            &inputs,
+            0,
+        );
         assert_eq!(seated[0], (0, inputs[0].rows.unwrap(), RowCount::Most(512)));
     }
 
@@ -1183,7 +1202,7 @@ mod tests {
         ];
         let rows = [4096, 4096, 8192, 1000];
         let carried = |seated: &[(usize, RowCount, RowCount)]| -> Vec<u64> {
-            lane_carries(&classes, &rows, 512, &inputs, seated)
+            lane_carries(&classes, &rows, 512, &inputs, seated, 0)
                 .into_iter()
                 .map(|(.., carries)| carries)
                 .collect()

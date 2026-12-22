@@ -104,6 +104,7 @@ ztensor = { workspace = true }
 ztensor-compat = { workspace = true }
 tempfile = "3"
 half = "2"
+serde_json = "1"
 backend-cpu = { path = "../backend-cpu" }
 
 [lints]

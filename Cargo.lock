@@ -370,6 +370,7 @@ dependencies = [
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
+ "serde_json",
  "state",
  "tempfile",
  "toml",
