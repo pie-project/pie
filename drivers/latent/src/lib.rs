@@ -963,7 +963,7 @@ async fn generate(
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
-            let picture = decode_tiled(
+            let mut picture = decode_tiled(
                 &pipe,
                 &tiling,
                 x,
@@ -973,6 +973,10 @@ async fn generate(
                 &mut trace,
             )
             .await?;
+            // (tiled as whole, an edit naming no size answers its window)
+            if let Some((left, top, w, h)) = window {
+                picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
+            }
             pngs.push(picture.encode(ImageFormat::Png)?.bytes());
             continue;
         }
