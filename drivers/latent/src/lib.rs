@@ -347,6 +347,109 @@ fn picture_size(req: &images::ImageRequest, stated: Sampling) -> (u32, u32) {
     }
 }
 
+/// The most `k`, fewer than `asked`, that `fits`, as what `k` sizes grows
+/// with it: bisected, a check a halving; `None` where not even `0` fits.
+fn most_below(
+    asked: u32,
+    mut fits: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<u32>, Failed> {
+    if asked == 0 || !fits(0)? {
+        return Ok(None);
+    }
+    // `lo` fits, `hi` does not.
+    let (mut lo, mut hi) = (0, asked);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
+}
+
+/// The latents `(width, height)` of a picture in the shape of `latents`,
+/// `long` along its longer side: the other scaled as it, rounded down, at
+/// least one (`latents` itself at its own longer side).
+fn in_shape((w, h): (u32, u32), long: u32) -> (u32, u32) {
+    let scaled = |side: u32, of: u32| {
+        u32::try_from(u64::from(long) * u64::from(side) / u64::from(of.max(1)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    };
+    if w >= h {
+        (long, scaled(h, w))
+    } else {
+        (scaled(w, h), long)
+    }
+}
+
+/// The largest picture in the shape of `latents` (its width and height in
+/// latents, which `refusal` refuses) that `refusal` (a picture of those
+/// latents: the checks that admit it, `None` where it is drawn) admits, its
+/// longer side bisected; `None` where not even the smallest, one latent
+/// along its longer side, is.
+fn largest_in_shape(
+    latents: (u32, u32),
+    mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Option<(u32, u32)>, Failed> {
+    let long = latents.0.max(latents.1);
+    let most = most_below(long.saturating_sub(1), |k| {
+        Ok(refusal(in_shape(latents, k + 1))?.is_none())
+    })?;
+    Ok(most.map(|k| in_shape(latents, k + 1)))
+}
+
+/// `latents` as pixels, `sc` a latent: `WIDTHxHEIGHT`.
+fn pixels(sc: u32, (w, h): (u32, u32)) -> String {
+    format!("{}x{}", w * sc, h * sc)
+}
+
+/// What a deployment that draws not even the smallest size answers with:
+/// no `size` would, more memory would.
+const MORE_MEMORY: &str =
+    "more memory would ([engine.memory] budget_device, or a larger card), not a smaller `size`";
+
+/// The refusal of a picture asked at `asked` pixels (`default`: the size a
+/// request naming no `size` gets, its release's or its first picture's), drawn at `latents` (its width and
+/// height, `sc` pixels a latent), where `refusal` ([`largest_in_shape`])
+/// refuses it: the largest size in its shape that is drawn, in pixels, a
+/// multiple of `sc`; else, where not even the smallest is, that no size is.
+fn size_refusal(
+    sc: u32,
+    asked: (u32, u32),
+    default: bool,
+    latents: (u32, u32),
+    mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    let Some(refused) = refusal(latents)? else {
+        return Ok(None);
+    };
+    let (width, height) = asked;
+    let asked = if default {
+        format!("this request names no `size`, and gets {width}x{height}")
+    } else {
+        format!("{width}x{height} was asked")
+    };
+    let message = match largest_in_shape(latents, refusal)? {
+        Some(most) => {
+            let most = pixels(sc, most);
+            format!(
+                "this deployment draws at most {most} in this shape; {asked}: ask for a `size` \
+                 of at most {most}"
+            )
+        }
+        None => format!(
+            "this deployment serves no picture of this model, not even {} ({}); {asked}: \
+             {MORE_MEMORY}",
+            pixels(sc, in_shape(latents, 1)),
+            refused.message()
+        ),
+    };
+    Ok(Some(ApiError::openai(message, Some("size"))))
+}
+
 async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
@@ -495,6 +598,7 @@ async fn generate(
         Some(first) if !req.sized => (first.width(), first.height()),
         _ => (req.width, req.height),
     };
+    let asked = (width, height);
     let width = (width / sc).max(1) * sc;
     let height = (height / sc).max(1) * sc;
     let (lh, lw) = (height / sc, width / sc);
@@ -510,9 +614,9 @@ async fn generate(
     let context = lane("denoise", "context")?;
     let vae = lane("vae.decode", "latents")?;
     // A size past the latents a reading reads a lane is the request's to
-    // fix: a 400 naming both. The bound is what this deployment seats
-    // (its input's `most`); where the meta states the release's largest
-    // picture, its latents and source are named beside it.
+    // fix. The bound is what this deployment seats (its input's `most`);
+    // where the meta states the release's largest picture, its latents and
+    // source are named beside it ([`images::voxels_fit`]).
     let meta = inferlet::meta::meta_value()?;
     let release = (meta
         .pointer("/largest/pixels")
@@ -534,6 +638,7 @@ async fn generate(
     // it seats a tile a fire, so only its denoiser bounds the picture.
     let tiling = tile::Tiling::stated(&meta, sc)?;
     let mut one_fire = None;
+    let mut bounds = Vec::new();
     for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
         for input in decl.inputs.iter().filter(|i| i.name == "latents") {
             if let Some(model::RowCount::Most(most)) = input.rows {
@@ -543,7 +648,7 @@ async fn generate(
                         continue;
                     }
                 }
-                images::voxels_fit(reading, n, most, release)?;
+                bounds.push((reading, most));
             }
         }
     }
@@ -653,6 +758,48 @@ async fn generate(
             .flat_map(|s| &s.decl.inputs)
             .map(|i| i.name.clone())
             .collect();
+    }
+    // A picture larger than this deployment draws is the request's to fix:
+    // a 400 naming the largest size in its shape that it does draw, found by
+    // the checks that admit it (the latents each reading seats, and the
+    // loop's refusal of its fires' rows, [`sampler::refusal`]) for each size
+    // tried; or, where none is, that no size would and more memory would.
+    let mut readings: Vec<String> = (0..sched.steps()).map(|i| sched.reading(i)).collect();
+    readings.dedup();
+    let shape = |streams: &mut [sampler::Stream], lat: [u32; 4]| {
+        for sample in streams.iter_mut().filter_map(|s| s.sample.as_mut()) {
+            sample.shape = sampler::Shape::Clip(lat);
+        }
+    };
+    let refusal = size_refusal(sc, asked, !req.sized, (lw, lh), |(w, h)| {
+        for &(reading, most) in &bounds {
+            if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
+                return Ok(Some(refused));
+            }
+        }
+        shape(&mut streams, [1, h, w, c]);
+        let d = sampler::Denoise {
+            streams: &streams,
+            made: &made,
+            items: req.n,
+            seed: req.seed,
+            sched: &sched,
+            cells: w * h,
+            guidance,
+            cfg,
+            constants: Vec::new(),
+            zeroed: Vec::new(),
+        };
+        for reading in &readings {
+            if let Some(refused) = sampler::refusal(&d, reading)? {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(None)
+    })?;
+    shape(&mut streams, lat);
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
     }
     let denoised = sampler::denoise(
         &pipe,
@@ -890,6 +1037,58 @@ mod tests {
         );
         assert!(of(serde_json::json!({"size": 512})).is_err());
         assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
+    }
+
+    #[test]
+    fn a_picture_too_large_names_the_largest_size_drawn_in_its_shape_in_pixels() {
+        // 8 pixels a latent; a denoiser seating 9216 latents a picture, and
+        // a fire carrying `fire` rows (a picture's latents beside 77
+        // context rows, twice under guidance).
+        let check = |asked: (u32, u32), fire: u32| {
+            let mut probes = 0;
+            let refusal = size_refusal(8, asked, false, (asked.0 / 8, asked.1 / 8), |(w, h)| {
+                probes += 1;
+                Ok(images::voxels_fit("denoise", w * h, 9216, None)
+                    .and_then(|()| images::rows_fit(2 * (w * h + 77), w * h + 77, fire, 0))
+                    .err())
+            });
+            (refusal.ok().flatten(), probes)
+        };
+        let message = |refusal: Option<ApiError>| {
+            let refusal = refusal.expect("a refusal");
+            assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+            refusal.message().to_owned()
+        };
+        // Fits: no refusal, one check.
+        assert_eq!(
+            check((1024, 576), 65536).0.map(|r| r.message().to_owned()),
+            None
+        );
+        // Fits smaller in 16:9: 1024x576 (128x72 latents, 9216) is drawn,
+        // 129x72 (9288) is past the seat; named in pixels, a handful of
+        // checks.
+        let (refusal, probes) = check((2048, 1152), 65536);
+        let said = message(refusal);
+        assert!(
+            said.contains("draws at most 1024x576 in this shape; 2048x1152 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("latents"), "{said}");
+        assert!(probes <= 10, "{probes} checks");
+        // The same where a fire's rows bound it: 2*(w*h+77) <= 10000 at
+        // 94x52 (4888 latents), not at 95x53.
+        let said = message(check((2048, 1152), 10_000).0);
+        assert!(said.contains("at most 752x416 in this shape"), "{said}");
+        // Fits none: not even one latent's picture; memory would.
+        let said = message(check((2048, 1152), 100).0);
+        for figure in [
+            "serves no picture",
+            "8x8",
+            "budget_device",
+            "not a smaller `size`",
+        ] {
+            assert!(said.contains(figure), "{said}");
+        }
     }
 
     #[test]

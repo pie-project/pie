@@ -236,13 +236,13 @@ pub fn steps_required() -> ApiError {
 /// this deployment carries (`max`, `model.max-pass-rows()`), or more in one
 /// lane than a lane's seat holds (`seat`, `model.max-sequence-tokens()`; 0:
 /// unbounded), naming the figures: a request too large for the deployment,
-/// not a server fault.
+/// not a server fault. (Its driver names the size that is drawn.)
 pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiError> {
     if total > max {
         return Err(invalid(
             format!(
                 "this `size` denoises {total} rows in one pass; this deployment carries at \
-                 most {max}: ask for a smaller `size`"
+                 most {max}"
             ),
             "size",
         ));
@@ -251,7 +251,7 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
         return Err(invalid(
             format!(
                 "this `size` denoises {widest} rows in one picture; a sequence of this \
-                 deployment holds at most {seat}: ask for a smaller `size`"
+                 deployment holds at most {seat}"
             ),
             "size",
         ));
@@ -261,7 +261,8 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
 
 /// A 400 for a size whose `voxels` latents a lane are past the `most` the
 /// model's `reading` reads a lane (its `latents` input's `most(n)`), naming
-/// both: a request too large for the model, not a server fault. `release`
+/// both: a request too large for the model, not a server fault (its driver
+/// names the size that is drawn). `release`
 /// is the largest picture its release documents, where its meta states it:
 /// its latents, its pixels, and the source stating them.
 pub fn voxels_fit(
@@ -289,7 +290,7 @@ pub fn voxels_fit(
         None => format!("this model's `{reading}` reads at most {most}"),
     };
     Err(invalid(
-        format!("this `size` is {voxels} latents a picture; {bound}: ask for a smaller `size`"),
+        format!("this `size` is {voxels} latents a picture; {bound}"),
         "size",
     ))
 }
