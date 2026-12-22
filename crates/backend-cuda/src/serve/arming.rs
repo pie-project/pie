@@ -1209,12 +1209,15 @@ impl Shell {
                 // its room is what the device holds free, and a body given
                 // back frees its bytes for the next capture though the device
                 // does not show them free again (the driver keeps what it
-                // backed), so they count beside it. Short where that has no
-                // room for a body at the price the held ones set, or where
-                // the allowance net of what is held is spent.
+                // backed), so they count beside it. The driver's floor is
+                // none of that room: what it allocates after arming (a
+                // guest program's modules) comes out of it. Short where that
+                // has no room for a body at the price the held ones set, or
+                // where the allowance net of what is held is spent.
                 let spent = self.cache.body_stats();
                 let free = crate::device::free_bytes()
                     .unwrap_or(u64::MAX)
+                    .saturating_sub(crate::device::elastic::safety_floor_bytes())
                     .saturating_add(st.freed);
                 let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
                 let short = (!st.from_record && free < price)
