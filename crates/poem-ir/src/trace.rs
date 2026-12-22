@@ -563,6 +563,27 @@ pub enum RowCount {
         rows: u32,
         patches: Option<u32>,
     },
+    /// A voxel input's clips, a fire of it reading at most `most` voxels a
+    /// lane: the program states the largest clip a lane of it reads, a
+    /// deployment what one fire of it seats (at least `tile`). A clip past
+    /// what one fire seats is read in tiles of at most `tile` voxels, a fire
+    /// each, whose outputs the driver blends as the model's meta states.
+    Tiled {
+        most: u32,
+        tile: u32,
+    },
+}
+
+impl RowCount {
+    /// The most voxels a fire of a lane reads, where the input states it
+    /// (`most(n)`, and a tiled input's one-fire bound).
+    #[must_use]
+    pub fn most(self) -> Option<u32> {
+        match self {
+            RowCount::Most(n) | RowCount::Tiled { most: n, .. } => Some(n),
+            _ => None,
+        }
+    }
 }
 
 /// `readers` are the lane words, under `mask`, whose class reads the input.

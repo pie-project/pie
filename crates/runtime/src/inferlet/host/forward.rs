@@ -86,7 +86,12 @@ pub(crate) fn validate_input_channel(
                 input.rows
             ))
         }
-        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Most(n)) if *rows > n) => {
+        (poem_ir::InputAxis::Row, [rows, _])
+            if input
+                .rows
+                .and_then(poem_ir::RowCount::most)
+                .is_some_and(|n| *rows > n) =>
+        {
             Err(format!(
                 "[{}] input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
                 ::engine::REQUEST_REFUSED,
@@ -117,8 +122,8 @@ fn within_most(
     clip: [u32; 3],
 ) -> Result<(Option<u32>, Option<[u32; 3]>), String> {
     let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
-    match input.rows {
-        Some(poem_ir::RowCount::Most(n)) if voxels > u64::from(n) => Err(format!(
+    match input.rows.and_then(poem_ir::RowCount::most) {
+        Some(n) if voxels > u64::from(n) => Err(format!(
             "[{}] input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, \
              holds {voxels}",
             ::engine::REQUEST_REFUSED,
@@ -235,10 +240,10 @@ fn lane_count(
 /// The rows a lane of `patches` patches carries under its voxel input's
 /// `stated` count, or what the input reads that the patches break.
 fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
-    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus};
+    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus, Tiled};
     match stated {
         // (the clip's voxels were held to it as it was bound)
-        None | Some(Most(_)) => Ok(patches),
+        None | Some(Most(_) | Tiled { .. }) => Ok(patches),
         Some(Exact(n)) if patches == n => Ok(n),
         Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
         Some(Multiple(n)) => patches

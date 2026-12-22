@@ -46,7 +46,11 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
         rows: input.rows.map(|rows| match rows {
             poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
             poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
-            poem_ir::RowCount::Most(n) => RowCount::Most(n),
+            // A tiled input's driver reads what one fire of it seats; its
+            // tiles are the model's meta's.
+            poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
+                RowCount::Most(n)
+            }
             poem_ir::RowCount::PatchesPlus { rows, patches } => {
                 RowCount::PatchesPlus(pie::inferlet::model::RowsPastPatches { rows, patches })
             }
