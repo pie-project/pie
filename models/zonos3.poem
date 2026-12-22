@@ -374,7 +374,7 @@ def zonos3(c):
     return program(
         s,
         forward,
-        parts = {"audio": "audio_in", "codec": "codec"},
+        parts = {"audio": "audio_in", "codec": ["codec", "host"]},
         precisions = precisions,
         meta = meta,
     )
@@ -434,6 +434,8 @@ def speech_meta(c):
             "resample": {"from": 44160, "to": 44100, "zeros": 16, "rolloff": 0.99},
             "headroom_db": 3.0,
             "limit_db": -1.0,
+            # The one form of the release that holds the codec.
+            "release": "Zyphra/ZONOS3-Mini-hf",
         },
     }
 
