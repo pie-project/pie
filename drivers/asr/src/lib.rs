@@ -175,11 +175,21 @@ async fn answer(
     if ask.stream {
         let mut sse =
             Response::sse().map_err(|_| ApiError::openai_server("the host opens no stream"))?;
-        let hearing = hear(true, &mut |piece| {
+        let heard = hear(true, &mut |piece| {
             sse.send_json(None, &format::delta(piece));
         })
-        .await
-        .map_err(ApiError::openai_server)?;
+        .await;
+        // Failed once open: its status is out, so the stream ends with the
+        // error's event ([`format::failed`]), never a whole answer.
+        let hearing = match heard {
+            Ok(hearing) => hearing,
+            Err(why) => {
+                let error = ApiError::openai_server(why);
+                eprintln!("a streamed transcript failed: {}", error.message());
+                sse.send_json(None, &format::failed(&error));
+                return Ok(sse.finish());
+            }
+        };
         said_cut(&hearing.cuts);
         match (hearing.live, hearing.cuts.first()) {
             (true, Some(cut)) => sse.send_json(None, &format::cut_short(cut.tokens)),
