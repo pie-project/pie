@@ -335,6 +335,8 @@ pub struct ServerConfig {
     /// Whether a client may write new weights over the served model's (`reload_weights`).
     #[serde(default)]
     pub allow_weight_reload: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_file: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -346,6 +348,7 @@ impl Default for ServerConfig {
             max_upload: default_max_upload(),
             allow_upload: true,
             allow_weight_reload: false,
+            auth_token_file: None,
         }
     }
 }

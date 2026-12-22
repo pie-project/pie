@@ -42,6 +42,7 @@ fn start_cluster_infra() -> (SocketAddr, SocketAddr, SocketAddr, mpsc::Sender<()
                 listen: gw_http_addr,
                 worker_listen: gw_worker_addr,
                 controller: ctrl_addr.to_string(),
+                auth_token_file: None,
             })
             .await
             .expect("start gateway");
