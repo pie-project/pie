@@ -43,6 +43,8 @@ fn a_latent_model_s_voxel_rows_fit_the_host_or_are_refused() {
         "the refusal names the model and its voxels: {why}"
     );
 
-    let why = fit(4 << 30, Some(fitted.saturating_mul(64))).expect_err("a ceiling past the room");
+    // A ceiling no 4 GiB holds, not a multiple of `fitted`: what is fitted
+    // follows the memory the host had free at that moment.
+    let why = fit(4 << 30, Some(1 << 28)).expect_err("a ceiling past the room");
     assert!(why.contains("voxel rows as stated"), "{why}");
 }

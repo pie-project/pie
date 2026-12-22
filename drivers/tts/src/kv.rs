@@ -105,6 +105,105 @@ impl Kv {
     }
 }
 
+/// The rows a codec-frame model reads: each its token and the rows of the
+/// code table it sums, one a book, `weights` what each counts for; `scale`
+/// what its token does, for a model that scales it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rows {
+    books: usize,
+    tokens: Vec<i32>,
+    scale: Vec<f32>,
+    codes: Vec<i32>,
+    weights: Vec<f32>,
+}
+
+impl Rows {
+    #[must_use]
+    pub const fn new(books: usize) -> Rows {
+        Rows {
+            books,
+            tokens: Vec::new(),
+            scale: Vec::new(),
+            codes: Vec::new(),
+            weights: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// A row a token, which sums no code.
+    pub fn words(&mut self, tokens: &[u32]) {
+        for &token in tokens {
+            self.tokens.push(token as i32);
+            self.scale.push(1.0);
+            self.codes.extend(vec![0; self.books]);
+            self.weights.extend(vec![0.0; self.books]);
+        }
+    }
+
+    /// A row a frame of `codes` (a code a book, a book's rows of the table
+    /// `stride` past the last one's), each beside `token`.
+    pub fn frames(&mut self, codes: &[u32], stride: u32, token: u32) {
+        for row in codes.chunks(self.books) {
+            self.tokens.push(token as i32);
+            self.scale.push(1.0);
+            self.weights.extend(vec![1.0; self.books]);
+            self.codes.extend(
+                (row.iter().enumerate()).map(|(book, &code)| (book as u32 * stride + code) as i32),
+            );
+        }
+    }
+
+    /// A row that is the code table's `row` alone, `token` counting nothing.
+    pub fn stands(&mut self, row: u32, token: u32) {
+        self.tokens.push(token as i32);
+        self.scale.push(0.0);
+        self.weights.push(1.0);
+        self.weights.extend(vec![0.0; self.books - 1]);
+        self.codes.push(row as i32);
+        self.codes.extend(vec![0; self.books - 1]);
+    }
+}
+
+impl Kv {
+    /// A pass over `rows` at rows `from..` of this KV, the last read out:
+    /// their codes and weights, the tokens' scale where the lane takes one
+    /// (`embed_scale`), and nothing said of whatever else it takes.
+    pub fn read(&mut self, rows: &Rows, from: u32) -> Result<ForwardPass> {
+        let n = rows.len() as u32;
+        self.grow(from + n)?;
+        let mut inputs = Vec::new();
+        for input in &self.lane.decl.inputs {
+            let name = input.name.as_str();
+            let of = [n, input.width];
+            let held = match name {
+                "codes" => Channel::from_shaped(of, rows.codes.as_slice()),
+                "code_weights" => Channel::from_shaped(of, rows.weights.as_slice()),
+                "embed_scale" => Channel::from_shaped(of, rows.scale.as_slice()),
+                _ => Channel::from_shaped(of, vec![0f32; (n * input.width) as usize].as_slice()),
+            };
+            inputs.push((name, held));
+        }
+        let inputs: Vec<_> = inputs.iter().map(|(name, held)| (*name, held)).collect();
+        self.pass_of(
+            &self.lane,
+            &Channel::from(rows.tokens.clone()),
+            n,
+            from,
+            &inputs,
+            &Channel::from([n - 1]),
+        )
+    }
+}
+
 /// A fire's readout, every row of it.
 pub struct Fired {
     out: Channel,
@@ -118,17 +217,50 @@ impl Fired {
 
 /// The rows `lane` reads out for `codes`, one a code.
 pub async fn embed(lane: &Lane, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
-    let width = lane.width("hidden")?;
-    let n = codes.len() as u32;
+    looked_up(lane, "hidden", codes.iter().map(|&c| c as i32), pipe).await
+}
+
+/// The `rows` of a table `lane` reads out as `output`.
+pub async fn table(
+    lane: &Lane,
+    output: &'static str,
+    rows: std::ops::Range<u32>,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    looked_up(lane, output, rows.map(|r| r as i32), pipe).await
+}
+
+async fn looked_up(
+    lane: &Lane,
+    output: &'static str,
+    tokens: impl ExactSizeIterator<Item = i32>,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    let width = lane.width(output)?;
+    let n = tokens.len() as u32;
     let pass = lane.pass()?;
-    pass.embed(
-        &Channel::from_iter(codes.iter().map(|&t| t as i32)),
-        &Channel::from([0u32, n]),
-    )?;
+    pass.embed(&Channel::from_iter(tokens), &Channel::from([0u32, n]))?;
     pass.readout(&Channel::from_iter(0..n))?;
     let out = Channel::new([n, width], dtype::f32);
-    pass.epilogue(move || out.put(reshape(intrinsics::output(0, "hidden"), [n, width])));
+    pass.epilogue(move || out.put(reshape(intrinsics::output(0, output), [n, width])));
     pass.submit(pipe)
         .with_context(|| format!("the `{}` fire", lane.reading))?;
     out.take_host::<Vec<f32>>().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_sums_its_books_rows_of_the_code_table() {
+        let mut rows = Rows::new(3);
+        rows.words(&[7]);
+        rows.frames(&[1, 2, 3], 10, 5);
+        rows.stands(42, 5);
+        assert_eq!(rows.tokens, [7, 5, 5]);
+        assert_eq!(rows.scale, [1.0, 1.0, 0.0]);
+        assert_eq!(rows.codes, [0, 0, 0, 1, 12, 23, 42, 0, 0]);
+        assert_eq!(rows.weights, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+    }
 }

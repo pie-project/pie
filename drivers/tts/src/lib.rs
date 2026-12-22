@@ -27,6 +27,10 @@
 //! `reference` ([`voiced::Meta`]) speaks by a flow-matching decoder in a
 //! reference voice the route states ([`voiced`]), its audio answered whole.
 //!
+//! A model whose meta states `delayed` draws a row of every book's codes at
+//! once ([`delayed`]) and decodes them by its codec's stages ([`codec`]), in
+//! a voice its checkpoint holds.
+//!
 //! A model whose meta states `durations` is spoken whole instead, by the
 //! non-autoregressive path [`durations`] reads: its `input` the phonemes
 //! the model reads (the release's G2P is the client's), its voices its
@@ -54,6 +58,8 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod codec;
+pub mod delayed;
 pub mod depth;
 pub mod durations;
 pub mod encode;
@@ -299,6 +305,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
         return speak_unmasked(&ask, &args, &program).await;
     }
+    let delayed = delayed::Meta::of(&stated).map_err(unread)?;
     let seed = seed(&ask);
     let headers = headers(&ask, seed);
     // Whether speech was cut, once it stops: the stream's headers say so
@@ -330,7 +337,46 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         inferlet::model::max_pass_rows() as usize,
         inferlet::model::max_sequence_tokens() as usize,
     );
-    let rate = if latent::Meta::states(&stated) {
+    let rate = if let Some(meta) = &delayed {
+        // Told no language: the text's own is what it speaks.
+        let reference = voice(&ask.voice, &args, meta)?;
+        language(&ask, meta)?;
+        let own = meta.sampling;
+        let by = sampling(
+            &args,
+            Sampling {
+                temperature: own.temperature,
+                top_k: own.top_k as u32,
+                top_p: own.top_p,
+                repetition_penalty: own.repetition_penalty,
+            },
+        )?;
+        let by = sample::CodeSampling {
+            temperature: by.temperature,
+            top_k: by.top_k as usize,
+            repetition_penalty: by.repetition_penalty,
+            ..own
+        };
+        let program = delayed::Talker::bind(meta).map_err(unread)?;
+        let prompt = program
+            .prompt(&ask.input, *reference)
+            .await
+            .map_err(ApiError::openai_server)?;
+        let most = max_frames(&args, meta.max_frames);
+        let most = fits(prompt.rows(), most, limits.0, limits.1)?;
+        program
+            .speak(
+                prompt,
+                most,
+                by,
+                seed,
+                &mut |spoken| stopped.set(cut(spoken, most)),
+                &mut |piece| sink(meta.rate, piece),
+            )
+            .await
+            .map_err(ApiError::openai_server)?;
+        meta.rate
+    } else if latent::Meta::states(&stated) {
         // Continuous latents: one voice, the language the model finds.
         let meta = latent::Meta::of(&stated).map_err(unread)?;
         let voice = latent::Voice::bind(&meta).map_err(unread)?;
@@ -488,7 +534,7 @@ async fn speak_flow(
         ));
     }
     let own = flow.meta.speech.sampling;
-    let by = flow::CodeSampling {
+    let by = sample::CodeSampling {
         temperature: args.temperature.unwrap_or(own.temperature),
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
         ..own
