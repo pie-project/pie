@@ -2763,11 +2763,23 @@ impl Shell {
                          (name, stream): {strays:x?}; streams {streams:x?}"
                     );
                 }
+                let walked_slabs = placed.clone();
                 let laid = placed_at_ledger(placed, &slabs, &streams);
+                // (a slab its kernel runs in pieces of is laid at its count,
+                // short of what the walk's fires asked: the only slab laid
+                // below its walk)
+                let in_pieces: usize = (walked_slabs.iter().zip(&laid))
+                    .filter(|((key, _), _)| {
+                        crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(&key.name)
+                    })
+                    .map(|((_, walked), (_, laid))| walked.saturating_sub(*laid))
+                    .sum();
                 tracing::info!(
-                    "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB",
+                    "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB, \
+                     of which {} MiB run in pieces past what is laid",
                     laid.iter().map(|(_, bytes)| bytes).sum::<usize>() >> 20,
                     walked_bytes >> 20,
+                    in_pieces >> 20,
                 );
                 let against = laid_against_ledger(&laid, &slabs);
                 for &(name, laid, counted) in &against {
