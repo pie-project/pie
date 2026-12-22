@@ -260,7 +260,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let mut catalog = if no_kernels {
         poem_compiler::kernels::empty_catalog()
     } else {
-        poem_compiler::fuse::flags::on(&chip, &crate::catalog())
+        crate::rules(&chip)
     };
     if !no_kernels && !boot.knobs.diagnostics.fuse_chains {
         // Keep single-op pure-math leaf lowerings (both unconditional `Pre`

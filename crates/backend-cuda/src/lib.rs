@@ -111,6 +111,27 @@ pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog(KERNEL_TARGET)
 }
 
+/// The rules a load under `chip` plans with: this backend's whose `fuse.*`
+/// flags are on, an attention residual's from as many blocks as its one
+/// kernel leads generated regions at (`compiler.res_blend_from`).
+#[must_use]
+pub fn rules(chip: &profile::Profile) -> poem_compiler::fuse::select::CompiledCatalog {
+    let on = poem_compiler::fuse::flags::on(chip, &catalog());
+    #[cfg(feature = "rocm")]
+    return on;
+    #[cfg(not(feature = "rocm"))]
+    {
+        let from = chip.get::<crate::chip::ResBlendFrom>().0;
+        on.with_alts(|spec, alt| {
+            spec.symbol != "fused.res_blend"
+                || alt.consts.iter().any(|(name, held)| {
+                    name == "blocks"
+                        && matches!(held, poem_ir::BoundAttr::U32(k) if from > 0 && *k >= from)
+                })
+        })
+    }
+}
+
 /// The hand rules CUDA does not hold: every site one forms folds into a
 /// generated row kernel or an anchored region instead.
 #[cfg(not(feature = "rocm"))]
@@ -517,7 +538,7 @@ mod tests {
     /// Every RMSNorm site across every catalog deployment is claimed by a CUDA
     /// `fused.*` cover (`fused.rmsnorm` or a larger fused cover such as
     /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,
-    /// `fused.res_blend_rmsnorm`, etc.) — zero uncovered rmsnorm sites slip
+    /// `fused.hc_mix`, etc.) — zero uncovered rmsnorm sites slip
     /// through to primitive ops.
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]

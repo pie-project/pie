@@ -106,6 +106,17 @@ pub struct PrefillLatticeFrom(pub u32);
 #[decision(id = "engine.prefill_lattice_steps", constant(set(4, 8)), default = 4, tune = engine)]
 pub struct PrefillLatticeSteps(pub u32);
 
+/// The fewest closed blocks an attention residual blends on its one kernel
+/// (`fused.res_blend`) rather than on generated regions; 0 never. The two
+/// run even to 2 blocks (1024 wide, one row or eight: 7 to 10 us); from 3 a
+/// blend is longer than a chain is looked for (`fuse::chain`), and what is
+/// left over is launched an op at a time: 40 us and 8 at 3 blocks, 84 and 8
+/// at 4, 147 and 11 at 8.
+#[cfg(not(feature = "rocm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "compiler.res_blend_from", constant(range(0..=32)), default = 3, tune = engine)]
+pub struct ResBlendFrom(pub u32);
+
 static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     let mut r = Registry::new("cuda", FACTS, AXES);
     crate::kernels_cuda::tuning::register(&mut r);
@@ -121,6 +132,8 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
         .add::<PrefillLatticeFrom>()
         .add::<PrefillLatticeSteps>()
         .add::<FireLanes>();
+    #[cfg(not(feature = "rocm"))]
+    r.add::<ResBlendFrom>();
     poem_compiler::fuse::flags::register(&mut r, crate::specs());
     // The residual norms run as generated row kernels where they are on
     // (`residual_norms` then forms no hand residual norm).

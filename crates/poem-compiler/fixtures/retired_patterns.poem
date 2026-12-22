@@ -1,7 +1,7 @@
 # Retired fusion pattern fixtures kept solely for compiler-level algebra and
 # region-folding regression tests (`all_catalog`, `catalog_for_forms`).
 
-load("//lib/elemwise.poem", "res_blend", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 load("//lib/hyper.poem", "hc_project", "hc_rmsnorm_f32")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/norm.poem", "rmsnorm", "rmsnorm_plus_one")
@@ -14,22 +14,6 @@ def _norm(p, x, wname, plus_one):
     if plus_one:
         return rmsnorm_plus_one(x, w, eps)
     return rmsnorm(x, w, eps)
-
-_BLOCK_NAMES = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11"]
-
-def _pat_res_blend(k, with_norm):
-    def trace(p):
-        p.free("value")
-        prefix = p.rows("prefix", W)
-        blocks = [p.rows(name, W) for name in _BLOCK_NAMES[:k]]
-        h = res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W]))
-        if with_norm:
-            p.name("h", h)
-            y = rmsnorm(h, p.weight("weight", [W]), 1e-5)
-            p.export("y", y)
-        else:
-            p.export("y", h)
-    return trace
 
 def _pat_rmsnorm_residual_add(scaled, post_plus_one):
     def trace(p):
@@ -174,14 +158,6 @@ def _pat_mla_prefill_expanded(split):
         o = ops.attn.mla_absorb_out(scored, kv_b, heads, rank, nope, v)
         p.export("o", o)
     return trace
-
-pattern_def(
-    symbol = "fused.res_blend_rmsnorm",
-    patterns = [_pat_res_blend(k, True) for k in range(len(_BLOCK_NAMES) + 1)],
-    ins = ["prefix", "norm", "proj", "weight"] + _BLOCK_NAMES,
-    outs = ["y"],
-    priority = 40,
-)
 
 pattern_def(
     symbol = "fused.rmsnorm_residual_add",

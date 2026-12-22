@@ -45,7 +45,6 @@ sdpa.index_mma = true
 ssm.kda_chunked = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
-attn_res.fused_norm = true
 gemm.fp8_shadow = true
 sdpa.decode.grouped_prefill_from = 8
 sdpa.decode.grouped_prefill_lse = true

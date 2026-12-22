@@ -15,7 +15,7 @@ use std::sync::Arc;
 use poem::pattern::Template;
 use poem_ir::{
     Binding, BindingId, BoundAttr, BoundCall, CacheRow, Def, KernelSpec, KernelStage, LayoutReq,
-    Operands, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
+    Operands, PatternAlt, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
 };
 
 use super::Match;
@@ -92,6 +92,26 @@ impl CompiledCatalog {
     #[must_use]
     pub fn filtered(&self, keep: impl FnMut(&KernelSpec) -> bool) -> Self {
         self.keeping(keep)
+    }
+
+    /// This catalog without the alternatives `keep` fails.
+    #[must_use]
+    pub fn with_alts(mut self, mut keep: impl FnMut(&KernelSpec, &PatternAlt) -> bool) -> Self {
+        let mut at = Vec::with_capacity(self.alts.len());
+        let mut alts = Vec::with_capacity(self.alts.len());
+        for alt in std::mem::take(&mut self.alts) {
+            let pattern = &self.patterns[alt.pat_idx].alts[usize::from(alt.alt_idx)];
+            let kept = keep(&self.specs[alt.spec_idx], pattern);
+            at.push(kept.then_some(alts.len()));
+            if kept {
+                alts.push(alt);
+            }
+        }
+        for ids in self.by_anchor.values_mut() {
+            *ids = ids.iter().filter_map(|&id| at[id]).collect();
+        }
+        self.alts = alts;
+        self
     }
 
     /// The catalog [`CompiledCatalog::compile`] makes of the specs `keep`
