@@ -278,31 +278,14 @@ mod tests {
         }
     }
 
-    /// The release's tiles: Qwen-Image's VAE (256-pixel tiles 192 apart at
-    /// 16 pixels a latent) over a 1024-pixel picture's 64 latents is a tile
-    /// every 12, the last four wide; AutoencoderKL's (1024-pixel tiles,
-    /// overlap 0.25, at 8) over a 2048-pixel picture's 256, one every 96.
+    /// The release's tiles as its meta states them: Qwen-Image's VAE
+    /// (256-pixel tiles 192 apart at 16 pixels a latent); where they fall
+    /// over a latent, [`every_seated_tiling_covers_its_latent_and_blends_where_its_neighbour_ends`].
     #[test]
     fn a_latent_is_tiled_as_the_release_tiles_it() {
         let meta = json!({"latent": {"decode_tile": {"pixels": 256, "stride": 192, "blend": 64}}});
         let qwen = Tiling::stated(&meta, 16).unwrap().unwrap();
         assert_eq!(qwen, tiling(16, 12, 64, 16));
-        let tiles = qwen.tiles(64, 64);
-        assert_eq!(tiles.len(), 6);
-        let lefts: Vec<(u32, u32)> = tiles[0].iter().map(|t| (t.left, t.width)).collect();
-        assert_eq!(
-            lefts,
-            [(0, 16), (12, 16), (24, 16), (36, 16), (48, 16), (60, 4)]
-        );
-        let kl = tiling(128, 96, 256, 8);
-        let tiles = kl.tiles(256, 200);
-        let tops: Vec<(u32, u32)> = tiles
-            .iter()
-            .map(|row| (row[0].top, row[0].height))
-            .collect();
-        assert_eq!(tops, [(0, 128), (96, 128), (192, 64)]);
-        let lefts: Vec<(u32, u32)> = tiles[0].iter().map(|t| (t.left, t.width)).collect();
-        assert_eq!(lefts, [(0, 128), (96, 104), (192, 8)]);
         // a meta stating none decodes untiled; one stating part of a latent
         // is refused
         assert_eq!(Tiling::stated(&json!({"latent": {}}), 16), Ok(None));
@@ -339,6 +322,85 @@ mod tests {
         );
         let kl = tiling(128, 96, 256, 8);
         assert_eq!(kl.seated(200 * 200, 256, 256), tiling(200, 150, 400, 8));
+    }
+
+    /// Every tiling a decode or encode of the released VAEs reads, seated
+    /// in every fire that takes more than one piece, over sides from one
+    /// latent to 300 (4,372 cases, the readers' count on 3b5a92356): a tile never past its seat (nor the release's), the
+    /// tiles along each side cropping to their strides cover it exactly,
+    /// each at the row the one before it ends, and each blend's first row
+    /// is that same row, so no blend reads past or short of its
+    /// neighbour's overlap.
+    #[test]
+    fn every_seated_tiling_covers_its_latent_and_blends_where_its_neighbour_ends() {
+        let released = [
+            (16, 12, 64, 16),
+            (32, 24, 64, 8),
+            (128, 96, 256, 8),
+            (16, 12, 4, 1),
+            (32, 24, 8, 1),
+            (128, 96, 32, 1),
+        ];
+        let sides: Vec<u32> = (1..=69)
+            .chain([90, 127, 128, 129, 150, 172, 200, 255, 256, 300])
+            .collect();
+        let mut cases = 0;
+        for (t, s, b, sc) in released {
+            let release = tiling(t, s, b, sc);
+            let seats = [
+                t * t,
+                t * t + t,
+                t * t * 17 / 10,
+                3414,
+                5000,
+                10_000,
+                20_000,
+            ];
+            for &h in &sides {
+                for w in [h, h / 2, h + 1, 2 * h, h.saturating_sub(3)].map(|w| w.max(1)) {
+                    for seat in seats {
+                        if seat < t * t || h * w <= seat {
+                            continue;
+                        }
+                        cases += 1;
+                        let at = release.seated(seat, h, w);
+                        let case = format!("{release:?} seated {seat} over {h}x{w}: {at:?}");
+                        assert!(at.latents() <= seat.max(t * t), "{case}");
+                        let tiles = at.tiles(h, w);
+                        let along = [
+                            (
+                                h,
+                                tiles
+                                    .iter()
+                                    .map(|row| (row[0].top, row[0].height))
+                                    .collect(),
+                            ),
+                            (w, tiles[0].iter().map(|t| (t.left, t.width)).collect()),
+                        ];
+                        for (side, pieces) in along {
+                            let pieces: Vec<(u32, u32)> = pieces;
+                            let mut covered = 0;
+                            let mut before: Option<(u32, u32)> = None;
+                            for (top, e) in pieces {
+                                assert_eq!(top * sc, covered, "{case}");
+                                if let Some((prev_top, prev_e)) = before {
+                                    let ext = at.blend.min(prev_e * sc).min(e * sc);
+                                    assert_eq!(
+                                        prev_top * sc + prev_e * sc - ext,
+                                        top * sc,
+                                        "{case}"
+                                    );
+                                }
+                                covered += (at.stride * sc).min(e * sc);
+                                before = Some((top, e));
+                            }
+                            assert_eq!(covered, side * sc, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4372);
     }
 
     /// Three rows of three tiles, each of one value: each tile's first
