@@ -96,8 +96,11 @@ pub(super) struct Served {
 /// sines, one carrying more frames than the other admits gains nothing;
 /// krea2 and qwen_image: a picture's latents beside the patches a top of
 /// 128 tokens attends). An input any class stating no need reads, or
-/// stating no most, stays apart, as does every reading where no lane
-/// states its tokens.
+/// stating no most, stays apart, as does every reading where a class
+/// attending patches reads an input stating no most (`lane` is then 0 and
+/// the lane's tokens unbounded: wan2's latents). Where no class of the lane
+/// attends patches (`lane` 0: kokoro's, every class a lane's), the lane
+/// joins by its stated mosts alone, held by no top.
 ///
 /// And each pass no fire cuts that a token input states (`arm.tokens(lanes
 /// = k)`: a text an encoder reads whole) is a reading: the longest a fire
@@ -114,6 +117,17 @@ pub(super) fn readings(
     lane: u64,
     seat: Option<u32>,
 ) -> Vec<(String, u64)> {
+    // (the lane's tokens unbounded: a class attending patches reads an input
+    // stating no most, one a lane may read none of aside, as
+    // [`super::lane_tokens`] reads it)
+    let unbounded = classes.iter().any(|c| {
+        matches!(c.need, Some(VoxelNeed::PerToken(..)))
+            && c.read.iter().any(|&id| {
+                let rows = inputs.get(id).and_then(|input| input.rows);
+                !matches!(rows, Some(RowCount::Unbounded(Some(_))))
+                    && rows.and_then(RowCount::most).is_none()
+            })
+    });
     let carried = |class: usize| {
         (carries.iter())
             .find(|(at, ..)| *at == class)
@@ -172,7 +186,7 @@ pub(super) fn readings(
             .filter(|c| c.read.contains(&id))
             .all(|c| c.need.is_some());
         match rows.and_then(RowCount::most).map(u64::from) {
-            Some(most) if lane > 0 && stated && most > 0 => {
+            Some(most) if !unbounded && stated && most > 0 => {
                 members.push((name(id), most, whole(carries(id), most, tile_of(rows))));
             }
             _ => apart.push((name(id), carries(id))),
@@ -181,7 +195,7 @@ pub(super) fn readings(
     for c in classes.iter().filter(|c| c.read.is_empty()) {
         let said = format!("class {} (`{}`)", c.class, c.input);
         match c.need {
-            _ if lane == 0 => apart.push((said, carried(c.class))),
+            _ if unbounded => apart.push((said, carried(c.class))),
             Some(VoxelNeed::PerLane(most)) if most > 0 => {
                 members.push((said, most, carried(c.class).min(most)));
             }
@@ -195,7 +209,10 @@ pub(super) fn readings(
     }
     let joined = members.first().map(|(_, unit, _)| {
         let unit = u128::from(*unit);
-        let top = unit * u128::from(top) / u128::from(lane.max(1));
+        let top = match lane {
+            0 => u128::MAX,
+            lane => unit * u128::from(top) / u128::from(lane),
+        };
         let share = (members.iter())
             .map(|(_, most, carried)| u128::from(*carried) * unit / u128::from(*most))
             .fold(top, u128::min);
@@ -561,6 +578,149 @@ mod tests {
             vec![
                 ("`sines`".to_string(), 547734),
                 ("a lane of `features`, `features`".to_string(), 4564),
+            ]
+        );
+    }
+
+    /// Each lane read off the card's lines (b5as: d43da9c6c and the memo),
+    /// its lane's tokens as the load computes them
+    /// ([`super::super::lane_tokens`]). kokoro: every class a lane's, none
+    /// attending patches (0 tokens a lane): its embedding, its frames'
+    /// features, its samples' sines and its decode's features join by their
+    /// stated mosts, held by no top; ours 2387 features (47 of 512 rows a
+    /// lane's embedding) against main's sines of 547734 (18): ours stays.
+    /// omnivoice: its latents alone (40960 stated), 6730 against 6573. f5:
+    /// a guided pair's spans and features attend patches, its mel is a
+    /// lane's: 131072 tokens a lane, 32768 frames beside a 65536 top for
+    /// both. wan2: its denoiser attends latents stating no most (the
+    /// lane's tokens unbounded): every reading apart.
+    #[test]
+    fn a_lane_joins_by_what_the_load_computes_of_its_tokens() {
+        let lane_tokens = |classes: &[VoxelClass], inputs: &[GuestInput]| {
+            super::super::lane_tokens(classes, inputs, super::super::LANE_SCALE)
+        };
+        let input = |name: &str, rows: Option<RowCount>| GuestInput {
+            name: name.into(),
+            rows,
+            lanes: None,
+        };
+        let most = |n: u32| Some(RowCount::Most(n));
+        let lane =
+            |classes: &[VoxelClass], inputs: &[GuestInput], top: u32, carries: &[(usize, u64)]| {
+                let carries: Vec<_> = (carries.iter())
+                    .map(|&(class, carried)| (class, String::new(), carried))
+                    .collect();
+                let lane = lane_tokens(classes, inputs);
+                Served {
+                    readings: readings(classes, &carries, inputs, top, lane, None),
+                    lanes: carries,
+                    ..served()
+                }
+            };
+        let grown = |at: usize, growth, need, read| VoxelClass {
+            growth,
+            ..class(at, Some(need), read)
+        };
+        // kokoro, L40S
+        let inputs = [
+            input("embedded", most(512)),
+            input("features", most(25600)),
+            input("sines", most(15_360_000)),
+            input("features", most(25600)),
+        ];
+        let classes = [
+            grown(2, (1, 1), VoxelNeed::PerLane(512), vec![0]),
+            grown(10, (2, 1), VoxelNeed::PerLane(25600), vec![1]),
+            grown(11, (1, 1), VoxelNeed::PerLane(15_360_000), vec![2]),
+            grown(12, (120, 1), VoxelNeed::PerLane(25600), vec![3]),
+        ];
+        assert_eq!(lane_tokens(&classes, &inputs), 0);
+        let ours = lane(
+            &classes,
+            &inputs,
+            512,
+            &[(2, 512), (10, 2387), (11, 1_432_265), (12, 2387)],
+        );
+        let main = lane(
+            &classes,
+            &inputs,
+            65536,
+            &[(2, 512), (10, 25600), (11, 547_734), (12, 4564)],
+        );
+        let kokoro = "a lane of `embedded`, `features`, `sines`, `features`".to_string();
+        assert_eq!(ours.readings, vec![(kokoro.clone(), 47)]);
+        assert_eq!(main.readings, vec![(kokoro, 18)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        assert!(worse(&main, &ours, u64::MAX).is_some());
+        // omnivoice, L40S
+        let inputs = [input("latents", most(40960))];
+        let classes = [grown(0, (960, 1), VoxelNeed::PerLane(40960), vec![0])];
+        assert_eq!(lane_tokens(&classes, &inputs), 0);
+        let ours = lane(&classes, &inputs, 512, &[(0, 6730)]);
+        let main = lane(&classes, &inputs, 65536, &[(0, 6573)]);
+        assert_eq!(ours.readings, vec![("`latents`".to_string(), 6730)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        // f5_tts, L40S
+        let inputs = [
+            input("spans", most(65536)),
+            input("features", most(65536)),
+            input("mel", most(65536)),
+        ];
+        let classes = [
+            grown(1, (1, 1), VoxelNeed::PerToken(1, 1), vec![0]),
+            grown(2, (1, 1), VoxelNeed::PerToken(1, 1), vec![1]),
+            grown(3, (1, 1), VoxelNeed::PerLane(65536), vec![2]),
+        ];
+        assert_eq!(lane_tokens(&classes, &inputs), 131_072);
+        let ours = lane(
+            &classes,
+            &inputs,
+            65536,
+            &[(1, 32768), (2, 32768), (3, 32768)],
+        );
+        let main = lane(
+            &classes,
+            &inputs,
+            65536,
+            &[(1, 65536), (2, 65536), (3, 65536)],
+        );
+        let f5 = "a lane of `spans`, `features`, `mel`".to_string();
+        assert_eq!(ours.readings, vec![(f5.clone(), 32768)]);
+        assert_eq!(main.readings, vec![(f5, 32768)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        // wan2: its denoiser's latents state no most
+        let tiled = |most, tile| Some(RowCount::Tiled { most, tile });
+        let inputs = [
+            input("latents", None),
+            input("latents", tiled(32760, 1560)),
+            input("pixels", most(4 * 64 * 32760)),
+        ];
+        let classes = [
+            grown(0, (1, 1), VoxelNeed::PerToken(4, 1), vec![0]),
+            grown(
+                1,
+                (1, 1),
+                VoxelNeed::Tiled {
+                    most: 32760,
+                    tile: 1560,
+                },
+                vec![1],
+            ),
+            grown(2, (1, 1), VoxelNeed::PerLane(4 * 64 * 32760), vec![2]),
+        ];
+        assert_eq!(lane_tokens(&classes, &inputs), 0);
+        let wan2 = lane(
+            &classes,
+            &inputs,
+            4096,
+            &[(0, 16384), (1, 3120), (2, 1 << 20)],
+        );
+        assert_eq!(
+            wan2.readings,
+            vec![
+                ("`latents`".to_string(), 16384),
+                ("`latents`".to_string(), 3120),
+                ("`pixels`".to_string(), 1 << 20),
             ]
         );
     }
