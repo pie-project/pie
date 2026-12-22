@@ -744,7 +744,11 @@ impl Pinned {
             return Err(refused());
         }
         prefault(at, bytes);
-        pageable_spans().push((at as usize, bytes));
+        pageable_spans().push(PageableSpan {
+            at: at as usize,
+            bytes,
+            lock: Lock::Unasked,
+        });
         Ok(Pinned {
             host: at.cast(),
             device: at as u64,
@@ -938,7 +942,22 @@ impl Drop for Pinned {
             #[cfg(not(feature = "device"))]
             Origin::Allocated => {}
             Origin::Pageable => {
-                pageable_spans().retain(|&(at, _)| at != self.host as usize);
+                let locked = {
+                    let mut spans = pageable_spans();
+                    let locked = spans.iter().any(|span| {
+                        span.at == self.host as usize && matches!(span.lock, Lock::Locked(_))
+                    });
+                    spans.retain(|span| span.at != self.host as usize);
+                    locked
+                };
+                if locked {
+                    #[cfg(feature = "device")]
+                    // SAFETY: the span is the one `lock_pageable_copy`
+                    // registered.
+                    unsafe {
+                        let _ = crate::device::rt::cudaHostUnregister(self.host.cast());
+                    }
+                }
                 unmap_anon(self.host, self.bytes);
             }
         }
@@ -1121,40 +1140,16 @@ impl Pinning {
     pub fn lock(self) -> Result<Pinned> {
         #[cfg(feature = "device")]
         {
-            use crate::device::rt;
-
             if self.bytes == 0 {
                 return Pinned::mapped(0);
             }
-            // SAFETY: the span is this structure's own mapping, live until the `forget` below hands it to the `Pinned`.
-            let locked = unsafe {
-                crate::device::ctx::check(
-                    "cudaHostRegister",
-                    rt::cudaHostRegister(self.host.cast(), self.bytes, rt::cudaHostRegisterMapped),
-                )
-            };
-            locked?;
-            let mut device: *mut core::ffi::c_void = core::ptr::null_mut();
-            // SAFETY: `host` is the mapping just registered.
-            let asked = unsafe {
-                crate::device::ctx::check(
-                    "cudaHostGetDevicePointer",
-                    rt::cudaHostGetDevicePointer(&raw mut device, self.host.cast(), 0),
-                )
-            };
-            if asked.is_err() {
-                // SAFETY: undoing the registration this call just made.
-                unsafe {
-                    let _ = rt::cudaHostUnregister(self.host.cast());
-                }
-                asked?;
-            }
+            let device = register(self.host, self.bytes)?;
             let host = self.host;
             let bytes = self.bytes;
             core::mem::forget(self);
             Ok(Pinned {
                 host,
-                device: device as u64,
+                device,
                 bytes,
                 origin: Origin::Registered,
             })
@@ -1164,6 +1159,37 @@ impl Pinning {
             Err(Fault::Runtimeless)
         }
     }
+}
+
+/// Page-locks `bytes` of this process's own mapping at `host` for the device
+/// to read in place, and answers the address it reads them at.
+#[cfg(feature = "device")]
+fn register(host: *mut u8, bytes: usize) -> Result<u64> {
+    use crate::device::rt;
+
+    // SAFETY: the caller's own live mapping, unregistered before it unmaps.
+    unsafe {
+        crate::device::ctx::check(
+            "cudaHostRegister",
+            rt::cudaHostRegister(host.cast(), bytes, rt::cudaHostRegisterMapped),
+        )
+    }?;
+    let mut device: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: `host` is the mapping just registered.
+    let asked = unsafe {
+        crate::device::ctx::check(
+            "cudaHostGetDevicePointer",
+            rt::cudaHostGetDevicePointer(&raw mut device, host.cast(), 0),
+        )
+    };
+    if asked.is_err() {
+        // SAFETY: undoing the registration this call just made.
+        unsafe {
+            let _ = rt::cudaHostUnregister(host.cast());
+        }
+        asked?;
+    }
+    Ok(device as u64)
 }
 
 impl Drop for Pinning {
@@ -1715,14 +1741,38 @@ fn prefault(at: *mut u8, bytes: usize) {
     });
 }
 
+/// A copy [`Pinned::pageable`] mapped: where, how long, and whether
+/// [`lock_pageable_copy`] page-locked it.
+struct PageableSpan {
+    at: usize,
+    bytes: usize,
+    lock: Lock,
+}
+
+/// Whether a pageable copy is page-locked where it lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Unasked,
+    /// The address the device reads it at.
+    Locked(u64),
+    /// This machine would not lock it, asked once.
+    Refused,
+}
+
+impl PageableSpan {
+    const fn holds(&self, at: u64) -> bool {
+        at as usize >= self.at && (at as usize) < self.at + self.bytes
+    }
+}
+
 /// The spans [`Pinned::pageable`] mapped and holds: anonymous memory, which
 /// advice that lets a file's pages go would zero.
 #[allow(
     clippy::disallowed_methods,
     reason = "each update of the list is one push or removal, never left half-made by a panic"
 )]
-fn pageable_spans() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
-    static SPANS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+fn pageable_spans() -> std::sync::MutexGuard<'static, Vec<PageableSpan>> {
+    static SPANS: std::sync::Mutex<Vec<PageableSpan>> = std::sync::Mutex::new(Vec::new());
     SPANS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1731,10 +1781,45 @@ fn pageable_spans() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
 /// Whether `at` lies in a pageable copy [`Pinned::pageable`] made.
 #[must_use]
 pub fn in_pageable_copy(at: u64) -> bool {
-    let at = at as usize;
-    pageable_spans()
-        .iter()
-        .any(|&(start, bytes)| at >= start && at < start + bytes)
+    pageable_spans().iter().any(|span| span.holds(at))
+}
+
+/// Page-locks the pageable copy `at` lies in, once and where it lies, and
+/// answers the address the device reads `at` at; `None` where `at` lies in
+/// none, or this machine will not lock that much (a limit on locked memory),
+/// said once: the caller then copies it to memory the driver pins. A load
+/// that streams after all reads its misses there, with no second copy made.
+#[must_use]
+pub fn lock_pageable_copy(at: u64) -> Option<u64> {
+    #[cfg(feature = "device")]
+    return lock_copy_by(at, register);
+    #[cfg(not(feature = "device"))]
+    lock_copy_by(at, |_, _| Err(Fault::Runtimeless))
+}
+
+/// [`lock_pageable_copy`], the span page-locked by `lock`.
+fn lock_copy_by(at: u64, lock: impl FnOnce(*mut u8, usize) -> Result<u64>) -> Option<u64> {
+    let mut spans = pageable_spans();
+    let span = spans.iter_mut().find(|span| span.holds(at))?;
+    if span.lock == Lock::Unasked {
+        span.lock = match lock(span.at as *mut u8, span.bytes) {
+            Ok(device) => Lock::Locked(device),
+            Err(why) => {
+                tracing::warn!(
+                    "{} MiB of weights on the host cannot be page-locked where they lie \
+                     ({why}): a second, pinned copy is made of them, which takes their size \
+                     again while the load copies. Where a limit on locked memory refused it, \
+                     raise that (`ulimit -l`)",
+                    span.bytes >> 20
+                );
+                Lock::Refused
+            }
+        };
+    }
+    match span.lock {
+        Lock::Locked(device) => Some(device + (at - span.at as u64)),
+        Lock::Unasked | Lock::Refused => None,
+    }
 }
 
 #[must_use]
@@ -1798,5 +1883,23 @@ pub fn raw_alloc(bytes: usize) -> Option<u64> {
     {
         let _ = bytes;
         None
+    }
+}
+
+#[cfg(test)]
+mod lock_copy_tests {
+    use super::{Pinned, lock_copy_by};
+    use crate::error::Fault;
+
+    /// A machine that will not page-lock a held load's copy leaves it to be
+    /// copied, and is asked once for all of its planes.
+    #[test]
+    fn a_refused_lock_leaves_the_copy_to_be_copied() {
+        let copy = Pinned::pageable(8192).expect("two pages");
+        let at = copy.device();
+        let refuse = |_, _| Err(Fault::Residency("no more locked memory".into()));
+        assert_eq!(lock_copy_by(at, refuse), None);
+        assert_eq!(lock_copy_by(at + 4096, |_, _| panic!("asked again")), None);
+        assert_eq!(lock_copy_by(8, |_, _| panic!("no copy of ours")), None);
     }
 }

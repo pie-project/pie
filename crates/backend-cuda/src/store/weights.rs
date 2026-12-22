@@ -910,41 +910,43 @@ impl Pools {
         Ok(())
     }
 
-    /// Gives the caches a copy a fire can read a miss from, out of the
-    /// serving file's mapping they were left in (or the pageable copy a load
-    /// told its weights are held made): the mapping itself where
-    /// the device faults mapped pages in, else a pinned copy of every
-    /// streamed table and bank, refused where the machine has not the
-    /// memory for it.
+    /// Gives the caches a copy a fire can read a miss from: the serving
+    /// file's mapping they were left in where the device faults mapped pages
+    /// in; else a pinned copy of every streamed table and bank, refused where
+    /// the machine has not the memory for it. A plane on the pageable copy a
+    /// load told its weights are held made is that copy, page-locked where
+    /// it lies.
     pub fn pin_weight_hosts(&mut self) -> Result<()> {
         self.weights_filed = false;
         if crate::experts::pageable_access() {
             return Ok(());
         }
         let align = |bytes: u64| bytes.next_multiple_of(crate::weights::ALIGN);
-        // Each copy's place in the pinned span, its source and its bytes.
+        // Each plane to copy (left in the file, or on a pageable copy this
+        // machine would not lock): its place in the pinned span, its source
+        // and its bytes. One on the load's own pageable copy is page-locked
+        // where it lies.
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
         let mut total = 0u64;
-        let mut lay = |file: u64, bytes: u64, total: &mut u64| {
-            spans.push((*total, file, bytes));
-            *total += align(bytes);
+        let mut in_place = 0u64;
+        let mut lay = |host: &mut u64, bytes: u64| {
+            if let Some(device) = crate::device::alloc::lock_pageable_copy(*host) {
+                *host = device;
+                in_place += bytes;
+            } else {
+                spans.push((total, *host, bytes));
+                total += align(bytes);
+            }
         };
-        for cache in &self.row_caches {
-            for bank in &cache.planes {
-                lay(
-                    bank.host,
-                    cache.shape.rows * bank.plane.row_bytes,
-                    &mut total,
-                );
+        for cache in &mut self.row_caches {
+            for bank in &mut cache.planes {
+                lay(&mut bank.host, cache.shape.rows * bank.plane.row_bytes);
             }
         }
-        for cache in &self.expert_caches {
-            for bank in &cache.planes {
-                lay(
-                    bank.host,
-                    u64::from(cache.shape.experts) * bank.plane.bytes,
-                    &mut total,
-                );
+        for cache in &mut self.expert_caches {
+            for bank in &mut cache.planes {
+                let bytes = u64::from(cache.shape.experts) * bank.plane.bytes;
+                lay(&mut bank.host, bytes);
             }
         }
         let have = crate::weights::available_memory();
@@ -963,7 +965,8 @@ impl Pools {
         for &(at, file, bytes) in &spans {
             let len = usize::try_from(bytes).unwrap_or(usize::MAX);
             // SAFETY: `file` and `bytes` are a plane of the serving file's
-            // mapping the weight store bound and holds for the load's life.
+            // mapping, or of the pageable copy, which the weight store holds
+            // for the load's life.
             let plane = unsafe { core::slice::from_raw_parts(file as *const u8, len) };
             if !pinned.write(usize::try_from(at).unwrap_or(usize::MAX), plane) {
                 return Err(Fault::program(
@@ -974,16 +977,21 @@ impl Pools {
             self.file_spans.push((file, len));
         }
         let base = pinned.device();
-        let mut copies = spans.iter().map(|&(at, _, _)| base + at);
-        for cache in &mut self.row_caches {
-            for bank in &mut cache.planes {
-                bank.host = copies.next().unwrap_or(bank.host);
-            }
-        }
-        for cache in &mut self.expert_caches {
-            for bank in &mut cache.planes {
-                bank.host = copies.next().unwrap_or(bank.host);
-            }
+        let copies: std::collections::BTreeMap<u64, u64> = spans
+            .iter()
+            .map(|&(at, file, _)| (file, base + at))
+            .collect();
+        let hosts = self
+            .row_caches
+            .iter_mut()
+            .flat_map(|cache| cache.planes.iter_mut().map(|bank| &mut bank.host))
+            .chain(
+                self.expert_caches
+                    .iter_mut()
+                    .flat_map(|cache| cache.planes.iter_mut().map(|bank| &mut bank.host)),
+            );
+        for host in hosts {
+            *host = copies.get(host).copied().unwrap_or(*host);
         }
         // The file holds an fp8 bank's codes as it lies: its pinned copy's
         // are put in the FP8 matrix core's order, an expert at a time.
@@ -1028,9 +1036,11 @@ impl Pools {
         }
         self.lay_lanes(core::ptr::null_mut(), &laid)?;
         tracing::info!(
-            "the runtime streams weights this load was told it would hold; {} \
-             MiB of them pinned on the host from the serving file, for misses",
-            total >> 20
+            "the runtime streams weights this load was told it would hold; {} MiB of them \
+             pinned on the host from the serving file and {} MiB where the load copied them, \
+             for misses",
+            total >> 20,
+            in_place >> 20
         );
         self.miss_copy = Some(pinned);
         // The tables name the copy from here on: at once, where no fire has
