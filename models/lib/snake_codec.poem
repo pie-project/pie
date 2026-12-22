@@ -136,11 +136,13 @@ def snake_block(c_in, r, dense, snake):
 
     return module(s, forward)
 
-def snake_decoder(pre, width, up, rates, dense, snake):
+def snake_decoder(pre, width, up, rates, dense, snake, bounded = False, clip = None):
     """A clip of the transformer's frames (`pre` wide), time along its frames,
     up to the waveform: `up` a frame, then the channels halved from `width`
     at each of `rates`. Each transposed conv is a causal conv into the
-    rate's phases, then shuffled out along time."""
+    rate's phases, then shuffled out along time. `bounded`: the release's
+    last `tanh`; `clip`: the most frames a run of it holds, where its family
+    states one."""
     last = width // (1 << len(rates))
     s = struct(
         upsamplers = [upsampler(pre, r, dense) for r in up],
@@ -154,7 +156,8 @@ def snake_decoder(pre, width, up, rates, dense, snake):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", pre)
+        bound = {} if clip == None else {"rows": most(clip)}
+        x = arm.input("frames", dtype.bf16, "voxel", pre, **bound)
         for u in s.upsamplers:
             x, grid = u(x, grid)
         x = s.first(x, grid)
@@ -162,6 +165,8 @@ def snake_decoder(pre, width, up, rates, dense, snake):
             x, grid = b(x, grid)
         x = s.snake(x)
         x = s.last(x, grid)
+        if bounded:
+            x = x.cast(dtype.f32).tanh()
         output("audio", x, grid = grid)
         return x
 

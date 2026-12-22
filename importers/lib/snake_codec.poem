@@ -1,8 +1,9 @@
 # What an importer reads `models/lib/snake_codec.poem`'s modules with: a
 # projection with its layer scale folded in, a bias negated, and an
-# upsampler.
+# upsampler and a decoder of DAC's own names.
 
 load("./codec.poem", "notes_leaf", "read_expr", "read_tensor")
+load("./vocoder.poem", "read_conv_transpose", "read_weight_normed", "weight_normed")
 
 def cast_to(expr, held, want):
     """`expr`, held as `held`, read as `want`: cast only where they differ (a
@@ -51,3 +52,43 @@ def read_upsampler(b, u, stem, dim, r):
     read_tensor(b, u.fc2, n("1.pwconv2.weight"))
     negated(b, u.fc2_bias, n("1.pwconv2.bias"))
     read_tensor(b, u.gamma, n("1.gamma"))
+
+def read_dac_decoder(b, d, stem, pre, width, rates):
+    """A `snake_decoder` past its upsamplers, from a causal DAC decoder at
+    `stem` (`model` its layers in order), its convolutions weight-normed."""
+    n = lambda leaf: "{}.model.{}".format(stem, leaf)
+
+    def conv(cv, at, c_out, c_in, taps):
+        read_weight_normed(b, cv.w, at + ".conv", [c_out, c_in, taps])
+        read_tensor(b, cv.bias, at + ".conv.bias")
+
+    def snake(sn, at):
+        name = at + ".alpha"
+        read_expr(b, sn.alpha, name, lambda: src(name).transmute(sn.alpha.shape, stored(name)))
+
+    conv(d.first, n("0"), width, pre, 7)
+    c_in = width
+    for i, (block, r) in enumerate(zip(d.blocks, rates)):
+        c_out = c_in // 2
+        at = lambda leaf: n("{}.block.{}".format(i + 1, leaf))
+        snake(block.snake, at("0"))
+        read_conv_transpose(b, block.up, at("1.conv"), c_in, c_out, 2 * r, r, 0, causal = True)
+        for j, unit in enumerate(block.units):
+            un = lambda leaf: at("{}.block.{}".format(2 + j, leaf))
+            snake(unit.snake1, un("0"))
+            conv(unit.conv1, un("1"), c_out, c_out, 7)
+            snake(unit.snake2, un("2"))
+            conv(unit.conv2, un("3"), c_out, c_out, 1)
+        c_in = c_out
+    last = len(rates) + 1
+    snake(d.snake, n(str(last)))
+    # The audio, and the zero channel beside it.
+    at = n(str(last + 1)) + ".conv"
+    if not b.reads_weights:
+        read_weight_normed(b, d.last.w, at, [1, c_in, 7])
+    else:
+        want = encoding(d.last.w.dtype)
+        both = concat(0, [weight_normed(b, d.last.w.name, at, [1, c_in, 7]), fill(0.0, [1, c_in * 7], raw(dtype.f32))])
+        b.push(tensor(d.last.w.name, cast_to(both, raw(dtype.f32), want), want, shape = d.last.w.shape))
+    bias = at + ".bias"
+    read_expr(b, d.last.bias, bias, lambda: concat(0, [src(bias), fill(0.0, [1], stored(bias))]))
