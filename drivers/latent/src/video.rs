@@ -239,12 +239,14 @@ impl FrameGrid {
 }
 
 /// The refusal of a clip `asked` periods long at `latents` (its width and
-/// height in latents, each a multiple of `step`'s grid; `size` as asked), where
+/// height in latents; `size` as asked, in pixels), where
 /// `refusal` (a clip `k` periods long at a size: the loop's refusal of it,
 /// `None` where it fits) refuses it: [`too_long`], of the most periods that
 /// fit at this size, or, where not even the shortest clip does, of the
 /// largest size in its shape the shortest fits at
-/// ([`SizeStep::largest_in_shape`]).
+/// ([`SizeStep::largest_in_shape`]). Off the grid, the sizes beside it on
+/// the grid that are drawn at its length are named first
+/// ([`SizeStep::on_grid`]).
 fn clip_refusal(
     grid: &FrameGrid,
     (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
@@ -252,6 +254,12 @@ fn clip_refusal(
     default: bool,
     mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
 ) -> std::result::Result<Option<ApiError>, Failed> {
+    // Off the grid: the sizes beside it drawn at its length, else the one
+    // short of it, judged in its place.
+    let latents = match step.on_grid(size, latents, |at| Ok(refusal(asked, at)?.is_none()))? {
+        Ok(at) => at,
+        Err(refused) => return Ok(Some(refused)),
+    };
     let Some(refused) = refusal(asked, latents)? else {
         return Ok(None);
     };
@@ -595,10 +603,9 @@ pub async fn generate(
     )?;
     let (lh, lw) = (height / sc, width / sc);
     let cells = lt * lh * lw;
+    // (a size the model's grid does not divide is refused with the sizes
+    // beside it that are drawn, by the size check before the loop)
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
-    if let Some(refused) = step.indivisible((req.width, req.height), (lw, lh)) {
-        return Err(refused.into());
-    }
 
     let stated = sampling()?;
     let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
@@ -1204,6 +1211,42 @@ mod tests {
                 "this deployment seats 3520 latents a decode, less than 3 frames of 1200, decoded whole"
             )
         );
+    }
+
+    #[test]
+    fn a_clip_off_its_grid_names_only_the_sizes_beside_it_that_are_drawn() {
+        // A grid of 2 latents of 8 pixels; a fire seating `seat` latents a
+        // frame. 840x472 is 105x59 latents: 832x464 and 848x480 beside it.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let step = SizeStep { sc: 8, grid: 2 };
+        let said = |seat: u32| {
+            clip_refusal(
+                &grid,
+                (step, (840, 472), (105, 59)),
+                0,
+                false,
+                |_, (w, h)| {
+                    assert!(w % 2 == 0 && h % 2 == 0, "{w}x{h} off the grid");
+                    Ok((w * h > seat).then(|| invalid("past the seat", "size")))
+                },
+            )
+            .ok()
+            .flatten()
+            .map(|r| r.message().to_owned())
+            .expect("off its grid")
+        };
+        assert!(said(1_000_000).ends_with("ask for a `size` of 832x464 or 848x480"));
+        assert!(said(104 * 58).ends_with("ask for a `size` of 832x464"));
+        // Neither: the largest drawn in its shape, not a neighbour.
+        let none = said(2000);
+        assert!(none.contains("at most "), "{none}");
+        assert!(!none.contains("ask for a `size` of 832x464"), "{none}");
+        assert!(!none.contains("848x480"), "{none}");
     }
 
     #[test]
