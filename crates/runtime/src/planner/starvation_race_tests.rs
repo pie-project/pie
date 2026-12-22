@@ -1622,6 +1622,72 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
     );
 }
 
+/// A bind whose room can never fit the device is refused by its code, and
+/// the code goes with the text the bind's failure becomes: a driver reads
+/// it there (`[never_fits] `, the request's own to shrink), as it reads a
+/// shortage's (`[starved] `, a wait another try may land).
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
+    use futures::FutureExt;
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let pool = Arc::new(BindRoomPool::new(8, 0..0, 64));
+    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let short = || {
+        anyhow::Error::new(crate::store::roles::RolesError::BindShort(Box::new(
+            crate::store::roles::RolesError::EngineShort {
+                runs: vec![(3, 3)],
+                singles: 0,
+                free: 2,
+            },
+        )))
+    };
+    let failed = crate::store::roles::bind_when_resident::<(), String, _, _, _, _, _, _>(
+        pid,
+        || async { Err(short()) },
+        || async { Ok(()) },
+        |_, _| async { Err("every segment is committed".to_string()) },
+        || None,
+        |_, _, _| false,
+        |_, _, _| async { Ok(BindRoomWait::IdleOut) },
+        |_, _, _| false,
+        |run, pieces, singles| {
+            let planner = planner.clone();
+            async move {
+                planner
+                    .wait_bind_room(pid, run, pieces, singles)
+                    .await
+                    .map_err(|error| error.coded())
+            }
+        },
+        || {},
+        |_| {},
+        || async {},
+    )
+    .now_or_never()
+    .expect("refused at once, no wait")
+    .expect_err("nine pages of eight");
+    let said = format!("{failed:#}");
+    assert!(
+        said.contains("its wait for room ended: [never_fits] device memory can never hold"),
+        "{said}"
+    );
+    let starved = PlannerError::Starved {
+        need: 3,
+        free: 0,
+        total: 8,
+        cause: StarveCause::CannotFreeRoom,
+        state: None,
+    };
+    assert!(
+        starved.coded().starts_with("[starved] "),
+        "{}",
+        starved.coded()
+    );
+}
+
 /// A process suspended for its bind's room is restored only once that room
 /// stands (the map shows its run beside its own), not on room for its kv
 /// alone; while no run of its need stands it stays parked, no one moved and no

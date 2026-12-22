@@ -212,7 +212,7 @@ impl ResidencyPlanner {
         }) else {
             return false;
         };
-        let reason = error.lead(error.to_string());
+        let reason = error.coded();
         self.stats.starvations.fetch_add(1, Ordering::Relaxed);
         crate::scheduler::worker::notify_process_resume(victim);
         if let Some(signal) = signal {
