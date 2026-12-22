@@ -1,0 +1,53 @@
+# What an importer reads `models/lib/snake_codec.poem`'s modules with: a
+# projection with its layer scale folded in, a bias negated, and an
+# upsampler.
+
+load("./codec.poem", "notes_leaf", "read_expr", "read_tensor")
+
+def cast_to(expr, held, want):
+    """`expr`, held as `held`, read as `want`: cast only where they differ (a
+    cast to the encoding it is held in plans as no load)."""
+    return expr if held == want else expr.cast(want)
+
+def scaled(reads, w, name, by):
+    """`w` the checkpoint tensor `name` times the declared factor `by`."""
+    if not reads.reads_weights:
+        notes_leaf(reads, w, name)
+        return
+    reads.push(tensor(w.name + ".scaled", src(name).scale_by(by), stored(name), shape = w.shape, internal = True))
+    want = encoding(w.dtype)
+    reads.push(tensor(w.name, cast_to(out(w.name + ".scaled"), stored(name), want), want, shape = w.shape))
+
+def negated(reads, w, name):
+    """`w` the checkpoint tensor `name` negated."""
+    if not reads.reads_weights:
+        notes_leaf(reads, w, name)
+        return
+    reads.push(tensor(w.name + ".negated", src(name).scale(-1.0), stored(name), shape = w.shape, internal = True))
+    want = encoding(w.dtype)
+    reads.push(tensor(w.name, cast_to(out(w.name + ".negated"), stored(name), want), want, shape = w.shape))
+
+def factor(reads, name, shape):
+    """The checkpoint tensor `name` read as `shape`, declared to scale by."""
+    if not reads.reads_weights:
+        return None
+    reads.push(tensor(name + ".factor", src(name).transmute(shape, stored(name)), stored(name), shape = shape, internal = True))
+    return out(name + ".factor")
+
+def read_upsampler(b, u, stem, dim, r):
+    """An `upsampler`: `stem`'s transposed convolution (`0.conv`), a tap a
+    phase, and its ConvNeXt block (`1`)."""
+    n = lambda leaf: stem + "." + leaf
+    w = n("0.conv.weight")
+    read_expr(b, u.w.w, w, lambda: src(w).permute([dim, dim, r], [1, 2, 0], stored(w)).transmute([r * dim, dim], stored(w)))
+    read_expr(b, u.w.bias, n("0.conv.bias"), lambda: src(n("0.conv.bias")).gather(0, [o // r for o in range(r * dim)]))
+    dw = n("1.dwconv.conv.weight")
+    read_expr(b, u.dw.w, dw, lambda: src(dw).transmute([dim, 7], stored(dw)))
+    read_tensor(b, u.dw.bias, n("1.dwconv.conv.bias"))
+    read_tensor(b, u.norm.w, n("1.norm.weight"))
+    read_tensor(b, u.norm.bias, n("1.norm.bias"))
+    read_tensor(b, u.fc1.w, n("1.pwconv1.weight"))
+    read_tensor(b, u.fc1.bias, n("1.pwconv1.bias"))
+    read_tensor(b, u.fc2, n("1.pwconv2.weight"))
+    negated(b, u.fc2_bias, n("1.pwconv2.bias"))
+    read_tensor(b, u.gamma, n("1.gamma"))

@@ -8,10 +8,10 @@
 # table and the talker's head (`dense`) stay at the compute dtype.
 
 load("./lib/attn.poem", "attend")
-load("./lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
-load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/norm.poem", "standardize")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/sizes.poem", "amended", "sized")
+load("./lib/snake_codec.poem", "snake_decoder", "snake_log", "stream_layer")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-TTS's tokenizer, Qwen's: byte-level BPE over its `vocab.json` and
@@ -83,116 +83,6 @@ def qwen3_stack(n_layers, hidden, q_heads, kv_heads, head_dim, inter, theta, eps
 
     return module(s, forward)
 
-def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
-    per = 1 if depthwise else c_in
-    s = struct(
-        w = weight([c_out, per * taps], dtype.bf16),
-        bias = weight([c_out], dtype.f32),
-    )
-
-    def forward(s, x, grid):
-        shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", dilation = dilation, depthwise = depthwise)
-        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)[0]
-
-    return module(s, forward)
-
-def snake(ch):
-    s = struct(
-        alpha = weight([ch], dtype.f32),
-        beta = weight([ch], dtype.f32),
-    )
-
-    def forward(s, x):
-        return _snake(x, s.alpha, s.beta)
-
-    return module(s, forward)
-
-def codec_layer(c, dense):
-    hd = c.codec_head_dim
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        attn_norm = rmsnorm(c.codec_hidden, dense, eps = c.codec_eps),
-        q = linear(c.codec_hidden, c.codec_heads * hd, dense),
-        k = linear(c.codec_hidden, c.codec_heads * hd, dense),
-        v = linear(c.codec_hidden, c.codec_heads * hd, dense),
-        o = linear(c.codec_heads * hd, c.codec_hidden, dense),
-        mlp_norm = rmsnorm(c.codec_hidden, dense, eps = c.codec_eps),
-        mlp = swiglu(c.codec_hidden, c.codec_inter, dense),
-        kv = state([tokens, 2, c.codec_heads, hd], dense),
-    )
-
-    def forward(s, y, arm, positions):
-        x = s.attn_norm(y)
-        q, k, v = s.q(x), s.k(x), s.v(x)
-        q, k = ops.elemwise.rope(q, positions, hd, c.codec_theta, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = attend(q, arm, s.kv, c.codec_heads, c.codec_heads, hd, sm_scale, window = c.codec_window)
-        y = residual_add(s.o(o), y)
-        return residual_add(s.mlp(s.mlp_norm(y)), y)
-
-    return module(s, forward)
-
-def codec_upsampler(c, u, dense):
-    r = c.codec_up[u]
-    s = struct(
-        w = linear(c.codec_pre, r * c.codec_pre, dense, bias = dense),
-        dw = causal_conv1d(c.codec_pre, c.codec_pre, 7, depthwise = True),
-        norm = layernorm(c.codec_pre, dense, eps = 1e-6),
-        fc1 = linear(c.codec_pre, 4 * c.codec_pre, dense, bias = dense),
-        fc2 = linear(4 * c.codec_pre, c.codec_pre, dense),
-        # The bias negated, which the layer scale standardizes against.
-        fc2_bias = weight([c.codec_pre], dense),
-        gamma = weight([c.codec_pre], dense),
-    )
-
-    def forward(s, x, grid):
-        x = s.w(x)
-        x, grid = ops.conv.pixel_shuffle(x, grid, [r, 1, 1])
-        h = s.dw(x, grid)
-        h = s.norm(h)
-        h = ops.elemwise.gelu(s.fc1(h), False)
-        h = standardize(s.fc2(h), s.fc2_bias, s.gamma)
-        return (ops.elemwise.add(x, h), grid)
-
-    return module(s, forward)
-
-def codec_unit(c_out, dilation, dense):
-    s = struct(
-        snake1 = snake(c_out),
-        conv1 = causal_conv1d(c_out, c_out, 7, dilation = dilation),
-        snake2 = snake(c_out),
-        conv2 = linear(c_out, c_out, dense, bias = dense),
-    )
-
-    def forward(s, x, grid):
-        h = s.snake1(copy(x))
-        h = s.conv1(h, grid)
-        h = s.snake2(h)
-        h = s.conv2(h)
-        return ops.elemwise.add(x, h)
-
-    return module(s, forward)
-
-def codec_block(c, i, dense):
-    c_in = c.codec_width // [1, 2, 4, 8][i]
-    c_out = c_in // 2
-    r = c.codec_rates[i]
-    s = struct(
-        snake = snake(c_in),
-        up = causal_conv1d(r * c_out, c_in, 2),
-        units = [codec_unit(c_out, d, dense) for d in [1, 3, 9]],
-    )
-
-    def forward(s, x, grid):
-        x = s.snake(x)
-        x = s.up(x, grid)
-        x, grid = ops.conv.pixel_shuffle(x, grid, [r, 1, 1])
-        for unit in s.units:
-            x = unit(x, grid)
-        return (x, grid)
-
-    return module(s, forward)
-
 def codec_quantizer(c, dense):
     """Each code's row of its book, projected both ways: the first book's
     projection, then the other books'. A frame's latent is its first code's
@@ -213,10 +103,19 @@ def codec_quantizer(c, dense):
 def codec_prenet(c, dense):
     """A frame a row, each beside the two before it (the causal conv's
     taps), through the input projection and the sliding window transformer."""
+    stream = struct(
+        hidden = c.codec_hidden,
+        heads = c.codec_heads,
+        head_dim = c.codec_head_dim,
+        inter = c.codec_inter,
+        window = c.codec_window,
+        theta = c.codec_theta,
+        eps = c.codec_eps,
+    )
     s = struct(
         pre = linear(3 * c.codec_latent, c.codec_pre, dense, bias = dense),
         input = linear(c.codec_pre, c.codec_hidden, dense, bias = dense),
-        layers = [codec_layer(c, dense) for _ in range(c.codec_layers)],
+        layers = [stream_layer(stream, dense) for _ in range(c.codec_layers)],
         norm = rmsnorm(c.codec_hidden, dense, eps = c.codec_eps),
         output = linear(c.codec_hidden, c.codec_pre, dense, bias = dense),
     )
@@ -243,37 +142,6 @@ MAX_FRAMES = 8192
 # so many, each behind frames already decoded.
 PACING = {"context": 10, "first": 18, "every": 20}
 
-def codec_decoder(c, dense):
-    """A clip of the transformer's frames, time along its frames, up to
-    24 kHz: each transposed conv a causal conv into the rate's phases, then
-    shuffled out along time. A clip is one piece of `PACING` and the frames
-    before it."""
-    last = c.codec_width // 16
-    s = struct(
-        upsamplers = [codec_upsampler(c, u, dense) for u in range(len(c.codec_up))],
-        first = causal_conv1d(c.codec_width, c.codec_pre, 7),
-        blocks = [codec_block(c, i, dense) for i in range(len(c.codec_rates))],
-        snake = snake(last),
-        # The audio and a zero channel beside it: a bf16 row lands in whole
-        # words on Vulkan.
-        last = causal_conv1d(2, last, 7),
-    )
-
-    def forward(s, arm):
-        grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.codec_pre, rows = most(PACING["context"] + max(PACING["first"], PACING["every"])))
-        for u in s.upsamplers:
-            x, grid = u(x, grid)
-        x = s.first(x, grid)
-        for b in s.blocks:
-            x, grid = b(x, grid)
-        x = s.snake(x)
-        x = s.last(x, grid)
-        output("audio", x, grid = grid)
-        return x
-
-    return module(s, forward)
-
 def codec(c):
     """The speech tokenizer's codec: independent quantizer, prenet, and
     upsampling waveform decoder passes."""
@@ -281,7 +149,15 @@ def codec(c):
     s = struct(
         quantizer = codec_quantizer(c, dense),
         prenet = codec_prenet(c, dense),
-        decoder = codec_decoder(c, dense),
+        decoder = snake_decoder(
+            c.codec_pre,
+            c.codec_width,
+            c.codec_up,
+            c.codec_rates,
+            dense,
+            snake_log,
+            clip = PACING["context"] + max(PACING["first"], PACING["every"]),
+        ),
     )
 
     def forward(s, quantize_arm, prenet_arm, decode_arm):
