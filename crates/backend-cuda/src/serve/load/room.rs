@@ -1263,8 +1263,8 @@ mod slab_tests {
     /// The slabs voxel models' size-only walks laid on a card, by name, as
     /// their boots recorded them (`diagnostics = "arm-trace"`: `[arm-trace]
     /// size-only walk: ...`), at their bf16 deployments. A walk needs a
-    /// device; a boot refuses by name any slab its fit does not count
-    /// ([`super::unpriced_slabs`]), and each it refused is recorded here.
+    /// device; a boot warns by name of any slab its fit does not count
+    /// ([`super::unpriced_slabs`]), and each it named is recorded here.
     const WALKED: &[(&str, &[&str])] = &[
         (
             "wan2",

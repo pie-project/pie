@@ -102,11 +102,3 @@ const STAND_IN_SPAN: usize = 1 << 42;
 pub fn stands_in(at: usize) -> bool {
     (STAND_IN..STAND_IN + STAND_IN_SPAN).contains(&at)
 }
-
-/// Whether a voxel load holds its walk to the slabs its fit states
-/// (`crate::dispatch::stated_scratch`): not on ROCm. Its stated slabs are
-/// read off its launches but no walk on a ROCm card has checked them, so a
-/// slab the fit did not price, or priced short, is warned of by name and
-/// laid at what the walk asked, rather than refusing a load the card
-/// served before the fit stated its slabs.
-pub const STATED_SLABS_HELD: bool = false;

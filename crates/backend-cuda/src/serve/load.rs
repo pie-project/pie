@@ -2488,27 +2488,15 @@ impl Shell {
                 "pre-warmed and ABI-verified size-walk lazy kernels via chunked batch JIT"
             );
         }
-        // A voxel load's fit counted the slabs its walk lays, by name: one it
-        // did not count is refused by name, the fit's room never checked
-        // against it.
+        // A voxel load's fit counted the slabs its walk lays, by name. Where
+        // the walk asks more of one than the fit's ledger counted (or asks
+        // one the fit never priced), the slab is laid at the larger and the
+        // boot says so once, naming both: the cache rows the fit left take
+        // the difference, and the card's fit refuses only where they cannot.
+        let mut past_ledger: Vec<(&'static str, u64, u64)> = Vec::new();
         if boot.voxels.is_some()
             && let Some(walked) = &walked
         {
-            let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
-            if !unpriced.is_empty() {
-                let unpriced = format!(
-                    "the size-only walk laid the slab(s) {unpriced:?}, which the voxel fit does \
-                     not count: their dispatch states no scratch \
-                     (`crate::dispatch::stated_scratch`)"
-                );
-                if crate::kernels_cuda::sizing::STATED_SLABS_HELD {
-                    return Err(Fault::Residency(unpriced));
-                }
-                tracing::warn!("{unpriced}; laid at what the walk asked");
-            }
-            // The walk lays no more of a slab than the fit's ledger
-            // counted of it: what the fit seated its classes beside is what
-            // the card holds.
             let ledger = voxel_ledger(
                 &shell.trace,
                 &shell.compiled,
@@ -2517,16 +2505,21 @@ impl Shell {
                 shell.device.ctx().tuning().gemm_workspace_mb(),
                 shell.rs_snapshots(),
             );
-            let past = walk_past_ledger(&walked.slabs, &ledger);
-            if !past.is_empty() {
-                let past = format!(
-                    "the size-only walk laid more of slab(s) than the voxel fit's ledger \
-                     counted (name, laid, counted): {past:?}"
-                );
-                if crate::kernels_cuda::sizing::STATED_SLABS_HELD {
-                    return Err(Fault::Residency(past));
+            past_ledger = walk_past_ledger(&walked.slabs, &ledger);
+            let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
+            for &(name, laid, counted) in &past_ledger {
+                if unpriced.contains(&name) {
+                    tracing::warn!(
+                        "slab `{name}`: the size-only walk laid {laid} bytes, which the voxel \
+                         fit does not count: its dispatch states no scratch \
+                         (`crate::dispatch::stated_scratch`); laid at what the walk asked"
+                    );
+                } else {
+                    tracing::warn!(
+                        "slab `{name}`: the size-only walk laid {laid} bytes, the voxel fit's \
+                         ledger counted {counted}; laid at the larger"
+                    );
                 }
-                tracing::warn!("{past}; laid at what the walk asked");
             }
             for (name, laid, counted) in walk_short_of_ledger(&walked.slabs, &ledger) {
                 tracing::info!(
@@ -2585,11 +2578,22 @@ impl Shell {
                     laid.iter().map(|(_, bytes)| bytes).sum::<usize>() >> 20,
                     walked_bytes >> 20,
                 );
-                for (name, laid, counted) in laid_against_ledger(&laid, &slabs) {
-                    tracing::warn!(
-                        "slab `{name}`: laid {laid} bytes, the voxel fit's ledger counts {counted}"
-                    );
+                let against = laid_against_ledger(&laid, &slabs);
+                for &(name, laid, counted) in &against {
+                    if !past_ledger.iter().any(|&(past, ..)| past == name) {
+                        tracing::warn!(
+                            "slab `{name}`: laid {laid} bytes, the voxel fit's ledger counts \
+                             {counted}"
+                        );
+                    }
                 }
+                // (a debug build holds the walk to the ledger: a slab laid
+                // past it is a miscount, never served quietly)
+                debug_assert!(
+                    against.is_empty(),
+                    "slab(s) laid apart from the voxel fit's ledger (name, laid, counted): \
+                     {against:?}"
+                );
                 Some(laid)
             }
             placed => placed,
@@ -2659,7 +2663,26 @@ impl Shell {
             }
             fitted => fitted,
         }
-        .map_err(|why| shell.expert_staging.short(why))?;
+        .map_err(|why| shell.expert_staging.short(why))
+        .map_err(|why| {
+            // (what the walk laid past the voxel fit's ledger is part of
+            // what the card fell short by)
+            let past: u64 = past_ledger
+                .iter()
+                .map(|&(_, laid, counted)| laid - counted)
+                .sum();
+            let named = |why: String| {
+                format!(
+                    "{why}; of it, {past} bytes the size-only walk laid past the voxel fit's \
+                     ledger (name, laid, counted): {past_ledger:?}"
+                )
+            };
+            match why {
+                Fault::Residency(why) if past > 0 => Fault::Residency(named(why)),
+                Fault::Card(why) if past > 0 => Fault::Card(named(why)),
+                why => why,
+            }
+        })?;
         // Arming measures what the bodies take where no record (the home's
         // or a committed one) held it.
         if shell.records_bodies() && !shell.bodies_from_record {

@@ -239,9 +239,3 @@ const STAND_IN_SPAN: usize = 1 << 42;
 pub fn stands_in(at: usize) -> bool {
     (STAND_IN..STAND_IN + STAND_IN_SPAN).contains(&at)
 }
-
-/// Whether a voxel load holds its walk to the slabs its fit states
-/// (`crate::dispatch::stated_scratch`): each slab its dispatches lay is
-/// stated by the function the launch sizes it with, and a walk the fit did
-/// not price, or laid past it, refuses the load.
-pub const STATED_SLABS_HELD: bool = true;
