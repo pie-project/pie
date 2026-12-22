@@ -612,10 +612,11 @@ impl Recorder {
     /// The guest input `name` as stated: a read stated alike is the same
     /// input, one stated otherwise another, which no reading may read beside it.
     /// States the token rows `over` holds for as a pass no fire may cut,
-    /// `lanes` of them read whole together ([`poem_ir::Trace::whole_tokens`]).
-    pub fn whole_tokens(&self, over: poem_ir::Guard, lanes: u32) {
+    /// `lanes` of them read whole together, each at most `most` rows where
+    /// stated ([`poem_ir::Trace::whole_tokens`]).
+    pub fn whole_tokens(&self, over: poem_ir::Guard, lanes: u32, most: Option<u32>) {
         let mut p = self.inner.borrow_mut();
-        let stated = poem_ir::WholeTokens { over, lanes };
+        let stated = poem_ir::WholeTokens { over, lanes, most };
         if !p.whole_tokens.contains(&stated) {
             p.whole_tokens.push(stated);
         }

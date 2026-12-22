@@ -474,16 +474,21 @@ pub(crate) static INPUTS: &[Op] = &[
             )
         },
     },
-    // (`lanes`, the lanes one pass of them no fire may cut carries, is the
-    // package's to state or not)
+    // (`lanes`, the lanes one pass of them no fire may cut carries, and
+    // `most`, the rows a lane of it reads at most, are the package's to
+    // state or not)
     Op {
         module: "inputs",
         name: "tokens",
-        params: &["inputs", "lanes"],
+        params: &["inputs", "lanes", "most"],
         call: |a, heap| {
             let inputs: Input = a.next()?;
             let lanes: Option<u32> = a.next()?;
-            result(heap, dsl("inputs.tokens", || inputs.tokens_passed(lanes))?)
+            let most: Option<u32> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.tokens", || inputs.tokens_passed(lanes, most))?,
+            )
         },
     },
     Op {

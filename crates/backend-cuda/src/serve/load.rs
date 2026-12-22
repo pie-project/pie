@@ -3049,17 +3049,19 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
 /// The widest token pass no fire cuts: a class whose program states its
 /// token pass is never cut (`arm.tokens(lanes = k)`: a prompt a
 /// bidirectional encoder reads, plbert, a text encoder) reads its `k` lanes
-/// whole together, each as many tokens as the load's `context` holds, or as
-/// its position table has rows where it reads one (plbert's 512); 0 where
-/// none states one (a causal prefill over a kv cache is cut).
+/// whole together, each as many tokens as its position table has rows or
+/// its program states the pass's length (plbert's 512, T5's 512), no more
+/// than the load's `context`; a pass bounded by neither floors only its `k`
+/// lanes, never the context. 0 where none states one (a causal prefill over
+/// a kv cache is cut).
 fn uncut_tokens(classes: &poem_ir::LaneClasses, context: u32) -> u32 {
     (classes.classes.iter())
         .filter(|class| class.voxel_rows.is_none())
         .filter_map(|class| class.whole)
         .map(|whole| {
-            (whole.positions)
-                .map_or(context, |rows| rows.min(context))
-                .saturating_mul(whole.lanes)
+            (whole.positions).map_or(whole.lanes, |rows| {
+                rows.min(context).saturating_mul(whole.lanes)
+            })
         })
         .max()
         .unwrap_or(0)
@@ -3601,6 +3603,15 @@ mod lane_share_tests {
         // cutting it changes nothing, and it states no whole pass
         for uncut in uncut_of("qwen3_tts", 65536) {
             assert_eq!(uncut, 0);
+        }
+        // flux reads T5, which has no position table: its pass is the 512
+        // ids the release cuts a prompt to, stated, not the load's context
+        // (which floored the L40S's top at 4096 and refused the load)
+        for uncut in uncut_of("flux", 65536) {
+            assert!(uncut <= 512, "flux's text pass: {uncut}");
+        }
+        for uncut in uncut_of("sd35", 65536) {
+            assert!(uncut <= 256, "sd35's text pass: {uncut}");
         }
     }
 

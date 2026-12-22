@@ -659,17 +659,22 @@ pub fn lane_classes(
                     .find(|(_, readers)| readers.contains(class))
                     .map(|(p, _)| *p),
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
-                whole: (trace.whole_tokens.iter())
-                    .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)))
-                    .map(|whole| whole.lanes)
-                    .max()
-                    .map(|lanes| poem_ir::WholePass {
+                whole: {
+                    let stated = (trace.whole_tokens.iter())
+                        .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)));
+                    let lanes = stated.clone().map(|whole| whole.lanes).max();
+                    // (a position table bounds a lane's rows; else the
+                    // length the program states, where it states one)
+                    let table = (positions.iter())
+                        .filter(|(_, readers)| readers.contains(class))
+                        .map(|(rows, _)| *rows)
+                        .max();
+                    let most = stated.map(|whole| whole.most).max().flatten();
+                    lanes.map(|lanes| poem_ir::WholePass {
                         lanes,
-                        positions: (positions.iter())
-                            .filter(|(_, readers)| readers.contains(class))
-                            .map(|(rows, _)| *rows)
-                            .max(),
-                    }),
+                        positions: table.or(most),
+                    })
+                },
             })
             .collect(),
     }

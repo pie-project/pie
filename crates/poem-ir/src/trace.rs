@@ -419,11 +419,15 @@ pub struct Trace {
 }
 
 /// A token pass no fire may cut ([`Trace::whole_tokens`]): its lanes are
-/// read whole, together, on the rows `over` holds for.
+/// read whole, together, on the rows `over` holds for, each at most `most`
+/// rows where the program states its length (an encoder reading no position
+/// table: T5's 512).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WholeTokens {
     pub over: Guard,
     pub lanes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<u32>,
 }
 
 impl Trace {
@@ -690,7 +694,9 @@ pub struct LaneClass {
 
 /// A class's token pass no fire may cut: `lanes` lanes of it read whole
 /// together, each at most `positions` rows where the class reads a position
-/// table (plbert's 512), else as many as the load's context.
+/// table (plbert's 512) or its program states the pass's length (T5's 512);
+/// `None` where neither bounds it, and then the pass floors nothing past its
+/// lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WholePass {
     pub lanes: u32,

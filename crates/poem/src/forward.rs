@@ -196,12 +196,19 @@ impl Input {
 
     /// [`Self::tokens`], where one pass of these rows no fire may cut carries
     /// `lanes` lanes of them whole (a prompt a bidirectional encoder reads:
-    /// 1; a guided pair read together: 2), stated where given.
+    /// 1; a guided pair read together: 2), each at most `most` rows where
+    /// the program states the pass's length, stated where given.
     #[must_use]
-    pub fn tokens_passed(&self, lanes: Option<u32>) -> Value {
+    pub fn tokens_passed(&self, lanes: Option<u32>, most: Option<u32>) -> Value {
         if let Some(lanes) = lanes {
             assert!(lanes != 0, "a token pass that is never cut carries no lane");
-            self.rec.whole_tokens(self.over.clone(), lanes);
+            assert!(most != Some(0), "a token pass of no rows");
+            self.rec.whole_tokens(self.over.clone(), lanes, most);
+        } else {
+            assert!(
+                most.is_none(),
+                "a token pass's length (`most`) states its lanes"
+            );
         }
         self.tokens()
     }

@@ -168,7 +168,7 @@ def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_token
         table = None
         if s.rel_bias != None:
             table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, max_tokens, buckets, 128.0, True)
-        y = s.embed(arm.tokens(lanes = 1))
+        y = s.embed(arm.tokens(lanes = 1, most = max_tokens))
         for layer in s.layers:
             y = layer(y, arm, rows, table)
         out = s.final_norm(y)
