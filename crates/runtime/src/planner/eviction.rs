@@ -1235,7 +1235,7 @@ impl ResidencyPlanner {
                     })
                     .contains(pid)
             };
-            let members = inner
+            let mut members: Vec<Victim> = inner
                 .procs
                 .iter()
                 .filter(|(pid, proc)| {
@@ -1259,11 +1259,17 @@ impl ResidencyPlanner {
                         // seating, residents between fires fall in no set.
                         // Waiting at a bind, held or idle, it makes no
                         // progress whatever is in flight of its own.
-                        && (!proc.firing() || proc.bind_waiting || proc.idle || proc.held)
-                        // A fire of its held short of device room holds its
-                        // sets' leases until room comes: its eviction would
-                        // wait on the room it was to give ([`super::RoomHeldFire`]).
-                        && proc.room_held == 0
+                        && (!proc.firing()
+                            || proc.bind_waiting
+                            || proc.idle
+                            || proc.held
+                            || proc.fires_all_held())
+                        // A fire of its held short of device room beside one
+                        // running: its eviction would wait on the running
+                        // one, and that one on the room the held one lacks
+                        // ([`super::RoomHeldFire`]). Held alone, nothing of it
+                        // runs and it parks as one between fires does.
+                        && (proc.room_held == 0 || proc.fires_all_held())
                         // On its way into a process: it was asked back.
                         && (!proc.holder || proc.idle)
                         && proc.state == Residency::Resident
@@ -1315,6 +1321,18 @@ impl ResidencyPlanner {
                         || quiet(),
                 })
                 .collect();
+            // The oldest waiter is never the victim while a younger one can
+            // be parked: the room the oldest stands to get only grows, so
+            // parks cannot go round, each for the other's ask.
+            if members.len() > 1
+                && let Some(oldest) = inner
+                    .queue
+                    .values()
+                    .find(|waiter| waiter.is_unmet())
+                    .map(|waiter| waiter.pid)
+            {
+                members.retain(|member| member.pid != oldest);
+            }
             Some((
                 VictimSet {
                     head,
@@ -1384,9 +1402,14 @@ impl ResidencyPlanner {
                 let waits = queued.contains(&pid);
                 // Not in a fire in flight, it runs nothing now: it yields as
                 // the victim set chose it (the one rule there).
-                let yields = proc.idle || proc.held || proc.bind_waiting || quiet || !proc.firing();
+                let yields = proc.idle
+                    || proc.held
+                    || proc.bind_waiting
+                    || quiet
+                    || !proc.firing()
+                    || proc.fires_all_held();
                 if proc.state != Residency::Resident
-                    || proc.room_held > 0
+                    || (proc.room_held > 0 && !proc.fires_all_held())
                     || (proc.holder && !proc.idle)
                     || (snapshot && !proc.holder)
                     || inner.bind_served(pid)

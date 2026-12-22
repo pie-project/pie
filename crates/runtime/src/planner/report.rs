@@ -9,6 +9,9 @@ use super::proc::Residency;
 use super::wait::WaitKind;
 use super::{ProcessId, ResidencyPlanner};
 
+/// Parks of one process past which it is said to thrash.
+const PARKS_SAID: u32 = 4;
+
 impl ResidencyPlanner {
     pub(super) fn report_evicted(self: &Arc<Self>, pid: ProcessId, freed: u32, rs_freed: RsUnits) {
         self.with_inner(|inner| {
@@ -19,6 +22,19 @@ impl ResidencyPlanner {
             inner.evicting.remove(&pid);
             debug_assert_eq!(proc.state, Residency::Evicting);
             proc.state = Residency::Evicted;
+            // Parked again and again, it thrashes: said once, by name.
+            proc.parks += 1;
+            if proc.parks > PARKS_SAID && !proc.parks_said {
+                proc.parks_said = true;
+                tracing::warn!(
+                    %pid,
+                    parks = proc.parks,
+                    held_fires = proc.room_held,
+                    kv_pages = freed,
+                    for_head = ?proc.evicted_for,
+                    "planner: a process parked more than {PARKS_SAID} times (thrash)"
+                );
+            }
             #[cfg(test)]
             inner.moves.push((pid, Some(proc.evicted_for)));
             // Parked again: the next suspended bind may come back.

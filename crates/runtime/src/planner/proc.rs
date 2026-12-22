@@ -39,10 +39,16 @@ pub(super) struct Proc {
     pub(super) bind_waiting: bool,
     /// Its fires the scheduler holds short of device room
     /// ([`super::RoomHeldFire`]): never run, they hold their sets' leases
-    /// until room comes, and an eviction of it waits on those leases, so
-    /// it is no victim while any is held: evicted, it would wait on the
-    /// room its own eviction was to give.
+    /// until room comes. Where every fire of its in flight is one of them
+    /// ([`Self::fires_all_held`]) nothing of it runs: it is parked as one
+    /// between fires is, its eviction waiting on no lease of theirs, and
+    /// they go again once it is back. With a fire of its running beside
+    /// them, its eviction would wait on that one, and that one on the room
+    /// the held ones lack: it is no victim.
     pub(super) room_held: u32,
+    /// Times it was parked, and whether that it was parked often is said.
+    pub(super) parks: u32,
+    pub(super) parks_said: bool,
     /// Restoring, its state back and committed, it waits for instances its
     /// rebinds cannot name yet (their pair parked with another process, or
     /// their room not given back): the instances it waits on, said by the
@@ -238,6 +244,13 @@ impl Proc {
         self.fires > 0 && self.fired_at.elapsed() < super::in_flight::FIRE_PROGRESS
     }
 
+    /// Every fire of its in flight is held short of device room: none of
+    /// them ran, none reads or writes its state, and it makes no progress
+    /// until room comes, which its own park may give.
+    pub(super) fn fires_all_held(&self) -> bool {
+        self.room_held > 0 && self.fires <= self.room_held
+    }
+
     pub(super) fn rank(&self) -> Rank {
         Rank::of(self.key, self.seq).kept(self.kept)
     }
@@ -266,6 +279,8 @@ impl Proc {
             idle: false,
             bind_waiting: false,
             room_held: 0,
+            parks: 0,
+            parks_said: false,
             rebind_waiting: None,
             roles_short_why: None,
             parked: None,

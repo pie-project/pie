@@ -168,11 +168,25 @@ impl ResidencyPlanner {
         self.with_inner(|inner| inner.procs.get(&pid).is_some_and(|proc| proc.room_held > 0))
     }
 
+    /// Whether every fire of `pid` in flight is held short of device room:
+    /// none of them ran, so none reads or writes its state.
+    #[must_use]
+    pub fn fires_all_held(&self, pid: ProcessId) -> bool {
+        self.with_inner(|inner| {
+            inner
+                .procs
+                .get(&pid)
+                .is_some_and(|proc| proc.fires_all_held())
+        })
+    }
+
     /// Waits until `quiesced` ends (an eviction's wait for its sets'
-    /// fires), unless a fire of `pid` is or comes to be held short of
-    /// device room: then `false` at once, and the eviction is taken back,
-    /// for that fire lands only once room comes, which the eviction was to
-    /// give. `true` once quiesced.
+    /// fires), or until every fire of `pid` still in flight is held short
+    /// of device room: those never ran and go again only once it is back,
+    /// so its state is still and the eviction goes on (`true`). Held beside
+    /// a fire of its running, `false` at once and the eviction is taken
+    /// back: the running fire may wait on the room the held one lacks,
+    /// which the eviction was to give.
     pub async fn quiesce_unless_held<F>(&self, pid: ProcessId, quiesced: F) -> bool
     where
         F: std::future::Future<Output = ()>,
@@ -188,6 +202,9 @@ impl ResidencyPlanner {
             let notified = signal.notified();
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
+            if self.fires_all_held(pid) {
+                return true;
+            }
             if self.room_held(pid) {
                 return false;
             }

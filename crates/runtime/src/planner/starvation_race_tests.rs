@@ -3000,31 +3000,37 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
     ));
 }
 
-/// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word
-/// chats at 8 at once): the shard's target fell under what the runtime
-/// had granted, the vm flush of a frame's pages was refused for room, and
-/// the scheduler held its fires to go again once room came. The planner
-/// evicted a process whose fire was among them; the eviction waited for
-/// that fire's lease, and the fire for the room the eviction was to give:
-/// neither ever ended, and every request waited until its client gave up.
+/// The field stall (a 30B mixture-of-experts model on Metal under a 2 GiB
+/// budget, 900-word chats at 8 at once): the shard's target fell under
+/// what the runtime had granted, the vm flush of a frame's pages was
+/// refused for room, and the scheduler held its fires to go again once
+/// room came. The planner evicted a process whose fire was among them; the
+/// eviction waited for that fire's lease, and the fire for the room the
+/// eviction was to give: neither ever ended.
 ///
-/// A fire held short of device room makes its process no victim, and an
-/// eviction already waiting on its leases is taken back when one of its
-/// fires comes to be held: the process stays resident, its sets unfenced,
-/// and the planner moves another.
+/// Held beside a fire of its that runs, the process is no victim, and an
+/// eviction already waiting on its leases is taken back: the process stays
+/// resident, its sets unfenced, and the planner moves another.
 #[tokio::test(flavor = "current_thread")]
-async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
+async fn an_eviction_waiting_on_a_fire_held_for_room_beside_a_running_one_is_taken_back() {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     use futures::FutureExt;
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
     let victim = leaving(&planner, model, false);
     let pid = victim.pid;
-    // A fire of its has bound its slots and leases its set.
-    let lease = victim
-        .ws
-        .fire_lease()
-        .expect("a fire leases the working set");
+    // Two fires of its have bound their slots and lease its set.
+    let (running, held_fire) = (planner.fire_in_flight(pid), planner.fire_in_flight(pid));
+    let leases = (
+        victim
+            .ws
+            .fire_lease()
+            .expect("a fire leases the working set"),
+        victim
+            .ws
+            .fire_lease()
+            .expect("a fire leases the working set"),
+    );
     planner.with_inner(|inner| {
         inner.begin_eviction(
             pid,
@@ -3037,10 +3043,10 @@ async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
     let mut evicting = Box::pin(super::exec::evict(planner.clone(), pid));
     assert!(
         evicting.as_mut().now_or_never().is_none(),
-        "the eviction waits for its fire to land"
+        "the eviction waits for its fires to land"
     );
-    // The vm flush of that fire's pages is refused for room: the scheduler
-    // holds it, to go again once room comes, its lease kept.
+    // The vm flush of one fire's pages is refused for room: the scheduler
+    // holds it, to go again once room comes, its lease kept. The other runs.
     let held = planner.fire_held_for_room(pid);
     assert!(
         evicting.as_mut().now_or_never().is_some(),
@@ -3056,8 +3062,9 @@ async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
         "its set is unfenced: its fires go on"
     );
 
-    // While its fire is held it is no victim; once the fire lands it is.
-    // Waiting on its client, it is a victim for anyone.
+    // While a fire of its runs beside the held one it is no victim; once
+    // only held fires are left, it is one.
+    // Waiting on its client, it is a victim for anyone but for that.
     planner.with_inner(|inner| inner.procs.get_mut(&pid).unwrap().idle = true);
     let head = ProcessId::new_v4();
     planner.with_inner(|inner| {
@@ -3085,12 +3092,52 @@ async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
     };
     assert!(
         !members(&planner).contains(&pid),
-        "a process whose fire waits for room is no victim"
+        "a process with a fire running beside one waiting for room is no victim"
     );
-    drop(held);
-    drop(lease);
+    drop(running);
+    drop(leases.0);
     assert!(
         members(&planner).contains(&pid),
-        "its fire gone, it is a victim again"
+        "its fires all held, none runs: it is a victim"
     );
+    drop((held, held_fire, leases.1));
+}
+
+/// Case B (16 lanes of a hybrid model, 4000-token prompts, 512 to decode):
+/// every lane's fire was held for room, each process "no victim" while its
+/// fire was held, and no park could give the room any of them waited on.
+/// A process whose fires are all held runs nothing: its eviction waits on
+/// no lease of theirs and goes on (they go again once it is back), and it
+/// is a victim like one between fires. Beside a fire of its that runs, the
+/// eviction is still taken back.
+#[tokio::test(flavor = "current_thread")]
+async fn an_eviction_waits_on_no_lease_of_a_fire_held_for_room() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    use futures::FutureExt;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    let victim = leaving(&planner, model, false);
+    let pid = victim.pid;
+    let fire = planner.fire_in_flight(pid);
+    let lease = victim
+        .ws
+        .fire_lease()
+        .expect("a fire leases the working set");
+    let held = planner.fire_held_for_room(pid);
+    assert_eq!(
+        planner
+            .quiesce_unless_held(pid, victim.ws.suspend_handle().quiesce())
+            .now_or_never(),
+        Some(true),
+        "its only fire is held: the eviction goes on, its lease unawaited"
+    );
+    let running = planner.fire_in_flight(pid);
+    assert_eq!(
+        planner
+            .quiesce_unless_held(pid, victim.ws.suspend_handle().quiesce())
+            .now_or_never(),
+        Some(false),
+        "a fire of its runs beside the held one: taken back"
+    );
+    drop((running, held, fire, lease));
 }

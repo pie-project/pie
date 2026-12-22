@@ -973,9 +973,10 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     );
     for handle in fence.handles.iter() {
         // A fire of its held short of device room lands only once room
-        // comes, which this eviction is to give: waited on, neither would
-        // ever end. The eviction is taken back instead, its sets unfenced,
-        // and the process is no victim while that fire is held.
+        // comes, which this eviction is to give: its leases are not waited
+        // on. Where all its fires are held, none ran and none goes again
+        // until it is back, so the eviction goes on; beside a running one,
+        // it is taken back, its sets unfenced.
         if !planner.quiesce_unless_held(pid, handle.quiesce()).await {
             tracing::debug!(
                 %pid,
@@ -993,6 +994,17 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
     // alone until that fold settles: the suspend waits for it, as it waits
     // for the fires themselves, and every way a fire ends wakes it.
     let rs_sets: Vec<_> = rs_working_sets.iter().copied().collect();
+    // A held fire that folds by a device count settles only once it runs,
+    // which waits for room: its process stays, as it did for its leases.
+    if planner.fires_all_held(pid) && crate::store::rs::device_folds_pending(&stores.rs, &rs_sets) {
+        tracing::debug!(
+            %pid,
+            "planner: an eviction is taken back: a fire of its held for room folds by a device count"
+        );
+        drop(fence);
+        planner.eviction_failed(pid);
+        return;
+    }
     crate::store::rs::device_folds_settled(&stores.rs, &rs_sets).await;
     let quiesced = began.elapsed();
     // Shard-autonomous VM eviction (`Unpin(Preserve)`): release runtime device
