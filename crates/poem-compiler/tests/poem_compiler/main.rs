@@ -43,6 +43,7 @@ mod minimax_h3_s_diffusers_release_lands_as_its_program_holds_it;
 mod muse_glimmer_1p5_s_tower_reads_its_table_at_patch_centres;
 mod programs;
 mod qwen3_vl_s_fused_fp8_experts_keep_each_block_s_factor;
+mod regions_side_by_side_share_no_bytes;
 mod release_values;
 mod sparse_gguf;
 mod the_bonsai_rht_signs_ingest_is_value_exact;
