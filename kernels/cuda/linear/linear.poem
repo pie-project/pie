@@ -122,7 +122,7 @@ def _pat_moe_mega(w4a8, first, clamped, gated):
         summed = ops.linear.weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", 1))
             p.export("y", y)
         else:
             p.export("y", summed)
@@ -159,7 +159,7 @@ def _pat_moe_experts(sel_kind, down_kind, glu_kind, gated, normed):
         summed = ops.linear.weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", 1))
             p.export("y", y)
         else:
             p.export("y", summed)
