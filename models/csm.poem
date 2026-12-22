@@ -32,6 +32,11 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+# The most frames a clip speaks, 12.5 a second: the release's
+# `generation_config.json` `max_new_tokens` (unsloth/csm-1b@39e8c756b's,
+# unverified vs sesame's).
+MAX_FRAMES = 125
+
 # Submodules: Llama-3.2 GQA stack for backbone & depth decoder. The bundled
 # Mimi codec is the one `lib/mimi.poem` builds.
 
@@ -109,7 +114,7 @@ def csm(c, kv_dt = None):
         depth = llama_stack(c.depth_layers, c.depth_hidden, c.depth_q_heads, c.depth_kv_heads, c.depth_head_dim, c.depth_inter, c.depth_theta, c.depth_eps, dt, kv_dt, depth_rope),
         books_head = expert_bank(c.depth_heads, c.vocab, c.depth_hidden, dtype.bf16),
         route = embed(n_audio_codes, c.depth_heads, dtype.bf16, values = route_values),
-        codec = mimi_codec(c.codec),
+        codec = mimi_codec(c.codec, MAX_FRAMES),
     )
 
     def forward(s, inputs):

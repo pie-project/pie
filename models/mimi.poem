@@ -14,7 +14,12 @@ load("./lib/sizes.poem", "sized")
 
 def mimi(c):
     """The Mimi codec of dimensions `c`."""
-    s = struct(**mimi_fields(c))
+    # Its release states no longest clip: Transformers' `MimiModel` encodes
+    # and decodes a clip of any length (its transformers attend in a sliding
+    # window, their positions rotary), and neither card nor config bounds
+    # one (`max_position_embeddings` bounds no check). Each deployment
+    # seats it.
+    s = struct(**mimi_fields(c, None))
 
     def forward(s, inputs):
         switch("reading", [
@@ -46,9 +51,11 @@ def mimi(c):
     # What a guest that codes through it reads: the audio's rate, a code
     # frame's samples, and the codebooks (each one's codes, and the books
     # of each group of the split quantizer: a group's codes decode into its
-    # own block of `hidden`'s columns).
+    # own block of `hidden`'s columns); its release states no longest clip
+    # (`largest`).
     meta = {
         "rate": 24000,
+        "largest": None,
         "frame_samples": mimi_frame_samples(c),
         "codebooks": {"size": c.codebook_size, "groups": [c.semantic_books, c.acoustic_books]},
     }
