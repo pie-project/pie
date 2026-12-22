@@ -216,10 +216,112 @@ impl FrameGrid {
                 .div_ceil(self.frame_period),
             None => DEFAULT_LATENT_FRAMES.div_ceil(self.latent_period),
         };
-        Ok((
+        Ok(self.at(periods))
+    }
+
+    /// The clip `periods` periods past the first frames: its pixel frames
+    /// and latent frames.
+    #[must_use]
+    pub fn at(&self, periods: u32) -> (u32, u32) {
+        (
             self.first_frames + periods * self.frame_period,
             self.first_latents + periods * self.latent_period,
-        ))
+        )
+    }
+
+    /// The periods past the first frames of a clip of `latents` latent
+    /// frames on this grid.
+    #[must_use]
+    pub fn periods(&self, latents: u32) -> u32 {
+        latents.saturating_sub(self.first_latents) / self.latent_period.max(1)
+    }
+}
+
+/// The most periods, fewer than `asked`, of a clip that `fits` (a clip
+/// `k` periods long), as a clip's rows grow with it: bisected, a check a
+/// halving; `None` where not even the shortest fits.
+fn most_periods(
+    asked: u32,
+    mut fits: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<u32>, Failed> {
+    if asked == 0 || !fits(0)? {
+        return Ok(None);
+    }
+    // `lo` fits, `hi` does not.
+    let (mut lo, mut hi) = (0, asked);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
+}
+
+/// The refusal of a clip `asked` periods long (`frames` frames) at `size`,
+/// where `fits` (a clip `k` periods long: the loop's refusal of it, `None`
+/// where it fits) refuses it: [`too_long`], of the most periods that fit.
+fn clip_refusal(
+    grid: &FrameGrid,
+    size: (u32, u32),
+    asked: u32,
+    default: bool,
+    mut refusal: impl FnMut(u32) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    let Some(refused) = refusal(asked)? else {
+        return Ok(None);
+    };
+    let most = most_periods(asked, |k| Ok(refusal(k)?.is_none()))?;
+    Ok(Some(too_long(
+        grid,
+        size,
+        grid.at(asked).0,
+        default,
+        most,
+        &refused,
+    )))
+}
+
+/// The 400 for a clip of `frames` frames at `size` that no fire of this
+/// deployment carries (`refused`, the loop's refusal of it): the most
+/// frames that fit at this size, on `frames`, where `most` periods do
+/// (`default`: the clip a request naming no `frames` gets); else, on
+/// `size`, that no clip of this size fits.
+fn too_long(
+    grid: &FrameGrid,
+    (width, height): (u32, u32),
+    frames: u32,
+    default: bool,
+    most: Option<u32>,
+    refused: &ApiError,
+) -> ApiError {
+    let why = refused.message();
+    match most {
+        Some(periods) => {
+            let fit = grid.at(periods).0;
+            let asked = if default {
+                format!("the clip a request naming no `frames` gets is {frames}")
+            } else {
+                format!("this one is {frames}")
+            };
+            invalid(
+                format!(
+                    "this deployment denoises a clip of at most {fit} frames at {width}x{height}; \
+                     {asked}: ask for at most {fit} `frames`"
+                ),
+                "frames",
+            )
+        }
+        None => invalid(
+            format!(
+                "no clip of {width}x{height} fits this deployment, not even its shortest, of {} \
+                 frames ({why})",
+                grid.at(0).0
+            ),
+            "size",
+        ),
     }
 }
 
@@ -520,14 +622,17 @@ pub async fn generate(
     // a stream that reads a latent of its own is a sample ([`sample_of`]).
     // A stream beside the clip is as long as the clip at the model's rate.
     let model_fps = model_fps.unwrap_or(DEFAULT_FPS);
-    let mut streams = sampler::streams(|name, decl| {
-        let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
-            .map(|i| (i.name.as_str(), i.axis, i.width))
-            .collect();
-        let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
-        let rows = stated_stream_rows(name, frames, model_fps)?;
-        sample_of(name, &inputs, &outputs, [lt, lh, lw], rows)
-    })?;
+    let lay = |frames: u32, lt: u32| {
+        sampler::streams(|name, decl| {
+            let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
+                .map(|i| (i.name.as_str(), i.axis, i.width))
+                .collect();
+            let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
+            let rows = stated_stream_rows(name, frames, model_fps)?;
+            sample_of(name, &inputs, &outputs, [lt, lh, lw], rows)
+        })
+    };
+    let streams = lay(frames, lt)?;
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
     let mut texts = vec![req.prompt.as_str()];
@@ -536,12 +641,54 @@ pub async fn generate(
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
     // A stream conditioning on a value nothing here makes is left out.
-    streams.retain(|stream| {
-        let inputs: Vec<&str> = stream.decl.inputs.iter().map(|i| i.name.as_str()).collect();
-        let made = |name: &str| made.first().is_some_and(|m| m.contains_key(name));
-        !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
-    });
-    streams.sort_by_key(|s| s.sample.is_some());
+    let kept = |mut streams: Vec<sampler::Stream>| {
+        streams.retain(|stream| {
+            let inputs: Vec<&str> = stream.decl.inputs.iter().map(|i| i.name.as_str()).collect();
+            let made = |name: &str| made.first().is_some_and(|m| m.contains_key(name));
+            !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
+        });
+        streams.sort_by_key(|s| s.sample.is_some());
+        streams
+    };
+    let streams = kept(streams);
+    // A clip longer than this deployment denoises at this size is the
+    // request's to fix: a 400 naming the most frames it does, found by the
+    // check the loop refuses by ([`sampler::refusal`]), its passes built
+    // and split as the loop's for each length tried; or, where none does,
+    // that no clip of this size fits.
+    let mut readings: Vec<String> = (0..sched.steps()).map(|i| sched.reading(i)).collect();
+    readings.dedup();
+    let refused = |streams: &[sampler::Stream]| -> std::result::Result<Option<ApiError>, Failed> {
+        let d = sampler::Denoise {
+            streams,
+            made: &made,
+            items: 1,
+            seed: req.seed,
+            sched: &sched,
+            cells,
+            guidance,
+            cfg,
+            constants: Vec::new(),
+            zeroed: Vec::new(),
+        };
+        for reading in &readings {
+            if let Some(refused) = sampler::refusal(&d, reading)? {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(None)
+    };
+    let asked = grid.periods(lt);
+    let refusal = clip_refusal(&grid, (width, height), asked, req.frames.is_none(), |k| {
+        if k == asked {
+            return refused(&streams);
+        }
+        let (f, l) = grid.at(k);
+        refused(&kept(lay(f, l)?))
+    })?;
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
+    }
     let clip_at = streams
         .iter()
         .position(|s| {
@@ -939,6 +1086,60 @@ mod tests {
         );
         let why = decode_streams(named(&[("registers", 5)]), |_| false).unwrap_err();
         assert!(why.contains("`registers`"), "{why}");
+    }
+
+    #[test]
+    fn a_clip_too_long_names_the_most_frames_that_fit_or_that_none_does() {
+        // Wan's grid at 832x480: 30x52 patches a latent frame, beside 512
+        // context rows; a fire carries at most `max` rows.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let rows = |k: u32| grid.at(k).1 * 30 * 52 + 512;
+        let asked = grid.periods(21); // 81 frames
+        let check = |max: u32, default: bool| {
+            let mut probes = 0;
+            let refusal = clip_refusal(&grid, (832, 480), asked, default, |k| {
+                probes += 1;
+                Ok((rows(k) > max).then(|| {
+                    images::rows_fit(rows(k), rows(k), max, 0).expect_err("past the fire")
+                }))
+            });
+            (refusal.ok().flatten(), probes)
+        };
+        // Fits: no refusal, one check.
+        let (refusal, probes) = check(40_000, false);
+        assert!(refusal.is_none());
+        assert_eq!(probes, 1);
+        // Fits with fewer: the count named is the longest clip that fits,
+        // one more period past it does not; a handful of checks.
+        let (refusal, probes) = check(20_000, true);
+        let refusal = refusal.expect("81 frames past 20000 rows");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("frames")));
+        assert!(
+            refusal.message().contains("at most 45 frames at 832x480"),
+            "{}",
+            refusal.message()
+        );
+        assert!(
+            refusal.message().contains("no `frames` gets is 81"),
+            "{}",
+            refusal.message()
+        );
+        assert!(rows(grid.periods(12)) <= 20_000 && rows(grid.periods(13)) > 20_000);
+        assert!(probes <= 7, "{probes} checks");
+        // Fits none: the size is to blame, no count named.
+        let (refusal, _) = check(1_000, false);
+        let refusal = refusal.expect("not even one frame");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        assert!(
+            refusal.message().starts_with("no clip of 832x480 fits"),
+            "{}",
+            refusal.message()
+        );
     }
 
     #[test]

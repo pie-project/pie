@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use compat::images;
+use compat::{ApiError, images};
 use inferlet::latent::prelude::*;
 use inferlet::model::{InputAxis, ScheduleKind, Solver};
 
@@ -369,6 +369,176 @@ fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
     (bits, cols)
 }
 
+/// What a lane input of a denoising pass binds that the loop makes itself:
+/// the stream's sample, a timestep (its sample's grid's, else the model's),
+/// the timestep the step lands on, or a constant (its index), each on its
+/// input's axis. Anything else is what the prompt makes.
+#[derive(Clone, Copy)]
+enum Bound {
+    Sample,
+    Timestep(InputAxis),
+    Target(InputAxis),
+    Constant(usize, InputAxis),
+}
+
+/// Binds the lanes of `part`'s groups (of `d`'s, `1 + cfg` an item) on `pass` for `reading`, a stream a
+/// lane: each input a stream is given, else what the loop makes of it
+/// ([`Bound`], from `chan`: a group, a stream, what it binds), else what its
+/// group's prompt makes. `constant` names a constant's index; `lands`,
+/// whether the step's landing timestep is bound. Returns the lanes placed.
+fn bind_part(
+    pass: &ForwardPass,
+    reading: &str,
+    part: &[u32],
+    d: &Denoise<'_>,
+    constant: impl Fn(&str) -> Option<usize>,
+    mut chan: impl FnMut(u32, usize, Bound) -> std::result::Result<Channel, Failed>,
+    lands: bool,
+) -> std::result::Result<Vec<Placed>, Failed> {
+    let (per, variants) = (d.streams.len() as u32, 1 + u32::from(d.cfg));
+    let mut placed = Vec::new();
+    for (pos, &g) in part.iter().enumerate() {
+        let pos = pos as u32;
+        let made = (d.made.get(g as usize))
+            .ok_or_else(|| format!("no prompt's inputs for group {g} of {variants} an item"))?;
+        for (s, stream) in d.streams.iter().enumerate() {
+            let at = pos * per + s as u32;
+            on(pass, at, reading, &stream.name)?;
+            pass.group(at, pos)?;
+            // A stream holding no sample and given nothing conditions its
+            // group: the context rows the prompt made. A given latent's rows
+            // are its cells.
+            let given = |name: &str| {
+                (stream.given.iter())
+                    .find(|(n, _)| n == name)
+                    .map(|(_, ch)| ch)
+            };
+            let context = stream.sample.is_none() && stream.given.is_empty();
+            let rows = match (&stream.sample, given("latents")) {
+                (Some(plan), _) => plan.shape.rows_and_width().0,
+                (None, Some(latent)) => {
+                    let shape = latent.shape();
+                    let dims = shape.dims();
+                    dims[..dims.len().saturating_sub(1)].iter().product()
+                }
+                (None, None) => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
+            };
+            placed.push(Placed {
+                lane: at,
+                group: pos,
+                context,
+                rows,
+            });
+            for input in &stream.decl.inputs {
+                if let Some(ch) = given(&input.name) {
+                    pass.input(at, &input.name, ch)?;
+                    continue;
+                }
+                let name = input.name.as_str();
+                let bound = match name {
+                    _ if stream
+                        .sample
+                        .as_ref()
+                        .is_some_and(|plan| plan.input == name) =>
+                    {
+                        Some(Bound::Sample)
+                    }
+                    "latents" => Some(Bound::Sample),
+                    "timestep" => Some(Bound::Timestep(input.axis)),
+                    "target_timestep" if lands => Some(Bound::Target(input.axis)),
+                    _ => constant(name).map(|at| Bound::Constant(at, input.axis)),
+                };
+                let ch = match bound {
+                    Some(bound) => chan(g, s, bound)?,
+                    None if made.contains_key(name) => made[name],
+                    None => return Err(unbound(&stream.name, name)),
+                };
+                pass.input(at, name, &ch)?;
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// Whether a fire of `(total, widest)` rows, as a pass counts them, fits
+/// this deployment: no more than one fire carries, and no lane past a
+/// sequence where a lane of `streams` reads a state (a kv cache, a recurrent
+/// state); a stateless one, no more than a fire and its inputs' stated
+/// most. A size past it is the request's to fix: a 400 naming both figures.
+fn fit(streams: &[Stream]) -> impl Fn((u32, u32)) -> std::result::Result<(), ApiError> {
+    let seat = sequence_seat(
+        streams.iter().any(|s| s.decl.state),
+        model::max_sequence_tokens(),
+    );
+    let max = model::max_pass_rows();
+    move |(total, widest)| images::rows_fit(total, widest, max, seat)
+}
+
+/// A step's fires: every group in one where it fits (`pass_of(groups,
+/// None)`), else each group a fire of its own (`pass_of([g], Some(i))`),
+/// as the release runs each its own forward; the refusal `fits` answers
+/// where a fire of one group does not fit (the inner error).
+fn split<P>(
+    groups: &[u32],
+    fits: &impl Fn((u32, u32)) -> std::result::Result<(), ApiError>,
+    mut pass_of: impl FnMut(&[u32], Option<usize>) -> std::result::Result<(P, (u32, u32)), Failed>,
+) -> std::result::Result<std::result::Result<Vec<P>, ApiError>, Failed> {
+    let (whole, rows) = pass_of(groups, None)?;
+    if groups.len() < 2 || fits(rows).is_ok() {
+        return Ok(fits(rows).map(|()| vec![whole]));
+    }
+    let mut parts = Vec::with_capacity(groups.len());
+    for (i, &g) in groups.iter().enumerate() {
+        let (pass, rows) = pass_of(&[g], Some(i))?;
+        if let Err(refused) = fits(rows) {
+            return Ok(Err(refused));
+        }
+        parts.push(pass);
+    }
+    Ok(Ok(parts))
+}
+
+/// The refusal [`denoise`] answers `d` with for its fires' rows on
+/// `reading`, before a pass is sent: its passes built and split as the loop
+/// builds and splits them, stand-ins of the samples' shapes bound, nothing
+/// submitted. `None` where every fire fits.
+pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<ApiError>, Failed> {
+    let variants = 1 + u32::from(d.cfg);
+    let groups: Vec<u32> = (0..d.items * variants).collect();
+    let constants: Vec<&str> = std::iter::once("guidance")
+        .chain(d.constants.iter().map(|(name, _)| *name))
+        .collect();
+    let lands =
+        (d.streams.iter()).any(|s| s.decl.inputs.iter().any(|i| i.name == "target_timestep"));
+    let fits = fit(d.streams);
+    let built = split(&groups, &fits, |part, _| {
+        let pass = ForwardPass::new();
+        let constant = |name: &str| constants.iter().position(|c| *c == name);
+        bind_part(
+            &pass,
+            reading,
+            part,
+            d,
+            constant,
+            |_, s, bound| {
+                Ok(match bound {
+                    Bound::Sample => (d.streams[s].sample.as_ref())
+                        .ok_or("a stream reads `latents` and holds no sample")?
+                        .shape
+                        .channel(),
+                    Bound::Timestep(axis) | Bound::Target(axis) | Bound::Constant(_, axis) => {
+                        *Scalar::new(false).of(axis)
+                    }
+                })
+            },
+            lands,
+        )?;
+        let rows = pass.rows()?;
+        Ok(((), (rows.total, rows.widest_lane.unwrap_or(0))))
+    })?;
+    Ok(built.err())
+}
+
 /// Runs `d`'s loop on `pipe`: every step's pass submitted, the samples left
 /// in their channels.
 #[expect(
@@ -653,74 +823,31 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                    last: bool|
      -> std::result::Result<(ForwardPass, (u32, u32)), Failed> {
         let pass = ForwardPass::new();
-        let mut placed = Vec::new();
-        for (pos, &g) in part.iter().enumerate() {
-            let pos = pos as u32;
-            let item = g / variants;
-            {
-                let made = &d.made[g as usize];
-                for (s, stream) in d.streams.iter().enumerate() {
-                    let at = pos * per + s as u32;
-                    on(&pass, at, reading, &stream.name)?;
-                    pass.group(at, pos)?;
-                    // A stream holding no sample and given nothing conditions
-                    // its group: the context rows the prompt made. A given
-                    // latent's rows are its cells.
-                    let given = |name: &str| {
-                        (stream.given.iter())
-                            .find(|(n, _)| n == name)
-                            .map(|(_, ch)| ch)
-                    };
-                    let context = stream.sample.is_none() && stream.given.is_empty();
-                    let rows = match (&stream.sample, given("latents")) {
-                        (Some(plan), _) => plan.shape.rows_and_width().0,
-                        (None, Some(latent)) => {
-                            let shape = latent.shape();
-                            let dims = shape.dims();
-                            dims[..dims.len().saturating_sub(1)].iter().product()
-                        }
-                        (None, None) => made.get("context").map_or(0, |ctx| ctx.shape().dims()[0]),
-                    };
-                    placed.push(Placed {
-                        lane: at,
-                        group: pos,
-                        context,
-                        rows,
-                    });
-                    let sample = samples.iter().find(|x| x.item == item && x.s == s as u32);
-                    let plan = stream.sample.as_ref().zip(sample);
-                    for input in &stream.decl.inputs {
-                        if let Some(ch) = given(&input.name) {
-                            pass.input(at, &input.name, ch)?;
-                            continue;
-                        }
-                        let ch = match (input.name.as_str(), plan) {
-                            (name, Some((plan, x))) if name == plan.input => {
-                                x.x_in.as_ref().unwrap_or(&x.x)
-                            }
-                            ("latents", _) => {
-                                return Err("a stream reads `latents` and holds no sample".into());
-                            }
-                            ("timestep", Some((_, x))) => {
-                                grids[x.grid].t.as_ref().unwrap_or(&t).of(input.axis)
-                            }
-                            ("timestep", None) => t.of(input.axis),
-                            ("target_timestep", _) if lands.is_some() => {
-                                lands.as_ref().expect("lands").of(input.axis)
-                            }
-                            (name, _) if constants.iter().any(|(c, _)| *c == name) => constants
-                                .iter()
-                                .find(|(c, _)| *c == name)
-                                .map(|(_, x)| x.of(input.axis))
-                                .expect("a constant"),
-                            (other, _) if made.contains_key(other) => &made[other],
-                            (other, _) => return Err(unbound(&stream.name, other)),
-                        };
-                        pass.input(at, &input.name, ch)?;
+        let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
+        let mut placed = bind_part(
+            &pass,
+            reading,
+            part,
+            &d,
+            constant,
+            |g, s, bound| {
+                let item = g / variants;
+                let x = samples.iter().find(|x| x.item == item && x.s == s as u32);
+                Ok(match (bound, x) {
+                    (Bound::Sample, Some(x)) => x.x_in.unwrap_or(x.x),
+                    (Bound::Sample, None) => {
+                        return Err("a stream reads `latents` and holds no sample".into());
                     }
-                }
-            }
-        }
+                    (Bound::Timestep(axis), Some(x)) => {
+                        *grids[x.grid].t.as_ref().unwrap_or(&t).of(axis)
+                    }
+                    (Bound::Timestep(axis), None) => *t.of(axis),
+                    (Bound::Target(axis), _) => *lands.as_ref().expect("lands").of(axis),
+                    (Bound::Constant(at, axis), _) => *constants[at].1.of(axis),
+                })
+            },
+            lands.is_some(),
+        )?;
         if causal_context {
             let (bits, cols) = causal_context_mask(&mut placed);
             if let Some(rows) = (bits.len() as u32).checked_div(cols) {
@@ -735,30 +862,12 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         pass.epilogue(epilogue_of(part.to_vec(), last));
         Ok((pass, rows))
     };
-    // A size wider than one fire carries is the request's to fix: a 400
-    // naming both figures, before a pass is sent. A lane reading a state (a
-    // kv cache, a recurrent state) holds no more than a sequence of the
-    // deployment; a stateless one, no more than a fire and its inputs'
-    // stated most.
-    let seat = sequence_seat(
-        d.streams.iter().any(|s| s.decl.state),
-        model::max_sequence_tokens(),
-    );
-    let fits =
-        |(total, widest): (u32, u32)| images::rows_fit(total, widest, model::max_pass_rows(), seat);
+    let fits = fit(d.streams);
     let parts_of = |reading: &str, first: bool| -> std::result::Result<Vec<ForwardPass>, Failed> {
-        let (whole, rows) = pass_of(reading, first, &groups, true)?;
-        if groups.len() < 2 || fits(rows).is_ok() {
-            fits(rows)?;
-            return Ok(vec![whole]);
-        }
-        let mut parts = Vec::with_capacity(groups.len());
-        for (i, &g) in groups.iter().enumerate() {
-            let (pass, rows) = pass_of(reading, first && i == 0, &[g], i + 1 == groups.len())?;
-            fits(rows)?;
-            parts.push(pass);
-        }
-        Ok(parts)
+        Ok(split(&groups, &fits, |part, at| match at {
+            None => pass_of(reading, first, part, true),
+            Some(i) => pass_of(reading, first && i == 0, part, i + 1 == groups.len()),
+        })??)
     };
     let mut passes: Vec<((String, bool), Vec<ForwardPass>)> = Vec::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
