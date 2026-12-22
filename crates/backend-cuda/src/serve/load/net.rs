@@ -434,7 +434,7 @@ pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Served, lane_carries, readings, worse};
+    use super::{Served, lane_carries, readings, whole_readings, worse};
     use crate::serve::load::VoxelClass;
     use poem_exec::feeds::VoxelNeed;
     use poem_ir::GuestInput;
@@ -762,8 +762,9 @@ mod tests {
     /// omnivoice: its latents alone (40960 stated), 6730 against 6573. f5:
     /// a guided pair's spans and features attend patches, its mel is a
     /// lane's: 131072 tokens a lane, 32768 frames beside a 65536 top for
-    /// both. wan2: its denoiser attends latents stating no most (the
-    /// lane's tokens unbounded): every reading apart.
+    /// both. wan2 1.3B: its denoiser attends latents stating no most (the
+    /// lane's tokens unbounded): every reading apart, ours 155872 latents
+    /// and 1597440 pixels against main's 512 of each: ours stays.
     #[test]
     fn a_lane_joins_by_what_the_load_computes_of_its_tokens() {
         let lane_tokens = |classes: &[VoxelClass], inputs: &[GuestInput]| {
@@ -859,41 +860,87 @@ mod tests {
         assert_eq!(ours.readings, vec![(f5.clone(), 32768)]);
         assert_eq!(main.readings, vec![(f5, 32768)]);
         assert_eq!(worse(&ours, &main, u64::MAX), None);
-        // wan2: its denoiser's latents state no most
+        // wan2 1.3B, L40S (b5aw): main's 512 rows a class, ours its
+        // denoiser's latents 155872 beside a 38968-token top; its decode's
+        // latents (`most(6240, tile = 1024)`) and its encode's pixels; its
+        // text's two passes over `context` (512 rows) each a whole pass,
+        // whole under either top
         let tiled = |most, tile| Some(RowCount::Tiled { most, tile });
+        let context = input("context", Some(RowCount::Exact(512)));
         let inputs = [
+            context.clone(),
             input("latents", None),
-            input("latents", tiled(32760, 1560)),
-            input("pixels", most(4 * 64 * 32760)),
+            context,
+            input("latents", tiled(6240, 1024)),
+            input("pixels", most(1_597_440)),
         ];
+        let decode = VoxelNeed::Tiled {
+            most: 6240,
+            tile: 1024,
+        };
         let classes = [
-            grown(0, (1, 1), VoxelNeed::PerToken(4, 1), vec![0]),
-            grown(
-                1,
-                (1, 1),
-                VoxelNeed::Tiled {
-                    most: 32760,
-                    tile: 1560,
-                },
-                vec![1],
-            ),
-            grown(2, (1, 1), VoxelNeed::PerLane(4 * 64 * 32760), vec![2]),
+            grown(2, (1, 1), VoxelNeed::PerToken(4, 1), vec![1]),
+            grown(4, (1, 1), VoxelNeed::PerToken(4, 1), vec![1]),
+            grown(6, (1, 1), decode, vec![3]),
+            grown(7, (1, 1), VoxelNeed::PerLane(1_597_440), vec![4]),
+            grown(8, (1, 1), decode, vec![3]),
+            grown(9, (1, 1), VoxelNeed::PerLane(1_597_440), vec![4]),
         ];
         assert_eq!(lane_tokens(&classes, &inputs), 0);
-        let wan2 = lane(
-            &classes,
-            &inputs,
-            4096,
-            &[(0, 16384), (1, 3120), (2, 1 << 20)],
-        );
-        assert_eq!(
-            wan2.readings,
+        let whole = |served: Served, top| {
+            let stated = [
+                ("`context`".to_string(), 512),
+                ("`context`".to_string(), 512),
+            ];
+            let mut readings = served.readings;
+            readings.extend(whole_readings(&stated, top));
+            Served { readings, ..served }
+        };
+        let ours = Served {
+            slots: 5,
+            clips: 2,
+            room: 16_335_405_888,
+            ..lane(
+                &classes,
+                &inputs,
+                38968,
+                &[
+                    (2, 155_872),
+                    (4, 155_872),
+                    (6, 6240),
+                    (7, 1_597_440),
+                    (8, 6240),
+                    (9, 1_597_440),
+                ],
+            )
+        };
+        let main = Served {
+            slots: 3,
+            clips: 1,
+            room: 7_952_355_264,
+            ..lane(
+                &classes,
+                &inputs,
+                38968,
+                &[(2, 512), (4, 512), (6, 6240), (7, 512), (8, 6240), (9, 512)],
+            )
+        };
+        let (ours, main) = (whole(ours, 38968), whole(main, 38968));
+        let context = ("`context`'s whole pass".to_string(), 512);
+        let at = |latents, pixels| {
             vec![
-                ("`latents`".to_string(), 16384),
-                ("`latents`".to_string(), 3120),
-                ("`pixels`".to_string(), 1 << 20),
+                ("`latents`".to_string(), latents),
+                ("`latents`".to_string(), 6240),
+                ("`pixels`".to_string(), pixels),
+                context.clone(),
+                context.clone(),
             ]
-        );
+        };
+        assert_eq!(ours.readings, at(155_872, 1_597_440));
+        assert_eq!(main.readings, at(512, 512));
+        let bar = 8611 << 20;
+        assert_eq!(worse(&ours, &main, bar), None);
+        assert!(worse(&main, &ours, bar).is_some_and(|said| said.contains("latents")));
     }
 
     /// f5's lane (its spans and its frames' features, a guided pair a
