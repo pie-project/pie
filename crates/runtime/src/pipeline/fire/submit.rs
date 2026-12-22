@@ -707,7 +707,10 @@ pub(crate) fn voxel_ceiling(
 
 /// Refuses at admission a pass whose voxels can never fit a fire: a clip,
 /// or all of them, past the rows its lanes' classes carry
-/// ([`voxel_ceiling`]). Checked once its lanes' words are stamped.
+/// ([`voxel_ceiling`]). Checked once its lanes' words are stamped. Led by
+/// its code ([`crate::planner::NEVER_FITS`]): the request is too large for
+/// this deployment, the client's to shrink, however the text is wrapped on
+/// the way.
 pub(crate) fn admit_pass_voxels(
     req: &crate::engine::FireRequest,
     classes: &poem_ir::LaneClasses,
@@ -719,11 +722,14 @@ pub(crate) fn admit_pass_voxels(
         for clip in &voxels.clips {
             let clip_rows = clip.iter().map(|&n| u64::from(n)).product::<u64>();
             if clip_rows > cap {
-                return Err(format!(
-                    "pipeline: lane {}'s indivisible voxel clip {clip:?} of {clip_rows} rows \
-                     exceeds the {cap} voxel rows a fire of its class holds — this request can \
-                     never fit on this engine",
-                    voxels.lane
+                return Err(crate::planner::lead_code(
+                    crate::planner::NEVER_FITS,
+                    format!(
+                        "pipeline: lane {}'s indivisible voxel clip {clip:?} of {clip_rows} rows \
+                         exceeds the {cap} voxel rows a fire of its class holds — this request \
+                         can never fit on this engine",
+                        voxels.lane
+                    ),
                 ));
             }
         }
@@ -734,9 +740,12 @@ pub(crate) fn admit_pass_voxels(
         .map(::engine::fire::StepVoxels::voxels)
         .fold(0u64, u64::saturating_add);
     if total > cap {
-        return Err(format!(
-            "pipeline: pass carries {total} voxel rows, exceeding the {cap} a fire of its \
-             classes holds — this request can never fit on this engine"
+        return Err(crate::planner::lead_code(
+            crate::planner::NEVER_FITS,
+            format!(
+                "pipeline: pass carries {total} voxel rows, exceeding the {cap} a fire of its \
+                 classes holds — this request can never fit on this engine"
+            ),
         ));
     }
     Ok(())
