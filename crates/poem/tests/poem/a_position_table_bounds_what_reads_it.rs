@@ -1,7 +1,7 @@
 //! A learned position table holds as many rows as its release indexes, and
 //! a device reads a position past its end as its first row: a wrong answer
 //! with no error. What reads one states its rows, where a guest stops: a
-//! transcribing decoder's `transcribe.positions`.
+//! transcribing decoder's `transcribe.positions`, an encoder's `context`.
 
 use std::path::PathBuf;
 
@@ -86,6 +86,33 @@ fn a_transcribing_decoder_states_its_position_table() {
             assert_eq!(
                 stated, table,
                 "`{entry}` at `{size}`: `transcribe.positions` against its decoder's table"
+            );
+        }
+    }
+}
+
+/// An encoder reading a learned position table serves a context of its
+/// rows, the tokens its release reads: one whose positions start past a
+/// padding offset (XLM-R's and MPNet's 2) holds fewer than its config's
+/// `max_position_embeddings`, which would read as a context two tokens
+/// longer (bge_m3's 8192 of 8194, multilingual_e5_large's 512 of 514).
+#[test]
+fn an_encoder_s_context_is_its_position_table() {
+    let entries = entries_holding("pos_offset");
+    assert!(entries.len() >= 3, "{entries:?}");
+    for entry in &entries {
+        for (size, program, meta) in sized(entry) {
+            let stated = poem::meta::context(&meta.to_string());
+            let table = position_tables(&program)
+                .first()
+                .map(|&rows| i64::from(rows));
+            if table.is_none() {
+                // (a rotary size reads no table: its config's length stands)
+                continue;
+            }
+            assert_eq!(
+                stated, table,
+                "`{entry}` at `{size}`: its context against its position table"
             );
         }
     }
