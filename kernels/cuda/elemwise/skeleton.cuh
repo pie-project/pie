@@ -38,10 +38,21 @@ struct Planes {
 };
 
 // How parameter `k` is stored, two bits of DT each: a bf16 plane, an f32
-// one, or (a scalar's) an i32 element.
+// one, (a scalar's) an i32 element, or an f16 plane.
 constexpr int kBf16 = 0;
 constexpr int kF32 = 1;
 constexpr int kI32 = 2;
+constexpr int kF16 = 3;
+
+// A 2-byte element of a plane stored `dtype` (bf16 or f16), widened.
+__device__ __forceinline__ float half_to_f32(int dtype, unsigned short bits) {
+    return dtype == kF16 ? f16_to_f32(f16{bits}) : __uint_as_float(static_cast<unsigned>(bits) << 16);
+}
+
+// `v` rounded to a 2-byte plane stored `dtype` (bf16 or f16): its bits.
+__device__ __forceinline__ unsigned short f32_to_half(int dtype, float v) {
+    return dtype == kF16 ? f32_to_f16(v).raw : f32_to_bf16(v).raw;
+}
 
 // The sums a skeleton combines over the row in one pass of its barriers
 // (`reduce_sums`).
@@ -178,7 +189,7 @@ struct RowSkeleton {
                 } else if (dtype(k) == kF32) {
                     ones[k] = static_cast<const float*>(plane.base)[at];
                 } else {
-                    ones[k] = bf16_to_f32(static_cast<const bf16*>(plane.base)[at]);
+                    ones[k] = half_to_f32(dtype(k), static_cast<const unsigned short*>(plane.base)[at]);
                 }
                 continue;
             }
@@ -255,20 +266,25 @@ struct RowSkeleton {
             const uint4& word = e % 8 < 4 ? in[k][e / 8] : hi[k][e / 8];
             return reinterpret_cast<const float*>(&word)[e % 4];
         }
-        return bf16_to_f32(reinterpret_cast<const bf16*>(&in[k][e / 8])[e % 8]);
+        return half_to_f32(dtype(k), reinterpret_cast<const unsigned short*>(&in[k][e / 8])[e % 8]);
     }
 
-    // `v` as result `k` holds it: rounded to the plane's bf16, which is
-    // what a later read of the result sees. It comes back as a permute of
-    // the stored pair rather than the rounded f32, so a body that keeps it
-    // across a reduction holds the pair packed and unpacks it where it is
-    // read: a row of 4 vectors a thread then fits 64 registers, as the hand
-    // register kernel does.
+    // `v` as result `k` holds it: rounded to the plane's bf16 (or f16),
+    // which is what a later read of the result sees. A bf16 comes back as a
+    // permute of the stored pair rather than the rounded f32, so a body that
+    // keeps it across a reduction holds the pair packed and unpacks it where
+    // it is read: a row of 4 vectors a thread then fits 64 registers, as the
+    // hand register kernel does.
     __device__ __forceinline__ float st(int k, int e, float v) {
         if (out_dtype(k) == kF32) {
             uint4& word = e % 8 < 4 ? out[k][e / 8] : out_hi[k][e / 8];
             reinterpret_cast<float*>(&word)[e % 4] = v;
             return v;
+        }
+        if (out_dtype(k) == kF16) {
+            const f16 h = f32_to_f16(v);
+            reinterpret_cast<unsigned short*>(&out[k][e / 8])[e % 8] = h.raw;
+            return f16_to_f32(h);
         }
         reinterpret_cast<bf16*>(&out[k][e / 8])[e % 8] = f32_to_bf16(v);
         const unsigned pair = reinterpret_cast<const unsigned*>(&out[k][e / 8])[e % 8 / 2];
@@ -278,6 +294,8 @@ struct RowSkeleton {
     // `v` rounded to bf16 and back: a value the program a body came from
     // stores between two ops, read on as it stored it.
     __device__ __forceinline__ float round_bf16(float v) const { return bf16_to_f32(f32_to_bf16(v)); }
+    // `v` rounded to f16 and back, as `round_bf16`.
+    __device__ __forceinline__ float round_f16(float v) const { return f16_to_f32(f32_to_f16(v)); }
 
     // An angle as the hand kernels turn one (`__sincosf`).
     __device__ __forceinline__ float sin(float v) const { return __sinf(v); }
@@ -549,7 +567,7 @@ struct LoopSkeleton {
             } else {
                 const unsigned short* p = reinterpret_cast<const unsigned short*>(plane.base) + elem_idx;
                 const unsigned short bits = READ_ONLY ? __ldg(p) : *p;
-                in_val[k] = __uint_as_float(static_cast<unsigned>(bits) << 16);
+                in_val[k] = half_to_f32(dtype(k), bits);
             }
         }
     }
@@ -570,12 +588,14 @@ struct LoopSkeleton {
             out_val[k] = v;
             return v;
         }
-        const bf16 b = f32_to_bf16(v);
-        out_bf16[k] = b;
-        return bf16_to_f32(b);
+        // a 2-byte result's bits (bf16 or f16), stored as they are
+        const unsigned short bits = f32_to_half(out_dtype(k), v);
+        out_bf16[k] = bf16{bits};
+        return half_to_f32(out_dtype(k), bits);
     }
 
     __device__ __forceinline__ float round_bf16(float v) const { return bf16_to_f32(f32_to_bf16(v)); }
+    __device__ __forceinline__ float round_f16(float v) const { return f16_to_f32(f32_to_f16(v)); }
     __device__ __forceinline__ float sin(float v) const { return __sinf(v); }
     __device__ __forceinline__ float cos(float v) const { return __cosf(v); }
 

@@ -9,8 +9,8 @@
 //! A stream step ([`Forward::stream`]) runs several lanes at once, each its own
 //! request word: a diffusion transformer's denoise, its lanes attending each other.
 //!
-//! Each value is f32 on the host, rounded to bf16 where the trace types it
-//! so (an [`Forward::exact`] forward keeps it f32). A row's result depends only on that row (and, in attention, on its
+//! Each value is f32 on the host, rounded to bf16 or f16 where the trace
+//! types it so (an [`Forward::exact`] forward keeps it f32). A row's result depends only on that row (and, in attention, on its
 //! lane's earlier rows), never on which other rows a step or a rank holds:
 //! one rank holding every expert and `N` ranks holding a part each answer
 //! the same bits, which is what [`Forward`] is for.
@@ -35,6 +35,7 @@ use poem_ir::{
     Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, Trace,
     Turn, Ty, ValueId,
 };
+use poem_loop::skeleton::round_f16;
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, StreamLane, StreamStep};
@@ -279,7 +280,7 @@ pub struct Forward {
     /// Values consumed directly by `Collective::AllReduce`: keep full f32
     /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
     pre_allreduce: Vec<bool>,
-    /// Whether every value is held at f32, bf16-typed or not ([`Forward::exact`]).
+    /// Whether every value is held at f32, bf16- or f16-typed or not ([`Forward::exact`]).
     exact: bool,
 }
 
@@ -753,9 +754,11 @@ impl Forward {
                     v.len()
                 ));
             }
-            // A plane declared f32 is read at f32; any other at bf16.
+            // A plane declared f32 is read at f32, one declared f16 at f16;
+            // any other at bf16.
             let v = match param.dtype {
                 Dtype::F32 => v,
+                Dtype::F16 => v.into_iter().map(round_f16).collect(),
                 _ => v.into_iter().map(bf16).collect(),
             };
             weights[id] = Some(Held::Floats {
@@ -928,10 +931,10 @@ impl Forward {
                 }
             };
             let width: usize = bank.shape.iter().product::<u64>() as usize;
-            let quantized: Vec<f32> = if bank.dtype == Dtype::Bf16 {
-                local.into_iter().map(bf16).collect()
-            } else {
-                local
+            let quantized: Vec<f32> = match bank.dtype {
+                Dtype::Bf16 => local.into_iter().map(bf16).collect(),
+                Dtype::F16 => local.into_iter().map(round_f16).collect(),
+                _ => local,
             };
             let (cur_rows, mut buf) = match self.weights[id].take() {
                 Some(Held::Floats { rows, v, .. }) => (rows, (*v).clone()),
@@ -1244,7 +1247,9 @@ impl Run<'_> {
     }
 
     /// Lands `v` (`rows` of the value's width) as value `id`, rounded to
-    /// bf16 where the trace types it so.
+    /// bf16 or f16 where the trace types it so: an f16 value is computed in
+    /// f32 and rounded once as it lands, as torch's half ops compute in their
+    /// f32 opmath and round their result.
     fn put(&mut self, id: ValueId, rows: usize, v: Vec<f32>) -> Result<(), String> {
         let ty = &self.trace.values[id.0 as usize].ty;
         let width = v.len().checked_div(rows).unwrap_or_else(|| width(ty));
@@ -1264,6 +1269,9 @@ impl Run<'_> {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
             } if !keep_f32 && !self.exact => v.into_iter().map(bf16).collect(),
+            Ty::Tensor {
+                dtype: Dtype::F16, ..
+            } if !keep_f32 && !self.exact => v.into_iter().map(round_f16).collect(),
             _ => v,
         };
         self.vals[id.0 as usize] = Some(Held::Floats {
@@ -1868,10 +1876,14 @@ impl Run<'_> {
             } => {
                 // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
                 // scaled by mscale, as the CUDA rope does)
+                // Pair i is elements (i, i + span) of a head, or (2i, 2i + 1)
+                // interleaved; it turns at `theta^(-i / span)` either way.
                 let hd = head_dim as usize;
-                let (pairs, span) = match turn {
-                    Turn::Partial { rotary_dim, span } => (rotary_dim as usize / 2, span as usize),
-                    Turn::Full { interleaved: false } => (hd / 2, hd / 2),
+                let (pairs, span, interleaved) = match turn {
+                    Turn::Partial { rotary_dim, span } => {
+                        (rotary_dim as usize / 2, span as usize, false)
+                    }
+                    Turn::Full { interleaved } => (hd / 2, hd / 2, interleaved),
                     other => return Err(format!("a rotary turn {other:?}")),
                 };
                 let pos = self.ints(positions)?.v.to_vec();
@@ -1889,9 +1901,14 @@ impl Run<'_> {
                                 };
                                 let (sin, cos) = (p as f32 * inv).sin_cos();
                                 let (sin, cos) = (sin * m, cos * m);
-                                let (a, b) = (v[at + i], v[at + i + span]);
-                                v[at + i] = a * cos - b * sin;
-                                v[at + i + span] = b * cos + a * sin;
+                                let (ia, ib) = if interleaved {
+                                    (at + 2 * i, at + 2 * i + 1)
+                                } else {
+                                    (at + i, at + i + span)
+                                };
+                                let (a, b) = (v[ia], v[ib]);
+                                v[ia] = a * cos - b * sin;
+                                v[ib] = b * cos + a * sin;
                             }
                         }
                     }

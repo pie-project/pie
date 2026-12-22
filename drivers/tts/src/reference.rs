@@ -42,14 +42,16 @@ pub struct Trim {
 /// A reference voice's part, as the model states it: the reading of the
 /// text's rows, the mel the clip is heard by, the loudness a quieter clip
 /// is raised to (`rms`; the speech is lowered by as much), how the
-/// transcript ends (`close`), how the clip is trimmed, and how a long
-/// text is spoken in chunks.
+/// transcript ends (`close`), whether the text it is spoken beside joins
+/// it after a space where it ends in a one-byte character (`spaced`), how
+/// the clip is trimmed, and how a long text is spoken in chunks.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ReferenceMeta {
     pub text: String,
     pub mel: MelSpec,
     pub rms: f32,
     pub close: String,
+    pub spaced: bool,
     pub trim: Trim,
     pub chunks: Chunks,
 }
@@ -346,6 +348,18 @@ pub fn closed(transcript: &str, close: &str) -> String {
     }
 }
 
+/// `closed`, then a space where `spaced` and it ends in a one-byte
+/// character: the transcript the text joins (F5-TTS's
+/// `infer_batch_process` spaces it so, after its preprocess closed it).
+#[must_use]
+pub fn joined(closed: String, spaced: bool) -> String {
+    if spaced && closed.chars().last().is_some_and(|c| c.len_utf8() == 1) {
+        closed + " "
+    } else {
+        closed
+    }
+}
+
 /// The frames a reference of `held` frames saying `transcript` holds, and
 /// the frames it and `text` are spoken in: the text at `pace` of the
 /// transcript's, in bytes a frame.
@@ -384,6 +398,11 @@ impl ReferenceMeta {
         (media::clip::resample(&raised, reference.rate, rate), gain)
     }
 
+    /// `reference`'s transcript as the text joins it.
+    fn joined(&self, reference: &Reference) -> String {
+        joined(closed(&reference.text, &self.close), self.spaced)
+    }
+
     /// `text` in the chunks spoken beside `reference`, heard in `heard`
     /// samples at `rate`.
     #[must_use]
@@ -405,7 +424,7 @@ impl ReferenceMeta {
     pub fn frames(&self, heard: usize, reference: &Reference, text: &str) -> (usize, usize) {
         paced(
             heard / self.mel.hop,
-            &closed(&reference.text, &self.close),
+            &self.joined(reference),
             text,
             self.chunks.pace(text),
         )
@@ -428,7 +447,7 @@ impl ReferenceMeta {
         let bins = self.mel.bins;
         let (samples, gain) = self.heard(reference, rate);
         let (heard, heard_frames) = mel::log_mel(&samples, rate, self.mel)?;
-        let ids = model::encode(&format!("{}{text}", closed(&reference.text, &self.close)));
+        let ids = model::encode(&format!("{}{text}", self.joined(reference)));
         let (held, frames) = self.frames(samples.len(), reference, text);
         let frames = frames.max(ids.len().max(heard_frames) + 1);
         let [on, off] = text_rows(lane, &ids, frames, pipe).await?;
@@ -575,6 +594,11 @@ mod tests {
         assert_eq!(closed("Hello there", ". "), "Hello there. ");
         assert_eq!(closed("Hello there.", ". "), "Hello there. ");
         assert_eq!(closed("Hello there. ", ". "), "Hello there. ");
+        // F5-TTS's transcript ends ". " and gains a space before the text;
+        // one ending in a wider character does not.
+        assert_eq!(joined(closed("Hello there", ". "), true), "Hello there.  ");
+        assert_eq!(joined(closed("Hello there", ". "), false), "Hello there. ");
+        assert_eq!(joined("你好。".to_string(), true), "你好。");
         assert_eq!(paced(100, "abcd", "ab", 1.0), (100, 150));
         assert_eq!(paced(100, "abcd", "ab", 0.5), (100, 200));
     }
@@ -611,6 +635,7 @@ mod tests {
             },
             rms: 0.5,
             close: ". ".to_string(),
+            spaced: true,
             trim: trim(),
             chunks: chunks(),
         };

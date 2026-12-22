@@ -675,7 +675,9 @@ def _conv3d(call, dev):
     lanes = _valid_grid_pair(call)
     if lanes <= 0:
         return None
-    if call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    # bf16 planes, or f16 (torch's half convolution) on the direct kernels
+    half = call.dtype("x") == dtype.f16
+    if call.dtype("w") != call.dtype("x") or call.dtype("y") != call.dtype("x"):
         return None
     c_in = call.cols("x")
     c_out = call.cols("y")
@@ -713,7 +715,7 @@ def _conv3d(call, dev):
     if has_bias and (call.dtype("bias") != dtype.f32 or call.rows("bias") * call.cols("bias") != c_out):
         return None
     has_cache = call.has("cache")
-    if has_cache and (not causal or pt == 0 or call.dtype("cache") != dtype.bf16 or call.cols("cache") != c_in):
+    if has_cache and (not causal or pt == 0 or call.dtype("cache") != call.dtype("x") or call.cols("cache") != c_in):
         return None
 
     args = [
@@ -751,13 +753,13 @@ def _conv3d(call, dev):
         blocks = (rows_out * c_out + 255) // 256
         return launch(
             source = "conv3d.cu",
-            entry = "pie_conv3d_depthwise",
+            entry = "pie_conv3d_depthwise_f16" if half else "pie_conv3d_depthwise",
             grid = [blocks, 1, 1],
             block = [256, 1, 1],
             args = args,
         )
     mma_smem = 3 * (128 + 128) * (32 + 8) * 2
-    if aligned16 and (c_in % 8 == 0) and dev.sm_major >= 8 and dev.max_smem_optin >= mma_smem:
+    if not half and aligned16 and (c_in % 8 == 0) and dev.sm_major >= 8 and dev.max_smem_optin >= mma_smem:
         return launch(
             source = "conv3d.cu",
             entry = "pie_conv3d_mma",
@@ -768,7 +770,7 @@ def _conv3d(call, dev):
         )
     return launch(
         source = "conv3d.cu",
-        entry = "pie_conv3d_direct",
+        entry = "pie_conv3d_direct_f16" if half else "pie_conv3d_direct",
         grid = [(rows_out + 63) // 64, (c_out + 63) // 64, 1],
         block = [256, 1, 1],
         args = args,
@@ -790,6 +792,7 @@ kernel(
     ],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _conv3d),
+        variant(when = {"x.dtype": dtype.f16}, configure = _conv3d),
     ],
 )
 

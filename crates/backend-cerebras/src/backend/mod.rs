@@ -246,6 +246,7 @@ impl Engine for CerebrasEngine {
                 "this cerebras engine already has a model loaded".into(),
             ));
         }
+        engine::load::refuse_f16_compute("cerebras", &request.trace)?;
         crate::chip::calibrate().map_err(Error::Load)?;
         let LoadRequest {
             trace,

@@ -2,7 +2,8 @@
 # one row (`steps`, and a schedule's own coefficients) and reads out one
 # row of `width` columns, the schedule's `steps + 1` times (or sigmas) and 0
 # past them. The host never knows a schedule: the guest fires the lane and
-# reads the row back. f32 throughout, as the references' f32 runs compute.
+# reads the row back. f32 throughout, as the references' f32 runs compute,
+# but where a release lays its times out in its model's dtype.
 
 PI = 3.141592653589793
 
@@ -42,14 +43,16 @@ def epss_sway_times(arm, width):
         t = n.eq(float(k)).select(pruned, t)
     times_out("t", i, n, sway(t, coef))
 
-def falling_sway_times(arm, width):
+def falling_sway_times(arm, width, held = dtype.f32):
     """VoxCPM's CFM times (`UnifiedCFM.forward`) as one row of `width`:
     `linspace(1, 0, n + 1)` swayed by `sway` (VoxCPM's default 1); 0 from
-    `i = n + 1` on."""
+    `i = n + 1` on. The release lays them out at its model's dtype, `held`:
+    the times and the sway land in it before the row widens to f32."""
     n = arm.input("steps", dtype.f32, "row", 1)
-    coef = arm.input("sway", dtype.f32, "row", 1)
+    coef = arm.input("sway", dtype.f32, "row", 1).cast(held)
     i = iota_like(n, width)
-    times_out("t", i, n, sway((i / n) * -1.0 + 1.0, coef))
+    t = sway(((i / n) * -1.0 + 1.0).cast(held), coef)
+    times_out("t", i, n, t.cast(dtype.f32))
 
 def cosine_times(arm, width):
     """A cosine CFM's times (CosyVoice / S3Gen `t_scheduler = "cosine"`) as

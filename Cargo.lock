@@ -2004,6 +2004,7 @@ dependencies = [
  "comm",
  "libc",
  "pie-eta-ir",
+ "pie-poem",
  "pie-poem-ir",
  "pie-profile",
  "rustix",

@@ -350,3 +350,39 @@ pub fn act_x_wt(
         Err(crate::kernels_cuda::jit::runtimeless(op))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::act_x_wt;
+    use crate::kernels_cuda::error::Error;
+    use crate::kernels_cuda::jit::Ctx;
+    use crate::kernels_cuda::tensor::Tensor;
+    use dtype::Dtype;
+
+    /// ROCm has no verified f16 product: an f16 projection is refused by the
+    /// op's name before anything is enqueued (the plan a load compiles
+    /// fails there), never run through the bf16 one.
+    #[test]
+    #[allow(unsafe_code)]
+    fn an_f16_product_is_refused_by_name() {
+        // SAFETY: the refusal comes before any fire, so the null stream is
+        // never handed to the runtime.
+        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
+        let act = Tensor::new(0, 4, 32, Dtype::F16);
+        let w = Tensor::new(0, 16, 32, Dtype::F16);
+        let mut y = Tensor::new(0, 4, 16, Dtype::F16);
+        let refused = act_x_wt(&ctx, "linear.matmul", act, w, None, &mut y)
+            .expect_err("an f16 product is refused");
+        assert!(
+            matches!(
+                refused,
+                Error::DtypeUnsupported {
+                    op: "linear.matmul",
+                    dtype: Dtype::F16
+                }
+            ),
+            "{refused}"
+        );
+        assert_eq!(refused.to_string(), "`linear.matmul` has no F16 kernel");
+    }
+}

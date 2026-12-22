@@ -387,7 +387,7 @@ mod tests {
                 "BatchPrefillWithPagedKVCacheKernel",
                 "pie_fa2_prefill_paged",
             ),
-            prefill_ragged_symbol(OP, &prefill, RaggedArm::Full).expect("a ragged prefill"),
+            prefill_ragged_symbol(OP, &prefill, RaggedArm::Full, false).expect("a ragged prefill"),
         ];
         let listed: &[(&str, &[&str])] = &[
             (
@@ -427,7 +427,7 @@ mod tests {
                 "attn/dense.cu",
                 &[
                     "::pie::attn::dense_bidirectional<64, 4>",
-                    "::pie::attn::voxel::attention<64, 8>",
+                    "::pie::attn::voxel::attention<::pie::bf16, 64, 8>",
                 ],
             ),
             (

@@ -442,8 +442,9 @@ def voxcpm2(c, kv_dt = None):
         switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule", "vae.decode"])
         switch("stream", ["text", "audio"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide.
-        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH)
+        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide, in
+        # bf16 as `unified_cfm.py` lays them out at `mu.dtype`.
+        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH, dtype.bf16)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
@@ -456,13 +457,14 @@ def voxcpm2(c, kv_dt = None):
     # on), the patch encoder, the flow and its schedule, the decoder; a
     # patch's frames, how the flow samples (its steps, its schedule's sway,
     # the guidance and the form the release combines it in, `u + w (c - u)`;
-    # CFG-Zero*: the optimized scale, no velocity over the first share of
-    # the times), the
-    # least patches before a stop, the most a text token's and the most a
-    # clip speaks (`max_patches`: the release's `generate` `max_len=2000`), the marker
-    # that opens the speech after the text; the latent frames a decode reads
-    # back (the decoder's causal reach) and a stream's first and later
-    # pieces; the audio's rate and a latent frame's samples.
+    # the float it samples in, the model's `dtype` bf16, as `unified_cfm.py`
+    # draws the noise and steps at `mu.dtype`; CFG-Zero*: the optimized
+    # scale, no velocity over the first share of the times), the least
+    # patches before a stop, the most a text token's and the most a clip
+    # speaks (`max_patches`: the release's `generate` `max_len=2000`), the
+    # marker that opens the speech after the text; the latent frames a
+    # decode reads back (the decoder's causal reach) and a stream's first
+    # and later pieces; the audio's rate and a latent frame's samples.
     meta = {
         "latent": {
             "stack": ["base_lm", "residual_lm"],
@@ -476,6 +478,7 @@ def voxcpm2(c, kv_dt = None):
                 "schedule": {"sway": 1.0},
                 "guidance": 2.0,
                 "form": "from_uncond",
+                "dtype": "bf16",
                 "zero_star": True,
                 "zero_init": 0.04,
             },

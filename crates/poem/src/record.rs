@@ -62,6 +62,15 @@ pub struct Recorder {
     /// have been read: they are only ever appended, and only an op's value
     /// is restated, so the first is the first for good.
     firsts: Rc<RefCell<Firsts>>,
+
+    /// The values a program's numbers are (`x - 1.0`'s `1.0`): an op over
+    /// a tensor and a number lands at the tensor's dtype, as torch's scalar
+    /// operands retype nothing.
+    numbers: Rc<RefCell<std::collections::HashSet<ValueId>>>,
+
+    /// The dtype each weight's products compute in (their activations'),
+    /// by the weight's name: a weight is read dequantized to one.
+    computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
 }
 
 /// [`Recorder::firsts`]: the values read so far, and the first of each
@@ -124,6 +133,8 @@ impl Recorder {
             once: Rc::default(),
             pattern: false,
             firsts: Rc::default(),
+            numbers: Rc::default(),
+            computes: Rc::default(),
         }
     }
 
@@ -131,6 +142,34 @@ impl Recorder {
         let mut rec = Self::new("pattern", Platform::Cuda, Vec::new());
         rec.pattern = true;
         rec
+    }
+
+    /// Notes that a product reads `w` computing in `dtype`. A weight is read
+    /// dequantized to one compute dtype, so a product computing in another
+    /// than the one before it is refused by the weight's name.
+    pub(crate) fn computes_in(&self, w: &Weight, dtype: Dtype) {
+        let before = *self
+            .computes
+            .borrow_mut()
+            .entry(w.name.clone())
+            .or_insert(dtype);
+        assert!(
+            before == dtype,
+            "`{}` is read by a product computing in {before:?} and by one computing in \
+             {dtype:?}; a weight is read at one compute dtype",
+            w.name,
+        );
+    }
+
+    /// Marks `id` a program's number.
+    pub(crate) fn mark_number(&self, id: ValueId) {
+        self.numbers.borrow_mut().insert(id);
+    }
+
+    /// Whether `id` is a program's number ([`Recorder::mark_number`]).
+    #[must_use]
+    pub(crate) fn is_number(&self, id: ValueId) -> bool {
+        self.numbers.borrow().contains(&id)
     }
 
     #[must_use]

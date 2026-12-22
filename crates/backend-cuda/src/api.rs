@@ -793,6 +793,9 @@ impl Engine for Cuda {
             steps,
             contract,
         } = request;
+        // A product computing in f16 reads f16 weights only: there is no
+        // kernel dequantizing another storage to f16.
+        engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
