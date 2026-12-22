@@ -708,6 +708,7 @@ impl Layout {
             ring_grows: true,
             eager_rungs: Vec::new(),
             held_bytes: 0,
+            fire_chunks: 0,
             outside_bytes: 0,
             host_chunks: 0,
             disk_chunks: 0,
