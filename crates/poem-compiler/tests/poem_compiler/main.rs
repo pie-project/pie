@@ -1,5 +1,6 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
+mod a_class_with_voxel_rows_runs_on_one_stream;
 mod a_comfy_mxfp8_release_lands_its_tiled_exponents_in_row_order;
 mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;

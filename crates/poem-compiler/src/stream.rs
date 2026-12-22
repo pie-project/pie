@@ -13,11 +13,32 @@ pub struct StreamPlan {
     pub forked_until: u32,
 }
 
-/// The regions forked onto side streams.
+/// Whether each unit's regions may run on side streams (by unit, as
+/// `units_of` numbers them): every unit but the voxel axis's. Side streams
+/// are for fires of few rows (`compiler.dag_streams_until` counts tokens);
+/// a voxel pass of few tokens carries a picture's or a clip's rows, and
+/// laid side by side its chains would hold those rows apart in an arena of
+/// their own. A class with voxel rows runs on one stream, whatever its
+/// tokens.
+pub(crate) fn sided_units(units: &[crate::RowAxis]) -> Vec<bool> {
+    (units.iter())
+        .map(|&axis| axis != crate::RowAxis::Voxels)
+        .collect()
+}
+
+/// Whether region `at` may run on a side stream: its unit's
+/// ([`sided_units`]).
+fn sided(units_of: &[u32], sided: &[bool], at: usize) -> bool {
+    let unit = units_of.get(at).copied().unwrap_or(0) as usize;
+    sided.get(unit).copied().unwrap_or(true)
+}
+
+/// The regions forked onto side streams, of the units `sided` says may.
 pub(crate) fn fork_with(
     trace: &Trace,
     regions: &mut [Region],
     units_of: &[u32],
+    sided_by_unit: &[bool],
     profile: &DeviceProfile,
 ) -> StreamPlan {
     if profile.side_streams == 0 || regions.len() < 3 {
@@ -44,7 +65,9 @@ pub(crate) fn fork_with(
     };
     let mut at = 0usize;
     while at < regions.len() {
-        let Some(group) = group_at(regions, units_of, &ordered, at) else {
+        let Some(group) = group_at(regions, units_of, &ordered, at)
+            .filter(|_| sided(units_of, sided_by_unit, at))
+        else {
             at += 1;
             continue;
         };
@@ -74,6 +97,7 @@ pub(crate) fn fork_dag(
     trace: &Trace,
     regions: &mut [Region],
     units_of: &[u32],
+    sided_by_unit: &[bool],
     profile: &DeviceProfile,
     fixed: Option<&[u32]>,
 ) -> StreamPlan {
@@ -98,7 +122,9 @@ pub(crate) fn fork_dag(
     let eligible: Vec<bool> = regions
         .iter()
         .enumerate()
-        .map(|(at, region)| forkable(region) && !touches.barrier[at])
+        .map(|(at, region)| {
+            forkable(region) && !touches.barrier[at] && sided(units_of, sided_by_unit, at)
+        })
         .collect();
 
     // Priced per request class: a fire runs one class, so regions of
@@ -275,9 +301,10 @@ pub(crate) fn dag_lanes(
     trace: &Trace,
     regions: &mut [Region],
     units_of: &[u32],
+    sided_by_unit: &[bool],
     profile: &DeviceProfile,
 ) -> (Vec<u32>, std::collections::BTreeSet<u32>) {
-    fork_dag(trace, regions, units_of, profile, None);
+    fork_dag(trace, regions, units_of, sided_by_unit, profile, None);
     let mut lanes = vec![0u32; trace.nodes.len()];
     // Where a coarser region must still break: where the lane changes,
     // before a node that waits on another lane (a region waits at its start)
