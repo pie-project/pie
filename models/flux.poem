@@ -238,6 +238,9 @@ def flux(c, kv = dtype.bf16):
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": 8 * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

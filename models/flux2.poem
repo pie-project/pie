@@ -135,8 +135,7 @@ def denoiser(c):
     hd = c.head_dim
     in_ch = 128
     vae_ch = 32
-    pack = 2
-    patch = [1, pack, pack]
+    patch = [1, PACK, PACK]
     rope_axes = 4
     ref_stride = 10
     eps = 1e-6
@@ -333,6 +332,8 @@ def text_encoder(c, kv):
 
 # The VAE's GroupNorm epsilon.
 VAE_EPS = 1e-6
+# The side of the square of latents one token covers, and one packed channel.
+PACK = 2
 
 def vae_decoder(blocks, layers_per_block, groups):
     """2D VAE decoder from post-quant latents to RGB pixels."""
@@ -401,7 +402,6 @@ def vae(c):
     """FLUX.2 VAE with packed per-channel batch normalization on its latents."""
     in_ch = 128
     vae_ch = 32
-    pack = 2
     shape1 = conv([1, 1], [1, 1], [0, 0])
     s = struct(
         bn_zero = weight([in_ch]),
@@ -419,19 +419,19 @@ def vae(c):
         dgrid = decode_arm.grid()
         z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
         # The batch norm is per packed channel; the pack is also the input's fresh copy.
-        z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, pack, pack])
+        z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, PACK, PACK])
         z = standardize(z, s.bn_zero, s.bn_scale)
         z = add_bias(s.bn_mean, z)
-        z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, pack, pack])
+        z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, PACK, PACK])
         z = s.post_quant_conv(z, dgrid, shape1)[0]
         s.decoder(z, dgrid)
 
         # Encode: spatial encode, quant conv, normalize packed latents.
         h, egrid = s.encoder(encode_arm)
         mean = s.quant_conv(h, egrid, shape1)[0]
-        packed, egrid = ops.conv.pixel_unshuffle(mean, egrid, [1, pack, pack])
+        packed, egrid = ops.conv.pixel_unshuffle(mean, egrid, [1, PACK, PACK])
         ez = standardize(packed, s.bn_mean, s.bn_rscale)
-        ez, egrid = ops.conv.pixel_shuffle(ez, egrid, [1, pack, pack])
+        ez, egrid = ops.conv.pixel_shuffle(ez, egrid, [1, PACK, PACK])
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
@@ -464,6 +464,9 @@ def flux2(c):
         "latent": {
             "channels": 32,
             "spatial_compression": 8,
+            # (a picture's side in pixels is a multiple of this: 8 pixels
+            # a latent, a token's square of them)
+            "size_multiple": 8 * PACK,
             "temporal_compression": 1,
             "first_frames": 1,
             # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

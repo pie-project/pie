@@ -371,8 +371,8 @@ fn most_below(
 
 /// The sizes a program draws a picture at: `sc` pixels a latent, and each
 /// side a multiple of `grid` latents (its `latent.size_multiple`, in pixels:
-/// the grids its denoiser reads group bounds at; a latent where it states
-/// none).
+/// the grids its denoiser reads group bounds at and the patch it cuts tokens
+/// by; a latent where it states none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SizeStep {
     sc: u32,
@@ -1150,12 +1150,12 @@ mod tests {
 
     #[test]
     fn a_picture_too_large_names_the_largest_size_drawn_in_its_shape_in_pixels() {
-        // 8 pixels a latent; a denoiser seating `seat` latents a picture,
+        // `sc` pixels a latent; a denoiser seating `seat` latents a picture,
         // and a fire carrying `fire` rows (a picture's latents beside 77
         // context rows, twice under guidance).
         let check = |step: SizeStep, asked: (u32, u32), seat: u32, fire: u32| {
             let mut probes = 0;
-            let latents = (asked.0 / 8, asked.1 / 8);
+            let latents = (asked.0 / step.sc, asked.1 / step.sc);
             let refusal = size_refusal(step, asked, false, latents, |(w, h)| {
                 probes += 1;
                 assert!(
@@ -1173,6 +1173,7 @@ mod tests {
             assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
             refusal.message().to_owned()
         };
+        let meta = |m: serde_json::Value| serde_json::json!({"latent": {"size_multiple": m}});
         let latent = SizeStep { sc: 8, grid: 1 };
         // Fits: no refusal, one check.
         let (refusal, probes) = check(latent, (1024, 576), 9216, 65536);
@@ -1229,8 +1230,35 @@ mod tests {
         }
         let said = message(check(unet, (1024, 1024), 3970, 100).0);
         assert!(said.contains("not even 64x64"), "{said}");
+        // flux2's: its denoiser cuts a token of 2x2 latents, so a side is a
+        // multiple of 16 pixels. A 784x784 edit on a seat that holds 31x31
+        // latents (961, 248x248) and not 32x32 names 240x240, not 248x248
+        // (whose odd latents its patch refuses).
+        let flux2 = SizeStep::of(&meta(16.into()), 8).expect("flux2's step");
+        assert_eq!(flux2, SizeStep { sc: 8, grid: 2 });
+        let said = message(check(flux2, (784, 784), 1000, 65536).0);
+        assert!(said.contains("at most 240x240 in this shape"), "{said}");
+        let said = flux2
+            .indivisible((248, 248), (31, 31))
+            .map(|r| r.message().to_owned());
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "this model draws a picture whose sides are multiples of 16 pixels; 248x248 \
+                 was asked: ask for a `size` of 240x240 or 256x256"
+            )
+        );
+        // z_image's patch is flux2's (8 pixels a latent, 16 a side's step);
+        // qwen_image's is one latent of 16 pixels, stating none. Each names
+        // a multiple of 16: 62x62 and 63x63 latents of a seat of 3970.
+        let z_image = SizeStep::of(&meta(16.into()), 8).expect("z_image's step");
+        let qwen_image = SizeStep::of(&serde_json::json!({}), 16).expect("qwen_image's step");
+        assert_eq!((z_image.pixels(), qwen_image.pixels()), (16, 16));
+        let said = message(check(z_image, (1024, 1024), 3970, 65536).0);
+        assert!(said.contains("at most 496x496 in this shape"), "{said}");
+        let said = message(check(qwen_image, (1024, 1024), 3970, 65536).0);
+        assert!(said.contains("at most 1008x1008 in this shape"), "{said}");
         // A stated step is pixels, a multiple of a latent's.
-        let meta = |m: serde_json::Value| serde_json::json!({"latent": {"size_multiple": m}});
         assert_eq!(SizeStep::of(&meta(64.into()), 8), Ok(unet));
         assert_eq!(SizeStep::of(&serde_json::json!({}), 8), Ok(latent));
         assert!(SizeStep::of(&meta(60.into()), 8).is_err());

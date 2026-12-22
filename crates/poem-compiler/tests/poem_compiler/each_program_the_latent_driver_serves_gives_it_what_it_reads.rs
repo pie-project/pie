@@ -622,9 +622,11 @@ fn qwen_image_states_its_mask_over_its_text_rows_alone() {
 }
 
 /// The multiple of a picture's side its program reads (`latent.size_multiple`, in pixels; a
-/// latent's, `spatial_compression`, where it states none) is the one its denoiser's group bounds
-/// need: each grid it reads them at divides each side of the latents (`GroupIndptrAt`'s `down`),
-/// so that a size the driver names as drawn is one the host does not refuse as indivisible.
+/// latent's, `spatial_compression`, where it states none) is the one its denoiser's grids need:
+/// each grid it reads group bounds at (`GroupIndptrAt`'s `down`) and each patch it cuts the
+/// latents into tokens by (`TokenGrid`'s `p`) divides each side of the latents, so that a size
+/// the driver names as drawn is one the host does not refuse as indivisible. A patch in time is
+/// the clip's frame grid's, apart.
 #[test]
 fn each_stated_size_multiple_is_the_one_its_grids_need() {
     let lcm = |a: u32, b: u32| {
@@ -635,7 +637,7 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
         a / x * b
     };
     let mut stating = Vec::new();
-    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED) {
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED).chain(&APART) {
         let program = opened(entry);
         let meta = meta(&program);
         let trace = program
@@ -657,6 +659,10 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
                 );
                 grid = lcm(grid, down[1]);
             }
+            if let Def::Input(RuntimeInput::TokenGrid { p }) = &decl.def {
+                assert_eq!(p[1], p[2], "{entry}: a patch cut unevenly ({p:?})");
+                grid = lcm(grid, p[1]);
+            }
         }
         let latent = &meta["latent"];
         let f = latent["spatial_compression"].as_u64();
@@ -675,7 +681,7 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
         assert_eq!(
             stated,
             Some(f * u64::from(grid)),
-            "{entry}: its denoiser reads group bounds at grids of {grid} latents, of {f} pixels"
+            "{entry}: its denoiser reads grids of {grid} latents, of {f} pixels"
         );
         if let Some(size) = meta.pointer("/sampling/size") {
             for key in ["width", "height"] {
@@ -689,5 +695,26 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
         }
         stating.push(*entry);
     }
-    assert_eq!(stating, ["sd15(size=base)", "sdxl(size=base_1p0)"]);
+    assert_eq!(
+        stating,
+        [
+            "flux(size=dev)",
+            "flux(size=schnell)",
+            "flux2(size=dev).poem",
+            "flux2(size=klein_4b).poem",
+            "flux2(size=klein_9b).poem",
+            "flux3(size=klein)",
+            "krea2(size=12b)",
+            "p_image(size=oss)",
+            "sd15(size=base)",
+            "sd35(size=large)",
+            "sdxl(size=base_1p0)",
+            "z_image(size=turbo)",
+            "wan2(size=t2v_1p3b)",
+            "hunyuan_video(size=13b)",
+            "kandinsky_sr(size=2p0)",
+            "wan2(size=t2v_a14b)",
+            "wan2(size=ti2v_5b)",
+        ]
+    );
 }

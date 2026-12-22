@@ -140,7 +140,7 @@ def block(c):
 def denoiser(c):
     """Wan 2.2 diffusion transformer over video latents with text cross-attention."""
     dim = c.dim
-    patch_dims = [1, 2, 2]
+    patch_dims = [1, PATCH, PATCH]
     patch = c.channels * 4
     context_len = 512
     eps = 1e-6
@@ -521,6 +521,9 @@ def wan2(c):
     latent = {
         "channels": c.channels,
         "spatial_compression": c.spatial_compression,
+        # (a picture's side in pixels is a multiple of this: `spatial_compression` pixels
+        # a latent, a token's square of them)
+        "size_multiple": c.spatial_compression * PATCH,
         "temporal_compression": 4,
         "first_frames": 1,
         # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
@@ -563,6 +566,9 @@ def wan2(c):
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
+# The side of the square of latents one token covers.
+PATCH = 2
+
 SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
