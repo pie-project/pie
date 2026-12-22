@@ -7935,6 +7935,7 @@ impl<B: Serve> Shell<B> {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             });
             kv_less.push(seated.kv_less);
 

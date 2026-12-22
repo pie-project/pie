@@ -1364,6 +1364,7 @@ impl Shell {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             });
             kv_less_seats.push(seated.kv_less);
             tables.push(match &device_pages[source] {
