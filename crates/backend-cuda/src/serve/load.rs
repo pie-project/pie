@@ -1657,6 +1657,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // What fewer pages could turn away ([`net::pages_bar`]): a
             // picture's prompts, its texts' lengths summed (each stated, or
             // the context), a clip; else main's sequences at the context.
+            // (the longest text a lane reads, which a plan cut short of it
+            // holds no request of: its prompts, each stated or the context)
+            let prompt = (picture_prompts(lengths.clone(), text, boot.context))
+                .and_then(|prompts| prompts.into_iter().max())
+                .unwrap_or(boot.context);
             let picture = picture_of(picture_prompts(lengths, text, boot.context).as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
             // (what main's plan seats a lane of each stated input, told its
@@ -1689,6 +1694,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 stated,
                 seated,
                 claimed,
+                prompt,
             ))
         }
     };
@@ -1705,8 +1711,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
     // A fit is a candidate where the server starts on it ([`net::seats`]).
     let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
-    let one_set = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
-        let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+    let one_set_at = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
+        let paging = Paging::of(boot.page_size, context, boot.slots, 1)?;
         crate::store::least_sequence_backed(
             &boot.trace,
             paging,
@@ -1721,6 +1727,34 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             unit,
             after_weights,
         )
+    };
+    // The context a plan leaving the pool `room` holds one sequence at, as
+    // the pool seats it ([`net::held_context`]): the load's, or one the
+    // model declares cut to what the room holds, down to one page (the
+    // window's and a page, where the rows are read through one). 0 where
+    // the server does not start on it.
+    let pages = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
+    let shortest = if boot.context_declared {
+        crate::store::window_of(&boot.trace)?
+            .map_or(1, |window| u64::from(window / boot.page_size.max(1)) + 1)
+    } else {
+        pages
+    };
+    let held = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, room: u64| {
+        // (a sequence is admitted for no more than the context, its last
+        // page part empty where that is no whole number of pages:
+        // `Paging::admits`)
+        net::held_context(room, pages, shortest, boot.page_size, |at| {
+            let context = u32::try_from(at * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+            Ok(one_set_at(tokens, voxels, context.min(boot.context))?.bytes)
+        })
+        .map(|held| held.min(boot.context))
+    };
+    // (one working set at the shortest context the server may start at)
+    let least = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
+        let context = u32::try_from(shortest * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+        one_set_at(tokens, voxels, context.min(boot.context))
+            .map(|set| (context.min(boot.context), set))
     };
     let mib = |bytes: u64| bytes >> 20;
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
@@ -1737,6 +1771,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 stated,
                 net_seated,
                 claimed,
+                prompt,
             )),
         ) => {
             let (voxels, slots, mut ours) = served_of(
@@ -1760,48 +1795,67 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                  the cache room's bar {} MiB",
                 bar >> 20
             );
-            let main_set = one_set(net_tokens, &net_voxels)?;
-            let own_set = one_set(tokens, &voxels)?;
-            let seats = net::seats(Some((ours.room, own_set)), (claimed, main_set));
+            let main_held = held(net_tokens, &net_voxels, claimed)?;
+            let own_held = held(tokens, &voxels, ours.room)?;
+            let seats = net::seats(Some(own_held), main_held, prompt);
+            // (why the other fit lost: it starts no server, or holds less of
+            // the prompt)
+            let short = |held: u32,
+                         room: u64,
+                         of: u32,
+                         at: &Option<poem_compiler::VoxelLadder>|
+             -> Result<String> {
+                Ok(if held == 0 {
+                    let (context, set) = least(of, at)?;
+                    format!(
+                        "it leaves the pool {} MiB, under the {} MiB one working set at a \
+                         {context}-token context takes of it to start ({} chunks, in {} MiB map \
+                         units)",
+                        mib(room),
+                        mib(set.bytes),
+                        set.chunks,
+                        mib(unit),
+                    )
+                } else {
+                    format!(
+                        "it holds one sequence at a {held}-token context, under the {prompt} \
+                         tokens its prompts take"
+                    )
+                })
+            };
             if seats == net::Seats::Main {
                 tracing::warn!(
-                    "the voxel fit is not taken: it leaves the pool {} MiB, under the {} MiB \
-                     one working set takes of it to start ({} chunks, in {} MiB map units); \
-                     this load is served main's fit (the net), every voxel class at {r} rows \
-                     beside a {net_tokens} token top, which leaves {} MiB",
-                    mib(ours.room),
-                    mib(own_set.bytes),
-                    own_set.chunks,
-                    mib(unit),
-                    mib(claimed),
+                    "the voxel fit is not taken: {}; this load is served main's fit (the net), \
+                     every voxel class at {r} rows beside a {net_tokens} token top, one sequence \
+                     at a {main_held}-token context",
+                    short(own_held, ours.room, tokens, &voxels)?,
                 );
                 (net_tokens, net_voxels, net_slots, net_seated, true)
             } else if seats == net::Seats::Ours {
                 tracing::warn!(
-                    "main's fit (the net) is no candidate: its plan leaves the pool {} MiB, \
-                     under the {} MiB one working set takes of it to start ({} chunks, in {} \
-                     MiB map units); this load is served its own fit, which leaves {} MiB",
-                    mib(claimed),
-                    mib(main_set.bytes),
-                    main_set.chunks,
-                    mib(unit),
-                    mib(ours.room),
+                    "main's fit (the net) is no candidate: {}; this load is served its own fit, \
+                     one sequence at a {own_held}-token context",
+                    short(main_held, claimed, net_tokens, &net_voxels)?,
                 );
                 (tokens, voxels, slots, seated, false)
             } else if seats == net::Seats::Neither {
+                let (context, set) = least(tokens, &voxels)?;
                 return Err(Fault::Card(format!(
                     "{room_line}: neither fit leaves the pool what one working set takes of it \
-                     to start: one sequence at the {}-token context takes {} MiB ({} chunks, in \
-                     {} MiB map units), and the load's own fit leaves {} MiB beside its \
-                     {tokens}-token top, main's {} MiB; a shorter context, or {} MiB more of the \
-                     card, seats it",
-                    boot.context,
-                    mib(own_set.bytes),
-                    own_set.chunks,
+                     to start: one sequence at a {context}-token context takes {} MiB ({} \
+                     chunks, in {} MiB map units), and the load's own fit leaves {} MiB beside \
+                     its {tokens}-token top, main's {} MiB; {}{} MiB more of the card seats it",
+                    mib(set.bytes),
+                    set.chunks,
                     mib(unit),
                     mib(ours.room),
                     mib(claimed),
-                    mib(own_set.bytes - ours.room).max(1),
+                    if boot.context_declared {
+                        ""
+                    } else {
+                        "a shorter context, or "
+                    },
+                    mib(set.bytes.saturating_sub(ours.room)).max(1),
                 )));
             } else {
                 let silent = net::silent(&boot.trace);
@@ -1843,19 +1897,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
             }
         }
-        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, .., net_seated, claimed))) => {
-            let main_set = one_set(net_tokens, &net_voxels)?;
-            if net::seats(None, (claimed, main_set)) == net::Seats::Neither {
+        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, .., net_seated, claimed, _))) => {
+            let main_held = held(net_tokens, &net_voxels, claimed)?;
+            if net::seats(None, main_held, boot.context) == net::Seats::Neither {
+                let (context, set) = least(net_tokens, &net_voxels)?;
                 return Err(Fault::Card(format!(
                     "{why}; and main's fit (the net) leaves the pool {} MiB, under the {} MiB \
-                     one sequence at the {}-token context takes of it to start ({} chunks, in \
-                     {} MiB map units); a shorter context, or {} MiB more of the card, seats it",
+                     one sequence at a {context}-token context takes of it to start ({} chunks, \
+                     in {} MiB map units); {}{} MiB more of the card seats it",
                     mib(claimed),
-                    mib(main_set.bytes),
-                    boot.context,
-                    main_set.chunks,
+                    mib(set.bytes),
+                    set.chunks,
                     mib(unit),
-                    mib(main_set.bytes - claimed).max(1),
+                    if boot.context_declared {
+                        ""
+                    } else {
+                        "a shorter context, or "
+                    },
+                    mib(set.bytes.saturating_sub(claimed)).max(1),
                 )));
             }
             tracing::warn!(

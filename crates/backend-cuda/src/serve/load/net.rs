@@ -5,10 +5,11 @@
 //! load whose own fit serves less than that on anything a request can be
 //! refused on ([`worse`]), or refuses, is served main's fit as it is.
 
-use crate::store::OneSet;
 use poem_compiler::{Budgets, CompiledModel};
 use poem_exec::feeds::VoxelNeed;
 use poem_ir::{GuestInput, RowCount};
+
+use crate::error::Result;
 
 /// The scratch a fire of `compiled` at `budgets`' ceilings asks of the
 /// kernel packs over its voxel clips, as main counts it: each op's pack
@@ -430,31 +431,78 @@ pub(super) fn left_by_main(claimed: u64, laid: u64, counted: u64) -> u64 {
     claimed.saturating_sub(laid.saturating_sub(counted))
 }
 
-/// Which fit may serve, each the room it leaves the pool beside what one
-/// working set takes of it ([`crate::store::OneSet`]): the load's own, or
-/// `None` where its fit refuses the card, and main's (its claim, as its own
-/// pool step sees it, before the scratch [`left_by_main`] takes out). A fit
-/// the server starts on is a candidate (a server that starts on main
-/// starts here), and neither is refused only where neither starts.
+/// The context in tokens a plan leaving the pool `room` holds one
+/// sequence at, as the pool seats it: the full `pages` where one working
+/// set at them (`set_at`, in bytes, a working set at that many pages a
+/// sequence) is within the room; else, where the pool may cut the context
+/// (`shortest` under `pages`: a context the model declares), the longest
+/// it cuts to from `shortest` up; 0 where not even that is within it, and
+/// the server does not start on the plan.
+pub(super) fn held_context(
+    room: u64,
+    pages: u64,
+    shortest: u64,
+    page_size: u32,
+    mut set_at: impl FnMut(u64) -> Result<u64>,
+) -> Result<u32> {
+    let tokens = |pages: u64| u32::try_from(pages * u64::from(page_size)).unwrap_or(u32::MAX);
+    if set_at(pages)? <= room {
+        return Ok(tokens(pages));
+    }
+    let shortest = shortest.clamp(1, pages);
+    if shortest == pages || set_at(shortest)? > room {
+        return Ok(0);
+    }
+    let (mut held, mut past) = (shortest, pages);
+    while past - held > 1 {
+        let mid = held + (past - held) / 2;
+        if set_at(mid)? <= room {
+            held = mid;
+        } else {
+            past = mid;
+        }
+    }
+    Ok(tokens(held))
+}
+
+/// Which fit may serve, by the context each holds one sequence at
+/// ([`held_context`]: 0 where the server does not start on it): the load's
+/// own, or `None` where its fit refuses the card, and main's (of its claim,
+/// as its own pool step sees it, before the scratch [`left_by_main`] takes
+/// out). A fit the server starts on is a candidate (a server that starts on
+/// main starts here), and neither is refused only where neither starts. Of
+/// two that start, one holding `prompt` (the longest text a lane of the
+/// program reads, or the context where it states none) goes before one
+/// that does not, and of two that hold it neither, the longer context; the
+/// net compares two that hold it both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Seats {
-    /// Both fits start the server: the net compares them.
+    /// Both fits hold the prompt, or both the same context short of it:
+    /// the net compares them.
     Both,
-    /// Only the load's own fit does.
+    /// The load's own fit, alone starting the server or holding more of
+    /// the prompt.
     Ours,
-    /// Only main's does.
+    /// Main's, as [`Seats::Ours`].
     Main,
-    /// Neither does.
+    /// Neither starts the server.
     Neither,
 }
 
-pub(super) fn seats(ours: Option<(u64, OneSet)>, main: (u64, OneSet)) -> Seats {
-    let starts = |(room, set): (u64, OneSet)| room >= set.bytes;
-    match (ours.map(starts), starts(main)) {
-        (Some(true), true) => Seats::Both,
-        (Some(true), false) => Seats::Ours,
-        (_, true) => Seats::Main,
-        (_, false) => Seats::Neither,
+pub(super) fn seats(ours: Option<u32>, main: u32, prompt: u32) -> Seats {
+    let ours = ours.unwrap_or(0);
+    match (ours, main) {
+        (0, 0) => Seats::Neither,
+        (_, 0) => Seats::Ours,
+        (0, _) => Seats::Main,
+        _ => match (ours >= prompt, main >= prompt) {
+            (true, true) => Seats::Both,
+            (true, false) => Seats::Ours,
+            (false, true) => Seats::Main,
+            (false, false) if ours > main => Seats::Ours,
+            (false, false) if main > ours => Seats::Main,
+            (false, false) => Seats::Both,
+        },
     }
 }
 
@@ -502,7 +550,6 @@ pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
 mod tests {
     use super::{Served, lane_carries, readings, whole_readings, worse};
     use crate::serve::load::VoxelClass;
-    use crate::store::OneSet;
     use poem_exec::feeds::VoxelNeed;
     use poem_ir::GuestInput;
     use poem_ir::RowCount;
@@ -521,58 +568,55 @@ mod tests {
         }
     }
 
+    /// Wan2 1.3B on an RTX 4090: main's plan leaves the pool 2920 MiB, one
+    /// working set at its stated context takes 2952 MiB of it to start (its
+    /// 2870 MiB of rows, in whole chunks backed in map units), so main's
+    /// plan starts no server; the load's own fit leaves 21 chunks of 32 MiB
+    /// past it and serves. A context the model declares is cut to what the
+    /// room holds, down to `shortest`, and the plan starts there.
+    #[test]
+    fn a_fit_the_server_does_not_start_on_is_no_candidate() {
+        use super::held_context;
+        let mib = |n: u64| n << 20;
+        // (one working set a page more per page: 2952 MiB at 256 pages)
+        let set_at = |pages: u64| Ok(mib(2952) - mib(256 - pages));
+        let held =
+            |room: u64, shortest: u64| held_context(room, 256, shortest, 16, set_at).unwrap();
+        assert_eq!(held(mib(2952 + 21 * 32), 256), 4096);
+        // (stated: the byte sum, 2870 MiB, would have let main's plan pass)
+        assert_eq!(held(mib(2920), 256), 0);
+        // (declared: cut to the 224 pages 2920 MiB holds, or to the last)
+        assert_eq!(held(mib(2920), 1), 224 * 16);
+        assert_eq!(held(mib(2952 - 255), 1), 16);
+        assert_eq!(held(mib(2952 - 256), 1), 0);
+    }
+
+    /// Of two fits that start, one holding the program's prompt goes before
+    /// one cut short of it, and of two short of it the longer context: a
+    /// fit cut to one page (16 tokens) loses to one holding a 512-token
+    /// prompt, either way round. Main's plan is tested by what its pool
+    /// step sees, its claim before the scratch it leaves uncounted: a load
+    /// whose own fit refuses the card is served main's where that starts,
+    /// as main serves it; one whose main's room past that scratch is 0 and
+    /// its claim enough is compared as before.
+    #[test]
+    fn a_fit_cut_short_of_the_prompt_loses_to_one_holding_it() {
+        use super::{Seats, left_by_main, seats};
+        assert_eq!(seats(Some(16), 512, 512), Seats::Main);
+        assert_eq!(seats(Some(512), 16, 512), Seats::Ours);
+        assert_eq!(seats(Some(256), 128, 512), Seats::Ours);
+        assert_eq!(seats(Some(128), 128, 512), Seats::Both);
+        assert_eq!(seats(Some(4096), 4096, 512), Seats::Both);
+        assert_eq!(seats(Some(0), 0, 512), Seats::Neither);
+        assert_eq!(seats(None, 16, 512), Seats::Main);
+        assert_eq!(seats(None, 0, 512), Seats::Neither);
+        // (the scratch main leaves uncounted takes its whole room)
+        assert_eq!(left_by_main(4096 << 20, 6000 << 20, 1000 << 20), 0);
+    }
+
     /// The net takes main's fit where the load's own serves less on any
     /// one thing a request can be refused on, naming it with both figures,
     /// and never where it serves as much or more.
-    /// Wan2 1.3B on an RTX 4090: main's plan leaves the pool 2920 MiB,
-    /// one working set takes 2952 MiB of it to start (its 2870 MiB of rows,
-    /// in whole chunks backed in map units), so main's plan starts no
-    /// server; the load's own fit leaves 21 chunks of 32 MiB past its
-    /// working set and serves. A fit the server starts on goes before one
-    /// it does not, either way; neither is taken only where neither starts.
-    #[test]
-    fn a_fit_the_server_does_not_start_on_is_no_candidate() {
-        use super::{Seats, seats};
-        let mib = |n: u64| n << 20;
-        let set = OneSet {
-            chunks: 92,
-            bytes: mib(2952),
-        };
-        let wan2 = |room: u64| (room, set);
-        assert_eq!(
-            seats(Some(wan2(set.bytes + 21 * mib(32))), wan2(mib(2920))),
-            Seats::Ours
-        );
-        // (the byte sum, 2870 MiB, would have let main's plan pass)
-        assert!(mib(2920) >= mib(2870));
-        assert_eq!(seats(Some(wan2(mib(100))), wan2(mib(2920))), Seats::Neither);
-        assert_eq!(seats(Some(wan2(mib(100))), wan2(set.bytes)), Seats::Main);
-        assert_eq!(seats(Some(wan2(set.bytes)), wan2(set.bytes)), Seats::Both);
-    }
-
-    /// Main's plan is tested by what its pool step sees, its claim before
-    /// the scratch it leaves uncounted: z_image on a 24 GB card (B24G65)
-    /// whose own fit refuses, main's claim exactly what the server starts
-    /// on, is served main's plan as main serves it; haru's audio part on 24
-    /// GB, main's room past that scratch 0 and its claim enough, is
-    /// compared as before.
-    #[test]
-    fn mains_fit_is_tested_by_its_claim() {
-        use super::{Seats, left_by_main, seats};
-        let mib = |n: u64| n << 20;
-        let set = OneSet {
-            chunks: 56,
-            bytes: mib(1716),
-        };
-        // (z_image: the own fit refused; main's claim exactly the start)
-        assert_eq!(seats(None, (set.bytes, set)), Seats::Main);
-        assert_eq!(seats(None, (set.bytes - 1, set)), Seats::Neither);
-        // (haru: the scratch main leaves uncounted takes its whole room)
-        let claimed = mib(4096);
-        assert_eq!(left_by_main(claimed, mib(6000), mib(1000)), 0);
-        assert_eq!(seats(Some((mib(5000), set)), (claimed, set)), Seats::Both);
-    }
-
     #[test]
     fn a_fit_serving_less_than_mains_on_any_one_thing_is_netted() {
         let main = served();
